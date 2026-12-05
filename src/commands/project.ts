@@ -335,6 +335,16 @@ import {
 } from "../lib/compose-env-at-rest.ts";
 import { withComposeServiceEnvFingerprints } from "../lib/compose-env-fingerprint.ts";
 import {
+  acceptOwnComposeFileRewrite,
+  assertComposeReferenceInputsUnchanged,
+  type ComposeReferenceMode,
+  composeReferenceResolveOptions,
+  composeReferenceView,
+  emptyDeliveryNames,
+  hostOmissionWarning,
+  prepareComposeReferenceDelivery,
+} from "../lib/compose-env-references.ts";
+import {
   buildComposeDownRetryFailure,
   type ComposeDownRetryFailure,
   classifyDownObservation,
@@ -574,7 +584,6 @@ import {
   sanitizeProjectSlug,
 } from "../lib/project.ts";
 import {
-  assertProjectEnvDeliverable,
   describeUnmigratedLegacyDotenv,
   discoverComposeServiceNames,
   ensureHackDirGitignore,
@@ -624,6 +633,7 @@ import {
   type SharedHelperSessionOwnership,
   type SharedHelperShutdownGeneration,
   SharedHelperSupersededError,
+  sharedHelperEnvNames,
   startProjectSharedHelpers,
   withTerminationAbort,
 } from "../lib/project-shared-helpers.ts";
@@ -2299,6 +2309,32 @@ function composeEnvOverrideServices(opts: {
   return [...new Set([...opts.allServiceNames, ...opts.targetServices])];
 }
 
+/**
+ * First env step of `up`, `restart` and `run` on the Compose engine: resolve
+ * the external secret references the services receive, before anything is
+ * recorded, rewritten or started. See prepareComposeReferenceDelivery.
+ */
+async function prepareProjectReferenceDelivery(opts: {
+  readonly command: "up" | "restart" | "run";
+  readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
+  readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
+  readonly envName?: string | null;
+}): Promise<void> {
+  await prepareComposeReferenceDelivery({
+    command: opts.command,
+    projectRoot: opts.project.projectRoot,
+    projectDir: opts.project.projectDir,
+    composeFile: opts.project.composeFile,
+    configFile: opts.cfg.configPath ?? opts.project.configFile,
+    envName: opts.envName,
+    serviceNames: await readComposeServiceNames(opts.project.composeFile),
+    runsHostCommands: Object.keys(opts.cfg.lifecycle ?? {}).length > 0,
+    hostControlNames: sharedHelperEnvNames(opts.cfg.lifecycle?.sharedHelpers),
+    unattended: process.env.HACK_AUTOSTART_LOGIN === "1",
+    warn: (message) => logger.warn({ message }),
+  });
+}
+
 export async function resolveModernComposeEnvOverrides(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly targetServices: readonly string[];
@@ -2306,6 +2342,8 @@ export async function resolveModernComposeEnvOverrides(opts: {
   readonly envName?: string | null;
   /** See resolveComposeEnvOverrides. */
   readonly persist?: boolean;
+  /** See resolveComposeEnvOverrides. */
+  readonly references?: ComposeReferenceMode;
 }): Promise<{
   readonly composeFiles: readonly string[];
   readonly referenceText?: string;
@@ -2325,6 +2363,7 @@ export async function resolveModernComposeEnvOverrides(opts: {
     envName: opts.envName,
     serviceNames: opts.allServiceNames,
     encrypted: omission === undefined ? "decrypt" : "omit-without-key",
+    ...composeReferenceResolveOptions(),
   });
   if (modern && omission !== undefined) {
     await assertOmittedEncryptedNamesAreSafe({
@@ -2358,15 +2397,22 @@ export async function resolveModernComposeEnvOverrides(opts: {
       message: `This checkout ${describeUnmigratedLegacyDotenv(unmigrated)} in its legacy .hack/.env files, and the env layers don't deliver those values, so services that rely on them may not get them. Run \`hack doctor --migrate-env-config\`, which moves them to this checkout's local layers or says what to change first.`,
     });
   }
-  const lifecycleEnv = selectProjectEnvValuesForExecutionTarget({
+  // External secret references: see src/lib/compose-env-references.ts.
+  const view = composeReferenceView({
     resolved: modern,
-    scopeName: "global",
-    target: "host",
+    serviceNames: opts.allServiceNames,
+    mode: opts.references ?? "deliver",
+    hostEnv: selectProjectEnvValuesForExecutionTarget({
+      resolved: modern,
+      scopeName: "global",
+      target: "host",
+    }),
   });
+  const lifecycleEnv = view.hostEnv;
   const preflightEnvByService = Object.fromEntries(
     opts.targetServices.map((service) => [
       service,
-      modern.serviceEnv[service] ?? modern.globalEnv,
+      view.fingerprintEnv(service),
     ])
   );
 
@@ -2384,13 +2430,29 @@ export async function resolveModernComposeEnvOverrides(opts: {
   // targets: see composeEnvOverrideServices.
   const override = renderComposeEnvReferenceOverride({
     targetServices: composeEnvOverrideServices(opts),
-    globalEnv: modern.globalEnv,
-    serviceEnv: modern.serviceEnv,
+    globalEnv: view.globalEnv,
+    serviceEnv: view.serviceEnv,
     effectiveScopes: modern.effectiveMetadata,
   });
-  const composeEnv = override
-    ? { ...modern.globalEnv, ...override.env }
-    : modern.globalEnv;
+  // Own names carry no reference-backed value; delivery names do.
+  const deliveredEnv = override
+    ? { ...view.interpolationEnv, ...override.env }
+    : view.interpolationEnv;
+  // A command that reuses the file `up` left sets every delivery name that
+  // file reads, so none is taken from the caller's environment.
+  const composeEnv =
+    opts.references === "omit"
+      ? {
+          ...deliveredEnv,
+          ...emptyDeliveryNames({
+            rendered: undefined,
+            storedOverrideText: await readTextFile(
+              composeEnvOverridePath({ projectDir: opts.project.projectDir })
+            ),
+            env: deliveredEnv,
+          }),
+        }
+      : deliveredEnv;
   // Fail closed before any write or spawn when Compose could not start.
   assertComposeSpawnEnvFits({ env: composeEnv });
   const plainValues = composeEnvPlainValues({
@@ -2412,7 +2474,7 @@ export async function resolveModernComposeEnvOverrides(opts: {
     }
     return {
       composeFiles: [],
-      env: modern.globalEnv,
+      env: composeEnv,
       lifecycleEnv,
       preflightEnvByService,
       effectiveEnvName: modern.selection.effectiveEnv,
@@ -2460,6 +2522,7 @@ export async function resolveComposeProcessEnv(opts: {
     allServiceNames,
     envName: opts.envName,
     persist: false,
+    references: "omit",
   });
   return overrides.env;
 }
@@ -2490,6 +2553,9 @@ async function encryptedEnvOmissionFor(
   return down?.before?.length || down?.after?.length ? undefined : command;
 }
 
+/** One warning per command about `down` hooks that run without references. */
+let warnedDownHookReferences = false;
+
 export async function resolveProjectExecutionEnv(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly projectName: string;
@@ -2519,6 +2585,7 @@ export async function resolveProjectExecutionEnv(opts: {
     envName: opts.envName,
     serviceNames,
     encrypted: omission === undefined ? "decrypt" : "omit-without-key",
+    ...composeReferenceResolveOptions(),
   });
   if (modern && omission !== undefined) {
     await assertOmittedEncryptedNamesAreSafe({
@@ -2542,13 +2609,51 @@ export async function resolveProjectExecutionEnv(opts: {
     await reportLooseEnvLayerModes({ projectDir: opts.project.projectDir });
   }
   if (modern) {
-    return {
-      env: modern.globalEnv,
-      lifecycleEnv: selectProjectEnvValuesForExecutionTarget({
+    // This env addresses the project and runs host commands; neither
+    // receives an external secret reference, so no provider is needed.
+    const view = composeReferenceView({
+      resolved: modern,
+      serviceNames,
+      mode: "omit",
+      hostEnv: selectProjectEnvValuesForExecutionTarget({
         resolved: modern,
         scopeName: "global",
         target: "host",
       }),
+    });
+    if (
+      view.hostOmitted.length > 0 &&
+      omission === undefined &&
+      encryptedEnvOmissionCommand() === "down" &&
+      !warnedDownHookReferences
+    ) {
+      // `down` with lifecycle hooks: they run without these values.
+      warnedDownHookReferences = true;
+      logger.warn({ message: hostOmissionWarning(view.hostOmitted) });
+    }
+    if (!view.hasReferences) {
+      return { env: view.interpolationEnv, lifecycleEnv: view.hostEnv };
+    }
+    // Compose loads the generated file `up` left; set every delivery name
+    // it reads for a reference, so none comes from the caller's environment.
+    const rendered = renderComposeEnvReferenceOverride({
+      targetServices: serviceNames,
+      globalEnv: view.globalEnv,
+      serviceEnv: view.serviceEnv,
+      effectiveScopes: modern.effectiveMetadata,
+    });
+    return {
+      env: {
+        ...view.interpolationEnv,
+        ...emptyDeliveryNames({
+          rendered: rendered?.env,
+          storedOverrideText: await readTextFile(
+            composeEnvOverridePath({ projectDir: opts.project.projectDir })
+          ),
+          env: view.interpolationEnv,
+        }),
+      },
+      lifecycleEnv: view.hostEnv,
     };
   }
 
@@ -2581,6 +2686,15 @@ async function resolveComposeEnvOverrides(opts: {
    * already exists, so its environment came from that file.
    */
   readonly persist?: boolean;
+  /**
+   * External secret references. A command that starts services leaves this
+   * out: each service's references must have the values the command
+   * resolved first (prepareComposeReferenceDelivery), or it refuses. `omit`
+   * is for a command that starts no service with these values (`exec` into
+   * a running container, `pull`, `data`, `login`): references are left out
+   * and no provider runs.
+   */
+  readonly references?: ComposeReferenceMode;
 }): Promise<{
   readonly composeFiles: readonly string[];
   readonly referenceText?: string;
@@ -3275,6 +3389,10 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
         signalCleanup: null,
       };
     }
+    // The before hooks have run, and a hook can rewrite Compose inputs:
+    // check once more that resolved external references still go only
+    // where they were checked to go. No-op without resolved references.
+    await assertComposeReferenceInputsUnchanged();
     if (
       opts.beforeManagedProcesses &&
       (sharedHelperConfigs.length > 0 ||
@@ -3360,6 +3478,8 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
     };
   }
 
+  // As above: after the before hooks, before anything else starts.
+  await assertComposeReferenceInputsUnchanged().catch(abortOnFailure);
   await opts.beforeManagedProcesses?.().catch(abortOnFailure);
 
   const started = await startWithSharedHelpers({
@@ -4221,6 +4341,7 @@ export async function resolveComposeRuntimeModel(opts: {
     allServiceNames,
     envName,
     persist: false,
+    references: "omit",
   });
   // The internal override holds routing and trust settings, not volumes; a
   // read-only command passes the one the last start stored, as is.
@@ -6214,6 +6335,9 @@ async function maybeSyncOauthAliasesInCompose(opts: {
   }
 
   await writeTextFileIfChanged(opts.project.composeFile, patched.text);
+  // Not an outside change to the inputs external references were resolved
+  // for: see acceptOwnComposeFileRewrite.
+  acceptOwnComposeFileRewrite({ before: yamlText, after: patched.text });
 }
 
 function unwrapPromptValue<T>(value: T | symbol): T {
@@ -9009,9 +9133,10 @@ async function runUpCommand({
     envOption: args.options.env,
   });
   // Before anything is recorded, rewritten or started.
-  await assertProjectEnvDeliverable({
-    projectRoot: project.projectRoot,
-    projectDir: project.projectDir,
+  await prepareProjectReferenceDelivery({
+    command: "up",
+    project,
+    cfg,
     envName,
   });
   const branchIdentity = await resolveEffectiveBranchIdentityForCommand({
@@ -11216,6 +11341,7 @@ async function resolveLoginComposeBase(opts: {
     targetServices: allServiceNames,
     envName: resolveRequestedEnvName({ envOption: opts.envOption }),
     persist: false,
+    references: "omit",
   });
   const input = {
     project,
@@ -13942,9 +14068,10 @@ async function runLocalRestart({
   } = compose;
   const { projectName, lifecycleComposeProject } = lifecycle;
   // Before any override file is rewritten or any service is touched.
-  await assertProjectEnvDeliverable({
-    projectRoot: project.projectRoot,
-    projectDir: project.projectDir,
+  await prepareProjectReferenceDelivery({
+    command: "restart",
+    project,
+    cfg,
     envName: effectiveEnvName,
   });
   if (
@@ -15406,9 +15533,10 @@ async function handleRun({
     envName,
   } = compose;
   // Before any generated Compose file is written.
-  await assertProjectEnvDeliverable({
-    projectRoot: project.projectRoot,
-    projectDir: project.projectDir,
+  await prepareProjectReferenceDelivery({
+    command: "run",
+    project,
+    cfg,
     envName,
   });
   // One-offs without a saved base launch retain Compose's default selection.
@@ -15733,12 +15861,6 @@ async function handleExec({
     lifecycle,
     envName,
   } = compose;
-  // Before any generated Compose file is written.
-  await assertProjectEnvDeliverable({
-    projectRoot: project.projectRoot,
-    projectDir: project.projectDir,
-    envName,
-  });
   // The container already exists: DNS, host entries, trust and runtime
   // labels were applied when it was created, and Compose only needs the
   // service in its file list to find it. Pass the generated files `up` left
@@ -15768,6 +15890,7 @@ async function handleExec({
     allServiceNames,
     envName,
     persist: false,
+    references: "omit",
   });
   if (args.options.expectComposeProject !== undefined) {
     await assertSavedDockerEngine({

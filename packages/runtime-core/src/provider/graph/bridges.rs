@@ -1822,6 +1822,21 @@ pub(super) fn release_run(
     )
 }
 
+/// Whether no bridge slot names this run, read from the pool owner's store
+/// without the run's own fence: a native-format run of an ended boot has none
+/// (its journal is of another boot). The caller holds the provider lease.
+#[cfg(all(target_os = "macos", feature = "native-config-plan"))]
+pub(super) fn run_unassigned(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+) -> Result<bool, CandidateError> {
+    Ok(load_store(candidate, engine, false)?
+        .slots
+        .values()
+        .all(|assignment| assignment.run != run))
+}
+
 /// Release the route bridge of a native-format run: only an assignment of
 /// this run id that names the routed service and that exact owned container.
 /// Ownership is read from the assignment itself, never from which journal

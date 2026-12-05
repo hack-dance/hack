@@ -46,9 +46,17 @@ first. `hack config validate`,
 `config plan` and `config import --dry-run` preview native configuration without
 starting anything; see [Native config import](../../reference/native-config-import.md).
 With the native engine selected, `hack config validate` also says when a valid
-native-format project will not start there yet. A project that sets `routes` or
-`open` gets one line, and `native_start` in `--json`, naming the setting and the
+native-format project will not start there yet. A native-format project with one
+HTTP route on the project hostname starts on the native engine and answers at
+`https://<project>.<domain>` through native HTTPS; `hack up` reports it ready once
+that address answers, and `hack down` stops it answering. Native HTTPS must be
+configured, and the project must have no lifecycle hooks, `oauth`, alias, `open`
+preference or branch instance. A project that sets `open`, has routes of any other
+shape, or has a route on a machine where native HTTPS is not configured, gets one
+line, and `native_start` in `--json`, naming the setting and the
 `E_NATIVE_PROJECT_UNSUPPORTED` refusal that `hack up` gives. The check still exits 0.
+When `hack up` refuses for one of these reasons it names the reason too.
+`hack open` and the URL column of `hack ps` do not cover these projects yet.
 The preview shows where each project setting (`dev_host`, `internal`, `tools` and so on)
 goes in the native file. A setting that native projects do not apply yet is listed as
 `native_application_pending` and blocks the conversion rather than being dropped.

@@ -20,12 +20,39 @@ pub(in crate::provider::graph) fn route_targets(
     services: &BTreeSet<&str>,
 ) -> Result<Option<NativeTargets>, CandidateError> {
     let root = journal::directory(candidate, run)?;
+    let boot = engine.boot_id()?;
     if fs::symlink_metadata(&root).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
-        return Ok(None);
+        // A removed run in the bounded history is still this run: it has no
+        // endpoint, so any assignment on it reads as stale, and a release of
+        // its shared HTTPS lease can still see that it holds no bridge slot.
+        if journal::directory_absent(candidate, &super::archive::directory(candidate, run)?)? {
+            return Ok(None);
+        }
+        let (receipt, _) =
+            super::archive::load_inspection(candidate, run, engine.incarnation(), boot)?;
+        return Ok(Some(NativeTargets {
+            resources: receipt.resources,
+            endpoints: BTreeMap::new(),
+            pids: BTreeMap::new(),
+        }));
     }
-    let boot = engine.boot_id()?;
-    let (receipt, root) = journal::load(candidate, run, engine.incarnation(), boot)?;
+    let (receipt, root, which) =
+        journal::load_any_boot(candidate, run, engine.incarnation(), boot)?;
+    if which == journal::ReceiptBoot::Ended {
+        // A removed run of an ended boot still answers (HACK-2966): it has no
+        // endpoint, so a release of its shared HTTPS lease in the new boot can
+        // see that it holds no bridge slot. Any other run of another boot is
+        // refused, as before.
+        if receipt.phase != Phase::Removed {
+            return Err(refused());
+        }
+        return Ok(Some(NativeTargets {
+            resources: receipt.resources,
+            endpoints: BTreeMap::new(),
+            pids: BTreeMap::new(),
+        }));
+    }
     let mut targets = NativeTargets {
         resources: receipt.resources.clone(),
         endpoints: BTreeMap::new(),

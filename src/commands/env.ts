@@ -82,6 +82,7 @@ import {
   confirmSafe,
   requireInteractive,
 } from "../lib/interactivity.ts";
+import { isKeychainDisabled } from "../lib/keychain.ts";
 import { appendHackHostTrustEnvironment } from "../lib/local-ca.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
@@ -126,6 +127,7 @@ import {
   protectProjectEnvEntries,
   readMaterializedProjectEnv,
   resolveProjectEnvConfig,
+  resolveProjectEnvForTarget,
   resolveProjectEnvMetadata,
   resolveProjectEnvMetadataWithPlaintext,
   resolveProjectEnvValue,
@@ -1080,6 +1082,51 @@ async function loadModernProjectEnv(input: {
   return resolved;
 }
 
+/**
+ * The environment for one process the user starts, in a project that holds
+ * external references. Only the references that win for this one target are
+ * resolved, all of them before anything is returned, so the caller has
+ * started nothing if any of them cannot be supplied. A reference another
+ * service holds is neither resolved nor a reason to refuse.
+ */
+async function resolveEnvInjectionWithReferences(input: {
+  readonly project: ProjectContext;
+  readonly envName: string | null | undefined;
+  readonly serviceName: string | null;
+  readonly target: (typeof HOST_ENV_TARGET_VALUES)[number];
+}): Promise<{
+  readonly env: Record<string, string>;
+  readonly effectiveEnvName: string | null;
+}> {
+  const serviceNames = await envServiceNames(input.project);
+  const resolved = await resolveProjectEnvForTarget({
+    projectRoot: input.project.projectRoot,
+    projectDir: input.project.projectDir,
+    envName: input.envName,
+    serviceNames,
+    scopeName: input.serviceName,
+    target: input.target,
+    resolveReferences: async (references) =>
+      await resolveExternalEnvReferences({
+        projectRoot: input.project.projectRoot,
+        references,
+      }),
+  });
+  // After a successful read, so a refusal stays one line.
+  await reportLooseEnvLayerModes({ projectDir: input.project.projectDir });
+  if (!resolved) {
+    throw new CliUsageError("Unable to resolve project env state.");
+  }
+  return {
+    env: await adaptEnvForHostExecution({
+      env: resolved.env,
+      target: input.target,
+      serviceNames,
+    }),
+    effectiveEnvName: resolved.effectiveEnvName,
+  };
+}
+
 async function resolveEnvInjection(input: {
   readonly project: ProjectContext;
   readonly projectName: string;
@@ -1096,10 +1143,20 @@ async function resolveEnvInjection(input: {
     reason: "runtime",
   });
 
-  const modern = await loadModernProjectEnv({
-    project: input.project,
-    envName: input.envName,
-  });
+  let modern: Awaited<ReturnType<typeof loadModernProjectEnv>>;
+  try {
+    modern = await loadModernProjectEnv({
+      project: input.project,
+      envName: input.envName,
+    });
+  } catch (error: unknown) {
+    if (!(error instanceof ProjectEnvSourceUnavailableError)) {
+      throw error;
+    }
+    // Some variable in the project is an external reference. A project
+    // without one never gets here and resolves exactly as before.
+    return await resolveEnvInjectionWithReferences(input);
+  }
   if (modern) {
     const serviceNames = await envServiceNames(input.project);
     const env = selectProjectEnvValuesForExecutionTarget({
@@ -2784,6 +2841,11 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
     logger.success({
       message: `Stored secret "${key}" in ${formatSecretStoreDescriptor({ descriptor: store.descriptor })}${envName ? ` (env ${envName})` : ""}`,
     });
+    if (!(await legacyContractDeclares({ project, key }))) {
+      logger.warn({
+        message: `Hack will not read ${key} from the secret store: ${LEGACY_UNDECLARED}`,
+      });
+    }
     return 0;
   }
 
@@ -2818,8 +2880,36 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
       .filter((entry): entry is string => typeof entry === "string")
       .join(" • "),
   });
+  if (!(await legacyContractDeclares({ project, key }))) {
+    logger.warn({
+      message: `Hack will not read ${key} from ${envFile}: ${LEGACY_UNDECLARED} Compose may still use that file itself, when the Compose file substitutes \${${key}} from it or a service lists it under env_file.`,
+    });
+  }
   return 0;
 };
+
+/**
+ * Why Hack ignores a legacy value it has just stored (HACK-2961). Hack reads
+ * the legacy `.hack/.env` and secret store only for variables the legacy
+ * contract (`hack.env.json`) declares, so a write for any other variable
+ * succeeds and no Hack command sees it.
+ */
+const LEGACY_UNDECLARED =
+  "this project has no env layers, and its legacy env contract does not declare the variable, so `hack env get`, `hack env explain`, `hack env exec` and the env Hack gives to services leave it out. Hack manages and delivers values that live in env layers; `hack env migrate --json` shows whether this project can be moved to them and what would change.";
+
+/** An unreadable contract is refused before any write and counts as declaring. */
+async function legacyContractDeclares(opts: {
+  readonly project: ProjectContext;
+  readonly key: string;
+}): Promise<boolean> {
+  const contract = await readHackEnvContract({
+    projectDir: opts.project.projectDir,
+  });
+  return (
+    contract.parseError !== undefined ||
+    contract.contract.vars.some((entry) => entry.key === opts.key)
+  );
+}
 
 const handleEnvHydrate: CommandHandlerFor<typeof hydrateSpec> = async ({
   ctx,
@@ -3203,16 +3293,60 @@ const handleEnvUnset: CommandHandlerFor<typeof unsetSpec> = async ({
       envName,
     });
     await assertLegacyDotenvGitPrivate({ project, envFile });
+    // With keychain access switched off, the keychain backend cannot be
+    // asked. The file is still cleaned, and the result says the keychain was
+    // not checked instead of failing with a stack trace (HACK-2961). Only
+    // that case is skipped: any other backend is asked, and its failures
+    // are reported as before.
+    const keychainOff =
+      store.descriptor.backend === "keychain" && isKeychainDisabled();
     const [dotenvResult, secretDeleted] = await Promise.all([
       removeDotEnvKey({ envFile, key }),
-      store.delete({
-        key: resolveEnvSecretKey({ key, envName }),
-      }),
+      keychainOff
+        ? Promise.resolve(false)
+        : store.delete({ key: resolveEnvSecretKey({ key, envName }) }),
     ]);
 
+    const fileOutcome = dotenvResult.changed
+      ? `Updated ${envFile}`
+      : `No ${key} in ${envFile}`;
+    if (keychainOff) {
+      const contract = await readHackEnvContract({
+        projectDir: project.projectDir,
+      });
+      // Hack reads the keychain for a declared variable that is a secret,
+      // or any declared variable when plaintext is mirrored to the backend.
+      const mirrored = (
+        await readHackEnvRuntimeConfig({ projectDir: project.projectDir })
+      ).storePlaintextInBackend;
+      // A contract that cannot be read says nothing about the variable, so
+      // it counts as one Hack may read from the keychain.
+      const backendRead =
+        contract.parseError !== undefined ||
+        contract.contract.vars.some(
+          (entry) =>
+            entry.key === key && (entry.source === "keychain" || mirrored)
+        );
+      const unchecked =
+        "Secret store not checked: keychain access is disabled by HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK";
+      if (backendRead) {
+        // Hack would read this variable from the keychain, so its value may
+        // still be there and come back: not a successful unset.
+        const why =
+          contract.parseError === undefined
+            ? `Hack reads ${key} from the keychain in this project`
+            : `The env contract ${contract.path} cannot be read, so Hack cannot tell whether ${key} lives in the keychain`;
+        logger.error({
+          message: `${fileOutcome} • ${unchecked}. ${why}, so its value may still be there. Run this again with keychain access enabled.`,
+        });
+        return 1;
+      }
+      logger.success({ message: `${fileOutcome} • ${unchecked}` });
+      return 0;
+    }
     logger.success({
       message: [
-        dotenvResult.changed ? `Updated ${envFile}` : `No ${key} in ${envFile}`,
+        fileOutcome,
         secretDeleted
           ? `Deleted from ${formatSecretStoreDescriptor({ descriptor: store.descriptor })}`
           : "No secret entry",

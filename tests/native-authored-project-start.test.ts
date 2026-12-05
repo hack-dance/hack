@@ -53,6 +53,56 @@ const configurationRefusals = Array.from({ length: 12 }, (_, index) =>
   }))
 ).flat();
 
+test("HACK-2963: a subset refusal says what the engine does not support, and no other refusal does", () => {
+  const reasons = [
+    "its route needs native HTTPS, which is not configured on this machine",
+    "its route cannot be published yet while the project has lifecycle hooks or host processes",
+  ];
+  const refused = new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: false,
+    stage: "native-plan",
+    nativeCode: "native_graph_subset",
+    subsetReasons: reasons,
+  });
+  expect(refused.message).toContain(
+    "Native authored startup failed (native_graph_subset); stage native-plan; no native consumer was started."
+  );
+  expect(refused.message).toContain(
+    `This project will not start on the native engine yet: ${reasons[0]}; and ${reasons[1]}.`
+  );
+  // Reasons never ride along with another refusal, and none adds no line.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: "native_graph_admission",
+      subsetReasons: reasons,
+    }),
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: "native_graph_subset",
+      subsetReasons: [],
+    }),
+  ]) {
+    expect(other.message).not.toContain("will not start on the native engine");
+  }
+});
+
+test("HACK-2962: the troubleshooting page quotes the line hack up prints when its graph owner is lost", async () => {
+  const { NATIVE_AUTHORED_OWNER_LOST_EXIT } = await import(
+    "../src/backends/native-authored-project-start.ts"
+  );
+  const page = await Bun.file(
+    new URL("../docs/versions/v5/troubleshooting.md", import.meta.url)
+  ).text();
+  // The page must show the exact line, so a user can find it by searching.
+  expect(page).toContain(NATIVE_AUTHORED_OWNER_LOST_EXIT);
+});
+
 test("authored startup keeps validated configuration findings and drops malformed batches", () => {
   expect(JSON.stringify(configurationRefusals).length).toBeGreaterThan(8192);
   const error = new NativeAuthoredProjectStartError({
@@ -828,6 +878,57 @@ macTest(
           !name.endsWith(".source.json")
       )
     ).toHaveLength(1);
+  },
+  CASE_TIMEOUT_MS
+);
+
+// HACK-2908 (seen on a real VM at 528d0d0649): the graph owner of a ready run
+// was killed while its frontend lived. The frontend sends no cleanup; it used
+// to return, which released its admission lock and left ready, start and
+// live-stop records with the run still up, so `hack down` and `hack up` both
+// refused until the pool was forced down. It now ends as a crash would, as for
+// an ended pool boot, so the dead-owner recovery can select the run.
+macTest(
+  "HACK-2908: a ready live-stop owner whose graph owner was killed exits as a crash would, keeping its records and admission lock",
+  async () => {
+    const selected = await fixture({
+      liveStop: true,
+      ownerKilledAfterReady: true,
+    });
+    const runs = join(
+      selected.scope.projectDir,
+      ".internal",
+      "native-authored-runs"
+    );
+    const ended = new Error("ended as a crash would");
+    let kept: string[] | undefined;
+    const result = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      onReady: () => {
+        void writeFile(join(selected.root, "owner-killed"), "killed", {
+          mode: 0o600,
+        });
+        return undefined;
+      },
+      exitOnOwnerLost: async () => {
+        kept = (await readdir(runs)).sort();
+        throw ended;
+      },
+    }).catch((error: unknown) => error);
+    // The real exit never returns; the test seam throws, and the start reports it retained.
+    expect(result).toBeInstanceOf(NativeAuthoredProjectStartError);
+    expect(kept).toBeDefined();
+    const names = kept ?? [];
+    for (const suffix of [
+      ".admission.lock",
+      ".start.json",
+      ".live-stop.json",
+    ]) {
+      expect(names.some((name) => name.endsWith(suffix))).toBe(true);
+    }
+    expect(names).toContain(`${run}.source.json`);
   },
   CASE_TIMEOUT_MS
 );

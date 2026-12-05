@@ -5,6 +5,10 @@ import {
   withComposeServiceEnvFingerprints,
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
+import {
+  nativeAuthoredRoute,
+  nativeStartRefusals,
+} from "../lib/native-authored-start-admission.ts";
 import { assertCompiledNativeStartTimeout } from "../lib/native-authored-start-timeout.ts";
 import { NativeComposeHostHookError } from "../lib/native-compose-host-contract.ts";
 import {
@@ -59,6 +63,12 @@ import {
   withNativeAuthoredProjectAdmission,
 } from "./native-authored-project-run.ts";
 import {
+  boundedLeaseWait,
+  createNativeAuthoredRouteHttps,
+  type NativeAuthoredHttpsSelection,
+  type NativeAuthoredRouteHttps,
+} from "./native-authored-route-https.ts";
+import {
   type NativeAuthoredStorageTool,
   nativeAuthoredStorageToolRequired,
   resolveNativeAuthoredStorageTool,
@@ -67,6 +77,7 @@ import {
   type NativeConfigurationRefusal,
   readNativeConfigurationRefusals,
 } from "./native-configuration-refusals.ts";
+import { recoverNativeHttpsLease } from "./native-https-owner.ts";
 import {
   NATIVE_GRAPH_OWNER_STOP_ALLOWANCE_MS,
   type NativeExitDiagnostic,
@@ -97,6 +108,7 @@ const STAGES = [
   "selection",
   "admission",
   "retained-state",
+  "route-lease",
   "inputs",
   "storage-tool",
   "source",
@@ -141,6 +153,21 @@ function compilerDiagnostic(error: unknown): string | undefined {
 }
 
 /** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
+/** The extra line of a subset refusal that names what to change (HACK-2963). */
+function subsetReasonText(
+  nativeCode: string | undefined,
+  reasons: readonly string[] | undefined
+): string {
+  if (
+    nativeCode !== "native_graph_subset" ||
+    reasons === undefined ||
+    reasons.length === 0
+  ) {
+    return "";
+  }
+  return `\nThis project will not start on the native engine yet: ${reasons.join("; and ")}. Run hack config validate to check it before hack up.`;
+}
+
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
   readonly canceled: boolean;
@@ -169,6 +196,12 @@ export class NativeAuthoredProjectStartError extends Error {
     readonly configurationRefusals?: unknown;
     /** Only a genuine NativeEnvironmentNameError is used, by its construction-time sentence. */
     readonly environmentName?: unknown;
+    /**
+     * Why the native engine refuses this project (HACK-2963), as this
+     * frontend worked it out from the plan before asking the runtime. Fixed
+     * sentences only; used with `native_graph_subset` and nothing else.
+     */
+    readonly subsetReasons?: readonly string[];
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -193,17 +226,27 @@ export class NativeAuthoredProjectStartError extends Error {
     // HACK-2715 review round 4: a start refused because an earlier run is still
     // retained (for example after its pool stopped under it and its owner ended
     // as a crash would) names the command that clears it.
-    const detail =
+    const retainedDetail =
       stage === "retained-state" && opts.outcome === "retained"
         ? "an earlier run of this project is retained; run hack down in this project first, then start again"
-        : {
-            "not-started": "no native consumer was started",
-            removed: "exact native cleanup was confirmed",
-            unreserved:
-              "native runtime state was never reserved; the startup intent was retired and nothing is retained",
-            retained:
-              "startup evidence is retained; inspect owned state before retrying",
-          }[opts.outcome];
+        : undefined;
+    // HACK-2908: an earlier run's HTTPS lease is still recorded and its
+    // release was refused again; nothing of this start exists yet.
+    const leaseDetail =
+      stage === "route-lease"
+        ? "the native HTTPS lease of an earlier run of this project could not be released, so nothing was started; make sure the native runtime is running, then start again"
+        : undefined;
+    const detail =
+      retainedDetail ??
+      leaseDetail ??
+      {
+        "not-started": "no native consumer was started",
+        removed: "exact native cleanup was confirmed",
+        unreserved:
+          "native runtime state was never reserved; the startup intent was retired and nothing is retained",
+        retained:
+          "startup evidence is retained; inspect owned state before retrying",
+      }[opts.outcome];
     const configuration = readNativeConfigurationRefusals(
       opts.configurationRefusals
     );
@@ -213,8 +256,9 @@ export class NativeAuthoredProjectStartError extends Error {
           `${item.service ? `Service ${item.service}, ` : ""}${item.field}: ${item.message} ${item.fix}`
       )
       .join("\n");
+    const reasons = subsetReasonText(nativeCode, opts.subsetReasons);
     super(
-      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
     );
     if (environmentName) {
       this.environmentName = {
@@ -274,11 +318,158 @@ type Options = {
   /**
    * How a live-stop owner ends once its pool boot ended under its ready run
    * (HACK-2715 review round 2): as a crash would, keeping its admission lock
-   * and every record for the dead-owner recovery. The CLI exits the process;
-   * tests observe it. Never returns normally.
+   * and every record for the dead-owner recovery. The CLI passes
+   * {@link exitNativeAuthoredPoolEnded}; tests observe it. It never returns
+   * normally. Without it the start goes on to its retirement, which refuses
+   * with "retained": nothing in this module ends the process on its own
+   * account, so a caller that forgets the hook is refused, not ended.
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
+  /**
+   * How a live-stop owner ends once its ready run's graph owner ended without
+   * stopping the run (killed or crashed; seen on a real VM for HACK-2908): as
+   * a crash would, for the same reason as `exitOnPoolEnd`. Returning would
+   * release the admission lock and leave ready, start and live-stop records
+   * the dead-owner recovery cannot select, with the run still up. The CLI
+   * passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It never
+   * returns normally. Without it the start refuses with "retained" as it did
+   * before: nothing in this module ends the process on its own account here.
+   *
+   * It applies when the owner's process has settled and a fresh, authenticated
+   * inspection answered that the run is not removed. An inspection that
+   * refuses (no journal, a foreign receipt) proves nothing about the run and
+   * keeps the "retained" refusal.
+   */
+  readonly exitOnOwnerLost?: () => Promise<never>;
+  /**
+   * The native HTTPS frontend this machine selected (HACK-2908). With it, a
+   * project whose one route has the served shape asks the runtime's owner to
+   * publish that route, and this frontend takes the shared HTTPS lease for
+   * it. Without it, a routed project is refused by the runtime as before.
+   */
+  readonly https?: NativeAuthoredHttpsSelection;
+  /** Test seams for the shared HTTPS owner; production passes none. */
+  readonly routeHttps?: Pick<
+    Parameters<typeof createNativeAuthoredRouteHttps>[0],
+    "acquireLease" | "recoverLease" | "sleep"
+  >;
 };
+
+/**
+ * What the graph source says about the project's route: the owner publishes
+ * it only when the machine selected native HTTPS, the project has no hooks
+ * (a hook source cannot carry it yet), and the route has the served shape.
+ * The machine's routing domain travels with it, so the runtime's own review
+ * resolves the hostname this frontend resolved.
+ */
+function routeSource(
+  inputs: Inputs,
+  options: Options,
+  hooked: boolean
+): { readonly publishRoute?: true; readonly globalDomain?: string } {
+  if (
+    hooked ||
+    options.https === undefined ||
+    nativeAuthoredRoute({
+      plan: inputs.result.plan,
+      resolution: inputs.result.routing_resolution,
+    }) === undefined
+  ) {
+    return {};
+  }
+  return {
+    publishRoute: true,
+    ...(inputs.globalDomain === undefined
+      ? {}
+      : { globalDomain: inputs.globalDomain }),
+  };
+}
+
+/** The line a start writes when it drops a recorded lease whose run left no journal. */
+export const NATIVE_AUTHORED_LEASE_UNPROVABLE =
+  "An earlier run of this project left a native HTTPS lease record that can no longer be settled: the runtime keeps no journal of that run any more, which it does only when no shared HTTPS lease for the run is outstanding. The record is dropped. Starting.";
+
+/**
+ * Whether the runtime keeps no journal of this run and no owner of it is
+ * published (`native_graph_unreserved`, answered before any guest access).
+ * Any other answer, a receipt included, is not this proof.
+ */
+async function runtimeForgotRun(
+  runtime: NativeRuntimeSelection,
+  run: string
+): Promise<boolean> {
+  try {
+    await invokeNativeRuntime({
+      runtime,
+      cwd: runtime.home,
+      args: ["graph", "native", "inspect", "--run-id", run, "--json"],
+      timeoutMs: 30_000,
+    });
+    return false;
+  } catch (refusal) {
+    return (
+      refusal instanceof NativeRuntimeRequestError &&
+      refusal.nativeCode === NATIVE_GRAPH_UNRESERVED
+    );
+  }
+}
+
+/**
+ * HACK-2908: release every HTTPS lease an earlier owner of this project
+ * instance left recorded (its release was refused, or it never finished). The
+ * shared owner proves each run removed before it releases, and may archive the
+ * shared owner of an earlier pool boot, as a recovery does. A lease that still
+ * cannot be released refuses this start before anything of it exists; its
+ * record stays, so the release is tried again.
+ *
+ * The runtime keeps the removed run's journal, the proof a release needs, for
+ * as long as a shared HTTPS lease naming the run is unsettled
+ * (`https_lease_hold` in the native history). So a journal the runtime no
+ * longer keeps means no such lease is outstanding: the record is one whose
+ * request the shared owner never admitted, or whose settlement was already
+ * recorded. Nothing is left to release; the start says so, drops the record
+ * and continues, rather than refuse for ever.
+ */
+export async function releasePendingRouteLeases(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly admission: Pick<NativeAuthoredProjectAdmission, "httpsLease">;
+  readonly recover: typeof recoverNativeHttpsLease;
+  /** Milliseconds left of the start's own budget; throws once it is spent. */
+  readonly remaining: () => number;
+  /** The start's own stop. */
+  readonly signal?: AbortSignal;
+  /** Test seam; production asks the runtime. */
+  readonly forgotten?: (run: string) => Promise<boolean>;
+}): Promise<void> {
+  const forgotten =
+    opts.forgotten ?? ((run: string) => runtimeForgotRun(opts.runtime, run));
+  // Neither wait outlasts the start's budget or its stop; a spent budget
+  // refuses the start at this stage with every record kept.
+  // The budget is read before the work starts (HACK-2965): a spent budget
+  // throws here, and must not leave started work whose failure nobody handles.
+  const bounded = <T>(work: () => Promise<T>) => {
+    const ms = opts.remaining();
+    return boundedLeaseWait({ work: work(), ms, signal: opts.signal });
+  };
+  for (const { run, identity } of await opts.admission.httpsLease.pending()) {
+    try {
+      await bounded(() =>
+        opts.recover({
+          runtime: opts.runtime,
+          identity,
+          archivePreviousBoot: true,
+          releasedIsFinal: true,
+        })
+      );
+    } catch (refusal) {
+      if (opts.signal?.aborted || !(await bounded(() => forgotten(run)))) {
+        throw refusal;
+      }
+      process.stderr.write(`${NATIVE_AUTHORED_LEASE_UNPROVABLE}\n`);
+    }
+    await opts.admission.httpsLease.clear(run);
+  }
+}
 
 /** The graph owner's exit codes that mean its pool boot ended under the run. */
 const POOL_ENDED_CODES = new Set([
@@ -291,7 +482,32 @@ const POOL_ENDED_CODES = new Set([
 export const NATIVE_AUTHORED_POOL_ENDED_EXIT =
   "The native pool boot of this run ended under it (runtime down --force or a crash); its owner exits and keeps the run and its data for hack down in this project.";
 
-function exitAsCrash(): Promise<never> {
+/** The line an owner writes when it could not release its run's HTTPS lease. */
+export const NATIVE_AUTHORED_LEASE_KEPT =
+  "The native HTTPS lease of this run could not be released after the run was removed. The run is stopped and its lease is recorded; the next hack up in this project releases it before it starts.";
+
+/** The line a live-stop owner writes when its graph owner ended without stopping the run. */
+export const NATIVE_AUTHORED_OWNER_LOST_EXIT =
+  "The graph owner of this native run ended without stopping it (it was killed or it crashed); this owner exits and keeps the run and its data for hack down in this project.";
+
+/**
+ * The command line's `exitOnOwnerLost`: say why, then end the process with no
+ * unwinding. Never the library's default: a caller that does not ask for it
+ * (every test that forgets to) gets the "retained" refusal instead of having
+ * its own process ended.
+ */
+export function exitNativeAuthoredOwnerLost(): Promise<never> {
+  process.stderr.write(`${NATIVE_AUTHORED_OWNER_LOST_EXIT}\n`);
+  // No unwinding, as for an ended pool boot: the dead-owner recovery selects
+  // the run by this owner's interrupted admission lock.
+  return process.exit(1);
+}
+
+/**
+ * The command line's `exitOnPoolEnd`: say why, then end the process with no
+ * unwinding. Never the library's default (see `exitOnPoolEnd`).
+ */
+export function exitNativeAuthoredPoolEnded(): Promise<never> {
   process.stderr.write(`${NATIVE_AUTHORED_POOL_ENDED_EXIT}\n`);
   // No unwinding: the admission lock, the live-stop record and its settlement
   // proof stay exactly as the dead-owner recovery selects them after a crash.
@@ -527,9 +743,20 @@ async function confirmRemoved(opts: {
       (observation) => observation !== null
     )
   ) {
-    throw new Error("Native cleanup is unconfirmed; values omitted.");
+    throw new NativeAuthoredRunNotRemovedError();
   }
   return snapshot.receipt;
+}
+
+/**
+ * A fresh, authenticated inspection answered and the run is not removed: its
+ * graph owner ended without stopping it. Distinct from an inspection that
+ * could not be read, which says nothing about the run.
+ */
+class NativeAuthoredRunNotRemovedError extends Error {
+  constructor() {
+    super("Native cleanup is unconfirmed; values omitted.");
+  }
 }
 
 async function retireAttempt(opts: {
@@ -728,6 +955,8 @@ async function runPreparedLifecycle(ctx: {
   readonly nativeCode: (
     diagnostic: Pick<NativeExitDiagnostic, "nativeCode" | "nativeCauseCode">
   ) => void;
+  /** The shared HTTPS lease of the run's one route, when it has one. */
+  readonly routeHttps: NativeAuthoredRouteHttps;
 }): Promise<number> {
   const review = ctx.review;
   let downBefore = false;
@@ -738,6 +967,7 @@ async function runPreparedLifecycle(ctx: {
   let original: NativeAuthoredProcessIncarnation | undefined;
   let liveStopRequested = false;
   let poolEnded = false;
+  let httpsLost = false;
   try {
     code = await serveNativeAuthoredProjectGraph({
       runtime: ctx.options.runtime,
@@ -807,8 +1037,16 @@ async function runPreparedLifecycle(ctx: {
         ctx.admitted.observed = receipt;
         return undefined;
       },
-      onReady: (receipt, assertRunning, refreshRunning, publishReady) =>
-        publishAuthoredReady(
+      onReady: async (receipt, assertRunning, refreshRunning, publishReady) => {
+        // HACK-2908: the owner has published the route. Take the shared HTTPS
+        // lease and see the host answer before the project is reported ready.
+        // If the shared HTTPS owner later exits under the ready run, its
+        // address no longer answers: stop the run and report the failure.
+        await ctx.routeHttps.acquire(receipt, () => {
+          httpsLost = true;
+          ctx.graph.abort();
+        });
+        await publishAuthoredReady(
           {
             run: ctx.options.run,
             recordInventoryOwner: () =>
@@ -845,10 +1083,16 @@ async function runPreparedLifecycle(ctx: {
           assertRunning,
           refreshRunning,
           publishReady
-        ),
+        );
+      },
     });
   } catch (error) {
     failure = error;
+  }
+  if (httpsLost) {
+    failure ??= new Error(
+      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
+    );
   }
   if (ctx.hookOwner === undefined && !processSettled) {
     // Removed guest resources cannot prove this original host group is absent.
@@ -859,6 +1103,7 @@ async function runPreparedLifecycle(ctx: {
     );
   }
   if (
+    ctx.options.exitOnPoolEnd !== undefined &&
     (ctx.hookOwner !== undefined || liveStop !== undefined) &&
     ctx.admitted.ready !== undefined &&
     poolEnded
@@ -882,7 +1127,7 @@ async function runPreparedLifecycle(ctx: {
       // group absent itself (`recoverGraphChild` → `requireAbsentGroup`) before
       // it retires anything.
     }
-    await (ctx.options.exitOnPoolEnd ?? exitAsCrash)();
+    await ctx.options.exitOnPoolEnd();
   }
   ctx.hookOwner?.graphSettled();
   const retirement = {
@@ -918,8 +1163,38 @@ async function runPreparedLifecycle(ctx: {
     ctx.hookRetired();
   }
   try {
-    await retireAttempt({ ...retirement, beforeRetire: liveStop?.retire });
+    await retireAttempt({
+      ...retirement,
+      // The run is confirmed removed: release the route's HTTPS lease. The
+      // shared owner verifies the removal itself, so a release needs none of
+      // this frontend's records. A refused release therefore keeps only the
+      // lease record: the run's other records retire as usual (leaving them
+      // without the admission lock would be a state `hack down` cannot
+      // select), and the next start releases the recorded lease first.
+      beforeRetire: async (cleaned) => {
+        try {
+          await ctx.routeHttps.release();
+        } catch {
+          process.stderr.write(`${NATIVE_AUTHORED_LEASE_KEPT}\n`);
+        }
+        await liveStop?.retire(cleaned);
+      },
+    });
   } catch (refusal) {
+    if (
+      ctx.options.exitOnOwnerLost !== undefined &&
+      refusal instanceof NativeAuthoredRunNotRemovedError &&
+      liveStop !== undefined &&
+      ctx.admitted.ready !== undefined
+    ) {
+      // The ready run's graph owner is gone (its process is settled) and a
+      // fresh inspection says the run is still there: the owner was killed or
+      // crashed before any cleanup. This frontend sends no cleanup itself.
+      // Keep every record and the admission lock for `hack down`, whose
+      // dead-owner recovery stops the run (and its route publisher) and
+      // releases its HTTPS lease.
+      await ctx.options.exitOnOwnerLost();
+    }
     if (
       ctx.hookOwner !== undefined ||
       liveStop !== undefined ||
@@ -954,6 +1229,7 @@ async function failedAdmission(opts: {
   readonly hookOwner: NativeAuthoredHookOwner | undefined;
   readonly nativeCode: string | undefined;
   readonly nativeCauseCode: string | undefined;
+  readonly subsetReasons: readonly string[] | undefined;
 }): Promise<NativeAuthoredProjectStartError> {
   const { error, source, attempt, hookOwner } = opts;
   let outcome = await removeUnstartedSource(source, attempt, opts.outcome);
@@ -995,6 +1271,7 @@ async function failedAdmission(opts: {
     stage: opts.stage,
     compilerCode: compilerDiagnostic(error),
     environmentName: error,
+    subsetReasons: opts.subsetReasons,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1148,6 +1425,9 @@ export async function serveNativeAuthoredProject(
         let payload: Buffer | undefined;
         let outcome: Outcome = "not-started";
         let nativeCode: string | undefined;
+        // HACK-2963: what this frontend can already say about a subset
+        // refusal, so the user is told which setting to change.
+        let subsetReasons: readonly string[] | undefined;
         let nativeCauseCode: string | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
@@ -1174,6 +1454,14 @@ export async function serveNativeAuthoredProject(
               "Native startup evidence is retained; values omitted."
             );
           }
+          stage = "route-lease";
+          await releasePendingRouteLeases({
+            runtime: opts.runtime,
+            admission,
+            recover: opts.routeHttps?.recoverLease ?? recoverNativeHttpsLease,
+            remaining,
+            signal: graphSignal.signal,
+          });
           stage = "inputs";
           // Every acquisition under the startup signal (the first, the hook
           // runner's and the one after up.before) must carry the start
@@ -1271,12 +1559,21 @@ export async function serveNativeAuthoredProject(
             metadata: inputs.metadata,
             profiles: opts.profiles,
             overlay: opts.overlay,
+            ...routeSource(inputs, opts, hookOwner !== undefined),
             hookPermit: await hookOwner?.permit({
               role: "preflight",
               semanticHash: inputs.result.semantic_hash,
               processes: await hostProcesses?.proof(false),
             }),
           });
+          subsetReasons = nativeStartRefusals(
+            inputs.result.plan,
+            inputs.result.routing_resolution,
+            {
+              https: opts.https !== undefined,
+              hostOwner: hookOwner !== undefined,
+            }
+          ).map((refusal) => refusal.reason);
           stage = "native-plan";
           const planned = await invokeNativeRuntime({
             runtime: opts.runtime,
@@ -1414,6 +1711,18 @@ export async function serveNativeAuthoredProject(
               nativeCode = value.nativeCode;
               nativeCauseCode = value.nativeCauseCode;
             },
+            routeHttps: createNativeAuthoredRouteHttps({
+              runtime: opts.runtime,
+              run: opts.run,
+              review,
+              selection: opts.https,
+              record: (identity) =>
+                admission.httpsLease.record(opts.run, identity),
+              clear: () => admission.httpsLease.clear(opts.run),
+              remaining,
+              signal: graphSignal.signal,
+              ...opts.routeHttps,
+            }),
           });
           return { ok: true as const, code };
         } catch (error) {
@@ -1437,6 +1746,7 @@ export async function serveNativeAuthoredProject(
             nativeCode,
             nativeCauseCode,
             hookOwner,
+            subsetReasons,
           });
           outcome = failure.outcome;
           return { ok: false as const, error: failure };

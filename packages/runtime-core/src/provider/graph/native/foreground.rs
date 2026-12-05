@@ -53,10 +53,31 @@ const ENVIRONMENT_VERSION: u32 = 4;
 /// Nothing was started; a restart of the project's owner applies the support.
 const EXEC_ENVIRONMENT_UNSUPPORTED: &str = "graph_authored_exec_environment_unsupported";
 
-/// [`EXEC_ENVIRONMENT_UNSUPPORTED`] as the cause of this module's refusal, as
-/// the owner's other pre-effect codes reach the CLI.
-fn environment_unsupported() -> CandidateError {
-    refused().with_cause_code(EXEC_ENVIRONMENT_UNSUPPORTED.to_owned())
+/// The request version of a one-off run that carries its service's fresh
+/// managed values in its private `environment` field (HACK-2948). It is an
+/// [`ACCEPTING_VERSION`] command in every other respect. An owner that predates
+/// it, including an [`ENVIRONMENT_VERSION`] owner, refuses it before its
+/// acceptance byte, so nothing runs without the values and the requester says so.
+const RUN_ENVIRONMENT_VERSION: u32 = 5;
+
+/// The code of a one-off whose values cannot be delivered (HACK-2949): the
+/// owner's own pre-effect refusal (`run::OWNER_RUN_ENVIRONMENT_UNSUPPORTED`),
+/// which the requester also gives when its owner predates
+/// [`RUN_ENVIRONMENT_VERSION`] or does not accept commands. Nothing was started.
+const RUN_ENVIRONMENT_UNSUPPORTED: &str = runtime::OWNER_RUN_ENVIRONMENT_UNSUPPORTED;
+
+/// The requester's code for a command whose values its owner cannot take, as
+/// the cause of this module's refusal, as the owner's other pre-effect codes
+/// reach the CLI.
+fn environment_unsupported(action: Action) -> CandidateError {
+    refused().with_cause_code(
+        if action == Action::Run {
+            RUN_ENVIRONMENT_UNSUPPORTED
+        } else {
+            EXEC_ENVIRONMENT_UNSUPPORTED
+        }
+        .to_owned(),
+    )
 }
 
 /// The byte an owner sends for an [`ACCEPTING_VERSION`] command after it read
@@ -221,10 +242,10 @@ struct Request {
     console_size: Option<[u16; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<String>,
-    /// A finite exec's fresh values for its one service (HACK-2944), as the
-    /// forwarded private envelope with its absolute deadline. Only the
-    /// authenticated owner socket carries it; it is never journaled, logged or
-    /// part of a reply.
+    /// A finite exec's or one-off run's fresh values for its one service
+    /// (HACK-2944, HACK-2948), as the forwarded private envelope with its
+    /// absolute deadline. Only the authenticated owner socket carries it; it is
+    /// never journaled, logged or part of a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     environment: Option<transport::PrivateText>,
     /// An interactive exec whose requester delivers fresh values on the
@@ -234,7 +255,8 @@ struct Request {
 }
 impl Request {
     /// The request version and fresh-value form agree: [`ENVIRONMENT_VERSION`]
-    /// exactly when an exec carries values in the form its action uses.
+    /// exactly when an exec carries values in the form its action uses, and
+    /// [`RUN_ENVIRONMENT_VERSION`] exactly when a one-off run carries them.
     fn valid_version(&self) -> bool {
         match (
             self.action,
@@ -247,6 +269,7 @@ impl Request {
             (Action::Exec, true, false) | (Action::InteractiveExec, false, true) => {
                 self.version == ENVIRONMENT_VERSION
             }
+            (Action::Run, true, false) => self.version == RUN_ENVIRONMENT_VERSION,
             _ => false,
         }
     }
@@ -557,6 +580,9 @@ pub fn serve_with_storage_tool(
     // down --force`, a crash) fails at its next check instead of waiting on a guest
     // that is gone (HACK-2715 review round 2, seen on a real VM).
     let started_in = journal::running_boot(candidate);
+    // The process each private service's launcher wraps, from this start, for
+    // the one-offs this owner later serves (HACK-2948). Never stored.
+    let wrapped = RefCell::new(runtime::WrappedProcesses::new());
     let attempt = {
         let check = || {
             publication.verify()?;
@@ -579,6 +605,7 @@ pub fn serve_with_storage_tool(
             Some(&check),
             Some(&admitted),
             storage_tool,
+            Some(&wrapped),
         )
     };
     let receipt = match attempt {
@@ -678,6 +705,7 @@ pub fn serve_with_storage_tool(
     if frontend_loss == FrontendLoss::Stop {
         signals.watch_started_frontend(frontend);
     }
+    let wrapped = wrapped.into_inner();
     let mut ended_seen = false;
     loop {
         // HACK-2908: a ready run whose route publisher exited no longer serves
@@ -741,6 +769,7 @@ pub fn serve_with_storage_tool(
             read_pin: &read_pin,
             pending: &|| signals.pending(),
             clean: &clean,
+            wrapped: &wrapped,
         };
         if let Answered::Cleaned { mut stream, reply } = served.answer(stream)? {
             // Retire before writing on the retained authenticated stream. Clients
@@ -768,6 +797,8 @@ struct Loop<'a> {
     /// A pending signal of the owner (its Ctrl-C or `hack down`).
     pending: &'a dyn Fn() -> bool,
     clean: &'a dyn Fn() -> Result<Receipt, CandidateError>,
+    /// The process this owner started each private service with (HACK-2948).
+    wrapped: &'a runtime::WrappedProcesses,
 }
 enum Answered {
     /// The request was answered or dropped; serve the next one.
@@ -890,7 +921,30 @@ impl Loop<'_> {
                     }
                     read_pin.verify(candidate)
                 };
-                runtime::service_run(candidate, receipt, selected, &check)
+                // Decoded against this owner's exact review and run, for the selected
+                // service alone; the values' own deadline was fixed by the requester.
+                request
+                    .environment
+                    .as_ref()
+                    .map(|environment| {
+                        crate::provider::managed_environment::receive_forwarded_for_one_off(
+                            environment.as_bytes(),
+                            self.review.review_id(),
+                            run,
+                            &selected.service,
+                        )
+                    })
+                    .transpose()
+                    .and_then(|managed| {
+                        runtime::service_run(
+                            candidate,
+                            receipt,
+                            selected,
+                            managed.as_ref(),
+                            self.wrapped,
+                            &check,
+                        )
+                    })
                     .map(|one_off| Outcome::OneOff { one_off })
             }
             Action::Logs => {
@@ -1039,18 +1093,7 @@ pub fn exec(
         candidate,
         Instant::now() + crate::provider::lifecycle::COMMAND_REQUEST_LEASE_WAIT,
     )?;
-    let environment = managed
-        .map(|(review, managed)| {
-            // The pin's review must be the one the values were bound to; forwarding
-            // checks that binding and keeps the values' original deadline.
-            let pin = owner::Pin::load(candidate, run)?;
-            if pin.review().review_id() != review {
-                return Err(refused());
-            }
-            transport::PrivateText::from_bytes(&managed.forward(review, run)?)
-        })
-        .transpose()
-        .map_err(command_not_sent)?;
+    let environment = forwarded(candidate, run, managed)?;
     request_selected(
         candidate,
         run,
@@ -1062,13 +1105,17 @@ pub fn exec(
     )
 }
 /// Exactly one finite noninteractive one-off service command in a fresh container
-/// created and reaped by the live owner; no direct Engine fallback.
+/// created and reaped by the live owner; no direct Engine fallback. `managed`
+/// carries the selected service's fresh values (HACK-2948), received against
+/// `expected_review` and this run; they reach the owner only in the private
+/// request field, and the owner refuses them for any other service.
 pub fn one_off(
     candidate: &Candidate,
     run: &str,
     service: &str,
     argv: &[String],
     workdir: Option<&str>,
+    managed: Option<(&str, &crate::provider::managed_environment::Managed)>,
 ) -> Result<Value, CandidateError> {
     let selected = runtime::RunSelection {
         service: service.into(),
@@ -1078,6 +1125,10 @@ pub fn one_off(
     if !selected.valid() {
         return Err(refused());
     }
+    if let Some((_, managed)) = managed {
+        super::super::service_exec::selected_fresh_values(managed, service)
+            .map_err(command_not_sent)?;
+    }
     // HACK-2742: as for exec (HACK-2739), wait out another project's stop here,
     // before anything is sent; the owner's own wait stays short.
     #[cfg(target_os = "macos")]
@@ -1085,6 +1136,7 @@ pub fn one_off(
         candidate,
         Instant::now() + crate::provider::lifecycle::COMMAND_REQUEST_LEASE_WAIT,
     )?;
+    let environment = forwarded(candidate, run, managed)?;
     request_selected(
         candidate,
         run,
@@ -1092,8 +1144,27 @@ pub fn one_off(
         None,
         None,
         Some(selected),
-        None,
+        environment,
     )
+}
+/// The private request field of a command's fresh values: the pin's review must
+/// be the one the values were bound to; forwarding checks that binding and keeps
+/// the values' original deadline. Any failure is before the send.
+fn forwarded(
+    candidate: &Candidate,
+    run: &str,
+    managed: Option<(&str, &crate::provider::managed_environment::Managed)>,
+) -> Result<Option<transport::PrivateText>, CandidateError> {
+    managed
+        .map(|(review, managed)| {
+            let pin = owner::Pin::load(candidate, run)?;
+            if pin.review().review_id() != review {
+                return Err(refused());
+            }
+            transport::PrivateText::from_bytes(&managed.forward(review, run)?)
+        })
+        .transpose()
+        .map_err(command_not_sent)
 }
 /// The live owner creates and starts under its normal guards, then returns the
 /// connected fd. The caller streams without retaining an owner/provider lease.
@@ -1265,13 +1336,15 @@ fn request_selected(
     // its not-started proof; an older owner serves version 2 as before.
     let accepting = command && pin.accepts_commands();
     // Fresh values go only to an owner that accepts commands, in the version an
-    // older owner refuses unstarted (HACK-2944).
+    // older owner refuses unstarted (HACK-2944, HACK-2948).
     let fresh = environment.is_some();
     if fresh && !accepting {
-        return Err(environment_unsupported());
+        return Err(environment_unsupported(action));
     }
     let input = Request {
-        version: if fresh {
+        version: if fresh && action == Action::Run {
+            RUN_ENVIRONMENT_VERSION
+        } else if fresh {
             ENVIRONMENT_VERSION
         } else if accepting {
             ACCEPTING_VERSION
@@ -1307,7 +1380,7 @@ fn request_selected(
         match owner_accepted(&stream, started + budget) {
             Ok(true) => {}
             // An owner that predates fresh values closes their request unread.
-            Ok(false) if fresh => return Err(environment_unsupported()),
+            Ok(false) if fresh => return Err(environment_unsupported(action)),
             Ok(false) => return Err(command_not_sent(written.err().unwrap_or_else(refused))),
             Err(error) => return Err(written.err().unwrap_or(error)),
         }

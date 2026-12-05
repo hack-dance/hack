@@ -55,6 +55,36 @@ const ALLOWED_KEYS = new Set([
   "readyTimeoutMs",
 ]);
 
+/** Every key a `lifecycle.sharedHelpers` entry may have. */
+export function sharedHelperConfigKeys(): readonly string[] {
+  return [...ALLOWED_KEYS];
+}
+
+/**
+ * The environment variables this project's shared helpers read on the host:
+ * the one that names a helper's upstream (`upstreamEnv`) and the ones passed
+ * on to it (`env`). These are the only helper fields that name a variable;
+ * a new one must be added here (a test compares this with
+ * {@link sharedHelperConfigKeys}). An external secret reference may not
+ * supply any of them: host processes do not receive references, and a
+ * helper would otherwise read a variable of that name from the caller's
+ * environment instead.
+ */
+export function sharedHelperEnvNames(
+  helpers: readonly ProjectSharedHelperConfig[] | undefined
+): readonly string[] {
+  const names = new Set<string>();
+  for (const helper of helpers ?? []) {
+    if (helper.upstreamEnv !== undefined) {
+      names.add(helper.upstreamEnv);
+    }
+    for (const name of helper.env) {
+      names.add(name);
+    }
+  }
+  return [...names];
+}
+
 export type ProjectSharedHelperConfig = {
   /** Helper kind: the identity `helper` value and the claim name. */
   readonly name: string;

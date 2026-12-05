@@ -543,3 +543,302 @@ fn one_off_records_close_their_kind_run_review_member_and_name() {
     );
     assert!(run::reap(&backend, &session.receipt, &session.root).is_err());
 }
+
+const CANARY: &str = "synthetic-private-canary";
+fn launcher_source() -> String {
+    format!("/storage/hack-environment-launcher/{}", "a".repeat(64))
+}
+fn launcher_bind(source: &str) -> Value {
+    json!({"Type":"bind","Source":source,"Target":"/run/hack-environment-launcher","ReadOnly":true,"BindOptions":{"Propagation":"rprivate"}})
+}
+/// A member started with private delivery, as `launcher::attach` leaves it.
+fn wrap_member(session: &Session<'_, Fake>, source: &str) {
+    let mut state = session.backend.state.borrow_mut();
+    let member = state.containers.values_mut().next().unwrap();
+    member["Config"]["Entrypoint"] = json!([
+        "/run/hack-environment-launcher",
+        "/run/hack-environment.json",
+        "/run/hack-environment.expires",
+        "/bin/entry",
+        "serve"
+    ]);
+    member["Config"]["Cmd"] = json!([]);
+    member["HostConfig"]["Mounts"] = json!([
+        {"Type":"bind","Source":"/run/hack-env-lease-x/values.json","Target":"/run/hack-environment.json","ReadOnly":true},
+        {"Type":"bind","Source":"/run/hack-env-lease-x/expires","Target":"/run/hack-environment.expires","ReadOnly":true},
+        launcher_bind(source)
+    ]);
+    member["Mounts"] = json!([
+        {"Type":"bind","Destination":"/run/hack-environment.json"},
+        {"Type":"bind","Destination":"/run/hack-environment.expires"},
+        {"Type":"bind","Destination":"/run/hack-environment-launcher"}
+    ]);
+}
+fn started_process() -> WrappedProcess {
+    WrappedProcess::of(&json!({"Entrypoint":["/bin/entry"],"Cmd":["serve"]})).unwrap()
+}
+
+/// HACK-2948: a one-off of a private-delivery member runs its argv behind the
+/// member's current launcher, after the entrypoint the member started with, and
+/// its values go only to the private one-off transport: never into its config.
+struct PrivateRun<'a> {
+    running: Running<'a>,
+    private: Cell<usize>,
+}
+impl Backend for PrivateRun<'_> {
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, CandidateError> {
+        self.running.request(method, path, body)
+    }
+    fn verify_source_until(
+        &self,
+        receipt: &Receipt,
+        deadline: Instant,
+    ) -> Result<(), CandidateError> {
+        self.running.verify_source_until(receipt, deadline)
+    }
+    fn verify_data(
+        &self,
+        receipt: &Receipt,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<(), CandidateError> {
+        self.running.verify_data(receipt, deadline, fresh)
+    }
+    fn one_off(
+        &self,
+        _name: &str,
+        _config: &Value,
+        _deadline: Instant,
+        _fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        panic!("a member with private delivery never gets the plain one-off");
+    }
+    fn one_off_private(
+        &self,
+        name: &str,
+        config: &Value,
+        values: &PrivateValues<'_>,
+        _deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        fresh()?;
+        assert_eq!(
+            config["Entrypoint"],
+            json!([
+                "/run/hack-environment-launcher",
+                "--exec-environment-stdin-v1",
+                "/bin/entry"
+            ])
+        );
+        // The argv replaces only the started command, as Compose `run` does.
+        assert_eq!(config["Cmd"], json!(["tool", "$literal; value", ""]));
+        assert_eq!(config["OpenStdin"], true);
+        assert_eq!(config["StdinOnce"], true);
+        assert_eq!(config["AttachStdin"], true);
+        assert_eq!(config["Tty"], false);
+        assert_eq!(config["Env"], json!(["EXACT=literal value", "PATH=/bin"]));
+        assert_eq!(config["User"], "1000:1000");
+        assert_eq!(config["WorkingDir"], "/app");
+        // Only the member's own current launcher; never its values slot.
+        assert_eq!(
+            config["HostConfig"]["Mounts"],
+            json!([launcher_bind(&launcher_source())])
+        );
+        assert!(!config.to_string().contains(CANARY));
+        assert_eq!(values.values["TOKEN"], CANARY);
+        assert!(values.deadline > Instant::now());
+        self.private.set(self.private.get() + 1);
+        let id = self.running.register(name, config);
+        self.running.one_offs.borrow_mut().remove(name);
+        Ok((
+            id,
+            5,
+            b"TOKEN set\n".to_vec(),
+            Vec::new(),
+            Default::default(),
+        ))
+    }
+}
+
+#[test]
+fn a_private_one_off_runs_behind_the_members_launcher_with_values_only_on_its_stdin() {
+    let source = launcher_source();
+    let values = BTreeMap::from([("TOKEN".to_owned(), CANARY.to_owned())]);
+    let process = started_process();
+    let fixture = Fixture::new(basic());
+    let (graph, mut session) =
+        fixture.session(fixture.prepared(json!({"web":{}}), &BTreeMap::new()));
+    ready(&mut session, &graph);
+    wrap_member(&session, &source);
+    let backend = PrivateRun {
+        running: Running {
+            backend: &session.backend,
+            calls: Cell::new(0),
+            mode: "",
+            one_offs: RefCell::new(BTreeMap::new()),
+        },
+        private: Cell::new(0),
+    };
+    let fresh = run::FreshRun {
+        values: &values,
+        deadline: Instant::now() + Duration::from_secs(60),
+        launcher: &source,
+        process: Some(&process),
+    };
+    let result = run::execute_with_environment(
+        &backend,
+        session.receipt.clone(),
+        &session.root,
+        &selected(),
+        Instant::now() + RUN_BUDGET,
+        Some(&fresh),
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, 5);
+    assert_eq!(backend.private.get(), 1);
+    assert!(records(&session.root).is_empty());
+    assert!(!serde_json::to_string(&result).unwrap().contains(CANARY));
+}
+
+/// HACK-2949: every one-off that cannot be given its service's values refuses
+/// before any record or container, with a named code, never the plain refusal.
+#[test]
+fn a_one_off_that_cannot_get_its_values_is_refused_by_name_before_any_effect() {
+    let source = launcher_source();
+    let values = BTreeMap::from([("TOKEN".to_owned(), CANARY.to_owned())]);
+    let process = started_process();
+    for case in [
+        "no-values",
+        "no-launcher",
+        "old-launcher",
+        "writable-launcher",
+        "extra-mount",
+        "extra-runtime-mount",
+        "unknown-process",
+        "changed-entrypoint",
+        "command",
+    ] {
+        let fixture = Fixture::new(basic());
+        let (graph, mut session) =
+            fixture.session(fixture.prepared(json!({"web":{}}), &BTreeMap::new()));
+        ready(&mut session, &graph);
+        if case != "no-launcher" {
+            wrap_member(&session, &source);
+        }
+        {
+            let mut state = session.backend.state.borrow_mut();
+            let member = state.containers.values_mut().next().unwrap();
+            match case {
+                "old-launcher" => {
+                    member["HostConfig"]["Mounts"][2]["Source"] =
+                        json!("/storage/hack-environment-launcher/old");
+                }
+                "writable-launcher" => member["HostConfig"]["Mounts"][2]["ReadOnly"] = json!(false),
+                "extra-mount" => member["HostConfig"]["Mounts"].as_array_mut().unwrap().push(
+                    json!({"Type":"bind","Source":"/run/x","Target":"/etc/secret","ReadOnly":true}),
+                ),
+                "extra-runtime-mount" => member["Mounts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"Type":"bind","Destination":"/etc/secret"})),
+                "changed-entrypoint" => member["Config"]["Entrypoint"][4] = json!("other"),
+                "command" => member["Config"]["Cmd"] = json!(["serve"]),
+                _ => {}
+            }
+        }
+        let effects = session.backend.state.borrow().effects.clone();
+        let backend = PrivateRun {
+            running: Running {
+                backend: &session.backend,
+                calls: Cell::new(0),
+                mode: "",
+                one_offs: RefCell::new(BTreeMap::new()),
+            },
+            private: Cell::new(0),
+        };
+        let fresh = run::FreshRun {
+            values: &values,
+            deadline: Instant::now() + Duration::from_secs(60),
+            launcher: &source,
+            process: match case {
+                "unknown-process" => None,
+                _ => Some(&process),
+            },
+        };
+        let error = run::execute_with_environment(
+            &backend,
+            session.receipt.clone(),
+            &session.root,
+            &selected(),
+            Instant::now() + RUN_BUDGET,
+            (case != "no-values").then_some(&fresh),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.code,
+            if case == "no-launcher" {
+                // Values the member did not start with, as for exec (HACK-2740).
+                "graph_service_exec_environment_changed"
+            } else {
+                run::OWNER_RUN_ENVIRONMENT_UNSUPPORTED
+            },
+            "{case}"
+        );
+        assert!(!error.message.contains(CANARY));
+        assert_eq!(backend.private.get(), 0, "{case}");
+        assert!(records(&session.root).is_empty(), "{case}");
+        assert_eq!(session.backend.state.borrow().effects, effects, "{case}");
+    }
+}
+
+/// The process kept at start is exactly what `launcher::attach` wraps: a
+/// materialized private config, wrapped, still matches it, so a one-off can
+/// split the merged entrypoint back into the started entrypoint and command.
+#[test]
+fn the_kept_process_matches_its_launcher_wrapped_member() {
+    let mut config = json!({"User":"1000:1000","HostConfig":{"Mounts":[]}});
+    crate::provider::graph::image_process::apply_private(
+        &mut config,
+        &json!({"Entrypoint":["docker-entrypoint.sh"],"Cmd":["node", "server.js"]}),
+    )
+    .unwrap();
+    let private = BTreeSet::from(["web".to_owned()]);
+    let kept = WrappedProcess::of_private(
+        &private,
+        &BTreeMap::from([("web".to_owned(), config.clone())]),
+    )
+    .unwrap();
+    crate::provider::graph::launcher::attach(
+        &mut config,
+        "/run/hack-env-lease-x/values.json",
+        &launcher_source(),
+    )
+    .unwrap();
+    let observed = json!({"Config":{"Entrypoint":config["Entrypoint"],"Cmd":config["Cmd"]}});
+    assert!(kept["web"].wraps(&observed));
+    assert_eq!(
+        kept["web"],
+        WrappedProcess::of(
+            &json!({"Entrypoint":["docker-entrypoint.sh"],"Cmd":["node", "server.js"]})
+        )
+        .unwrap()
+    );
+    // The member alone cannot tell another split of the same merged argv apart,
+    // which is why the owner keeps the split from its own start.
+    let merged = WrappedProcess::of(
+        &json!({"Entrypoint":["docker-entrypoint.sh", "node"],"Cmd":["server.js"]}),
+    )
+    .unwrap();
+    assert!(merged.wraps(&observed));
+    // A missing service's process refuses.
+    assert!(
+        WrappedProcess::of_private(&BTreeSet::from(["worker".to_owned()]), &BTreeMap::new())
+            .is_err()
+    );
+}

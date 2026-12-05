@@ -24,7 +24,7 @@ use gpui_kit::{
 use hack_desktop_core::{
     config::ConfigTarget,
     config_edit::{
-        Buffer, DiskCheck, Format, JsonPath, MergeBlock, OpenError, Phase, SaveError, Saved,
+        Buffer, DiskCheck, Format, JsonPath, MergeBlock, Op, OpenError, Phase, SaveError, Saved,
         Section,
         clock::short_time,
         disk,
@@ -3030,6 +3030,75 @@ fn text_link(
         .underline()
         .cursor_pointer()
         .child(label.into())
+}
+
+/// Env › Declared by writes declarations through Config's draft, like any
+/// Form edit: the ops patch the text, nothing is saved, and Config's dock
+/// then shows the change for review and Save.
+impl HackApp {
+    /// The project pane, shown or parked.
+    fn project_config(&mut self) -> &mut ConfigPane {
+        if self.config.global {
+            &mut self.parked_config
+        } else {
+            &mut self.config
+        }
+    }
+
+    /// The project's draft of `file` if Config holds one, and whether it
+    /// has unsaved edits.
+    pub(crate) fn config_draft_text(&self, file: &Path) -> Option<(String, bool)> {
+        let pane = if self.config.global {
+            &self.parked_config
+        } else {
+            &self.config
+        };
+        pane.buffers
+            .get(file)
+            .map(|buffer| (buffer.draft().to_owned(), buffer.is_dirty()))
+    }
+
+    /// Apply `ops` to the project's draft of `file`, opening the file first
+    /// if Config hasn't. Nothing is written to disk. `Err` is a calm
+    /// sentence; the draft is then unchanged.
+    pub(crate) fn patch_config_draft(&mut self, file: &Path, ops: Vec<Op>) -> Result<(), String> {
+        let pane = self.project_config();
+        if !pane.buffers.contains_key(file) {
+            let buffer = Buffer::open(file, Format::Json)
+                .map_err(|_| "Hack couldn't read hack.config.json. Nothing changed.".to_owned())?;
+            pane.buffers.insert(file.to_path_buf(), buffer);
+        }
+        let Some(buffer) = pane.buffers.get_mut(file) else {
+            return Err("Hack couldn't read hack.config.json. Nothing changed.".into());
+        };
+        if buffer.read_only() || buffer.untrusted().is_some() {
+            return Err(
+                "Hack can't change hack.config.json in this checkout. Nothing changed.".into(),
+            );
+        }
+        if buffer.syntax_error().is_some() {
+            return Err("hack.config.json has a syntax error. Fix it in Config first.".into());
+        }
+        buffer.edit_all(ops).map_err(|_| {
+            "Hack couldn't change hack.config.json this way. Nothing changed.".to_owned()
+        })?;
+        if pane.file == file {
+            pane.refresh_issues();
+        }
+        Ok(())
+    }
+}
+
+/// Other views' tests reach the pane's drafts through these.
+#[cfg(all(test, feature = "screenshots"))]
+impl ConfigPane {
+    pub(crate) fn insert_draft(&mut self, buffer: Buffer) {
+        self.buffers.insert(buffer.path().to_path_buf(), buffer);
+    }
+
+    pub(crate) fn drafts(&self) -> &HashMap<PathBuf, Buffer> {
+        &self.buffers
+    }
 }
 
 #[cfg(test)]

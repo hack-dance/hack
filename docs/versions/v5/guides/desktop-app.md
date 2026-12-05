@@ -161,8 +161,15 @@ the scope. [Overlay and scope](run-commands.md#overlay-and-scope) explains the t
   `env_ref`. Click it for every service and the path each `env_ref` sits at.
   It lists declarations only: a service also gets stored keys under their own
   name unless its config unsets them, so **not declared** does not mean the
-  service never receives the key. The list is read-only: to declare a key,
-  edit the config file.
+  service never receives the key.
+  With a native `.hack/hack.config.json` the list is a choice ("LOG_LEVEL goes
+  to"): tick the services that should take the key and **Apply**. Apply adds
+  `environment.<KEY>: { "env_ref": "<KEY>" }` to each newly ticked service and
+  removes the key's `env_ref`s from each unticked one, as an unsaved edit in
+  **Config**; save it there. The value stays in Env and never goes in the
+  file. A service that already sets that name another way (a literal, a
+  default, an unset) is left to Config. A converted project's
+  `hack.project.json` is listed read-only.
 
 Some things still need the CLI: creating an overlay
 (`hack env overlay add <name>`) and, when the key is missing, choosing another

@@ -277,6 +277,12 @@ async function acquireInputs(input: {
         readonly inputRevision: string;
         /** `native.startTimeoutSeconds` in the exact bytes compiled. */
         readonly startTimeoutSeconds: number | undefined;
+        /**
+         * The machine's routing domain exactly as this compile received it
+         * (HACK-2908), so the runtime's own review can resolve the same
+         * hostnames. Absent when routing needed no machine input.
+         */
+        readonly globalDomain: string | undefined;
         readonly assertFresh: typeof assertFresh;
         readonly resolveManagedValues: typeof resolveManagedValues;
         readonly resolveHostValues: typeof resolveHostValues;
@@ -287,6 +293,7 @@ async function acquireInputs(input: {
         startTimeoutSeconds: {
           value: nativeStartTimeoutSecondsFromInput(prepared.input),
         },
+        globalDomain: { value: prepared.routingInputs.globalDomain },
         assertFresh: { value: assertFresh },
         resolveManagedValues: { value: resolveManagedValues },
         resolveHostValues: { value: resolveHostValues },

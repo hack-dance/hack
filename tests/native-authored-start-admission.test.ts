@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   NATIVE_START_SUBSET_CODE,
+  nativeAuthoredRoute,
   nativeStartPreview,
   nativeStartRefusedSettings,
 } from "../src/lib/native-authored-start-admission.ts";
@@ -46,61 +47,164 @@ function plan(extra: Readonly<Record<string, unknown>> = {}) {
   };
 }
 
-test("only the settings the native adapter refuses whole are listed", () => {
-  expect(nativeStartRefusedSettings(plan())).toEqual([]);
-  expect(nativeStartPreview(plan())).toBeUndefined();
-  expect(nativeStartRefusedSettings(plan({ routes: ROUTES }))).toEqual([
-    "routes",
-  ]);
+/** The compiler's resolution of {@link ROUTES} for a project named `example`. */
+function resolution(extra: Readonly<Record<string, unknown>> = {}) {
+  return {
+    domain: "hack.local",
+    domain_origin: "default",
+    project_origin: "https://example.hack.local",
+    aliases: {},
+    oauth_alias: null,
+    open_preference: "auto",
+    open_preference_origin: "default",
+    open_origin: "https://example.hack.local",
+    routes: {
+      web: {
+        service: "web",
+        port: 80,
+        protocol: "http",
+        origin: "https://example.hack.local",
+        aliases: {},
+      },
+    },
+    ...extra,
+  };
+}
+
+test("the one served route shape is admitted, and every other shape is reported", () => {
+  const routed = plan({ routes: ROUTES });
+  expect(
+    nativeAuthoredRoute({ plan: routed, resolution: resolution() })
+  ).toEqual({ service: "web", hostname: "example.hack.local", port: 80 });
+  expect(nativeStartRefusedSettings(routed, resolution())).toEqual([]);
+  expect(nativeStartPreview(routed, resolution())).toBeUndefined();
+  const web = resolution().routes.web;
+  const refused: readonly [unknown, unknown][] = [
+    // A second route, another hostname, an HTTPS upstream, a job target.
+    [
+      plan({
+        routes: {
+          http: {
+            ...ROUTES.http,
+            api: { service: "web", port: 81, hostname: "api" },
+          },
+        },
+      }),
+      resolution(),
+    ],
+    [
+      plan({
+        routes: { http: { web: { ...ROUTES.http.web, hostname: "web" } } },
+      }),
+      resolution(),
+    ],
+    [
+      plan({
+        routes: { http: { web: { ...ROUTES.http.web, protocol: "https" } } },
+      }),
+      resolution({ routes: { web: { ...web, protocol: "https" } } }),
+    ],
+    [plan({ routes: ROUTES, services: {} }), resolution()],
+    // Aliases, authored or derived from oauth; a local open preference; a branch.
+    [
+      plan({ routes: { ...ROUTES, aliases: { p: { domain: "p.test" } } } }),
+      resolution(),
+    ],
+    [routed, resolution({ aliases: { p: "https://example.p.test" } })],
+    [routed, resolution({ derived_oauth_alias: "https://example.hack.gy" })],
+    [routed, resolution({ oauth_alias: "oauth" })],
+    [routed, resolution({ open_preference_origin: "checkout_local" })],
+    [routed, resolution({ branch: "b1" })],
+    // Not the project origin, not HTTPS, a port, an address, a disagreeing pair.
+    [
+      routed,
+      resolution({
+        routes: { web: { ...web, origin: "https://web.example.hack.local" } },
+      }),
+    ],
+    [
+      routed,
+      resolution({
+        project_origin: "http://example.hack.local",
+        routes: { web: { ...web, origin: "http://example.hack.local" } },
+      }),
+    ],
+    [
+      routed,
+      resolution({
+        project_origin: "https://example.hack.local:8443",
+        routes: { web: { ...web, origin: "https://example.hack.local:8443" } },
+      }),
+    ],
+    [
+      routed,
+      resolution({
+        project_origin: "https://127.0.0.1",
+        routes: { web: { ...web, origin: "https://127.0.0.1" } },
+      }),
+    ],
+    [routed, resolution({ routes: { web: { ...web, port: 81 } } })],
+    [routed, resolution({ routes: {} })],
+  ];
+  for (const [candidate, resolved] of refused) {
+    expect(
+      nativeAuthoredRoute({ plan: candidate, resolution: resolved })
+    ).toBeUndefined();
+    expect(nativeStartRefusedSettings(candidate, resolved)).toEqual(["routes"]);
+  }
+  // `open` is refused whole, with or without a route.
   expect(
     nativeStartRefusedSettings(
-      plan({ open: { prefer: "dev" }, routes: ROUTES })
+      plan({ open: { prefer: "dev" }, routes: ROUTES }),
+      resolution()
     )
   ).toEqual(["routes", "open"]);
-  // Not whole-setting refusals of the adapter: left to `hack up`.
-  expect(
-    nativeStartRefusedSettings(plan({ oauth: { enabled: true } }))
-  ).toEqual([]);
+  expect(nativeStartRefusedSettings(plan({ open: {} }))).toEqual(["open"]);
+  // Without a resolution (one explicit file) the route shape is not judged.
+  expect(nativeStartRefusedSettings(routed)).toEqual([]);
+  expect(nativeStartRefusedSettings(plan())).toEqual([]);
   for (const malformed of [null, [], "plan", { routes: null }]) {
-    expect(nativeStartRefusedSettings(malformed)).toEqual([]);
+    expect(nativeStartRefusedSettings(malformed, resolution())).toEqual([]);
   }
-  expect(nativeStartPreview(plan({ routes: ROUTES }))).toEqual({
+  expect(nativeStartPreview(routed, resolution({ branch: "b1" }))).toEqual({
     supported: false,
     code: "native_graph_subset",
     unsupported: ["routes"],
     message:
-      "This project will not start on the native engine yet: it sets routes, which the native engine does not support for a native-format project. hack up refuses it with E_NATIVE_PROJECT_UNSUPPORTED (native_graph_subset).",
+      "This project will not start on the native engine yet: its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance). hack up refuses it with E_NATIVE_PROJECT_UNSUPPORTED (native_graph_subset).",
   });
 });
 
-test("each listed setting is still refused by the native graph adapter", async () => {
+test("the adapter still refuses what is listed, and admits a route only with its permit", async () => {
   const source = await Bun.file(
     join(root, "packages/runtime-core/src/project/native.rs")
   ).text();
   expect(source).toContain(`"${NATIVE_START_SUBSET_CODE}",`);
-  // Remove a setting from the TypeScript list in the change that admits it.
-  for (const setting of nativeStartRefusedSettings(
-    plan({ routes: ROUTES, open: { prefer: "dev" } })
-  )) {
-    expect(source).toContain(`|| plan.${setting}.is_some()`);
-  }
+  // Remove a whole setting from the TypeScript list in the change that admits it.
+  expect(nativeStartRefusedSettings(plan({ open: {} }))).toEqual(["open"]);
+  expect(source).toContain("|| plan.open.is_some()");
+  // Routes are refused unless the publishing owner's route review admitted one.
+  expect(source).toContain("|| plan.routes.is_some() != route.is_some()");
 });
 
-/** The authored project of the HACK-2908 report, with or without its route. */
-function authored(routed: boolean) {
+/** A native-format project with no route, the served route shape, or an unserved one. */
+type Shape = "unrouted" | "served" | "oauth" | "open";
+function authored(shape: Shape) {
   return {
     schema_version: 1,
     name: "routed-example",
     services: {
       web: { image: IMAGE, command: { exec: ["/bin/true"] } },
     },
-    ...(routed ? { routes: ROUTES } : {}),
+    ...(shape === "unrouted" ? {} : { routes: ROUTES }),
+    ...(shape === "oauth" ? { oauth: { enabled: true } } : {}),
+    ...(shape === "open" ? { open: { prefer: "dev" } } : {}),
   };
 }
 
 async function runValidate(opts: {
   readonly backend?: string;
-  readonly routed: boolean;
+  readonly shape: Shape;
   readonly json?: boolean;
   /** Validate with --file instead of discovering the project. */
   readonly file?: boolean;
@@ -116,7 +220,7 @@ async function runValidate(opts: {
   await mkdir(join(directory, ".hack"), { recursive: true });
   await Bun.write(
     join(directory, ".hack/hack.config.json"),
-    JSON.stringify(authored(opts.routed))
+    JSON.stringify(authored(opts.shape))
   );
   const child = Bun.spawn(
     [
@@ -158,47 +262,59 @@ async function runValidate(opts: {
 }
 
 test(
-  "native engine: a routed project validates and reports that it will not start",
+  "native engine: the served route shape validates clean, and an unserved one is reported",
   async () => {
-    const json = await runValidate({ backend: "native", routed: true });
-    expect(json.stderr).toBe("");
+    const served = await runValidate({ backend: "native", shape: "served" });
+    expect(served.stderr).toBe("");
+    expect(served.exit).toBe(0);
+    const clean = JSON.parse(served.stdout);
+    expect(clean.routing_resolution.project_origin).toBe(
+      "https://routed-example.hack.local"
+    );
+    expect(clean).not.toHaveProperty("native_start");
+    const json = await runValidate({ backend: "native", shape: "oauth" });
     expect(json.exit).toBe(0);
     const value = JSON.parse(json.stdout);
     expect(value.ok).toBe(true);
     // The routing preview is unchanged: the configuration itself is valid.
-    expect(value.routing_resolution.project_origin).toBe(
-      "https://routed-example.hack.local"
+    expect(value.routing_resolution.derived_oauth_alias).toBe(
+      "https://routed-example.hack.gy"
     );
-    expect(value.native_start).toEqual(nativeStartPreview(value.plan));
+    expect(value.native_start).toEqual(
+      nativeStartPreview(value.plan, value.routing_resolution)
+    );
     expect(value.native_start.unsupported).toEqual(["routes"]);
     const text = await runValidate({
       backend: "native",
-      routed: true,
+      shape: "oauth",
       json: false,
     });
     expect(text.exit).toBe(0);
     expect(text.stdout).toContain("Native configuration is valid.");
     expect(text.stdout).toContain(
-      "This project will not start on the native engine yet: it sets routes"
+      "This project will not start on the native engine yet: its routes are not the one shape"
     );
     expect(text.stdout).toContain(
       "E_NATIVE_PROJECT_UNSUPPORTED (native_graph_subset)"
     );
   },
-  CLI_TIMEOUT_MS
+  CLI_TIMEOUT_MS * 2
 );
 
 test(
   "no start report without a refused setting or on the Compose backend",
   async () => {
-    const supported = await runValidate({ backend: "native", routed: false });
+    const supported = await runValidate({
+      backend: "native",
+      shape: "unrouted",
+    });
     expect(supported.exit).toBe(0);
     expect(JSON.parse(supported.stdout)).not.toHaveProperty("native_start");
     for (const backend of ["compose", undefined]) {
-      const json = await runValidate({ backend, routed: true });
+      const json = await runValidate({ backend, shape: "oauth" });
       expect(json.exit).toBe(0);
       expect(JSON.parse(json.stdout)).not.toHaveProperty("native_start");
-      const text = await runValidate({ backend, routed: true, json: false });
+      const text = await runValidate({ backend, shape: "oauth", json: false });
       expect(text.exit).toBe(0);
       expect(text.stdout).not.toContain("will not start");
     }
@@ -209,21 +325,26 @@ test(
 test(
   "the report follows a native engine selected only in the global configuration",
   async () => {
-    for (const file of [false, true]) {
-      const json = await runValidate({
-        routed: true,
-        globalNative: true,
-        file,
-      });
-      expect(json.exit).toBe(0);
-      expect(JSON.parse(json.stdout).native_start?.unsupported).toEqual([
-        "routes",
-      ]);
-    }
+    const discovered = await runValidate({
+      shape: "oauth",
+      globalNative: true,
+    });
+    expect(discovered.exit).toBe(0);
+    expect(JSON.parse(discovered.stdout).native_start?.unsupported).toEqual([
+      "routes",
+    ]);
+    // One explicit file has no routing resolution: only whole settings are judged.
+    const file = await runValidate({
+      shape: "open",
+      globalNative: true,
+      file: true,
+    });
+    expect(file.exit).toBe(0);
+    expect(JSON.parse(file.stdout).native_start?.unsupported).toEqual(["open"]);
     // An explicit Compose backend overrides the global selection.
     const compose = await runValidate({
       backend: "compose",
-      routed: true,
+      shape: "open",
       globalNative: true,
       file: true,
     });

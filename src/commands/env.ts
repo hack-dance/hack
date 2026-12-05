@@ -27,7 +27,11 @@ import {
   resolveRegisteredProjectOption,
 } from "../cli/project-selector.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
-import { emitCliResult, HackCliError } from "../lib/cli-result.ts";
+import {
+  ClosedCliError,
+  emitCliResult,
+  HackCliError,
+} from "../lib/cli-result.ts";
 import { updateGlobalConfig } from "../lib/config.ts";
 import { resolveGlobalConfigPath } from "../lib/config-paths.ts";
 import { parseDotEnv } from "../lib/env.ts";
@@ -103,6 +107,7 @@ import {
   finishImplicitLegacyEnvMigration,
   hasUnmigratedLegacyDotenv,
   hydrateProjectEnvLocalLayer,
+  isProjectEnvReference,
   listProjectEnvOverlays,
   listProjectEnvPlaintextEntries,
   materializeProjectEnv,
@@ -127,6 +132,7 @@ import {
   selectProjectEnvMetadata,
   selectProjectEnvValues,
   selectProjectEnvValuesForExecutionTarget,
+  setProjectEnvReference,
   setProjectEnvValue,
   unsetProjectEnvValue,
 } from "../lib/project-env-config.ts";
@@ -142,6 +148,14 @@ import {
   readProjectsRegistry,
   selectRegisteredProjectByName,
 } from "../lib/projects-registry.ts";
+import {
+  ProjectEnvSourceFailedError,
+  resolveExternalEnvReferences,
+} from "../lib/secret-source-resolution.ts";
+import {
+  SECRET_SOURCE_PROVIDERS,
+  secretSourceProviderFor,
+} from "../lib/secret-sources.ts";
 import {
   formatSecretStoreDescriptor,
   provisionEncryptedFileKey,
@@ -215,6 +229,14 @@ const optValueStdin = defineOption({
   long: "--value-stdin",
   description:
     "Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history",
+} as const);
+
+const optRef = defineOption({
+  name: "ref",
+  type: "boolean",
+  long: "--ref",
+  description:
+    "Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider",
 } as const);
 
 const optLocal = defineOption({
@@ -434,13 +456,14 @@ const setSpec = defineCommand({
   name: "set",
   summary: "Alias for env add",
   description:
-    "Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments.",
+    "Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments. With --ref, `hack env set --ref KEY=<reference>` stores a reference to a secret in an outside secret store instead of a value.",
   group: "Project",
   options: [
     optPath,
     optProject,
     optEnv,
     optSecret,
+    optRef,
     optAllowSecretArgv,
     optValueStdin,
     optLocal,
@@ -1371,16 +1394,28 @@ const handleEnvGet: CommandHandlerFor<typeof getSpec> = async ({
     serviceNames,
     scope,
     key,
+    // Only this key's reference is resolved, so an unrelated reference that
+    // cannot be supplied does not block the read.
+    resolveReference: async (entry) =>
+      (
+        await resolveExternalEnvReferences({
+          projectRoot: project.projectRoot,
+          references: [entry],
+        })
+      ).get(entry.key) ?? "",
   }).catch((error: unknown) => {
-    if (error instanceof ProjectEnvSourceUnavailableError) {
-      // This command's other failures share one fixed text. This one names
-      // only the variable and its provider, and says what to do, so it is
-      // reported as it is; stdout stays empty.
+    if (
+      error instanceof ProjectEnvSourceUnavailableError ||
+      error instanceof ProjectEnvSourceFailedError
+    ) {
+      // This command's other failures share one fixed text. These name only
+      // the variable, its provider and a fixed reason, and say what to do,
+      // so they are reported as they are; stdout stays empty.
       return error;
     }
     throw error;
   });
-  if (modern instanceof ProjectEnvSourceUnavailableError) {
+  if (modern instanceof HackCliError) {
     process.stderr.write(`${modern.code}: ${modern.message}\n`);
     return 1;
   }
@@ -2518,6 +2553,98 @@ const handleEnvAdd: CommandHandlerFor<typeof addSpec> = async ({
   return 0;
 };
 
+const ENV_SET_REF_USAGE =
+  "Usage: hack env set --ref KEY=<reference>, for example hack env set --ref API_TOKEN=op://vault/item/field";
+
+/**
+ * `hack env set --ref`: store a reference, not a value. Every refusal comes
+ * before the project is read, and none repeats the reference, which can name
+ * a vault or an item. No provider is contacted and no key is read or made.
+ */
+async function setEnvReference(input: {
+  readonly ctx: Parameters<CommandHandlerFor<typeof setSpec>>[0]["ctx"];
+  readonly key: string;
+  readonly reference: string | null;
+  readonly options: Parameters<
+    CommandHandlerFor<typeof setSpec>
+  >[0]["args"]["options"];
+}): Promise<number> {
+  const { options } = input;
+  if (
+    options.secret === true ||
+    options.valueStdin === true ||
+    options.allowSecretArgv === true
+  ) {
+    throw new CliUsageError(
+      "--ref stores a reference, not a value, so it cannot be combined with --secret, --value-stdin or --allow-secret-argv."
+    );
+  }
+  if (input.key === "" || input.reference === null || input.reference === "") {
+    throw new CliUsageError(ENV_SET_REF_USAGE);
+  }
+  const target = parseProjectEnvTarget({
+    keyOrPath: input.key,
+    scopeOverride: options.service,
+  });
+  const reference = input.reference;
+  const provider = isProjectEnvReference(reference)
+    ? secretSourceProviderFor(reference)
+    : null;
+  if (provider === null) {
+    throw new ClosedCliError(
+      `Refusing to store this reference: it must be <provider>:<reference> on one printable line, with a provider this version knows (${SECRET_SOURCE_PROVIDERS.map((known) => known.id).join(", ")}). Nothing was written.`
+    );
+  }
+  const reason = provider.validate(reference);
+  if (reason !== null) {
+    throw new ClosedCliError(
+      `Refusing to store this reference: ${reason}. Nothing was written.`
+    );
+  }
+  const envName = resolveRequestedEnvName({ envOption: options.env });
+  const project = await resolveProjectForEnv({
+    ctx: input.ctx,
+    pathOpt: options.path,
+    projectOpt: options.project,
+  });
+  await assertProjectEnvLayerPaths({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+  });
+  // Storing a reference never moves a project off the legacy env files as a
+  // side effect: that move reads the project's existing secrets and can
+  // create a project key. The owner makes it first, on purpose.
+  await assertEnvMigrationFinished(project);
+  if (
+    !(await projectEnvConfigExists({ projectDir: project.projectDir })) &&
+    (await readHackEnvContract({ projectDir: project.projectDir })).exists
+  ) {
+    throw new ClosedCliError(
+      "Refusing to store this reference: this project still uses the legacy env files, and a reference lives in the env layer files. Move the project first with `hack doctor --migrate-env-config`, then run this again. Nothing was written."
+    );
+  }
+  const result = await setProjectEnvReference({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: envName ?? null,
+    scope: target.scope,
+    key: target.key,
+    reference,
+    local: options.local === true,
+  });
+  logger.success({
+    message: [
+      result.changed
+        ? `Updated ${result.filePath}`
+        : `No changes needed in ${result.filePath}`,
+      result.local ? "worktree-local override" : "shared repo env",
+      `scope=${result.scope}`,
+      `external reference (${provider.id})`,
+    ].join(" • "),
+  });
+  return 0;
+}
+
 const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
   ctx,
   args,
@@ -2528,6 +2655,23 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
     rawValue === undefined ? rawKey : `${rawKey}=${rawValue}`
   );
   const valueFromStdin = args.options.valueStdin === true;
+  if (args.options.ref === true) {
+    // The reference is taken exactly as typed: nothing is trimmed, so a
+    // trailing space that belongs to a field name is kept and a trailing
+    // line feed is refused instead of quietly dropped.
+    const typed = args.positionals.key ?? "";
+    const equals = typed.indexOf("=");
+    const [key, reference] =
+      rawValue !== undefined || equals === -1
+        ? [typed.trim(), rawValue ?? null]
+        : [typed.slice(0, equals).trim(), typed.slice(equals + 1)];
+    return await setEnvReference({
+      ctx,
+      key,
+      reference,
+      options: args.options,
+    });
+  }
   if (valueFromStdin) {
     assertEnvValueStdinUsage({
       hasKey: keyFromSpec.length > 0,

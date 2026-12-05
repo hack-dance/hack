@@ -112,6 +112,36 @@ pub(super) fn select(
     ))
 }
 
+/// Whether the shared HTTPS owner of this home still keeps a lease file that
+/// names `run` (HACK-2908). A routed native-format run's lease is released
+/// only against this journal: the owner, and the archive of an earlier boot's
+/// owner, prove the run `removed` from it. A release that was refused is
+/// retried later, so the journal must outlive the lease; history pressure
+/// evicts another run instead. The owner's files are read without its locks:
+/// an entry that cannot be read as a lease names no run here, and a lease
+/// file that appears after this look belongs to a run that is not `removed`.
+fn https_lease_outstanding(candidate: &Candidate, run: &str) -> Result<bool, CandidateError> {
+    let leases = candidate.checkout.join("native-https/shared-owner/leases");
+    let entries = match fs::read_dir(&leases) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(state::io(error)),
+    };
+    for entry in entries {
+        let path = entry.map_err(state::io)?.path();
+        let named = fs::metadata(&path)
+            .ok()
+            .filter(|metadata| metadata.is_file() && metadata.len() <= 65_536)
+            .and_then(|_| fs::read(&path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|lease| lease["run"] == run);
+        if named {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Renames publish whole directories. An interrupted eviction can be finished
 /// without touching another receipt.
 pub(super) fn make_room(candidate: &Candidate, source: PathBuf) -> Result<(), CandidateError> {
@@ -145,7 +175,7 @@ pub(super) fn make_room(candidate: &Candidate, source: PathBuf) -> Result<(), Ca
                 .ok_or_else(refused)?;
             let (receipt, root) = journal::load_at(candidate, run, None, path.to_path_buf())?;
             persistent_data::tool::require_idle(&root)?;
-            Ok(eligible(&receipt))
+            Ok(eligible(&receipt) && !https_lease_outstanding(candidate, run)?)
         })?
         .ok_or_else(refused)?;
         fs::rename(victim, &expired).map_err(state::io)?;
@@ -158,4 +188,46 @@ pub(super) fn make_room(candidate: &Candidate, source: PathBuf) -> Result<(), Ca
     sync(&active)?;
     sync(run_root)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_run_is_kept_in_history_while_the_shared_https_owner_names_it_in_a_lease() {
+        let checkout = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-native-history-lease-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&checkout).unwrap();
+        let candidate = Candidate::discover(&checkout).unwrap();
+        let run = "a".repeat(32);
+        let other = "b".repeat(32);
+        // No shared owner yet: nothing is outstanding.
+        assert!(!https_lease_outstanding(&candidate, &run).unwrap());
+        let leases = checkout.join("native-https/shared-owner/leases");
+        fs::create_dir_all(&leases).unwrap();
+        assert!(!https_lease_outstanding(&candidate, &run).unwrap());
+        // A lease of another run, and an entry that is not a lease, name no run here.
+        fs::write(
+            leases.join("other.json"),
+            serde_json::json!({"version":1,"run":other}).to_string(),
+        )
+        .unwrap();
+        fs::write(leases.join("partial.json"), "{").unwrap();
+        assert!(!https_lease_outstanding(&candidate, &run).unwrap());
+        // The run's own lease keeps its journal; releasing it frees the journal.
+        let own = leases.join("own.json");
+        fs::write(&own, serde_json::json!({"version":1,"run":run}).to_string()).unwrap();
+        assert!(https_lease_outstanding(&candidate, &run).unwrap());
+        assert!(https_lease_outstanding(&candidate, &other).unwrap());
+        fs::remove_file(own).unwrap();
+        assert!(!https_lease_outstanding(&candidate, &run).unwrap());
+        fs::remove_dir_all(&checkout).unwrap();
+    }
 }

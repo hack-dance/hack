@@ -285,47 +285,8 @@ test("a start releases every lease an earlier owner left recorded, and stops at 
         events.push(`recover ${request.identity.run[0]}`);
         return Promise.reject(new Error("owner refused"));
       },
-      forgotten: () => Promise.resolve(false),
     })
   ).rejects.toThrow("owner refused");
   // The refused record is kept, and the later one is not attempted.
   expect(events).toEqual(["recover a"]);
-});
-
-test("a recorded lease whose run the runtime no longer keeps is given up, so the start is not refused for ever", async () => {
-  const run = "a".repeat(32);
-  const events: string[] = [];
-  const write = process.stderr.write;
-  const lines: string[] = [];
-  process.stderr.write = ((text: string) => {
-    lines.push(text);
-    return true;
-  }) as typeof process.stderr.write;
-  try {
-    await releasePendingRouteLeases({
-      runtime: { binary: "/fixture/native", home: "/fixture/home" },
-      admission: {
-        httpsLease: {
-          record: () => Promise.resolve(),
-          pending: () =>
-            Promise.resolve([
-              { run, identity: { ...identity("3".repeat(32)), run } },
-            ]),
-          clear: (cleared: string) => {
-            events.push(`clear ${cleared[0]}`);
-            return Promise.resolve();
-          },
-        },
-      },
-      recover: () => Promise.reject(new Error("owner refused")),
-      forgotten: (asked) => {
-        events.push(`forgotten? ${asked[0]}`);
-        return Promise.resolve(true);
-      },
-    });
-  } finally {
-    process.stderr.write = write;
-  }
-  expect(events).toEqual(["forgotten? a", "clear a"]);
-  expect(lines.join("")).toContain("can no longer be released");
 });

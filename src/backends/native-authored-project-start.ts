@@ -340,73 +340,28 @@ function routeSource(
   };
 }
 
-/** The line a start writes when it gives up a recorded lease whose run left no journal. */
-export const NATIVE_AUTHORED_LEASE_UNPROVABLE =
-  "An earlier run of this project left a native HTTPS lease that can no longer be released: the runtime keeps no journal of that run any more. The run itself is gone; its lease stays with the shared HTTPS owner until that owner retires (when the native runtime next restarts). Starting.";
-
-/**
- * Whether the runtime keeps no journal of this run and no owner of it is
- * published (`native_graph_unreserved`, answered before any guest access).
- * A run that held a lease was once ready, so its journal existed; only the
- * runtime's bounded history of removed runs ever drops one. Any other answer,
- * a receipt included, is not this proof.
- */
-async function runtimeForgotRun(
-  runtime: NativeRuntimeSelection,
-  run: string
-): Promise<boolean> {
-  try {
-    await invokeNativeRuntime({
-      runtime,
-      cwd: runtime.home,
-      args: ["graph", "native", "inspect", "--run-id", run, "--json"],
-      timeoutMs: 30_000,
-    });
-    return false;
-  } catch (refusal) {
-    return (
-      refusal instanceof NativeRuntimeRequestError &&
-      refusal.nativeCode === NATIVE_GRAPH_UNRESERVED
-    );
-  }
-}
-
 /**
  * HACK-2908: release every HTTPS lease an earlier owner of this project
  * instance left recorded (its release was refused, or it never finished). The
  * shared owner proves each run removed before it releases, and may archive the
  * shared owner of an earlier pool boot, as a recovery does. A lease that still
- * cannot be released refuses this start before anything of it exists.
- *
- * One refusal can never be retried successfully: the runtime's bounded
- * history has dropped the removed run's journal, the only proof a release
- * accepts. The start then says so, drops the record and continues, rather
- * than refuse for ever; the orphaned lease only keeps the shared owner alive
- * until that owner retires with its pool boot.
+ * cannot be released refuses this start before anything of it exists; its
+ * record stays, so the release is tried again. The runtime keeps the removed
+ * run's journal, the proof a release needs, for as long as the shared owner
+ * keeps the lease (`https_lease_outstanding` in the native history).
  */
 export async function releasePendingRouteLeases(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly admission: Pick<NativeAuthoredProjectAdmission, "httpsLease">;
   readonly recover: typeof recoverNativeHttpsLease;
-  /** Test seam; production asks the runtime. */
-  readonly forgotten?: (run: string) => Promise<boolean>;
 }): Promise<void> {
-  const forgotten =
-    opts.forgotten ?? ((run: string) => runtimeForgotRun(opts.runtime, run));
   for (const { run, identity } of await opts.admission.httpsLease.pending()) {
-    try {
-      await opts.recover({
-        runtime: opts.runtime,
-        identity,
-        archivePreviousBoot: true,
-        releasedIsFinal: true,
-      });
-    } catch (refusal) {
-      if (!(await forgotten(run))) {
-        throw refusal;
-      }
-      process.stderr.write(`${NATIVE_AUTHORED_LEASE_UNPROVABLE}\n`);
-    }
+    await opts.recover({
+      runtime: opts.runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    });
     await opts.admission.httpsLease.clear(run);
   }
 }

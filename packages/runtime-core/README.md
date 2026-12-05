@@ -69,10 +69,9 @@ of that project instance releases the recorded lease before it starts, and refus
 still cannot. A release the shared owner already acknowledged is final for these callers.
 A removed run stays readable as native-format after its journal moves to the bounded
 history (`graph inspect` still answers `graph_native_run`, and the bridge fence reads it
-with no endpoint); once that history expires the journal, a lease still recorded for the
-run can no longer be verified: the next start confirms the runtime keeps no journal of
-the run (`native_graph_unreserved`), says so, drops the record and starts, and the
-orphaned lease keeps the shared owner alive only until it retires with its pool boot. When the pool boot ended under the run, the release archives the earlier
+with no endpoint); the history does not evict a removed run's journal while the shared HTTPS
+owner still keeps a lease file naming that run, so a refused release can be retried
+however many other runs come and go. When the pool boot ended under the run, the release archives the earlier
 boot's shared HTTPS owner; `runtime archive-previous-boot-shared-https` proves a
 native-format run from its own journal (`removed` on the ended boot, owner unpublished,
 no resource, bridge slot or hostname publication left). The shared HTTPS

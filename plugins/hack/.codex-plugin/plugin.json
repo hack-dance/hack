@@ -11,18 +11,25 @@
   "license": "MIT",
   "keywords": ["local-development", "docker", "developer-tools", "agents"],
   "skills": "./skills/",
+  "requires_local_executor": true,
   "interface": {
     "displayName": "Hack",
     "shortDescription": "Run projects with Hack",
-    "longDescription": "Operate Hack-managed services, logs, environments, workspaces, and agent-assisted project onboarding from Codex.",
+    "longDescription": "Operate Hack-managed local development environments from desktop sessions: run services, inspect logs, manage parallel branch instances and env overlays, diagnose unhealthy projects, and onboard repositories using the local Hack CLI.",
     "developerName": "Hack Dance LLC",
     "category": "Developer Tools",
-    "capabilities": ["Local development", "Project onboarding"],
+    "capabilities": [
+      "Local development",
+      "Project onboarding",
+      "Branch instances",
+      "Environment management",
+      "Runtime diagnosis"
+    ],
     "websiteURL": "https://hack.foo",
     "defaultPrompt": [
-      "Start this Hack project and verify its services.",
-      "Set this repository up to run with Hack.",
-      "Diagnose this Hack project's local runtime."
+      "Set this repository up to run with Hack and verify its services.",
+      "Start an isolated Hack branch instance for my current branch and show its routed URLs.",
+      "Diagnose why this Hack project or service is unhealthy before changing anything."
     ],
     "brandColor": "#111111",
     "brandColorDark": "#F4F4F4",
@@ -30,5 +37,13 @@
     "composerIconDark": "./assets/logo-dark.svg",
     "logo": "./assets/logo.svg",
     "logoDark": "./assets/logo-dark.svg"
+  },
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/hack-install/SKILL.md",
+      "publication": {
+        "release_notes": "Initial skills-only Hack plugin for local desktop execution: ten skills covering CLI operations, branch instances, managed env overlays, read-first diagnosis, project config validation, native engine preview setup, onboarding, installation, remote setup, and offline feedback drafts."
+      }
+    }
   }
 }

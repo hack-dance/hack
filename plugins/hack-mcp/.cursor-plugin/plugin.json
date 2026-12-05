@@ -9,5 +9,6 @@
   "repository": "https://github.com/hack-dance/hack",
   "license": "MIT",
   "keywords": ["local-development", "developer-tools", "agents", "mcp"],
+  "logo": "assets/logo.svg",
   "mcpServers": "./.mcp.json"
 }

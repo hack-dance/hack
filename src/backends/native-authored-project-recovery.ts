@@ -51,6 +51,7 @@ import {
   parseNativeAuthoredRecoverySelection,
   parseNativeAuthoredTakeoverRemoval,
 } from "./native-authored-recovery-protocol.ts";
+import { boundedLeaseWait } from "./native-authored-route-https.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
   NativeAuthoredHookChangedError,
@@ -1670,16 +1671,23 @@ async function releaseHttpsLease(opts: {
   readonly run: string;
   readonly runtime: NativeRuntimeSelection;
   readonly recover: typeof recoverNativeHttpsLease;
+  /** The recovery's own stall budget and cancellation bound the wait. */
+  readonly remaining: () => number;
+  readonly signal?: AbortSignal;
 }): Promise<void> {
   const identity = await opts.store.httpsLease.read(opts.run);
   if (!identity) {
     return;
   }
-  await opts.recover({
-    runtime: opts.runtime,
-    identity,
-    archivePreviousBoot: true,
-    releasedIsFinal: true,
+  await boundedLeaseWait({
+    work: opts.recover({
+      runtime: opts.runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    }),
+    ms: opts.remaining(),
+    signal: opts.signal,
   });
   await opts.store.httpsLease.remove(opts.run);
 }
@@ -1951,6 +1959,8 @@ async function recoverUsing(
               run: selected.run,
               runtime,
               recover: opts.recoverHttps ?? recoverNativeHttpsLease,
+              remaining,
+              signal,
             });
             await retireAdmission(store, retirement, lease, held);
             const removed = await inspect();

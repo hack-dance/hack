@@ -60,6 +60,7 @@ import {
   withNativeAuthoredProjectAdmission,
 } from "./native-authored-project-run.ts";
 import {
+  boundedLeaseWait,
   createNativeAuthoredRouteHttps,
   type NativeAuthoredHttpsSelection,
   type NativeAuthoredRouteHttps,
@@ -398,21 +399,31 @@ export async function releasePendingRouteLeases(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly admission: Pick<NativeAuthoredProjectAdmission, "httpsLease">;
   readonly recover: typeof recoverNativeHttpsLease;
+  /** Milliseconds left of the start's own budget; throws once it is spent. */
+  readonly remaining: () => number;
+  /** The start's own stop. */
+  readonly signal?: AbortSignal;
   /** Test seam; production asks the runtime. */
   readonly forgotten?: (run: string) => Promise<boolean>;
 }): Promise<void> {
   const forgotten =
     opts.forgotten ?? ((run: string) => runtimeForgotRun(opts.runtime, run));
+  // Neither wait outlasts the start's budget or its stop; a spent budget
+  // refuses the start at this stage with every record kept.
+  const bounded = <T>(work: Promise<T>) =>
+    boundedLeaseWait({ work, ms: opts.remaining(), signal: opts.signal });
   for (const { run, identity } of await opts.admission.httpsLease.pending()) {
     try {
-      await opts.recover({
-        runtime: opts.runtime,
-        identity,
-        archivePreviousBoot: true,
-        releasedIsFinal: true,
-      });
+      await bounded(
+        opts.recover({
+          runtime: opts.runtime,
+          identity,
+          archivePreviousBoot: true,
+          releasedIsFinal: true,
+        })
+      );
     } catch (refusal) {
-      if (!(await forgotten(run))) {
+      if (opts.signal?.aborted || !(await bounded(forgotten(run)))) {
         throw refusal;
       }
       process.stderr.write(`${NATIVE_AUTHORED_LEASE_UNPROVABLE}\n`);
@@ -1392,6 +1403,8 @@ export async function serveNativeAuthoredProject(
             runtime: opts.runtime,
             admission,
             recover: opts.routeHttps?.recoverLease ?? recoverNativeHttpsLease,
+            remaining,
+            signal: graphSignal.signal,
           });
           stage = "inputs";
           // Every acquisition under the startup signal (the first, the hook

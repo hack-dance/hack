@@ -24,6 +24,42 @@ const ROUTE_ANSWER_BUDGET_MS = 30_000;
 const ROUTE_ANSWER_POLL_MS = 250;
 /** How long a stopped start waits to settle a lease request it abandoned. */
 const ABANDONED_SETTLE_MS = 10_000;
+/**
+ * How long a stop waits for the shared owner to release a lease. An ordinary
+ * release takes well under a second plus the owner's verification, which
+ * waits at most 15 s for a busy runtime.
+ */
+const RELEASE_BUDGET_MS = 60_000;
+
+/**
+ * Wait for work that talks to the shared HTTPS owner or the runtime about a
+ * lease, for at most `ms` and until `signal` aborts (HACK-2908). Those
+ * requests carry their own timers of up to two minutes and cannot be
+ * cancelled; a caller with a deadline or a stop stops waiting instead and
+ * gets the usual refusal. The work goes on; a later failure of it is ignored.
+ * Every lease wait in the native-format path goes through this.
+ */
+export async function boundedLeaseWait<T>(opts: {
+  readonly work: Promise<T>;
+  readonly ms: number;
+  readonly signal?: AbortSignal;
+}): Promise<T> {
+  const stopped = Promise.withResolvers<never>();
+  const stop = () => stopped.reject(refused());
+  stopped.promise.catch(() => undefined);
+  opts.work.catch(() => undefined);
+  const timer = setTimeout(stop, Math.max(1, opts.ms));
+  opts.signal?.addEventListener("abort", stop, { once: true });
+  if (opts.signal?.aborted) {
+    stop();
+  }
+  try {
+    return await Promise.race([opts.work, stopped.promise]);
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", stop);
+  }
+}
 
 function refused(): Error {
   return new Error(
@@ -84,6 +120,8 @@ export function createNativeAuthoredRouteHttps(opts: {
   readonly acquireLease?: typeof acquireNativeHttpsLease;
   readonly recoverLease?: typeof recoverNativeHttpsLease;
   readonly sleep?: (ms: number) => Promise<void>;
+  /** Test seam for the wait on a stalled owner after an abandoned request. */
+  readonly abandonedSettleMs?: number;
 }): NativeAuthoredRouteHttps {
   let lease: NativeHttpsLease | undefined;
   let intent: NativeHttpsLeaseIdentity | undefined;
@@ -101,9 +139,11 @@ export function createNativeAuthoredRouteHttps(opts: {
     const deadline =
       performance.now() + Math.min(opts.remaining(), ROUTE_ANSWER_BUDGET_MS);
     while (true) {
-      const response = await held
-        .verifyHostname(hostname, "/")
-        .catch(() => undefined);
+      const response = await boundedLeaseWait({
+        work: held.verifyHostname(hostname, "/").catch(() => undefined),
+        ms: Math.max(1, deadline - performance.now()),
+        signal: opts.signal,
+      });
       if (
         response &&
         response.upstreamVerified === true &&
@@ -146,31 +186,33 @@ export function createNativeAuthoredRouteHttps(opts: {
           await opts.record(identity);
         },
       });
-      // The shared owner has its own waits (up to two minutes for a request).
-      // This start's budget and its stop bound the wait here instead: the
-      // graph is already stopping, and the recorded intent lets the release
-      // settle whatever the abandoned request did.
-      const settled = acquiring.then(
-        (held) => held,
-        () => undefined
-      );
-      const stopped = Promise.withResolvers<"stopped">();
-      const stop = () => stopped.resolve("stopped");
-      const timer = setTimeout(stop, Math.max(1, opts.remaining()));
-      opts.signal?.addEventListener("abort", stop, { once: true });
-      if (opts.signal?.aborted) {
-        stop();
-      }
-      try {
-        const first = await Promise.race([acquiring, stopped.promise]);
-        if (first === "stopped") {
-          abandoned = settled;
-          throw refused();
+      // This start's budget and its stop bound the wait: the graph is already
+      // stopping, and the recorded intent lets the release settle whatever
+      // the abandoned request did.
+      let answered = false;
+      const outcome = acquiring.then(
+        (held) => {
+          answered = true;
+          return held;
+        },
+        () => {
+          answered = true;
+          return undefined;
         }
-        lease = first;
-      } finally {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener("abort", stop);
+      );
+      try {
+        lease = await boundedLeaseWait({
+          work: acquiring,
+          ms: opts.remaining(),
+          signal: opts.signal,
+        });
+      } catch (refusal) {
+        // Only a request that has not answered is abandoned; one the owner
+        // refused is final and its intent is settled as before.
+        if (!answered) {
+          abandoned = outcome;
+        }
+        throw refusal;
       }
       for (const hostname of route.hostnames) {
         await answers(lease, hostname);
@@ -193,8 +235,14 @@ export function createNativeAuthoredRouteHttps(opts: {
       if (!lease && abandoned) {
         lease = await Promise.race([abandoned, sleep(0).then(() => undefined)]);
       }
+      const recover = opts.recoverLease ?? recoverNativeHttpsLease;
       if (lease) {
-        await lease.releaseAfterCleanup();
+        // A stop does not wait on a stalled owner either: on a refusal or a
+        // spent budget only the lease record stays, for the next start.
+        await boundedLeaseWait({
+          work: lease.releaseAfterCleanup(),
+          ms: RELEASE_BUDGET_MS,
+        });
         // If the shared owner had exited, that release fell back to a
         // recovery that verifies the run but records nothing for the lease.
         // Confirm it once more as a native-format caller: after an ordinary
@@ -203,32 +251,27 @@ export function createNativeAuthoredRouteHttps(opts: {
         // keeping the run's journal for a lease nobody will settle again.
         // The lease itself is already released, so a refusal here only costs
         // that journal its place in the history; it must not fail the stop.
-        await (opts.recoverLease ?? recoverNativeHttpsLease)({
-          runtime: opts.runtime,
-          identity: lease.identity,
-          releasedIsFinal: true,
+        await boundedLeaseWait({
+          work: recover({
+            runtime: opts.runtime,
+            identity: lease.identity,
+            releasedIsFinal: true,
+          }),
+          ms: RELEASE_BUDGET_MS,
         }).catch(() => undefined);
       } else if (intent) {
-        const settling = (opts.recoverLease ?? recoverNativeHttpsLease)({
-          runtime: opts.runtime,
-          identity: intent,
-          releasedIsFinal: true,
+        // The owner that stalled an abandoned request may stall this too, so
+        // a stopped start waits for it only briefly.
+        await boundedLeaseWait({
+          work: recover({
+            runtime: opts.runtime,
+            identity: intent,
+            releasedIsFinal: true,
+          }),
+          ms: abandoned
+            ? (opts.abandonedSettleMs ?? ABANDONED_SETTLE_MS)
+            : RELEASE_BUDGET_MS,
         });
-        if (abandoned) {
-          // The owner that stalled the request may stall this too. A stopped
-          // start does not wait for it again: the record stays, and the next
-          // start in the project settles the lease before it begins.
-          settling.catch(() => undefined);
-          const first = await Promise.race([
-            settling.then(() => "settled" as const),
-            sleep(ABANDONED_SETTLE_MS).then(() => "stalled" as const),
-          ]);
-          if (first === "stalled") {
-            throw refused();
-          }
-        } else {
-          await settling;
-        }
       } else {
         return;
       }

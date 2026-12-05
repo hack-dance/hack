@@ -276,6 +276,7 @@ test("a start releases every lease an earlier owner left recorded, and stops at 
   const runtime = { binary: "/fixture/native", home: "/fixture/home" };
   await releasePendingRouteLeases({
     runtime,
+    remaining: () => 60_000,
     admission: admission(pending),
     recover: (request) => {
       // As a recovery does: the earlier boot's shared owner may be archived.
@@ -291,6 +292,7 @@ test("a start releases every lease an earlier owner left recorded, and stops at 
   await expect(
     releasePendingRouteLeases({
       runtime,
+      remaining: () => 60_000,
       admission: admission(pending),
       recover: (request) => {
         events.push(`recover ${request.identity.run[0]}`);
@@ -355,6 +357,7 @@ test("a recorded lease whose run the runtime no longer keeps is dropped, so the 
   try {
     await releasePendingRouteLeases({
       runtime: { binary: "/fixture/native", home: "/fixture/home" },
+      remaining: () => 60_000,
       admission: {
         httpsLease: {
           record: () => Promise.resolve(),
@@ -441,8 +444,9 @@ test("a stopped start does not wait on a stalled owner again to settle its aband
     },
     remaining: () => 60_000,
     signal: stop.signal,
-    // The settle budget elapses at once; the owner never answers.
+    // The settle budget is short here; the owner never answers.
     sleep: () => Promise.resolve(),
+    abandonedSettleMs: 20,
     acquireLease: async (request) => {
       await request.onIntent?.(identity(request.lease.attempt));
       return await new Promise<NativeHttpsLease>(() => undefined);
@@ -459,4 +463,41 @@ test("a stopped start does not wait on a stalled owner again to settle its aband
   await expect(acquiring).rejects.toThrow("unavailable");
   await expect(route.release()).rejects.toThrow("unavailable");
   expect(events).toEqual(["recover"]);
+});
+
+test("the start's leftover-lease sweep stops waiting when the start is stopped, and keeps the record", async () => {
+  const stop = new AbortController();
+  const events: string[] = [];
+  const sweeping = releasePendingRouteLeases({
+    runtime: { binary: "/fixture/native", home: "/fixture/home" },
+    remaining: () => 60_000,
+    signal: stop.signal,
+    admission: {
+      httpsLease: {
+        record: () => Promise.resolve(),
+        pending: () =>
+          Promise.resolve([
+            {
+              run: "a".repeat(32),
+              identity: { ...identity("3".repeat(32)), run: "a".repeat(32) },
+            },
+          ]),
+        clear: () => {
+          events.push("clear");
+          return Promise.resolve();
+        },
+      },
+    },
+    // The shared owner never answers.
+    recover: () => new Promise<void>(() => undefined),
+    forgotten: () => {
+      events.push("forgotten?");
+      return Promise.resolve(true);
+    },
+  });
+  await Promise.resolve();
+  stop.abort();
+  await expect(sweeping).rejects.toThrow("unavailable");
+  // A stopped start decides nothing about the record.
+  expect(events).toEqual([]);
 });

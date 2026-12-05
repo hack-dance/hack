@@ -47,16 +47,25 @@ const starters: Bun.Subprocess<"pipe", "pipe", "ignore">[] = [];
 const claimedHelpers: { pid: number; birth: string }[] = [];
 const roots: string[] = [];
 
+/**
+ * Cleanup can take a census or two (each up to the shared host guard) plus
+ * process exits, so it gets the same budget as a test instead of Bun's 5 s
+ * hook default. It takes this test's resources up front: a hook that overran
+ * its timeout would otherwise keep running into the next test and remove that
+ * test's scratch root, which showed up there as `claim-invalid`.
+ */
 afterEach(async () => {
-  for (const proc of [...starters.splice(0), ...foreign.splice(0)]) {
+  const ownRoots = roots.splice(0);
+  const ownProcesses = [...starters.splice(0), ...foreign.splice(0)];
+  const owned = [...claimedHelpers.splice(0)];
+  for (const proc of ownProcesses) {
     proc.kill("SIGKILL");
     await proc.exited;
   }
   // Reap every helper the library claimed, through the shared birth-verified
   // tree primitives rather than the code under test, so a failing or mutated
   // run cannot leak fixture processes onto a shared host.
-  const owned = [...claimedHelpers.splice(0)];
-  for (const root of roots) {
+  for (const root of ownRoots) {
     const text = await readFile(
       join(root, "state", "issuer-bridge.claim.json"),
       "utf8"
@@ -83,10 +92,10 @@ afterEach(async () => {
       );
     }
   }
-  for (const root of roots.splice(0)) {
+  for (const root of ownRoots) {
     await rm(root, { recursive: true, force: true });
   }
-});
+}, TIMEOUT);
 
 /**
  * The test's own process census, with the product's shared host hang guard.

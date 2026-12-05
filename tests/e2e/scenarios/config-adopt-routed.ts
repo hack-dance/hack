@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { isRecord } from "../../../src/lib/guards.ts";
 import { recordOwnedFixture } from "../docker-ownership.ts";
@@ -21,26 +21,34 @@ import {
 import { requireDockerPreconditions } from "./docker-shared.ts";
 
 /**
- * Routed conversion through the real global proxy (HACK-2853).
+ * Routed conversion of a project started by `hack up`, through the real
+ * global proxy (HACK-2853, HACK-2967).
  *
  * A Compose-format project with one Caddy route goes through the same steps
  * the desktop app's Convert action runs, on the Compose backend and with this
  * scenario's own isolated home:
  *
- * 1. `global install` starts this home's Caddy and CoreDNS, then `up`.
+ * 1. `global install` starts this home's Caddy and CoreDNS, then `up`. With
+ *    the proxy running, `hack up` passes Compose its internal override from
+ *    Hack's home (`compose-overrides/<project>/@base.yml`) between the
+ *    project's Compose file and the generated overrides. The containers must
+ *    record that file, or the scenario fails: it is what the adoption has to
+ *    accept and bind.
  * 2. `config import --dry-run --json` and `config adopt --dry-run --stop --json`
  *    report their verdicts and write nothing. The import preview refuses
- *    routes by design and must match its fixture exactly.
- * 3. Today the adoption preview refuses this project
- *    (`unsafe_changed_or_unavailable_binding`, before mapping any field), and
- *    must match that fixture exactly; the scenario stops there. When the
- *    preview is complete instead, it goes on:
- * 4. `config adopt --stop`, `up`, then an HTTPS request to the route through
- *    the proxy, with TLS verified against this home's Caddy CA, answers 200.
- * 5. `down` and `config adopt --rollback` leave the tree byte-identical to the
+ *    routes by design and must match its fixture exactly; the adoption
+ *    preview is complete.
+ * 3. `config adopt --stop`, then `up` starts the original containers again,
+ *    not replacements, and an HTTPS request to the route through the proxy,
+ *    with TLS verified against this home's Caddy CA, answers 200.
+ * 4. After `down`, the stored internal override is rewritten. `up` refuses,
+ *    says the override changed and names the file.
+ * 5. `config adopt --rollback` still leaves the tree byte-identical to the
  *    pre-adoption snapshot apart from the adoption record.
  *
- * Any other adoption preview fails, so a change in either direction is seen.
+ * `up` runs before this home's CA is exported (`global ca --print` in step 3).
+ * Once the CA file exists, `hack up` also mounts it into every service, and
+ * adoption does not accept those mounts yet.
  *
  * The scenario owns the global proxy it starts: it skips when the engine
  * already has one (a developer machine), and removes the proxy containers and
@@ -59,29 +67,33 @@ const DOCKER_TIMEOUT_MS = 60_000;
 const ROUTE_ATTEMPTS = 24;
 const ROUTE_RETRY_MS = 5000;
 const ADOPTION_RECORD = "legacy-compose-adoption-v1";
-/** Today's previews of this fixture, captured from the CLI (no paths, no
- * project name). Line numbers depend only on the fixture's shape. */
+/** Today's import preview of the routed fixture, captured from the CLI (no
+ * paths, no project name). Line numbers depend only on the fixture's shape. */
 const IMPORT_FIXTURE_PATH = join(
   import.meta.dir,
   "../../fixtures/config-adopt-routed/import-preview.json"
 );
-const ADOPT_FIXTURE_PATH = join(
-  import.meta.dir,
-  "../../fixtures/config-adopt-routed/adopt-preview.json"
-);
 const IMPORT_FIXTURE = readFixture(IMPORT_FIXTURE_PATH);
-const ADOPT_REFUSAL_FIXTURE = readFixture(ADOPT_FIXTURE_PATH);
+/** Compose's record of the `-f` files a container was created from. */
+const CONFIG_FILES_LABEL = "com.docker.compose.project.config_files";
 const ENV = {
   HACK_RUNTIME_BACKEND: "compose",
   CI: "",
   HACK_EXECUTION_MODE: "",
 } as const;
 
+type FixtureProject = {
+  readonly name: string;
+  readonly devHost: string;
+  readonly root: string;
+  readonly cli: (args: readonly string[]) => Promise<CliResult>;
+};
+
 export const configAdoptRoutedScenario: Scenario = {
   name: "config-adopt-routed",
   tier: "docker",
   summary:
-    "routed Compose project converts with config adopt, serves HTTPS through the global proxy, and rolls back byte-identical",
+    "routed Compose project started by hack up converts with config adopt, serves HTTPS through the global proxy, names a changed internal override, and rolls back byte-identical",
   run: async (ctx) => {
     // `global install` also bootstraps host DNS. On macOS that writes
     // Homebrew's dnsmasq config outside HACK_HOME; on Linux, without a
@@ -116,18 +128,13 @@ export const configAdoptRoutedScenario: Scenario = {
       LOGGING_NETWORK,
     ]);
 
-    const name = randomProjectName();
-    recordOwnedFixture({ name });
-    const devHost = `${name}.hack`;
-    const root = join(ctx.tempRoot, name);
-    const cli = async (args: readonly string[]): Promise<CliResult> =>
-      await ctx.cli({ args, cwd: root, env: ENV, timeoutMs: LONG_TIMEOUT_MS });
+    const project = fixtureProject(ctx);
 
     let failed = false;
     try {
-      await writeRoutedFixture({ root, name, devHost });
+      await writeRoutedFixture(project);
 
-      const install = await cli(["global", "install"]);
+      const install = await project.cli(["global", "install"]);
       expectExit({
         result: install,
         codes: [0],
@@ -139,119 +146,12 @@ export const configAdoptRoutedScenario: Scenario = {
         result: install,
       });
 
-      expectExit({
-        result: await cli(["up", "--detach"]),
-        codes: [0],
-        message: "hack up --detach should start the Compose-format fixture",
-      });
-
-      // Neither preview may write: the tree is compared before and after.
-      const unpreviewed = await snapshotTree(root);
-      const imported = await cli(["config", "import", "--dry-run", "--json"]);
-      const importReport = reportOf(imported);
-      ctx.log(`import preview: ${summarize(importReport)}`);
-      expectExit({
-        result: imported,
-        codes: [1],
-        message:
-          "the import preview refuses a Caddy route (adoption converts it)",
-      });
-      expect({
-        that: sameJson(importReport, IMPORT_FIXTURE),
-        message: `the import preview should match ${relative(ctx.repoRoot, IMPORT_FIXTURE_PATH)}`,
-        result: imported,
-      });
-
-      const preview = await cli([
-        "config",
-        "adopt",
-        "--dry-run",
-        "--stop",
-        "--json",
-      ]);
-      const previewReport = reportOf(preview);
-      ctx.log(`adoption preview: ${summarize(previewReport)}`);
-      expectUnchanged({
-        root,
-        before: unpreviewed,
-        after: await snapshotTree(root),
-        what: "the import and adoption previews",
-      });
-      // Today the adoption preview refuses a routed project before mapping
-      // any field: binding the running containers fails as
-      // unsafe_changed_or_unavailable_binding, with the global proxy up.
-      // That refusal is pinned; a complete preview runs the conversion.
-      if (
-        preview.exitCode === 1 &&
-        sameJson(previewReport, ADOPT_REFUSAL_FIXTURE)
-      ) {
-        ctx.log(
-          "routed adoption is refused today (unsafe_changed_or_unavailable_binding); conversion steps not run"
-        );
-        return;
-      }
-      expectExit({
-        result: preview,
-        codes: [0],
-        message: `the adoption preview should be complete, or match ${relative(ctx.repoRoot, ADOPT_FIXTURE_PATH)}`,
-      });
-      expect({
-        that: previewReport?.complete === true,
-        message: "the adoption preview should report complete: true",
-        result: preview,
-      });
-
-      const before = await snapshotTree(root);
-
-      expectExit({
-        result: await cli(["config", "adopt", "--stop", "--json"]),
-        codes: [0],
-        message: "hack config adopt --stop should convert the project",
-      });
-      expectExit({
-        result: await cli(["up", "--detach"]),
-        codes: [0],
-        message: "hack up --detach should start the converted project",
-      });
-
-      const ca = await cli(["global", "ca", "--print"]);
-      expect({
-        that: ca.exitCode === 0 && ca.stdout.includes("BEGIN CERTIFICATE"),
-        message: "hack global ca --print should export this home's Caddy CA",
-        result: ca,
-      });
-      const caFile = join(ctx.tempRoot, "caddy-local-ca.pem");
-      await writeFile(caFile, ca.stdout, { mode: 0o600 });
-      const status = await routeStatus({ ctx, devHost, caFile });
-      expect({
-        that: status === "200",
-        message: `HTTPS to https://${devHost}/ through the proxy should answer 200 with "${BODY}", got ${status}`,
-      });
-      ctx.log(`verified https://${devHost}/ through the global proxy`);
-
-      expectExit({
-        result: await cli(["down"]),
-        codes: [0],
-        message: "hack down should stop the converted project",
-      });
-      expectExit({
-        result: await cli(["config", "adopt", "--rollback", "--json"]),
-        codes: [0],
-        message: "hack config adopt --rollback should restore the originals",
-      });
-
-      expectUnchanged({
-        root,
-        before,
-        after: await snapshotTree(root),
-        what: "rollback, apart from the adoption record",
-        ignore: ADOPTION_RECORD,
-      });
+      await convertRoutedProject({ ctx, project });
     } catch (error: unknown) {
       failed = true;
       throw error;
     } finally {
-      const left = await cleanup({ ctx, root, name, loggingNetworkBefore });
+      const left = await cleanup({ ctx, project, loggingNetworkBefore });
       if (left.length > 0) {
         ctx.log(`cleanup left: ${left.join(", ")}`);
         // A body failure is the primary result; it is not replaced here.
@@ -263,6 +163,187 @@ export const configAdoptRoutedScenario: Scenario = {
     }
   },
 };
+
+function fixtureProject(ctx: ScenarioContext): FixtureProject {
+  const name = randomProjectName();
+  recordOwnedFixture({ name });
+  const root = join(ctx.tempRoot, name);
+  return {
+    name,
+    devHost: `${name}.hack`,
+    root,
+    cli: async (args) =>
+      await ctx.cli({ args, cwd: root, env: ENV, timeoutMs: LONG_TIMEOUT_MS }),
+  };
+}
+
+/**
+ * Starts the fixture with `hack up` and returns the internal override its
+ * containers record: Hack's stored file, right after the project's own.
+ */
+async function startWithInternalOverride(opts: {
+  readonly ctx: ScenarioContext;
+  readonly project: FixtureProject;
+}): Promise<string> {
+  const { ctx, project } = opts;
+  const up = await project.cli(["up", "--detach"]);
+  expectExit({
+    result: up,
+    codes: [0],
+    message: "hack up --detach should start the Compose-format fixture",
+  });
+  const labels = await docker(ctx, [
+    "container",
+    "inspect",
+    "--format",
+    `{{index .Config.Labels "${CONFIG_FILES_LABEL}"}}`,
+    ...(await fixtureContainers(ctx, project.name)),
+  ]);
+  const recorded = [
+    ...new Set(labels.stdout.split("\n").filter((line) => line.trim())),
+  ];
+  const files = recorded[0]?.split(",") ?? [];
+  const internal = files[1] ?? "";
+  expect({
+    that:
+      labels.exitCode === 0 &&
+      recorded.length === 1 &&
+      files[0] === join(project.root, ".hack/docker-compose.yml") &&
+      internal.startsWith(`${join(ctx.hackHome, "compose-overrides")}/`) &&
+      internal.endsWith("/@base.yml"),
+    message:
+      "containers started by hack up should record Hack's stored internal override right after the project's Compose file",
+    result: labels,
+  });
+  return internal;
+}
+
+/**
+ * The routed project: converts, keeps its original containers, serves HTTPS
+ * through the proxy, names its internal override once that file changed, and
+ * still rolls back.
+ */
+async function convertRoutedProject(opts: {
+  readonly ctx: ScenarioContext;
+  readonly project: FixtureProject;
+}): Promise<void> {
+  const { ctx, project } = opts;
+  const { root, devHost, cli } = project;
+  const internal = await startWithInternalOverride(opts);
+  const original = await fixtureContainers(ctx, project.name);
+
+  // Neither preview may write: the tree is compared before and after.
+  const unpreviewed = await snapshotTree(root);
+  const imported = await cli(["config", "import", "--dry-run", "--json"]);
+  const importReport = reportOf(imported);
+  ctx.log(`import preview: ${summarize(importReport)}`);
+  expectExit({
+    result: imported,
+    codes: [1],
+    message: "the import preview refuses a Caddy route (adoption converts it)",
+  });
+  expect({
+    that: sameJson(importReport, IMPORT_FIXTURE),
+    message: `the import preview should match ${relative(ctx.repoRoot, IMPORT_FIXTURE_PATH)}`,
+    result: imported,
+  });
+
+  const preview = await cli([
+    "config",
+    "adopt",
+    "--dry-run",
+    "--stop",
+    "--json",
+  ]);
+  const previewReport = reportOf(preview);
+  ctx.log(`adoption preview: ${summarize(previewReport)}`);
+  expectUnchanged({
+    root,
+    before: unpreviewed,
+    after: await snapshotTree(root),
+    what: "the import and adoption previews",
+  });
+  expectExit({
+    result: preview,
+    codes: [0],
+    message:
+      "the adoption preview of a routed project started by hack up should be complete",
+  });
+  expect({
+    that: previewReport?.complete === true,
+    message: "the adoption preview should report complete: true",
+    result: preview,
+  });
+
+  const before = await snapshotTree(root);
+
+  expectExit({
+    result: await cli(["config", "adopt", "--stop", "--json"]),
+    codes: [0],
+    message: "hack config adopt --stop should convert the project",
+  });
+  expectExit({
+    result: await cli(["up", "--detach"]),
+    codes: [0],
+    message: "hack up --detach should start the converted project",
+  });
+  expect({
+    that: sameJson(await fixtureContainers(ctx, project.name), original),
+    message:
+      "the converted project should run its original containers, not replacements",
+  });
+
+  const ca = await cli(["global", "ca", "--print"]);
+  expect({
+    that: ca.exitCode === 0 && ca.stdout.includes("BEGIN CERTIFICATE"),
+    message: "hack global ca --print should export this home's Caddy CA",
+    result: ca,
+  });
+  const caFile = join(ctx.tempRoot, "caddy-local-ca.pem");
+  await writeFile(caFile, ca.stdout, { mode: 0o600 });
+  const status = await routeStatus({ ctx, devHost, caFile });
+  expect({
+    that: status === "200",
+    message: `HTTPS to https://${devHost}/ through the proxy should answer 200 with "${BODY}", got ${status}`,
+  });
+  ctx.log(`verified https://${devHost}/ through the global proxy`);
+
+  expectExit({
+    result: await cli(["down"]),
+    codes: [0],
+    message: "hack down should stop the converted project",
+  });
+
+  // The adoption bound the stored override's bytes and identity. A later
+  // rewrite must be reported as that file having changed, not as a generic
+  // refusal, and must not block rollback, which never reads it.
+  await appendFile(internal, "\n");
+  const refused = await cli(["up", "--detach"]);
+  expect({
+    that:
+      refused.exitCode !== 0 &&
+      refused.combined.includes("compose-overrides/<project>/@base.yml") &&
+      refused.combined.includes("no longer matches") &&
+      refused.combined.includes("hack config adopt --rollback"),
+    message:
+      "hack up should refuse a changed internal override, name the file and point to rollback",
+    result: refused,
+  });
+  ctx.log("verified the changed internal override refusal");
+
+  expectExit({
+    result: await cli(["config", "adopt", "--rollback", "--json"]),
+    codes: [0],
+    message: "hack config adopt --rollback should restore the originals",
+  });
+  expectUnchanged({
+    root,
+    before,
+    after: await snapshotTree(root),
+    what: "rollback, apart from the adoption record",
+    ignore: ADOPTION_RECORD,
+  });
+}
 
 /**
  * The strict routed shape the adoption converter accepts: one route labelled
@@ -466,6 +547,28 @@ async function proxyContainers(
   return result.stdout.split(/\s+/).filter(Boolean);
 }
 
+/** Every container of one fixture's Compose project, running or not. */
+async function fixtureContainers(
+  ctx: ScenarioContext,
+  name: string
+): Promise<readonly string[]> {
+  const result = await docker(ctx, [
+    "container",
+    "ls",
+    "--all",
+    "--quiet",
+    "--no-trunc",
+    "--filter",
+    `label=com.docker.compose.project=${name}`,
+  ]);
+  expect({
+    that: result.exitCode === 0,
+    message: "docker container ls for the fixture should succeed",
+    result,
+  });
+  return result.stdout.split(/\s+/).filter(Boolean).sort();
+}
+
 /**
  * Stop the fixture, then remove what this scenario made: the fixture's
  * containers, volume and network (by its owned Compose project name), and
@@ -474,19 +577,13 @@ async function proxyContainers(
  */
 async function cleanup(opts: {
   readonly ctx: ScenarioContext;
-  readonly root: string;
-  readonly name: string;
+  readonly project: FixtureProject;
   readonly loggingNetworkBefore: boolean;
 }): Promise<readonly string[]> {
-  const { ctx } = opts;
+  const { ctx, project } = opts;
   const quiet = async (args: readonly string[]) => {
     try {
-      const result = await ctx.cli({
-        args,
-        cwd: opts.root,
-        env: ENV,
-        timeoutMs: LONG_TIMEOUT_MS,
-      });
+      const result = await project.cli(args);
       if (result.exitCode !== 0) {
         ctx.log(`cleanup: hack ${args.join(" ")} exited ${result.exitCode}`);
       }
@@ -499,23 +596,12 @@ async function cleanup(opts: {
   await quiet(["down"]);
   await quiet(["global", "down"]);
 
-  const fixtureContainers = (
-    await docker(ctx, [
-      "container",
-      "ls",
-      "--all",
-      "--quiet",
-      "--filter",
-      `label=com.docker.compose.project=${opts.name}`,
-    ])
-  ).stdout
-    .split(/\s+/)
-    .filter(Boolean);
-  if (fixtureContainers.length > 0) {
-    await docker(ctx, ["container", "rm", "--force", ...fixtureContainers]);
+  const containers = await fixtureContainers(ctx, project.name);
+  if (containers.length > 0) {
+    await docker(ctx, ["container", "rm", "--force", ...containers]);
   }
-  await docker(ctx, ["volume", "rm", `${opts.name}_data`]);
-  await docker(ctx, ["network", "rm", `${opts.name}_default`]);
+  await docker(ctx, ["volume", "rm", `${project.name}_data`]);
+  await docker(ctx, ["network", "rm", `${project.name}_default`]);
 
   const proxy = await proxyContainers(ctx);
   if (proxy.length > 0) {
@@ -531,8 +617,8 @@ async function cleanup(opts: {
     ...((await dockerOk(ctx, ["volume", "inspect", PROXY_VOLUME]))
       ? [PROXY_VOLUME]
       : []),
-    ...((await dockerOk(ctx, ["volume", "inspect", `${opts.name}_data`]))
-      ? [`${opts.name}_data`]
+    ...((await dockerOk(ctx, ["volume", "inspect", `${project.name}_data`]))
+      ? [`${project.name}_data`]
       : []),
   ];
 }

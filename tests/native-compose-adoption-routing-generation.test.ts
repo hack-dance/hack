@@ -522,6 +522,75 @@ test(
   },
   { timeoutMs: COMPOUND_TEST_BUDGET_MS }
 );
+test(
+  "v14 adopts a project started by hack up, names a changed internal override and still rolls back (HACK-2967)",
+  async () => {
+    // `hack up` writes its internal override into Hack's home and both
+    // containers record it after the project's Compose file.
+    const internal = await h.recordInternalOverride(
+      "services:\n  web:\n    extra_hosts:\n      fixture.hack: 192.0.2.80\n"
+    );
+    const { phase, attribute } = compoundPhases(
+      "retained-routing-internal-override"
+    );
+    phase("prepare-enter");
+    const { store, generation } = await prepare({
+      timeoutMs: COMPOUND_STORE_TIMEOUT_MS,
+    });
+    phase("prepare-return");
+    try {
+      const active = await publishStoppedV14(phase, store, generation);
+      await store.withLease({
+        generation: active,
+        run: (input) => {
+          expect(input.retainedRouting).toBe(true);
+          return Promise.resolve();
+        },
+      });
+      phase("saved-lease-return");
+      await fs.appendFile(internal, "\n");
+      // Adopted commands refuse and name the file, without its values or path.
+      let caught: unknown;
+      try {
+        await store.withLease({
+          generation: active,
+          run: () => Promise.resolve(),
+        });
+      } catch (error: unknown) {
+        caught = error;
+      }
+      if (!(caught instanceof LegacyComposeAdoptedGenerationError)) {
+        throw new Error("Expected the named internal override refusal");
+      }
+      expect(caught.code).toBe("E_LEGACY_ADOPTION_INTERNAL_OVERRIDE");
+      expect(caught.message).toContain(
+        "compose-overrides/<project>/@base.yml in Hack's home"
+      );
+      expect(caught.message).not.toContain(h.root);
+      expect(caught.message).not.toContain("192.0.2");
+      expect((await h.receipt()).publication?.phase).toBe("active");
+      phase("changed-override-refusal-return");
+      // Rollback's reads, its routing stop proofs included, release the file.
+      await store.rollback();
+      phase("rollback-return");
+      expect(
+        await readFile(join(h.root, ".hack/hack.config.json"), "utf8")
+      ).toBe(h.config);
+      expect(
+        await readFile(join(h.root, ".hack/docker-compose.yml"), "utf8")
+      ).toBe(h.compose);
+      expect((await h.receipt()).publication?.phase).toBe("rolled-back");
+      expectRetainedResourcesOnly();
+      phase("assertions-complete");
+    } catch (error: unknown) {
+      throw attribute(error);
+    } finally {
+      await store.close();
+      phase("store-close-return");
+    }
+  },
+  { timeoutMs: COMPOUND_TEST_BUDGET_MS }
+);
 /** Runs one harness operation while a synthetic clock jumps
  * `SLOW_OPERATION_ADVANCE_MS` ahead after the operation's first probe, so the
  * operation is slow by the product's own clock but otherwise unchanged. */

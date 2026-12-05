@@ -52,6 +52,7 @@ import {
   planLegacyComposeSourceBindAdoption,
 } from "./native-compose-adoption-plan.ts";
 import {
+  LegacyAdoptionInternalOverrideChangedError,
   readSavedLegacyComposeAdoptionProjection,
   savedLegacyComposeEnvOverrideChanged,
 } from "./native-compose-adoption-projection.ts";
@@ -226,7 +227,8 @@ type Code =
   | "E_LEGACY_ADOPTION_CANCELLED"
   | "E_LEGACY_ADOPTION_DEADLINE"
   | "E_LEGACY_ADOPTION_LITERAL_ENV"
-  | "E_LEGACY_ADOPTION_EDITED";
+  | "E_LEGACY_ADOPTION_EDITED"
+  | "E_LEGACY_ADOPTION_INTERNAL_OVERRIDE";
 /** Fixed diagnostics never retain source values, resource facts, compiler output or abort reasons. */
 export class LegacyComposeAdoptedGenerationError extends Error {
   readonly code: Code;
@@ -252,6 +254,12 @@ export class LegacyComposeAdoptedGenerationError extends Error {
         // `--finish` change adds its own way out to this sentence.
         E_LEGACY_ADOPTION_EDITED:
           "This project was converted with hack config adopt and its file changed. Run hack config adopt --rollback to go back; it keeps your edited file in Hack's adoption archive and prints its path.",
+        // Hack's internal Compose override, which `hack up` keeps in Hack's
+        // home and the saved proof binds, differs from the bound file
+        // (HACK-2967). Rollback releases it, so the sentence names rollback
+        // in both forms: plain from `active`, `--recover` from a pending one.
+        E_LEGACY_ADOPTION_INTERNAL_OVERRIDE:
+          "Legacy adoption source changed: Hack's internal Compose override for this project (compose-overrides/<project>/@base.yml in Hack's home) no longer matches the file this adoption bound, so adopted commands refuse. Rollback does not read that file: with the project's containers stopped, run 'hack config adopt --rollback', or 'hack config adopt --recover --rollback' if a switch is pending. Values omitted.",
       }[code]
     );
     this.name = "LegacyComposeAdoptedGenerationError";
@@ -412,6 +420,7 @@ function recordPublicationRefusal(
           break;
         case "E_LEGACY_ADOPTION_CHANGED":
         case "E_LEGACY_ADOPTION_EDITED":
+        case "E_LEGACY_ADOPTION_INTERNAL_OVERRIDE":
           reason = "legacy-changed";
           break;
         case "E_LEGACY_ADOPTION_UNSUPPORTED":
@@ -1179,6 +1188,22 @@ function selectedPlanner(routing: boolean, basic: boolean) {
   return planLegacyComposeAdoption;
 }
 /**
+ * The saved projection read. A changed internal override keeps its own code
+ * and sentence; every other refusal stays the projection's value-free error.
+ */
+async function readSavedProjection(
+  opts: Parameters<typeof readSavedLegacyComposeAdoptionProjection>[0]
+) {
+  try {
+    return await readSavedLegacyComposeAdoptionProjection(opts);
+  } catch (error: unknown) {
+    if (error instanceof LegacyAdoptionInternalOverrideChangedError) {
+      refuse("E_LEGACY_ADOPTION_INTERNAL_OVERRIDE");
+    }
+    throw error;
+  }
+}
+/**
  * `envOverride: "released"` is rollback's read only: rollback never reads,
  * executes, rewrites or removes the generated env override, so it neither
  * reads nor requires it; every other saved proof stays exact (HACK-1437).
@@ -1310,7 +1335,7 @@ async function readInputs(
       meta.adoption_generation_version === 14 ||
       meta.adoption_generation_version === 3 ||
       meta.adoption_generation_version === 4
-        ? await readSavedLegacyComposeAdoptionProjection(projectionOpts)
+        ? await readSavedProjection(projectionOpts)
         : undefined;
     if (!(mapped.candidate && planned.intent)) {
       refuse();
@@ -1467,7 +1492,7 @@ async function readInputs(
     );
     await recheckDirectories([held]);
     if (projection) {
-      await readSavedLegacyComposeAdoptionProjection(projectionOpts);
+      await readSavedProjection(projectionOpts);
     }
     if (selectedBranch) {
       await acquireLegacyComposeBranch({
@@ -2992,7 +3017,16 @@ async function assertPublicationRoutingStopped(
     "stopped",
     deadline,
     async (current) => {
-      const fresh = await readInputs(current, state.prepared ?? refuse());
+      // Rollback's stop proof is rollback's read: it releases the generated
+      // env override and Hack's internal override like every other rollback
+      // read, so a changed one never blocks restoring the originals.
+      const fresh = await readInputs(
+        current,
+        state.prepared ?? refuse(),
+        false,
+        "verify",
+        restored ? "released" : "bound"
+      );
       await requireStopped(current, fresh.inputs.binding);
       if (restored) {
         await requireRestoredRoutingSourceInputs(current, fresh);
@@ -3236,7 +3270,8 @@ async function mutateRetainedContainers(
       !(
         error instanceof LegacyComposeAdoptedGenerationError &&
         (error.code === "E_LEGACY_ADOPTION_CHANGED" ||
-          error.code === "E_LEGACY_ADOPTION_EDITED")
+          error.code === "E_LEGACY_ADOPTION_EDITED" ||
+          error.code === "E_LEGACY_ADOPTION_INTERNAL_OVERRIDE")
       )
     ) {
       refuseMutationDeadline();

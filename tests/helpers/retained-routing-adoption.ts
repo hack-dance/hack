@@ -9,10 +9,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { DEFAULT_COMPOSE_STARTUP_TIMEOUT_MS } from "../../src/lib/compose-startup-budget.ts";
 import { isRecord } from "../../src/lib/guards.ts";
 import { openLegacyComposeAdoptedGenerationStore } from "../../src/lib/native-compose-adoption-generation.ts";
+import { legacyAdoptionInternalOverridePath } from "../../src/lib/native-compose-adoption-projection.ts";
 import { parseLegacyComposeAdoptionReceipt } from "../../src/lib/native-compose-adoption-receipt.ts";
 import { runLegacyComposeRetainedRoutingOperation } from "../../src/lib/native-compose-adoption-routing-execution.ts";
 import * as engine from "../../src/lib/native-compose-engine-identity.ts";
@@ -22,6 +23,7 @@ import type { NativeRoutingResolution } from "../../src/lib/native-routing-plan-
 import * as shell from "../../src/lib/shell.ts";
 import { restoreEnv } from "./env.ts";
 import { optionalFixtureNode } from "./optional-fixture-node.ts";
+import { mkdirOwnedFixture, writeOwnedFixture } from "./owned-fixture.ts";
 import { installStaticFixtureNode } from "./static-fixture-node.ts";
 
 let fixtureNode: Promise<string | null> | undefined;
@@ -269,6 +271,8 @@ exec "\${0%/*}/compiler-implementation" "$@"
     engine: "synthetic-retained-routing",
     sqlRow: ROUTING_CANARY,
   };
+  /** The Compose files both containers record, in Compose's label form. */
+  let configFiles = join(root, ".hack/docker-compose.yml");
   const commands: string[][] = [],
     effects: string[][] = [];
   const hooks: {
@@ -526,7 +530,7 @@ exec "\${0%/*}/compiler-implementation" "$@"
             oneoff: "False",
             running: model.running,
             workingDir: join(root, ".hack"),
-            configFiles: join(root, ".hack/docker-compose.yml"),
+            configFiles,
             mounts:
               name === "db"
                 ? [
@@ -650,6 +654,18 @@ exec "\${0%/*}/compiler-implementation" "$@"
         project: identity(value.checkout.project),
         git: identity(value.checkout.git),
       });
+    },
+    /**
+     * Makes both containers record `hack up`'s file list: the project's
+     * Compose file, then Hack's internal override in this fixture's home
+     * (HACK-2967). Call before preparation. Returns the override's path.
+     */
+    recordInternalOverride: async (text: string) => {
+      const path = legacyAdoptionInternalOverridePath(root);
+      await mkdirOwnedFixture(dirname(path), true);
+      await writeOwnedFixture(path, text);
+      configFiles = [join(root, ".hack/docker-compose.yml"), path].join(",");
+      return path;
     },
     /** The store's proof deadline. Deadline-refusal controls keep the 15 s default;
      * a compound lifecycle test may ask for the 60 s product cap so suite load cannot

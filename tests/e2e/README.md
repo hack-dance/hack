@@ -591,23 +591,31 @@ when an earlier assertion fails but owned teardown succeeds.
 ## Routed conversion through the global proxy
 
 `config-adopt-routed` is a `docker-e2e` scenario for the conversion the desktop
-app's Convert action runs on a routed Compose-format project. With the Compose
-backend and the scenario's own `HACK_HOME`, it runs `global install`, `up`, the
-import preview (which refuses a Caddy route by design, exit 1) and the adoption
-preview with `--stop`. Both previews must leave the tree unchanged, and the
-import preview must match `tests/fixtures/config-adopt-routed/import-preview.json`.
+app's Convert action runs on a routed Compose-format project that `hack up`
+started (HACK-2967). With the Compose backend and the scenario's own
+`HACK_HOME`, it runs `global install` and `up`, then checks that both
+containers record the project's Compose file followed by Hack's internal
+override, `compose-overrides/<project>-<digest>/@base.yml` in that home. The
+import preview refuses a Caddy route by design (exit 1) and must match
+`tests/fixtures/config-adopt-routed/import-preview.json`; the adoption preview
+with `--stop` must be complete (exit 0). Both previews must leave the tree
+unchanged.
 
-Today the adoption preview refuses this routed project with
-`unsafe_changed_or_unavailable_binding` before mapping any field, even with the
-home's proxy running; it must match `adopt-preview.json` in the same folder, and
-the scenario stops there. If the preview is complete instead, the scenario
-converts with `config adopt --stop`, runs `up`, and requests the route over
-HTTPS through the published proxy port with `curl --resolve`, verifying TLS
-against the CA from `global ca --print`. After `down` and
-`config adopt --rollback`, every file outside `.git` must be byte-identical to
-the pre-adoption snapshot apart from the adoption record. Any other adoption
-preview fails, so a change in either direction shows up; refresh the fixtures
-when the CLI's answer changes on purpose.
+The scenario then converts with `config adopt --stop`, runs `up`, checks that
+the original containers were kept, and requests the route over HTTPS through
+the published proxy port with `curl --resolve`, verifying TLS against the CA
+from `global ca --print`. After `down` it appends one byte to the internal
+override: the next `up` must refuse, name
+`compose-overrides/<project>/@base.yml` and point to
+`hack config adopt --rollback`. That rollback must then succeed with the file
+still changed, and every file outside `.git` must be byte-identical to the
+pre-adoption snapshot apart from the adoption record.
+
+`up` runs before `global ca --print` on purpose. Once the local CA has been
+exported to Hack's home, `hack up` also mounts it into each service through the
+internal override, and adoption still refuses containers with those extra
+mounts. The scenario does not cover that shape, a storage-only project (which
+gets no internal override unless the CA is exported) or a second Hack home.
 
 It runs on Linux only: `global install` also bootstraps host DNS, which on
 macOS writes Homebrew's dnsmasq config outside `HACK_HOME`, while on Linux

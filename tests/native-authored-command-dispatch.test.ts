@@ -206,8 +206,9 @@ test("authored logs refuses --since with --no-follow by name before input or run
 });
 
 test.each([
-  { args: ["restart", "--json"] },
-  { args: ["restart", "web"] },
+  // HACK-2927: macOS runs `restart --json` as a detached restart; elsewhere
+  // the platform still refuses it.
+  ...(process.platform === "darwin" ? [] : [{ args: ["restart", "--json"] }]),
   { args: ["run", "web"] },
   { args: ["run", "--profile", "dev", "web", "--", "true"] },
   { args: ["run", "--env", "base", "web", "--", "true"] },
@@ -221,6 +222,25 @@ test.each([
   expect(value.stdout + value.stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
   expect(value.stdout + value.stderr).toContain(
     "whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS"
+  );
+  expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
+    false
+  );
+  expect(await readdir(join(selected.root, ".hack"))).toEqual([
+    "hack.project.json",
+  ]);
+});
+
+test("source CLI native restart <service> names the unsupported targeted restart before compiler or runtime work (HACK-2927)", async () => {
+  const selected = await fixture();
+  const value = await invoke({
+    selected,
+    args: ["restart", "web"],
+    backend: "native",
+  });
+  expect(value.code).toBe(1);
+  expect(value.stdout + value.stderr).toContain(
+    "E_NATIVE_PROJECT_UNSUPPORTED: hack restart <service> restarts one service, which a native-format project does not support yet. Run hack restart to restart the whole project."
   );
   expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
     false

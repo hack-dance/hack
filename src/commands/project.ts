@@ -5827,18 +5827,19 @@ export function initNextSteps(opts: {
   readonly autoCommand: string;
   readonly routing: string;
 } {
+  const command = opts.command ?? currentLauncherCommand;
   if (opts.backend === "native") {
-    const up = "HACK_NATIVE_SHARED_SOURCE=1 hack up";
+    const up = `HACK_NATIVE_SHARED_SOURCE=1 ${command(["up"])}`;
+    const open = command(["open"]);
     return {
       commands: [
         `${up}   (foreground; keep it running)`,
-        "hack open   (from another terminal)",
+        `${open}   (from another terminal)`,
       ],
-      autoCommand: `${up} (foreground; keep it running), then hack open from another terminal`,
-      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with hack doctor --browser-url https://${opts.devHost}.`,
+      autoCommand: `${up} (foreground; keep it running), then ${open} from another terminal`,
+      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with ${command(["doctor"])} --browser-url https://${opts.devHost}.`,
     };
   }
-  const command = opts.command ?? currentLauncherCommand;
   return {
     commands: [command(["up"]), command(["open"])],
     autoCommand: `${command(["up", "--detach"])} && ${command(["open"])}`,

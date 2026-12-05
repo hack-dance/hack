@@ -1251,6 +1251,27 @@ export async function nativeAuthoredSelectedRun(
   });
 }
 /**
+ * Read-only: whether this project instance still has a recorded shared HTTPS
+ * lease (HACK-2959): a lease whose release an earlier owner could not
+ * confirm. Nothing is created or locked; a missing directory means none.
+ */
+export async function nativeAuthoredLeaseRecordsPending(
+  opts: NativeAuthoredProjectRunScope
+): Promise<boolean> {
+  const key = digest(JSON.stringify(opts.branch));
+  try {
+    return (
+      await readdir(join(opts.projectDir, ".internal", "native-authored-runs"))
+    ).some((name) => HTTPS_LEASE_FILE.exec(name)?.[1] === key);
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/**
  * Read-only selection for explicit `down --recover` (HACK-1312): true only when
  * this scope retains nothing a recovery owner could act on. That means no saved
  * Ready mapping, startup intent, unfinished frontend recovery intent, live-stop or hook

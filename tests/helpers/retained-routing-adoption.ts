@@ -268,6 +268,10 @@ exec "\${0%/*}/compiler-implementation" "$@"
     proxyAccess: true,
     volumeBirth: CREATED,
     webBirth: CREATED,
+    /** The shared proxy's and ingress network's identity facts. */
+    proxyBirth: CREATED,
+    ingressBirth: CREATED,
+    proxyIp: "172.28.0.2",
     engine: "synthetic-retained-routing",
     sqlRow: ROUTING_CANARY,
   };
@@ -415,9 +419,15 @@ exec "\${0%/*}/compiler-implementation" "$@"
       }
     } else if (kind === "network" && action === "inspect") {
       if (id === "hack-dev") {
-        result = json({ id: ROUTING_IDS.ingress, name: "hack-dev" });
+        result = json({
+          id: ROUTING_IDS.ingress,
+          name: "hack-dev",
+          ...(format.includes('"created"')
+            ? { created: model.ingressBirth }
+            : {}),
+        });
       } else if (id === ROUTING_IDS.ingress && format.includes("created")) {
-        result = json({ id, created: CREATED });
+        result = json({ id, created: model.ingressBirth });
       } else if (id === ROUTING_IDS.network) {
         result = json({
           id,
@@ -466,16 +476,20 @@ exec "\${0%/*}/compiler-implementation" "$@"
           )
           .join("\n");
       } else if (id === ROUTING_IDS.proxy) {
-        result = format.includes('"created"')
-          ? json({ id, created: CREATED })
-          : json({
+        const birth = format.includes('"created"')
+          ? { created: model.proxyBirth }
+          : {};
+        result = format.includes('"project"')
+          ? json({
               id,
               project: "hack-dev-proxy",
               service: "caddy",
               running: true,
               network: ROUTING_IDS.ingress,
-              ip: "172.28.0.2",
-            });
+              ip: model.proxyIp,
+              ...birth,
+            })
+          : json({ id, ...birth });
       } else {
         const name = service(id);
         if (format.includes('"sites"')) {

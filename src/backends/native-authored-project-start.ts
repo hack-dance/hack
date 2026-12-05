@@ -90,6 +90,7 @@ import {
   NATIVE_GRAPH_UNRESERVED,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
+  nativeCodesReportRuntimeNotRunning,
 } from "./native-runtime-client.ts";
 import { refuseStoppedNativeRuntime } from "./native-runtime-preflight.ts";
 
@@ -414,32 +415,44 @@ export class NativeAuthoredEndedAfterReadyError extends NativeAuthoredProjectSta
 
 /**
  * How a start that ended after its project was reported ready is reported
- * (HACK-2978), or undefined for the ordinary startup report. `ready` means the
- * caller was told the project is ready, not only that the ready record exists:
- * until then a detached launcher still waits for a startup failure. Only an
- * outcome this report can describe is taken: the run is confirmed removed, or
- * it is retained. A canceled start keeps its flag, so the command line still
- * prints its canceled note when it has one.
+ * (HACK-2978), or undefined to keep `report`, the ordinary report of the
+ * failure. `ready` means the caller was told the project is ready, not only
+ * that the ready record exists: until then a detached launcher still waits for
+ * a startup failure. The one line replaces only the generic report: stage
+ * `runtime`, an outcome the line can describe (the run is confirmed removed,
+ * or it is retained) and nothing more specific to say. A failure in a hook
+ * stage keeps its stage, so the report still names the hook phase that failed;
+ * a `down.before` or `down.after` hook runs after ready by definition. A
+ * report that carries a compiler code, an environment name, configuration
+ * findings or subset reasons keeps them, and a stopped runtime keeps the
+ * command line's own report. A canceled start keeps its flag, so the command
+ * line still prints its canceled note when it has one.
  */
 export function nativeAuthoredEndedAfterReadyReport(opts: {
   /** The caller was told the project is ready. */
   readonly ready: boolean;
-  readonly outcome: Outcome;
-  readonly canceled: boolean;
-  readonly nativeCode?: string;
-  readonly nativeCauseCode?: string;
+  /** The ordinary report of the failure. */
+  readonly report: NativeAuthoredProjectStartError;
 }): NativeAuthoredEndedAfterReadyError | undefined {
+  const { report } = opts;
+  const { outcome } = report;
   if (
     !opts.ready ||
-    (opts.outcome !== "removed" && opts.outcome !== "retained")
+    report.stage !== "runtime" ||
+    (outcome !== "removed" && outcome !== "retained") ||
+    report.compilerCode !== undefined ||
+    report.environmentName !== undefined ||
+    report.nativeConfigurationRefusals !== undefined ||
+    report.subsetRefusals !== undefined ||
+    nativeCodesReportRuntimeNotRunning(report)
   ) {
     return;
   }
   return new NativeAuthoredEndedAfterReadyError({
-    outcome: opts.outcome,
-    canceled: opts.canceled,
-    nativeCode: opts.nativeCode,
-    nativeCauseCode: opts.nativeCauseCode,
+    outcome,
+    canceled: report.canceled,
+    nativeCode: report.nativeCode,
+    nativeCauseCode: report.nativeCauseCode,
   });
 }
 
@@ -1440,17 +1453,7 @@ async function failedAdmission(opts: {
   if (httpsOwnerEnded) {
     return httpsOwnerEnded;
   }
-  const endedAfterReady = nativeAuthoredEndedAfterReadyReport({
-    ready: opts.readyReported,
-    outcome,
-    canceled: opts.options.signal?.aborted === true,
-    nativeCode,
-    nativeCauseCode,
-  });
-  if (endedAfterReady) {
-    return endedAfterReady;
-  }
-  return new NativeAuthoredProjectStartError({
+  const report = new NativeAuthoredProjectStartError({
     outcome,
     canceled: opts.options.signal?.aborted === true,
     nativeCode,
@@ -1470,6 +1473,12 @@ async function failedAdmission(opts: {
           }))
         : undefined,
   });
+  return (
+    nativeAuthoredEndedAfterReadyReport({
+      ready: opts.readyReported,
+      report,
+    }) ?? report
+  );
 }
 
 async function stopUnstartedHostProcesses(opts: {
@@ -1962,18 +1971,14 @@ export async function serveNativeAuthoredProject(
     if (error instanceof NativeAuthoredProjectStartError) {
       throw error;
     }
-    const canceled = opts.signal?.aborted === true;
+    const report = new NativeAuthoredProjectStartError({
+      outcome: "retained",
+      canceled: opts.signal?.aborted === true,
+      stage,
+    });
     throw (
-      nativeAuthoredEndedAfterReadyReport({
-        ready: readyReported,
-        outcome: "retained",
-        canceled,
-      }) ??
-      new NativeAuthoredProjectStartError({
-        outcome: "retained",
-        canceled,
-        stage,
-      })
+      nativeAuthoredEndedAfterReadyReport({ ready: readyReported, report }) ??
+      report
     );
   } finally {
     clearTimeout(timer);

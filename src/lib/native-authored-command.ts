@@ -430,16 +430,18 @@ function startupRefusal(error: unknown): number {
       // only leaves it, so restart keeps its own unconfirmed-start report.
       nativeDetachedUpPrestart(false);
     }
-    // After a canceled note: a Ctrl-C that stopped a ready run keeps its 130.
-    const endedAfterReady = nativeAuthoredEndedAfterReadyExit(error);
-    if (endedAfterReady !== undefined) {
-      return endedAfterReady;
-    }
     if (nativeCodesReportRuntimeNotRunning(error)) {
       throw stoppedRuntimeStartup(error);
     }
     if (error.nativeCode === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
       throw new NativeAuthoredAttemptLimitError();
+    }
+    // Last, in place of the generic refusal only: a canceled note (a Ctrl-C
+    // that stopped a ready run keeps its 130) and every more specific report
+    // above come first.
+    const endedAfterReady = nativeAuthoredEndedAfterReadyExit(error);
+    if (endedAfterReady !== undefined) {
+      return endedAfterReady;
     }
     throw nativeAuthoredStartRefusal(error);
   }

@@ -1114,14 +1114,18 @@ async function assertRetainedRouteState(
   ) => Promise<Awaited<ReturnType<typeof readInputs>>>,
   entryObserved = false,
   refusalStage?: LegacyComposePublicationRefusal["stage"]
-): Promise<void> {
+): Promise<Awaited<ReturnType<typeof readInputs>>> {
   const binding = loaded.inputs.binding;
   if (binding.binding_version !== 14 || retainedRouteObservations.has(ctx)) {
     refuse();
   }
-  // The caller just completed this full resource proof. Only read-only admission
-  // or an uncommitted receipt staging write may intervene. Scoped observations
-  // recheck source/receipt authority; exit still performs a full fresh binding.
+  // The caller just completed this full resource proof. Only read-only admission,
+  // an uncommitted receipt staging write, or Hack's own private receipt commit
+  // and route claim release (rollback, which hands over the previous proof's
+  // exit observation) may intervene: none of them changes a Docker fact, the
+  // saved manifest or the runtime configuration, which is all an observation
+  // carries. Scoped observations recheck source/receipt/claim authority from
+  // disk; exit still performs a full fresh binding.
   const first = entryObserved ? loaded : await assertOwner(ctx);
   if (
     first.manifest.id !== loaded.manifest.id ||
@@ -1182,7 +1186,9 @@ async function assertRetainedRouteState(
   }
   // The original context performs a complete fresh binding/runtime proof again,
   // including foreign resources, final volumes and inventories, before success.
-  await assertOwner(ctx);
+  // It is this proof's last read, directly before the caller's commit or
+  // release, and the observation a directly following proof may enter with.
+  return await assertOwner(ctx);
 }
 function selectedMapper(routing: boolean, basic: boolean) {
   if (routing) {
@@ -1569,6 +1575,8 @@ async function save(
   const publication = opts?.publication === true;
   let stage: LegacyComposePublicationRefusal["stage"] =
     "publication-save-active-context";
+  // The staged write this save created, until its rename commits it.
+  let uncommitted: string | undefined;
   try {
     await ctx.check();
     stage = "publication-save-active-previous";
@@ -1584,6 +1592,7 @@ async function save(
     const temporary = join(ctx.stateRoot, `${token()}.receipt`);
     stage = "publication-save-active-staging";
     await writeExclusive(temporary, JSON.stringify(value));
+    uncommitted = temporary;
     const staged = await readPrivate(temporary, STATE_LIMIT);
     stage = "publication-save-active-staged-context";
     await ctx.check();
@@ -1611,6 +1620,7 @@ async function save(
     }
     stage = "publication-save-active-rename";
     await rename(temporary, ctx.receiptPath);
+    uncommitted = undefined;
     stage = "publication-save-active-sync";
     await ctx.directories.at(-2)?.file.sync();
     stage = "publication-save-active-published";
@@ -1628,6 +1638,12 @@ async function save(
     ctx.receiptSnapshots.set(result, published);
     return result;
   } catch (error: unknown) {
+    if (uncommitted !== undefined) {
+      // A refused save commits nothing and leaves nothing staged: `beforeCommit`
+      // is the only proof some callers run before this write. The refusal
+      // itself is what the caller sees, whether or not the discard succeeds.
+      await unlink(uncommitted).catch(() => undefined);
+    }
     if (publication) {
       recordPublicationRefusal(error, stage);
     }
@@ -2781,8 +2797,8 @@ async function completePublication(
       stage = "publication-save-active";
       let beforeCommit: (() => Promise<void>) | undefined;
       if (loaded.inputs.retainedRouting) {
-        beforeCommit = () =>
-          assertPublicationRoutingStopped(
+        beforeCommit = async () => {
+          await assertPublicationRoutingStopped(
             transaction,
             finalInputs,
             current,
@@ -2791,6 +2807,7 @@ async function completePublication(
             true,
             "publication-save-active-routing"
           );
+        };
       } else if (loaded.manifest.adoption_generation_version === 8) {
         beforeCommit = async () => {
           await readInputs(transaction, publication.generation);
@@ -2906,29 +2923,34 @@ async function completeRollback(
     );
     await requireStopped(transaction, loaded.inputs.binding);
     await recheckDirectories([held]);
-    if (loaded.inputs.retainedRouting) {
-      await assertPublicationRoutingStopped(
+    // Rollback's complete stop proof. Each run ends with a full fresh owner
+    // proof, and that exit is the last read before the commit or release it
+    // guards. Between two runs Hack only commits its private receipt or
+    // releases its own route claims, so a later run enters with the earlier
+    // exit observation instead of repeating the same full proof at once.
+    let observed: Awaited<ReturnType<typeof readInputs>> | undefined;
+    const proveStoppedAndRestored = async () => {
+      observed = await assertPublicationRoutingStopped(
         transaction,
-        loaded,
+        observed ?? loaded,
         current,
         routingDeadline,
-        true
+        true,
+        observed !== undefined
       );
-      if (current.routingHandoff !== "releasing") {
+    };
+    if (loaded.inputs.retainedRouting) {
+      if (current.routingHandoff === "releasing") {
+        // A retried handoff: no "releasing" save follows to carry the proof.
+        await proveStoppedAndRestored();
+      } else {
+        // The save runs the proof after staging and commits only if it holds;
+        // a refusal discards the staged write. No separate proof precedes it.
         current = await save(
           transaction,
           { ...current, routingHandoff: "releasing" },
           current,
-          {
-            beforeCommit: () =>
-              assertPublicationRoutingStopped(
-                transaction,
-                loaded,
-                current,
-                routingDeadline,
-                true
-              ),
-          }
+          { beforeCommit: proveStoppedAndRestored }
         );
       }
       const routingGeneration = publication.generation.id;
@@ -2946,13 +2968,7 @@ async function completeRollback(
               claim,
               handoff: true,
             });
-            await assertPublicationRoutingStopped(
-              transaction,
-              loaded,
-              current,
-              routingDeadline,
-              true
-            );
+            await proveStoppedAndRestored();
           },
         });
       } finally {
@@ -2978,16 +2994,7 @@ async function completeRollback(
       },
       current,
       loaded.inputs.retainedRouting
-        ? {
-            beforeCommit: () =>
-              assertPublicationRoutingStopped(
-                transaction,
-                loaded,
-                current,
-                routingDeadline,
-                true
-              ),
-          }
+        ? { beforeCommit: proveStoppedAndRestored }
         : undefined
     );
     return archivedEdit;
@@ -2997,7 +3004,8 @@ async function completeRollback(
 }
 
 /** Retained originals remain present. This proves their stopped state and no
- * proxy route; the native ABSENT-only release boundary remains unchanged. */
+ * proxy route; the native ABSENT-only release boundary remains unchanged.
+ * Returns the complete fresh observation the proof ended with. */
 async function assertPublicationRoutingStopped(
   ctx: Context,
   loaded: Awaited<ReturnType<typeof readInputs>>,
@@ -3006,9 +3014,9 @@ async function assertPublicationRoutingStopped(
   restored = false,
   entryObserved = false,
   refusalStage?: LegacyComposePublicationRefusal["stage"]
-): Promise<void> {
+): Promise<Awaited<ReturnType<typeof readInputs>>> {
   if (!loaded.inputs.retainedRouting) {
-    return;
+    return loaded;
   }
   if (
     state.pendingOperation !== null ||
@@ -3016,7 +3024,7 @@ async function assertPublicationRoutingStopped(
   ) {
     refuse("E_LEGACY_ADOPTION_BUSY");
   }
-  await assertRetainedRouteState(
+  return await assertRetainedRouteState(
     ctx,
     loaded,
     "stopped",

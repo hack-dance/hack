@@ -192,17 +192,17 @@ async function resolveAuthoredServiceValues(opts: {
 }
 
 /**
- * `hack exec` on a ready authored run whose env selection is not recorded
- * (HACK-2944 review). Startup records the run's public env and profile
- * selectors after readiness, and that write is advisory; without it the exec
- * cannot resolve the values the service started with, so it refuses before
- * sending anything rather than run without them. Value-free.
+ * `hack exec` or `hack run` on a ready authored run whose env selection is not
+ * recorded (HACK-2944 review, HACK-2948). Startup records the run's public env
+ * and profile selectors after readiness, and that write is advisory; without
+ * it the command cannot resolve the values the service started with, so it
+ * refuses before sending anything rather than run without them. Value-free.
  */
 export class NativeAuthoredExecSelectionUnknownError extends Error {
-  constructor() {
+  constructor(command: "hack exec" | "hack run" = "hack exec") {
     super(
       [
-        "hack exec cannot resolve the service's env values: the env selection this run started with is not recorded; nothing ran.",
+        `${command} cannot resolve the service's env values: the env selection this run started with is not recorded; nothing ran.`,
         "If the project has just started, retry in a moment. Otherwise run hack restart, then retry.",
       ].join("\n")
     );
@@ -225,7 +225,8 @@ async function hasEnvLayers(projectDir: string): Promise<boolean> {
 }
 
 /**
- * One authored service's managed values for `hack exec` (HACK-2944), resolved
+ * One authored service's managed values for `hack exec` (HACK-2944) or a
+ * one-off `hack run` (HACK-2948, `command`), resolved
  * with the env and profile selectors its ready run started with (from the
  * run's value-free record) and named exactly as startup delivers them.
  * Undefined when the service has no managed values, when no ready run exists
@@ -241,6 +242,8 @@ export async function resolveNativeAuthoredExecEnvironment(opts: {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly service: string;
   readonly signal?: AbortSignal;
+  /** The command named in a refusal; `hack exec` by default. */
+  readonly command?: "hack exec" | "hack run";
   readonly currentReview?: typeof currentAuthoredReview;
   readonly resolveValues?: typeof resolveAuthoredServiceValues;
 }): Promise<
@@ -264,7 +267,7 @@ export async function resolveNativeAuthoredExecEnvironment(opts: {
   }
   if (entry?.run !== current.run) {
     if (await hasEnvLayers(opts.scope.projectDir)) {
-      throw new NativeAuthoredExecSelectionUnknownError();
+      throw new NativeAuthoredExecSelectionUnknownError(opts.command);
     }
     return;
   }

@@ -689,6 +689,33 @@ async function nativeHttpsSetting(
   };
 }
 
+/**
+ * The native HTTPS frontend this machine selected for a project: the
+ * environment, then the machine settings file, then the setup Caddy. The same
+ * order `up` uses for a Compose-format project, without the startup-only
+ * settings. Undefined when none is selected.
+ */
+export async function resolveNativeHttpsSelection(opts: {
+  readonly env: Environment;
+  readonly projectName: string;
+  readonly projectRoot: string;
+}): Promise<NativeHttpsSelection | undefined> {
+  const machine = await readMachineSettings({
+    ...opts,
+    uid: typeof process.getuid === "function" ? process.getuid() : undefined,
+  });
+  if (machine && !(isRecord(machine.value) && machine.value.version === 1)) {
+    throw machineRefused("require version 1");
+  }
+  const https =
+    machine && isRecord(machine.value) ? machine.value.https : undefined;
+  const selected = await nativeHttpsSetting(
+    opts.env,
+    https === undefined ? undefined : machineHttps(https)
+  );
+  return selected.value;
+}
+
 /** Resolve the HTTPS display port without consulting startup-only settings. */
 export async function resolveNativeStatusHttpsPort(opts: {
   readonly env: Environment;

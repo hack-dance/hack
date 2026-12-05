@@ -9,13 +9,17 @@ export const NATIVE_START_SUBSET_CODE = "native_graph_subset";
 
 /**
  * Top-level settings of a compiled plan that the native graph adapter refuses
- * for a native-format project (HACK-2908). Each entry mirrors one condition in
- * `compile_inputs`; `tests/native-authored-start-admission.test.ts` fails when
- * the adapter stops refusing one, so the entry is removed in the same change.
+ * whole for a native-format project (HACK-2908). Each entry mirrors one
+ * condition in `compile_inputs`; `tests/native-authored-start-admission.test.ts`
+ * fails when the adapter stops refusing one, so the entry is removed in the
+ * same change. `routes` is not whole-setting any more: see
+ * {@link nativeAuthoredRoute}.
  */
-const REFUSED_SETTINGS = ["routes", "open"] as const;
+const REFUSED_SETTINGS = ["open"] as const;
 
-export type NativeStartRefusedSetting = (typeof REFUSED_SETTINGS)[number];
+export type NativeStartRefusedSetting =
+  | (typeof REFUSED_SETTINGS)[number]
+  | "routes";
 
 /** What `config validate` reports when the native engine will refuse the start. */
 export type NativeStartPreview = {
@@ -25,36 +29,142 @@ export type NativeStartPreview = {
   readonly message: string;
 };
 
+/** The one route the native engine publishes for a native-format project. */
+export type NativeAuthoredRouteIntent = {
+  readonly service: string;
+  readonly hostname: string;
+  readonly port: number;
+};
+
+const HOSTNAME =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+function empty(value: unknown): boolean {
+  return isRecord(value) && Object.keys(value).length === 0;
+}
+
+/** The only route of a record with exactly one entry. */
+function only(
+  value: unknown
+): readonly [string, Record<string, unknown>] | undefined {
+  if (!isRecord(value)) {
+    return;
+  }
+  const entries = Object.entries(value);
+  const first = entries[0];
+  return entries.length === 1 && first && isRecord(first[1])
+    ? [first[0], first[1]]
+    : undefined;
+}
+
 /**
- * The settings in a compiled plan that make the native engine refuse to start
- * a native-format project, in a fixed order. Empty when none is set. This
- * covers only the whole-setting refusals listed above, not the rest of the
- * native subset (images, mounts, readiness). Pure: no runtime or state access.
+ * The route shape the native engine serves for a native-format project, or
+ * undefined for every other shape. It mirrors the runtime's `route_intent`
+ * (`packages/runtime-core/src/project/native.rs`), which stays the authority:
+ * exactly one `routes.http` entry, on the project hostname, to a plain-HTTP
+ * port of a selected service, on an HTTPS origin with the default port; no
+ * alias (authored, or derived from `oauth`), no `open` preference (authored
+ * or worktree-local) and no branch instance. Pure: no runtime or state access.
+ */
+export function nativeAuthoredRoute(opts: {
+  readonly plan: unknown;
+  readonly resolution: unknown;
+}): NativeAuthoredRouteIntent | undefined {
+  const { plan, resolution } = opts;
+  if (!(isRecord(plan) && isRecord(plan.routes) && isRecord(resolution))) {
+    return;
+  }
+  const routes = plan.routes;
+  const authored = only(routes.http);
+  const resolved = only(resolution.routes);
+  if (!(authored && resolved)) {
+    return;
+  }
+  const [name, route] = authored;
+  const [resolvedName, target] = resolved;
+  if (
+    plan.open !== undefined ||
+    name !== resolvedName ||
+    !(routes.aliases === undefined || empty(routes.aliases)) ||
+    (routes.oauth_alias !== undefined && routes.oauth_alias !== null) ||
+    !empty(resolution.aliases) ||
+    resolution.oauth_alias !== null ||
+    resolution.derived_oauth_alias !== undefined ||
+    resolution.branch !== undefined ||
+    resolution.open_preference_origin !== "default" ||
+    !empty(target.aliases) ||
+    route.hostname !== "project" ||
+    !(route.protocol === undefined || route.protocol === "http") ||
+    target.protocol !== "http" ||
+    typeof target.service !== "string" ||
+    route.service !== target.service ||
+    typeof target.port !== "number" ||
+    !Number.isSafeInteger(target.port) ||
+    target.port < 1 ||
+    target.port > 65_535 ||
+    route.port !== target.port ||
+    !(
+      isRecord(plan.services) && Object.hasOwn(plan.services, target.service)
+    ) ||
+    typeof target.origin !== "string" ||
+    target.origin !== resolution.project_origin ||
+    !target.origin.startsWith("https://")
+  ) {
+    return;
+  }
+  const hostname = target.origin.slice("https://".length);
+  if (!HOSTNAME.test(hostname) || IPV4.test(hostname)) {
+    return;
+  }
+  return { service: target.service, hostname, port: target.port };
+}
+
+/**
+ * The settings that make the native engine refuse to start a native-format
+ * project, in a fixed order. Empty when it starts. `open` is refused whole.
+ * `routes` is refused unless {@link nativeAuthoredRoute} accepts its shape;
+ * without a routing resolution (validation of one explicit file) the shape
+ * cannot be judged and is not reported. This covers only these refusals, not
+ * the rest of the native subset (images, mounts, readiness).
  */
 export function nativeStartRefusedSettings(
-  plan: unknown
+  plan: unknown,
+  resolution?: unknown
 ): readonly NativeStartRefusedSetting[] {
   if (!isRecord(plan)) {
     return [];
   }
-  return REFUSED_SETTINGS.filter(
-    (key) => plan[key] !== undefined && plan[key] !== null
-  );
+  const present = (key: string) =>
+    plan[key] !== undefined && plan[key] !== null;
+  const routes =
+    present("routes") &&
+    resolution !== undefined &&
+    nativeAuthoredRoute({ plan, resolution }) === undefined;
+  return [
+    ...(routes ? (["routes"] as const) : []),
+    ...REFUSED_SETTINGS.filter((key) => present(key)),
+  ];
 }
 
-/** The validate preview for a plan, or undefined when no listed setting is set. */
+/** The validate preview for a plan, or undefined when the start is not refused here. */
 export function nativeStartPreview(
-  plan: unknown
+  plan: unknown,
+  resolution?: unknown
 ): NativeStartPreview | undefined {
-  const unsupported = nativeStartRefusedSettings(plan);
+  const unsupported = nativeStartRefusedSettings(plan, resolution);
   if (unsupported.length === 0) {
     return;
   }
-  const names = unsupported.join(" and ");
+  const reasons = unsupported.map((setting) =>
+    setting === "routes"
+      ? "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)"
+      : `it sets ${setting}, which the native engine does not support for a native-format project`
+  );
   return {
     supported: false,
     code: NATIVE_START_SUBSET_CODE,
     unsupported,
-    message: `This project will not start on the native engine yet: it sets ${names}, which the native engine does not support for a native-format project. hack up refuses it with E_NATIVE_PROJECT_UNSUPPORTED (${NATIVE_START_SUBSET_CODE}).`,
+    message: `This project will not start on the native engine yet: ${reasons.join("; and ")}. hack up refuses it with E_NATIVE_PROJECT_UNSUPPORTED (${NATIVE_START_SUBSET_CODE}).`,
   };
 }

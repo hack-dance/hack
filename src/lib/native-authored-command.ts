@@ -37,6 +37,7 @@ import {
 import {
   exitNativeAuthoredOwnerLost,
   exitNativeAuthoredPoolEnded,
+  NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
   releasePendingRouteLeases,
   serveNativeAuthoredProject,
@@ -371,7 +372,31 @@ export function nativeAuthoredStartStartedNothing(
   return error.outcome === "not-started";
 }
 
+/**
+ * HACK-2972: the exit of a foreground `up` or `restart` whose run was stopped
+ * because the shared HTTPS owner ended under it, or undefined for any other
+ * failure. The run had started, so this is not a startup refusal: one line on
+ * stderr says what ended and what to do, as for a lost graph owner, and the
+ * command exits 1. No coded error is thrown, so nothing else is printed (no
+ * second copy, and no stack with `HACK_DEBUG=1`).
+ */
+export function nativeAuthoredHttpsOwnerEndedExit(
+  error: unknown,
+  write: (line: string) => unknown = (line) => process.stderr.write(line)
+): number | undefined {
+  if (!(error instanceof NativeAuthoredHttpsOwnerEndedError)) {
+    return;
+  }
+  write(`${error.message}\n`);
+  return 1;
+}
+
 function startupFailure(error: unknown): number {
+  // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
+  return nativeAuthoredHttpsOwnerEndedExit(error) ?? startupRefusal(error);
+}
+
+function startupRefusal(error: unknown): number {
   if (error instanceof NativeAuthoredProjectStartError) {
     const canceledNote = error.canceled
       ? CANCELED_STARTUP_NOTES[error.outcome]

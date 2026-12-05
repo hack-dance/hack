@@ -425,3 +425,38 @@ test("a stalled lease request does not outlast the start's stop; its intent sett
     "clear",
   ]);
 });
+
+test("a stopped start does not wait on a stalled owner again to settle its abandoned request; the record stays", async () => {
+  const events: string[] = [];
+  const stop = new AbortController();
+  const route = createNativeAuthoredRouteHttps({
+    runtime: { binary: "/fixture/native", home: "/fixture/home" },
+    run: RUN,
+    review: REVIEW,
+    selection: SELECTION,
+    record: () => Promise.resolve(),
+    clear: () => {
+      events.push("clear");
+      return Promise.resolve();
+    },
+    remaining: () => 60_000,
+    signal: stop.signal,
+    // The settle budget elapses at once; the owner never answers.
+    sleep: () => Promise.resolve(),
+    acquireLease: async (request) => {
+      await request.onIntent?.(identity(request.lease.attempt));
+      return await new Promise<NativeHttpsLease>(() => undefined);
+    },
+    recoverLease: () => {
+      events.push("recover");
+      return new Promise<void>(() => undefined);
+    },
+  });
+  const acquiring = route.acquire(receipt(true));
+  await Promise.resolve();
+  await Promise.resolve();
+  stop.abort();
+  await expect(acquiring).rejects.toThrow("unavailable");
+  await expect(route.release()).rejects.toThrow("unavailable");
+  expect(events).toEqual(["recover"]);
+});

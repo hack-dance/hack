@@ -22,6 +22,8 @@ export type NativeAuthoredHttpsSelection = {
 /** How long a published route may take to answer through the HTTPS frontend. */
 const ROUTE_ANSWER_BUDGET_MS = 30_000;
 const ROUTE_ANSWER_POLL_MS = 250;
+/** How long a stopped start waits to settle a lease request it abandoned. */
+const ABANDONED_SETTLE_MS = 10_000;
 
 function refused(): Error {
   return new Error(
@@ -207,11 +209,26 @@ export function createNativeAuthoredRouteHttps(opts: {
           releasedIsFinal: true,
         }).catch(() => undefined);
       } else if (intent) {
-        await (opts.recoverLease ?? recoverNativeHttpsLease)({
+        const settling = (opts.recoverLease ?? recoverNativeHttpsLease)({
           runtime: opts.runtime,
           identity: intent,
           releasedIsFinal: true,
         });
+        if (abandoned) {
+          // The owner that stalled the request may stall this too. A stopped
+          // start does not wait for it again: the record stays, and the next
+          // start in the project settles the lease before it begins.
+          settling.catch(() => undefined);
+          const first = await Promise.race([
+            settling.then(() => "settled" as const),
+            sleep(ABANDONED_SETTLE_MS).then(() => "stalled" as const),
+          ]);
+          if (first === "stalled") {
+            throw refused();
+          }
+        } else {
+          await settling;
+        }
       } else {
         return;
       }

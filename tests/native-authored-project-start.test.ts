@@ -113,6 +113,69 @@ test("HACK-2963: a subset refusal says what the engine does not support, and no 
   }
 });
 
+test("HACK-2946: a start whose published route did not answer says so after the closed sentence, and only for a checked route", () => {
+  const route = {
+    hostname: "fixture.hack.local",
+    port: 8080,
+    service: "web",
+    seen: "service" as const,
+    statusCode: 503,
+    waitedMs: 30_000,
+  };
+  const failed = new NativeAuthoredProjectStartError({
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+    routeUnanswered: route,
+  });
+  expect(failed.message).toBe(
+    "Native authored startup failed; stage runtime; exact native cleanup was confirmed. Values omitted.\nThe route https://fixture.hack.local did not answer within 30 s: the service answered on port 8080 of service web with status 503, and only a status below 500 counts as serving."
+  );
+  expect(failed.routeUnanswered).toEqual(route);
+  // The start keeps evidence when its cleanup was not confirmed; the route
+  // sentence is the same.
+  expect(
+    new NativeAuthoredProjectStartError({
+      outcome: "retained",
+      canceled: false,
+      stage: "runtime",
+      routeUnanswered: route,
+    }).message
+  ).toBe(
+    "Native authored startup failed; stage runtime; startup evidence is retained; inspect owned state before retrying. Values omitted.\nThe route https://fixture.hack.local did not answer within 30 s: the service answered on port 8080 of service web with status 503, and only a status below 500 counts as serving."
+  );
+  // A canceled start waited only until the cancel; anything that is not the
+  // closed shape is not printed.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: true,
+      stage: "runtime",
+      routeUnanswered: route,
+    }),
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+      routeUnanswered: {
+        ...route,
+        hostname: "fixture.hack.local\nPrivate line",
+      },
+    }),
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+      routeUnanswered: "Private line",
+    }),
+  ]) {
+    expect(other.message).toBe(
+      "Native authored startup failed; stage runtime; exact native cleanup was confirmed. Values omitted."
+    );
+    expect(other.routeUnanswered).toBeUndefined();
+  }
+});
+
 test("HACK-2962: the troubleshooting page quotes the line hack up prints when its graph owner is lost", async () => {
   const { NATIVE_AUTHORED_OWNER_LOST_EXIT } = await import(
     "../src/backends/native-authored-project-start.ts"

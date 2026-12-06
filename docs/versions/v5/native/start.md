@@ -181,6 +181,16 @@ project left recorded could not be released" and keeps the record. The native
 runtime must be running for the release: check it with `hack doctor`, then run
 `hack down` again.
 
+A routed native-format project is reported ready once its service has answered
+one request made through the route with a status below 500. `hack up` asks at
+once, so a project that already serves is not delayed, and then four times a
+second for at most 30 seconds, or for what is left of the start's time limit.
+If no such answer comes, `hack up` stops the project and fails with "The route
+https://<host> did not answer within <N> s", the service's port and what the
+last request showed; `hack up -d` and `--json` report the same once the cleanup
+is confirmed. [Troubleshooting](../troubleshooting.md) lists the three cases
+and what to change.
+
 Older `hack-next` versions cannot read these run receipts. Run `hack down`
 before you roll back.
 

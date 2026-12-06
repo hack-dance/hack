@@ -68,6 +68,9 @@ import {
   createNativeAuthoredRouteHttps,
   type NativeAuthoredHttpsSelection,
   type NativeAuthoredRouteHttps,
+  type NativeAuthoredRouteUnanswered,
+  nativeAuthoredRouteUnanswered,
+  nativeAuthoredRouteUnansweredText,
 } from "./native-authored-route-https.ts";
 import {
   type NativeAuthoredStorageTool,
@@ -182,6 +185,25 @@ function subsetReasonText(
   return `\nThis project will not start on the native engine yet: ${refusals.map((refusal) => refusal.reason).join("; and ")}. Run hack config validate to check it before hack up.`;
 }
 
+/**
+ * The checked route of a start that waited for its answer in vain
+ * (HACK-2946). A canceled start waited only until the cancel, so it blames no
+ * route; anything that is not the closed shape is dropped.
+ */
+function routeUnansweredOf(
+  canceled: boolean,
+  value: unknown
+): NativeAuthoredRouteUnanswered | undefined {
+  return canceled ? undefined : nativeAuthoredRouteUnanswered(value);
+}
+
+/** The extra line that names the route that did not answer and its port. */
+function routeUnansweredLine(
+  route: NativeAuthoredRouteUnanswered | undefined
+): string {
+  return route ? `\n${nativeAuthoredRouteUnansweredText(route)}` : "";
+}
+
 /** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
@@ -206,6 +228,13 @@ export class NativeAuthoredProjectStartError extends Error {
    * empty; `hack up --json` reports it in `error.detail`.
    */
   readonly subsetRefusals?: readonly NativeStartRefusal[];
+  /**
+   * The published route that did not answer before the project could be
+   * reported ready (HACK-2946): the route, the service's port and what the
+   * last request showed. Absent for a start the user canceled. `hack up
+   * --json` reports it as `error.detail.route`.
+   */
+  readonly routeUnanswered?: NativeAuthoredRouteUnanswered;
 
   constructor(opts: {
     readonly outcome: Outcome;
@@ -223,6 +252,11 @@ export class NativeAuthoredProjectStartError extends Error {
      * sentences only; used with `native_graph_subset` and nothing else.
      */
     readonly subsetRefusals?: readonly NativeStartRefusal[];
+    /**
+     * The route whose answer the start waited for in vain (HACK-2946), as the
+     * lease module reported it. Checked again here; anything else is ignored.
+     */
+    readonly routeUnanswered?: unknown;
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -279,9 +313,15 @@ export class NativeAuthoredProjectStartError extends Error {
       .join("\n");
     const subsetRefusals = subsetRefusalsOf(nativeCode, opts.subsetRefusals);
     const reasons = subsetReasonText(subsetRefusals);
-    super(
-      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+    const routeUnanswered = routeUnansweredOf(
+      opts.canceled,
+      opts.routeUnanswered
     );
+    const route = routeUnansweredLine(routeUnanswered);
+    super(
+      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${route}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+    );
+    this.routeUnanswered = routeUnanswered;
     if (environmentName) {
       this.environmentName = {
         code: "E_CONFIG_INVALID",
@@ -528,7 +568,7 @@ type Options = {
   /** Test seams for the shared HTTPS owner; production passes none. */
   readonly routeHttps?: Pick<
     Parameters<typeof createNativeAuthoredRouteHttps>[0],
-    "acquireLease" | "recoverLease" | "sleep"
+    "acquireLease" | "recoverLease" | "sleep" | "now"
   >;
 };
 
@@ -1409,6 +1449,8 @@ async function failedAdmission(opts: {
   readonly nativeCode: string | undefined;
   readonly nativeCauseCode: string | undefined;
   readonly subsetRefusals: readonly NativeStartRefusal[] | undefined;
+  /** The published route that did not answer before ready (HACK-2946). */
+  readonly routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
   /** The caller was told the project is ready before this failure. */
   readonly readyReported: boolean;
 }): Promise<NativeAuthoredProjectStartError> {
@@ -1462,6 +1504,7 @@ async function failedAdmission(opts: {
     compilerCode: compilerDiagnostic(error),
     environmentName: error,
     subsetRefusals: opts.subsetRefusals,
+    routeUnanswered: opts.routeUnanswered,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1627,6 +1670,7 @@ export async function serveNativeAuthoredProject(
         // refusal, so the user is told which setting to change.
         let subsetRefusals: readonly NativeStartRefusal[] | undefined;
         let nativeCauseCode: string | undefined;
+        let routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
         let teardownInputs: (() => Promise<void>) | undefined;
@@ -1923,6 +1967,12 @@ export async function serveNativeAuthoredProject(
               remaining,
               signal: graphSignal.signal,
               ...opts.routeHttps,
+              // HACK-2946: what the start reports when the route's answer
+              // never came; kept here because the failure reaches this
+              // start through the graph process, not as this error.
+              onUnanswered: (route) => {
+                routeUnanswered = route;
+              },
             }),
           });
           return { ok: true as const, code };
@@ -1948,6 +1998,7 @@ export async function serveNativeAuthoredProject(
             nativeCauseCode,
             hookOwner,
             subsetRefusals,
+            routeUnanswered,
             readyReported,
           });
           outcome = failure.outcome;

@@ -96,6 +96,61 @@ test.each([
   );
 });
 
+// HACK-3012: the start reports the cause its graph owner named, so the exit
+// diagnostic carries the runtime's sentence and service, checked as always:
+// a sentence only when the runtime marked it fixed, a service only when it
+// is a service name.
+test.each([
+  [
+    {
+      message:
+        "The image of this service is not loaded in the native VM; nothing of the service was created.",
+      message_fixed: true,
+      service: "web",
+    },
+    {
+      nativeMessage:
+        "The image of this service is not loaded in the native VM; nothing of the service was created.",
+      nativeService: "web",
+    },
+  ],
+  [
+    { message: "synthetic-private-value", service: "web" },
+    { nativeService: "web" },
+  ],
+  [
+    {
+      message: "A fixed sentence.",
+      message_fixed: true,
+      service: "synthetic private value",
+    },
+    { nativeMessage: "A fixed sentence." },
+  ],
+  [{}, {}],
+] as const)("HACK-3012: the exit diagnostic carries the owner's fixed sentence and its service (%#)", async (detail, expected) => {
+  const reply = JSON.stringify({ code: "graph_image_not_loaded", ...detail });
+  const opts = await fixture(`
+    console.error(${JSON.stringify(reply)});
+    process.exit(2);
+  `);
+  const diagnostics: unknown[] = [];
+  await expect(
+    serveNativeProjectGraph({
+      ...opts,
+      onReady: async () => {
+        throw new Error("must not become ready");
+      },
+      onExitDiagnostic: (diagnostic) => {
+        diagnostics.push(diagnostic);
+      },
+    })
+  ).rejects.toThrow("graph_image_not_loaded");
+  expect(diagnostics).toEqual([
+    { exitCode: 2, nativeCode: "graph_image_not_loaded", ...expected },
+  ]);
+  expect(Bun.inspect(diagnostics)).not.toContain("synthetic");
+});
+
 test.each([
   false,
   true,

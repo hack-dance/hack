@@ -379,37 +379,6 @@ const CANCELED_STARTUP_NOTES: Readonly<
 };
 
 /**
- * HACK-2909: whether a failed start is a pre-VM refusal, with nothing started
- * and nothing reserved. Only then does a detached owner send its launcher the
- * closed error `startupFailure` throws, so `up -d` prints the foreground's
- * code and sentence. Any other outcome may have reached the runtime: its
- * launcher keeps "startup was not confirmed" and the operator inspects it.
- */
-export function nativeAuthoredStartStartedNothing(
-  error: NativeAuthoredProjectStartError
-): boolean {
-  return error.outcome === "not-started";
-}
-
-/**
- * Whether a detached owner sends its launcher the closed error of this failed
- * start, so `up -d` and `up --json` print the foreground's code, sentence and
- * detail. A pre-VM refusal is sent (HACK-2909). So is a start whose published
- * route did not answer (HACK-2946), once its cleanup is confirmed: nothing of
- * the run is left to inspect, and the sentence that names the route and the
- * port is the whole report. Every other outcome keeps "startup was not
- * confirmed".
- */
-export function nativeAuthoredStartReachesLauncher(
-  error: NativeAuthoredProjectStartError
-): boolean {
-  return (
-    nativeAuthoredStartStartedNothing(error) ||
-    (error.outcome === "removed" && error.routeUnanswered !== undefined)
-  );
-}
-
-/**
  * HACK-2972: the exit of a foreground `up` or `restart` whose run was stopped
  * because the shared HTTPS owner ended under it, or undefined for any other
  * failure. The run had started, so this is not a startup refusal: one line on
@@ -446,7 +415,20 @@ export function nativeAuthoredEndedAfterReadyExit(
   return 1;
 }
 
-function startupFailure(error: unknown): number {
+/**
+ * The exit of a failed native-format start, or the closed error it throws.
+ *
+ * A detached owner of `up` sends that closed error to its launcher for every
+ * outcome (HACK-3012), so `up -d` and `up --json` print what the foreground
+ * prints: the code, what the start left behind (nothing, a confirmed cleanup,
+ * or retained evidence) and the cause the graph owner named. Before, only a
+ * start that reserved nothing (HACK-2909) and an unanswered route after a
+ * confirmed cleanup (HACK-2946) were sent, and every failure after the pool
+ * was ready read "startup was not confirmed". The phase that lets the error
+ * cross is opened for `up` in `tryNativeAuthoredCommand` and is left open
+ * here; restart never enters it and keeps its own report.
+ */
+export function nativeAuthoredStartFailureExit(error: unknown): number {
   // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
   return nativeAuthoredHttpsOwnerEndedExit(error) ?? startupRefusal(error);
 }
@@ -487,11 +469,6 @@ function startupRefusal(error: unknown): number {
     if (canceledNote) {
       logger.info({ message: canceledNote });
       return 130;
-    }
-    if (!nativeAuthoredStartReachesLauncher(error)) {
-      // Only `up` enters the phase (see `tryNativeAuthoredCommand`); this
-      // only leaves it, so restart keeps its own unconfirmed-start report.
-      nativeDetachedUpPrestart(false);
     }
     // A native VM this start could not boot has its own report (HACK-3007);
     // "run this command again" would only repeat it.
@@ -537,6 +514,10 @@ function startupRefusal(error: unknown): number {
  * (HACK-3008) the message names each service, its reference and the cause,
  * and `images` carries the same as `{ workloads, reference, code, reason }`
  * entries; a refused reference form is `E_NATIVE_PROJECT_UNSUPPORTED`.
+ * For a start its graph owner ended with a named cause (HACK-3012) the message
+ * ends with that cause's line and `cause` carries it as `{ code, service,
+ * image, reason }`: an image that is not loaded in the native VM, a pool
+ * without capacity for a route, or the runtime's own fixed sentence.
  * Pure.
  */
 export function nativeAuthoredStartRefusal(
@@ -564,6 +545,7 @@ export function nativeAuthoredStartRefusal(
       ...(error.routeUnanswered ? { route: error.routeUnanswered } : {}),
       ...(error.admission ? { admission: error.admission } : {}),
       ...nativeAuthoredImageRefusalDetail(error.imageRefusals),
+      ...(error.ownerCause ? { cause: error.ownerCause } : {}),
     },
   });
 }
@@ -619,7 +601,7 @@ function restartFailure(error: unknown): number {
     error.phase === "start"
   ) {
     if (error.startup) {
-      return startupFailure(error.startup);
+      return nativeAuthoredStartFailureExit(error.startup);
     }
     if (error.canceled) {
       logger.info({
@@ -628,7 +610,7 @@ function restartFailure(error: unknown): number {
       });
       return 130;
     }
-    return startupFailure(error);
+    return nativeAuthoredStartFailureExit(error);
   }
   throw new HackCliError({
     code: "E_LIFECYCLE_FAILED",
@@ -946,7 +928,7 @@ function commandFailure(options: {
   if (options.mode === "restart") {
     return hangup(restartFailure(options.error));
   }
-  return hangup(startupFailure(options.error));
+  return hangup(nativeAuthoredStartFailureExit(options.error));
 }
 
 function captureCommandOptions(
@@ -1976,9 +1958,9 @@ export async function tryNativeAuthoredCommand(
   }
   const options = captureCommandOptions(opts.options);
   if (options.operation === "up") {
-    // HACK-2909: from here until the start reports an outcome other than
-    // `not-started`, a detached owner's closed refusal is what the foreground
-    // prints (see `startupFailure`). Restart keeps its own reports.
+    // HACK-2909, HACK-3012: from here on, a detached owner's closed refusal
+    // is what the foreground prints, whatever the failed start left behind
+    // (see `nativeAuthoredStartFailureExit`). Restart keeps its own reports.
     nativeDetachedUpPrestart(true);
   }
   const mode = commandMode(options, process.platform);

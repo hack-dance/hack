@@ -833,7 +833,7 @@ output and arbitrary owner diagnostics remain suppressed.
 A private IPC readiness/acceptance exchange transfers only launcher responsibility;
 it creates no new runtime authority. Launcher loss before acceptance requests
 ordinary graceful stop. After acceptance, terminal exit does not stop the owner.
-An unconfirmed startup keeps the original recovery evidence: inspect `hack ps`
+An unconfirmed startup removes nothing: run `hack ps` to see what it left
 before retrying. Owner death uses the existing explicit recovery path, with its
 same incarnation checks and retained-uncertainty limits. No daemon adoption,
 automatic replay, or separate graph supervision tick is introduced.

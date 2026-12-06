@@ -203,7 +203,7 @@ five seconds) and starts the VM when that status proves it is not running:
 | --- | --- |
 | `running` with a live provider | Nothing. |
 | Unreadable, or without a phase | Nothing here; the check before the startup intent (below) decides. |
-| `uninitialized` (the home has no VM yet) | Creates the VM: `runtime up --profile development`, with `--minimum-bridge-sockets 1` when the start publishes the project's route, `--project-share <root> --unfiltered-source` when a workload mounts project source and the machine grants source sharing, the machine's approved hosts (`--allow-host`) or else `--internet`, and the machine's prepared-base choice. |
+| `uninitialized` (the home has no VM yet) | Creates the VM: `runtime up --profile development`, with `--minimum-bridge-sockets 16 --minimum-dependency-sockets 8` (the capacity a Compose-format project's new VM has, so a later project in this home can publish routes and ports; a VM is never resized), `--project-share <root> --unfiltered-source` when a workload mounts project source and the machine grants source sharing, the machine's approved hosts (`--allow-host`) or else `--internet`, and the machine's prepared-base choice. |
 | Any other phase, or a dead provider | Starts the existing VM exactly as its record describes: `runtime up --json`, with no other flag. The runtime does not resize or re-share an existing VM for a start. |
 | `process-exited` (the provider exited while its record says running) | Runs `runtime recover --json` first, then starts the VM as above. |
 

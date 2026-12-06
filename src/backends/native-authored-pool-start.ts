@@ -86,6 +86,18 @@ export class NativeAuthoredPoolSettingsUnknownError extends Error {
   }
 }
 
+/**
+ * Bridge and dependency sockets a VM this start creates has at least. They
+ * are the spare capacity the runtime gives the new VM of a Compose-format
+ * project (`fresh_project_capacity` in the runtime: 16 and 8). The runtime
+ * applies that only to a VM created with a project share, which a
+ * native-format project often does not need, and it never resizes a VM. So
+ * without this floor a first project with no route created a home in which no
+ * project could publish a route or a port (HACK-2573 has the resize).
+ */
+export const NATIVE_AUTHORED_NEW_POOL_BRIDGE_SOCKETS = 16;
+export const NATIVE_AUTHORED_NEW_POOL_DEPENDENCY_SOCKETS = 8;
+
 /** Upper bound of the read-only status check that decides whether to start. */
 const STATUS_TIMEOUT_MS = 5000;
 
@@ -111,8 +123,9 @@ export function nativeAuthoredPlanMountsSource(plan: unknown): boolean {
 /**
  * The `runtime up` request that creates a home's first VM for a native-format
  * project: the Development profile, the project's own share only when a
- * workload mounts source and the machine grants it, one bridge socket for a
- * published route, and the machine's network and prepared-base choices. A
+ * workload mounts source and the machine grants it, the socket capacity a
+ * Compose-format project's new VM has (which covers the one bridge socket of
+ * a published route), and the machine's network and prepared-base choices. A
  * native-format graph keeps its implicit outbound network, so the VM gets
  * internet access unless the machine names approved hosts.
  */
@@ -122,6 +135,10 @@ export function nativeAuthoredPoolCreateArgs(opts: {
   readonly settings: NativeAuthoredPoolSettings;
 }): string[] {
   const { needs, settings } = opts;
+  const bridgeSockets = Math.max(
+    needs.route ? 1 : 0,
+    NATIVE_AUTHORED_NEW_POOL_BRIDGE_SOCKETS
+  );
   return [
     "runtime",
     "up",
@@ -130,7 +147,10 @@ export function nativeAuthoredPoolCreateArgs(opts: {
     ...(needs.source && settings.sharedSource
       ? ["--project-share", opts.projectRoot, "--unfiltered-source"]
       : []),
-    ...(needs.route ? ["--minimum-bridge-sockets", "1"] : []),
+    "--minimum-bridge-sockets",
+    String(bridgeSockets),
+    "--minimum-dependency-sockets",
+    String(NATIVE_AUTHORED_NEW_POOL_DEPENDENCY_SOCKETS),
     ...(settings.allowedHosts.length > 0
       ? settings.allowedHosts.flatMap((host) => ["--allow-host", host])
       : ["--internet"]),

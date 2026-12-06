@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import {
+  NATIVE_AUTHORED_NEW_POOL_BRIDGE_SOCKETS,
+  NATIVE_AUTHORED_NEW_POOL_DEPENDENCY_SOCKETS,
   NATIVE_AUTHORED_POOL_CREATE_NOTICE,
   NATIVE_AUTHORED_POOL_START_NOTICE,
   NativeAuthoredPoolSettingsUnknownError,
@@ -17,6 +19,13 @@ import { NATIVE_EXITED_RUNTIME_NOTICE } from "../src/backends/native-runtime-pre
 const runtime = { binary: "/fixture/native", home: "/fixture/home" };
 const projectRoot = "/fixture/project";
 const plain = { sharedSource: false, allowedHosts: [] } as const;
+/** The socket capacity every VM a native-format start creates asks for. */
+const sockets = [
+  "--minimum-bridge-sockets",
+  String(NATIVE_AUTHORED_NEW_POOL_BRIDGE_SOCKETS),
+  "--minimum-dependency-sockets",
+  String(NATIVE_AUTHORED_NEW_POOL_DEPENDENCY_SOCKETS),
+];
 
 type Request = Parameters<typeof invokeNativeRuntime>[0];
 type Reply = (request: Request) => unknown;
@@ -123,7 +132,15 @@ test("a home with no VM creates one for the project and says so first", async ()
   expect(result).toBe("started");
   expect(args).toEqual([
     ["runtime", "status", "--json"],
-    ["runtime", "up", "--profile", "development", "--internet", "--json"],
+    [
+      "runtime",
+      "up",
+      "--profile",
+      "development",
+      ...sockets,
+      "--internet",
+      "--json",
+    ],
   ]);
   expect(events).toEqual([
     "runtime status",
@@ -320,16 +337,25 @@ test("a new VM is sized and shared for what the project needs", () => {
     settings: Parameters<typeof nativeAuthoredPoolCreateArgs>[0]["settings"]
   ) => nativeAuthoredPoolCreateArgs({ projectRoot, needs, settings });
   const head = ["runtime", "up", "--profile", "development"];
+  // Every new VM gets the socket capacity a Compose-format project's new VM
+  // has, so a first project with no route does not leave a home in which no
+  // later project can publish one (a VM is never resized).
+  expect(sockets).toEqual([
+    "--minimum-bridge-sockets",
+    "16",
+    "--minimum-dependency-sockets",
+    "8",
+  ]);
   expect(args({ source: false, route: false }, plain)).toEqual([
     ...head,
+    ...sockets,
     "--internet",
     "--json",
   ]);
-  // A published route uses one bridge socket.
+  // A published route uses one of those bridge sockets.
   expect(args({ source: false, route: true }, plain)).toEqual([
     ...head,
-    "--minimum-bridge-sockets",
-    "1",
+    ...sockets,
     "--internet",
     "--json",
   ]);
@@ -341,17 +367,19 @@ test("a new VM is sized and shared for what the project needs", () => {
     "--project-share",
     projectRoot,
     "--unfiltered-source",
+    ...sockets,
     "--internet",
     "--json",
   ]);
   expect(args({ source: true, route: false }, plain)).toEqual([
     ...head,
+    ...sockets,
     "--internet",
     "--json",
   ]);
   expect(
     args({ source: false, route: false }, { ...plain, sharedSource: true })
-  ).toEqual([...head, "--internet", "--json"]);
+  ).toEqual([...head, ...sockets, "--internet", "--json"]);
   // Approved hosts replace plain internet access.
   expect(
     args(
@@ -363,8 +391,7 @@ test("a new VM is sized and shared for what the project needs", () => {
     )
   ).toEqual([
     ...head,
-    "--minimum-bridge-sockets",
-    "1",
+    ...sockets,
     "--allow-host",
     "a.example.test",
     "--allow-host",

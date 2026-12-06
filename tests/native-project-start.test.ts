@@ -1765,14 +1765,51 @@ test("cancellation after readiness retains mapping when data is preserved", asyn
   expect(events.at(-1)).toBe("cleanup");
 });
 
+/**
+ * How long a stand-in owner waits for a progress phase that never comes. It
+ * only ends such a run inside the test's own time limit, so the test's
+ * assertion reports the missing phase.
+ */
+const PROGRESS_PHASE_BOUND_MS = 4000;
+
+/**
+ * A progress phase a stand-in owner waits for before it ends the run
+ * (HACK-3011). After a started return the frontend finishes its ready step
+ * (HTTPS, route checks, published ports, then `all-ready`) on its own, and a
+ * run that is going down reports nothing more. A stand-in that ended the run
+ * after a fixed delay raced that step and lost on a busy machine; waiting for
+ * the phase makes the order follow the event.
+ */
+function progressPhase(phase: string): {
+  readonly observe: (event: { readonly phase: string }) => void;
+  readonly seen: () => Promise<void>;
+} {
+  const reported = Promise.withResolvers<void>();
+  return {
+    observe: (event) => {
+      if (event.phase === phase) {
+        reported.resolve();
+      }
+    },
+    seen: async () => {
+      await Promise.race([
+        reported.promise,
+        Bun.sleep(PROGRESS_PHASE_BOUND_MS),
+      ]);
+    },
+  };
+}
+
 test("without --wait, up returns at started: mapping, hooks and release first, then all-ready", async () => {
   const { opts, events } = await fixture();
   const controller = new AbortController();
   const original = opts.dependencies.serve;
+  const allReady = progressPhase("all-ready");
   opts.dependencies.serve = async (args) => {
     await original?.(args);
-    // Let the all-ready step (route checks, then its line) finish.
-    await Bun.sleep(20);
+    // The owner runs on until the all-ready step (route checks, then its
+    // line) has finished.
+    await allReady.seen();
     controller.abort();
     throw new Error("cancelled after all-ready");
   };
@@ -1790,6 +1827,7 @@ test("without --wait, up returns at started: mapping, hooks and release first, t
       onProgress: (event) => {
         events.push(`progress:${event.phase}`);
         progress.push(event.phase);
+        allReady.observe(event);
       },
     })
   ).toBe(130);
@@ -1995,14 +2033,11 @@ test("All services ready waits for the service to accept a connection on each pu
   withPublishedPort(opts, port);
   const controller = new AbortController();
   const original = opts.dependencies.serve;
-  let allReady: () => void = () => undefined;
-  const sawAllReady = new Promise<void>((resolve) => {
-    allReady = resolve;
-  });
+  const allReady = progressPhase("all-ready");
   opts.dependencies.serve = async (args) => {
     await original?.(args);
     // The owner runs on; the ready line may only follow the reached answer.
-    await Promise.race([sawAllReady, Bun.sleep(5000)]);
+    await allReady.seen();
     controller.abort();
     throw new Error("cancelled after all-ready");
   };
@@ -2014,9 +2049,7 @@ test("All services ready waits for the service to accept a connection on each pu
       signal: controller.signal,
       onProgress: (event) => {
         progress.push({ phase: event.phase, reached: port.state.reached });
-        if (event.phase === "all-ready") {
-          allReady();
-        }
+        allReady.observe(event);
       },
     })
   ).toBe(130);
@@ -3852,10 +3885,12 @@ test.each([
   };
   const controller = new AbortController();
   const serve = opts.dependencies.serve!;
+  // A started return finishes its ready step after the owner's ready line and
+  // then reports all-ready; a waited start has reported ready by then.
+  const settled = progressPhase(waitForReady ? "ready" : "all-ready");
   opts.dependencies.serve = async (request) => {
     await serve(request);
-    // A started return finishes its ready step after the owner's ready line.
-    await Bun.sleep(20);
+    await settled.seen();
     controller.abort();
     throw new Error("cancelled after ready");
   };
@@ -3873,6 +3908,7 @@ test.each([
     },
     onProgress: (event) => {
       progress.push(event.phase);
+      settled.observe(event);
     },
   });
   expect(state.refused).toEqual([]);

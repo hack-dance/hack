@@ -4504,6 +4504,21 @@ const contracts: readonly ModelContract[] = [
         invariant: "NativeCanComeUp",
         fields: ['nowner = "gone"', 'nrun = "ready"', "nhooks = TRUE"],
       },
+      // HACK-3007 (seen on a real VM): a native-authored `hack up` needed a pool
+      // that was already running and named no command that starts one. It now
+      // starts a stopped pool itself, after `runtime recover` when the provider
+      // died (`NativeUpActs`, also checked by `two-projects`). The control
+      // refuses a stopped or crashed pool as before; it keeps the first boot of
+      // a home, since the runner takes no violation of the initial state.
+      {
+        name: "native-up-stopped-pool",
+        negative: true,
+        invariant: "NativeUpActs",
+        fields: ['pool = "stopped"', 'nrun = "none"', 'nowner = "none"'],
+        alternativeWitnesses: [
+          ['pool = "crashed"', 'nrun = "none"', 'nowner = "none"'],
+        ],
+      },
     ],
   },
   {

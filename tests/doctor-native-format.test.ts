@@ -28,6 +28,8 @@ const CLI = resolve(import.meta.dir, "..", "index.ts");
 const COMPILER = requireTestConfigCompiler();
 const IMAGE = `sha256:${"a".repeat(64)}`;
 const CLI_TEST_TIMEOUT_MS = 240_000;
+const PULL_POLICY_REASON =
+  "has a pull_policy, which the native engine does not apply; remove the field (a missing image is pulled, a present one is used as it is)";
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) {
@@ -215,39 +217,69 @@ test(
 );
 
 test(
-  "native config agrees with config validate: a tag image warns when the native engine is selected",
+  "native config agrees with config validate: a tag image is accepted on the native engine, and a refused form is named",
   async () => {
-    const h = await fixture("hack.config.json", {
-      schema_version: 1,
-      name: "acme-web",
-      services: { web: { image: "nginx:latest" } },
-    });
-    const project = {
-      projectRoot: h.root,
-      projectDir: join(h.root, ".hack"),
-      projectDirName: ".hack" as const,
-      state: "active" as const,
-      source: "native-format" as const,
-      nativeFile: join(h.root, ".hack/hack.config.json"),
+    // HACK-3008: `hack up` resolves a tag, a registry host and a repository
+    // digest, so only a form it refuses is reported, by service and reference.
+    const check = async (
+      image: string,
+      backend: string,
+      more: Record<string, unknown> = {}
+    ) => {
+      const h = await fixture("hack.config.json", {
+        schema_version: 1,
+        name: "acme-web",
+        services: { web: { image, ...more } },
+      });
+      process.env.HACK_RUNTIME_BACKEND = backend;
+      return await checkNativeFormatConfig({
+        projectRoot: h.root,
+        projectDir: join(h.root, ".hack"),
+        projectDirName: ".hack" as const,
+        state: "active" as const,
+        source: "native-format" as const,
+        nativeFile: join(h.root, ".hack/hack.config.json"),
+      });
     };
     const saved = {
       backend: process.env.HACK_RUNTIME_BACKEND,
       compiler: process.env.HACK_CONFIG_COMPILER_BINARY,
+      native: process.env.HACK_NATIVE_BINARY,
     };
     process.env.HACK_CONFIG_COMPILER_BINARY = COMPILER;
+    // Not a path: no native runtime is asked, on any platform.
+    process.env.HACK_NATIVE_BINARY = "none";
     try {
-      process.env.HACK_RUNTIME_BACKEND = "compose";
-      expect(await checkNativeFormatConfig(project)).toMatchObject({
+      for (const image of [
+        "nginx:latest",
+        "ghcr.io/example/app:1.2.3",
+        `nginx@sha256:${"e".repeat(64)}`,
+      ]) {
+        expect(await check(image, "compose")).toMatchObject({ status: "ok" });
+        expect(await check(image, "native")).toMatchObject({ status: "ok" });
+      }
+      const refused = `sha256:${"D".repeat(64)}`;
+      expect(await check(refused, "compose")).toMatchObject({ status: "ok" });
+      const native = await check(refused, "native");
+      expect(native.status).toBe("warn");
+      expect(native.message).toBe(
+        `native_image_reference: Service web: image ${refused} is not an image reference the native engine accepts; use name:tag, registry-host/name:tag, name@sha256:<digest> or a sha256:<image ID> (native_image_reference). Run hack config validate for details.`
+      );
+      expect(native.message).not.toContain("native_graph_admission");
+      // A pull_policy is refused by service on the native engine only.
+      const policy = { pull_policy: "missing" };
+      expect(await check("nginx:latest", "compose", policy)).toMatchObject({
         status: "ok",
       });
-      process.env.HACK_RUNTIME_BACKEND = "native";
-      const native = await checkNativeFormatConfig(project);
-      expect(native.status).toBe("warn");
-      expect(native.message).toContain("native_graph_admission");
+      expect(await check("nginx:latest", "native", policy)).toMatchObject({
+        status: "warn",
+        message: `native_image_pull_policy: Service web: its image ${PULL_POLICY_REASON} (native_image_pull_policy). Run hack config validate for details.`,
+      });
     } finally {
       for (const [key, value] of [
         ["HACK_RUNTIME_BACKEND", saved.backend],
         ["HACK_CONFIG_COMPILER_BINARY", saved.compiler],
+        ["HACK_NATIVE_BINARY", saved.native],
       ] as const) {
         if (value === undefined) {
           delete process.env[key];
@@ -256,6 +288,69 @@ test(
         }
       }
     }
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "config validate refuses a pull_policy on the native engine by service, with the code hack up uses",
+  async () => {
+    const h = await fixture("hack.config.json", {
+      schema_version: 1,
+      name: "acme-web",
+      services: {
+        web: { image: "busybox:1.37.0", pull_policy: "missing" },
+        api: { image: "busybox:1.37.0" },
+      },
+    });
+    const validate = async (backend: string) => {
+      const child = Bun.spawn(
+        [process.execPath, CLI, "config", "validate", "--json"],
+        {
+          cwd: h.root,
+          env: privateCliEnv({
+            root: h.outer,
+            env: {
+              HACK_HOME: join(h.outer, "state"),
+              HACK_NO_INTERACTIVE: "1",
+              HACK_LOGGER: "console",
+              HACK_RUNTIME_BACKEND: backend,
+              HACK_DAEMON_AUTOSTART_DISABLE: "1",
+              HACK_CONFIG_COMPILER_BINARY: COMPILER,
+              // Not a path: no native runtime is asked, on any platform.
+              HACK_NATIVE_BINARY: "none",
+              PATH: `${h.bin}:/usr/bin:/bin`,
+            },
+          }),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        }
+      );
+      const [exit, stdout] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+      ]);
+      return { exit, stdout };
+    };
+    const native = await validate("native");
+    expect(native.exit).toBe(1);
+    expect(JSON.parse(native.stdout)).toEqual({
+      transport_version: 1,
+      ok: false,
+      error: {
+        code: "native_image_pull_policy",
+        message: `Service web: its image ${PULL_POLICY_REASON} (native_image_pull_policy).\nhack up refuses this project with E_NATIVE_PROJECT_UNSUPPORTED (native_image_pull_policy).`,
+        images: [
+          {
+            workloads: ["web"],
+            code: "native_image_pull_policy",
+            reason: PULL_POLICY_REASON,
+          },
+        ],
+      },
+    });
+    expect((await validate("compose")).exit).toBe(0);
   },
   CLI_TEST_TIMEOUT_MS
 );

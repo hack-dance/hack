@@ -14,17 +14,19 @@ It does not install or select a runtime automatically. Hack defaults to the
 [Compose command owner](native-compose-commands.md). The native preview's
 `hack-next` launcher selects native by default on Apple Silicon macOS.
 
-This bounded native consumer requires each service's `image` to be an immutable
-`sha256:` image **content ID**, such as the `image_id` returned by a successful
+A service's `image` is a `name:tag`, a name with a registry host, a
+`repository@sha256:manifest-digest` or an immutable `sha256:` image **content ID**.
+The bounded native consumer still runs content IDs only and pulls nothing. `up`
+resolves every other reference to its content ID before the plan stage, with the
 [`runtime ensure-image`](../guides/native-candidate.md#registry-image-acquisition-without-docker)
-acquisition. Keep that acquisition's pinned-reference and archive evidence. A
-registry tag or `repository@sha256:manifest-digest` is not the content ID. The
-native planner (`graph native plan` and `frontend-plan`) refuses it with the same
-closed `native_graph_admission` code that execution uses, so `up` fails at its
-`native-plan` stage before it reserves a startup intent. `config validate` reports the
-same refusal when `HACK_RUNTIME_BACKEND=native` is set; without it, validation stays
-backend-neutral because Compose runs tags and digests. Do not substitute a mutable
-image or bypass the image identity guard.
+request a Compose-format start makes, and hands the result to the planner as image
+pins (see [Image references](#image-references)). The native planner
+(`graph native plan` and `frontend-plan`) still refuses a reference that no pin
+resolves with the closed `native_graph_admission` code; `up` no longer reaches that
+refusal for an image, because it names the image and the cause first. `config
+validate` with the native engine selected accepts the same four forms and refuses
+any other by service and reference; without the native engine, validation stays
+backend-neutral.
 
 ```sh
 HACK_RUNTIME_BACKEND=native \
@@ -83,7 +85,7 @@ path or project detail. The two refusal columns are separate, stable contracts:
 
 | Command | Supported form | `E_NATIVE_PROJECT_UNSUPPORTED` | `E_USAGE` |
 | --- | --- | --- | --- |
-| `up` | Whole-project foreground or detached (`-d`, `--detach`, or `--json`); `--branch`, `--profile` and `--env` (including `--env base`) keep their compiler contracts. A second detached `up` of a running project exits 0 and reports it as already running, in the same JSON shape as a Compose-file project. With `--env` or `--profile`, that answer needs the selection the run started with, compared as given (an explicit `--env` naming the default overlay does not match a run started without `--env`); a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE` and names the `down` to run first. A detached start refused before anything was started or reserved reports the same code and sentence as the foreground `up` (for example `E_NATIVE_PROJECT_UNSUPPORTED`); `Native detached startup was not confirmed` is kept for an owner whose outcome is unknown. An `Owner stderr:` path is printed only when the owner wrote something. `--refresh-images` and `--offline` are not applied to authored projects | Service subsets (`up SERVICE...`, which Compose-file projects accept) | `--recover`; single-service selection; `--target` and `--progress`; command, workdir, follow, tail and format options |
+| `up` | Whole-project foreground or detached (`-d`, `--detach`, or `--json`); `--branch`, `--profile` and `--env` (including `--env base`) keep their compiler contracts. A second detached `up` of a running project exits 0 and reports it as already running, in the same JSON shape as a Compose-file project. With `--env` or `--profile`, that answer needs the selection the run started with, compared as given (an explicit `--env` naming the default overlay does not match a run started without `--env`); a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE` and names the `down` to run first. A detached start refused before anything was started or reserved reports the same code and sentence as the foreground `up` (for example `E_NATIVE_PROJECT_UNSUPPORTED`); `Native detached startup was not confirmed` is kept for an owner whose outcome is unknown. An `Owner stderr:` path is printed only when the owner wrote something. `--refresh-images` looks every image tag up again and `--offline` makes no registry request ([image references](#image-references)) | Service subsets (`up SERVICE...`, which Compose-file projects accept) | `--recover`; single-service selection; `--target` and `--progress`; command, workdir, follow, tail and format options |
 | `down` | Whole-project owner-mediated stop of a ready generation through its live foreground owner or private no-host endpoint | `--json`; `--profile` and `--env` overrides; `--remove-data`, `--prune-caches`, `--yes` and `--target` | `--detach`; `--timeout`; service subsets, including an empty selection; single-service, command, workdir, follow, tail and format options |
 | `down --recover` | Explicit retirement of a complete stored generation whose owners are dead, or of a pending startup intent that never reserved runtime state; omit `--profile` | `--json`; explicit empty or named `--profile`; `--env` overrides | `--detach`; `--timeout`; service subsets; single-service, command, workdir, follow, tail and format options |
 | `ps` | `ps` and `ps --json` for the exact saved project and explicit `--branch`. A project with no saved attempt, including one whose only remaining record is authenticated completed recovery history, reports `not_started` and exits 0 | `--profile` | `--env`; service subsets or a single service; `--recover`, `--detach`, command, workdir, follow, tail and format options |
@@ -162,7 +164,7 @@ These diagnostics do not grant retry or cleanup authority.
 A native consumer can refuse after the startup intent is reserved but before it
 reserves any runtime journal, for example when its review changes, the engine
 cannot be reached or startup is canceled. (A `repository@sha256:` image used to
-reach execution this way; the planner now refuses it first.) Such a run has no receipt, so the
+reach execution this way; `up` now resolves it to its content ID before the plan.) Such a run has no receipt, so the
 Removed retirement inspection can never succeed. After the consumer process has
 settled, startup asks the native runtime to inspect the exact run. Startup retires
 the startup intent and its source envelope only when the runtime refuses
@@ -196,6 +198,9 @@ available through `logs SERVICE --follow` or `logs SERVICE --no-follow`.
 ### The VM for a start
 
 After native review, and before any lifecycle hook, host process or startup intent,
+`up` makes sure the VM runs. When the project has an image reference to resolve, it
+does this earlier, before the plan stage, because a pull needs the running VM
+([Image references](#image-references)); the later check then finds the VM running.
 `up` asks the runtime for its read-only status (`runtime status --json`, bounded at
 five seconds) and starts the VM when that status proves it is not running:
 
@@ -250,6 +255,78 @@ advisory: if the runtime stops after it, the start fails later and, when its int
 was already reserved, keeps that evidence; the CLI then still reports
 `E_DOCKER_UNAVAILABLE`, and `ps` reports `pending` until the retained attempt is
 inspected.
+
+### Image references
+
+A project whose images are all content IDs skips this step. For any other project,
+`up` resolves the images at stage `images`, after its static checks and before the
+plan stage:
+
+1. Without any runtime request, it refuses an image workload that sets `pull_policy`
+   (`native_image_pull_policy`) and an image that is not one of the four forms
+   (`native_image_reference`), by service.
+2. It asks the runtime whether it can pull each distinct reference:
+   `runtime admit-image --reference R --json` with the machine's image policy. This
+   check uses no VM and no registry and is bounded at 10 seconds. A form the runtime
+   refuses is `native_image_reference` too.
+3. It starts the VM when it is not running ([the VM for a start](#the-vm-for-a-start)).
+4. It writes "Resolving N image references; an image that is not in the native VM
+   is pulled first." and resolves each distinct reference, in the order of its text, with
+   `runtime ensure-image --reference R --json` and the machine's image policy. An
+   image that is not in the VM is pulled; one that is there is not pulled again.
+   Two spellings of one image (`busybox:1.37.0` and
+   `docker.io/library/busybox:1.37.0`) share one request. Each request is bounded at
+   10 minutes. The pulls do not count against the project's startup budget.
+5. It writes "Image <reference>: ready, resolved to sha256:<id>" for each reference
+   (a detached owner hands the line to its launcher) and passes the map from
+   reference to content ID to the planner as `image_pins`. The review is bound to
+   that map (`image_pins_hash`), the lowered workloads run the content IDs, and the
+   run's source envelope keeps the map.
+
+**A tag that moved upstream.** `ensure-image` keeps a verified tag resolution for
+the tag lifetime: 24 hours, or `HACK_NATIVE_IMAGE_TAG_TTL_SECONDS` (0 to 2592000).
+Inside it a later `up` makes no registry request for the tag and runs the image
+found last. After it, the next `up` looks the tag up once and pulls the new image if
+the tag moved. If that lookup fails and the image found last is loaded, the start
+uses it. A `repository@sha256:` reference that is loaded is never looked up again.
+`up --refresh-images` looks every tag up now and `up --offline` makes no registry
+request (`--image-tag-mode refresh|offline`, as for a Compose-format start). This is
+the rule a Compose-format project has on the native engine, so the two formats give
+the same image for the same reference. It differs from Docker Compose, which never
+looks a present tag up again: see
+[mutable image tags](../guides/native-candidate.md#mutable-image-tags).
+
+**Credentials.** `ensure-image` reads the user's Docker configuration read-only
+(`DOCKER_CONFIG`, else `~/.docker`) and tries anonymous access first, as for a
+Compose-format start. The start handles no credential itself. A registry that refuses
+access is a named refusal that says to sign in with `docker login`.
+
+**Refusals.** Each one is a line "Service <name>: image <reference> <reason>
+(<code>)." (several services that share the image are listed together), and `--json`
+carries the same entries in `error.detail.images`. Nothing of the project is started
+and nothing is retained, so `up -d` and `up --json` report the same code and lines.
+
+| Cause | `nativeCode` | CLI code |
+| --- | --- | --- |
+| A workload sets `pull_policy` | `native_image_pull_policy` | `E_NATIVE_PROJECT_UNSUPPORTED` |
+| The reference is not one of the four forms, or the runtime cannot pull that form (a local registry needs `HACK_NATIVE_LOCAL_REGISTRIES`) | `native_image_reference` | `E_NATIVE_PROJECT_UNSUPPORTED` |
+| More than 256 distinct references | `native_image_reference_limit` | `E_NATIVE_PROJECT_UNSUPPORTED` |
+| An image setting of this machine is invalid (the line names the variable) | `native_image_policy` | `E_STARTUP_INCOMPLETE` |
+| The registry does not have the image | `registry_image_not_found` | `E_STARTUP_INCOMPLETE` |
+| The registry refused access, limited the rate, could not be reached or failed in another way; the line says which and what to do | `image_tag_offline_missing` for a tag that is not loaded, else the runtime's `registry_…` code | `E_STARTUP_INCOMPLETE` |
+| `--offline` was given and the image is not loaded | `image_tag_offline_missing` or `image_archive_offline_missing` | `E_STARTUP_INCOMPLETE` |
+| Another start is downloading the same image | `image_tag_download_busy` | `E_STARTUP_INCOMPLETE` |
+| The image has no linux/arm64 variant | `native_image_platform` | `E_STARTUP_INCOMPLETE` |
+| Any other coded runtime failure | the runtime's code | `E_STARTUP_INCOMPLETE` |
+
+A start canceled while its images are resolved exits 130 and says that no project
+service was started, that the native runtime stays as it is, and that an image that
+finished downloading is kept.
+
+**Not offered for a native-format project.** `pull_policy` and amd64 emulation: a
+native-format project runs linux/arm64 images only. This change adds nothing to
+`hack pull`, and a refresh applies when a project starts, so stop a running project
+with `hack down` before `hack up --refresh-images`.
 
 ## Saved-run `ps`
 

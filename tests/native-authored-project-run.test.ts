@@ -1122,6 +1122,61 @@ test("source remains with retained startup or ready evidence and retires after e
   });
 });
 
+test("HACK-3008: a source carries the image pins it is given, and only well-formed ones", async () => {
+  const pins = {
+    "busybox:1.37.0": `sha256:${"1".repeat(64)}`,
+    [`ghcr.io/example/app@sha256:${"e".repeat(64)}`]: `sha256:${"2".repeat(64)}`,
+  };
+  const pinned = await fixture();
+  await admit(pinned, async (admission) => {
+    const source = await admission.prepareSource({
+      run: "a".repeat(32),
+      metadata: metadata(),
+      imagePins: pins,
+    });
+    expect(JSON.parse(await Bun.file(source.path).text()).image_pins).toEqual(
+      pins
+    );
+    await source.assertFresh();
+  });
+  const plain = await fixture();
+  await admit(plain, async (admission) => {
+    const source = await admission.prepareSource({
+      run: "a".repeat(32),
+      metadata: metadata(),
+    });
+    // Without pins the envelope is what it was: the runtime sees no member.
+    expect(
+      Object.hasOwn(
+        JSON.parse(await Bun.file(source.path).text()),
+        "image_pins"
+      )
+    ).toBe(false);
+  });
+  for (const malformed of [
+    {},
+    { "busybox:1.37.0": "busybox:1.36" },
+    { [`sha256:${"d".repeat(64)}`]: `sha256:${"1".repeat(64)}` },
+    { "bus box": `sha256:${"1".repeat(64)}` },
+    { "busybox:1.37.0": `sha256:${"D".repeat(64)}` },
+  ]) {
+    const opts = await fixture();
+    await admit(opts, async (admission) => {
+      await expect(
+        admission.prepareSource({
+          run: "a".repeat(32),
+          metadata: metadata(),
+          imagePins: malformed as Record<string, string>,
+        })
+      ).rejects.toThrow("unsafe");
+      const root = join(opts.projectDir, ".internal", "native-authored-runs");
+      expect(
+        (await readdir(root)).filter((name) => name.endsWith(".json"))
+      ).toEqual([]);
+    });
+  }
+});
+
 test("source capabilities cannot escape the admission lifetime or replace a same-run source", async () => {
   const opts = await fixture();
   let source:

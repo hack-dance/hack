@@ -140,7 +140,12 @@ versions refuse; omitted fields retain their documented defaults.
   exclusive. It rejects explicit null, `if_not_present`, timed policies such as
   `daily`, `weekly` or `every_12h`, and other values. Inactive workloads are still
   validated. Omission stays absent in the normalized plan and preserves earlier
-  plan hashes; the compiler does not invent an acquisition default.
+  plan hashes; the compiler does not invent an acquisition default. The native
+  engine does not apply a pull policy to a native-format project yet: `hack up`
+  and, with the native engine selected, `hack config validate` and `hack doctor`
+  refuse an image workload that sets one, by service
+  (`native_image_pull_policy`). Without the field a missing image is pulled and
+  a present one is used as it is.
 - Acquisition policy is intent only. Validation and metadata planning do not
   inspect an image cache, contact a registry, build an image or authenticate a
   registry. Backend lowering and execution must qualify details such as Compose's
@@ -528,12 +533,21 @@ no project discovery or origin resolution. It cannot be combined with `--path`,
 `--env` or `--domain`.
 
 Image references are backend-neutral: a registry tag or `repository@sha256:` digest
-is valid authored configuration, and the Compose backend runs it. With an
-explicit `HACK_RUNTIME_BACKEND=native`, both modes also refuse a selected service or
-job image that is not a `sha256:` image content ID. The refusal is the native
-consumer's own closed `native_graph_admission` code and message, so validation
-predicts the refusal that `graph native plan` returns before startup reserves
-anything. Only image identity is checked here, not the rest of the native subset.
+is valid authored configuration on both engines. With the native engine selected,
+both modes also check each selected service or job image the way `hack up` does
+before it starts anything. A `name:tag`, a name with a registry host, a
+`repository@sha256:` digest and a `sha256:` image content ID are accepted; `hack up`
+resolves the first three to a content ID when the project starts
+([image references](native-authored-commands.md#image-references)). Any other form
+is refused by service and reference with `native_image_reference`, and an image
+workload that sets `pull_policy` with `native_image_pull_policy`. `--json` lists the
+refusals in `error.images` (`workloads`, `reference` when it can be shown, `code`,
+`reason`); `error.code` is the first refusal's code, and the message ends with the
+code `hack up` refuses the project with. When a native runtime is installed, its own
+form check is asked too (`runtime admit-image`, which uses no VM and no registry);
+without one, only this frontend's check runs. Nothing is pulled, so a valid result
+does not prove that an image exists or can be pulled. Only images are checked here,
+not the rest of the native subset.
 `--json` returns the authored normalized plan, including
 authored public literals and commands. Those values are intentionally visible;
 diagnostic redaction does not turn the plan into a secret-safe storage format.

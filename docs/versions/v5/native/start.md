@@ -121,6 +121,40 @@ when it gave one, and `hack doctor` as the next command. `up -d` and
 `up --json` report the same line. A Mac short of free disk or memory is refused
 in the same words for both formats (see below).
 
+A native-format project names each service's image in one of four ways:
+`name:tag`, a name with a registry host (`ghcr.io/org/app:1.2`),
+`name@sha256:<digest>`, or a `sha256:` image ID. Before `hack up` starts any
+service, it looks for each tag or digest in the VM and pulls the ones that are
+missing, as a Compose-format project on the native engine does. An image that
+is already in the VM is not pulled again. The first start in a new VM pulls
+every image, so allow time for it. `up` says "Resolving 2 image references; an
+image that is not in the native VM is pulled first." and then gives each image
+one line, "Image busybox:1.37.0: ready, resolved to sha256:…", which shows the
+exact image a tag stood for; `up -d` prints the same lines.
+
+A tag can move: the registry can point `app:1.2` at a new image. Hack asks the
+registry about a tag at most once in 24 hours. Inside that time `hack up` runs
+the image it found last and asks nothing. After it, the next `hack up` asks
+once and pulls the new image if the tag moved. If the registry cannot be
+reached then and the image is already in the VM, the start uses that image.
+`hack up --refresh-images` asks now, and `hack up --offline` asks nothing and
+refuses an image that is not in the VM. `HACK_NATIVE_IMAGE_TAG_TTL_SECONDS`
+changes the 24 hours (`0` asks on every start; see
+[mutable image tags](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#mutable-image-tags)).
+A `name@sha256:` reference cannot move, so it is not asked about again once it
+is in the VM.
+
+For a private registry, sign in with `docker login`. The native engine reads
+that sign-in and keeps no credential of its own. If an image cannot be resolved
+(not found, no network, access refused, rate limit), nothing of the project is
+started and `up` fails with one line per image that names the services, the
+image and the cause, for example "Service web: image busybox:9.99 was not found
+in its registry; check the name and the tag (registry_image_not_found)."
+`hack config validate` and `hack doctor` check the form of each image without
+contacting a registry. A service that sets `pull_policy` is refused
+(`native_image_pull_policy`): remove the field, because a missing image is
+pulled and a present one is used as it is.
+
 If a service's own process exits before the start is ready, for example because
 its command names a script that does not exist, `up` stops the failed start and
 fails with `E_SERVICE_EXITED`. The message names each service and its exit code

@@ -340,6 +340,13 @@ saved project and explicit branch selection. Text output lists service, containe
 current state and current health. JSON uses the ordinary result envelope with
 `data.backend: "native"`, `data.status`, `data.run`, historical `data.phase`, and
 `data.items`; each item includes service, container, state, health and exitCode.
+The item of a service whose route the run published also has `address`:
+`https://<hostname>` with the machine's native HTTPS port unless that is 443, read
+from the saved run's receipt and the machine's HTTPS selection (the environment,
+then the machine settings file). It is the address `up -d` prints in its closing
+line and a detached `restart` prints with its readiness message. Without a
+published route, or when the machine has no readable HTTPS selection, the item has
+no `address` and the table says "no address"; `ps` never fails for that reason.
 Only fresh runtime observations supply state and health. Stored readiness and phase
 do not prove that a service is still live.
 

@@ -273,6 +273,13 @@ last request showed; `hack up -d` and `--json` report the same once the cleanup
 is confirmed. [Troubleshooting](../troubleshooting.md) lists the three cases
 and what to change.
 
+Once it is ready, `hack up -d` ends with the project's address, for example
+"https://app.hack.local:8443  up in 3.2s · native", and `hack ps` shows the
+same address in the row of the routed service (`ps --json`: `address` on that
+item). The port is the machine's native HTTPS port and is left out when it is
+443. A project without a route, or a machine without native HTTPS, shows "no
+address".
+
 `hack down` in a native-format project that has nothing running and nothing
 retained prints "Nothing to recover: no native project state is retained for
 this selection; nothing was changed." and exits 0. That is the answer for a

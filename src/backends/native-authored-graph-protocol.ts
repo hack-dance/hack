@@ -72,6 +72,29 @@ export type NativeAuthoredRoute = {
   readonly hostnames: readonly string[];
   readonly port: number;
 };
+/**
+ * The address of a ready run's published route (HACK-3013): its hostname on
+ * the HTTPS port the machine serves native routes on, written without the
+ * port when that is 443. Undefined when the run published no route or the
+ * machine has no native HTTPS port, so no address is invented. Pure.
+ */
+export function nativeAuthoredRouteAddress(opts: {
+  readonly route: NativeAuthoredRoute | undefined;
+  readonly httpsPort: number | null | undefined;
+}): string | undefined {
+  const hostname = opts.route?.hostnames[0];
+  const port = opts.httpsPort;
+  if (
+    hostname === undefined ||
+    typeof port !== "number" ||
+    !Number.isSafeInteger(port) ||
+    port < 1 ||
+    port > 65_535
+  ) {
+    return;
+  }
+  return `https://${hostname}${port === 443 ? "" : `:${port}`}`;
+}
 const HOSTNAME =
   /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 /** One to eight sorted, distinct canonical hostnames and a port; anything else refuses. */

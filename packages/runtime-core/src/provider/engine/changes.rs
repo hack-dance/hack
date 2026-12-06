@@ -180,7 +180,10 @@ mod tests {
         }
     }
     fn path(name: &str) -> Socket {
-        Socket(std::env::temp_dir().join(format!("hc-changes-{}-{name}.sock", std::process::id())))
+        Socket(
+            crate::socket_test_parent()
+                .join(format!("hc-changes-{}-{name}.sock", std::process::id())),
+        )
     }
     /// Whether `peer` reaches end of file within `limit`, reading nonblocking (no
     /// socket option, which macOS refuses on a stream whose other end is shut).

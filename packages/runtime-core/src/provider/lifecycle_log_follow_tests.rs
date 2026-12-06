@@ -11,7 +11,7 @@ use std::sync::{
 struct Fixture(std::path::PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        let path = crate::socket_test_parent().join(format!(
             "log-leases-{}-{}",
             std::process::id(),
             crate::next_test_scratch()

@@ -560,10 +560,11 @@ routedCase(
  * and has to be justified by raising its bound in the same change. Before
  * HACK-2981 the same commands took 627, 970, 718, 91, 970, 970 and 1,524
  * reads; before HACK-2986 they took 459, 698, 518, 67, 698, 698 and 742.
+ * Before HACK-2987 preparation took 264.
  * The lock-free load takes none: a bound of 0 is exact.
  */
 const ROUTED_READ_BOUNDS = {
-  prepare: 264,
+  prepare: 199,
   preparationStop: 497,
   publish: 451,
   load: 0,

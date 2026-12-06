@@ -375,6 +375,24 @@ export function nativeAuthoredStartStartedNothing(
 }
 
 /**
+ * Whether a detached owner sends its launcher the closed error of this failed
+ * start, so `up -d` and `up --json` print the foreground's code, sentence and
+ * detail. A pre-VM refusal is sent (HACK-2909). So is a start whose published
+ * route did not answer (HACK-2946), once its cleanup is confirmed: nothing of
+ * the run is left to inspect, and the sentence that names the route and the
+ * port is the whole report. Every other outcome keeps "startup was not
+ * confirmed".
+ */
+export function nativeAuthoredStartReachesLauncher(
+  error: NativeAuthoredProjectStartError
+): boolean {
+  return (
+    nativeAuthoredStartStartedNothing(error) ||
+    (error.outcome === "removed" && error.routeUnanswered !== undefined)
+  );
+}
+
+/**
  * HACK-2972: the exit of a foreground `up` or `restart` whose run was stopped
  * because the shared HTTPS owner ended under it, or undefined for any other
  * failure. The run had started, so this is not a startup refusal: one line on
@@ -425,7 +443,7 @@ function startupRefusal(error: unknown): number {
       logger.info({ message: canceledNote });
       return 130;
     }
-    if (!nativeAuthoredStartStartedNothing(error)) {
+    if (!nativeAuthoredStartReachesLauncher(error)) {
       // Only `up` enters the phase (see `tryNativeAuthoredCommand`); this
       // only leaves it, so restart keeps its own unconfirmed-start report.
       nativeDetachedUpPrestart(false);
@@ -457,7 +475,10 @@ function startupRefusal(error: unknown): number {
  * refusal whose cause this frontend could name (HACK-2963) it also carries
  * `unsupported`, the list `hack config validate --json` gives in
  * `native_start.unsupported`, and `reasons`, one fixed sentence per cause;
- * both are absent when no cause is known. Pure.
+ * both are absent when no cause is known. For a published route that did not
+ * answer before ready (HACK-2946) it carries `route`: the hostname, the
+ * service's port, what the last request showed and how long the wait lasted.
+ * Pure.
  */
 export function nativeAuthoredStartRefusal(
   error: NativeAuthoredProjectStartError
@@ -478,6 +499,7 @@ export function nativeAuthoredStartRefusal(
       ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
       ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
       ...nativeStartRefusalDetail(error.subsetRefusals),
+      ...(error.routeUnanswered ? { route: error.routeUnanswered } : {}),
     },
   });
 }

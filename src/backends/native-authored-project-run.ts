@@ -147,7 +147,8 @@ type SourceOptions = {
   readonly hookPermit?: NativeHookFilePin;
   /**
    * The frontend takes an HTTPS lease for the project's one route, so the
-   * runtime's owner may admit and publish it (HACK-2908). Never with hooks.
+   * runtime's owner may admit and publish it (HACK-2908). With a finite-hook
+   * permit too (HACK-2947); never with a host-process permit (version 5).
    */
   readonly publishRoute?: boolean;
   /** The machine's routing domain the frontend's own compile received. */
@@ -423,9 +424,14 @@ function validGlobalDomain(value: unknown): value is string | undefined {
     (typeof value === "string" && value.length > 0 && value.length <= 253)
   );
 }
-/** The exact key set of a stored source: the fixed keys plus the optional ones present. */
-function sourceKeys(value: Record<string, unknown>, hook: boolean): boolean {
-  const optional = hook ? [] : ["global_domain", "publish_route"];
+/**
+ * The exact key set of a stored source: the fixed keys plus the optional ones
+ * present. A host-process source (version 5) never carries the route keys.
+ */
+function sourceKeys(value: Record<string, unknown>): boolean {
+  const hook = value.version === 3 || value.version === 5;
+  const optional =
+    value.version === 5 ? [] : ["global_domain", "publish_route"];
   const expected = [
     "branch",
     "env_metadata",
@@ -469,18 +475,23 @@ function sourceText(store: Store, input: SourceOptions) {
         validHookPin(input.hookPermit) &&
         nativeHookPermitIssued(input.hookPermit)
       )) ||
-    // The runtime refuses both fields on a hook source.
-    (input.hookPermit !== undefined &&
-      (input.publishRoute === true || input.globalDomain !== undefined)) ||
     !validGlobalDomain(input.globalDomain)
   ) {
     return refused();
   }
+  const version =
+    input.hookPermit === undefined
+      ? 2
+      : (nativeHookPermitVersion(input.hookPermit) ?? refused());
+  // The runtime refuses both fields on a host-process source.
+  if (
+    version === 5 &&
+    (input.publishRoute === true || input.globalDomain !== undefined)
+  ) {
+    return refused();
+  }
   const text = JSON.stringify({
-    version:
-      input.hookPermit === undefined
-        ? 2
-        : (nativeHookPermitVersion(input.hookPermit) ?? refused()),
+    version,
     kind: "native-graph-source",
     project: store.identity.projectRoot,
     branch: store.identity.branch,
@@ -956,7 +967,7 @@ async function readRetainedSource(store: Store, path: string, run: string) {
   if (
     !(
       isRecord(value) &&
-      sourceKeys(value, value.version === 3 || value.version === 5) &&
+      sourceKeys(value) &&
       (value.version === 2 ||
         ((value.version === 3 || value.version === 5) &&
           validHookPin(value.hook_permit)))
@@ -1772,6 +1783,25 @@ async function requireStopPath(path: string): Promise<void> {
   }
 }
 
+/**
+ * HACK-2997: a project that was never started has no run folder. For a stop
+ * that is the same fact as a folder with no Ready or start file: no owner
+ * could be asked, and no stop request was dispatched. Raise the same routing
+ * hint, so `hack down` answers from its own read-only check of what is
+ * retained instead of the catch-all refusal. A folder that exists but cannot
+ * be held safely keeps its refusal.
+ */
+async function requireRunStore(
+  scope: NativeAuthoredProjectRunScope
+): Promise<void> {
+  await storage(scope, false, (store) => {
+    if (!store) {
+      throw new NativeAuthoredStopUnavailableError();
+    }
+    return Promise.resolve();
+  });
+}
+
 export async function stopNativeAuthoredProject(input: {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly timeoutMs: number;
@@ -1808,6 +1838,7 @@ export async function stopNativeAuthoredProject(input: {
         }
       }
     : undefined;
+  await requireRunStore(opts.scope);
   await withNativeAuthoredProjectRecoveryStorage(opts.scope, async (store) => {
     for (const path of [store.ready, store.start]) {
       await requireStopPath(path);

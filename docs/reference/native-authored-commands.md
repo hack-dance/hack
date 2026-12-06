@@ -333,6 +333,37 @@ native-format project runs linux/arm64 images only. This change adds nothing to
 `hack pull`, and a refresh applies when a project starts, so stop a running project
 with `hack down` before `hack up --refresh-images`.
 
+## `open`
+
+`hack open` and `hack open --json` resolve the address of a native-format project
+on the native engine from its configuration and the machine's native HTTPS
+selection (the environment, then the machine settings file, then the setup
+Caddy), the same inputs a start reads. They make no runtime request, read no
+saved run and start nothing, so the answer does not depend on whether the
+project runs. For the one route shape the native engine serves, the address is
+`https://<project hostname>` with the native HTTPS port unless that is 443: the
+value `ps` shows as `address` and `up -d` prints in its closing line for a ready
+run. `--json` prints `{ "url": "<address>" }`.
+
+| Case | Result |
+| --- | --- |
+| No target, `www`, or the name of the route | The address; exit 0 |
+| The project has no `routes.http` entry | `E_NATIVE_PROJECT_UNSUPPORTED`: "This project has no HTTP route, so it has no address to open. Add one under routes.http in the project configuration."; exit 1 |
+| A route of another shape, an `open` preference, or `--branch` | `E_NATIVE_PROJECT_UNSUPPORTED`: "This project has no address on the native engine yet: <reason>.", with the reason `hack up` and `config validate` give; exit 1 |
+| The machine has no native HTTPS | The same refusal, with "its route needs native HTTPS, which is not configured on this machine"; exit 1 |
+| Any other target, including `logs` and a full URL | `E_NATIVE_PROJECT_UNSUPPORTED`: the target is not the project's route; exit 1 |
+| `--prefer alias` | `E_USAGE`: the served route has no OAuth alias; `--prefer auto` and `--prefer dev` give the address |
+| The configuration does not compile | `E_CONFIG_INVALID`, pointing to `hack config validate`; exit 1 |
+
+`open` does not check host processes or host bindings: a project that has a
+route beside them gets its address here, and `hack up` refuses the route and
+says so. On the Compose backend a native-format project still opens from its
+saved run.
+
+![How hack open finds the address](../diagrams/native-open-address.png)
+[SVG](../diagrams/native-open-address.svg) ·
+[Source](../diagrams/native-open-address.mmd)
+
 ## Saved-run `ps`
 
 `ps` and `ps --json` issue one authenticated `observe` request for the exact

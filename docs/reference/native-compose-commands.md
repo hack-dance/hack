@@ -37,8 +37,56 @@ fallback.
 
 ## Execution and completion
 
-The first command slice supports whole-project detached `up`, `restart`, `run`,
-`down`, `ps`, plain `logs`, and `exec`. Startup runs in two phases. Native image
+These commands act on the whole project: `up` (in the foreground, or detached
+with `--detach` or `--json`), `restart`, `run`, `down`, `ps`, plain `logs`, and
+`exec`. A form or option this path does not support yet is refused with one line
+that names it, for example `hack down: --remove-data is not supported for a
+native-format project on the Compose backend yet.`
+
+Without `--json`, `hack up --detach` ends with the started line
+(`<address>  up in 2.5s · compose`, or `no address` for a project with no route),
+`hack restart` with the same line reading `restarted in`, and `hack down` with
+`✓ services  stopped · 1.9s`. The stopped line adds `data retained` when the
+project declares storage, and reads `nothing changed` when the project was
+already stopped. A routed project's line also counts its routes as
+warming, as a Compose-file project's does: the start checks that each route is
+dispatched, not that the application answers.
+
+Plain `hack up` runs three existing commands in one process and saves no state of
+its own. It starts the project as `hack up --detach` does and prints the started
+line, then follows the service logs as `hack logs --follow` does. Ctrl-C (or
+SIGTERM) ends the log follower and runs the same stop as `hack down`: owned
+containers and the network are removed, volumes are kept, and declared down hooks
+run. It then prints the stopped line and exits 130 (143 after SIGTERM); a failed
+stop returns the stop's own exit code instead. In an interactive terminal the log
+follower holds the terminal's foreground, so Ctrl-C reaches the follower and not
+`hack up` itself. `hack up` takes the follower's reported interrupt as the signal
+and stops the project in the same way.
+
+![Foreground up: starting, following logs, stopping](state-charts/native-compose-foreground-up.svg)
+
+- A signal during startup cancels the start, exactly as it cancels
+  `hack up --detach`. No stop runs.
+- A second signal during the stop cancels the stop, exactly as it cancels
+  `hack down`. Run `hack down` to finish it.
+- If the logs end without a signal (every container exited, or the engine went
+  away), `hack up` returns the follower's exit code and leaves the project as it
+  is.
+- A closed terminal or a killed `hack up` leaves the project running; `hack down`
+  stops it.
+
+A Compose-file project differs here: its foreground `hack up` stays attached to
+`docker compose up`, and Ctrl-C leaves the containers stopped, keeps the network
+and skips down hooks.
+
+`--wait` belongs to a detached start. `hack up --wait` without `--detach` or
+`--json` is a usage error on the Compose backend, with the same line for both
+configuration formats: `On the Compose backend, --wait needs -d (or --json):
+docker compose up --wait runs detached.` A detached start of a native-format
+project always waits for its services and routes, as described below, so
+`hack up --detach --wait` is accepted and behaves as `hack up --detach`.
+
+Startup runs in two phases. Native image
 builds use the image budget (`HACK_COMPOSE_IMAGE_TIMEOUT_MS`, default 30
 minutes); container start, readiness and route verification then use the start
 budget (`HACK_COMPOSE_STARTUP_TIMEOUT_MS`, default 90 seconds), which begins
@@ -464,7 +512,7 @@ that did not retain that boundary.
 
 ## Remaining coverage
 
-This slice explicitly refuses foreground or partial-service startup, non-plain
+This slice explicitly refuses partial-service startup, non-plain
 logs, pruning options, persistent host
 processes, browser opening, route
 bindings, typed host/gateway endpoints, TCP endpoint derivation, and HTTP/TCP
@@ -486,6 +534,13 @@ The smaller `native-format-compose-backend` scenario uses the same prerequisites
 and a cached `oven/bun:1.4.4-slim` image. It checks only the base case: a project
 authored only in the native format reaches `ready` with `up`, reports its service
 running with `ps`, stops with `down`, and gains no Compose or legacy config file.
+It then repeats `up --detach`, `restart` and `down` without `--json` and expects
+each closing line.
+`native-format-compose-foreground` starts the same kind of project with plain
+`hack up`, waits for the started line and a followed log line, sends one
+interrupt to the CLI's process group, and expects exit 130, the stopped line and
+no owned container or network. It then runs the same command as the foreground
+job of a real pseudo-terminal, types Ctrl-C there and expects the same result.
 
 Container checks do not establish normal browser routing, native trust, host
 lifecycle recovery, persistent host ownership, or interactive TTY acceptance.

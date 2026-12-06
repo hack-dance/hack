@@ -280,6 +280,16 @@ item). The port is the machine's native HTTPS port and is left out when it is
 443. A project without a route, or a machine without native HTTPS, shows "no
 address".
 
+`hack open` opens the same address, and `hack open --json` prints it as `url`.
+It reads the address from the project configuration and the machine's native
+HTTPS port, so it gives the same answer before the first `hack up`, while the
+project runs and after `hack down`; it starts nothing and does not check that
+the address answers. `hack open web` (the name of the route) gives the same
+address. A project without a route has no address: `hack open` says "This
+project has no HTTP route, so it has no address to open." and exits 1. A route
+the native engine does not serve yet, or a machine without native HTTPS, is
+refused with the reason `hack up` gives.
+
 `hack down` in a native-format project that has nothing running and nothing
 retained prints "Nothing to recover: no native project state is retained for
 this selection; nothing was changed." and exits 0. That is the answer for a

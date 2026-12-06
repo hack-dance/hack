@@ -87,20 +87,30 @@ export class NativeComposeProxyAccessError extends Error {
   }
 }
 
-/** Verify live read access before any project effect; never repair or replace the proxy here. */
+/**
+ * Verify live read access before any project effect; never repair or replace the proxy here.
+ *
+ * The admin read sits between two reads of the binding. With `opening: "caller"`
+ * the caller read `binding` from the engine in the statement before this call
+ * and nothing ran in between, so that read is the opening one and this reads the
+ * binding only after the admin read.
+ */
 export async function assertNativeComposeProxyAccess(opts: {
   readonly binding: NativeComposeIngressBinding;
   readonly signal?: AbortSignal;
+  readonly opening?: "caller";
 }): Promise<void> {
   try {
     const selected = {
       binding: Object.freeze({ ...opts.binding }),
       signal: opts.signal,
     };
-    await observeNativeComposeIngress({
-      expected: selected.binding,
-      signal: selected.signal,
-    });
+    if (opts.opening !== "caller") {
+      await observeNativeComposeIngress({
+        expected: selected.binding,
+        signal: selected.signal,
+      });
+    }
     nativeComposeProxyRoutesMatch({
       servers: await readActiveProxy(selected),
       expected: [],

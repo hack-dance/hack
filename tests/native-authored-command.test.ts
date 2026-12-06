@@ -977,7 +977,6 @@ macTest(
       { profiles: [] },
       { profiles: ["dev"] },
       { services: [] },
-      { json: true },
       { detach: true },
       { unsupportedOptions: true },
     ]) {

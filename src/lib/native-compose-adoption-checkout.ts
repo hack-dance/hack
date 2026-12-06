@@ -35,10 +35,19 @@ function refuse(): never {
 function identity(info: Identity): Identity {
   return Object.freeze({ dev: info.dev, ino: info.ino });
 }
+/**
+ * `directoriesRechecked`: the caller rechecked `directories` itself, in one
+ * batch, directly before this call. A `.git` directory then has nothing more
+ * to prove. A linked worktree still reads its pointer files and rechecks its
+ * folders after them.
+ */
+type AssertFresh = (current?: {
+  readonly directoriesRechecked?: boolean;
+}) => Promise<void>;
 function capability(opts: {
   readonly identity: Identity | LinkedAdoptionGitIdentity;
   readonly directories: readonly HeldDirectory[];
-  readonly assertFresh: () => Promise<void>;
+  readonly assertFresh: AssertFresh;
 }) {
   const result = { ...opts, directories: Object.freeze([...opts.directories]) };
   for (const key of Object.keys(result)) {
@@ -91,12 +100,14 @@ export async function acquireLegacyComposeAdoptionCheckout(input: {
       return capability({
         identity: identity(held.info),
         directories,
-        assertFresh: async () => {
+        assertFresh: async (current = {}) => {
           try {
             if (opts.signal?.aborted) {
               refuse();
             }
-            await recheckDirectories(directories);
+            if (!current.directoriesRechecked) {
+              await recheckDirectories(directories);
+            }
           } catch (error: unknown) {
             keepDirectoryMode(error);
             refuse();

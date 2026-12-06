@@ -1775,7 +1775,7 @@ mod tests {
     }
     fn socket_path() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        std::env::temp_dir().join(format!(
+        crate::socket_test_parent().join(format!(
             "hce-{}-{}.sock",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

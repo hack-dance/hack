@@ -570,7 +570,7 @@ mod tests {
                 net::UnixListener,
             },
         };
-        let root = crate::unique_test_root(&std::env::temp_dir(), "hack-bridge-sockets");
+        let root = crate::unique_test_root(&crate::socket_test_parent(), "hack-bridge-sockets");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let path = root.join("bridge-00.sock");
         let listener = UnixListener::bind(&path).unwrap();

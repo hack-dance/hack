@@ -467,8 +467,14 @@ export type NativeComposeRouteClaims = {
   reopen(
     reference: NativeComposeRouteReference
   ): Promise<NativeComposeRouteAttempt>;
-  /** Read-only: the referenced original claim tokens and inodes remain active. */
-  assertHeld(reference: NativeComposeRouteReference): Promise<void>;
+  /**
+   * Read-only: the referenced original claim tokens and inodes remain active.
+   * Returns the attempt read by the same scan, so a caller that needs both the
+   * attempt and the held proof reads the journals once.
+   */
+  assertHeld(
+    reference: NativeComposeRouteReference
+  ): Promise<NativeComposeRouteAttempt>;
   /** Synchronize uncertain intent before invoking any engine child/effect. */
   markEffectsPossible(attempt: NativeComposeRouteAttempt): Promise<void>;
   /** Only the live armed attempt can complete; reopened uncertainty cannot. */
@@ -1494,7 +1500,9 @@ export async function openNativeComposeRouteClaims(opts: {
           ) {
             refuse();
           }
+          const result = asAttempt(record);
           await check();
+          return result;
         });
       },
       markEffectsPossible: (attempt) =>

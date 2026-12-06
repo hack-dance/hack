@@ -80,8 +80,10 @@ function inexpressibleFieldsOfService(
 /**
  * Reads the repository-root Compose files (the ones `hack init` reports as
  * existing) and lists each service field the native format cannot express:
- * published `ports`, `env_file` and build `args`. Read-only. A file that is not
- * a YAML mapping is named in `unreadable` instead of being treated as clean.
+ * published `ports`, `env_file` and build `args`, whether written on the
+ * service or inherited through an anchor or merge key. Read-only. A file that
+ * is not a YAML mapping is named in `unreadable` instead of being treated as
+ * clean.
  */
 export async function findNativeInexpressibleComposeFields(opts: {
   readonly repoRoot: string;
@@ -92,7 +94,10 @@ export async function findNativeInexpressibleComposeFields(opts: {
     const file = basename(path);
     let parsed: unknown;
     try {
-      parsed = YAML.parse((await readTextFile(path)) ?? "");
+      // Compose resolves YAML merge keys (`<<: *defaults`), which the yaml
+      // library leaves off by default; a field a service inherits from an
+      // extension anchor counts as set on that service.
+      parsed = YAML.parse((await readTextFile(path)) ?? "", { merge: true });
     } catch {
       unreadable.push(file);
       continue;

@@ -628,6 +628,69 @@ test("the Compose field scan lists only fields that are set", async () => {
   expect(scan.unreadable).toEqual(["compose.yaml"]);
 });
 
+test(
+  "the Compose field scan sees fields inherited through anchors and merge keys",
+  async () => {
+    const fx = await fixture();
+    await writeFile(
+      join(fx.repo, "docker-compose.yml"),
+      [
+        "x-app: &app",
+        "  image: acme/app:1",
+        "  ports:",
+        '    - "3000:3000"',
+        "x-env: &env",
+        "  env_file: .env",
+        "x-build: &build",
+        "  context: .",
+        "  args:",
+        "    NODE_ENV: development",
+        "x-ports: &ports",
+        '  - "8080:8080"',
+        "services:",
+        "  merged:",
+        "    <<: *app",
+        "  merged-list:",
+        "    <<: [*app, *env]",
+        "    ports: []",
+        "  merged-build:",
+        "    build:",
+        "      <<: *build",
+        "  aliased-build:",
+        "    build: *build",
+        "  aliased-ports:",
+        "    image: acme/edge:1",
+        "    ports: *ports",
+        "  plain:",
+        "    image: acme/plain:1",
+        "",
+      ].join("\n")
+    );
+
+    const scan = await findNativeInexpressibleComposeFields({
+      repoRoot: fx.repo,
+    });
+    expect(scan.unreadable).toEqual([]);
+    expect(
+      scan.fields.map(({ service, field }) => `${service}.${field}`).sort()
+    ).toEqual([
+      "aliased-build.build.args",
+      "aliased-ports.ports",
+      "merged-build.build.args",
+      "merged-list.env_file",
+      "merged.ports",
+    ]);
+
+    // The same file through the CLI: refused by field, nothing written.
+    const init = await hack(fx, ["init", "--auto", "--native"]);
+    expect(init.exitCode).toBe(1);
+    expect(init.output).toContain("E_USAGE");
+    expect(init.output).toContain("services.merged.ports");
+    await expectNothingWritten(fx);
+  },
+  SPAWN_TIMEOUT_MS
+);
+
 test("the Compose refusal groups the fields by file", () => {
   const refusal = nativeInitComposeRefusal({
     fields: [

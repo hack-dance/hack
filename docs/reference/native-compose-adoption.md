@@ -1087,29 +1087,45 @@ generations (version 14) are affected; every other family reads as before.
    `publish` took before it committed `switching`.
 5. **Rollback.** The stop proof carried by the `releasing` save enters with
    the complete read taken after the originals were restored.
-6. **Preparation.** Three of its rechecks keep their source, layout and
-   projection checks only: the two after the baseline read, and the one after
-   the manifest is written. Four complete reads remain: the baseline, the
-   read before the generation folder and the route claim, the read after
-   which the new claim is kept, and the store's read of the new generation
+6. **Preparation.** Its rechecks keep their source, layout and projection
+   checks only: the two after the baseline read, the one after the manifest
+   is written and, since HACK-2987, the one after the new claim is read back.
+   Three complete reads remain: the baseline, the read before the generation
+   folder and the route claim, and the store's read of the new generation
    before the receipt is saved. A dry run takes two complete reads, not four.
 
-Two reads were candidates and stay complete:
+One read was a candidate and stays complete:
 
 - **Rollback's read before the file restore.** Only the private
   `rolling-back` commit lies between rollback's first read and it, but it is
   the read nearest the restore of the original files.
-- **Preparation's last recheck.** A refusal there still rolls the new route
-  claim back. A refusal one step later, at the store's read, does not: the
-  claim stays held, no receipt names it, and a later preparation stops on
-  it. That gap is the same before and after this change; keeping the recheck
-  complete keeps it as narrow as it was.
+
+**The new route claim of a refused preparation (HACK-2987).** Preparation
+acquires the new route claim before it writes the generation folder, and no
+receipt names that claim until the store saves the receipt as `prepared`.
+Only the claim attempt that acquired a claim can roll it back.
+
+- Preparation keeps that attempt open and hands it to the store.
+- A refusal of the store's read of the new generation, or of the receipt
+  save before its commit, rolls the claim back. The same preparation
+  succeeds once the cause is gone.
+- A refusal after the commit has replaced the receipt keeps the claim: the
+  receipt names it.
+- Before this change the store's refusal kept the claim with no receipt
+  naming it, and every later `hack config adopt` in the project was refused
+  with a route claim conflict. Preparation's last recheck stayed a complete
+  read only to keep that window narrow. It now reads the sources only: the
+  store's complete read follows it, and a refusal there has the result a
+  refusal at the recheck had.
+
+Not covered: a Hack process killed between the claim and the receipt save
+still leaves the claim held with no receipt naming it.
 
 Docker reads per step of the two-service, one-route test fixture:
 
 | Step | Before | After |
 | --- | ---: | ---: |
-| Preparation | 459 | 264 |
+| Preparation | 459 | 199 |
 | Stop after preparation | 698 | 497 |
 | Publication | 518 | 451 |
 | Saved read | 67 | 0 |
@@ -1118,7 +1134,8 @@ Docker reads per step of the two-service, one-route test fixture:
 | Rollback | 742 | 675 |
 
 `native-compose-adoption-routing-reads.test.ts` pins the "After" column as
-upper bounds; the saved read is pinned at exactly none.
+upper bounds; the saved read is pinned at exactly none. Preparation took 264
+until HACK-2987 reduced its last recheck.
 
 Docker calls and wall time per command of the `config-adopt-routed` Docker
 scenario on one private Linux engine, single runs. Since this change the

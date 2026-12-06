@@ -604,6 +604,8 @@ export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
     "portable env list/overlay refusal contracts must gate light PRs; its macOS run predates the pool table (the retired word rule matched HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK)",
   "tests/native-compose-up-usage.test.ts":
     "portable up/restart/down/ps usage-error contracts of a native-format project on Compose must gate light PRs; its macOS run predates the pool table (the retired word rule matched the private CLI environment helper)",
+  "tests/native-compose-storage-docker-client.test.ts":
+    "each host's C compiler builds the storage fixture's Docker client, and storage command tests of both pools depend on it matching the shell client (HACK-3033)",
   ...DOCTOR_OUTPUT_TESTS,
 };
 

@@ -198,6 +198,10 @@ when the table was introduced and make such an assertion are in that list.
 `tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
 the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
 on the Compose backend, which need no engine, and takes about ten Linux seconds.
+`tests/native-compose-storage-docker-client.test.ts` runs on both hosts for a
+different reason: each host's C compiler builds the fake Docker client of the
+storage command fixture, storage command tests of both pools use that client,
+and this file holds it to the shell client it replaces. It takes about a second.
 The
 deferral report separates files already run on Linux
 from files awaiting all execution; both still await macOS qualification.

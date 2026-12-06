@@ -187,7 +187,7 @@ import { enforceProjectPrerequisites } from "./project-prerequisites.ts";
 import { readProjectSettings } from "./project-settings.ts";
 import type { serializeProjectAutostart } from "./project-views.ts";
 import { activeRuntimeEngine, type EngineSelection } from "./runtime-engine.ts";
-import { run } from "./shell.ts";
+import { type RunOptions, run } from "./shell.ts";
 
 type Operation = "up" | "restart" | "down" | "ps" | "logs" | "exec" | "run";
 export type NativeComposeCommandOptions = {
@@ -728,6 +728,7 @@ async function runSavedProcess(opts: {
   readonly document: PrivateDocument;
   readonly base: RuntimeBaseOptions;
   readonly signal: AbortSignal;
+  readonly onLogsCancelled?: SavedLogsCancelled;
 }) {
   const { options, generation, document, base } = opts;
   if (options.operation === "exec") {
@@ -772,8 +773,30 @@ async function runSavedProcess(opts: {
       forwardSignals: true,
       signal: opts.signal,
       ...((options.follow ?? true) ? {} : { timeoutMs: 15_000 }),
+      ...(opts.onLogsCancelled
+        ? { onExit: reportLogsCancelled(opts.onLogsCancelled) }
+        : {}),
     }
   );
+}
+
+/**
+ * Called when a signal ended the saved `logs` process, with 130 for SIGINT and
+ * 143 for SIGTERM. In an interactive terminal the process runs as the
+ * terminal's foreground group, so Ctrl-C reaches it and never this process:
+ * its reported cancellation is then the only record of the interrupt.
+ */
+type SavedLogsCancelled = (exit: ForegroundSignalExit) => void;
+
+function reportLogsCancelled(
+  report: SavedLogsCancelled
+): NonNullable<RunOptions["onExit"]> {
+  return (event) => {
+    if (event.cancelled && (event.exitCode === 130 || event.exitCode === 143)) {
+      report(event.exitCode);
+    }
+    return Promise.resolve();
+  };
 }
 
 function nativeComposePsAddresses(input: {
@@ -810,6 +833,8 @@ async function savedCommand(opts: {
   readonly options: NativeComposeCommandOptions;
   readonly store: NativeComposeGenerationStore;
   readonly signal: AbortSignal;
+  /** `logs` only: see `SavedLogsCancelled`. */
+  readonly onLogsCancelled?: SavedLogsCancelled;
 }): Promise<number> {
   const { options, store, signal } = opts;
   if (options.recover) {
@@ -1177,6 +1202,7 @@ async function savedCommand(opts: {
         document,
         base,
         signal,
+        onLogsCancelled: opts.onLogsCancelled,
       });
     },
   });
@@ -2696,12 +2722,13 @@ async function foregroundUp(opts: {
           "Following logs. Ctrl-C stops the project; hack up --detach leaves it running.\n"
         );
       }),
-    follow: (signal) =>
+    follow: (signal, cancelled) =>
       withSavedNativeComposeStore(opts, (store) =>
         savedCommand({
           options: { ...saved, operation: "logs", follow: true },
           store,
           signal,
+          onLogsCancelled: cancelled,
         })
       ),
     stop: (signal) =>

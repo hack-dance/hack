@@ -49,7 +49,10 @@ line, then follows the service logs as `hack logs --follow` does. Ctrl-C (or
 SIGTERM) ends the log follower and runs the same stop as `hack down`: owned
 containers and the network are removed, volumes are kept, and declared down hooks
 run. It then prints the stopped line and exits 130 (143 after SIGTERM); a failed
-stop returns the stop's own exit code instead.
+stop returns the stop's own exit code instead. In an interactive terminal the log
+follower holds the terminal's foreground, so Ctrl-C reaches the follower and not
+`hack up` itself. `hack up` takes the follower's reported interrupt as the signal
+and stops the project in the same way.
 
 ![Foreground up: starting, following logs, stopping](state-charts/native-compose-foreground-up.svg)
 
@@ -477,7 +480,7 @@ that did not retain that boundary.
 
 ## Remaining coverage
 
-This slice explicitly refuses foreground or partial-service startup, non-plain
+This slice explicitly refuses partial-service startup, non-plain
 logs, pruning options, persistent host
 processes, browser opening, route
 bindings, typed host/gateway endpoints, TCP endpoint derivation, and HTTP/TCP
@@ -502,7 +505,8 @@ running with `ps`, stops with `down`, and gains no Compose or legacy config file
 `native-format-compose-foreground` starts the same kind of project with plain
 `hack up`, waits for the started line and a followed log line, sends one
 interrupt to the CLI's process group, and expects exit 130, the stopped line and
-no owned container or network.
+no owned container or network. It then runs the same command as the foreground
+job of a real pseudo-terminal, types Ctrl-C there and expects the same result.
 
 Container checks do not establish normal browser routing, native trust, host
 lifecycle recovery, persistent host ownership, or interactive TTY acceptance.

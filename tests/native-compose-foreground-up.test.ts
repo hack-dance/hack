@@ -273,3 +273,55 @@ test("a follower that fails without a signal reports its failure", async () => {
   expect(run.events).toEqual(["start", "started"]);
   expect(run.subscribed()).toBe(false);
 });
+
+test("a terminal Ctrl-C that only the follower sees still stops the project", async () => {
+  // In an interactive terminal the follower is the foreground process group:
+  // the interrupt reaches it and no signal handler of this process runs.
+  const run = harness();
+  const code = await runNativeComposeForegroundUp({
+    ...run.steps,
+    follow: (_signal, cancelled) => {
+      run.events.push("follow");
+      cancelled(130);
+      return Promise.resolve(130);
+    },
+  });
+  expect(code).toBe(130);
+  expect(run.events).toEqual(["start", "started", "follow", "stop", "stopped"]);
+});
+
+test("a terminal SIGTERM that only the follower sees stops the project and exits 143", async () => {
+  const run = harness();
+  const code = await runNativeComposeForegroundUp({
+    ...run.steps,
+    follow: (_signal, cancelled) => {
+      run.events.push("follow");
+      cancelled(143);
+      return Promise.resolve(143);
+    },
+  });
+  expect(code).toBe(143);
+  expect(run.events).toEqual(["start", "started", "follow", "stop", "stopped"]);
+});
+
+test("the follower's cancellation does not replace an earlier signal", async () => {
+  const run = harness();
+  const code = await runNativeComposeForegroundUp({
+    ...run.steps,
+    follow: (_signal, cancelled) => {
+      run.events.push("follow");
+      run.signal(130);
+      // The raised cancellation ends the follower as a termination.
+      cancelled(143);
+      return Promise.resolve(143);
+    },
+  });
+  expect(code).toBe(130);
+  expect(run.events).toEqual(["start", "started", "follow", "stop", "stopped"]);
+});
+
+test("a follower that exits 130 without a cancellation leaves the project running", async () => {
+  const run = harness({ follow: () => Promise.resolve(130) });
+  expect(await runNativeComposeForegroundUp(run.steps)).toBe(130);
+  expect(run.events).toEqual(["start", "started"]);
+});

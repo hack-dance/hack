@@ -1,0 +1,36 @@
+---
+title: RouteChecks · up and restart
+---
+stateDiagram-v2
+  direction TB
+  classDef live stroke-width:1.6px
+  [*] --> claimed : check, claim
+  claimed --> entered : guard, intent, guard
+  entered --> armed : arm [after guard]
+  entered --> prepared : enroll or build
+  prepared --> armed : check, arm
+  armed --> started : guard, compose up
+  started --> verified : ready, verify
+  verified --> finalized : owned read [no hook]
+  verified --> hooked : guards, after hook
+  hooked --> finalized : owned read, check
+  finalized --> completed : check, complete
+  completed --> [*] : check, release
+  note right of prepared
+    Storage enrollment or a
+    build ran after the guard,
+    so arming checks routing
+    itself.
+  end note
+  note left of hooked
+    With an after hook every
+    guard and the first pass
+    read routing.
+  end note
+  note right of completed
+    INV EffectsGuarded: every
+    effect has a routing check
+    since the effect before it.
+  end note
+  class claimed,entered,prepared,armed,started,verified,hooked live
+  class finalized,completed ok

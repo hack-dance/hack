@@ -1025,6 +1025,14 @@ that one instead. A pool with dependency sockets refuses a fresh alias with
 `socket_alias_collision`, because its provider record pins those socket paths under the
 original alias; remove the entry at that path and retry.
 
+The first creation of an alias, and a restore that cannot take the alias lease or
+create the link, also refuse with `socket_alias_collision`. That refusal carries a
+`cause_code` naming the error, never a path: `already_exists` (an entry holds the
+path), `os_error_<errno>` (the operating system's error number) or `io_<kind>` (an
+error without a number, such as `io_permission_denied` when the lease file in
+`/private/tmp` is not a private regular file of this user). `hack` prints it after
+the code, as in `(socket_alias_collision: os_error_13)`.
+
 For any other receipt with an absent alias, normal commands report
 `provider_home_missing`; they do not initialize another pool or recreate the alias
 during observation. Explicit `runtime recover --json` can restore only that

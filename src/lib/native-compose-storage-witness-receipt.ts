@@ -123,9 +123,18 @@ export function createNativeComposeStorageWitnessReceiptProtocol<
     if (!nativeComposeStorageWitnessStatesValid(storageWitnesses)) {
       return refuse();
     }
+    // Carry every other retained birth forward: one start may enroll several
+    // new volumes, and an earlier one is already retained. The merge still
+    // refuses a changed birth for this name.
+    const retained = latest.storage ?? [];
     const storage = mergeNativeComposeRetainedVolumes({
-      retained: latest.storage ?? [],
-      observed: [input.reference.volume],
+      retained,
+      observed: [
+        ...retained.filter(
+          (volume) => volume.name !== input.reference.volume.name
+        ),
+        input.reference.volume,
+      ],
     });
     await opts.save({ ...latest, version: 3, storage, storageWitnesses }, () =>
       opts.requireEffect(generation, selected)

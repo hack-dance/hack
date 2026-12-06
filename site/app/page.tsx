@@ -1043,6 +1043,9 @@ export default function Home() {
             <Link href="/docs/v4">v4 docs</Link>
             <a href="/llms.txt">llms.txt</a>
             <a href="/llms-full.txt">markdown corpus</a>
+            <Link href="/support">support</Link>
+            <Link href="/privacy">privacy</Link>
+            <Link href="/terms">terms</Link>
           </nav>
         </div>
       </footer>

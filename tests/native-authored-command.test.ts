@@ -1393,7 +1393,7 @@ macTest.each([
   {
     setting: "routes" as const,
     reason:
-      "its route cannot be published yet while the project has lifecycle hooks or host processes",
+      "its route cannot be published yet while the project has host processes or host bindings (lifecycle hooks alone are supported)",
   },
 ])(
   "HACK-2963: up and restart report the cause of a subset refusal in the error detail: $reason",

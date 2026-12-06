@@ -169,6 +169,14 @@ and keeps interrupted writes as evidence. After a retaining `down`, `ps` shows
 `stopped-data-retained`. A later `up` selects services from the current Compose
 review and reattaches the named data that those services still use.
 
+A native-format project can have lifecycle hooks and its one route together.
+`up.before` runs first, and a failed `up.before` publishes nothing. `up.after`
+runs once the address answers. On a stop, `down.before` runs, the run is
+removed, `down.after` runs, and only then is the HTTPS lease released. If the
+runtime process that owns the run is killed, `hack up` ends at once and
+`hack down` stops the run without running a down hook. A route beside host
+processes or host bindings is still refused.
+
 A routed native-format project holds a lease on the shared native HTTPS owner
 while it runs. If that lease cannot be released when the run stops, the run is
 still stopped and Hack keeps only a record of the lease. The next `hack up` of

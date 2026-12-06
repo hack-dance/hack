@@ -543,14 +543,16 @@ type Options = {
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
-   * How a live-stop owner ends once its ready run's graph owner ended without
-   * stopping the run (killed or crashed; seen on a real VM for HACK-2908): as
-   * a crash would, for the same reason as `exitOnPoolEnd`. Returning would
-   * release the admission lock and leave ready, start and live-stop records
-   * the dead-owner recovery cannot select, with the run still up. The CLI
-   * passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It never
-   * returns normally. Without it the start refuses with "retained" as it did
-   * before: nothing in this module ends the process on its own account here.
+   * How a live-stop owner, or a hook owner (HACK-2947), ends once its ready
+   * run's graph owner ended without stopping the run (killed or crashed; seen
+   * on a real VM for HACK-2908): as a crash would, for the same reason as
+   * `exitOnPoolEnd`. Returning would release the admission lock and leave the
+   * ready and start records, and the live-stop record or the hook journal,
+   * where the dead-owner recovery cannot select them, with the run still up.
+   * The CLI passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It
+   * never returns normally. Without it the start refuses with "retained" as it
+   * did before: nothing in this module ends the process on its own account
+   * here.
    *
    * It applies when the owner's process has settled and a fresh, authenticated
    * inspection answered that the run is not removed. An inspection that
@@ -574,18 +576,21 @@ type Options = {
 
 /**
  * What the graph source says about the project's route: the owner publishes
- * it only when the machine selected native HTTPS, the project has no hooks
- * (a hook source cannot carry it yet), and the route has the served shape.
+ * it only when the machine selected native HTTPS, the project has no host
+ * processes or host bindings (their source cannot carry it yet), and the
+ * route has the served shape. A project with lifecycle hooks only publishes
+ * its route like one without (HACK-2947): its preflight source and its
+ * execution source both carry these fields, so both review the same plan.
  * The machine's routing domain travels with it, so the runtime's own review
  * resolves the hostname this frontend resolved.
  */
 function routeSource(
   inputs: Inputs,
   options: Options,
-  hooked: boolean
+  hostProcesses: boolean
 ): { readonly publishRoute?: true; readonly globalDomain?: string } {
   if (
-    hooked ||
+    hostProcesses ||
     options.https === undefined ||
     nativeAuthoredRoute({
       plan: inputs.result.plan,
@@ -703,7 +708,7 @@ export const NATIVE_AUTHORED_POOL_ENDED_EXIT =
 export const NATIVE_AUTHORED_LEASE_KEPT =
   "The native HTTPS lease of this run could not be released after the run was removed. The run is stopped and its lease is recorded; hack down in this project releases it, and so does the next hack up before it starts.";
 
-/** The line a live-stop owner writes when its graph owner ended without stopping the run. */
+/** The line a live-stop or hook owner writes when its graph owner ended without stopping the run. */
 export const NATIVE_AUTHORED_OWNER_LOST_EXIT =
   "The graph owner of this native run ended without stopping it (it was killed or it crashed); this owner exits and keeps the run and its data for hack down in this project.";
 
@@ -1363,7 +1368,28 @@ async function runPreparedLifecycle(ctx: {
       refresh: ctx.refreshHostInputs,
     });
     // Keep frontend bindings recoverable until every hook has known completion.
-    await confirmRemoved(retirement);
+    try {
+      await confirmRemoved(retirement);
+    } catch (refusal) {
+      if (
+        ctx.options.exitOnOwnerLost !== undefined &&
+        refusal instanceof NativeAuthoredRunNotRemovedError &&
+        processSettled &&
+        ctx.admitted.ready !== undefined
+      ) {
+        // HACK-2947: the ready run's graph owner is gone and a fresh
+        // inspection says the run is still there, as for a live-stop owner
+        // (HACK-2908). Unwinding would release the admission lock and leave
+        // the hook journal, the ready and start records and, for a routed
+        // project, its HTTPS lease record, its route claim and its publisher
+        // where `hack down` cannot select them. End as a crash would instead:
+        // the dead-owner recovery stops the run and its publisher, retires
+        // the hook journal without running a down hook, and releases the
+        // lease.
+        await ctx.options.exitOnOwnerLost();
+      }
+      throw refusal;
+    }
     if (ctx.hostProcesses) {
       await ctx.hostProcesses.stop();
       await ctx.hostProcesses.close();
@@ -1801,7 +1827,7 @@ export async function serveNativeAuthoredProject(
             metadata: inputs.metadata,
             profiles: opts.profiles,
             overlay: opts.overlay,
-            ...routeSource(inputs, opts, hookOwner !== undefined),
+            ...routeSource(inputs, opts, persistent),
             hookPermit: await hookOwner?.permit({
               role: "preflight",
               semanticHash: inputs.result.semantic_hash,
@@ -1813,7 +1839,7 @@ export async function serveNativeAuthoredProject(
             inputs.result.routing_resolution,
             {
               https: opts.https !== undefined,
-              hostOwner: hookOwner !== undefined,
+              hostProcesses: persistent,
             }
           );
           stage = "native-plan";
@@ -1853,6 +1879,10 @@ export async function serveNativeAuthoredProject(
               metadata: inputs.metadata,
               profiles: opts.profiles,
               overlay: opts.overlay,
+              // HACK-2947: the execution source names the route again, from
+              // the inputs acquired after up.before, so the owner that serves
+              // reviews the plan the preflight reviewed and publishes it.
+              ...routeSource(inputs, opts, persistent),
               hookPermit: await hookOwner.permit({
                 role: "execution",
                 semanticHash: inputs.result.semantic_hash,

@@ -684,6 +684,116 @@ fn a_publishing_source_selects_the_route_under_the_frontends_global_domain() {
 }
 
 #[test]
+fn a_finite_hook_source_selects_and_prepares_the_route_and_a_process_source_refuses_it() {
+    // HACK-2947: a version 3 (finite hook) source may carry the route fields,
+    // for the preflight and the execution permit alike; version 5 may not.
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let mut project = basic();
+    project["host"] = json!({"up":{"before":[{"name":"prepare","command":{"exec":["true"]}}]}});
+    project["routes"] = json!({"http":{"web":{"service":"web","port":80,"hostname":"project"}}});
+    fixture.write_project(project);
+    let root = fixture.project.join(".hack/.internal/native-authored-runs");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = "b".repeat(32);
+    let branch: Option<&str> = None;
+    let key = format!(
+        "{:x}",
+        crate::Hex(Sha256::digest(serde_json::to_vec(&branch).unwrap()))
+    );
+    let private = |path: &Path, value: Value| {
+        fs::write(path, value.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let meta = fs::symlink_metadata(path).unwrap();
+        json!({"path":path,"dev":meta.dev(),"ino":meta.ino(),"sha256":format!("{:x}",crate::Hex(Sha256::digest(value.to_string().as_bytes())))})
+    };
+    let owner = private(
+        &root.join(format!("{key}.hooks.json")),
+        json!({"version":1,"kind":"native-authored-hook-owner","run":run,"project":fixture.project,"branch":branch,"selection":"a".repeat(64),"pid":unsafe{libc::getppid()},"uid":unsafe{libc::getuid()}}),
+    );
+    let path = root.join(format!("{run}.source.json"));
+    let metadata = json!({"metadata_version":1,"overlay":null,"overlay_exists":false,"workloads":{"web":{}},"inactive_scopes":[],"host":{"default":{},"workloads":{}}});
+    let request = json!({"request_version":1,"project":fs::read_to_string(fixture.marker()).unwrap(),"global_domain":"dev.test","env_metadata":metadata});
+    let hack_config_compiler::environment::PlanResult::Success { semantic_hash, .. } =
+        hack_config_compiler::environment::plan(&serde_json::to_vec(&request).unwrap(), &[])
+    else {
+        panic!("routed hook fixture must compile")
+    };
+    let permit = |role: &str| {
+        private(
+            &root.join(format!("{run}.hook-{role}-permit.json")),
+            json!({"version":1,"kind":"native-authored-finite-hook-permit","role":role,"run":run,"project":fixture.project,"branch":branch,"semantic_hash":semantic_hash,"owner":owner,"pid":unsafe{libc::getppid()},"uid":unsafe{libc::getuid()}}),
+        )
+    };
+    let write = |wire: &Value| {
+        fs::write(&path, wire.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let mut wire = json!({"version":3,"kind":"native-graph-source","project":fixture.project,"branch":branch,"run":run,"profiles":[],"overlay":"inherit","env_metadata":metadata});
+    wire["hook_permit"] = permit("preflight");
+    // The envelope is accepted either way; the review refuses the plan.
+    let subset_refused = |execution: bool| {
+        let error = Source::read_frontend(&path, execution)
+            .unwrap()
+            .select(&fixture.candidate, fixture.options().deadline)
+            .err()
+            .expect("expected a subset refusal");
+        assert_eq!(error.code, "native_graph_subset");
+    };
+    // Without the flag the routed hook project refuses, as before.
+    write(&wire);
+    subset_refused(false);
+    wire["publish_route"] = json!(true);
+    wire["global_domain"] = json!("dev.test");
+    write(&wire);
+    // The ordinary reader still refuses a hook source.
+    selection_refused(Source::read(&path));
+    let preflight = Source::read_frontend(&path, false)
+        .unwrap()
+        .select(&fixture.candidate, fixture.options().deadline)
+        .unwrap();
+    let review = preflight.review().review_id().to_owned();
+    wire["hook_permit"] = permit("execution");
+    write(&wire);
+    let execution = Source::read_frontend(&path, true)
+        .unwrap()
+        .select(&fixture.candidate, fixture.options().deadline)
+        .unwrap();
+    // Both permits review the same routed plan.
+    assert_eq!(execution.review().review_id(), review);
+    let prepared = execution
+        .prepare(&fixture.candidate, &native::ManagedValues::new())
+        .unwrap();
+    let inputs = prepared.input().inputs();
+    assert_eq!(
+        inputs.route.clone().unwrap().routing.hostnames,
+        vec!["fixture.dev.test".to_owned()]
+    );
+    assert_eq!(inputs.host.as_ref().unwrap().up.before[0].name, "prepare");
+    // An execution source without the flag refuses the routed plan.
+    wire.as_object_mut().unwrap().remove("publish_route");
+    write(&wire);
+    subset_refused(true);
+    // A host-process source (version 5) refuses both route fields at the read,
+    // before its permit is opened.
+    for extra in [
+        json!({"publish_route":true}),
+        json!({"global_domain":"dev.test"}),
+    ] {
+        let mut persistent = wire.clone();
+        persistent["version"] = json!(5);
+        persistent
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        write(&persistent);
+        selection_refused(Source::read_frontend(&path, true));
+        selection_refused(Source::read_frontend(&path, false));
+    }
+}
+
+#[test]
 fn identical_rewrite_of_authored_and_local_files_keeps_the_live_read_pin() {
     let fixture = Fixture::new();
     let local = fixture.project.join(".hack/hack.local.json");

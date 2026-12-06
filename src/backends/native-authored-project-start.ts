@@ -68,6 +68,9 @@ import {
   createNativeAuthoredRouteHttps,
   type NativeAuthoredHttpsSelection,
   type NativeAuthoredRouteHttps,
+  type NativeAuthoredRouteUnanswered,
+  nativeAuthoredRouteUnanswered,
+  nativeAuthoredRouteUnansweredText,
 } from "./native-authored-route-https.ts";
 import {
   type NativeAuthoredStorageTool,
@@ -182,6 +185,25 @@ function subsetReasonText(
   return `\nThis project will not start on the native engine yet: ${refusals.map((refusal) => refusal.reason).join("; and ")}. Run hack config validate to check it before hack up.`;
 }
 
+/**
+ * The checked route of a start that waited for its answer in vain
+ * (HACK-2946). A canceled start waited only until the cancel, so it blames no
+ * route; anything that is not the closed shape is dropped.
+ */
+function routeUnansweredOf(
+  canceled: boolean,
+  value: unknown
+): NativeAuthoredRouteUnanswered | undefined {
+  return canceled ? undefined : nativeAuthoredRouteUnanswered(value);
+}
+
+/** The extra line that names the route that did not answer and its port. */
+function routeUnansweredLine(
+  route: NativeAuthoredRouteUnanswered | undefined
+): string {
+  return route ? `\n${nativeAuthoredRouteUnansweredText(route)}` : "";
+}
+
 /** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
@@ -206,6 +228,13 @@ export class NativeAuthoredProjectStartError extends Error {
    * empty; `hack up --json` reports it in `error.detail`.
    */
   readonly subsetRefusals?: readonly NativeStartRefusal[];
+  /**
+   * The published route that did not answer before the project could be
+   * reported ready (HACK-2946): the route, the service's port and what the
+   * last request showed. Absent for a start the user canceled. `hack up
+   * --json` reports it as `error.detail.route`.
+   */
+  readonly routeUnanswered?: NativeAuthoredRouteUnanswered;
 
   constructor(opts: {
     readonly outcome: Outcome;
@@ -223,6 +252,11 @@ export class NativeAuthoredProjectStartError extends Error {
      * sentences only; used with `native_graph_subset` and nothing else.
      */
     readonly subsetRefusals?: readonly NativeStartRefusal[];
+    /**
+     * The route whose answer the start waited for in vain (HACK-2946), as the
+     * lease module reported it. Checked again here; anything else is ignored.
+     */
+    readonly routeUnanswered?: unknown;
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -279,9 +313,15 @@ export class NativeAuthoredProjectStartError extends Error {
       .join("\n");
     const subsetRefusals = subsetRefusalsOf(nativeCode, opts.subsetRefusals);
     const reasons = subsetReasonText(subsetRefusals);
-    super(
-      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+    const routeUnanswered = routeUnansweredOf(
+      opts.canceled,
+      opts.routeUnanswered
     );
+    const route = routeUnansweredLine(routeUnanswered);
+    super(
+      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${route}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+    );
+    this.routeUnanswered = routeUnanswered;
     if (environmentName) {
       this.environmentName = {
         code: "E_CONFIG_INVALID",
@@ -503,14 +543,16 @@ type Options = {
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
-   * How a live-stop owner ends once its ready run's graph owner ended without
-   * stopping the run (killed or crashed; seen on a real VM for HACK-2908): as
-   * a crash would, for the same reason as `exitOnPoolEnd`. Returning would
-   * release the admission lock and leave ready, start and live-stop records
-   * the dead-owner recovery cannot select, with the run still up. The CLI
-   * passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It never
-   * returns normally. Without it the start refuses with "retained" as it did
-   * before: nothing in this module ends the process on its own account here.
+   * How a live-stop owner, or a hook owner (HACK-2947), ends once its ready
+   * run's graph owner ended without stopping the run (killed or crashed; seen
+   * on a real VM for HACK-2908): as a crash would, for the same reason as
+   * `exitOnPoolEnd`. Returning would release the admission lock and leave the
+   * ready and start records, and the live-stop record or the hook journal,
+   * where the dead-owner recovery cannot select them, with the run still up.
+   * The CLI passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It
+   * never returns normally. Without it the start refuses with "retained" as it
+   * did before: nothing in this module ends the process on its own account
+   * here.
    *
    * It applies when the owner's process has settled and a fresh, authenticated
    * inspection answered that the run is not removed. An inspection that
@@ -528,24 +570,27 @@ type Options = {
   /** Test seams for the shared HTTPS owner; production passes none. */
   readonly routeHttps?: Pick<
     Parameters<typeof createNativeAuthoredRouteHttps>[0],
-    "acquireLease" | "recoverLease" | "sleep"
+    "acquireLease" | "recoverLease" | "sleep" | "now"
   >;
 };
 
 /**
  * What the graph source says about the project's route: the owner publishes
- * it only when the machine selected native HTTPS, the project has no hooks
- * (a hook source cannot carry it yet), and the route has the served shape.
+ * it only when the machine selected native HTTPS, the project has no host
+ * processes or host bindings (their source cannot carry it yet), and the
+ * route has the served shape. A project with lifecycle hooks only publishes
+ * its route like one without (HACK-2947): its preflight source and its
+ * execution source both carry these fields, so both review the same plan.
  * The machine's routing domain travels with it, so the runtime's own review
  * resolves the hostname this frontend resolved.
  */
 function routeSource(
   inputs: Inputs,
   options: Options,
-  hooked: boolean
+  hostProcesses: boolean
 ): { readonly publishRoute?: true; readonly globalDomain?: string } {
   if (
-    hooked ||
+    hostProcesses ||
     options.https === undefined ||
     nativeAuthoredRoute({
       plan: inputs.result.plan,
@@ -663,7 +708,7 @@ export const NATIVE_AUTHORED_POOL_ENDED_EXIT =
 export const NATIVE_AUTHORED_LEASE_KEPT =
   "The native HTTPS lease of this run could not be released after the run was removed. The run is stopped and its lease is recorded; hack down in this project releases it, and so does the next hack up before it starts.";
 
-/** The line a live-stop owner writes when its graph owner ended without stopping the run. */
+/** The line a live-stop or hook owner writes when its graph owner ended without stopping the run. */
 export const NATIVE_AUTHORED_OWNER_LOST_EXIT =
   "The graph owner of this native run ended without stopping it (it was killed or it crashed); this owner exits and keeps the run and its data for hack down in this project.";
 
@@ -1323,7 +1368,28 @@ async function runPreparedLifecycle(ctx: {
       refresh: ctx.refreshHostInputs,
     });
     // Keep frontend bindings recoverable until every hook has known completion.
-    await confirmRemoved(retirement);
+    try {
+      await confirmRemoved(retirement);
+    } catch (refusal) {
+      if (
+        ctx.options.exitOnOwnerLost !== undefined &&
+        refusal instanceof NativeAuthoredRunNotRemovedError &&
+        processSettled &&
+        ctx.admitted.ready !== undefined
+      ) {
+        // HACK-2947: the ready run's graph owner is gone and a fresh
+        // inspection says the run is still there, as for a live-stop owner
+        // (HACK-2908). Unwinding would release the admission lock and leave
+        // the hook journal, the ready and start records and, for a routed
+        // project, its HTTPS lease record, its route claim and its publisher
+        // where `hack down` cannot select them. End as a crash would instead:
+        // the dead-owner recovery stops the run and its publisher, retires
+        // the hook journal without running a down hook, and releases the
+        // lease.
+        await ctx.options.exitOnOwnerLost();
+      }
+      throw refusal;
+    }
     if (ctx.hostProcesses) {
       await ctx.hostProcesses.stop();
       await ctx.hostProcesses.close();
@@ -1409,6 +1475,8 @@ async function failedAdmission(opts: {
   readonly nativeCode: string | undefined;
   readonly nativeCauseCode: string | undefined;
   readonly subsetRefusals: readonly NativeStartRefusal[] | undefined;
+  /** The published route that did not answer before ready (HACK-2946). */
+  readonly routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
   /** The caller was told the project is ready before this failure. */
   readonly readyReported: boolean;
 }): Promise<NativeAuthoredProjectStartError> {
@@ -1462,6 +1530,7 @@ async function failedAdmission(opts: {
     compilerCode: compilerDiagnostic(error),
     environmentName: error,
     subsetRefusals: opts.subsetRefusals,
+    routeUnanswered: opts.routeUnanswered,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1627,6 +1696,7 @@ export async function serveNativeAuthoredProject(
         // refusal, so the user is told which setting to change.
         let subsetRefusals: readonly NativeStartRefusal[] | undefined;
         let nativeCauseCode: string | undefined;
+        let routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
         let teardownInputs: (() => Promise<void>) | undefined;
@@ -1757,7 +1827,7 @@ export async function serveNativeAuthoredProject(
             metadata: inputs.metadata,
             profiles: opts.profiles,
             overlay: opts.overlay,
-            ...routeSource(inputs, opts, hookOwner !== undefined),
+            ...routeSource(inputs, opts, persistent),
             hookPermit: await hookOwner?.permit({
               role: "preflight",
               semanticHash: inputs.result.semantic_hash,
@@ -1769,7 +1839,7 @@ export async function serveNativeAuthoredProject(
             inputs.result.routing_resolution,
             {
               https: opts.https !== undefined,
-              hostOwner: hookOwner !== undefined,
+              hostProcesses: persistent,
             }
           );
           stage = "native-plan";
@@ -1809,6 +1879,10 @@ export async function serveNativeAuthoredProject(
               metadata: inputs.metadata,
               profiles: opts.profiles,
               overlay: opts.overlay,
+              // HACK-2947: the execution source names the route again, from
+              // the inputs acquired after up.before, so the owner that serves
+              // reviews the plan the preflight reviewed and publishes it.
+              ...routeSource(inputs, opts, persistent),
               hookPermit: await hookOwner.permit({
                 role: "execution",
                 semanticHash: inputs.result.semantic_hash,
@@ -1922,7 +1996,18 @@ export async function serveNativeAuthoredProject(
               clear: () => admission.httpsLease.clear(opts.run),
               remaining,
               signal: graphSignal.signal,
+              // The deadline timer aborts the graph signal as a cancel does;
+              // only the caller's own signals are a cancel.
+              canceled: () =>
+                opts.signal?.aborted === true ||
+                opts.forceSignal?.aborted === true,
               ...opts.routeHttps,
+              // HACK-2946: what the start reports when the route's answer
+              // never came; kept here because the failure reaches this
+              // start through the graph process, not as this error.
+              onUnanswered: (route) => {
+                routeUnanswered = route;
+              },
             }),
           });
           return { ok: true as const, code };
@@ -1948,6 +2033,7 @@ export async function serveNativeAuthoredProject(
             nativeCauseCode,
             hookOwner,
             subsetRefusals,
+            routeUnanswered,
             readyReported,
           });
           outcome = failure.outcome;

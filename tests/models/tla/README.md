@@ -2581,3 +2581,34 @@ a `hack down` that settles the lease after an earlier refused one.
 [native-route-lease/COVERAGE.md](native-route-lease/COVERAGE.md) has the source
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
+
+## A routed native-format run with lifecycle hooks
+
+`native-route-hooks/RouteHooks.tla` (HACK-2947) bounds one native-format run
+that has lifecycle hooks and the one served route. Its graph owner publishes
+the route as in `native-route-publication` and its frontend takes the lease of
+`native-route-lease`; this model adds the order of the hooks around them and
+who stops a ready run after a loss. A failed `up.before` starts no owner, so
+nothing is published. The lease is held before `up.after` and the ready
+report, and released only after `down.after`. A frontend killed after ready
+leaves its graph owner serving, and `hack down` takes the stop over in the
+same order. A graph owner killed after ready leaves the run up: the frontend
+ends as a crash would (`FrontExit`), so `hack down` selects the run by its
+interrupted admission lock, removes it without a down hook and releases the
+lease.
+
+![Hooks and a route state chart](../../../docs/diagrams/native-route-hooks.png)
+[SVG](../../../docs/diagrams/native-route-hooks.svg) ·
+[Source](../../../docs/diagrams/native-route-hooks.mmd)
+
+The positive configuration explores 42 states and checks `TypeOK`,
+`NoPublishAfterFailedHook`, `NoHookedReadyWithoutLease`,
+`NoReleaseBeforeDownAfter`, `NoDownHookAfterOwnerLoss`, `NoStrandedRun` and
+`NoRetireOverRun`. `negative.cfg` restores the behaviour before HACK-2947 (the
+frontend unwinds and releases its admission lock) and must violate
+`NoStrandedRun` at `FrontUnwind`. Four more negative controls each break one
+guard, and three reachability controls reach a settled stop, a settled
+takeover and a settled recovery.
+[native-route-hooks/COVERAGE.md](native-route-hooks/COVERAGE.md) has the source
+mapping, the controls, the regressions, the bounds and what is not modelled.
+Nothing here ran on a real VM.

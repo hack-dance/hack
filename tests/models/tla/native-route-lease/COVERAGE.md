@@ -78,7 +78,11 @@ lease record.
 - `tests/native-authored-route-https.test.ts` (all platforms): the lease module
   records before the request, releases only after removal and clears only
   then; `releasePendingRouteLeases` releases each recorded lease, clears it
-  only after the release, and at a refusal keeps the record and stops.
+  only after the release, and at a refusal keeps the record and stops. The
+  same file covers the wait between the grant and ready (HACK-2946): one
+  request for a serving project, a bounded wait otherwise, and a failure that
+  names the route, the port and what the last request showed, with the lease
+  kept for the release.
 - `tests/native-authored-project-run.test.ts` (all platforms): the lease record
   store, written once and cleared only on request.
 - `tests/native-authored-command.test.ts` (macOS only): `hack down` with
@@ -112,6 +116,11 @@ Not modelled:
   boot's shared owner, and the runtime's archive proves a native-format run
   from its own `removed` journal (`verify_removed_ended_boot`).
 - The shared owner's own lifetime and other projects' leases (see
-  `shared-https-lifetime`), and the host check between the grant and ready.
+  `shared-https-lifetime`).
+- The host check between the grant and ready (HACK-2946): the frontend waits
+  until the service answered one request through the route. It adds no state.
+  An answer is the guard of `Announce`; a wait that ends without one is
+  `Remove` from `held` with no `Announce`, followed by the usual `Release`,
+  `Clear` and `Retire`. What that failure reports is outside the model.
 
 The lifecycle wiring runs only on macOS. Nothing here ran on a real VM.

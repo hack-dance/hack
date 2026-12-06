@@ -457,7 +457,8 @@ pub(crate) fn review_inputs(
 /// Admits the one supported route shape (see [`route_intent`]) into
 /// [`NativeInputs`]. Issued only by a graph owner that publishes the route and
 /// reports ready after it, so the ordinary [`compile`] and [`review`] entry
-/// points keep refusing every project that sets `routes`.
+/// points keep refusing every project that sets `routes`. A hook owner is such
+/// an owner too (see [`compile_frontend_routed`]).
 pub(crate) struct RoutePermit(());
 impl RoutePermit {
     pub(crate) fn publishing_owner() -> Self {
@@ -529,6 +530,31 @@ pub(crate) fn review_frontend(
     hooks: &FrontendHooks,
 ) -> Result<NativeInputs, CandidateError> {
     compile_inputs(request, profiles, None, Some(hooks), None)
+}
+/// [`compile_frontend`] for a hook owner that also publishes the project's
+/// one route (HACK-2947). The hook capability and the route permit are
+/// checked independently; a capability with host processes refuses.
+pub(crate) fn compile_frontend_routed(
+    options: CompileOptions<'_>,
+    hooks: &FrontendHooks,
+    permit: &RoutePermit,
+) -> Result<NativeInputs, CandidateError> {
+    compile_inputs(
+        options.request,
+        options.profiles,
+        Some(options.managed_values),
+        Some(hooks),
+        Some(permit),
+    )
+}
+/// [`review_frontend`] for a hook owner that also publishes the project's route.
+pub(crate) fn review_frontend_routed(
+    request: &[u8],
+    profiles: &[String],
+    hooks: &FrontendHooks,
+    permit: &RoutePermit,
+) -> Result<NativeInputs, CandidateError> {
+    compile_inputs(request, profiles, None, Some(hooks), Some(permit))
 }
 
 #[cfg(test)]
@@ -607,7 +633,11 @@ fn compile_inputs(
         return Err(refused());
     }
     // Only a publishing owner admits a route, and only the one supported shape;
-    // any other routing refuses here before a private copy is made.
+    // any other routing refuses here before a private copy is made. A hook
+    // owner may publish too (HACK-2947); an owner with host processes may not.
+    if publishing.is_some() && frontend.is_some_and(|owner| owner.processes.is_some()) {
+        return Err(refused());
+    }
     let route = match publishing {
         Some(_) => route_intent(&plan, routing_resolution.as_deref())?,
         None => None,

@@ -37,8 +37,37 @@ fallback.
 
 ## Execution and completion
 
-The first command slice supports whole-project detached `up`, `restart`, `run`,
-`down`, `ps`, plain `logs`, and `exec`. Startup runs in two phases. Native image
+These commands act on the whole project: `up` (in the foreground, or detached
+with `--detach` or `--json`), `restart`, `run`, `down`, `ps`, plain `logs`, and
+`exec`. A form or option this path does not support yet is refused with one line
+that names it, for example `hack down: --remove-data is not supported for a
+native-format project on the Compose backend yet.`
+
+Plain `hack up` runs three existing commands in one process and saves no state of
+its own. It starts the project as `hack up --detach` does and prints the started
+line, then follows the service logs as `hack logs --follow` does. Ctrl-C (or
+SIGTERM) ends the log follower and runs the same stop as `hack down`: owned
+containers and the network are removed, volumes are kept, and declared down hooks
+run. It then prints the stopped line and exits 130 (143 after SIGTERM); a failed
+stop returns the stop's own exit code instead.
+
+![Foreground up: starting, following logs, stopping](state-charts/native-compose-foreground-up.svg)
+
+- A signal during startup cancels the start, exactly as it cancels
+  `hack up --detach`. No stop runs.
+- A second signal during the stop cancels the stop, exactly as it cancels
+  `hack down`. Run `hack down` to finish it.
+- If the logs end without a signal (every container exited, or the engine went
+  away), `hack up` returns the follower's exit code and leaves the project as it
+  is.
+- A closed terminal or a killed `hack up` leaves the project running; `hack down`
+  stops it.
+
+A Compose-file project differs here: its foreground `hack up` stays attached to
+`docker compose up`, and Ctrl-C leaves the containers stopped, keeps the network
+and skips down hooks.
+
+Startup runs in two phases. Native image
 builds use the image budget (`HACK_COMPOSE_IMAGE_TIMEOUT_MS`, default 30
 minutes); container start, readiness and route verification then use the start
 budget (`HACK_COMPOSE_STARTUP_TIMEOUT_MS`, default 90 seconds), which begins
@@ -470,6 +499,10 @@ The smaller `native-format-compose-backend` scenario uses the same prerequisites
 and a cached `oven/bun:1.4.4-slim` image. It checks only the base case: a project
 authored only in the native format reaches `ready` with `up`, reports its service
 running with `ps`, stops with `down`, and gains no Compose or legacy config file.
+`native-format-compose-foreground` starts the same kind of project with plain
+`hack up`, waits for the started line and a followed log line, sends one
+interrupt to the CLI's process group, and expects exit 130, the stopped line and
+no owned container or network.
 
 Container checks do not establish normal browser routing, native trust, host
 lifecycle recovery, persistent host ownership, or interactive TTY acceptance.

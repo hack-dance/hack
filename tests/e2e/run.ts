@@ -79,6 +79,7 @@ import {
   nativeFormatComposeBackendConfigScenario,
   nativeFormatComposeBackendScenario,
 } from "./scenarios/native-format-compose-backend.ts";
+import { nativeFormatComposeForegroundScenario } from "./scenarios/native-format-compose-foreground.ts";
 import { patternP01DependencyBootstrapScenario } from "./scenarios/pattern-p01-dependency-bootstrap.ts";
 import { patternP02PortableToolchainScenario } from "./scenarios/pattern-p02-portable-toolchain.ts";
 import { patternP07CapabilityOverlaysScenario } from "./scenarios/pattern-p07-capability-overlays.ts";
@@ -151,6 +152,7 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   backgroundCommandComposeScenario,
   nativeFormatComposeBackendScenario,
   nativeFormatComposeBackendConfigScenario,
+  nativeFormatComposeForegroundScenario,
   nativeConfigComposeScenario,
   nativeConfigBuildScenario,
   nativeConfigDownHooksScenario,

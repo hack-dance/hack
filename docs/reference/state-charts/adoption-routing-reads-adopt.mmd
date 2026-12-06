@@ -1,0 +1,67 @@
+---
+title: RoutingReads · adopt --stop
+---
+stateDiagram-v2
+  direction TB
+  [*] --> baseline : lock, B1
+  baseline --> generated : B2, B3, B4 + generate
+  generated --> kept : B5 [files], B6
+  kept --> prepared : B7 + prepared
+  prepared --> stopped : stop step, as hack down
+  stopped --> switching : lock, Q0 + switching
+  switching --> swapped : Q1 = Q0, Wq1, Q2 + swap
+  swapped --> active : Q3, Wq2, Q4 + active
+  active --> [*] : unlock
+  state refusal <<choice>>
+  baseline --> refusal : B2 to B4 fail
+  generated --> refusal : B5 or B6 fails
+  switching --> refusal : Wq1 or Q2 fails
+  swapped --> refusal : Q3, Wq2 or Q4 fails
+  refusal --> refused : Refuse
+  kept --> stranded : B7 fails
+  refused --> [*] : lock left
+  stranded --> [*] : lock left
+  note right of baseline
+    B2 and B3 read the files
+    only. B4 is complete: the
+    read before the generation
+    folder and the route claim
+    (p1-generate).
+  end note
+  note right of generated
+    claims = held, phase = none.
+    B6 is complete: the last
+    read that can still roll the
+    new route claim back
+    (p1-claim).
+  end note
+  note right of stranded
+    Known gap, before and after
+    this change: a change made
+    between B6 and B7 leaves the
+    claim held and no receipt
+    names it (stranded-claim).
+  end note
+  note right of switching
+    Wq1 enters with Q0, the
+    complete read before the
+    switching commit (q1).
+    Q3 is complete: it follows
+    the file swap.
+    INV HandoffOrder
+  end note
+  note left of refused
+    A refusal at B5 or B6 rolls
+    the route claim back.
+    INV NoStrandedClaim, when
+    the change comes before B6
+  end note
+  classDef live stroke-width:1.6px
+  classDef wait stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  classDef idle stroke-width:1.6px
+  class baseline,stopped wait
+  class generated,kept,switching,swapped live
+  class prepared,active ok
+  class refused,stranded fail

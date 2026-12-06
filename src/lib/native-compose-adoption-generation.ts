@@ -1104,6 +1104,120 @@ function requireRetainedClaimContext(opts: {
     refuse();
   }
 }
+type LoadedInputs = Awaited<ReturnType<typeof readInputs>>;
+/**
+ * A read that takes its Docker facts from `observed` and still reads source,
+ * receipt and claim authority from disk. `observed` is a complete read this
+ * process finished under the same lock, with nothing since but read-only
+ * admission, Hack's own claim write or its private receipt commit: none of
+ * them changes a Docker fact, the saved manifest or the runtime configuration.
+ * It never replaces the read nearest an effect.
+ */
+async function readWithObservation<T>(
+  ctx: Context,
+  observed: {
+    readonly binding: LegacyComposeVerifiedBinding;
+    readonly runtimeConfig: unknown;
+    readonly manifestText: string;
+  },
+  read: (current: Context) => Promise<T>
+): Promise<T> {
+  if (retainedRouteObservations.has(ctx)) {
+    refuse();
+  }
+  // A context copy must not snapshot the caller's remaining proof budget.
+  const current: Context = {
+    ...ctx,
+    get timeoutMs() {
+      return ctx.timeoutMs;
+    },
+  };
+  let active = true;
+  const assertActive = () => {
+    cancelled(current.signal);
+    if (!active) {
+      refuse();
+    }
+  };
+  retainedRouteObservations.set(current, {
+    binding: observed.binding,
+    runtimeConfig: observed.runtimeConfig,
+    assertActive,
+    assertManifest: (meta) => {
+      assertActive();
+      if (JSON.stringify(meta) !== observed.manifestText) {
+        refuse();
+      }
+    },
+  });
+  try {
+    return await read(current);
+  } finally {
+    active = false;
+  }
+}
+function observationOf(loaded: LoadedInputs) {
+  return {
+    binding: loaded.inputs.binding,
+    runtimeConfig: loaded.manifest.runtimeConfig,
+    manifestText: JSON.stringify(loaded.manifest),
+  };
+}
+/**
+ * The Docker facts a routed generation was saved with, for the lock-free load
+ * only. Its text is pinned by the receipt and equals a fresh observation or
+ * the next locked read refuses. Only the fields that load uses are narrowed.
+ */
+function savedRoutedBinding(value: unknown): LegacyComposeVerifiedBinding {
+  if (
+    !(
+      isRecord(value) &&
+      value.binding_version === 14 &&
+      typeof value.engineId === "string" &&
+      typeof value.composeProject === "string" &&
+      Array.isArray(value.containers) &&
+      Array.isArray(value.volumes) &&
+      isRecord(value.routing) &&
+      isRecord(value.routing.ingress) &&
+      typeof value.routing.ingress.proxyId === "string" &&
+      typeof value.routing.ingress.networkId === "string"
+    )
+  ) {
+    refuse();
+  }
+  return value as unknown as LegacyComposeVerifiedBinding;
+}
+/**
+ * The lock-free load of a routed generation: saved files, the receipt and the
+ * route claims, with the Docker facts the generation was saved with. Every
+ * caller then takes the lock, and its first read there is a complete fresh one
+ * before anything is written or run (HACK-2986). Other families keep the full
+ * read.
+ */
+async function loadSavedActive(ctx: Context, selected: Anchor) {
+  const saved = await json(
+    join(ctx.generationsRoot, selected.id, "manifest.json")
+  );
+  if (
+    !sameFile(saved.info, selected.manifest) ||
+    hash(saved.text) !== selected.manifest.hash
+  ) {
+    refuse();
+  }
+  const meta = manifest(saved.value, ctx.root, selected.id);
+  if (meta.adoption_generation_version !== 14) {
+    return await readInputs(ctx, selected, false, "saved");
+  }
+  return await readWithObservation(
+    ctx,
+    {
+      binding: savedRoutedBinding(meta.binding),
+      runtimeConfig: meta.runtimeConfig,
+      manifestText: JSON.stringify(meta),
+    },
+    async (current) => await readInputs(current, selected, false, "saved")
+  );
+}
 async function assertRetainedRouteState(
   ctx: Context,
   loaded: Awaited<ReturnType<typeof readInputs>>,
@@ -1937,10 +2051,21 @@ async function prepare(
     await held.file.sync();
     await ctx.directories.at(-1)?.file.sync();
     await recheckDirectories([held]);
-    await binding.assertFresh({ projectRoot: ctx.root, signal: ctx.signal });
+    // A routed preparation wrote only its own generation folder and route
+    // claim since the complete read before them, so this recheck keeps its
+    // source, layout and projection checks and takes no Docker read
+    // (HACK-2986).
+    const recheck =
+      acquired.binding.binding_version === 14
+        ? binding.assertSourceFresh
+        : binding.assertFresh;
+    await recheck({ projectRoot: ctx.root, signal: ctx.signal });
     await ctx.check();
     if (routeAttempt) {
       await routeClaims?.assertHeld(routeAttempt.reference);
+      // The last read that can still roll the route claim back: a refusal
+      // after `prepared` leaves the claim held with no receipt that names it.
+      // It stays complete.
       await binding.assertFresh({ projectRoot: ctx.root, signal: ctx.signal });
       await ctx.check();
     }
@@ -2688,7 +2813,8 @@ async function archiveCandidate(
 async function completePublication(
   ctx: Context,
   state: Receipt,
-  binary?: string
+  binary?: string,
+  observed?: LoadedInputs
 ) {
   let stage: LegacyComposePublicationRefusal["stage"] = "publication-state";
   try {
@@ -2704,7 +2830,19 @@ async function completePublication(
     }
     const routingDeadline = Date.now() + routingProofBudgetMs(ctx);
     stage = "publication-inputs";
-    const loaded = await readInputs(ctx, publication.generation);
+    // `publish` hands over the complete read it took before its own private
+    // "switching" commit. For a routed generation this read rechecks source,
+    // receipt and claim authority from disk with that read's Docker facts;
+    // the first stop proof enters with the result and still ends with a
+    // complete fresh read before any original moves. Repair, and every other
+    // family, reads the engine here (HACK-2986).
+    const loaded = observed?.inputs.retainedRouting
+      ? await readWithObservation(
+          ctx,
+          observationOf(observed),
+          async (current) => await readInputs(current, publication.generation)
+        )
+      : await readInputs(ctx, publication.generation);
     // Publishing pins the bound override for the adoption's life. An earlier
     // version could prepare over its literal file; publication and repair
     // completion both refuse it before any original moves, leaving the
@@ -2914,7 +3052,7 @@ async function completeRollback(
     if (!(await absent(join(transaction.root, ".hack/hack.project.json")))) {
       refuse();
     }
-    await readInputs(
+    const restoredRead = await readInputs(
       transaction,
       publication.generation,
       false,
@@ -2925,18 +3063,21 @@ async function completeRollback(
     await recheckDirectories([held]);
     // Rollback's complete stop proof. Each run ends with a full fresh owner
     // proof, and that exit is the last read before the commit or release it
-    // guards. Between two runs Hack only commits its private receipt or
-    // releases its own route claims, so a later run enters with the earlier
-    // exit observation instead of repeating the same full proof at once.
-    let observed: Awaited<ReturnType<typeof readInputs>> | undefined;
+    // guards. The first run enters with the complete read taken after the
+    // originals were restored: only one stop read, a directory recheck and the
+    // staged receipt lie between (HACK-2986). Between two runs Hack only
+    // commits its private receipt or releases its own route claims, so a later
+    // run enters with the earlier exit observation instead of repeating the
+    // same full proof at once.
+    let observed = restoredRead;
     const proveStoppedAndRestored = async () => {
       observed = await assertPublicationRoutingStopped(
         transaction,
-        observed ?? loaded,
+        observed,
         current,
         routingDeadline,
         true,
-        observed !== undefined
+        true
       );
     };
     if (loaded.inputs.retainedRouting) {
@@ -3498,7 +3639,20 @@ async function mutateRetainedContainersWithinBudget(
     if (routeClaims && routeAttempt && !captured.recover) {
       await routeClaims.markEffectsPossible(routeAttempt);
     }
-    await readInputs(ctx, owned, false, material);
+    if (routing) {
+      // Since the first read Hack only compacted and acquired its own route
+      // claim and committed its private receipt. This read rechecks source,
+      // receipt and claim authority from disk with that read's Docker facts.
+      // The routing runner's complete fresh read directly before the engine
+      // call stays (HACK-2986).
+      await readWithObservation(
+        ctx,
+        observationOf(loaded),
+        async (current) => await readInputs(current, owned, false, material)
+      );
+    } else {
+      await readInputs(ctx, owned, false, material);
+    }
     await requireMutationInputs(ctx, activePublication, loaded);
     await requireReceiptSnapshot(ctx, state);
     requireMutationDeadline(captured, retainedPlan);
@@ -3566,7 +3720,9 @@ async function mutateRetainedContainersWithinBudget(
       outcome = code;
     }
     await ctx.check();
-    await readInputs(ctx, owned, false, material);
+    // The complete read after the engine effect. For a routed generation it is
+    // also the observation the first routing proof enters with.
+    let settledRead = await readInputs(ctx, owned, false, material);
     await requireMutationInputs(ctx, activePublication, loaded);
     const completed = await inspectLegacyComposeContainerStates({
       binding: loaded.inputs.binding,
@@ -3688,14 +3844,23 @@ async function mutateRetainedContainersWithinBudget(
       ) {
         refuse("E_LEGACY_ADOPTION_CHANGED");
       }
-      await readInputs(ctx, owned, false, material);
+      settledRead = await readInputs(ctx, owned, false, material);
       await requireMutationInputs(ctx, activePublication, loaded);
     }
     requireMutationDeadline(captured, retainedPlan);
+    // Each routing proof ends with a complete fresh read, and that exit is the
+    // last read before the claim completion or the receipt commit it guards.
+    // The first proof enters with the read taken after the engine effect: only
+    // one container state read and Hack's own claim file reads lie between.
+    // The second enters with the first proof's exit: only Hack's claim
+    // completion and its staged receipt lie between. Neither changes a Docker
+    // fact, the saved manifest or the runtime configuration, and each entry
+    // still rechecks source, receipt and claim authority from disk (HACK-2986).
+    let routeObserved = settledRead;
     const confirmRoutingCommit = async () => {
-      await assertRetainedRouteState(
+      routeObserved = await assertRetainedRouteState(
         ctx,
-        loaded,
+        routeObserved,
         captured.operation === "stop" ? "stopped" : "active",
         captured.deadline ?? 0,
         async (current) => {
@@ -3704,7 +3869,8 @@ async function mutateRetainedContainersWithinBudget(
           await requireReceiptSnapshot(current, state);
           requireMutationDeadline(captured, retainedPlan);
           return fresh;
-        }
+        },
+        true
       );
       await requireReceiptSnapshot(ctx, state);
       requireMutationDeadline(captured, retainedPlan);
@@ -4057,11 +4223,9 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
           if (state.publication?.phase !== "active") {
             return null;
           }
-          const loaded = await readInputs(
+          const loaded = await loadSavedActive(
             ctx,
-            state.publication.generation,
-            false,
-            "saved"
+            state.publication.generation
           );
           // Lock-free read: identical bytes in a new inode are accepted here
           // and re-pinned by the next locked operation (HACK-2905).
@@ -4111,7 +4275,7 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
               native: null,
             };
             const pending = await save(ctx, { ...state, publication }, state);
-            await completePublication(ctx, pending, binary);
+            await completePublication(ctx, pending, binary, loaded);
           });
         } catch (error: unknown) {
           translate(error, signal, deadline);

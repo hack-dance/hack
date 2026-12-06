@@ -312,6 +312,12 @@ project that was never started and for one that was already stopped, so a
 teardown step can run `hack down` in every project. It still fails when a stop
 could not be confirmed or the run's ownership changed.
 
+`hack down --json` and `hack down --recover --json` print one result on stdout,
+in the shape a Compose-file project's `down --json` has, with one more field:
+`data.outcome` is `stopped`, `recovered`, `start_retired`, `lease_released` or
+`nothing_retained`. The notes above go to stderr. See
+[Scripts and JSON output](../guides/machine-output.md#the-native-down-result).
+
 Older `hack-next` versions cannot read these run receipts. Run `hack down`
 before you roll back.
 

@@ -805,6 +805,30 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-storage-holder-read",
+    module: "HolderRead",
+    states: 217,
+    invariant: "Safe",
+    fields: ["attempt = 2", 'pc = "accepted"'],
+    alternativeWitnesses: [["attempt = 3", 'pc = "accepted"']],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRetry",
+        fields: ["attempt = 2", 'pc = "accepted"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "native-storage-witness",
     module: "Witness",
     states: 352,
@@ -1547,6 +1571,37 @@ const contracts: readonly ModelContract[] = [
           'opened = [a |-> "original", b |-> "staged"]',
           'committed = [a |-> "original", b |-> "absent"]',
         ],
+      },
+    ],
+  },
+  {
+    name: "native-image-resolve",
+    module: "ImageResolve",
+    states: 125,
+    invariant: "FormsBeforeEffects",
+    // The first effect of a start whose form only the runtime refuses: the
+    // VM start when the VM was stopped, else the first pull request.
+    fields: ["vmStarts = 1", "asked = {}"],
+    alternativeWitnesses: [["vmStarts = 0", "asked = {1}"]],
+    additionalControls: [
+      { name: "rebound", negative: false, states: 173 },
+      {
+        name: "unbound",
+        negative: true,
+        invariant: "RunsWhatWasReviewed",
+        fields: ['phase = "started"', "asked = {1, 2}"],
+      },
+      {
+        name: "keep-pulling",
+        negative: true,
+        invariant: "StopsAtFirstFailure",
+        fields: ["asked = {1, 2}", "failed = TRUE"],
+      },
+      {
+        name: "reachable",
+        negative: true,
+        invariant: "NeverStarted",
+        fields: ['phase = "started"', "failed = FALSE"],
       },
     ],
   },
@@ -3358,6 +3413,29 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverStaleStop",
         fields: ['opc = "failed"', 'lease = "free"'],
+      },
+    ],
+  },
+  {
+    name: "native-route-inventory-read",
+    module: "RouteInventory",
+    states: 1238,
+    invariant: "Safe",
+    fields: ['pc = "accepted"', 'since = {"c"}'],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRepeat",
+        fields: ["repeated = TRUE", 'pc = "accepted"'],
+        workers: 1,
       },
     ],
   },

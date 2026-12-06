@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { nativeAuthoredRouteAddress } from "../src/backends/native-authored-graph-protocol.ts";
 import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
+import { LOCAL_NETWORK_HINT_MESSAGE } from "../src/lib/local-network-hint.ts";
 import { nativeAuthoredUpReadyData } from "../src/lib/native-authored-command.ts";
 import {
   NATIVE_AUTHORED_OPEN_NO_ROUTE,
@@ -488,7 +489,11 @@ test(
         https: true,
         args,
       });
-      expect(opened.stderr).toBe("");
+      // On macOS a `.local` address adds the one-line Local Network hint on
+      // stderr; stdout stays the result alone.
+      expect(opened.stderr).toBe(
+        process.platform === "darwin" ? `${LOCAL_NETWORK_HINT_MESSAGE}\n` : ""
+      );
       expect(opened.exit).toBe(0);
       expect(JSON.parse(opened.stdout)).toEqual({
         url: "https://routed-example.hack.local:18443",

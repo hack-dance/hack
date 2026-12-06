@@ -192,8 +192,8 @@ export function nativeAuthoredRouteUnansweredText(
 
 /**
  * The wait for a published route's answer ended without one (HACK-2946): its
- * own bound or the start's budget was reached. A start that was stopped while
- * it waited gets the plain refusal instead. The message stays the closed one;
+ * own bound or the start's budget was reached. A start its caller canceled
+ * while it waited gets the plain refusal instead. The message stays the closed one;
  * `route` carries what `hack up` reports.
  */
 export class NativeAuthoredRouteUnansweredError extends Error {
@@ -273,6 +273,12 @@ export function createNativeAuthoredRouteHttps(opts: {
   /** Test seam for the clock of the wait for the route's answer. */
   readonly now?: () => number;
   /**
+   * Whether the caller canceled the start. The start's own deadline is not a
+   * cancel, although it aborts `signal` too. A canceled wait for the route's
+   * answer blames no route (HACK-2946).
+   */
+  readonly canceled?: () => boolean;
+  /**
    * Told what the wait for the route's answer had seen when it ended without
    * one (HACK-2946), just before `acquire` rejects for it.
    */
@@ -337,16 +343,19 @@ export function createNativeAuthoredRouteHttps(opts: {
       opts.onUnanswered?.(route);
       return new NativeAuthoredRouteUnansweredError(route, cause);
     };
-    // A start that was stopped (a cancel, a stop request) waited only until
-    // then, so it blames no route and keeps the refusal it had.
+    // A start its caller canceled waited only until then, so it blames no
+    // route and keeps the refusal it had. The start's own deadline is not a
+    // cancel: it also aborts `signal`, and the route is still what it waited
+    // for.
     const ended = (cause: unknown) =>
-      opts.signal?.aborted ? cause : unanswered(cause);
+      opts.canceled?.() ? cause : unanswered(cause);
     while (true) {
       let shown: Awaited<ReturnType<typeof ask>>;
       try {
         shown = await ask(held, target.hostname, Math.max(1, deadline - now()));
       } catch (stopped) {
-        // The bound was reached inside a request, or the start stopped.
+        // The bound or the start's deadline was reached inside a request, or
+        // the start was canceled.
         throw ended(stopped);
       }
       if (shown === "served") {
@@ -357,7 +366,7 @@ export function createNativeAuthoredRouteHttps(opts: {
         opts.remaining();
       } catch (spent) {
         // The start's own budget ended first; the route is still the cause,
-        // unless the start was stopped.
+        // unless the start was canceled.
         throw ended(spent);
       }
       if (now() >= deadline) {

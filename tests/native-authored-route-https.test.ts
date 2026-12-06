@@ -72,8 +72,10 @@ function harness(opts: {
     | "no-upstream"
     | "stall"
   )[];
-  /** The start's own stop. */
+  /** The start's own stop: a cancel, or its deadline. */
   readonly signal?: AbortSignal;
+  /** Whether that stop was the caller's cancel. */
+  readonly canceled?: () => boolean;
   readonly selection?: typeof SELECTION | undefined;
   readonly failAfterIntent?: boolean;
   readonly remainingMs?: () => number;
@@ -125,6 +127,7 @@ function harness(opts: {
     },
     remaining: opts.remainingMs ?? (() => 60_000),
     ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.canceled ? { canceled: opts.canceled } : {}),
     sleep: (ms) => {
       events.push("sleep");
       clock += ms;
@@ -760,17 +763,18 @@ test("HACK-2946: a start with less budget than the bound waits only for what is 
   ]);
 });
 
-test("HACK-2946: a start stopped while it waits for the route blames no route", async () => {
+test("HACK-2946: a start canceled while it waits for the route blames no route", async () => {
   const stop = new AbortController();
   const { route, events, unanswered } = harness({
     statuses: ["no-upstream", "stall"],
     signal: stop.signal,
+    canceled: () => stop.signal.aborted,
   });
   const acquiring = route.acquire(receipt(true)).then(
     () => undefined,
     (error: unknown) => error
   );
-  // The second request never settles; the stop ends the wait.
+  // The second request never settles; the cancel ends the wait.
   while (events.filter((event) => event.startsWith("verify")).length < 2) {
     await Bun.sleep(1);
   }
@@ -783,13 +787,14 @@ test("HACK-2946: a start stopped while it waits for the route blames no route", 
   );
   expect(unanswered).toEqual([]);
 
-  // The same when the stop is noticed between two requests, by the start's
+  // The same when the cancel is noticed between two requests, by the start's
   // own budget check: the refusal of that check is kept as it is.
   const between = new AbortController();
   let checks = 0;
   const later = harness({
     statuses: ["no-upstream"],
     signal: between.signal,
+    canceled: () => between.signal.aborted,
     remainingMs: () => {
       checks += 1;
       // The lease wait and the wait's own bound ask first; the third check
@@ -805,6 +810,37 @@ test("HACK-2946: a start stopped while it waits for the route blames no route", 
     "Native startup expired or canceled; values omitted."
   );
   expect(later.unanswered).toEqual([]);
+});
+
+test("HACK-2946: the start's deadline aborts the same signal as a cancel, and still names the route", async () => {
+  // The start aborts its graph signal when its own deadline passes. That is
+  // not the caller's cancel, so a wait it cuts short still names the route.
+  const deadline = new AbortController();
+  const { route, events, unanswered } = harness({
+    statuses: ["no-upstream", "stall"],
+    signal: deadline.signal,
+    canceled: () => false,
+  });
+  const acquiring = route.acquire(receipt(true)).then(
+    () => undefined,
+    (error: unknown) => error
+  );
+  while (events.filter((event) => event.startsWith("verify")).length < 2) {
+    await Bun.sleep(1);
+  }
+  deadline.abort();
+  const failure = await acquiring;
+  expect(failure).toBeInstanceOf(NativeAuthoredRouteUnansweredError);
+  expect(unanswered).toEqual([
+    {
+      hostname: "fixture.hack.local",
+      port: 80,
+      service: "web",
+      seen: "frontend",
+      statusCode: 502,
+      waitedMs: 250,
+    },
+  ]);
 });
 
 test("HACK-2946: a request that outlasts the bound ends the wait at the bound", async () => {

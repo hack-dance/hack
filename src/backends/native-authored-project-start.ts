@@ -1966,6 +1966,11 @@ export async function serveNativeAuthoredProject(
               clear: () => admission.httpsLease.clear(opts.run),
               remaining,
               signal: graphSignal.signal,
+              // The deadline timer aborts the graph signal as a cancel does;
+              // only the caller's own signals are a cancel.
+              canceled: () =>
+                opts.signal?.aborted === true ||
+                opts.forceSignal?.aborted === true,
               ...opts.routeHttps,
               // HACK-2946: what the start reports when the route's answer
               // never came; kept here because the failure reaches this

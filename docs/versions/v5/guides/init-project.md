@@ -68,7 +68,9 @@ the global proxy, which `hack global install` sets up; start it before `hack up`
 When discovery found nothing to run, init writes a placeholder service and says
 so: set its image and command before `hack up`.
 [Native configuration with Compose](../../reference/native-compose-commands.md)
-lists the commands this format supports.
+lists the commands this format supports. `hack status` and `hack projects` list
+the project by name but show it as `unavailable` and do not report its state
+yet; run `hack ps` in the project for that.
 
 ## Check the result
 

@@ -1185,7 +1185,7 @@ describe("hosted test CI fan-in", () => {
       GITHUB_STEP_SUMMARY: join(root, "summary"),
     };
     const files: string[] = [];
-    for (let index = 4; index <= 8; index++) {
+    for (let index = POOLED_MACOS_SHARDS + 1; index <= 8; index++) {
       const child = Bun.spawnSync(
         [
           process.execPath,

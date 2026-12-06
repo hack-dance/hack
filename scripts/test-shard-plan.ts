@@ -485,8 +485,15 @@ export type TestLayout = "full" | "pooled";
 
 export type TestPool = "macos" | "linux";
 
-/** In the pooled layout, shards `1..POOLED_MACOS_SHARDS` are the macOS pool. */
-export const POOLED_MACOS_SHARDS = 3;
+/**
+ * In the pooled layout, shards `1..POOLED_MACOS_SHARDS` are the macOS pool.
+ *
+ * Four, not three (HACK-3033): three planned 21m20s each against the 30 minute
+ * shard deadline, and a slow hosted macOS runner reached the deadline with no
+ * failed test. Four plan about 16 minutes each; the Linux pool keeps the
+ * other shards, which measure well under their plan on hosted Linux.
+ */
+export const POOLED_MACOS_SHARDS = 4;
 
 /**
  * A test file whose source, or a `tests/` module it imports, matches this may
@@ -604,6 +611,10 @@ export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
     "portable open --json subprocess contract must gate light PRs; macOS hint behavior still needs macOS",
   "tests/env-desktop-requests.test.ts":
     "portable env list/overlay refusal contracts must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only because it sets HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK",
+  "tests/native-compose-up-usage.test.ts":
+    "portable up/restart/down/ps usage-error contracts of a native-format project on Compose must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only through the private CLI environment helper",
+  "tests/native-compose-storage-docker-client.test.ts":
+    "each host's C compiler builds the storage fixture's Docker client, and storage command tests of both pools depend on it matching the shell client (HACK-3033)",
   ...DOCTOR_OUTPUT_TESTS,
 };
 

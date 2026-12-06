@@ -8,6 +8,7 @@ import {
   checkLegacyProjectAgentArtifacts,
   checkLegacyUserAgentArtifacts,
 } from "../agents/legacy-artifacts.ts";
+import { nativeAuthoredImageFormRefusals } from "../backends/native-authored-images.ts";
 import {
   describeNativeDiskBytes,
   readNativeDiskUsage,
@@ -260,10 +261,9 @@ import {
   getMutagenPath,
 } from "../lib/mutagen.ts";
 import {
-  NATIVE_GRAPH_ADMISSION_CODE,
-  NATIVE_GRAPH_ADMISSION_MESSAGE,
-  nativeConsumerAdmitsImages,
-} from "../lib/native-authored-image-admission.ts";
+  nativeAuthoredImageRefusalCode,
+  nativeAuthoredImageRefusalText,
+} from "../lib/native-authored-image-references.ts";
 import {
   inspectNativeCaTrust,
   type NativeCaDoctorDependencies,
@@ -4676,15 +4676,22 @@ export async function checkNativeFormatConfig(
       (await validatedEngine({
         file: undefined,
         startDir: project.projectRoot,
-      })) === "native" &&
-      !nativeConsumerAdmitsImages(prepared.result.plan)
+      })) === "native"
     ) {
-      // As `hack config validate` decides it for the selected native engine.
-      return {
-        name: NATIVE_CONFIG_CHECK,
-        status: "warn",
-        message: `${NATIVE_GRAPH_ADMISSION_CODE}: ${NATIVE_GRAPH_ADMISSION_MESSAGE} Run hack config validate for details.`,
-      };
+      // As `hack config validate` decides it for the selected native engine
+      // (HACK-3008): only an image `hack up` refuses before it starts
+      // anything (a reference form, or a pull_policy) is reported.
+      const images = await nativeAuthoredImageFormRefusals({
+        plan: prepared.result.plan,
+        projectRoot: project.projectRoot,
+      });
+      if (images.length > 0) {
+        return {
+          name: NATIVE_CONFIG_CHECK,
+          status: "warn",
+          message: `${nativeAuthoredImageRefusalCode(images)}: ${images.map(nativeAuthoredImageRefusalText).join(" ")} Run hack config validate for details.`,
+        };
+      }
     }
     if (prepared.result.ok) {
       return {

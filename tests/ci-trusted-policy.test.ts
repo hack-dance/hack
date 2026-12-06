@@ -197,7 +197,7 @@ test("trusted base policy executes against merge-tree data, not merge-tree code"
     ci_evidence: "scoped",
     compiler_hosts: '[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]',
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     defer_macos: "true",
     docker_suite: "false",
     build_smoke: "false",
@@ -235,7 +235,7 @@ for (const path of [
     expect(outputs.test_files).toBe("");
     expect(outputs.compiler_hosts).toBe(linuxCompilerHosts);
     expect(outputs.runtime_core).toBe("true");
-    expect(outputs.test_shards).toBe("[4,5,6,7,8]");
+    expect(outputs.test_shards).toBe("[5,6,7,8]");
     expect(outputs.docker_suite).toBe("true");
     expect(outputs.defer_macos).toBe("true");
     expect(outputs.build_smoke).toBe("true");
@@ -254,7 +254,7 @@ test("bootstrap and unavailable diffs retain full Linux tiers without executing 
         Object.entries({
           ...fullPushPlan({ releaseHosts: false }),
           compiler_hosts: linuxCompilerHosts,
-          test_shards: "[4,5,6,7,8]",
+          test_shards: "[5,6,7,8]",
           defer_macos: true,
           ci_evidence: "scoped",
         }).map(([key, value]) => [key, String(value)])
@@ -346,7 +346,7 @@ test("independent full guard preserves the non-mergeable draft tier", async () =
     draft: "true",
     compiler_hosts: "[]",
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     test_files: "",
   });
 });
@@ -363,7 +363,7 @@ test("ready PRs into main retain every tier and Intel without release evidence",
     runtime_core: "false",
     docker_suite: "false",
     build_smoke: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     draft: "true",
     ci_evidence: "scoped",
   });
@@ -387,7 +387,7 @@ for (const path of [
     expect(outputs).toMatchObject({
       runtime_core: "true",
       compiler_rust: "true",
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
       defer_macos: "true",
       docker_suite: "false",
       build_smoke: "false",
@@ -425,7 +425,7 @@ test.each([
     policy: "base",
     compiler_hosts: '[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]',
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     defer_macos: "true",
     docker_suite: "false",
   });
@@ -470,7 +470,7 @@ test("merge queue trees receive full Linux qualification without a predecessor",
     compiler_rust: "true",
     suite: "true",
     runtime_core: "true",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     defer_macos: "true",
     docker_suite: "true",
     draft: "false",
@@ -580,7 +580,7 @@ test("PR labels opt into independent tiers without widening the other tier", asy
   expect(await scope({ ...input, e2e: true })).toMatchObject({
     compiler_hosts: '[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]',
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     docker_suite: "true",
     defer_macos: "true",
     build_smoke: "false",
@@ -598,7 +598,7 @@ test("PR labels opt into independent tiers without widening the other tier", asy
   ).toMatchObject({
     compiler_hosts: "[]",
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     docker_suite: "false",
     defer_macos: "true",
     build_smoke: "false",

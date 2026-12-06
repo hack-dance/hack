@@ -101,6 +101,77 @@ If writable source sharing asks for consent, review the exact source roots and
 [sharing limits](full-reference.md#explicit-writable-development-source) before
 opting in. Check the app and saved data yourself; a running VM is not acceptance.
 
+`hack up` starts the native VM itself when it is not running. This holds for a
+Compose-format project and for a native-format one (`hack.config.json`). In a
+home that has no VM yet, the first `hack up` creates the VM, which takes longer
+than a later start. A VM that was stopped is started again as it was created. A
+native-format start says which of the two it does, in one line ("The native
+runtime has no VM yet; creating and starting it for this project. The first
+start takes longer." or "The native runtime is not running; starting it for this
+project."), and `up -d` reports `Pool: ready` once the VM is up.
+
+A native-format project's first start creates the VM for what that project
+needs: room for its one route when it has a route, and the project's source
+share when a service mounts project source and this Mac grants source sharing.
+A VM that already exists is started unchanged; Hack does not resize or re-share
+it for a start. If the VM cannot be started, nothing of the project is started
+and `up` fails with `E_STARTUP_INCOMPLETE`: "The native runtime could not be
+started (<code>), so this project was not started.", then the runtime's reason
+when it gave one, and `hack doctor` as the next command. `up -d` and
+`up --json` report the same line. A Mac short of free disk or memory is refused
+in the same words for both formats (see below).
+
+A native-format start can also fail after the VM is up. `up` then says what the
+start left behind and, on the next line, the cause the runtime named:
+
+```text
+E_STARTUP_INCOMPLETE: Native authored startup failed (graph_image_not_loaded); stage runtime; exact native cleanup was confirmed. Values omitted.
+Service web: image sha256:… is not loaded in the native VM, and an image named by its content ID cannot be pulled. Name the image by tag or as name@sha256:<digest> in the project configuration; the start then pulls it.
+```
+
+A VM that was created without room for a route or a published port says
+"Runtime: The pool has no application bridge capacity." and how to start in a
+new native home. `up -d` and `up --json` print the same code and lines, and
+`--json` carries the cause in `error.detail.cause`. "Native detached startup
+was not confirmed" is left for a background start that ended without reporting
+anything: run `hack ps` to see what it left.
+
+A native-format project names each service's image in one of four ways:
+`name:tag`, a name with a registry host (`ghcr.io/org/app:1.2`),
+`name@sha256:<digest>`, or a `sha256:` image ID. Before `hack up` starts any
+service, it looks for each tag or digest in the VM and pulls the ones that are
+missing, as a Compose-format project on the native engine does. An image that
+is already in the VM is not pulled again. The first start in a new VM pulls
+every image, so allow time for it. `up` says "Resolving 2 image references."
+and then gives each image one line when it is in the VM, "Image
+busybox:1.37.0: ready, resolved to sha256:…", which shows the exact image a
+tag stood for; `up -d` prints the same lines. `up` does not say yet whether
+an image is being pulled, so the first start in a new VM can stay on this step
+for a while.
+
+A tag can move: the registry can point `app:1.2` at a new image. Hack asks the
+registry about a tag at most once in 24 hours. Inside that time `hack up` runs
+the image it found last and asks nothing. After it, the next `hack up` asks
+once and pulls the new image if the tag moved. If the registry cannot be
+reached then and the image is already in the VM, the start uses that image.
+`hack up --refresh-images` asks now, and `hack up --offline` asks nothing and
+refuses an image that is not in the VM. `HACK_NATIVE_IMAGE_TAG_TTL_SECONDS`
+changes the 24 hours (`0` asks on every start; see
+[mutable image tags](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#mutable-image-tags)).
+A `name@sha256:` reference cannot move, so it is not asked about again once it
+is in the VM.
+
+For a private registry, sign in with `docker login`. The native engine reads
+that sign-in and keeps no credential of its own. If an image cannot be resolved
+(not found, no network, access refused, rate limit), nothing of the project is
+started and `up` fails with one line per image that names the services, the
+image and the cause, for example "Service web: image busybox:9.99 was not found
+in its registry; check the name and the tag (registry_image_not_found)."
+`hack config validate` and `hack doctor` check the form of each image without
+contacting a registry. A service that sets `pull_policy` is refused
+(`native_image_pull_policy`): remove the field, because a missing image is
+pulled and a present one is used as it is.
+
 If a service's own process exits before the start is ready, for example because
 its command names a script that does not exist, `up` stops the failed start and
 fails with `E_SERVICE_EXITED`. The message names each service and its exit code
@@ -216,6 +287,23 @@ https://<host> did not answer within <N> s", the service's port and what the
 last request showed; `hack up -d` and `--json` report the same once the cleanup
 is confirmed. [Troubleshooting](../troubleshooting.md) lists the three cases
 and what to change.
+
+Once it is ready, `hack up -d` ends with the project's address, for example
+"https://app.hack.local:8443  up in 3.2s · native", and `hack ps` shows the
+same address in the row of the routed service (`ps --json`: `address` on that
+item). The port is the machine's native HTTPS port and is left out when it is
+443. A project without a route, or a machine without native HTTPS, shows "no
+address".
+
+`hack open` opens the same address, and `hack open --json` prints it as `url`.
+It reads the address from the project configuration and the machine's native
+HTTPS port, so it gives the same answer before the first `hack up`, while the
+project runs and after `hack down`; it starts nothing and does not check that
+the address answers. `hack open web` (the name of the route) gives the same
+address. A project without a route has no address: `hack open` says "This
+project has no HTTP route, so it has no address to open." and exits 1. A route
+the native engine does not serve yet, or a machine without native HTTPS, is
+refused with the reason `hack up` gives.
 
 `hack down` in a native-format project that has nothing running and nothing
 retained prints "Nothing to recover: no native project state is retained for

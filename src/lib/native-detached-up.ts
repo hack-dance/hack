@@ -336,15 +336,29 @@ const HOOK_LINE_LIMIT = 500;
 const HOOK_LINES_LIMIT = 60;
 const HOOK_OUTPUT_TAIL = 40;
 
+/**
+ * What the launcher says when its owner's channel closed with no result and no
+ * failure report: the owner was killed, crashed, or failed with an error that
+ * is not a closed report. The launcher then knows nothing about what the start
+ * left, so the text claims nothing (HACK-3012: it used to say that retained
+ * owners and recovery evidence were preserved, also when nothing was kept).
+ */
+export const NATIVE_DETACHED_UNCONFIRMED =
+  "Native detached startup was not confirmed: the start ended without reporting a result. Run hack ps to see what it left. If hack ps shows a run or retained state of this project, run hack down first, then start again.";
+
 /** One display line: no control characters but tabs, bounded. */
 function hookLine(value: string): string {
   return value.replace(HOOK_CONTROLS, "").slice(0, HOOK_LINE_LIMIT);
 }
 
 /**
- * Marks the detached owner's pre-VM phase of `up`: from its first project
- * check until runtime work starts. A closed refusal raised in it reaches the
- * launcher as the foreground would print it; outside it nothing changes.
+ * Marks the phase of a detached owner's `up` in which a closed refusal
+ * reaches the launcher as the foreground would print it; outside it nothing
+ * changes. For a Compose-format project that is the pre-VM phase, from its
+ * first project check until runtime work starts: a later failure crosses as
+ * the runtime's validated detail. For a native-format project it is the whole
+ * start (HACK-3012): its closed start error says what the start left behind
+ * and which cause the graph owner named, so it is sent for every outcome.
  */
 export function nativeDetachedUpPrestart(active: boolean): void {
   if (!publishPrestartRefusal) {
@@ -573,8 +587,9 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     );
     return;
   }
-  // Before any VM work, a closed refusal is exactly what the foreground would
-  // print (HACK-2339); anything else, and anything later, stays unconfirmed.
+  // In the phase `nativeDetachedUpPrestart` marks, a closed refusal is exactly
+  // what the foreground would print (HACK-2339, HACK-3012); anything else,
+  // and anything outside it, stays unconfirmed.
   const refusal = prestart ? prestartRefusal(runtimeError) : undefined;
   if (refusal && isPrestartRefusal(refusal)) {
     await publishPrestartRefusal?.(refusal);
@@ -1613,8 +1628,7 @@ export async function startNativeDetachedUp(opts: {
     result.reject(
       new HackCliError({
         code: "E_STARTUP_INCOMPLETE",
-        message:
-          "Native detached startup was not confirmed. Inspect hack ps before retrying; retained owners and recovery evidence are preserved. If an earlier run of this project is retained (for example after the native runtime stopped under it), run hack down first.",
+        message: NATIVE_DETACHED_UNCONFIRMED,
       })
     );
   };

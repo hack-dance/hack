@@ -363,7 +363,7 @@ test("merged history follows merge time and pages past recently edited older PRs
 
 test("replay detects a hidden failure rather than treating missing tests as a pass", () => {
   const log =
-    "2026-01-01T00:00:00Z [test shard 1/8 macos 1/3] (1/2) FAIL tests/example.test.ts in 1s; shard elapsed 1s\n[test shard 1/8] (2/2) PASS tests/other.test.ts in 1s; shard elapsed 2s";
+    "2026-01-01T00:00:00Z [test shard 1/8 macos 1/4] (1/2) FAIL tests/example.test.ts in 1s; shard elapsed 1s\n[test shard 1/8] (2/2) PASS tests/other.test.ts in 1s; shard elapsed 2s";
   const result = replayFailures({
     log,
     selection: {

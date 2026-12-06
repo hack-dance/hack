@@ -161,6 +161,10 @@ on the Compose backend, which need no engine, and takes about ten Linux seconds.
 the platform pattern would keep it on Linux, and its direct Engine API reads on
 a Unix socket also have to hold on macOS, where a Docker context is the usual
 selection.
+`tests/native-compose-storage-docker-client.test.ts` runs on both hosts for a
+different reason: each host's C compiler builds the fake Docker client of the
+storage command fixture, storage command tests of both pools use that client,
+and this file holds it to the shell client it replaces. It takes about a second.
 The
 deferral report separates files already run on Linux
 from files awaiting all execution; both still await macOS qualification.

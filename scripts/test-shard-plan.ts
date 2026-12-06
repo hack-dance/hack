@@ -609,6 +609,8 @@ export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
     "direct Engine API reads on a Unix socket and the Docker-context trust rule must hold on Linux and on macOS, where a context is the usual selection",
   "tests/native-compose-up-usage.test.ts":
     "portable up/restart/down/ps usage-error contracts of a native-format project on Compose must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only through the private CLI environment helper",
+  "tests/native-compose-storage-docker-client.test.ts":
+    "each host's C compiler builds the storage fixture's Docker client, and storage command tests of both pools depend on it matching the shell client (HACK-3033)",
   ...DOCTOR_OUTPUT_TESTS,
 };
 

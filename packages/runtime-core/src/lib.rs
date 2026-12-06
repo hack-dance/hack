@@ -13,7 +13,7 @@ pub mod store;
 mod test_root;
 pub mod timings;
 #[cfg(test)]
-pub(crate) use test_root::{private_test_root, unique_test_root};
+pub(crate) use test_root::{private_test_root, socket_test_parent, unique_test_root};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};

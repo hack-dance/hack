@@ -2042,6 +2042,14 @@ one-minute average. The research profile keeps its normal-only pressure policy,
 16 GiB raw-free-memory floor, 100 GiB disk floor and host-load qualification
 envelope.
 
+A refused start fails with `admission_rejected` and a closed `admission`
+diagnostic: one entry for each failed predicate (`host`, `memory`,
+`memory_pressure`, `load`, `disk`, `thermal` or `swap`) with the observed and
+required byte counts for memory and disk. `runtime probe --profile development
+--json` prints the same list under `refusal`. The CLI writes its message from
+these entries ("Free disk is 55.7 GiB; the first native start needs 58 GiB free
+..."), and `hack doctor` reports them as `native start capacity`.
+
 For live Development effects, the host headroom floor is 2 GiB under normal
 pressure and 4 GiB under warning, plus measured provider footprint above the
 6 GiB guest and 2 GiB provisional overhead estimate. Changed swapouts and thermal

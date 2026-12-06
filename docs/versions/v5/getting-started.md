@@ -156,7 +156,8 @@ project declares them.
 A native-format project (`"schema_version": 1` in `.hack/hack.config.json`)
 accepts both forms too. Its foreground `hack up` prints the address line and then
 follows the service logs; Ctrl-C there runs the same stop as `hack down`, down
-hooks included.
+hooks included. `hack up --detach`, `hack restart` and `hack down` end with the
+same closing lines as above.
 
 ## Next steps
 

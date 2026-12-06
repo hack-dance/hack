@@ -43,6 +43,15 @@ with `--detach` or `--json`), `restart`, `run`, `down`, `ps`, plain `logs`, and
 that names it, for example `hack down: --remove-data is not supported for a
 native-format project on the Compose backend yet.`
 
+Without `--json`, `hack up --detach` ends with the started line
+(`<address>  up in 2.5s · compose`, or `no address` for a project with no route),
+`hack restart` with the same line reading `restarted in`, and `hack down` with
+`✓ services  stopped · 1.9s`. The stopped line adds `data retained` when the
+project declares storage, and reads `nothing changed` when the project was
+already stopped. A routed project's line also counts its routes as
+warming, as a Compose-file project's does: the start checks that each route is
+dispatched, not that the application answers.
+
 Plain `hack up` runs three existing commands in one process and saves no state of
 its own. It starts the project as `hack up --detach` does and prints the started
 line, then follows the service logs as `hack logs --follow` does. Ctrl-C (or
@@ -525,6 +534,8 @@ The smaller `native-format-compose-backend` scenario uses the same prerequisites
 and a cached `oven/bun:1.4.4-slim` image. It checks only the base case: a project
 authored only in the native format reaches `ready` with `up`, reports its service
 running with `ps`, stops with `down`, and gains no Compose or legacy config file.
+It then repeats `up --detach`, `restart` and `down` without `--json` and expects
+each closing line.
 `native-format-compose-foreground` starts the same kind of project with plain
 `hack up`, waits for the started line and a followed log line, sends one
 interrupt to the CLI's process group, and expects exit 130, the stopped line and

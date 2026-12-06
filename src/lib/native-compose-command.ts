@@ -835,6 +835,41 @@ function warnSavedPsPending(state: {
   }
 }
 
+/** A completed stop: the JSON envelope, or the stopped line and any hook note. */
+function reportNativeComposeStopped(opts: {
+  readonly options: NativeComposeCommandOptions;
+  readonly generation: NativeComposeGeneration;
+  readonly document: PrivateDocument;
+  readonly hooksSkipped: boolean;
+  readonly unchanged: boolean;
+  readonly durationMs: number;
+}): void {
+  if (opts.options.json) {
+    emitCliResult({
+      result: okResult({
+        data: {
+          status: "stopped",
+          composeProject: opts.generation.identity.composeProject,
+          dataRetained: true,
+          ...(opts.hooksSkipped ? { hostHooksSkipped: true } : {}),
+        },
+      }),
+    });
+    return;
+  }
+  const { volumes } = opts.document;
+  writeLifecycleStopped(opts.durationMs, {
+    // Volumes are never removed here; say so only when the project has any.
+    retained: isRecord(volumes) && Object.keys(volumes).length > 0,
+    unchanged: opts.unchanged,
+  });
+  if (opts.hooksSkipped) {
+    process.stderr.write(
+      "Saved native Compose resources stopped; authored down hooks were skipped by explicit recovery.\n"
+    );
+  }
+}
+
 async function savedCommand(opts: {
   readonly options: NativeComposeCommandOptions;
   readonly store: NativeComposeGenerationStore;
@@ -843,6 +878,7 @@ async function savedCommand(opts: {
   readonly onLogsCancelled?: SavedLogsCancelled;
 }): Promise<number> {
   const { options, store, signal } = opts;
+  const startedAt = performance.now();
   if (options.recover) {
     await store.recoverInterruptedLock();
   }
@@ -1048,25 +1084,15 @@ async function savedCommand(opts: {
       if (result.outcome !== "complete") {
         return reportNativeStopIncomplete(hooks?.code(), options.json === true);
       }
-      if (options.json) {
-        emitCliResult({
-          result: okResult({
-            data: {
-              status: "stopped",
-              composeProject: generation.identity.composeProject,
-              dataRetained: true,
-              ...(hasDownHooks && options.recover
-                ? { hostHooksSkipped: true }
-                : {}),
-            },
-          }),
-        });
-      }
-      if (hasDownHooks && options.recover && !options.json) {
-        process.stderr.write(
-          "Saved native Compose resources stopped; authored down hooks were skipped by explicit recovery.\n"
-        );
-      }
+      reportNativeComposeStopped({
+        options,
+        generation,
+        document,
+        hooksSkipped: hasDownHooks && options.recover === true,
+        // Already stopped with nothing pending: the stop only confirmed it.
+        unchanged: state.stopped && pending === null,
+        durationMs: performance.now() - startedAt,
+      });
       return result.value;
     });
   }
@@ -2676,6 +2702,7 @@ async function withSavedNativeComposeStore<T>(
 async function writeNativeComposeStarted(opts: {
   readonly store: NativeComposeGenerationStore;
   readonly durationMs: number;
+  readonly verb?: "up" | "restarted";
 }): Promise<void> {
   const { generation } = await opts.store.loadCurrent();
   if (!generation) {
@@ -2692,12 +2719,53 @@ async function writeNativeComposeStarted(opts: {
       ].flat()
     ),
   ];
+  // As for a Compose-file project: the start checks that each route is
+  // dispatched, not that the application answers, so the first request is
+  // left to the user and the routes count as warming.
   writeLifecycleStarted({
     url: selectLifecycleAddress(urls, null),
     backend: "compose",
     durationMs: opts.durationMs,
     warming: urls.length,
+    verb: opts.verb,
   });
+}
+
+/**
+ * `hack up --detach` and `hack restart` end with the started line unless they
+ * print JSON. A foreground `hack up` prints it between its start and its logs.
+ */
+function startedLineVerb(
+  options: NativeComposeCommandOptions
+): "up" | "restarted" | null {
+  if (options.json) {
+    return null;
+  }
+  if (options.operation === "restart") {
+    return "restarted";
+  }
+  return options.operation === "up" ? "up" : null;
+}
+
+/** A detached start or a restart, closed with its started line when it succeeds. */
+async function prepareAndClose(opts: {
+  readonly options: NativeComposeCommandOptions;
+  readonly projectRoot: string;
+  readonly signal: AbortSignal;
+}): Promise<number> {
+  const startedAt = performance.now();
+  const code = await prepareCommand(opts);
+  const verb = startedLineVerb(opts.options);
+  if (code === 0 && verb !== null) {
+    await withSavedNativeComposeStore(opts, (store) =>
+      writeNativeComposeStarted({
+        store,
+        durationMs: performance.now() - startedAt,
+        verb,
+      })
+    );
+  }
+  return code;
 }
 
 /**
@@ -2717,7 +2785,6 @@ async function foregroundUp(opts: {
     profiles: undefined,
     services: undefined,
   };
-  let retained = false;
   return await runNativeComposeForegroundUp({
     onSignal: opts.onSignal,
     start: (signal) => prepareCommand({ options, projectRoot, signal }),
@@ -2738,23 +2805,13 @@ async function foregroundUp(opts: {
         })
       ),
     stop: (signal) =>
-      withSavedNativeComposeStore(opts, async (store) => {
-        const { generation } = await store.loadCurrent();
-        if (generation) {
-          const volumes = (await store.readGenerationDocument(generation))
-            .volumes;
-          retained = isRecord(volumes) && Object.keys(volumes).length > 0;
-        }
-        return await savedCommand({
+      withSavedNativeComposeStore(opts, (store) =>
+        savedCommand({
           options: { ...saved, operation: "down" },
           store,
           signal,
-        });
-      }),
-    stopped: (durationMs) => {
-      writeLifecycleStopped(durationMs, { retained });
-      return Promise.resolve();
-    },
+        })
+      ),
   });
 }
 
@@ -2939,7 +2996,7 @@ async function dispatchNativeComposeCommand(
       });
     }
     if (prepare) {
-      return await prepareCommand({
+      return await prepareAndClose({
         options,
         projectRoot: selected.projectRoot,
         signal: controller.signal,

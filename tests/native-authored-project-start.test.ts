@@ -1,6 +1,7 @@
 import { test as bunTest, expect, spyOn } from "bun:test";
 import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { NATIVE_AUTHORED_POOL_START_NOTICE } from "../src/backends/native-authored-pool-start.ts";
 import { nativeAuthoredProjectPs } from "../src/backends/native-authored-project-observe.ts";
 import {
   loadNativeAuthoredProjectRun,
@@ -307,6 +308,7 @@ test("HACK-2978: a failure after ready in a hook stage, or any other stage, keep
     "source",
     "native-plan",
     "review",
+    "runtime-start",
     "source-freshness",
     "reservation",
     "runtime",
@@ -519,9 +521,11 @@ macTest(
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line)[4]);
-    // `--json` is the read-only `runtime status --json` check that runs after
-    // review and before the startup intent is reserved.
-    expect(calls).toEqual(["plan", "--json", "serve", "inspect"]);
+    // Each `--json` is a read-only `runtime status --json` check: the one
+    // after review that starts a stopped runtime (HACK-3007), then, because
+    // this stand-in's status proves nothing, the one before the startup
+    // intent is reserved.
+    expect(calls).toEqual(["plan", "--json", "--json", "serve", "inspect"]);
   },
   CASE_TIMEOUT_MS
 );
@@ -659,10 +663,103 @@ macTest(
   }
 );
 
+/** The stand-in runtime's requests, as `graph native plan` or `runtime up --json`. */
+async function runtimeRequests(calls: string): Promise<string[]> {
+  return (await Bun.file(calls).text())
+    .trim()
+    .split("\n")
+    .map((line) => (JSON.parse(line) as string[]).slice(2, 5).join(" "));
+}
+
 macTest(
-  "a stopped runtime refuses before the startup intent, so ps stays not_started",
+  "HACK-3007: a start boots a stopped runtime after review, then serves on it",
   async () => {
-    const selected = await fixture({ runtimeStopped: true });
+    const selected = await fixture({
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const events: string[] = [];
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      pool: {
+        starting: (created) => events.push(`starting:${created}`),
+        started: () => events.push("started"),
+        notice: (line) => events.push(line),
+      },
+      onReady: () => {
+        events.push("ready");
+        return undefined;
+      },
+    });
+    expect(code).toBe(0);
+    expect(events).toEqual([
+      "starting:false",
+      NATIVE_AUTHORED_POOL_START_NOTICE,
+      "started",
+      "ready",
+    ]);
+    // The stopped runtime is started exactly as its record describes, before
+    // anything of the project is reserved or served. It answered as running,
+    // so the check before the startup intent does not ask again.
+    expect((await runtimeRequests(selected.calls)).slice(0, 4)).toEqual([
+      "graph native plan",
+      "runtime status --json",
+      "runtime up --json",
+      "graph native serve",
+    ]);
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
+  "HACK-3007: a runtime that cannot be started refuses before the startup intent, with the runtime's code",
+  async () => {
+    const selected = await fixture({
+      runtimeStopped: true,
+      runtimeUp: "refused",
+    });
+    const error = await failure(
+      serveNativeAuthoredProject({
+        ...selected,
+        run,
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        pool: { notice: () => undefined },
+      }),
+      "not-started"
+    );
+    expect(error).toHaveProperty("stage", "runtime-start");
+    expect(error).toHaveProperty("nativeCode", "recovery_required");
+    expect(error).toHaveProperty("canceled", false);
+    expect(error).toHaveProperty(
+      "runtimeStart",
+      expect.stringContaining(
+        "The native runtime could not be started (recovery_required), so this project was not started."
+      )
+    );
+    expect(await runtimeRequests(selected.calls)).toEqual([
+      "graph native plan",
+      "runtime status --json",
+      "runtime up --json",
+    ]);
+    expect(await Bun.file(selected.delivery).exists()).toBe(false);
+    expect(await artifacts(selected.scope)).toEqual([]);
+    expect(
+      await nativeAuthoredProjectPs({
+        runtime: selected.runtime,
+        scope: selected.scope,
+      })
+    ).toMatchObject({ status: "not_started", run: null, items: [] });
+  }
+);
+
+macTest(
+  "a runtime found stopped right before the startup intent refuses, so ps stays not_started",
+  async () => {
+    // The first status check could not be read, so nothing was started; the
+    // check before the startup intent then reads a stopped runtime.
+    const selected = await fixture({ runtimeStoppedOnRecheck: true });
     const error = await failure(
       serveNativeAuthoredProject({
         ...selected,
@@ -673,14 +770,12 @@ macTest(
     );
     expect(error).toHaveProperty("nativeCode", "runtime_not_running");
     expect(error).toHaveProperty("stage", "reservation");
+    expect(error).toHaveProperty("runtimeStart", undefined);
     // Planning ran; the read-only status check refused before reservation, so
     // no graph was served and no environment was delivered.
-    const calls = (await Bun.file(selected.calls).text())
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as string[]);
-    expect(calls.map((args) => args.slice(2, 5).join(" "))).toEqual([
+    expect(await runtimeRequests(selected.calls)).toEqual([
       "graph native plan",
+      "runtime status --json",
       "runtime status --json",
     ]);
     expect(await Bun.file(selected.delivery).exists()).toBe(false);
@@ -903,12 +998,14 @@ macTest(
         admission.loadStart()
       )
     ).toBe(null);
+    // `--json` is the `runtime status --json` check that runs after review
+    // and before the hook (HACK-3007).
     expect(
       (await Bun.file(selected.calls).text())
         .split("\n")
         .filter(Boolean)
         .map((line) => JSON.parse(line)[4])
-    ).toEqual(["frontend-plan"]);
+    ).toEqual(["frontend-plan", "--json"]);
   },
   CASE_TIMEOUT_MS
 );

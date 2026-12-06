@@ -14,6 +14,12 @@ type ModelContract = {
   readonly invariant: string;
   readonly fields: WitnessFields;
   readonly alternativeWitnesses?: readonly WitnessFields[];
+  /**
+   * TLC workers for the model's own `negative` control (default 2). One worker
+   * makes breadth-first search report the same shortest violation every time,
+   * for a control whose invariant several traces break.
+   */
+  readonly negativeWorkers?: 1;
   readonly additionalControls?: readonly {
     readonly name: string;
     readonly module?:
@@ -3123,6 +3129,13 @@ const contracts: readonly ModelContract[] = [
     states: 2702,
     invariant: "NoBlindOverwrite",
     fields: ["draft = 3", "blind = TRUE", "base = 3", "disk = 3", "mine = -3"],
+    // Several saves overwrite blindly once the save trusts its last check: the
+    // witness is the save after an outside write and an edit. With two workers
+    // a loaded host reported other ones first (a save after an outside delete,
+    // after an edit and then an outside write, or one step later after two
+    // outside writes) in 63 of 320 runs (HACK-2999). One worker reports the
+    // witness every time.
+    negativeWorkers: 1,
     additionalControls: [
       {
         name: "quiet-reload-dirty",

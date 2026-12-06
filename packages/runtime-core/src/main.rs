@@ -851,7 +851,9 @@ fn run() -> Result<(), CandidateError> {
             };
             let candidate = discover_candidate(&requested)?;
             if *action == "probe" {
-                print_json(&provider::probe_with_profile(&candidate, profile)?)?;
+                print_json(&provider::admission::Report::from(
+                    provider::probe_with_profile(&candidate, profile)?,
+                ))?;
             } else {
                 let started = provider::up_with_profile(&candidate, profile)?;
                 sweep_running_pool(&started.phase, started.process_alive);

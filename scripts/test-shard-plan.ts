@@ -485,8 +485,15 @@ export type TestLayout = "full" | "pooled";
 
 export type TestPool = "macos" | "linux";
 
-/** In the pooled layout, shards `1..POOLED_MACOS_SHARDS` are the macOS pool. */
-export const POOLED_MACOS_SHARDS = 3;
+/**
+ * In the pooled layout, shards `1..POOLED_MACOS_SHARDS` are the macOS pool.
+ *
+ * Four, not three (HACK-3033): three planned 21m20s each against the 30 minute
+ * shard deadline, and a slow hosted macOS runner reached the deadline with no
+ * failed test. Four plan about 16 minutes each; the Linux pool keeps the
+ * other shards, which measure well under their plan on hosted Linux.
+ */
+export const POOLED_MACOS_SHARDS = 4;
 
 /**
  * A test file whose source, or a `tests/` module it imports, matches this may

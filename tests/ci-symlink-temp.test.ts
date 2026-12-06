@@ -64,7 +64,7 @@ test.skipIf(process.platform !== "linux")(
 
     const expected = new Set(plan(["--shard=1/1", "--layout=full"], fixed));
     const actual = [...expected];
-    for (const shard of [4, 5, 6, 7, 8]) {
+    for (const shard of [5, 6, 7, 8]) {
       const args = [`--shard=${shard}/8`, "--layout=pooled"];
       const normal = plan(args);
       for (const file of normal) {

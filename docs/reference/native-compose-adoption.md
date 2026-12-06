@@ -822,8 +822,9 @@ Adoption now accepts that one file at that one place:
   names no deadline of its own, and that clock used to be the 15-second
   default of a single check phase. A routed rollback repeats its ownership
   checks around every routing proof (about 1,500 engine reads for the
-  two-service test fixture then, about 740 since HACK-2981; see "Engine reads
-  in a routed adoption"), so on a real engine it ran out of time with
+  two-service test fixture then, about 740 since HACK-2981 and about 675
+  since HACK-2986; see "Engine reads in a routed adoption"), so on a real
+  engine it ran out of time with
   nothing changed: `hack config adopt --rollback` failed with the caller
   deadline message or, when the clock ran out inside the routing proof, with
   the general "state is invalid, unsafe or changed" message. The clock is now
@@ -1027,8 +1028,9 @@ refused after 64 seconds. The publication part of `hack config adopt --stop`
 took at most 28 seconds of the same clock with that delay. These are single
 runs on one host. They show the direction, not a bound for another engine.
 
-No TLA+ model or state chart covers the order of these proofs. The same test
-file checks these interleavings on a synthetic engine instead:
+The order of these proofs has a TLA+ model and state charts since HACK-2986;
+see the next section. The same test file checks these interleavings on a
+synthetic engine:
 
 - A container started after rollback's last read before the `releasing`
   save, and one started while the receipt write is staged. Both are refused
@@ -1051,6 +1053,173 @@ project and this one runs and rolls it back. Not covered: a process killed
 between the commit and the claim release beyond the existing handoff
 recovery tests, a second Hack process, and an engine slower than the
 measured delay.
+
+### Engine reads in a routed adoption, second pass (HACK-2986)
+
+HACK-2981 left most of a routed command's time in complete ownership reads
+that follow each other with nothing but Hack's own private steps between
+them. One rule removes the engine half of those reads:
+
+> A step that only reads, or that writes only Hack's own receipt or route
+> claim records, does not repeat the engine reads of the complete read before
+> it under the same lock. It keeps every file, receipt and claim check. The
+> complete read nearest each effect stays.
+
+The saved proof, the receipt and their versions are unchanged. Only routed
+generations (version 14) are affected; every other family reads as before.
+
+1. **The load before the lock.** `hack up`, `hack down`, `ps`, `logs`, `exec`
+   and `open` load the active generation before they take the instance lock.
+   That load now checks the saved files, the receipt and the route claims and
+   takes no engine read. The first read under the lock is complete, and it
+   runs before the route claim is acquired, before the pending operation is
+   saved and before a leased command runs. An engine change made before the
+   command is therefore refused under the lock, with the same message as
+   before.
+2. **The read before the routing runner.** After the pending operation is
+   saved, the read that follows keeps its file, receipt and claim checks.
+   The runner's complete read directly before the engine call is unchanged.
+3. **The routing proofs of `hack up` and `hack down`.** The proof around the
+   claim transition enters with the complete read taken after the engine
+   effect. The proof before the receipt commit enters with the closing read
+   of the first, across the claim's completion and the staged receipt.
+4. **Publication.** Its first stop proof enters with the complete read
+   `publish` took before it committed `switching`.
+5. **Rollback.** The stop proof carried by the `releasing` save enters with
+   the complete read taken after the originals were restored.
+6. **Preparation.** Three of its rechecks keep their source, layout and
+   projection checks only: the two after the baseline read, and the one after
+   the manifest is written. Four complete reads remain: the baseline, the
+   read before the generation folder and the route claim, the read after
+   which the new claim is kept, and the store's read of the new generation
+   before the receipt is saved. A dry run takes two complete reads, not four.
+
+Two reads were candidates and stay complete:
+
+- **Rollback's read before the file restore.** Only the private
+  `rolling-back` commit lies between rollback's first read and it, but it is
+  the read nearest the restore of the original files.
+- **Preparation's last recheck.** A refusal there still rolls the new route
+  claim back. A refusal one step later, at the store's read, does not: the
+  claim stays held, no receipt names it, and a later preparation stops on
+  it. That gap is the same before and after this change; keeping the recheck
+  complete keeps it as narrow as it was.
+
+Docker reads per step of the two-service, one-route test fixture:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Preparation | 459 | 264 |
+| Stop after preparation | 698 | 497 |
+| Publication | 518 | 451 |
+| Saved read | 67 | 0 |
+| Start | 698 | 497 |
+| Stop | 698 | 497 |
+| Rollback | 742 | 675 |
+
+`native-compose-adoption-routing-reads.test.ts` pins the "After" column as
+upper bounds; the saved read is pinned at exactly none.
+
+Docker calls and wall time per command of the `config-adopt-routed` Docker
+scenario on one private Linux engine, single runs. Since this change the
+scenario's containers stop on `TERM`, so the engine's own stop takes under a
+second in both columns. Before, the engine waited out its ten-second grace
+period inside `hack down` and `hack config adopt --stop`.
+
+| Command | Calls before | Calls after | Time before | Time after |
+| --- | ---: | ---: | ---: | ---: |
+| `hack config adopt --dry-run --stop` | 223 | 113 | 8 s | 5 s |
+| `hack config adopt --stop` | 1,406 | 1,017 | 62 s | 51 s |
+| `hack up --detach` | 647 | 423 | 33 s | 27 s |
+| `hack down` | 639 | 415 | 32 s | 26 s |
+| `hack config adopt --rollback` | 623 | 567 | 29 s | 28 s |
+
+Where the time after the change goes:
+
+| Command | Docker reads | Engine start or stop | Between Docker calls |
+| --- | ---: | ---: | ---: |
+| `hack config adopt --stop` | 32.2 s | 0.3 s | 18.5 s |
+| `hack up --detach` | 13.6 s | 0.6 s | 12.4 s |
+| `hack down` | 13.6 s | 0.3 s | 11.6 s |
+| `hack config adopt --rollback` | 17.8 s | none | 10.5 s |
+
+The time between Docker calls is Hack's own, and this change does not lower
+it. Most of it is the local half of each read: 0.3 to 0.9 seconds, 22 times
+in one `hack up`. A system call trace of that command shows about 59,000
+file opens by Hack itself. About 51,000 of them are in the route claim store
+and the folders above it, which are opened again from the filesystem root on
+each access.
+
+With every Docker call delayed by about 14 ms, the rollback finished in 35
+seconds of its 60-second proof clock (38 seconds before this change), and
+the publication part of `hack config adopt --stop` took at most 28 seconds
+(30 before). `hack up` and `hack down` took 32 and 31 seconds of their
+90-second deadline (44 each before).
+
+The same scenario with eight more services, and with two of those routed.
+This is a measurement only: the scenario in the repository keeps two
+services.
+
+| Project | Build | `adopt --stop` | `up` | `down` | `--rollback` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2 services, 1 route | before | 1,406 calls, 62 s | 647, 33 s | 639, 32 s | 623, 29 s |
+| | after | 1,017, 51 s | 423, 27 s | 415, 26 s | 567, 28 s |
+| 10 services, 1 route | before | 1,406, 67 s | 647, 36 s | 639, 33 s | 623, 30 s |
+| | after | 1,017, 55 s | 423, 29 s | 415, 28 s | 567, 28 s |
+| 10 services, 3 routes | before | 1,406, 74 s | 663, 43 s | 639, 37 s | 623, 34 s |
+| | after | 1,017, 53 s | 439, 32 s | 415, 29 s | 567, 30 s |
+
+The number of Docker calls does not grow with the number of services: each
+read lists or inspects all of the project's containers in one call. A route
+adds 8 calls to `hack up`, where the proxy is asked for each served route,
+and none to the other commands. Time after the change grows by up to 4
+seconds per command for eight more services and by up to 3 seconds for two
+more routes; single runs here differ by one to two seconds. Under the
+60-second proof clock, the project with ten services and three routes took
+22 seconds for publication and 30 for rollback, against 22 and 28 for the
+two-service project.
+
+[adoption-routing-reads](../../tests/models/tla/adoption-routing-reads/COVERAGE.md)
+is a TLA+ model of this order: one Hack process, one foreign actor that may
+change an engine fact, a local file or the run state between any two steps,
+and the proxy following with a delay. It passes for the order above and for
+the order before this change. For each read that was reduced or reused, a
+control also reduces the complete read that remains and fails: the effect
+then runs on the change. State charts:
+[up and down](state-charts/adoption-routing-reads.svg),
+[adopt](state-charts/adoption-routing-reads-adopt.svg),
+[rollback](state-charts/adoption-routing-reads-rollback.svg).
+
+`native-compose-adoption-routing-windows.test.ts` has one case per window on
+a synthetic engine. Each makes one change inside the window and holds that
+the read which remains refuses it before the effect it guards. The change is
+to the volume, which only a complete read looks at, so each case also holds
+that the remaining read is still complete:
+
+- before the load: refused by the first read under the lock, with no claim,
+  receipt or engine call, and the leased command not run;
+- beside the pending save: refused by the runner's read, with no container
+  started;
+- after the read that follows the engine effect: refused before the route
+  claim is completed;
+- beside the claim's completion: refused before the receipt commit, with the
+  staged receipt removed;
+- beside publication's `switching` commit: refused before any original file
+  moves;
+- after preparation's baseline read: refused before the generation folder or
+  a route claim exists;
+- after the generation folder exists: refused with the route claim rolled
+  back, and the same preparation succeeds afterwards.
+
+The rollback cases are in `native-compose-adoption-routing-reads.test.ts`: a
+volume change after the read of the restored files, and a change beside the
+`rolling-back` commit, which is refused before any original is restored.
+
+A generation adopted before this change still loads, runs and rolls back:
+its proof text is unchanged, and the Docker scenario passes when the earlier
+build adopts the project and this one runs and rolls it back. Not covered: a
+second Hack process, a process killed between steps (beyond the existing
+recovery tests), and a real engine slower than the measured delay.
 
 ## Retained directory binds
 

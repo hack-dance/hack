@@ -1,0 +1,61 @@
+---
+title: RoutingReads · hack up or down
+---
+stateDiagram-v2
+  direction TB
+  [*] --> loaded : L [files only]
+  loaded --> locked : lock
+  locked --> prospective : R1 + begin
+  prospective --> ran : R2 [files], F + engine
+  ran --> settled : settle, R3
+  settled --> completed : R4 = R3, W1, R5 + complete
+  completed --> staged : stage
+  staged --> committed : R6 = R5, W2, R7 + commit
+  committed --> [*] : unlock
+  state refusal <<choice>>
+  locked --> refusal : R1 fails
+  prospective --> refusal : R2 or F fails
+  ran --> refusal : R3 fails
+  settled --> refusal : W1 or R5 fails
+  staged --> refusal : W2 or R7 fails
+  refusal --> refused : Refuse
+  refused --> [*] : lock left
+  note right of loaded
+    L reads the saved files, the
+    receipt and the claims. It
+    takes no engine read (u0).
+    R1 is the first complete
+    read, under the lock.
+  end note
+  note right of prospective
+    pending = prospective,
+    claims = attempt.
+    R2 keeps its file, receipt
+    and claim reads. F is the
+    complete read nearest the
+    engine call (negative).
+    INV NoUnprovenEffect
+  end note
+  note right of settled
+    R3 is complete and follows
+    the effect. W1 enters with
+    it (s2), W2 with R5 (s3):
+    only private writes lie
+    between.
+    INV ReuseRule
+  end note
+  note left of refused
+    Refuse discards a staged
+    receipt.
+    INV NothingStagedAfterRefusal
+  end note
+  classDef live stroke-width:1.6px
+  classDef wait stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  classDef idle stroke-width:1.6px
+  class loaded idle
+  class locked,staged wait
+  class prospective,ran,settled,completed live
+  class committed ok
+  class refused fail

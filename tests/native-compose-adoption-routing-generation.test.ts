@@ -732,7 +732,9 @@ test("read-only routing phase refuses volume birth drift at its complete final b
     };
     await red(h.operation(store, generation, "stop", { preparation: true }));
     expect(changedAtVolumeRead).toBeDefined();
-    expect(windowVolumeReads).toBe(4);
+    // One complete read follows the effect. The proof enters with it and
+    // takes no second one before its window (HACK-2986).
+    expect(windowVolumeReads).toBe(2);
     expect(
       h.commands.filter((args) => args[0] === "volume" && args[1] === "inspect")
         .length
@@ -782,7 +784,8 @@ test("read-only routing phase still inspects a newly introduced foreign site wri
     };
     await red(h.operation(store, generation, "stop", { preparation: true }));
     expect(introduced).toBe(true);
-    expect(windowVolumeReads).toBe(4);
+    // The complete read after the effect is the proof's entry (HACK-2986).
+    expect(windowVolumeReads).toBe(2);
     expect(observed).toBe(true);
     expect(h.effects).toHaveLength(1);
     expect((await h.receipt()).pendingOperation?.operation).toBe("stop");
@@ -845,7 +848,8 @@ for (const changed of ["source", "receipt"] as const) {
       };
       await red(h.operation(store, generation, "stop", { preparation: true }));
       expect(changedAtVolumeRead).toBeDefined();
-      expect(windowVolumeReads).toBe(4);
+      // The complete read after the effect is the proof's entry (HACK-2986).
+      expect(windowVolumeReads).toBe(2);
       if (changedAtVolumeRead === undefined) {
         throw new Error("Synthetic authority replacement was not reached");
       }
@@ -1273,7 +1277,10 @@ test("publication uses its just-observed entry binding within the unchanged proo
       }
     };
     await store.publish({ generation, binary: h.compiler });
-    expect(charged).toBe(4);
+    // The proof enters with the complete read `publish` took before the
+    // "switching" commit, so only its complete exit read is charged here
+    // (HACK-2986).
+    expect(charged).toBe(2);
     expect((await h.receipt()).publication?.phase).toBe("active");
     expect(h.effects).toEqual([]);
   } finally {
@@ -1353,7 +1360,9 @@ test("publication repeats full volume authority after its observed-entry routing
       ) {
         admins += 1;
         if (admins === 2) {
-          expect(volumeReads).toBe(2);
+          // No complete read has run since the "switching" commit: the proof
+          // entered with the one before it (HACK-2986).
+          expect(volumeReads).toBe(0);
           reached = true;
           h.model.volumeBirth = "2026-02-02T02:03:04Z";
         }

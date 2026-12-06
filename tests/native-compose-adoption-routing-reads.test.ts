@@ -102,6 +102,8 @@ async function expectRollbackUncommitted(
   expect(h.model.sqlRow).toBe(ROUTING_CANARY);
 }
 
+// Also the HACK-2986 case for the proof's entry: the proof the save carries
+// enters with the complete read taken before this change.
 routedCase(
   "a change made before rollback's releasing save is refused with nothing committed",
   async (h) => {
@@ -134,6 +136,104 @@ routedCase(
       expect(await stagedReceipts(h)).toEqual([]);
     } finally {
       Reflect.deleteProperty(h.hooks, "afterProbe");
+      await store.close();
+    }
+  }
+);
+
+// HACK-2986: the same window with a change only a complete read looks at. The
+// proof's own observations pass; its complete exit read, the one nearest the
+// "releasing" save, refuses.
+routedCase(
+  "a volume change made after rollback's read of the restored files is refused by the proof's complete exit read",
+  async (h) => {
+    const { store, generation } = await prepare(h);
+    const original = h.model.volumeBirth;
+    try {
+      await store.publish({ generation, binary: h.compiler });
+      let changed = false;
+      let volumeReadsAfterChange = 0;
+      h.hooks.afterProbe = async (args) => {
+        if (changed && isVolumeRead(args)) {
+          volumeReadsAfterChange += 1;
+        }
+        if (
+          !changed &&
+          isStateRead(args, ROUTING_IDS.web) &&
+          (await originalsRestored(h)) &&
+          (await stagedReceipts(h)).length === 0
+        ) {
+          changed = true;
+          h.model.volumeBirth = "2026-02-02T02:03:04Z";
+        }
+      };
+      await red(h, store.rollback());
+      expect(changed).toBe(true);
+      expect(fullProofs(volumeReadsAfterChange)).toBe(1);
+      await expectRollbackUncommitted(h, "held");
+      Reflect.deleteProperty(h.hooks, "afterProbe");
+      h.model.volumeBirth = original;
+      await store.repairPublication({ action: "rollback" });
+      expect((await h.receipt()).publication?.phase).toBe("rolled-back");
+    } finally {
+      Reflect.deleteProperty(h.hooks, "afterProbe");
+      h.model.volumeBirth = original;
+      await store.close();
+    }
+  }
+);
+
+// HACK-2986 keeps this read. Only the private "rolling-back" commit lies
+// between rollback's first read and it, but it is the read nearest the file
+// restore (model control `x1-candidate`).
+routedCase(
+  "a change made beside rollback's rolling-back commit is refused before any original is restored",
+  async (h) => {
+    const { store, generation } = await prepare(h);
+    const original = h.model.volumeBirth;
+    let changed = false;
+    let volumeReadsAfterChange = 0;
+    const realRename = fs.rename;
+    const rename = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      await realRename(from, to);
+      if (
+        !changed &&
+        String(to) === h.receiptPath &&
+        (await h.receipt()).publication?.phase === "rolling-back"
+      ) {
+        changed = true;
+        h.model.volumeBirth = "2026-02-02T02:03:04Z";
+      }
+    });
+    try {
+      await store.publish({ generation, binary: h.compiler });
+      h.hooks.afterProbe = (args) => {
+        if (changed && isVolumeRead(args)) {
+          volumeReadsAfterChange += 1;
+        }
+        return Promise.resolve();
+      };
+      await red(h, store.rollback());
+      expect(changed).toBe(true);
+      expect(fullProofs(volumeReadsAfterChange)).toBe(1);
+      // The published candidate is still in place and no original is back.
+      expect(
+        await Bun.file(join(h.root, ".hack/hack.project.json")).exists()
+      ).toBe(true);
+      expect(
+        await Bun.file(join(h.root, ".hack/hack.config.json")).exists()
+      ).toBe(false);
+      await expectRollbackUncommitted(h, "held");
+      Reflect.deleteProperty(h.hooks, "afterProbe");
+      h.model.volumeBirth = original;
+      await store.repairPublication({ action: "rollback" });
+      expect((await h.receipt()).publication?.phase).toBe("rolled-back");
+    } finally {
+      Reflect.deleteProperty(h.hooks, "afterProbe");
+      h.model.volumeBirth = original;
+      if (h.canRestore()) {
+        rename.mockRestore();
+      }
       await store.close();
     }
   }
@@ -204,8 +304,9 @@ routedCase(
       };
       await store.rollback();
       // Before the "releasing" commit: rollback's two own reads, then one stop
-      // proof with a full entry and a full exit. No separate proof precedes it.
-      expect(fullProofs(volumeReads.held)).toBe(4);
+      // proof that enters with the second of them and runs only its full exit
+      // (HACK-2986). No separate proof precedes it.
+      expect(fullProofs(volumeReads.held)).toBe(3);
       // After it: the claim release proof and the final save's proof. Each ran
       // only its full exit, so each entered with the observation before it, and
       // neither refused Hack's own receipt commit or claim release.
@@ -321,9 +422,11 @@ routedCase(
         }
       };
       await store.publish({ generation, binary: h.compiler });
-      // Each side of the install: the entry read, then one stop proof that
+      // Before the install: one stop proof that enters with the complete read
+      // `publish` took before its "switching" commit and runs only its full
+      // exit (HACK-2986). After it: the entry read, then one stop proof that
       // enters with it and runs only its full exit.
-      expect(fullProofs(volumeReads.beforeInstall)).toBe(2);
+      expect(fullProofs(volumeReads.beforeInstall)).toBe(1);
       expect(fullProofs(volumeReads.afterInstall)).toBe(2);
       // The exit beside the "active" commit ran with the receipt write staged.
       expect(fullProofs(volumeReads.staged)).toBe(1);
@@ -456,16 +559,17 @@ routedCase(
  * These are the measured counts, used as upper bounds: a new read fails here
  * and has to be justified by raising its bound in the same change. Before
  * HACK-2981 the same commands took 627, 970, 718, 91, 970, 970 and 1,524
- * reads.
+ * reads; before HACK-2986 they took 459, 698, 518, 67, 698, 698 and 742.
+ * The lock-free load takes none: a bound of 0 is exact.
  */
 const ROUTED_READ_BOUNDS = {
-  prepare: 459,
-  preparationStop: 698,
-  publish: 518,
-  load: 67,
-  start: 698,
-  stop: 698,
-  rollback: 742,
+  prepare: 264,
+  preparationStop: 497,
+  publish: 451,
+  load: 0,
+  start: 497,
+  stop: 497,
+  rollback: 675,
 } as const;
 routedCase(
   "Docker reads per routed command stay within their pinned bounds",
@@ -513,7 +617,10 @@ routedCase(
       console.info(JSON.stringify({ fixture: "routed-read-counts", reads }));
       const outside = Object.entries(ROUTED_READ_BOUNDS)
         .map(([name, bound]) => ({ name, bound, reads: reads[name] ?? 0 }))
-        .filter((row) => !(row.reads > 0 && row.reads <= row.bound));
+        .filter(
+          (row) =>
+            !(row.reads <= row.bound && (row.bound === 0 || row.reads > 0))
+        );
       expect(outside).toEqual([]);
       expect(h.model.sqlRow).toBe(ROUTING_CANARY);
     } finally {

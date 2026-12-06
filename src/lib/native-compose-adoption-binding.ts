@@ -1378,12 +1378,26 @@ export type LegacyComposeAdoptionBinding = {
     readonly projectRoot: string;
     readonly signal?: AbortSignal;
   }) => Promise<void>;
+  /**
+   * The source, layout and projection part of `assertFresh`, with no engine
+   * read. Only between two `assertFresh` calls (or one and a complete read of
+   * the saved generation) with nothing but the caller's private writes between.
+   */
+  readonly assertSourceFresh: (opts: {
+    readonly projectRoot: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<void>;
   /** Private identity facts for a future explicit generation transition. Never report/log. */
   readonly resolveBinding: (opts: {
     readonly projectRoot: string;
     readonly signal?: AbortSignal;
   }) => Promise<LegacyComposeVerifiedBinding>;
-  /** Same bounded raw-source acquisition and binding, exclusively for private durable preparation. */
+  /**
+   * Same bounded raw-source acquisition and binding, exclusively for private
+   * durable preparation. A routed binding rechecks its sources here and takes
+   * no second engine read: nothing ran since the baseline, and every caller
+   * holds `assertFresh` before its first write or its verdict.
+   */
   readonly resolvePreparationInputs: (opts: {
     readonly projectRoot: string;
     readonly signal?: AbortSignal;
@@ -1803,10 +1817,18 @@ async function acquireBinding(
         })
       : undefined;
     freezeImportValue(baseline);
-    const assertFresh = async (current: {
-      readonly projectRoot: string;
-      readonly signal?: AbortSignal;
-    }) => {
+    // A routed binding's engine facts are read once here and again by every
+    // `assertFresh`. The rechecks with nothing but read-only work since the
+    // read before them keep the source, layout and projection checks only
+    // (HACK-2986).
+    const routedBaseline = baseline.binding_version === 14;
+    const assertFresh = async (
+      current: {
+        readonly projectRoot: string;
+        readonly signal?: AbortSignal;
+      },
+      depth: "engine" | "sources" = "engine"
+    ) => {
       let currentSignal = signal;
       try {
         const selectedCurrent = selection(current);
@@ -1823,6 +1845,10 @@ async function acquireBinding(
         }
         await source.assertFresh({ signal: currentSignal });
         await layoutSupported(currentSignal);
+        if (depth === "sources") {
+          cancelled(signal);
+          return;
+        }
         const inspectCurrent = () => inspectBinding(currentSignal);
         const observed = sourceBind
           ? await sourceBind.withFresh(
@@ -1901,13 +1927,14 @@ async function acquireBinding(
         containers: baseline.containers.length,
         volumes: baseline.volumes.length,
       },
-      assertFresh,
+      assertFresh: (current) => assertFresh(current),
+      assertSourceFresh: (current) => assertFresh(current, "sources"),
       resolveBinding: async (current) => {
         await assertFresh(current);
         return baseline;
       },
       resolvePreparationInputs: async (current) => {
-        await assertFresh(current);
+        await assertFresh(current, routedBaseline ? "sources" : "engine");
         const result = {
           configText: source.configText,
           composeText: source.composeText,
@@ -1945,12 +1972,16 @@ async function acquireBinding(
     freezeImportValue(result.report);
     for (const key of [
       "assertFresh",
+      "assertSourceFresh",
       "resolveBinding",
       "resolvePreparationInputs",
     ]) {
       Object.defineProperty(result, key, { enumerable: false });
     }
-    await assertFresh({ projectRoot: root, signal });
+    await assertFresh(
+      { projectRoot: root, signal },
+      routedBaseline ? "sources" : "engine"
+    );
     return Object.freeze(result);
   } catch (error: unknown) {
     translate(error, signal);

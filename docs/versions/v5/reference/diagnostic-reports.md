@@ -125,7 +125,7 @@ Source: `src/commands/doctor.ts` (DoctorJsonCheck).
 | `hackLocalRoute` | `HackLocalRouteReport` | optional; omitted when absent |
 | `envKey` | `EnvKeyInspection` | optional; omitted when absent |
 
-Other checks add one optional report of their own: `caTrust` (local CA trust, see [Local CA trust](../../reference/local-ca-trust.md)), `composeBackend`, `nativeData`, `amd64Emulation`, `nativeSettings`, `nativeProcess`, `nativeSource`, `devPerformance`, `nativePool` and `nativeBuilder`. Each appears only on its own check; their nested shapes stay open here.
+Other checks add one optional report of their own: `caTrust` (local CA trust, see [Local CA trust](../../reference/local-ca-trust.md)), `composeBackend`, `nativeData`, `amd64Emulation`, `nativeSettings`, `nativeProcess`, `nativeSource`, `devPerformance`, `nativePool`, `nativeStartCapacity` and `nativeBuilder`. Each appears only on its own check; their nested shapes stay open here.
 
 
 ### SupersededRootInventory

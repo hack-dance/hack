@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  isNativeAdmissionRefusal,
+  type NativeAdmissionRefusal,
+  nativeAdmissionRefusalMessage,
+  nativeAdmissionUnreadMessage,
+} from "../backends/native-admission-refusal.ts";
+import {
   type NativeHotReloadNotice,
   parseNativeHotReloadNotice,
   renderNativeHotReloadNotice,
@@ -24,6 +30,7 @@ import {
   nativeFailureRetryNotice,
 } from "../backends/native-project-observe.ts";
 import {
+  NATIVE_ADMISSION_REJECTED,
   nativeBridgeCapacityGuidance,
   nativeIdlePoolNote,
   nativeProviderPinMessage,
@@ -141,6 +148,12 @@ type StartupFailure = {
   /** Only with `code: "service_exited"`: names and exit codes, never output. */
   readonly exitedServices?: readonly NativeExitedService[];
   readonly startupPhase?: "static-preflight";
+  /**
+   * Only with `code: "admission_rejected"` (HACK-3001): why the runtime refused
+   * to boot its VM, as closed kinds and numbers. The launcher writes the
+   * sentences from it, so no text for them crosses IPC.
+   */
+  readonly admission?: NativeAdmissionRefusal;
 };
 let publishFailure: ((failure: StartupFailure) => Promise<void>) | undefined;
 let publishAppendCancelled: (() => Promise<void>) | undefined;
@@ -547,9 +560,9 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     "../backends/native-runtime-client.ts"
   );
   const failure = nativeRuntimeFailure(runtimeError);
-  const leaseFailure = startLeaseFailure(runtimeError, failure?.message);
-  if (leaseFailure) {
-    await publishFailure(leaseFailure);
+  const closed = closedStartupFailure(runtimeError, failure);
+  if (closed) {
+    await publishFailure(closed);
     return;
   }
   if (isStartupFailure(failure)) {
@@ -586,6 +599,30 @@ function startLeaseFailure(
   return isStartupFailure(failure) ? failure : undefined;
 }
 
+/**
+ * A failure reported in its own closed form instead of the runtime's detail:
+ * the start's lease refusal (HACK-2724), or a start the runtime refused before
+ * booting its VM (HACK-3001). For the second only the code and the closed
+ * reasons cross IPC; the launcher writes the sentences from them.
+ */
+function closedStartupFailure(
+  error: unknown,
+  failure:
+    | {
+        readonly code: string;
+        readonly message?: string;
+        readonly admission?: NativeAdmissionRefusal;
+      }
+    | undefined
+): StartupFailure | undefined {
+  const lease = startLeaseFailure(error, failure?.message);
+  if (lease || !failure?.admission) {
+    return lease;
+  }
+  const refused = { code: failure.code, admission: failure.admission };
+  return isStartupFailure(refused) ? refused : undefined;
+}
+
 function isStartupFailure(value: unknown): value is StartupFailure {
   return (
     isRecord(value) &&
@@ -598,8 +635,13 @@ function isStartupFailure(value: unknown): value is StartupFailure {
         "failedServices",
         "exitedServices",
         "startupPhase",
+        "admission",
       ].includes(key)
     ) &&
+    // An admission refusal belongs to exactly its own code.
+    (value.admission === undefined ||
+      (value.code === NATIVE_ADMISSION_REJECTED &&
+        isNativeAdmissionRefusal(value.admission))) &&
     // Exited services belong to exactly the service-exited reason.
     (value.exitedServices === undefined
       ? value.code !== NATIVE_SERVICE_EXITED
@@ -674,15 +716,47 @@ function serviceExitedError(
   });
 }
 
+/**
+ * The launcher's error for a start the runtime refused before booting its VM
+ * (HACK-3001). Nothing was started and nothing is retained, so it names no
+ * hack ps, no retained owner and no pool to stop: the reasons and their
+ * numbers are the report, and `up --json` carries them as fields.
+ */
+function admissionRefusedError(
+  failure: StartupFailure
+): HackCliError | undefined {
+  if (failure.code !== NATIVE_ADMISSION_REJECTED) {
+    return;
+  }
+  if (!failure.admission) {
+    // A runtime from another release: refused all the same, reasons unread.
+    return new HackCliError({
+      code: "E_STARTUP_INCOMPLETE",
+      message: nativeAdmissionUnreadMessage(currentLauncherCommand(["doctor"])),
+      detail: { nativeCode: failure.code },
+    });
+  }
+  return new HackCliError({
+    code: "E_STARTUP_INCOMPLETE",
+    message: nativeAdmissionRefusalMessage(failure.admission),
+    detail: { nativeCode: failure.code, admission: failure.admission },
+  });
+}
+
+/** A failure whose own error is the whole report, or undefined for the rest. */
+function wholeReportError(failure: StartupFailure): HackCliError | undefined {
+  return serviceExitedError(failure) ?? admissionRefusedError(failure);
+}
+
 function startupFailureError(failure: StartupFailure): HackCliError {
   noteActivityFailedServices([
     ...(failure.exitedServices?.map((exited) => exited.service) ?? []),
     ...(failure.failedServices ?? []),
     failure.service,
   ]);
-  const exited = serviceExitedError(failure);
-  if (exited) {
-    return exited;
+  const reported = wholeReportError(failure);
+  if (reported) {
+    return reported;
   }
   if (failure.code === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
     return new NativeAuthoredAttemptLimitError();

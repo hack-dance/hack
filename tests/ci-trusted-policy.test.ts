@@ -200,6 +200,7 @@ test("trusted base policy executes against merge-tree data, not merge-tree code"
     test_shards: "[4,5,6,7,8]",
     defer_macos: "true",
     docker_suite: "false",
+    no_docker: "false",
     build_smoke: "false",
     resource_e2e: "false",
   });
@@ -243,12 +244,12 @@ for (const path of [
   });
 }
 test("bootstrap and unavailable diffs retain full Linux tiers without executing a PR selector", async () => {
-  for (const options of [
-    { bootstrap: true },
-    { legacy: true },
-    { noMerge: true },
-    { emptyDiff: true },
-  ]) {
+  for (const [options, noDocker] of [
+    [{ bootstrap: true }, false],
+    [{ legacy: true }, false],
+    [{ noMerge: true }, true],
+    [{ emptyDiff: true }, true],
+  ] as const) {
     expect(await scope(options)).toEqual(
       Object.fromEntries(
         Object.entries({
@@ -257,6 +258,7 @@ test("bootstrap and unavailable diffs retain full Linux tiers without executing 
           test_shards: "[4,5,6,7,8]",
           defer_macos: true,
           ci_evidence: "scoped",
+          no_docker: noDocker,
         }).map(([key, value]) => [key, String(value)])
       )
     );
@@ -272,6 +274,7 @@ test.each([
       Object.entries({
         ...fullPushPlan({ releaseHosts: options.baseRef === "main" }),
         ci_evidence: "scoped",
+        no_docker: true,
       }).map(([key, value]) => [key, String(value)])
     )
   );
@@ -285,7 +288,7 @@ test.each([
 ])("resource inventory change selects the required Docker job for %s", async (path) => {
   expect(await scope({ path })).toMatchObject({
     resource_e2e: "true",
-    docker_suite: "false",
+    docker_suite: path.startsWith("tests/e2e/") ? "true" : "false",
   });
 });
 
@@ -314,7 +317,15 @@ test("protected PR deferral passes the required fan-in only with successful sele
     throw new Error("missing test fan-in");
   }
   expect(outputs.defer_macos).toBe("true");
-  for (const result of ["success", "failure", "cancelled", "skipped"]) {
+  for (const [shards, docker, expected] of [
+    ["success", "success", 0],
+    ["failure", "success", 1],
+    ["cancelled", "success", 1],
+    ["skipped", "success", 1],
+    ["success", "failure", 1],
+    ["success", "cancelled", 1],
+    ["success", "skipped", 1],
+  ] as const) {
     const checked = Bun.spawnSync(["bash", "-eu", "-c", gate], {
       env: {
         PR_DRAFT: outputs.draft,
@@ -322,7 +333,7 @@ test("protected PR deferral passes the required fan-in only with successful sele
         SCOPE: outputs.scope,
         SUITE: outputs.suite,
         TEST_FOCUS: outputs.test_focus,
-        SHARD_RESULT: result,
+        SHARD_RESULT: shards,
         FOCUS_RESULT: "success",
         GUEST_ENABLED: outputs.runtime_core,
         GUEST_RESULT: "success",
@@ -332,13 +343,67 @@ test("protected PR deferral passes the required fan-in only with successful sele
         LIFETIME_RESULT: "success",
         RESOURCE_ENABLED: outputs.resource_e2e,
         RESOURCE_RESULT: "success",
+        PR_DOCKER_ENABLED: outputs.docker_suite,
+        DOCKER_RESULT: docker,
       },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 5000,
     });
-    expect(checked.exitCode).toBe(result === "success" ? 0 : 1);
+    expect(checked.exitCode, `shards=${shards}, Docker E2E=${docker}`).toBe(
+      expected
+    );
   }
+});
+
+test.each([
+  "src/lib/project-env-envelope.ts",
+  "src/lib/project-env-key-override.ts",
+  "src/lib/env-hydrate-input.ts",
+  "src/lib/env-value-stdin.ts",
+  "src/lib/hack-env-status.ts",
+  "src/lib/legacy-env-cleanup-receipt.ts",
+  "src/lib/secret-sources.ts",
+  "src/lib/secrets-hygiene.ts",
+  "src/lib/upgrade-key-permissions.ts",
+  "src/commands/project.ts",
+  "src/init/discovery.ts",
+  "tests/e2e/harness.ts",
+  "tests/e2e/scenarios/env-secrets.ts",
+])("selects Docker E2E only on ready PRs touching %s", async (path) => {
+  expect(await scope({ path, tierPlan: true })).toMatchObject({
+    docker_suite: "true",
+    docker_tier: "false",
+    no_docker: "false",
+    defer_macos: "true",
+    build_smoke: "false",
+  });
+  expect(await scope({ path, draft: true, tierPlan: true })).toMatchObject({
+    docker_suite: "false",
+    no_docker: "false",
+  });
+});
+
+test("scopes the no-Docker Linux pass to ready global install PRs", async () => {
+  expect(await scope({ path: "src/commands/global.ts" })).toMatchObject({
+    docker_suite: "false",
+    no_docker: "true",
+    defer_macos: "true",
+  });
+  expect(
+    await scope({ path: "src/commands/global.ts", draft: true })
+  ).toMatchObject({
+    docker_suite: "false",
+    no_docker: "false",
+  });
+  expect(await scope({ path: "docs/guide.md" })).toMatchObject({
+    docker_suite: "false",
+    no_docker: "false",
+  });
+  expect(await scope({ path: "docs/guide.md", full: true })).toMatchObject({
+    docker_suite: "true",
+    no_docker: "false",
+  });
 });
 test("independent full guard preserves the non-mergeable draft tier", async () => {
   expect(await scope({ path: "bun.lock", draft: true })).toMatchObject({
@@ -353,9 +418,11 @@ test("independent full guard preserves the non-mergeable draft tier", async () =
 test("ready PRs into main retain every tier and Intel without release evidence", async () => {
   expect(await scope({ baseRef: "main" })).toEqual(
     Object.fromEntries(
-      Object.entries({ ...fullPushPlan(), ci_evidence: "scoped" }).map(
-        ([key, value]) => [key, String(value)]
-      )
+      Object.entries({
+        ...fullPushPlan(),
+        ci_evidence: "scoped",
+        no_docker: false,
+      }).map(([key, value]) => [key, String(value)])
     )
   );
   expect(await scope({ baseRef: "main", draft: true })).toMatchObject({
@@ -427,7 +494,7 @@ test.each([
     runtime_core: "false",
     test_shards: "[4,5,6,7,8]",
     defer_macos: "true",
-    docker_suite: "false",
+    docker_suite: path === "src/commands/project.ts" ? "true" : "false",
   });
 });
 test("the inline boundary retains the HOME-write acceptance leg with ci:mac", async () => {

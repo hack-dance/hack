@@ -25,6 +25,11 @@ import { statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { ClosedCliError } from "../src/lib/cli-result.ts";
 import { isRecord } from "../src/lib/guards.ts";
+import {
+  macosPoolTableFiles,
+  readTestPoolTable,
+  type TestPoolTable,
+} from "./test-pools.ts";
 
 /**
  * One `bun test` invocation of the Turbo `test` task: the files under `root`
@@ -476,10 +481,10 @@ export async function assertSuiteInputs(opts: {
  *
  * - `full`: every shard runs on macOS and the `n` shards partition the whole
  *   set. CI no longer uses it (HACK-2028); it stays for manual runs.
- * - `pooled`: CI pushes and pull requests run the platform-sensitive files
- *   (the `macos` pool) on the first {@link POOLED_MACOS_SHARDS} shards, on
- *   macOS, and every other file (the `linux` pool) on the remaining shards, on
- *   Linux.
+ * - `pooled`: CI pushes and pull requests run the files the pool table keeps
+ *   on macOS (the `macos` pool, `scripts/test-pools.json`) on the first
+ *   {@link POOLED_MACOS_SHARDS} shards, on macOS, and every other file (the
+ *   `linux` pool) on the remaining shards, on Linux.
  */
 export type TestLayout = "full" | "pooled";
 
@@ -496,29 +501,19 @@ export type TestPool = "macos" | "linux";
 export const POOLED_MACOS_SHARDS = 4;
 
 /**
- * A test file whose source, or a `tests/` module it imports, matches this may
- * behave differently off macOS, so the pooled layout keeps it on macOS. The
- * match is deliberately broad: a false positive costs macOS minutes, a false
- * negative loses CI macOS coverage of that file (pushes are pooled too, since
- * HACK-2028), so add such a file to {@link MACOS_POOL_FILES}.
- */
-export const PLATFORM_SENSITIVE_SOURCE =
-  /process\.platform|\bplatform\(\)|\bdarwin\b|\bmacOS\b|launchctl|osascript|sandbox-exec|keychain|\/private\/(?:tmp|var)|\blsof\b|\bpgrep\b|\bsysctl\b|kqueue|fsevents/i;
-
-/**
- * Files the pattern misses that still need macOS, with the reason. An entry
- * here keeps the file in the macOS pool of the pooled layout.
- */
-export const MACOS_POOL_FILES: Readonly<Record<string, string>> = {};
-
-/**
- * Files that need both hosts, with the reason: their macOS run (they match
- * {@link PLATFORM_SENSITIVE_SOURCE} or are listed in {@link MACOS_POOL_FILES})
- * would otherwise be their only one, while tests in them skip off Linux or
- * observe Linux-only behavior, or include portable CLI contracts needed on light
- * PRs. They are planned in the macOS pool, which
- * keeps the pools a partition for the exactly-once coverage check, and are
- * added to the Linux pool as well (HACK-2142).
+ * Which pool a file runs in is stated in the pool table
+ * (`scripts/test-pools.json`, see `scripts/test-pools.ts`): a file the table
+ * keeps on macOS runs in the macOS pool, every other file in the Linux pool.
+ * The planner reads no test source for this (HACK-3043). Until then a word
+ * pattern over each test file and the modules it imports decided it, and a
+ * comment in a shared helper could move a dozen files to macOS.
+ *
+ * Files that need both hosts are listed here, with the reason: tests in them
+ * skip off Linux or observe Linux-only behavior, or include portable CLI
+ * contracts needed on light PRs, and their macOS run still counts. They are
+ * planned in the macOS pool, which keeps the pools a partition for the
+ * exactly-once coverage check, and are added to the Linux pool as well
+ * (HACK-2142). The pool table does not name them.
  */
 export const STATIC_GUARD_TESTS: Readonly<Record<string, string>> = {
   "tests/sync-spawn-bound.test.ts":
@@ -539,11 +534,13 @@ export const STATIC_GUARD_TESTS: Readonly<Record<string, string>> = {
     "Scans command entry points for onboarding parity",
   "tests/agent-plugin-generation.test.ts":
     "Scans generated guidance surfaces for policy drift",
+  "tests/test-pools.test.ts":
+    "Scans all tests for platform reads against the pool table",
 };
 
 /**
- * Doctor tests that the platform pattern keeps on macOS although their checks
- * are portable. A pull request that defers macOS would otherwise change
+ * Doctor tests that ran only on macOS although their checks are portable. A
+ * pull request that defers macOS would otherwise change
  * Doctor's rows or wording without running them (HACK-2858: two green pull
  * requests added rows and the exact row list failed only after both merged).
  * Each passes on Linux; tests that need macOS skip themselves there.
@@ -604,9 +601,9 @@ export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
   "tests/local-network-hint.test.ts":
     "portable open --json subprocess contract must gate light PRs; macOS hint behavior still needs macOS",
   "tests/env-desktop-requests.test.ts":
-    "portable env list/overlay refusal contracts must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only because it sets HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK",
+    "portable env list/overlay refusal contracts must gate light PRs; its macOS run predates the pool table (the retired word rule matched HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK)",
   "tests/native-compose-up-usage.test.ts":
-    "portable up/restart/down/ps usage-error contracts of a native-format project on Compose must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only through the private CLI environment helper",
+    "portable up/restart/down/ps usage-error contracts of a native-format project on Compose must gate light PRs; its macOS run predates the pool table (the retired word rule matched the private CLI environment helper)",
   ...DOCTOR_OUTPUT_TESTS,
 };
 
@@ -738,13 +735,19 @@ export async function testSourceMatches(opts: {
   return false;
 }
 
-/** Split `files` into the pooled layout's macOS and Linux pools. */
+/**
+ * Split `files` into the pooled layout's macOS and Linux pools by the pool
+ * table of the tree at `repoRoot` (or of the `sources` snapshot). A file the
+ * table does not keep on macOS runs in the Linux pool; no test source is read.
+ */
 export async function classifyTestPools(opts: {
   readonly repoRoot: string;
   readonly files: readonly string[];
-  readonly macosFiles?: Readonly<Record<string, string>>;
+  /** The pool table to use instead of the tree's own. */
+  readonly pools?: TestPoolTable;
   /** Test seam: files run in both pools (defaults to {@link BOTH_POOL_FILES}). */
   readonly bothFiles?: Readonly<Record<string, string>>;
+  /** Historical replay reads the table from git objects, not the disk. */
   readonly sources?: Readonly<Record<string, string>>;
 }): Promise<{
   readonly macos: readonly string[];
@@ -753,9 +756,14 @@ export async function classifyTestPools(opts: {
   /** The files in both pools. */
   readonly both: readonly string[];
 }> {
-  const macosFiles = opts.macosFiles ?? MACOS_POOL_FILES;
   const bothFiles = opts.bothFiles ?? BOTH_POOL_FILES;
-  const cache = new Map<string, string>();
+  const onMacos = macosPoolTableFiles(
+    opts.pools ??
+      (await readTestPoolTable({
+        repoRoot: opts.repoRoot,
+        sources: opts.sources,
+      }))
+  );
   const macos: string[] = [];
   const linux: string[] = [];
   const both: string[] = [];
@@ -766,16 +774,7 @@ export async function classifyTestPools(opts: {
       both.push(file);
       continue;
     }
-    const sensitive =
-      Object.hasOwn(macosFiles, file) ||
-      (await testSourceMatches({
-        repoRoot: opts.repoRoot,
-        file,
-        pattern: PLATFORM_SENSITIVE_SOURCE,
-        cache,
-        sources: opts.sources,
-      }));
-    (sensitive ? macos : linux).push(file);
+    (onMacos.has(file) ? macos : linux).push(file);
   }
   return { macos, linux, both };
 }
@@ -855,8 +854,8 @@ export async function buildVerifiedPlan(opts: {
   readonly partition?: typeof partitionTestFiles;
   /** Plan only this pool of the pooled layout; `count` shards split it. */
   readonly pool?: TestPool;
-  /** Test seam: extra macOS pool files (defaults to {@link MACOS_POOL_FILES}). */
-  readonly macosFiles?: Readonly<Record<string, string>>;
+  /** Test seam: the pool table, instead of the one checked in at `repoRoot`. */
+  readonly pools?: TestPoolTable;
   /** Test seam: files run in both pools (defaults to {@link BOTH_POOL_FILES}). */
   readonly bothFiles?: Readonly<Record<string, string>>;
   /** Plan only the files that read these sources; `count` shards split them. */
@@ -893,7 +892,7 @@ export async function buildVerifiedPlan(opts: {
     const pools = await classifyTestPools({
       repoRoot: opts.repoRoot,
       files: tracked,
-      macosFiles: opts.macosFiles,
+      pools: opts.pools,
       bothFiles: opts.bothFiles,
     });
     // Apart from the files deliberately run on both hosts (counted in the

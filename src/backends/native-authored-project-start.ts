@@ -32,6 +32,10 @@ import {
   selectNativeHostLifecycle,
 } from "../lib/native-host-lifecycle-contract.ts";
 import {
+  isNativeAdmissionRefusal,
+  type NativeAdmissionRefusal,
+} from "./native-admission-refusal.ts";
+import {
   type NativeAuthoredReceipt,
   type NativeAuthoredReview,
   parseNativeAuthoredReview,
@@ -51,6 +55,12 @@ import {
   type NativeAuthoredHostProcesses,
 } from "./native-authored-host-processes.ts";
 import type { NativeAuthoredLiveStop } from "./native-authored-live-stop.ts";
+import {
+  type NativeAuthoredPoolSettings,
+  nativeAuthoredPlanMountsSource,
+  nativeAuthoredPoolStartReport,
+  startNativePoolForAuthoredStart,
+} from "./native-authored-pool-start.ts";
 import {
   captureNativeAuthoredProcessIncarnation,
   type NativeAuthoredProcessIncarnation,
@@ -119,6 +129,7 @@ const STAGES = [
   "source",
   "native-plan",
   "review",
+  "runtime-start",
   "source-freshness",
   "reservation",
   "runtime",
@@ -204,6 +215,65 @@ function routeUnansweredLine(
   return route ? `\n${nativeAuthoredRouteUnansweredText(route)}` : "";
 }
 
+/**
+ * The report of a native VM that could not be started (HACK-3007): kept only
+ * for a start that started nothing at stage `runtime-start`, with the runtime's
+ * admission refusal (HACK-3001) when it is a checked one.
+ */
+function runtimeStartReport(opts: {
+  readonly stage: Stage;
+  readonly outcome: Outcome;
+  readonly runtimeStart?: string;
+  readonly admission?: unknown;
+}):
+  | { readonly text: string; readonly admission?: NativeAdmissionRefusal }
+  | undefined {
+  if (
+    opts.stage !== "runtime-start" ||
+    opts.outcome !== "not-started" ||
+    opts.runtimeStart === undefined
+  ) {
+    return;
+  }
+  return {
+    text: opts.runtimeStart,
+    ...(isNativeAdmissionRefusal(opts.admission)
+      ? { admission: opts.admission }
+      : {}),
+  };
+}
+
+/** The fixed clause that says what a failed start left behind. */
+function startOutcomeDetail(opts: {
+  readonly stage: Stage;
+  readonly outcome: Outcome;
+  /** The start tried to boot the native VM and could not (HACK-3007). */
+  readonly runtimeStart: boolean;
+}): string {
+  // HACK-2715 review round 4: a start refused because an earlier run is still
+  // retained (for example after its pool stopped under it and its owner ended
+  // as a crash would) names the command that clears it.
+  if (opts.stage === "retained-state" && opts.outcome === "retained") {
+    return "an earlier run of this project is retained; run hack down in this project first, then start again";
+  }
+  // HACK-2908: an earlier run's HTTPS lease is still recorded and its
+  // release was refused again; nothing of this start exists yet.
+  if (opts.stage === "route-lease") {
+    return "the native HTTPS lease of an earlier run of this project could not be released, so nothing was started; make sure the native runtime is running, then start again";
+  }
+  if (opts.runtimeStart) {
+    return "the native runtime could not be started, so no native consumer was started";
+  }
+  return {
+    "not-started": "no native consumer was started",
+    removed: "exact native cleanup was confirmed",
+    unreserved:
+      "native runtime state was never reserved; the startup intent was retired and nothing is retained",
+    retained:
+      "startup evidence is retained; inspect owned state before retrying",
+  }[opts.outcome];
+}
+
 /** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
@@ -235,6 +305,19 @@ export class NativeAuthoredProjectStartError extends Error {
    * --json` reports it as `error.detail.route`.
    */
   readonly routeUnanswered?: NativeAuthoredRouteUnanswered;
+  /**
+   * What to tell the user when the native VM could not be started for this
+   * start (HACK-3007): a closed sentence with the runtime's own code and the
+   * next command. Set only for stage `runtime-start` of a start that started
+   * nothing; `hack up` prints it in place of the generic message.
+   */
+  readonly runtimeStart?: string;
+  /**
+   * Why the runtime refused to boot the VM for this start (HACK-3001), as
+   * closed kinds and numbers; only beside {@link runtimeStart}. `hack up
+   * --json` carries it as `error.detail.admission`.
+   */
+  readonly admission?: NativeAdmissionRefusal;
 
   constructor(opts: {
     readonly outcome: Outcome;
@@ -257,6 +340,10 @@ export class NativeAuthoredProjectStartError extends Error {
      * lease module reported it. Checked again here; anything else is ignored.
      */
     readonly routeUnanswered?: unknown;
+    /** The closed report of a native VM that could not be started (HACK-3007). */
+    readonly runtimeStart?: string;
+    /** Only a checked admission refusal is kept, and only with `runtimeStart`. */
+    readonly admission?: unknown;
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -278,30 +365,13 @@ export class NativeAuthoredProjectStartError extends Error {
       opts.compilerCode && COMPILER_CODES.has(opts.compilerCode)
         ? opts.compilerCode
         : undefined;
-    // HACK-2715 review round 4: a start refused because an earlier run is still
-    // retained (for example after its pool stopped under it and its owner ended
-    // as a crash would) names the command that clears it.
-    const retainedDetail =
-      stage === "retained-state" && opts.outcome === "retained"
-        ? "an earlier run of this project is retained; run hack down in this project first, then start again"
-        : undefined;
-    // HACK-2908: an earlier run's HTTPS lease is still recorded and its
-    // release was refused again; nothing of this start exists yet.
-    const leaseDetail =
-      stage === "route-lease"
-        ? "the native HTTPS lease of an earlier run of this project could not be released, so nothing was started; make sure the native runtime is running, then start again"
-        : undefined;
-    const detail =
-      retainedDetail ??
-      leaseDetail ??
-      {
-        "not-started": "no native consumer was started",
-        removed: "exact native cleanup was confirmed",
-        unreserved:
-          "native runtime state was never reserved; the startup intent was retired and nothing is retained",
-        retained:
-          "startup evidence is retained; inspect owned state before retrying",
-      }[opts.outcome];
+    // HACK-3007: the start tried to boot the native VM and could not.
+    const vmStart = runtimeStartReport({ ...opts, stage });
+    const detail = startOutcomeDetail({
+      stage,
+      outcome: opts.outcome,
+      runtimeStart: vmStart !== undefined,
+    });
     const configuration = readNativeConfigurationRefusals(
       opts.configurationRefusals
     );
@@ -322,6 +392,8 @@ export class NativeAuthoredProjectStartError extends Error {
       `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${route}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
     );
     this.routeUnanswered = routeUnanswered;
+    this.runtimeStart = vmStart?.text;
+    this.admission = vmStart?.admission;
     if (environmentName) {
       this.environmentName = {
         code: "E_CONFIG_INVALID",
@@ -567,6 +639,23 @@ type Options = {
    * it. Without it, a routed project is refused by the runtime as before.
    */
   readonly https?: NativeAuthoredHttpsSelection;
+  /**
+   * How this start boots the native VM when it is not running (HACK-3007):
+   * the machine's choices for a VM created for it, and where its progress
+   * goes. Without `settings` a new VM gets no project share, plain internet
+   * access and no prepared base.
+   */
+  readonly pool?: {
+    readonly settings?: NativeAuthoredPoolSettings;
+    /** Called before the first request that can change the runtime. */
+    readonly starting?: (created: boolean) => void;
+    readonly started?: () => void;
+    /** Where the one-line notice goes; stderr by default. */
+    readonly notice?: (line: string) => void;
+    readonly onLeaseWait?: (holder: string) => void;
+    /** Test seam for the runtime requests; production passes none. */
+    readonly invoke?: typeof invokeNativeRuntime;
+  };
   /** Test seams for the shared HTTPS owner; production passes none. */
   readonly routeHttps?: Pick<
     Parameters<typeof createNativeAuthoredRouteHttps>[0],
@@ -605,6 +694,73 @@ function routeSource(
       ? {}
       : { globalDomain: inputs.globalDomain }),
   };
+}
+
+/**
+ * HACK-3007: boots the native VM for this start when it is not running, once
+ * the static review has passed and before any hook, host process or startup
+ * intent. The VM's start has its own bound (the runtime request's), so it
+ * does not count against the project's start deadline: `pause` stops that
+ * clock before the first request that can change the runtime, and `resume`
+ * restarts it once the VM is up. A failed start leaves the clock stopped; the
+ * start then fails in the stage `pause` set.
+ *
+ * Returns whether the runtime is proven running at this moment (this check
+ * read it running, or started it). A cancel or an expired deadline during the
+ * check ends the start here, before any hook or host process.
+ */
+async function startPoolForStart(ctx: {
+  readonly options: Options;
+  readonly inputs: Inputs;
+  readonly hostProcesses: boolean;
+  readonly signal: AbortSignal;
+  readonly remaining: () => number;
+  readonly pause: () => void;
+  readonly resume: () => void;
+}): Promise<boolean> {
+  const pool = ctx.options.pool;
+  const state = await startNativePoolForAuthoredStart({
+    runtime: ctx.options.runtime,
+    projectRoot: ctx.options.scope.projectRoot,
+    needs: {
+      source: nativeAuthoredPlanMountsSource(ctx.inputs.result.plan),
+      route:
+        routeSource(ctx.inputs, ctx.options, ctx.hostProcesses).publishRoute ===
+        true,
+    },
+    settings: pool?.settings ?? { sharedSource: false, allowedHosts: [] },
+    signal: ctx.signal,
+    statusTimeoutMs: ctx.remaining(),
+    starting: (created) => {
+      ctx.pause();
+      pool?.starting?.(created);
+    },
+    started: pool?.started,
+    notice: pool?.notice,
+    onLeaseWait: pool?.onLeaseWait,
+    invoke: pool?.invoke,
+  });
+  if (state === "started") {
+    ctx.resume();
+  }
+  ctx.remaining();
+  return state !== "unknown";
+}
+
+/**
+ * The read-only check right before the startup intent is reserved: a stopped
+ * runtime refuses here, so the failed start retains nothing and `ps` stays
+ * `not_started`. Skipped when the runtime was proven running moments ago and
+ * nothing of the project ran since (HACK-3007): the same request would only
+ * repeat that answer.
+ */
+async function refuseStoppedRuntimeUnlessProven(
+  proven: boolean,
+  check: Parameters<typeof refuseStoppedNativeRuntime>[0]
+): Promise<void> {
+  if (!proven) {
+    await refuseStoppedNativeRuntime(check);
+  }
 }
 
 /** The line a start writes when it drops a recorded lease whose run left no journal. */
@@ -1480,6 +1636,11 @@ async function failedAdmission(opts: {
   /** The caller was told the project is ready before this failure. */
   readonly readyReported: boolean;
 }): Promise<NativeAuthoredProjectStartError> {
+  // HACK-3007: only a failed start of the native VM is reported in its words.
+  const runtimeStart =
+    opts.stage === "runtime-start"
+      ? nativeAuthoredPoolStartReport(opts.error)
+      : undefined;
   const { error, source, attempt, hookOwner } = opts;
   let outcome = await removeUnstartedSource(source, attempt, opts.outcome);
   let nativeCode = opts.nativeCode;
@@ -1531,6 +1692,11 @@ async function failedAdmission(opts: {
     environmentName: error,
     subsetRefusals: opts.subsetRefusals,
     routeUnanswered: opts.routeUnanswered,
+    runtimeStart,
+    admission:
+      error instanceof NativeRuntimeRequestError
+        ? error.nativeAdmission
+        : undefined,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1642,7 +1808,8 @@ export async function serveNativeAuthoredProject(
   let published = false;
   // HACK-2978: set once the caller's ready observer returned.
   let readyReported = false;
-  const deadline = performance.now() + opts.startupTimeoutMs;
+  // `let`: a start of the native VM pauses the start deadline (HACK-3007).
+  let deadline = performance.now() + opts.startupTimeoutMs;
   const remaining = () => {
     const time = Math.ceil(deadline - performance.now());
     if (controller.signal.aborted || time < 1) {
@@ -1681,7 +1848,7 @@ export async function serveNativeAuthoredProject(
   if (opts.forceSignal?.aborted) {
     force();
   }
-  const timer = setTimeout(abort, remaining());
+  let timer = setTimeout(abort, remaining());
   let stage: Stage = "admission";
   try {
     const result = await withNativeAuthoredProjectAdmission(
@@ -1860,7 +2027,30 @@ export async function serveNativeAuthoredProject(
           });
           stage = "review";
           let review = matchingReview(planned, inputs, opts.run, opts.scope);
+          let pausedAt = 0;
+          let runtimeProven = await startPoolForStart({
+            options: opts,
+            inputs,
+            hostProcesses: persistent,
+            signal: controller.signal,
+            remaining,
+            pause: () => {
+              stage = "runtime-start";
+              clearTimeout(timer);
+              pausedAt = performance.now();
+            },
+            resume: () => {
+              // The VM is up: a cancel or an expired deadline from here on
+              // is not a failed VM start.
+              stage = "review";
+              deadline += performance.now() - pausedAt;
+              timer = setTimeout(abort, remaining());
+            },
+          });
           if (hookOwner && hooks) {
+            // The hook and the host processes take their own time: the
+            // runtime is checked again before the startup intent.
+            runtimeProven = false;
             requireHookSuccess(await phase("up.before"));
             await source.remove();
             source = undefined;
@@ -1914,9 +2104,10 @@ export async function serveNativeAuthoredProject(
           await source.assertFresh();
           remaining();
           stage = "reservation";
-          // A stopped runtime refuses here, before the startup intent exists,
+          // A runtime that stopped since the check above (HACK-3007 starts a
+          // stopped one there) refuses here, before the startup intent exists,
           // so the failed start retains nothing and ps stays not_started.
-          await refuseStoppedNativeRuntime({
+          await refuseStoppedRuntimeUnlessProven(runtimeProven, {
             runtime: opts.runtime,
             cwd: opts.scope.projectRoot,
             timeoutMs: Math.min(RUNTIME_STATUS_TIMEOUT_MS, remaining()),

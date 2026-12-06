@@ -1,0 +1,270 @@
+/**
+ * The native VM for a native-format project's start (HACK-3007).
+ *
+ * A native-format `hack up` used to need a native runtime that was already
+ * running: on a stopped one, or in a home with no VM yet, it refused with
+ * "Native runtime is not running" and named no command that starts it, while
+ * a Compose-format project in the same home started the VM itself. A
+ * native-format start now does the same, once its own static checks have
+ * passed and before any hook, host process or startup intent:
+ *
+ * - `runtime status` proves the runtime running, or cannot be read: nothing
+ *   is done here. After an unreadable status, and after a lifecycle hook ran
+ *   in between, the start's later read-only check still refuses a runtime
+ *   that is stopped.
+ * - the home has no VM yet (`uninitialized`): `runtime up` creates one from
+ *   what this project needs, with the arguments a Compose-format start sends
+ *   for the same needs ({@link nativeAuthoredPoolCreateArgs}).
+ * - the VM exists and is not running: `runtime up --json` boots it exactly as
+ *   its record describes. The runtime never resizes or re-shares an existing
+ *   VM for a start, so asking for more here could only refuse.
+ * - the provider exited while its record still says running
+ *   (`process-exited`): `runtime recover` first, as `up` and `down` of a
+ *   Compose-format project do (HACK-2579).
+ *
+ * Starting the VM grants nothing: the start's review, reservation and the
+ * runtime's own admission of the graph follow as on a VM that was running.
+ */
+
+import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
+import { isRecord } from "../lib/guards.ts";
+import {
+  nativeAdmissionRefusalMessage,
+  nativeAdmissionUnreadMessage,
+} from "./native-admission-refusal.ts";
+import {
+  type NativePreparedBase,
+  preparedBaseArguments,
+} from "./native-prepared-base.ts";
+import type { NativeRuntimeSelection } from "./native-runtime-client.ts";
+import {
+  invokeNativeRuntime,
+  NATIVE_ADMISSION_REJECTED,
+  NativeRuntimeRequestError,
+  nativeFailureNote,
+  nativeProviderPinMessage,
+} from "./native-runtime-client.ts";
+import {
+  nativeRuntimeStatusStopped,
+  recoverExitedNativeRuntime,
+} from "./native-runtime-preflight.ts";
+
+/** What the project's reviewed plan needs from a VM created for it. */
+export type NativeAuthoredPoolNeeds = {
+  /** A workload mounts project source, which needs the project's own share. */
+  readonly source: boolean;
+  /** The start publishes the project's one route, which uses one bridge socket. */
+  readonly route: boolean;
+};
+
+/** The machine's choices for a new VM, as a Compose-format start resolves them. */
+export type NativeAuthoredPoolSettings = {
+  /** The machine grants sharing this project's tree with the VM. */
+  readonly sharedSource: boolean;
+  /** Approved outbound hosts; empty selects plain internet access. */
+  readonly allowedHosts: readonly string[];
+  readonly preparedBase?: NativePreparedBase;
+};
+
+/** Upper bound of the read-only status check that decides whether to start. */
+const STATUS_TIMEOUT_MS = 5000;
+
+/** Whether any workload of the plan mounts project source. */
+export function nativeAuthoredPlanMountsSource(plan: unknown): boolean {
+  return (
+    isRecord(plan) &&
+    [plan.services, plan.jobs].some(
+      (group) =>
+        isRecord(group) &&
+        Object.values(group).some(
+          (workload) =>
+            isRecord(workload) &&
+            Array.isArray(workload.mounts) &&
+            workload.mounts.some(
+              (mount) => isRecord(mount) && Object.hasOwn(mount, "source")
+            )
+        )
+    )
+  );
+}
+
+/**
+ * The `runtime up` request that creates a home's first VM for a native-format
+ * project: the Development profile, the project's own share only when a
+ * workload mounts source and the machine grants it, one bridge socket for a
+ * published route, and the machine's network and prepared-base choices. A
+ * native-format graph keeps its implicit outbound network, so the VM gets
+ * internet access unless the machine names approved hosts.
+ */
+export function nativeAuthoredPoolCreateArgs(opts: {
+  readonly projectRoot: string;
+  readonly needs: NativeAuthoredPoolNeeds;
+  readonly settings: NativeAuthoredPoolSettings;
+}): string[] {
+  const { needs, settings } = opts;
+  return [
+    "runtime",
+    "up",
+    "--profile",
+    "development",
+    ...(needs.source && settings.sharedSource
+      ? ["--project-share", opts.projectRoot, "--unfiltered-source"]
+      : []),
+    ...(needs.route ? ["--minimum-bridge-sockets", "1"] : []),
+    ...(settings.allowedHosts.length > 0
+      ? settings.allowedHosts.flatMap((host) => ["--allow-host", host])
+      : ["--internet"]),
+    ...preparedBaseArguments(settings.preparedBase),
+    "--json",
+  ];
+}
+
+/** The one line a start prints when it creates the home's first VM. */
+export const NATIVE_AUTHORED_POOL_CREATE_NOTICE =
+  "The native runtime has no VM yet; creating and starting it for this project. The first start takes longer.";
+
+/** The one line a start prints when it boots a VM that was stopped. */
+export const NATIVE_AUTHORED_POOL_START_NOTICE =
+  "The native runtime is not running; starting it for this project.";
+
+/**
+ * What the start knows about the native VM after this check: it `started` it,
+ * `runtime status` proved it `running`, or the status could not be read
+ * (`unknown`).
+ */
+export type NativeAuthoredPoolState = "started" | "running" | "unknown";
+
+/** Whether a `runtime status --json` reply proves a running runtime. */
+function provenRunning(status: unknown): boolean {
+  return (
+    isRecord(status) &&
+    status.phase === "running" &&
+    status.process_alive !== false
+  );
+}
+
+/**
+ * Start the native VM for a native-format start when `runtime status` proves
+ * it is not running, and report what is known about it. A failed recovery or
+ * `runtime up` throws the runtime's own closed error; nothing of the project
+ * exists at that point.
+ *
+ * `starting` is called once, before the first request that can change the
+ * runtime, with whether the VM is created; `started` once it is up.
+ */
+export async function startNativePoolForAuthoredStart(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly projectRoot: string;
+  readonly needs: NativeAuthoredPoolNeeds;
+  readonly settings: NativeAuthoredPoolSettings;
+  /** The start's cancellation; every request observes it. */
+  readonly signal: AbortSignal;
+  /** The bound of the status check; at most {@link STATUS_TIMEOUT_MS}. */
+  readonly statusTimeoutMs?: number;
+  readonly starting?: (created: boolean) => void;
+  readonly started?: () => void;
+  /** Where the one-line notices go; stderr by default. */
+  readonly notice?: (line: string) => void;
+  readonly onLeaseWait?: (holder: string) => void;
+  readonly invoke?: typeof invokeNativeRuntime;
+}): Promise<NativeAuthoredPoolState> {
+  const invoke = opts.invoke ?? invokeNativeRuntime;
+  const notice =
+    opts.notice ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const status = await invoke({
+    runtime: opts.runtime,
+    cwd: opts.projectRoot,
+    args: ["runtime", "status", "--json"],
+    timeoutMs: Math.min(
+      STATUS_TIMEOUT_MS,
+      opts.statusTimeoutMs ?? STATUS_TIMEOUT_MS
+    ),
+    signal: opts.signal,
+  }).catch(() => undefined);
+  // An unreadable status proves nothing; the start's later check decides.
+  if (!nativeRuntimeStatusStopped(status) || opts.signal.aborted) {
+    return provenRunning(status) && !opts.signal.aborted
+      ? "running"
+      : "unknown";
+  }
+  const phase = isRecord(status) ? status.phase : undefined;
+  const created = phase === "uninitialized";
+  opts.starting?.(created);
+  notice(
+    created
+      ? NATIVE_AUTHORED_POOL_CREATE_NOTICE
+      : NATIVE_AUTHORED_POOL_START_NOTICE
+  );
+  if (phase === "process-exited") {
+    // A state that changed since the status read recovers nothing; `runtime
+    // up` then reports the state it finds.
+    await recoverExitedNativeRuntime({
+      runtime: opts.runtime,
+      cwd: opts.projectRoot,
+      invoke,
+      notice,
+      signal: opts.signal,
+    });
+    if (opts.signal.aborted) {
+      throw new NativeRuntimeRequestError({
+        message:
+          "Native project start was canceled before the native runtime was started.",
+      });
+    }
+  }
+  await invoke({
+    runtime: opts.runtime,
+    cwd: opts.projectRoot,
+    args: created
+      ? nativeAuthoredPoolCreateArgs({
+          projectRoot: opts.projectRoot,
+          needs: opts.needs,
+          settings: opts.settings,
+        })
+      : ["runtime", "up", "--json"],
+    signal: opts.signal,
+    ...(opts.onLeaseWait ? { onLeaseWait: opts.onLeaseWait } : {}),
+  });
+  opts.started?.();
+  return "started";
+}
+
+const CODE = /^[a-z][a-z0-9_]{0,63}$/;
+
+/**
+ * What `hack up` says when the VM could not be started for a native-format
+ * start: that nothing of the project was started, the runtime's own closed
+ * code and fixed sentence when it gave them, and the next command. Only fixed
+ * text, a checked code and the runtime's validated sentence appear.
+ *
+ * A start the runtime refused before booting the VM (`admission_rejected`:
+ * free disk or memory under the budget, pressure, a thermal warning or swap)
+ * is reported in the same words as for a Compose-format start (HACK-3001):
+ * the reasons with their numbers and what to do about them.
+ */
+export function nativeAuthoredPoolStartReport(error: unknown): string {
+  const refused = "so this project was not started.";
+  const next = `Run ${currentLauncherCommand(["doctor"])} for the native runtime's state, then run this command again.`;
+  if (
+    !(
+      error instanceof NativeRuntimeRequestError &&
+      error.nativeCode !== undefined &&
+      CODE.test(error.nativeCode)
+    )
+  ) {
+    return `The native runtime could not be started, ${refused} ${next}`;
+  }
+  if (error.nativeCode === NATIVE_ADMISSION_REJECTED) {
+    return error.nativeAdmission
+      ? nativeAdmissionRefusalMessage(error.nativeAdmission)
+      : nativeAdmissionUnreadMessage(currentLauncherCommand(["doctor"]));
+  }
+  if (error.nativeCode === "provider_pin_changed") {
+    return `The native runtime could not be started (provider_pin_changed), ${refused} ${nativeProviderPinMessage()}`;
+  }
+  const cause =
+    error.nativeCauseCode !== undefined && CODE.test(error.nativeCauseCode)
+      ? `: ${error.nativeCauseCode}`
+      : "";
+  return `The native runtime could not be started (${error.nativeCode}${cause}), ${refused}${nativeFailureNote({ message: error.nativeMessage })} ${next}`;
+}

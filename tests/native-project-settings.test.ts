@@ -18,6 +18,7 @@ import {
   nativeMachineSettingsDirectory,
   resolveNativeAdaptationSelection,
   resolveNativeHostSettings,
+  resolveNativePoolStartSettings,
 } from "../src/backends/native-project-settings.ts";
 import { checkNativeSettings } from "../src/lib/doctor-native-settings.ts";
 import { readComposeBackendFeatures } from "../src/lib/native-compose-backend-features.ts";
@@ -89,6 +90,13 @@ async function fixture() {
       projectRoot,
       uid: UID,
     });
+  const pool = (extra: Record<string, string | undefined> = {}, named = true) =>
+    resolveNativePoolStartSettings({
+      env: { ...env, ...extra },
+      projectName: named ? "settings-fixture" : undefined,
+      projectRoot,
+      uid: UID,
+    });
   return {
     root,
     projectRoot,
@@ -100,6 +108,7 @@ async function fixture() {
     machine,
     committed,
     host,
+    pool,
   };
 }
 
@@ -372,6 +381,92 @@ test("a set variable wins its whole setting over the machine value", async () =>
     profile: "machine-profile",
     region: "eu-west-1",
   });
+});
+
+test("HACK-3007: a native-format start reads the machine's choices for a VM it creates", async () => {
+  const f = await fixture();
+  // Nothing set: no share, plain internet access, no prepared base.
+  expect(await f.pool()).toEqual({ sharedSource: false, allowedHosts: [] });
+  await f.machine({
+    version: 1,
+    sharedSource: true,
+    allowHosts: ["registry.example.com"],
+    preparedBase: { mode: "prefer" },
+    // Fields a native-format start does not use are not read here.
+    dependencies: "../escape.json",
+  });
+  const machine = {
+    sharedSource: true,
+    allowedHosts: ["registry.example.com"],
+    preparedBase: { mode: "prefer" as const },
+  };
+  expect(await f.pool()).toEqual(machine);
+  // The same values a Compose-format start resolves from this file.
+  await f.machine({
+    version: 1,
+    sharedSource: true,
+    allowHosts: ["registry.example.com"],
+    preparedBase: { mode: "prefer" },
+  });
+  const host = await f.host();
+  expect(await f.pool()).toEqual({
+    sharedSource: host.sharedSource,
+    allowedHosts: host.allowedHosts,
+    preparedBase: host.preparedBase,
+  });
+  // A set variable wins its whole setting.
+  expect(
+    await f.pool({
+      HACK_NATIVE_SHARED_SOURCE: "0",
+      HACK_NATIVE_ALLOW_HOSTS: "mirror.example.org",
+      HACK_NATIVE_PREPARED_BASE: "off",
+    })
+  ).toEqual({ sharedSource: false, allowedHosts: ["mirror.example.org"] });
+  // A project whose name cannot be read has no machine file.
+  expect(await f.pool({}, false)).toEqual({
+    sharedSource: false,
+    allowedHosts: [],
+  });
+  expect(await f.pool({ HACK_NATIVE_SHARED_SOURCE: "1" }, false)).toEqual({
+    sharedSource: true,
+    allowedHosts: [],
+  });
+});
+
+test("HACK-3007: a native-format start refuses machine choices it cannot use", async () => {
+  const cases: readonly [unknown, string][] = [
+    [{ version: 2 }, "Native machine settings require version 1"],
+    [
+      { version: 1, sharedSource: "1" },
+      "Native machine settings field sharedSource is invalid; values omitted.",
+    ],
+    [
+      { version: 1, allowHosts: ["*.example.com"] },
+      "Native machine settings field allowHosts is invalid; values omitted.",
+    ],
+    [
+      { version: 1, preparedBase: { mode: "sometimes" } },
+      "Native machine settings field preparedBase is invalid; values omitted.",
+    ],
+  ];
+  for (const [value, message] of cases) {
+    const f = await fixture();
+    await f.machine(value);
+    await expectCodedRefusal(
+      // An override does not hide a broken file.
+      f.pool({
+        HACK_NATIVE_SHARED_SOURCE: "1",
+        HACK_NATIVE_ALLOW_HOSTS: "registry.example.com",
+        HACK_NATIVE_PREPARED_BASE: "off",
+      }),
+      "E_CONFIG_INVALID",
+      message
+    );
+  }
+  const f = await fixture();
+  await expect(
+    f.pool({ HACK_NATIVE_ALLOW_HOSTS: "not a host" })
+  ).rejects.toThrow();
 });
 
 test("an invalid machine value refuses even when a variable overrides it", async () => {

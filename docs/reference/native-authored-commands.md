@@ -7,7 +7,9 @@ owner-mediated `down` and explicit stored-generation `down --recover`, saved-run
 `ps`, live service `logs --follow`, finite `logs --no-follow`, terminal or finite service `exec` and one-off
 service `run` on macOS with an absolute `HACK_NATIVE_BINARY` and private canonical
 `HACK_NATIVE_HOME`. It requires
-the caller's separately prepared native provider pool and matching runtime binary.
+the caller's separately prepared native home and matching runtime binary. `up` and
+the start half of `restart` start that home's VM when it is not running (see
+[the VM for a start](#the-vm-for-a-start)); every other command needs it running.
 It does not install or select a runtime automatically. Hack defaults to the
 [Compose command owner](native-compose-commands.md). The native preview's
 `hack-next` launcher selects native by default on Apple Silicon macOS.
@@ -191,15 +193,58 @@ available through `logs SERVICE --follow` or `logs SERVICE --no-follow`.
 `restart --detach` remains unsupported. See the
 [native candidate guide](../guides/native-candidate.md) for ownership and recovery limits.
 
-After native review and before it reserves the startup intent, `up` asks the runtime
-for its read-only status. A stopped runtime (any phase other than `running`, or a dead
-runtime process) refuses at stage `reservation` with native code `runtime_not_running`.
-The CLI reports `E_DOCKER_UNAVAILABLE`: "Native runtime is not running; nothing was
-started." No intent is retained, so `ps` keeps reporting `not_started`. An inconclusive
-status reply does not refuse. The check is advisory: if the runtime stops after it,
-the start fails later and, when its intent was already reserved, keeps that evidence;
-the CLI then still reports `E_DOCKER_UNAVAILABLE`, and `ps` reports `pending` until the
-retained attempt is inspected.
+### The VM for a start
+
+After native review, and before any lifecycle hook, host process or startup intent,
+`up` asks the runtime for its read-only status (`runtime status --json`, bounded at
+five seconds) and starts the VM when that status proves it is not running:
+
+| Status | What `up` does |
+| --- | --- |
+| `running` with a live provider | Nothing. |
+| Unreadable, or without a phase | Nothing here; the check before the startup intent (below) decides. |
+| `uninitialized` (the home has no VM yet) | Creates the VM: `runtime up --profile development`, with `--minimum-bridge-sockets 1` when the start publishes the project's route, `--project-share <root> --unfiltered-source` when a workload mounts project source and the machine grants source sharing, the machine's approved hosts (`--allow-host`) or else `--internet`, and the machine's prepared-base choice. |
+| Any other phase, or a dead provider | Starts the existing VM exactly as its record describes: `runtime up --json`, with no other flag. The runtime does not resize or re-share an existing VM for a start. |
+| `process-exited` (the provider exited while its record says running) | Runs `runtime recover --json` first, then starts the VM as above. |
+
+The machine's choices are the ones a Compose-format start uses: `HACK_NATIVE_SHARED_SOURCE`,
+`HACK_NATIVE_ALLOW_HOSTS`, `HACK_NATIVE_PREPARED_BASE` and
+`HACK_NATIVE_PREPARED_BASE_STORE`, else the same fields of the machine settings file.
+`up` prints one line before the request ("The native runtime has no VM yet; creating
+and starting it for this project. The first start takes longer." or "The native
+runtime is not running; starting it for this project."). A detached owner reports the
+phase to its launcher, which prints `Pool: ready` once the VM is up. The VM's start
+does not count against the project's startup budget
+(`HACK_COMPOSE_STARTUP_TIMEOUT_MS`); Ctrl-C cancels it.
+
+If the VM cannot be started, the start fails at stage `runtime-start` with outcome
+`not-started` and the runtime's own code. The CLI reports `E_STARTUP_INCOMPLETE`:
+"The native runtime could not be started (<code>), so this project was not started.",
+the runtime's fixed sentence when it gave one, and "Run hack doctor for the native
+runtime's state, then run this command again." Nothing of the project exists at that
+point, so `up -d` and `up --json` report the same code, sentence and detail, and
+`ps` keeps reporting `not_started`. A start canceled while the VM was starting exits
+130 and says that the native runtime may be running.
+
+When the runtime refused to boot the VM for free disk, available memory or host
+state (`admission_rejected`), the message is the one a Compose-format start prints:
+"Native start refused (admission_rejected): the native VM was not started. Free disk
+is 56.4 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus
+a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk
+space, then run the command again." `error.detail.admission.reasons` lists each
+reason with its byte counts, and `error.detail.nativeCode` is `admission_rejected`.
+
+Right before it reserves the startup intent, `up` asks for the status again when the
+first reply proved nothing or an `up.before` hook ran in between. A stopped runtime
+(any phase other than `running`, or a dead runtime process) refuses at stage
+`reservation` with native code `runtime_not_running`. The CLI reports
+`E_DOCKER_UNAVAILABLE`: "Native runtime is not running; nothing was started. Run this
+command again: it starts the native runtime." No intent is retained, so `ps` keeps
+reporting `not_started`. An inconclusive status reply does not refuse. The check is
+advisory: if the runtime stops after it, the start fails later and, when its intent
+was already reserved, keeps that evidence; the CLI then still reports
+`E_DOCKER_UNAVAILABLE`, and `ps` reports `pending` until the retained attempt is
+inspected.
 
 ## Saved-run `ps`
 
@@ -422,8 +467,9 @@ half is `up`, `host.up.before`, `host.up.after` and `host.processes` run again
 exactly as on `up`, after the stopped generation's `host.down.before`,
 `host.down.after` and process stop completed. Startup refusals keep the `up`
 contract: a fixed owning stage, a closed compiler or native code and
-`E_STARTUP_INCOMPLETE`, `E_NATIVE_PROJECT_UNSUPPORTED` or, for a stopped runtime,
-`E_DOCKER_UNAVAILABLE`. Retained startup evidence
+`E_STARTUP_INCOMPLETE`, `E_NATIVE_PROJECT_UNSUPPORTED` or, for a runtime that
+stopped while the start was under way, `E_DOCKER_UNAVAILABLE`. The start half starts
+a VM that is not running, as `up` does. Retained startup evidence
 from an incomplete retirement refuses the fresh start without replay. A Ctrl-C that
 arrives after the proven stop and before the fresh start returns 130 with nothing
 restarted. Each half uses the configured `HACK_COMPOSE_STARTUP_TIMEOUT_MS` budget

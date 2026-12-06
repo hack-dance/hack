@@ -35,6 +35,13 @@ export type NativeExitDiagnostic = {
   readonly nativeCode?: string;
   /** Bounded cause the runtime allows with `nativeCode`, such as a wrapped stopped runtime. */
   readonly nativeCauseCode?: string;
+  /**
+   * The runtime's fixed sentence or closed guidance for `nativeCode`, when it
+   * gave one (HACK-3012). Value-free: only text the reply decoder admitted.
+   */
+  readonly nativeMessage?: string;
+  /** The service the failure concerns, when the runtime named one. */
+  readonly nativeService?: string;
   /** Every service and closed field a process wrapper refused; value-free. */
   readonly processRefusals?: readonly NativeProcessRefusal[];
 };
@@ -637,18 +644,10 @@ async function serveGraphProcess(
     }
     const exitCode = await child.exited;
     const failure = await failureCodes;
-    const nativeCode = failure?.code;
-    const nativeCauseCode = failure?.causeCode;
-    const processRefusals = failure?.processRefusals;
     clearTimeout(drainTimer);
     drain.abort();
     try {
-      opts.onExitDiagnostic?.({
-        exitCode,
-        ...(nativeCode ? { nativeCode } : {}),
-        ...(nativeCauseCode ? { nativeCauseCode } : {}),
-        ...(processRefusals ? { processRefusals } : {}),
-      });
+      opts.onExitDiagnostic?.(exitDiagnostic(exitCode, failure));
     } catch {
       // Observation must never replace the startup result or cleanup authority.
     }
@@ -657,6 +656,23 @@ async function serveGraphProcess(
     }
     await opts.onSettled?.();
   }
+}
+
+/** The value-free diagnostic of a graph owner's exit: its codes and closed detail. */
+function exitDiagnostic(
+  exitCode: number,
+  failure: Awaited<ReturnType<typeof readNativeStartupFailure>>
+): NativeExitDiagnostic {
+  return {
+    exitCode,
+    ...(failure?.code ? { nativeCode: failure.code } : {}),
+    ...(failure?.causeCode ? { nativeCauseCode: failure.causeCode } : {}),
+    ...(failure?.message ? { nativeMessage: failure.message } : {}),
+    ...(failure?.service ? { nativeService: failure.service } : {}),
+    ...(failure?.processRefusals
+      ? { processRefusals: failure.processRefusals }
+      : {}),
+  };
 }
 
 function requiresGroupSettlement(opts: ProcessOptions): boolean {

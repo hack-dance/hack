@@ -531,6 +531,69 @@ macTest(
 );
 
 macTest(
+  "HACK-3012: a start its graph owner ended names the owner's cause, with the image the project names",
+  async () => {
+    // The owner's failure reaches the start error through the whole pipeline:
+    // the runtime's code, its fixed sentence and the service it named.
+    const selected = await fixture({
+      failBeforeReceipt: true,
+      failBeforeReceiptCode: "graph_image_not_loaded",
+      failBeforeReceiptReport: {
+        message:
+          "The image of this service is not loaded in the native VM; nothing of the service was created.",
+        service: "web",
+      },
+      unreservedInspection: true,
+    });
+    const error = await failure(
+      serveNativeAuthoredProject({
+        ...selected,
+        run,
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      }),
+      "unreserved"
+    );
+    const image = `sha256:${"3".repeat(64)}`;
+    const reason = `Service web: image ${image} is not loaded in the native VM, and an image named by its content ID cannot be pulled. Name the image by tag or as name@sha256:<digest> in the project configuration; the start then pulls it.`;
+    expect(error).toHaveProperty("nativeCode", "graph_image_not_loaded");
+    expect(error).toHaveProperty("stage", "runtime");
+    expect(error).toHaveProperty("ownerCause", {
+      code: "graph_image_not_loaded",
+      service: "web",
+      image,
+      reason,
+    });
+    expect(String(error).split("\n")).toContain(reason);
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
+  "HACK-3012: a sentence the runtime did not mark as fixed is never repeated as the owner's cause",
+  async () => {
+    // The same failure then names its code and nothing else.
+    const unmarked = await fixture({
+      failBeforeReceipt: true,
+      failBeforeReceiptCode: "bridge_unavailable",
+      unreservedInspection: true,
+    });
+    const silent = await failure(
+      serveNativeAuthoredProject({
+        ...unmarked,
+        run,
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      }),
+      "unreserved"
+    );
+    expect(silent).toHaveProperty("nativeCode", "bridge_unavailable");
+    expect(Reflect.get(silent as object, "ownerCause")).toBeUndefined();
+    expect(String(silent)).not.toContain("Runtime:");
+    expect(String(silent)).not.toContain("HACK_NATIVE_HOME");
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
   "HACK-1272: down --recover retires only a provably unreserved retained start",
   async () => {
     // Reproduce the next.5 retained state: inspection named the absent journal

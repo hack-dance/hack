@@ -367,12 +367,15 @@ function preparedEffectOwnership(opts: {
   readonly assertFiles?: () => Promise<void>;
   readonly assertFilesAfterCompletion?: () => Promise<void>;
   readonly retireFiles?: () => Promise<void>;
+  /** See {@link nativeComposeAdjacentRouteChecks}; absent means every check reads routing. */
+  readonly takeVerifiedRouteTransition?: () => boolean;
 }) {
   let completed = false;
   const storage = retainedStorageCapture();
   return {
     ...storage,
     assertOwned: async () => {
+      const routingJustVerified = opts.takeVerifiedRouteTransition?.() === true;
       storage.observeStorage(
         await waitForNativeComposeNetworkMembers({
           read: () => assertNativeComposeOwned(opts.selection),
@@ -384,7 +387,7 @@ function preparedEffectOwnership(opts: {
       } else {
         await opts.assertFiles?.();
       }
-      if (!completed) {
+      if (!(completed || routingJustVerified)) {
         await opts.routing?.assertBeforeEffects();
       }
     },
@@ -400,6 +403,45 @@ function preparedEffectOwnership(opts: {
           },
         }
       : {}),
+  };
+}
+
+/**
+ * The two routing checks of `up` and `restart` that directly follow another
+ * routing check, with only reads by this command in between. Each is decided
+ * from what the command is going to run, and neither is made a second time.
+ *
+ * - `armFollowsGuard`: the effect-entry guard is the last step before the
+ *   workload callback. Storage enrollment and a build are the only steps that
+ *   run between that guard and arming, so without both, arming takes the
+ *   guard's routing check as its own.
+ * - `takeVerifiedTransition`: the start step ends by verifying the route
+ *   transition. Without an after hook, finalization's first pass is the next
+ *   ownership check. That verification read the same ingress, and its
+ *   inventory refuses everything the pass's routing check refuses, so the pass
+ *   keeps its ownership read and does not read routing again. The record is
+ *   good for one check. With an after hook it is never set: the hook guards
+ *   and the hook come first, and every check reads routing.
+ *
+ * Every other routing check has an effect of this command, or a durable write,
+ * between it and the check before it, and is always made.
+ */
+export function nativeComposeAdjacentRouteChecks(shape: {
+  readonly storage: boolean;
+  readonly builds: number;
+  readonly afterHooks: boolean;
+}) {
+  let verified = false;
+  return {
+    armFollowsGuard: !shape.storage && shape.builds === 0,
+    transitionVerified: () => {
+      verified = !shape.afterHooks;
+    },
+    takeVerifiedTransition: () => {
+      const value = verified;
+      verified = false;
+      return value;
+    },
   };
 }
 
@@ -1550,6 +1592,10 @@ async function startNativeComposeWorkloads(opts: {
   readonly signal: AbortSignal;
   readonly assertOwned: () => Promise<void>;
   readonly builds: readonly NativeComposeBuildIntent[];
+  /** See {@link nativeComposeAdjacentRouteChecks}. */
+  readonly armFollowsGuard: boolean;
+  /** Told once the route transition is verified after readiness. */
+  readonly routeTransitionVerified?: () => void;
   /** Start-phase deadline; storage proofs in the pre-spawn guard extend it. */
   readonly deadline: () => number;
   readonly observeStorage: (
@@ -1577,7 +1623,7 @@ async function startNativeComposeWorkloads(opts: {
       signal,
       deadline,
       arm: async () => {
-        await routing?.markEffectsPossible();
+        await routing?.markEffectsPossible({ guarded: opts.armFollowsGuard });
         await files?.arm(generation);
       },
       assertOwned,
@@ -1613,6 +1659,7 @@ async function startNativeComposeWorkloads(opts: {
       await files?.assertReady(selection, generation);
       stage = "compose-routing-readiness";
       await routing?.verifyTransition({ deadline: deadline() });
+      opts.routeTransitionVerified?.();
     }
     return {
       value: observed ? 0 : code || 1,
@@ -1644,6 +1691,8 @@ async function executePreparedNativeWorkloads(opts: {
   readonly observeStorage: (
     observed: NativeComposeOwnershipObservation
   ) => void;
+  readonly armFollowsGuard: boolean;
+  readonly routeTransitionVerified?: () => void;
   /** Image phase, then start phase; each excludes its own guard proof time. */
   readonly phases: NativeComposeWorkloadPhases;
 }) {
@@ -1880,6 +1929,11 @@ async function executePreparedGeneration(opts: {
       await store.readGenerationDocument(prior.generation);
     }
   };
+  const adjacentRouteChecks = nativeComposeAdjacentRouteChecks({
+    storage: storage !== null,
+    builds: builds.length,
+    afterHooks: after.afterHooks !== undefined,
+  });
   const ownership = runRouting
     ? routedRunEffectOwnership({
         selection,
@@ -1891,6 +1945,7 @@ async function executePreparedGeneration(opts: {
     : preparedEffectOwnership({
         selection,
         routing,
+        takeVerifiedRouteTransition: adjacentRouteChecks.takeVerifiedTransition,
         afterReadiness: after.afterReadiness,
         assertFiles: async () => {
           await files?.assertBeforeEffects(generation);
@@ -1972,6 +2027,8 @@ async function executePreparedGeneration(opts: {
           assertFresh,
           phases,
           observeStorage: ownership.observeStorage,
+          armFollowsGuard: adjacentRouteChecks.armFollowsGuard,
+          routeTransitionVerified: adjacentRouteChecks.transitionVerified,
           assertOwned: () =>
             assertNativeComposeEffectOwned({
               assertFresh,

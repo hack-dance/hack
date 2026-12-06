@@ -546,14 +546,10 @@ fn admit_boot_with<'a>(
 ) -> Result<BootGate<'a>, CandidateError> {
     let admission = probe_with(candidate, choice, observe)?;
     if !admission.admitted {
-        return Ok(BootGate::Refused(CandidateError::new(
-            "admission_rejected",
-            admission.reasons.join(" "),
-        )));
+        return Ok(BootGate::Refused(admission::rejected(&admission)));
     }
     if admission.swapouts != baseline_swapouts {
-        return Ok(BootGate::Refused(CandidateError::new(
-            "admission_rejected",
+        return Ok(BootGate::Refused(admission::swapouts_changed(
             "Swapouts changed after qualification; refusing boot.",
         )));
     }

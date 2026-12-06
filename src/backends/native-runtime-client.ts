@@ -19,6 +19,13 @@ import {
 import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { stepStoreRuntimeArgs } from "../lib/step-store/location.ts";
 import type { SubprocessSignal } from "../lib/subprocess-signal.ts";
+import {
+  type NativeAdmissionRefusal,
+  nativeAdmissionRefusalMessage,
+  nativeAdmissionRefusalText,
+  nativeAdmissionUnreadMessage,
+  readNativeAdmissionRefusal,
+} from "./native-admission-refusal.ts";
 import { nativeAdmissionReuseEnvironment } from "./native-admission-reuse.ts";
 import { nativeAuthoredExecOptions } from "./native-authored-exec-options.ts";
 import {
@@ -59,6 +66,12 @@ const NATIVE_TAIL = /^[1-9][0-9]{0,3}$/;
 const NATIVE_RUN = /^[a-f0-9]{32}$/;
 const NATIVE_REVIEW = /^[a-f0-9]{64}$/;
 const NATIVE_HASH = /^[a-f0-9]{64}$/;
+/**
+ * Native code of a pool start the runtime refused before booting its VM: free
+ * disk or memory under the budget, memory pressure, a thermal warning or swap
+ * activity during the check (HACK-3001).
+ */
+export const NATIVE_ADMISSION_REJECTED = "admission_rejected";
 export interface NativeFailure {
   readonly configurationRefusals?: readonly NativeConfigurationRefusal[];
   readonly code: string;
@@ -73,6 +86,8 @@ export interface NativeFailure {
   /** Services and closed fields a process wrapper refused; value-free. */
   readonly processRefusals?: readonly NativeProcessRefusal[];
   readonly planChange?: NativePlanChange;
+  /** Why a pool start was refused before boot (HACK-3001); closed kinds and numbers. */
+  readonly admission?: NativeAdmissionRefusal;
 }
 
 const NATIVE_LOG_PHASES = [
@@ -465,6 +480,26 @@ function routeProbeFailureMessage(
   return `Inferred route probe on port ${probe.port} is unhealthy.${observed} Check hack logs ${service} in the same project/branch, fix the route port, or declare healthcheck.x-hack-http with a longer start_period_ms and a readiness path, within the 300-second graph budget.`;
 }
 
+/** The closed admission refusal of an `admission_rejected` reply, or undefined. */
+function admissionRefusalOf(
+  value: Record<string, unknown>
+): NativeAdmissionRefusal | undefined {
+  return value.code === NATIVE_ADMISSION_REJECTED
+    ? readNativeAdmissionRefusal(value.admission)
+    : undefined;
+}
+
+/**
+ * Render the closed admission refusal (HACK-3001): one sentence per reason with
+ * its numbers, in place of the runtime's own sentences, which carry none.
+ */
+function admissionFailureMessage(
+  value: Record<string, unknown>
+): string | undefined {
+  const refusal = admissionRefusalOf(value);
+  return refusal ? nativeAdmissionRefusalText(refusal) : undefined;
+}
+
 /** Fixed/closed diagnostic text and the validated service a failure carries. */
 export function nativeFailureDetail(value: Record<string, unknown>): {
   message?: string;
@@ -481,6 +516,7 @@ export function nativeFailureDetail(value: Record<string, unknown>): {
     bridgeSocketsFailureMessage(value) ??
     execStageFailureMessage(value) ??
     routeProbeFailureMessage(value, service) ??
+    admissionFailureMessage(value) ??
     fixedNativeMessage(value);
   return {
     ...(message ? { message } : {}),
@@ -495,6 +531,8 @@ type SafeNativeFailure = Readonly<{
   service?: string;
   /** Set only by the frontend's effect-free static review, never runtime output. */
   startupPhase?: "static-preflight";
+  /** Why a pool start was refused before boot; see {@link NativeAdmissionRefusal}. */
+  admission?: NativeAdmissionRefusal;
 }>;
 /** Opaque association: never retain an error, its text, logs, causes or getters. */
 const retainedFailures = new WeakMap<object, SafeNativeFailure>();
@@ -552,6 +590,8 @@ export class NativeRuntimeRequestError extends ClosedCliError {
   readonly nativeConfigurationRefusals:
     | readonly NativeConfigurationRefusal[]
     | undefined;
+  /** Why a pool start was refused before boot (HACK-3001); nothing was started. */
+  readonly nativeAdmission: NativeAdmissionRefusal | undefined;
 
   constructor(opts: {
     readonly stopSignal?: "SIGINT" | "SIGTERM";
@@ -564,6 +604,8 @@ export class NativeRuntimeRequestError extends ClosedCliError {
     readonly nativeStopFailures?: readonly NativeStopFailure[];
     readonly nativeConfigurationRefusals?: readonly NativeConfigurationRefusal[];
     readonly nativeStartupPhase?: "static-preflight";
+    /** Only the validated diagnostic of an `admission_rejected` reply. */
+    readonly nativeAdmission?: NativeAdmissionRefusal;
   }) {
     super(opts.message);
     this.stopSignal = opts.stopSignal;
@@ -573,6 +615,10 @@ export class NativeRuntimeRequestError extends ClosedCliError {
     this.nativeService = opts.nativeService;
     this.nativeStopFailures = opts.nativeStopFailures;
     this.nativeConfigurationRefusals = opts.nativeConfigurationRefusals;
+    this.nativeAdmission =
+      opts.nativeCode === NATIVE_ADMISSION_REJECTED
+        ? opts.nativeAdmission
+        : undefined;
     if (opts.nativeCode && ERROR_CODE.test(opts.nativeCode)) {
       retainedFailures.set(
         this,
@@ -589,6 +635,7 @@ export class NativeRuntimeRequestError extends ClosedCliError {
             message_fixed: true,
             service: opts.nativeService,
           }),
+          ...(this.nativeAdmission ? { admission: this.nativeAdmission } : {}),
         })
       );
     }
@@ -1250,6 +1297,12 @@ export function nativeFailureMessage(
   if (failure?.code === "graph_service_exec_environment_changed") {
     return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
   }
+  if (failure?.code === NATIVE_ADMISSION_REJECTED) {
+    // Nothing was started and nothing is retained: the reasons are the report.
+    return failure.admission
+      ? nativeAdmissionRefusalMessage(failure.admission)
+      : nativeAdmissionUnreadMessage(currentLauncherCommand(["doctor"]));
+  }
   const code = failure
     ? ` (${failure.code}${failure.causeCode ? `: ${failure.causeCode}` : ""})`
     : "";
@@ -1280,19 +1333,23 @@ function completionResponse(
   if (serviceExecResponse && !timedOut && !failure) {
     return parseExecCompletion(bytes, code);
   }
-  if (timedOut || code !== 0 || (serviceExecResponse && failure)) {
+  if (timedOut) {
     throw new NativeRuntimeRequestError({
-      message: timedOut
-        ? "Native runtime request timed out; inspect owned state before retrying."
-        : nativeFailureMessage(failure, args),
-      nativeCode: timedOut ? "native_request_timeout" : failure?.code,
-      nativeCauseCode: timedOut ? undefined : failure?.causeCode,
-      nativeMessage: timedOut ? undefined : failure?.message,
-      nativeService: timedOut ? undefined : failure?.service,
-      nativeStopFailures: timedOut ? undefined : failure?.stopFailures,
-      nativeConfigurationRefusals: timedOut
-        ? undefined
-        : failure?.configurationRefusals,
+      message:
+        "Native runtime request timed out; inspect owned state before retrying.",
+      nativeCode: "native_request_timeout",
+    });
+  }
+  if (code !== 0 || (serviceExecResponse && failure)) {
+    throw new NativeRuntimeRequestError({
+      message: nativeFailureMessage(failure, args),
+      nativeCode: failure?.code,
+      nativeCauseCode: failure?.causeCode,
+      nativeMessage: failure?.message,
+      nativeService: failure?.service,
+      nativeStopFailures: failure?.stopFailures,
+      nativeConfigurationRefusals: failure?.configurationRefusals,
+      nativeAdmission: failure?.admission,
     });
   }
   try {
@@ -1442,6 +1499,7 @@ function nativeFailureFromReply(
     cause: value.cause_code,
   });
   const planChange = readNativePlanChange(value.plan_change);
+  const admission = admissionRefusalOf(value);
   const logPhase = nativeLogPhase(value.log_phase);
   return {
     code: value.code,
@@ -1452,6 +1510,7 @@ function nativeFailureFromReply(
       value.configuration_refusals
     ),
     ...(planChange ? { planChange } : {}),
+    ...(admission ? { admission } : {}),
     ...(["engine_protocol", "engine_rejected", "engine_not_found"].includes(
       value.code === "graph_owner_recovery" &&
         typeof value.cause_code === "string"

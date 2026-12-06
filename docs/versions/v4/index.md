@@ -4,8 +4,7 @@ Hack keeps the parts needed to run a project together: services, environment,
 secrets, local URLs, startup helpers and logs. The setup lives with your repository.
 
 These are the docs for Hack v4, the previous major version. The current version
-is v5: choose v5 in the version selector for its docs and the guide to upgrade
-from v4.
+is v5: the [v5 docs](/docs/v5) include the guide to upgrade from v4.
 
 Start with [Install](install.md), then [Getting started](getting-started.md).
 

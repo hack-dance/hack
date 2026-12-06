@@ -5,7 +5,7 @@ stateDiagram-v2
   direction TB
   [*] --> baseline : lock, B1
   baseline --> generated : B2, B3, B4 + generate
-  generated --> kept : B5 [files], B6
+  generated --> kept : B5, B6 [files]
   kept --> prepared : B7 + prepared
   prepared --> stopped : stop step, as hack down
   stopped --> switching : lock, Q0 + switching
@@ -17,10 +17,9 @@ stateDiagram-v2
   generated --> refusal : B5 or B6 fails
   switching --> refusal : Wq1 or Q2 fails
   swapped --> refusal : Q3, Wq2 or Q4 fails
+  kept --> refusal : B7 fails
   refusal --> refused : Refuse
-  kept --> stranded : B7 fails
   refused --> [*] : lock left
-  stranded --> [*] : lock left
   note right of baseline
     B2 and B3 read the files
     only. B4 is complete: the
@@ -30,17 +29,16 @@ stateDiagram-v2
   end note
   note right of generated
     claims = held, phase = none.
-    B6 is complete: the last
-    read that can still roll the
-    new route claim back
-    (p1-claim).
+    The live attempt can roll
+    the new route claim back
+    until the receipt names the
+    generation.
   end note
-  note right of stranded
-    Known gap, before and after
-    this change: a change made
-    between B6 and B7 leaves the
-    claim held and no receipt
-    names it (stranded-claim).
+  note right of kept
+    B7 is complete: the store's
+    read of the new generation,
+    the last before the receipt
+    (p1-prepared).
   end note
   note right of switching
     Wq1 enters with Q0, the
@@ -51,10 +49,12 @@ stateDiagram-v2
     INV HandoffOrder
   end note
   note left of refused
-    A refusal at B5 or B6 rolls
-    the route claim back.
-    INV NoStrandedClaim, when
-    the change comes before B6
+    A refusal at B5, B6 or B7
+    rolls the route claim back
+    (stranded-claim). Before
+    HACK-2987 one at B7 kept it
+    (stranded-before, p1-claim).
+    INV NoStrandedClaim
   end note
   classDef live stroke-width:1.6px
   classDef wait stroke-width:1.6px
@@ -64,4 +64,4 @@ stateDiagram-v2
   class baseline,stopped wait
   class generated,kept,switching,swapped live
   class prepared,active ok
-  class refused,stranded fail
+  class refused fail

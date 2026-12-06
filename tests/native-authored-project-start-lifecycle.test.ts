@@ -90,7 +90,7 @@ macTest(
 );
 
 macTest(
-  "cancel during the runtime status check refuses before the startup intent",
+  "cancel during the first runtime status check refuses before any hook or startup intent",
   async () => {
     const selected = await fixture({ runtimeStatusHangs: true });
     const signal = new AbortController();
@@ -101,15 +101,17 @@ macTest(
       startupTimeoutMs: STARTUP_TIMEOUT_MS,
     });
     // Cancel once the status request is in flight and has published its PID.
-    // The check treats the aborted request as inconclusive; the start must
-    // still not reserve. The stand-in request hangs past the case budget, so
+    // That request is the check after review that starts a stopped runtime
+    // (HACK-3007). It treats the aborted request as inconclusive and starts
+    // nothing; the start ends there, in stage `review`, and must not go on
+    // to a hook or reserve. The stand-in request hangs past the case budget, so
     // this waits on the request's own identity rather than a fixed window, and
     // the cancel cannot land while the stand-in is still recording it.
     await awaitPidFile(selected.statusPid, { budgetMs: CASE_TIMEOUT_MS });
     signal.abort();
     const error = await failure(started, "not-started");
     expect(error).toHaveProperty("canceled", true);
-    expect(error).toHaveProperty("stage", "reservation");
+    expect(error).toHaveProperty("stage", "review");
     const calls = (await Bun.file(selected.calls).text())
       .trim()
       .split("\n")

@@ -50,11 +50,15 @@ native-format project will not start there yet. A native-format project with one
 HTTP route on the project hostname starts on the native engine and answers at
 `https://<project>.<domain>` through native HTTPS; `hack up` reports it ready once
 that address answers, and `hack down` stops it answering. Native HTTPS must be
-configured, and the project must have no lifecycle hooks, `oauth`, alias, `open`
-preference or branch instance. A project that sets `open`, has routes of any other
-shape, or has a route on a machine where native HTTPS is not configured, gets one
-line, and `native_start` in `--json`, naming the setting and the
-`E_NATIVE_PROJECT_UNSUPPORTED` refusal that `hack up` gives. The check still exits 0.
+configured, and the project must have no host processes, host bindings, `oauth`,
+alias, `open` preference or branch instance. Lifecycle hooks work with a route:
+`up.before` runs before anything is published, `up.after` runs once the address
+answers, and the down hooks run as in any other stop. A project that sets `open`,
+has routes of any other shape, or has a route on a machine where native HTTPS is
+not configured, gets one line, and `native_start` in `--json`, naming the setting
+and the `E_NATIVE_PROJECT_UNSUPPORTED` refusal that `hack up` gives. The check
+still exits 0. `hack up` also refuses a route beside host processes or host
+bindings, and says so.
 When `hack up` refuses for one of these reasons it names the reason too. With
 `--json`, `error.detail.unsupported` is the same list as `native_start.unsupported`
 and `error.detail.reasons` has one sentence for each cause; read those, not the

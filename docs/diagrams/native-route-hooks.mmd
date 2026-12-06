@@ -1,0 +1,62 @@
+---
+title: RouteHooks · hooks and a route
+---
+stateDiagram-v2
+  direction TB
+  [*] --> pending
+  pending --> hooked : UpBeforeOk
+  pending --> failed : UpBeforeFail
+  failed --> settled : FailRetire [no owner]
+  hooked --> published : GraphReady [up.before ok]
+  published --> leased : Acquire [route answers]
+  leased --> serving : UpAfter, Announce [held]
+  serving --> stopping : DownBefore
+  serving --> orphaned : FrontLost
+  serving --> ownerLost : OwnerKilled
+  serving --> removed : OwnerStop [no hook]
+  orphaned --> stopping : TakeoverDownBefore [owner]
+  orphaned --> removed : OwnerStop [no hook]
+  orphaned --> interrupted : OwnerKilled
+  ownerLost --> interrupted : FrontExit [ExitOnOwnerLost]
+  ownerLost --> interrupted : FrontLost
+  interrupted --> removed : RecoverRemove [no hook]
+  stopping --> removed : FrontRemove, TakeoverRemove
+  removed --> removed : DownAfter, TakeoverDownAfter
+  removed --> released : FrontRelease, DownRelease
+  released --> settled : FrontRetire, DownRetire
+  settled --> [*]
+
+  note right of failed
+    A failed up.before starts
+    no owner, so no route.
+    INV NoPublishAfterFailedHook
+  end note
+  note left of leased
+    The host answers before
+    up.after and ready.
+    INV NoHookedReadyWithoutLease
+  end note
+  note right of interrupted
+    Owner killed, run still up.
+    Lock interrupted, records
+    kept: hack down selects it.
+    INV NoStrandedRun
+    INV NoDownHookAfterOwnerLoss
+  end note
+  note left of removed
+    Released only when every
+    begun down hook is done.
+    INV NoReleaseBeforeDownAfter
+    INV NoRetireOverRun
+  end note
+
+  classDef live stroke-width:1.6px
+  classDef wait stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  classDef idle stroke-width:1.6px
+  class pending,hooked idle
+  class published,leased,stopping,removed,released wait
+  class serving live
+  class failed,orphaned,ownerLost,interrupted fail
+  class settled ok

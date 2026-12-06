@@ -3459,6 +3459,70 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // One routed native-format run of a project with lifecycle hooks
+    // (HACK-2947): no route after a failed up.before, the lease held before
+    // up.after and released only after down.after, no down hook once the graph
+    // owner was killed, and a frontend that then ends as a crash would, so
+    // `hack down` still selects the run; see
+    // tests/models/tla/native-route-hooks/COVERAGE.md.
+    name: "native-route-hooks",
+    module: "RouteHooks",
+    states: 42,
+    invariant: "NoStrandedRun",
+    fields: ['front = "unwound"', 'graph = "lost"'],
+    additionalControls: [
+      {
+        name: "publish-after-failed-hook",
+        negative: true,
+        invariant: "NoPublishAfterFailedHook",
+        fields: ['upBefore = "failed"', 'graph = "ready"'],
+      },
+      {
+        name: "up-after-without-lease",
+        negative: true,
+        invariant: "NoHookedReadyWithoutLease",
+        fields: ["upAfter = TRUE", 'lease = "none"'],
+      },
+      {
+        name: "release-before-down-after",
+        negative: true,
+        invariant: "NoReleaseBeforeDownAfter",
+        fields: [
+          'lease = "released"',
+          "downBefore = TRUE",
+          "downAfter = FALSE",
+        ],
+      },
+      {
+        name: "down-hook-after-owner-loss",
+        negative: true,
+        invariant: "NoDownHookAfterOwnerLoss",
+        fields: ["ownerLost = TRUE", "downBefore = TRUE"],
+      },
+      {
+        // An ordinary stop settles: both down hooks, then the release.
+        name: "stop-reachable",
+        negative: true,
+        invariant: "NeverStopSettled",
+        fields: ["retired = TRUE", 'via = "frontend"', "downAfter = TRUE"],
+      },
+      {
+        // `hack down` after a lost frontend settles with both down hooks.
+        name: "takeover-reachable",
+        negative: true,
+        invariant: "NeverTakeoverSettled",
+        fields: ["retired = TRUE", 'via = "takeover"', "downAfter = TRUE"],
+      },
+      {
+        // `hack down` after a killed graph owner settles with no down hook.
+        name: "recovery-reachable",
+        negative: true,
+        invariant: "NeverRecoverySettled",
+        fields: ["retired = TRUE", 'via = "recovery"', "downBefore = FALSE"],
+      },
+    ],
+  },
+  {
     // Bridge slots shared by two project runs in one running pool (U13): the
     // early free-slot check is advisory, reservation is all or none and takes
     // only free slots; see tests/models/tla/README.md.

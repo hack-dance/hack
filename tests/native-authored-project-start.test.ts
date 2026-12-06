@@ -1504,3 +1504,193 @@ macTest(
   },
   CASE_TIMEOUT_MS
 );
+
+/** HACK-3008: the `image_pins` of each planning and serving source the stand-in read. */
+async function imageSources(path: string): Promise<unknown[]> {
+  return (await readFile(path, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as unknown);
+}
+
+macTest(
+  "HACK-3008: a start resolves a tag to a content ID before the plan, and the review binds it",
+  async () => {
+    const selected = await fixture({
+      image: "busybox:1.37.0",
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const events: string[] = [];
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      pool: {
+        starting: (created) => events.push(`starting:${created}`),
+        started: () => events.push("started"),
+        notice: (line) => events.push(line),
+      },
+      images: {
+        starting: () => events.push("images"),
+        resolved: () => events.push("resolved"),
+        notice: (line) => events.push(line),
+        env: {},
+      },
+      onReady: () => {
+        events.push("ready");
+        return undefined;
+      },
+    });
+    expect(code).toBe(0);
+    // The start output shows which content ID the tag resolved to.
+    expect(events).toEqual([
+      "starting:false",
+      NATIVE_AUTHORED_POOL_START_NOTICE,
+      "started",
+      "images",
+      "Resolving 1 image reference.",
+      `Image busybox:1.37.0: ready, resolved to sha256:${"3".repeat(64)}`,
+      "resolved",
+      "ready",
+    ]);
+    // The form check needs no VM; the VM holds the images, so it is started
+    // before the pull, and the pull comes before the plan. The VM answered as
+    // running, so nothing asks for its state again.
+    expect((await runtimeRequests(selected.calls)).slice(0, 6)).toEqual([
+      "runtime admit-image --reference",
+      "runtime status --json",
+      "runtime up --json",
+      "runtime ensure-image --reference",
+      "graph native plan",
+      "graph native serve",
+    ]);
+    // The plan and the served graph read the same pins, and the stand-in's
+    // review carries their hash: a start whose own hash differed would have
+    // refused that review.
+    const pins = { "busybox:1.37.0": `sha256:${"3".repeat(64)}` };
+    expect(await imageSources(selected.imageSources)).toEqual([
+      { action: "plan", image_pins: pins },
+      { action: "serve", image_pins: pins },
+    ]);
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
+  "HACK-3008: an image its registry does not have ends the start before the plan, by name, with nothing reserved",
+  async () => {
+    const selected = await fixture({
+      image: "busybox:9.99",
+      imagePull: "not-found",
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const error = await failure(
+      serveNativeAuthoredProject({
+        ...selected,
+        run,
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        pool: { notice: () => undefined },
+        images: { notice: () => undefined, env: {} },
+      }),
+      "not-started"
+    );
+    expect(error).toHaveProperty("stage", "images");
+    expect(error).toHaveProperty("nativeCode", "registry_image_not_found");
+    expect(error).toHaveProperty("canceled", false);
+    expect(error).toHaveProperty("imageUnsupported", false);
+    expect(error).toHaveProperty(
+      "imageReport",
+      "Service web: image busybox:9.99 was not found in its registry; check the name and the tag (registry_image_not_found).\nNo service of this project was started and nothing is retained."
+    );
+    expect(error).toHaveProperty("imageRefusals", [
+      {
+        workloads: ["web"],
+        reference: "busybox:9.99",
+        code: "registry_image_not_found",
+        reason: "was not found in its registry; check the name and the tag",
+      },
+    ]);
+    expect(await runtimeRequests(selected.calls)).toEqual([
+      "runtime admit-image --reference",
+      "runtime status --json",
+      "runtime up --json",
+      "runtime ensure-image --reference",
+    ]);
+    expect(await Bun.file(selected.delivery).exists()).toBe(false);
+    expect(await artifacts(selected.scope)).toEqual([]);
+    const status = await nativeAuthoredProjectPs({
+      runtime: selected.runtime,
+      scope: selected.scope,
+      invoke: () => {
+        throw new Error("No runtime request for an absent attempt.");
+      },
+    });
+    expect(status.status).toBe("not_started");
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
+  "HACK-3008: a reference form the runtime refuses ends the start before the VM is started",
+  async () => {
+    const selected = await fixture({
+      image: "Refused/Name:1",
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const error = await failure(
+      serveNativeAuthoredProject({
+        ...selected,
+        run,
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        pool: { notice: () => undefined },
+        images: { notice: () => undefined, env: {} },
+      }),
+      "not-started"
+    );
+    expect(error).toHaveProperty("stage", "images");
+    expect(error).toHaveProperty("nativeCode", "native_image_reference");
+    expect(error).toHaveProperty("imageUnsupported", true);
+    expect(error).toHaveProperty(
+      "imageReport",
+      expect.stringContaining(
+        "Service web: image Refused/Name:1 is not an image reference the native engine can pull;"
+      )
+    );
+    // Only the form check ran: no VM start, no pull, no plan.
+    expect(await runtimeRequests(selected.calls)).toEqual([
+      "runtime admit-image --reference",
+    ]);
+    expect(await artifacts(selected.scope)).toEqual([]);
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
+  "HACK-3008: a reference this frontend refuses makes no runtime request at all",
+  async () => {
+    const selected = await fixture({
+      image: "busybox:1.37.0!",
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const error = await failure(
+      serveNativeAuthoredProject({
+        ...selected,
+        run,
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        pool: { notice: () => undefined },
+        images: { notice: () => undefined, env: {} },
+      }),
+      "not-started"
+    );
+    expect(error).toHaveProperty("stage", "images");
+    expect(error).toHaveProperty("nativeCode", "native_image_reference");
+    expect(error).toHaveProperty("imageUnsupported", true);
+    expect(await Bun.file(selected.calls).exists()).toBe(false);
+    expect(await artifacts(selected.scope)).toEqual([]);
+  },
+  CASE_TIMEOUT_MS
+);

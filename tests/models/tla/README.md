@@ -2604,6 +2604,31 @@ a `hack down` that settles the lease after an earlier refused one.
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
 
+## Image references of a native-format start
+
+`native-image-resolve/ImageResolve.tla` (HACK-3008) bounds the step a
+native-format `hack up` runs before its plan stage when a service names its
+image by tag or by repository digest. The frontend refuses a `pull_policy` and
+a form it does not take, asks the runtime's pure form check for every
+reference, makes sure the VM runs, resolves each reference to a content ID in
+the order of its text and stops at the first failure. The planner's review is
+bound to the pins, and the serving request refuses other pins.
+
+![Image references state chart](../../../docs/diagrams/native-image-resolve.png)
+[SVG](../../../docs/diagrams/native-image-resolve.svg) ·
+[Source](../../../docs/diagrams/native-image-resolve.mmd)
+
+The positive configuration explores 125 states and checks `TypeOK`,
+`FormsBeforeEffects`, `PullsNeedRunningPool`, `StopsAtFirstFailure`,
+`PlanHasEveryPin`, `RunsWhatWasReviewed` and `RefusedStartsNothing`.
+`negative.cfg` removes the form check before the VM step and must violate
+`FormsBeforeEffects`. `rebound` (173 states) lets the serving pins change and
+keeps the review binding; `unbound` and `keep-pulling` each remove one guard,
+and `reachable` reaches a completed start.
+[native-image-resolve/COVERAGE.md](native-image-resolve/COVERAGE.md) has the
+source mapping, the controls, the regressions and what is not modelled. Nothing
+here ran on a real VM or against a real registry.
+
 ## A routed native-format run with lifecycle hooks
 
 `native-route-hooks/RouteHooks.tla` (HACK-2947) bounds one native-format run

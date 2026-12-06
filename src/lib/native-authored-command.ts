@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { nativeAuthoredExecOptions } from "../backends/native-authored-exec-options.ts";
-import type { NativeAuthoredReceipt } from "../backends/native-authored-graph-protocol.ts";
+import {
+  type NativeAuthoredReceipt,
+  type NativeAuthoredRoute,
+  nativeAuthoredRouteAddress,
+} from "../backends/native-authored-graph-protocol.ts";
 import { nativeAuthoredStopTakeover } from "../backends/native-authored-hook-takeover.ts";
 import type { NativeAuthoredPoolSettings } from "../backends/native-authored-pool-start.ts";
 import { nativeAuthoredProjectExec } from "../backends/native-authored-project-exec.ts";
@@ -44,7 +48,10 @@ import {
   releasePendingRouteLeases,
   serveNativeAuthoredProject,
 } from "../backends/native-authored-project-start.ts";
-import type { NativeAuthoredHttpsSelection } from "../backends/native-authored-route-https.ts";
+import {
+  type NativeAuthoredHttpsSelection,
+  nativeAuthoredReceiptRoute,
+} from "../backends/native-authored-route-https.ts";
 import { NativeAuthoredProjectNotStartedError } from "../backends/native-authored-runtime-binary.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
@@ -100,6 +107,7 @@ import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
 import { nativeStartRefusalDetail } from "./native-authored-start-admission.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
@@ -120,6 +128,7 @@ import {
   nativeDetachedUpPrestart,
   nativeDetachedUpProgress,
   nativeDetachedUpReady,
+  reportNativeImageDownloadWait,
   reportNativeImageNotice,
   reportNativeStartLeaseWait,
   startNativeDetachedUp,
@@ -452,10 +461,20 @@ function canceledStartupNote(
   if (!error.canceled) {
     return;
   }
+  if (error.stage === "images" && error.outcome === "not-started") {
+    return NATIVE_AUTHORED_CANCELED_IMAGES_NOTE;
+  }
   return error.stage === "runtime-start" && error.outcome === "not-started"
     ? nativeAuthoredCanceledRuntimeStartNote()
     : CANCELED_STARTUP_NOTES[error.outcome];
 }
+
+/**
+ * What a start canceled while it was resolving its images says (HACK-3008):
+ * the native VM may have been started for it, and a finished download stays.
+ */
+export const NATIVE_AUTHORED_CANCELED_IMAGES_NOTE =
+  "Native project start was canceled while its images were being resolved; no project service was started and no startup intent was reserved. The native runtime stays as it is, and an image that finished downloading is kept.";
 
 /** What a start canceled while it was starting the native VM says (HACK-3007). */
 export function nativeAuthoredCanceledRuntimeStartNote(): string {
@@ -514,20 +533,27 @@ function startupRefusal(error: unknown): number {
  * When the runtime refused to boot it for disk, memory or host state
  * (HACK-3001) the message is that refusal with its numbers, and `admission`
  * carries the reasons as for a Compose-format start.
+ * For an image reference that was refused or could not be resolved
+ * (HACK-3008) the message names each service, its reference and the cause,
+ * and `images` carries the same as `{ workloads, reference, code, reason }`
+ * entries; a refused reference form is `E_NATIVE_PROJECT_UNSUPPORTED`.
  * Pure.
  */
 export function nativeAuthoredStartRefusal(
   error: NativeAuthoredProjectStartError
 ): HackCliError {
   let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
-  if (error.nativeCode === "native_graph_subset") {
+  if (
+    error.nativeCode === "native_graph_subset" ||
+    error.imageUnsupported === true
+  ) {
     code = "E_NATIVE_PROJECT_UNSUPPORTED";
   } else if (error.environmentName) {
     code = error.environmentName.code;
   }
   return new HackCliError({
     code,
-    message: error.runtimeStart ?? error.message,
+    message: error.runtimeStart ?? error.imageReport ?? error.message,
     detail: {
       outcome: error.outcome,
       canceled: error.canceled,
@@ -537,6 +563,7 @@ export function nativeAuthoredStartRefusal(
       ...nativeStartRefusalDetail(error.subsetRefusals),
       ...(error.routeUnanswered ? { route: error.routeUnanswered } : {}),
       ...(error.admission ? { admission: error.admission } : {}),
+      ...nativeAuthoredImageRefusalDetail(error.imageRefusals),
     },
   });
 }
@@ -738,7 +765,7 @@ async function showStatus(options: {
       hintWhenEmpty: result.status === "not_started",
       rows: result.items.map((item) => ({
         ...item,
-        address: null,
+        address: item.address ?? null,
         state: psServiceState(item),
       })),
     });
@@ -956,6 +983,8 @@ type Seams = {
   /** Starts the stopped pool once that check found a recoverable run. */
   readonly startPool?: typeof startNativeRuntimeForAuthoredRecovery;
   readonly observe?: typeof nativeAuthoredProjectPs;
+  /** The machine's native HTTPS selection as `ps` reads it (HACK-3013). */
+  readonly httpsSelection?: typeof authoredHttpsSelection;
   /** Read-only lost-frontend probe of `ps` (HACK-2780). */
   readonly frontendLost?: typeof nativeAuthoredFrontendLost;
   readonly logs?: typeof nativeAuthoredProjectLogs;
@@ -986,11 +1015,32 @@ type LifecycleInput = RunnerInput & {
   readonly forceSignal: AbortSignal;
 };
 
+/**
+ * The HTTPS port `ps` writes a published route with (HACK-3013): the machine's
+ * selection, read as a start reads it. A selection that cannot be read gives
+ * no port, so `ps` still reports the services and shows no address.
+ */
+async function statusHttpsPort(
+  input: LifecycleInput
+): Promise<number | undefined> {
+  try {
+    return (
+      await (input.seams.httpsSelection ?? authoredHttpsSelection)(
+        input,
+        await authoredProjectName(input)
+      )
+    )?.httpsPort;
+  } catch {
+    return;
+  }
+}
+
 async function runStatus(input: LifecycleInput): Promise<number> {
   const observed = await (input.seams.observe ?? nativeAuthoredProjectPs)({
     runtime: input.runtime,
     scope: input.scope,
     signal: input.signal,
+    httpsPort: await statusHttpsPort(input),
   });
   if (input.signal.aborted) {
     return 130;
@@ -1359,16 +1409,29 @@ function envFingerprintSession(
   });
 }
 
-/** Value-free detached identity uses the admitted name, as runtime metadata does. */
+/**
+ * Value-free detached identity uses the admitted name, as runtime metadata
+ * does. `address` is the published route of a routed run, which the launcher
+ * prints in its closing line as it does for a Compose-format project.
+ */
 export function nativeAuthoredUpReadyData(opts: {
   readonly projectName: string;
   readonly branch: string | null;
   readonly readiness: NativeAuthoredReceipt["readiness"];
+  /** The route the ready run published, from its receipt. */
+  readonly route?: NativeAuthoredRoute;
+  /** The HTTPS port native routes are served on, when the machine has one. */
+  readonly httpsPort?: number | null;
 }) {
+  const address = nativeAuthoredRouteAddress({
+    route: opts.route,
+    httpsPort: opts.httpsPort,
+  });
   return {
     project: opts.projectName,
     branch: opts.branch,
     composeProject: runtimeHostMetadataComposeProject(opts),
+    ...(address === undefined ? {} : { address }),
     started: Object.keys(opts.readiness).filter(
       (name) => opts.readiness[name] !== "completed"
     ),
@@ -1511,6 +1574,18 @@ function startupSelection(
       notice: writeStartNotice,
       onLeaseWait: reportNativeStartLeaseWait,
     },
+    // HACK-3008: image references are resolved before the plan. Downloads
+    // have their own bound, so a detached owner reports the phase to its
+    // launcher as a Compose-format start does, and each resolved reference
+    // as a notice with the content ID it resolved to.
+    images: {
+      starting: () => nativeDetachedUpProgress("images"),
+      resolved: () => nativeDetachedUpProgress("services"),
+      notice: writeStartNotice,
+      onWait: reportNativeImageDownloadWait,
+      env: input.env,
+      tagMode: input.options.imageTagMode,
+    },
     // HACK-2962: a graph owner killed under a ready run ends this command as
     // a crash would, so `hack down` can recover the run.
     exitOnOwnerLost: exitNativeAuthoredOwnerLost,
@@ -1538,6 +1613,8 @@ function startupSelection(
           projectName: identity.projectName,
           branch: input.scope.branch,
           readiness: receipt.readiness,
+          route: nativeAuthoredReceiptRoute(receipt),
+          httpsPort: https?.httpsPort,
         })
       );
       logger.info({ message: "Project is ready. Press Ctrl-C to stop." });

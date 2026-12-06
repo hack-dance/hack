@@ -9,6 +9,10 @@ import {
   type NativeInitConfigInput,
   renderNativeProjectConfigJson,
 } from "../src/init/native-config.ts";
+import {
+  NativeComposeRoutingError,
+  planNativeComposeRouting,
+} from "../src/lib/native-compose-routing.ts";
 import { resolveNativeConfig } from "../src/lib/native-config-compiler.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
@@ -106,10 +110,13 @@ function rendered(input: NativeInitConfigInput): Record<string, unknown> {
 
 /** Compile a rendered file; a refusal fails with the compiler diagnostics. */
 async function compiled(input: NativeInitConfigInput) {
+  const text = renderNativeProjectConfigJson(input);
   const result = await resolveNativeConfig({
-    input: new TextEncoder().encode(renderNativeProjectConfigJson(input)),
+    input: new TextEncoder().encode(text),
     binary,
-    requireRoutingPlanning: true,
+    // As `hack config validate` does: routing is planned only for a file
+    // that has routes.
+    requireRoutingPlanning: Object.hasOwn(JSON.parse(text), "routes"),
   });
   if (!result.ok) {
     throw new Error(
@@ -244,17 +251,46 @@ test(
 );
 
 test(
-  "a project with no routed service has no routes and still compiles",
+  "a project with no routed service has no routes and no open preference, and the Compose backend plans no routing for it",
   async () => {
     const input: NativeInitConfigInput = {
       ...WORKSPACE,
       services: WORKSPACE.services.filter((draft) => draft.role === "internal"),
     };
 
-    expect(Object.hasOwn(rendered(input), "routes")).toBe(false);
+    const config = rendered(input);
+    expect(Object.hasOwn(config, "routes")).toBe(false);
+    expect(Object.hasOwn(config, "open")).toBe(false);
     const result = await compiled(input);
     expect(result.declared_workloads).toEqual({ worker: "service" });
     expect(routeOrigins(result)).toEqual({});
+    expect(
+      planNativeComposeRouting({
+        plan: result.plan,
+        resolution: result.routing_resolution,
+        declared: result.declared_workloads,
+      })
+    ).toBeNull();
+
+    // Why `open` is left out: with it and no route, the Compose backend
+    // plans routing, finds no origin and refuses `hack up`.
+    const withOpen = await resolveNativeConfig({
+      input: new TextEncoder().encode(
+        JSON.stringify({ ...config, open: { prefer: "auto" } })
+      ),
+      binary,
+      requireRoutingPlanning: true,
+    });
+    if (!withOpen.ok) {
+      throw new Error("the compiler refused the control file");
+    }
+    expect(() =>
+      planNativeComposeRouting({
+        plan: withOpen.plan,
+        resolution: withOpen.routing_resolution,
+        declared: withOpen.declared_workloads,
+      })
+    ).toThrow(NativeComposeRoutingError);
   },
   COMPILER_TEST_TIMEOUT_MS
 );

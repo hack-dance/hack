@@ -2251,14 +2251,16 @@ fn verify_native_images(
         .values()
         .filter(|resource| resource.kind == Kind::Container)
     {
-        let image = engine.request(
-            Method::GET,
-            &format!(
-                "/v1.53/images/{}/json",
-                resource.image.as_deref().ok_or_else(refused)?
-            ),
-            None,
-        )?;
+        let image = engine
+            .request(
+                Method::GET,
+                &format!(
+                    "/v1.53/images/{}/json",
+                    resource.image.as_deref().ok_or_else(refused)?
+                ),
+                None,
+            )
+            .map_err(|failure| crate::provider::graph::image_not_loaded(&resource.key, failure))?;
         let config = configs.get_mut(&resource.key).ok_or_else(refused)?;
         if image["Id"].as_str() != resource.image.as_deref()
             || !crate::provider::graph::admitted_architecture(engine, resource, &image)

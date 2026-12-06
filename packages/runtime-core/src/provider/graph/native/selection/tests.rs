@@ -823,3 +823,138 @@ fn identical_rewrite_of_authored_and_local_files_keeps_the_live_read_pin() {
     fixture.write_project(value);
     selection_refused(pin.verify(&fixture.candidate));
 }
+
+/// A version 2 source envelope for the fixture; `pins` is its `image_pins`
+/// field, left out when null.
+fn pinned_source(fixture: &Fixture, workloads: &Value, pins: Value) -> PathBuf {
+    let path = fixture.root.join("source.json");
+    let mut source = json!({"version":2,"kind":"native-graph-source","project":fixture.project,"branch":"feature-one","run":"b".repeat(32),"profiles":[],"overlay":"inherit","env_metadata":{"metadata_version":1,"overlay":null,"overlay_exists":false,"workloads":workloads,"inactive_scopes":[]}});
+    if !pins.is_null() {
+        source["image_pins"] = pins;
+    }
+    fs::write(&path, source.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn pinned_tag_and_repository_digest_references_run_the_callers_content_ids() {
+    let fixture = Fixture::new();
+    let digest = format!("docker.io/library/busybox@sha256:{}", "e".repeat(64));
+    let authored_id = format!("sha256:{}", "a".repeat(64));
+    let tag_id = format!("sha256:{}", "1".repeat(64));
+    let digest_id = format!("sha256:{}", "2".repeat(64));
+    let mut value = basic();
+    value["services"]["web"]["image"] = json!("busybox:1.37.0");
+    value["services"]["db"] = json!({"image":digest,"command":{"exec":["/bin/true"]}});
+    value["services"]["cache"] = json!({"image":authored_id,"command":{"exec":["/bin/true"]}});
+    fixture.write_project(value);
+    let workloads = json!({"web":{},"db":{},"cache":{}});
+    let deadline = fixture.options().deadline;
+    let select_with = |pins: Value| {
+        Source::read(&pinned_source(&fixture, &workloads, pins))
+            .and_then(|source| source.select(&fixture.candidate, deadline))
+    };
+    // Without pins the two references refuse as they did before.
+    assert_eq!(
+        select_with(Value::Null).err().unwrap().code,
+        "native_graph_admission"
+    );
+    // One of two references pinned: the other still refuses.
+    assert_eq!(
+        select_with(json!({"busybox:1.37.0": tag_id}))
+            .err()
+            .unwrap()
+            .code,
+        "native_graph_admission"
+    );
+    let pins = native::ImagePins::from([
+        ("busybox:1.37.0".to_owned(), tag_id.clone()),
+        (digest.clone(), digest_id.clone()),
+    ]);
+    let selected = select_with(serde_json::to_value(&pins).unwrap()).unwrap();
+    let review = serde_json::to_value(selected.review()).unwrap();
+    let review_id = selected.review().review_id().to_owned();
+    // The review names the hash of exactly these pins.
+    let mut hash = Sha256::new();
+    hash.update(b"hack.native-image-pins/v1\0");
+    hash.update(serde_json::to_vec(&pins).unwrap());
+    assert_eq!(
+        review["provenance"]["input"]["image_pins_hash"],
+        json!(format!("{:x}", crate::Hex(hash.finalize())))
+    );
+    // A fixed vector: a frontend that computes the hash from the same pins
+    // checks this literal too, so the two cannot drift apart silently.
+    assert_eq!(
+        review["provenance"]["input"]["image_pins_hash"],
+        json!("fcb7fa9ee94d5d534c4d9ddda311b1f693594f0c42197c49a5ffef58196a2c39")
+    );
+    // The fresh preparation runs the same content IDs under the same review.
+    let prepared = selected
+        .prepare(&fixture.candidate, &native::ManagedValues::new())
+        .unwrap();
+    assert_eq!(prepared.input().review().review_id(), review_id);
+    let configured = super::super::configuration(prepared.input(), &"c".repeat(32)).unwrap();
+    assert_eq!(configured.containers()["web"]["Image"], json!(tag_id));
+    assert_eq!(configured.containers()["db"]["Image"], json!(digest_id));
+    assert_eq!(
+        configured.containers()["cache"]["Image"],
+        json!(authored_id)
+    );
+    // Another content ID for the same reference is another review, so an
+    // owner told this review cannot run that image.
+    let moved = select_with(json!({
+        "busybox:1.37.0": format!("sha256:{}", "3".repeat(64)),
+        digest.as_str(): digest_id,
+    }))
+    .unwrap();
+    assert_ne!(moved.review().review_id(), review_id);
+    assert!(!fixture.candidate.state_root.exists());
+}
+
+#[test]
+fn image_pins_are_closed_and_an_empty_map_changes_nothing() {
+    let fixture = Fixture::new();
+    let workloads = json!({"web":{}});
+    let deadline = fixture.options().deadline;
+    let id = format!("sha256:{}", "1".repeat(64));
+    let select_with = |pins: Value| {
+        Source::read(&pinned_source(&fixture, &workloads, pins))
+            .and_then(|source| source.select(&fixture.candidate, deadline))
+    };
+    // No field and an empty map give the review a source had before pins
+    // existed, byte for byte.
+    let plain = serde_json::to_string(select_with(Value::Null).unwrap().review()).unwrap();
+    let empty = serde_json::to_string(select_with(json!({})).unwrap().review()).unwrap();
+    let direct = serde_json::to_string(
+        select(&fixture.candidate, fixture.options())
+            .unwrap()
+            .review(),
+    )
+    .unwrap();
+    assert_eq!(plain, empty);
+    assert_eq!(plain, direct);
+    assert!(!plain.contains("image_pins_hash"));
+    // A pin that names the image of no selected workload refuses with its own
+    // code and without the reference.
+    let error = select_with(json!({"busybox:1.37.0": id})).err().unwrap();
+    assert_eq!(error.code, "native_image_pins");
+    assert!(!serde_json::to_string(&error).unwrap().contains("busybox"));
+    // The shape is closed: a content ID is never pinned again, an ID is
+    // exactly `sha256:` and 64 lowercase hex digits, and a reference is
+    // bounded plain reference text.
+    for pins in [
+        json!({format!("sha256:{}", "a".repeat(64)): id}),
+        json!({"sha256:short": id}),
+        json!({"busybox:1.37.0": "busybox:1.36"}),
+        json!({"busybox:1.37.0": format!("sha256:{}", "A".repeat(64))}),
+        json!({"busybox:1.37.0": format!("sha256:{}", "1".repeat(63))}),
+        json!({"busybox 1.37.0": id}),
+        json!({"": id}),
+        json!({"b".repeat(513): id}),
+        json!({"busybox:1.37.0": 7}),
+        json!(["busybox:1.37.0"]),
+    ] {
+        selection_refused(Source::read(&pinned_source(&fixture, &workloads, pins)));
+    }
+    assert!(!fixture.candidate.state_root.exists());
+}

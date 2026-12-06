@@ -1163,9 +1163,12 @@ impl<'a> Fetch<'a> {
             Some(
                 registry_credentials::lookup(self.policy, &self.registry.domain)?.ok_or_else(
                     || {
+                        // The registry answered 401 and there is nothing to answer it
+                        // with: the same cause as a refusal of configured credentials.
                         error(
                             "The registry requires credentials; none are configured for it in the Docker configuration.",
                         )
+                        .with_cause_code("registry_http_401".into())
                     },
                 )?,
             )
@@ -1177,7 +1180,10 @@ impl<'a> Fetch<'a> {
             let basic = credential
                 .as_ref()
                 .and_then(Credential::basic_header)
-                .ok_or_else(|| error("The registry requires username and password credentials."))?;
+                .ok_or_else(|| {
+                    error("The registry requires username and password credentials.")
+                        .with_cause_code("registry_http_401".into())
+                })?;
             self.authorization = Some(basic);
             return Ok(());
         }

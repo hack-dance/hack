@@ -436,6 +436,18 @@ optional `profiles`, and compiler-owned `env_metadata`. Its `overlay` is `"inher
 (also the omission default), `"base"`, or `{"named":"NAME"}`; null refuses. The source
 and authored files are rechecked before private preparation and effects. It returns
 a native `review_id`; Compose plan IDs and normalized-input fields are not accepted.
+The envelope may carry `image_pins` (HACK-3008): a map from an authored image
+reference, a tag or a `repository@sha256:` digest, to the `sha256:` content ID the
+caller found or pulled for it. The runtime pulls nothing for a native source. A pinned
+workload runs the content ID. Every entry must name the authored image of a selected
+workload (`native_image_pins` otherwise), a content ID is never pinned again, and a
+reference that no entry resolves still refuses with `native_graph_admission`. The
+review then carries `image_pins_hash`, the hash of the map, so `run|serve
+--expect-review` refuses any other pins for the same authored files. Without the
+field, or with an empty map, the review is byte for byte what it was. The CLI sets
+the field for a native-format project: it resolves each tag and repository digest with
+`runtime ensure-image` before its plan stage
+([image references](../../docs/reference/native-authored-commands.md#image-references)).
 Optional `run|serve --environment-stdin` receives a bounded private pipe envelope with
 `version: 2`, `kind: "native-graph-environment"`, `review`, `run`,
 `lifetime_seconds` (1..300), and selected source-keyed `services`. Public selection

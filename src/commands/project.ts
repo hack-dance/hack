@@ -243,6 +243,7 @@ import {
 } from "../constants.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
 import {
+  INIT_DEFAULT_SERVICE_IMAGE,
   type InitComposeBackend,
   renderCompose,
   TODO_IMAGE_SENTINEL,
@@ -7052,7 +7053,7 @@ function buildServicesFromDrafts(opts: {
     return {
       name: d.name,
       role: d.role,
-      image: d.image ?? "imbios/bun-node:latest",
+      image: d.image ?? INIT_DEFAULT_SERVICE_IMAGE,
       workingDir: d.workingDir,
       command: d.command,
       env,
@@ -8833,6 +8834,7 @@ async function handleUpUnlocked({
     json: args.options.json,
     detach: args.options.detach,
     services: args.positionals.services,
+    imageTagMode: nativeImageTagMode(args.options),
     unsupportedOptions: Boolean(args.options.target || args.options.progress),
   });
   if (authored !== null) {

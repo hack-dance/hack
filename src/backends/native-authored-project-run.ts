@@ -10,6 +10,10 @@ import {
 import { join } from "node:path";
 import { isRecord } from "../lib/guards.ts";
 import {
+  type NativeAuthoredImagePins,
+  validNativeAuthoredImagePins,
+} from "../lib/native-authored-image-references.ts";
+import {
   createNativeComposePrivateMutationLock,
   type HeldDirectory,
   hasCode,
@@ -153,6 +157,12 @@ type SourceOptions = {
   readonly publishRoute?: boolean;
   /** The machine's routing domain the frontend's own compile received. */
   readonly globalDomain?: string;
+  /**
+   * The content ID each authored image reference resolved to (HACK-3008).
+   * The runtime runs these IDs for the workloads that name the references and
+   * binds the map into its review. Absent when every image is a content ID.
+   */
+  readonly imagePins?: NativeAuthoredImagePins;
 };
 export type NativeAuthoredProjectAdmission = {
   readonly assertHeld: () => Promise<void>;
@@ -430,8 +440,10 @@ function validGlobalDomain(value: unknown): value is string | undefined {
  */
 function sourceKeys(value: Record<string, unknown>): boolean {
   const hook = value.version === 3 || value.version === 5;
-  const optional =
-    value.version === 5 ? [] : ["global_domain", "publish_route"];
+  const optional = [
+    "image_pins",
+    ...(value.version === 5 ? [] : ["global_domain", "publish_route"]),
+  ];
   const expected = [
     "branch",
     "env_metadata",
@@ -447,7 +459,9 @@ function sourceKeys(value: Record<string, unknown>): boolean {
   return (
     keys(value, expected.sort().join(",")) &&
     (value.publish_route === undefined || value.publish_route === true) &&
-    validGlobalDomain(value.global_domain)
+    validGlobalDomain(value.global_domain) &&
+    (value.image_pins === undefined ||
+      validNativeAuthoredImagePins(value.image_pins))
   );
 }
 function sourceText(store: Store, input: SourceOptions) {
@@ -475,7 +489,11 @@ function sourceText(store: Store, input: SourceOptions) {
         validHookPin(input.hookPermit) &&
         nativeHookPermitIssued(input.hookPermit)
       )) ||
-    !validGlobalDomain(input.globalDomain)
+    !validGlobalDomain(input.globalDomain) ||
+    !(
+      input.imagePins === undefined ||
+      validNativeAuthoredImagePins(input.imagePins)
+    )
   ) {
     return refused();
   }
@@ -507,6 +525,7 @@ function sourceText(store: Store, input: SourceOptions) {
     ...(input.globalDomain === undefined
       ? {}
       : { global_domain: input.globalDomain }),
+    ...(input.imagePins === undefined ? {} : { image_pins: input.imagePins }),
   });
   if (Buffer.byteLength(text) > SOURCE_LIMIT) {
     return refused();

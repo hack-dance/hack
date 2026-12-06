@@ -106,6 +106,11 @@ struct SourceInput {
     /// same sources as `publish_route`.
     #[serde(default)]
     global_domain: Option<String>,
+    /// Authored image references the frontend resolved, each to the content
+    /// ID it found or pulled (HACK-3008). Accepted on every source version;
+    /// absent or empty, selection is exactly what it was without the field.
+    #[serde(default)]
+    image_pins: native::ImagePins,
 }
 /// Tagged public native-source selection, with no Compose or private-value fields.
 pub struct Source {
@@ -145,6 +150,7 @@ impl Source {
                 .global_domain
                 .as_ref()
                 .is_some_and(|domain| domain.is_empty() || domain.len() > 253)
+            || !native::valid_image_pins(&input.image_pins)
             || !matches!(input.kind, SourceKind::NativeGraphSource)
             || !super::hex(&input.run, 32)
         {
@@ -188,6 +194,7 @@ impl Source {
                 global_domain: self.input.global_domain.as_deref(),
             },
             self.hooks,
+            &self.input.image_pins,
         )?;
         selected.source = Some((self.path, self.snapshot));
         selected.assert_fresh(candidate)?;
@@ -391,6 +398,11 @@ pub struct Selected {
     request: Vec<u8>,
     profiles: Vec<String>,
     review: native_input::Review,
+    /// The review of the authored files before any image pin: what a fresh
+    /// compile at preparation must reproduce. Equal to `review` without pins.
+    authored_review: native_input::Review,
+    /// The caller's image pins, applied again to the freshly prepared inputs.
+    image_pins: native::ImagePins,
     deadline: Deadline,
 }
 /// Value-free authored input fence retained by the live owner for read-only control.
@@ -512,8 +524,8 @@ impl Selected {
                 profiles: &self.profiles,
                 managed_values: values,
             },
-            scope: self.review.scope(),
-            expected_review: &self.review,
+            scope: self.authored_review.scope(),
+            expected_review: &self.authored_review,
             deadline: self.remaining()?,
         };
         let prepared = if let Some(hooks) = &self.hooks {
@@ -531,6 +543,9 @@ impl Selected {
         } else {
             native_input::prepare(options)?
         };
+        // HACK-3008: the fresh inputs run the same content IDs the review was
+        // made with, or preparation is stale.
+        let prepared = prepared.pin_images(&self.image_pins, &self.review)?;
         self.assert_fresh(candidate)?;
         Ok(Prepared {
             selected: self,
@@ -571,12 +586,13 @@ impl Prepared {
 }
 
 pub fn select(candidate: &Candidate, options: Options<'_>) -> Result<Selected, CandidateError> {
-    select_frontend(candidate, options, None)
+    select_frontend(candidate, options, None, &native::ImagePins::new())
 }
 fn select_frontend(
     candidate: &Candidate,
     options: Options<'_>,
     hooks: Option<hooks::Permit>,
+    image_pins: &native::ImagePins,
 ) -> Result<Selected, CandidateError> {
     let deadline = Deadline::from_instant(options.deadline)?;
     if !super::hex(options.run, 32)
@@ -623,7 +639,7 @@ fn select_frontend(
         },
     )
     .map_err(|_| refused())?;
-    let inputs = if let Some(hooks) = &hooks {
+    let mut inputs = if let Some(hooks) = &hooks {
         hooks.verify()?;
         if options.publish_route {
             // HACK-2947: a hook owner publishes the route like the plain graph
@@ -649,9 +665,19 @@ fn select_frontend(
     if matches!(git, GitMarker::Linked(_)) && inputs.local_resolution.inherit_local {
         return Err(refused());
     }
+    let scope = native_input::Scope {
+        namespace: &workspace.namespace,
+        run: options.run,
+    };
+    let authored_review = native_input::Review::new(scope, inputs.review_identity())?;
+    // HACK-3008: a caller that resolved a tag or a `repository@sha256:` digest
+    // hands over the content ID it found or pulled; that ID runs, and the
+    // review binds it.
+    inputs.pin_images(image_pins)?;
     // The consumer runs only immutable `sha256:` content IDs. A tag or a
-    // `repository@sha256:` digest is not one, so plan/frontend-plan refuse it with
-    // the lowering's own closed code, before startup reserves any intent or source.
+    // `repository@sha256:` digest that no pin resolved is not one, so
+    // plan/frontend-plan refuse it with the lowering's own closed code, before
+    // startup reserves any intent or source.
     if inputs
         .workloads
         .values()
@@ -659,13 +685,11 @@ fn select_frontend(
     {
         return Err(super::refused());
     }
-    let review = native_input::Review::new(
-        native_input::Scope {
-            namespace: &workspace.namespace,
-            run: options.run,
-        },
-        inputs.review_identity(),
-    )?;
+    let review = if image_pins.is_empty() {
+        authored_review.clone()
+    } else {
+        native_input::Review::new(scope, inputs.review_identity())?
+    };
     let selected = Selected {
         project_source: super::source::Selection::new(root, &inputs)?,
         publish_route: options.publish_route,
@@ -683,6 +707,8 @@ fn select_frontend(
         request: writer.0,
         profiles: options.profiles.to_owned(),
         review,
+        authored_review,
+        image_pins: image_pins.clone(),
         deadline,
     };
     selected.assert_fresh(candidate)?;

@@ -23,7 +23,8 @@ type ModelContract = {
       | "RetainedGuard"
       | "ExecStopWait"
       | "CommandAccept"
-      | "ServingExit";
+      | "ServingExit"
+      | "ProofShape";
     readonly negative: boolean;
     readonly states?: number;
     readonly invariant?: string;
@@ -3406,11 +3407,12 @@ const contracts: readonly ModelContract[] = [
   {
     // The frontend of one routed native-format run and its shared HTTPS lease
     // (HACK-2908): recorded before the request, held before ready, released
-    // only after removal, records retired only after the release; see
-    // tests/models/tla/README.md.
+    // only after removal, records retired only after the release or a refused
+    // one that keeps the record, which `hack down` then releases (HACK-2959);
+    // see tests/models/tla/native-route-lease/COVERAGE.md.
     name: "native-route-lease",
     module: "RouteLease",
-    states: 34,
+    states: 106,
     invariant: "NoStrandedLease",
     fields: ['front = "dead"', "record = FALSE"],
     additionalControls: [
@@ -3437,6 +3439,23 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverSettled",
         fields: ["retired = TRUE", 'lease = "released"', "record = FALSE"],
+      },
+      {
+        // A refused `hack down` that dropped the record strands the lease.
+        name: "refused-down-drops-record",
+        negative: true,
+        invariant: "NoStrandedLease",
+        fields: ["retired = TRUE", "record = FALSE", "downRefused = 1"],
+      },
+      {
+        // The retry is reached: a refused `hack down`, then one that settles.
+        name: "down-retry-reachable",
+        negative: true,
+        invariant: "NeverDownRetry",
+        fields: ['via = "down"', "record = FALSE", "downRefused = 1"],
+        alternativeWitnesses: [
+          ['via = "down"', "record = FALSE", "downRefused = 2"],
+        ],
       },
     ],
   },
@@ -5178,6 +5197,210 @@ const contracts: readonly ModelContract[] = [
           'tgt = [v1 |-> "full", v2 |-> "full"]',
           "verified = [v1 |-> TRUE, v2 |-> TRUE]",
         ],
+      },
+    ],
+  },
+  {
+    // HACK-2986: the order of reads and effects in a routed adoption. A read
+    // in NoEngine keeps its file checks and takes no engine read; an entry
+    // read in NoEngine enters a routing proof with the observation already
+    // held. Each control drops the engine part of the read that stays and
+    // lets the foreign actor change the engine in the gap named by
+    // `foreignAt`. `baseline` is the order before the change. `ProofShape`
+    // opens one routing proof for candidates T3a and T3b. `stranded-claim`
+    // is a known gap, the same before and after. Witnesses are the violating
+    // states.
+    name: "adoption-routing-reads",
+    module: "RoutingReads",
+    states: 6253,
+    invariant: "NoUnprovenEffect",
+    fields: ['bad = {"engine"}', 'foreignAt = "R2"'],
+    additionalControls: [
+      {
+        name: "baseline",
+        negative: false,
+        states: 6224,
+      },
+      {
+        name: "u0",
+        negative: true,
+        fields: ['bad = {"begin"}', 'foreignAt = "L"'],
+      },
+      {
+        name: "u0-lease",
+        negative: true,
+        fields: ['bad = {"use"}', 'foreignAt = "L"'],
+      },
+      {
+        name: "s2",
+        negative: true,
+        fields: ['bad = {"complete"}', 'foreignAt = "R4"'],
+      },
+      {
+        name: "s3",
+        negative: true,
+        fields: ['bad = {"commit"}', 'foreignAt = "R6"'],
+      },
+      {
+        name: "p1-generate",
+        negative: true,
+        fields: ['bad = {"generate"}', 'foreignAt = "B2"'],
+      },
+      {
+        name: "p1-claim",
+        negative: true,
+        invariant: "NoStrandedClaim",
+        fields: [
+          'status = "refused"',
+          'claims = "held"',
+          'phase = "none"',
+          'foreignAt = "B5"',
+        ],
+      },
+      {
+        name: "p1-prepared",
+        negative: true,
+        fields: ['bad = {"prepared"}', 'foreignAt = "B5"'],
+      },
+      {
+        name: "q1",
+        negative: true,
+        fields: ['bad = {"swap"}', 'foreignAt = "Q1"'],
+      },
+      {
+        name: "x2",
+        negative: true,
+        fields: ['bad = {"releasing"}', 'foreignAt = "K3"'],
+      },
+      {
+        name: "x1-candidate",
+        negative: true,
+        fields: ['bad = {"restore"}', 'foreignAt = "K1"'],
+      },
+      {
+        name: "no-window",
+        negative: true,
+        fields: ['bad = {"complete"}', 'proxy = "serving"', 'engine = "ok"'],
+      },
+      {
+        name: "carry-across-effect",
+        negative: true,
+        invariant: "ReuseRule",
+        fields: ['misuse = "R4"'],
+      },
+      {
+        name: "carry-across-unlock",
+        negative: true,
+        invariant: "ReuseRule",
+        fields: ['misuse = "Q1"'],
+      },
+      {
+        name: "keep-staged",
+        negative: true,
+        invariant: "NothingStagedAfterRefusal",
+        fields: ['status = "refused"', "staged = TRUE", 'foreignAt = "R6"'],
+      },
+      {
+        name: "release-before-handoff",
+        negative: true,
+        invariant: "HandoffOrder",
+        fields: ['claims = "released"', 'handoff = "held"'],
+      },
+      {
+        name: "claim-rolled-back",
+        negative: false,
+        states: 589,
+      },
+      {
+        name: "stranded-claim",
+        negative: true,
+        invariant: "NoStrandedClaim",
+        fields: [
+          'status = "refused"',
+          'claims = "held"',
+          'phase = "none"',
+          'foreignAt = "B7"',
+        ],
+      },
+      {
+        name: "done-up",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "up"', 'status = "done"'],
+      },
+      {
+        name: "done-down",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "down"', 'status = "done"'],
+      },
+      {
+        name: "done-adopt",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "adopt"', 'status = "done"'],
+      },
+      {
+        name: "done-rollback",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "rollback"', 'status = "done"'],
+      },
+      {
+        name: "shape-read",
+        module: "ProofShape",
+        negative: false,
+        states: 53,
+      },
+      {
+        name: "shape-window",
+        module: "ProofShape",
+        negative: false,
+        states: 95,
+      },
+      {
+        name: "t3a",
+        module: "ProofShape",
+        negative: true,
+        invariant: "AcceptedSitesOwn",
+        fields: [
+          'verdict = "accepted"',
+          'sites = "foreign"',
+          'answered = "own"',
+        ],
+      },
+      {
+        name: "t3a-probe",
+        module: "ProofShape",
+        negative: false,
+        states: 44,
+      },
+      {
+        name: "t3b",
+        module: "ProofShape",
+        negative: false,
+        states: 86,
+      },
+      {
+        name: "t3b-transient",
+        module: "ProofShape",
+        negative: true,
+        invariant: "NoBlindRouteRead",
+        fields: ['verdict = "accepted"', "blind = TRUE"],
+      },
+      {
+        name: "window-transient",
+        module: "ProofShape",
+        negative: true,
+        invariant: "NoBlindRouteRead",
+        fields: ['verdict = "accepted"', "blind = TRUE"],
+      },
+      {
+        name: "shape-accepts",
+        module: "ProofShape",
+        negative: true,
+        invariant: "NeverAccepted",
+        fields: ['verdict = "accepted"', 'sites = "own"'],
       },
     ],
   },

@@ -9,10 +9,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { DEFAULT_COMPOSE_STARTUP_TIMEOUT_MS } from "../../src/lib/compose-startup-budget.ts";
 import { isRecord } from "../../src/lib/guards.ts";
 import { openLegacyComposeAdoptedGenerationStore } from "../../src/lib/native-compose-adoption-generation.ts";
+import { legacyAdoptionInternalOverridePath } from "../../src/lib/native-compose-adoption-projection.ts";
 import { parseLegacyComposeAdoptionReceipt } from "../../src/lib/native-compose-adoption-receipt.ts";
 import { runLegacyComposeRetainedRoutingOperation } from "../../src/lib/native-compose-adoption-routing-execution.ts";
 import * as engine from "../../src/lib/native-compose-engine-identity.ts";
@@ -22,6 +23,7 @@ import type { NativeRoutingResolution } from "../../src/lib/native-routing-plan-
 import * as shell from "../../src/lib/shell.ts";
 import { restoreEnv } from "./env.ts";
 import { optionalFixtureNode } from "./optional-fixture-node.ts";
+import { mkdirOwnedFixture, writeOwnedFixture } from "./owned-fixture.ts";
 import { installStaticFixtureNode } from "./static-fixture-node.ts";
 
 let fixtureNode: Promise<string | null> | undefined;
@@ -266,9 +268,15 @@ exec "\${0%/*}/compiler-implementation" "$@"
     proxyAccess: true,
     volumeBirth: CREATED,
     webBirth: CREATED,
+    /** The shared proxy's and ingress network's identity facts. */
+    proxyBirth: CREATED,
+    ingressBirth: CREATED,
+    proxyIp: "172.28.0.2",
     engine: "synthetic-retained-routing",
     sqlRow: ROUTING_CANARY,
   };
+  /** The Compose files both containers record, in Compose's label form. */
+  let configFiles = join(root, ".hack/docker-compose.yml");
   const commands: string[][] = [],
     effects: string[][] = [];
   const hooks: {
@@ -411,9 +419,15 @@ exec "\${0%/*}/compiler-implementation" "$@"
       }
     } else if (kind === "network" && action === "inspect") {
       if (id === "hack-dev") {
-        result = json({ id: ROUTING_IDS.ingress, name: "hack-dev" });
+        result = json({
+          id: ROUTING_IDS.ingress,
+          name: "hack-dev",
+          ...(format.includes('"created"')
+            ? { created: model.ingressBirth }
+            : {}),
+        });
       } else if (id === ROUTING_IDS.ingress && format.includes("created")) {
-        result = json({ id, created: CREATED });
+        result = json({ id, created: model.ingressBirth });
       } else if (id === ROUTING_IDS.network) {
         result = json({
           id,
@@ -462,16 +476,20 @@ exec "\${0%/*}/compiler-implementation" "$@"
           )
           .join("\n");
       } else if (id === ROUTING_IDS.proxy) {
-        result = format.includes('"created"')
-          ? json({ id, created: CREATED })
-          : json({
+        const birth = format.includes('"created"')
+          ? { created: model.proxyBirth }
+          : {};
+        result = format.includes('"project"')
+          ? json({
               id,
               project: "hack-dev-proxy",
               service: "caddy",
               running: true,
               network: ROUTING_IDS.ingress,
-              ip: "172.28.0.2",
-            });
+              ip: model.proxyIp,
+              ...birth,
+            })
+          : json({ id, ...birth });
       } else {
         const name = service(id);
         if (format.includes('"sites"')) {
@@ -526,7 +544,7 @@ exec "\${0%/*}/compiler-implementation" "$@"
             oneoff: "False",
             running: model.running,
             workingDir: join(root, ".hack"),
-            configFiles: join(root, ".hack/docker-compose.yml"),
+            configFiles,
             mounts:
               name === "db"
                 ? [
@@ -651,18 +669,33 @@ exec "\${0%/*}/compiler-implementation" "$@"
         git: identity(value.checkout.git),
       });
     },
+    /**
+     * Makes both containers record `hack up`'s file list: the project's
+     * Compose file, then Hack's internal override in this fixture's home
+     * (HACK-2967). Call before preparation. Returns the override's path.
+     */
+    recordInternalOverride: async (text: string) => {
+      const path = legacyAdoptionInternalOverridePath(root);
+      await mkdirOwnedFixture(dirname(path), true);
+      await writeOwnedFixture(path, text);
+      configFiles = [join(root, ".hack/docker-compose.yml"), path].join(",");
+      return path;
+    },
     /** The store's proof deadline. Deadline-refusal controls keep the 15 s default;
      * a compound lifecycle test may ask for the 60 s product cap so suite load cannot
-     * expire its rollback proof. Both values are well-known product bounds. */
+     * expire its rollback proof. Both values are well-known product bounds. `null`
+     * names no bound at all, which is how `hack config adopt` opens the store. */
     store: (
       opts: {
-        readonly timeoutMs?: RetainedRoutingStoreTimeoutMs;
+        readonly timeoutMs?: RetainedRoutingStoreTimeoutMs | null;
         readonly deadline?: number;
       } = {}
     ) =>
       openLegacyComposeAdoptedGenerationStore({
         projectRoot: root,
-        timeoutMs: opts.timeoutMs ?? 15_000,
+        ...(opts.timeoutMs === null
+          ? {}
+          : { timeoutMs: opts.timeoutMs ?? 15_000 }),
         deadline: opts.deadline,
       }),
     operation: async (

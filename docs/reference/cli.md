@@ -1233,7 +1233,7 @@ Validate project configuration without starting workloads
 hack config validate [options]
 ```
 
-With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code, and a native-format project whose routes are not the one shape the native engine serves, or that sets open, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
+With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code, and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
 
 ### Options
 
@@ -1331,7 +1331,7 @@ Explicitly adopt a stopped, verified existing Compose instance
 hack config adopt [options]
 ```
 
-Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Local inheritance, generated overrides and container recreation remain unsupported.
+Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Containers started by 'hack up' keep the generated overrides they record: Hack's internal override in its home and the runtime and env overrides in .hack/.internal, each bound as preparation found it. Any other override file, local inheritance and container recreation remain unsupported.
 
 ### Options
 

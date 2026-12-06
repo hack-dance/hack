@@ -51,9 +51,14 @@ HTTP route on the project hostname starts on the native engine and answers at
 `https://<project>.<domain>` through native HTTPS; `hack up` reports it ready once
 that address answers, and `hack down` stops it answering. Native HTTPS must be
 configured, and the project must have no lifecycle hooks, `oauth`, alias, `open`
-preference or branch instance. A project that sets `open`, or routes of any other
-shape, gets one line, and `native_start` in `--json`, naming the setting and the
+preference or branch instance. A project that sets `open`, has routes of any other
+shape, or has a route on a machine where native HTTPS is not configured, gets one
+line, and `native_start` in `--json`, naming the setting and the
 `E_NATIVE_PROJECT_UNSUPPORTED` refusal that `hack up` gives. The check still exits 0.
+When `hack up` refuses for one of these reasons it names the reason too. With
+`--json`, `error.detail.unsupported` is the same list as `native_start.unsupported`
+and `error.detail.reasons` has one sentence for each cause; read those, not the
+message text. Both are absent when `hack up` cannot name the cause.
 `hack open` and the URL column of `hack ps` do not cover these projects yet.
 The preview shows where each project setting (`dev_host`, `internal`, `tools` and so on)
 goes in the native file. A setting that native projects do not apply yet is listed as

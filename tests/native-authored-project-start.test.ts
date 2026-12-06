@@ -7,7 +7,17 @@ import {
   stopNativeAuthoredProject,
   withNativeAuthoredProjectAdmission,
 } from "../src/backends/native-authored-project-run.ts";
-import { NativeAuthoredProjectStartError } from "../src/backends/native-authored-project-start.ts";
+import {
+  NATIVE_AUTHORED_ENDED_AFTER_READY,
+  NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT,
+  NATIVE_AUTHORED_HTTPS_OWNER_ENDED,
+  NATIVE_AUTHORED_LEASE_KEPT,
+  NativeAuthoredEndedAfterReadyError,
+  NativeAuthoredHttpsOwnerEndedError,
+  NativeAuthoredProjectStartError,
+  nativeAuthoredEndedAfterReadyReport,
+  nativeAuthoredHttpsOwnerEndedReport,
+} from "../src/backends/native-authored-project-start.ts";
 import {
   nativeAuthoredUnreservedStartSelected,
   retireNativeAuthoredUnreservedStart,
@@ -52,6 +62,301 @@ const configurationRefusals = Array.from({ length: 12 }, (_, index) =>
     fix: "Correct this field in the service configuration before starting the project. Use a declared, mounted named volume and relative file paths without variables or parent traversal.",
   }))
 ).flat();
+
+test("HACK-2963: a subset refusal says what the engine does not support, and no other refusal does", () => {
+  const refusals = [
+    {
+      setting: "routes" as const,
+      reason:
+        "its route needs native HTTPS, which is not configured on this machine",
+    },
+    {
+      setting: "routes" as const,
+      reason:
+        "its route cannot be published yet while the project has lifecycle hooks or host processes",
+    },
+  ];
+  const refused = new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: false,
+    stage: "native-plan",
+    nativeCode: "native_graph_subset",
+    subsetRefusals: refusals,
+  });
+  expect(refused.message).toContain(
+    "Native authored startup failed (native_graph_subset); stage native-plan; no native consumer was started."
+  );
+  expect(refused.message).toContain(
+    `This project will not start on the native engine yet: ${refusals[0]?.reason}; and ${refusals[1]?.reason}.`
+  );
+  // The causes stay on the error for `--json`, as given.
+  expect(refused.subsetRefusals).toEqual(refusals);
+  // Reasons never ride along with another refusal, and none adds no line.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: "native_graph_admission",
+      subsetRefusals: refusals,
+    }),
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: "native_graph_subset",
+      subsetRefusals: [],
+    }),
+  ]) {
+    expect(other.message).not.toContain("will not start on the native engine");
+    expect(other.subsetRefusals).toBeUndefined();
+  }
+});
+
+test("HACK-2962: the troubleshooting page quotes the line hack up prints when its graph owner is lost", async () => {
+  const { NATIVE_AUTHORED_OWNER_LOST_EXIT } = await import(
+    "../src/backends/native-authored-project-start.ts"
+  );
+  const page = await Bun.file(
+    new URL("../docs/versions/v5/troubleshooting.md", import.meta.url)
+  ).text();
+  // The page must show the exact line, so a user can find it by searching.
+  expect(page).toContain(NATIVE_AUTHORED_OWNER_LOST_EXIT);
+  // HACK-2972: likewise the line for a shared HTTPS owner that ended.
+  expect(page).toContain(NATIVE_AUTHORED_HTTPS_OWNER_ENDED);
+  // HACK-2978: and the lines for any other failure after ready, and for a
+  // lease that could not be released.
+  expect(page).toContain(NATIVE_AUTHORED_ENDED_AFTER_READY);
+  expect(page).toContain(NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT);
+  expect(page).toContain(NATIVE_AUTHORED_LEASE_KEPT);
+});
+
+/** The ordinary report of a failed start, as `failedAdmission` builds it. */
+function ordinaryReport(
+  opts: Partial<
+    ConstructorParameters<typeof NativeAuthoredProjectStartError>[0]
+  > = {}
+): NativeAuthoredProjectStartError {
+  return new NativeAuthoredProjectStartError({
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+    ...opts,
+  });
+}
+
+test("HACK-2978: a run that failed after ready is reported in one line, not as a failed startup", () => {
+  const removed = nativeAuthoredEndedAfterReadyReport({
+    ready: true,
+    report: ordinaryReport(),
+  });
+  expect(removed).toBeInstanceOf(NativeAuthoredEndedAfterReadyError);
+  // Callers that handle a start error keep handling it.
+  expect(removed).toBeInstanceOf(NativeAuthoredProjectStartError);
+  expect(removed).toMatchObject({
+    message: NATIVE_AUTHORED_ENDED_AFTER_READY,
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+  });
+  expect(
+    nativeAuthoredEndedAfterReadyReport({
+      ready: true,
+      report: ordinaryReport({ outcome: "retained" }),
+    })
+  ).toMatchObject({
+    message: NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT,
+    outcome: "retained",
+  });
+  // A native code the runtime reported follows the line, with its cause.
+  expect(
+    nativeAuthoredEndedAfterReadyReport({
+      ready: true,
+      report: ordinaryReport({
+        nativeCode: "native_graph_foreground",
+        nativeCauseCode: "graph_service_failed",
+      }),
+    })
+  ).toMatchObject({
+    message: `${NATIVE_AUTHORED_ENDED_AFTER_READY} Reported cause: native_graph_foreground (graph_service_failed).`,
+    nativeCode: "native_graph_foreground",
+    nativeCauseCode: "graph_service_failed",
+  });
+  // Only a closed code is printed.
+  expect(
+    nativeAuthoredEndedAfterReadyReport({
+      ready: true,
+      report: ordinaryReport({ outcome: "retained", nativeCode: "Not A Code" }),
+    })?.message
+  ).toBe(NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT);
+  // A canceled stop keeps its flag for the command line's canceled note.
+  expect(
+    nativeAuthoredEndedAfterReadyReport({
+      ready: true,
+      report: ordinaryReport({ canceled: true }),
+    })
+  ).toHaveProperty("canceled", true);
+  // Each line says the project had started, what happened and what to run.
+  for (const line of [
+    NATIVE_AUTHORED_ENDED_AFTER_READY,
+    NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT,
+  ]) {
+    expect(line).toStartWith(
+      "This native project had started and was ready, then its run ended with a failure"
+    );
+    expect(line).not.toContain("startup failed");
+    expect(line).not.toContain("\n");
+  }
+  expect(NATIVE_AUTHORED_ENDED_AFTER_READY).toEndWith(
+    "the project was stopped and its data is retained. Run hack up to start it again."
+  );
+  expect(NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT).toEndWith(
+    "keeps the run and its data for hack down in this project."
+  );
+  // Before the project was reported ready it is still a startup failure, and
+  // an outcome these lines do not describe keeps the ordinary report.
+  for (const [ready, outcome] of [
+    [false, "removed"],
+    [false, "retained"],
+    [true, "unreserved"],
+    [true, "not-started"],
+  ] as const) {
+    expect(
+      nativeAuthoredEndedAfterReadyReport({
+        ready,
+        report: ordinaryReport({ outcome }),
+      })
+    ).toBeUndefined();
+  }
+});
+
+// Seen on a Mac at efb791ea92: a failed `down.after` hook runs after ready, and
+// the one-line report replaced its `hook-down-after` report with stage
+// `runtime`. Only the generic `runtime` report is replaced.
+test("HACK-2978: a failure after ready in a hook stage, or any other stage, keeps its stage and its report", () => {
+  const stages = [
+    "selection",
+    "admission",
+    "retained-state",
+    "route-lease",
+    "inputs",
+    "storage-tool",
+    "source",
+    "native-plan",
+    "review",
+    "source-freshness",
+    "reservation",
+    "runtime",
+    "hook-up-before",
+    "hook-up-after",
+    "hook-down-before",
+    "hook-down-after",
+  ] as const;
+  for (const outcome of ["removed", "retained"] as const) {
+    for (const stage of stages) {
+      const report = ordinaryReport({
+        outcome,
+        stage,
+        nativeCode: "native_graph_foreground",
+      });
+      // The constructor kept the stage: an unknown one would become `selection`.
+      expect(report.stage).toBe(stage);
+      const ended = nativeAuthoredEndedAfterReadyReport({
+        ready: true,
+        report,
+      });
+      if (stage === "runtime") {
+        expect(ended).toBeInstanceOf(NativeAuthoredEndedAfterReadyError);
+        continue;
+      }
+      expect(ended).toBeUndefined();
+      // What the caller throws instead still names the stage.
+      expect(report.message).toStartWith(
+        `Native authored startup failed (native_graph_foreground); stage ${stage}; `
+      );
+    }
+  }
+});
+
+test("HACK-2978: a report after ready that says more than the generic one is kept", () => {
+  const kept = [
+    // A compiler code and configuration findings are part of the report.
+    ordinaryReport({ compilerCode: "E_COMPILER_RESPONSE" }),
+    ordinaryReport({
+      nativeCode: "graph_config_invalid",
+      configurationRefusals,
+    }),
+    ordinaryReport({
+      nativeCode: "native_graph_subset",
+      subsetRefusals: [
+        { setting: "routes", reason: "its route is not served" },
+      ],
+    }),
+    // A stopped runtime has the command line's own report, with its next step.
+    ordinaryReport({ nativeCode: "runtime_not_running" }),
+    ordinaryReport({
+      outcome: "retained",
+      nativeCode: "native_graph_foreground",
+      nativeCauseCode: "runtime_not_running",
+    }),
+  ];
+  expect(kept[0]).toHaveProperty("compilerCode", "E_COMPILER_RESPONSE");
+  expect(kept[1]?.nativeConfigurationRefusals).toHaveLength(
+    configurationRefusals.length
+  );
+  expect(kept[2]?.subsetRefusals).toHaveLength(1);
+  for (const report of kept) {
+    expect(
+      nativeAuthoredEndedAfterReadyReport({ ready: true, report })
+    ).toBeUndefined();
+  }
+});
+
+test("HACK-2978: the kept-lease line names both commands that release the lease", () => {
+  // `hack down` releases a recorded lease too (HACK-2959).
+  expect(NATIVE_AUTHORED_LEASE_KEPT).toContain(
+    "hack down in this project releases it, and so does the next hack up before it starts."
+  );
+  expect(NATIVE_AUTHORED_LEASE_KEPT).not.toContain("\n");
+});
+
+test("HACK-2972: a ready run stopped for a lost HTTPS owner is reported in one line, not as a failed startup", () => {
+  const lost = {
+    httpsOwnerExited: true,
+    ready: true,
+    outcome: "removed",
+    canceled: false,
+  } as const;
+  const report = nativeAuthoredHttpsOwnerEndedReport(lost);
+  expect(report).toBeInstanceOf(NativeAuthoredHttpsOwnerEndedError);
+  // Callers that handle a start error keep handling it.
+  expect(report).toBeInstanceOf(NativeAuthoredProjectStartError);
+  expect(report).toMatchObject({
+    message: NATIVE_AUTHORED_HTTPS_OWNER_ENDED,
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+  });
+  expect(report?.nativeCode).toBeUndefined();
+  // What ended, what happened to the project, and the next command; one line.
+  expect(NATIVE_AUTHORED_HTTPS_OWNER_ENDED).toMatch(
+    /^The shared HTTPS owner of this native run ended .*; the project was stopped and its data is retained\. Run hack up to start it again\.$/
+  );
+  expect(NATIVE_AUTHORED_HTTPS_OWNER_ENDED).not.toContain("startup failed");
+  // Without every proof the ordinary report stays: the owner did not exit,
+  // the run was not ready yet, its removal is not confirmed, or the user
+  // canceled.
+  for (const other of [
+    { ...lost, httpsOwnerExited: false },
+    { ...lost, ready: false },
+    { ...lost, outcome: "retained" },
+    { ...lost, outcome: "unreserved" },
+    { ...lost, outcome: "not-started" },
+    { ...lost, canceled: true },
+  ] as const) {
+    expect(nativeAuthoredHttpsOwnerEndedReport(other)).toBeUndefined();
+  }
+});
 
 test("authored startup keeps validated configuration findings and drops malformed batches", () => {
   expect(JSON.stringify(configurationRefusals).length).toBeGreaterThan(8192);

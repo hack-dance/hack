@@ -12,6 +12,11 @@ import { join } from "node:path";
 import type { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
 import type { stopNativeAuthoredProject } from "../src/backends/native-authored-project-run.ts";
 import {
+  NATIVE_AUTHORED_ENDED_AFTER_READY,
+  NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT,
+  NATIVE_AUTHORED_HTTPS_OWNER_ENDED,
+  NativeAuthoredEndedAfterReadyError,
+  NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
   type serveNativeAuthoredProject,
 } from "../src/backends/native-authored-project-start.ts";
@@ -25,6 +30,8 @@ import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
   nativeAuthoredCommandFailure,
+  nativeAuthoredEndedAfterReadyExit,
+  nativeAuthoredHttpsOwnerEndedExit,
   nativeAuthoredStartStartedNothing,
   tryNativeAuthoredCommand,
 } from "../src/lib/native-authored-command.ts";
@@ -403,6 +410,34 @@ macTest(
       })
     ).toBe(0);
     expect(order).toEqual([]);
+    // HACK-2959: with nothing else retained, a recorded HTTPS lease of an
+    // earlier run is released here; a refusal keeps it and fails the command.
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        options,
+        unreservedSelected: () => Promise.resolve(false),
+        nothingToRecover: () => Promise.resolve(true),
+        leaseRecordsPending: () => Promise.resolve(true),
+        releaseLeaseRecords: () => {
+          order.push("release-leases");
+          return Promise.resolve();
+        },
+      })
+    ).toBe(0);
+    expect(order).toEqual(["release-leases"]);
+    const kept = await tryNativeAuthoredCommand({
+      ...selected,
+      options,
+      unreservedSelected: () => Promise.resolve(false),
+      nothingToRecover: () => Promise.resolve(true),
+      leaseRecordsPending: () => Promise.resolve(true),
+      releaseLeaseRecords: () => Promise.reject(new Error("owner refused")),
+    }).catch((error: unknown) => error);
+    expect(kept).toBeInstanceOf(HackCliError);
+    expect(String((kept as HackCliError).message)).toContain(
+      "could not be released"
+    );
   }
 );
 
@@ -1344,6 +1379,52 @@ macTest(
 
 macTest.each([
   {
+    setting: "routes" as const,
+    reason:
+      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
+  },
+  {
+    setting: "routes" as const,
+    reason:
+      "its route needs native HTTPS, which is not configured on this machine",
+  },
+  {
+    setting: "routes" as const,
+    reason:
+      "its route cannot be published yet while the project has lifecycle hooks or host processes",
+  },
+])(
+  "HACK-2963: up and restart report the cause of a subset refusal in the error detail: $reason",
+  async (refusal) => {
+    const selected = await fixture();
+    for (const operation of ["up", "restart"] as const) {
+      const value = await tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation },
+        stop: () => Promise.resolve(),
+        serve: () =>
+          Promise.reject(
+            new NativeAuthoredProjectStartError({
+              outcome: "not-started",
+              canceled: false,
+              stage: "native-plan",
+              nativeCode: "native_graph_subset",
+              subsetRefusals: [refusal],
+            })
+          ),
+      }).catch((error: unknown) => error);
+      expect(value).toBeInstanceOf(HackCliError);
+      expect(value).toHaveProperty("code", "E_NATIVE_PROJECT_UNSUPPORTED");
+      expect(value).toHaveProperty("detail.nativeCode", "native_graph_subset");
+      expect(value).toHaveProperty("detail.unsupported", [refusal.setting]);
+      expect(value).toHaveProperty("detail.reasons", [refusal.reason]);
+      expect(String(value)).toContain(refusal.reason);
+    }
+  }
+);
+
+macTest.each([
+  {
     outcome: "not-started" as const,
     stage: "reservation" as const,
     nativeCode: "runtime_not_running",
@@ -1397,6 +1478,175 @@ macTest.each([
       stage,
       nativeCode: "runtime_not_running",
     });
+  }
+);
+
+// HACK-2972 (seen on a real VM): the shared HTTPS owner was killed under a
+// ready foreground run. `hack up` stopped the run, then reported a failed
+// startup as a coded error, which `HACK_DEBUG=1` repeats with its stack.
+test("HACK-2972: a ready run stopped for a lost HTTPS owner prints one line and throws no coded error", () => {
+  const written: string[] = [];
+  const write = (line: string) => written.push(line);
+  expect(
+    nativeAuthoredHttpsOwnerEndedExit(
+      new NativeAuthoredHttpsOwnerEndedError(),
+      write
+    )
+  ).toBe(1);
+  expect(written).toEqual([`${NATIVE_AUTHORED_HTTPS_OWNER_ENDED}\n`]);
+  const text = written.join("");
+  expect(text.trimEnd()).not.toContain("\n");
+  // No error code, no error class name and no stack frame.
+  expect(text).not.toMatch(/E_[A-Z_]+|HackCliError|startup failed|^\s+at /m);
+  // Every other start failure is left to its coded report.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+    }),
+    new Error(NATIVE_AUTHORED_HTTPS_OWNER_ENDED),
+  ]) {
+    expect(nativeAuthoredHttpsOwnerEndedExit(other, write)).toBeUndefined();
+  }
+  expect(written).toHaveLength(1);
+});
+
+macTest(
+  "HACK-2972: native up exits 1 with one stderr line when the shared HTTPS owner ends under its ready run",
+  async () => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      // The command resolves: no coded error reaches the top-level printer,
+      // the only place that prints an error a second time or with its stack.
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () => Promise.reject(new NativeAuthoredHttpsOwnerEndedError()),
+        })
+      ).toBe(1);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(
+        lines.filter((line) => line.includes("shared HTTPS owner"))
+      ).toEqual([`${NATIVE_AUTHORED_HTTPS_OWNER_ENDED}\n`]);
+      expect(lines.join("")).not.toMatch(
+        /E_STARTUP_INCOMPLETE|HackCliError|startup failed|^\s+at /m
+      );
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+);
+
+// HACK-2978: any other failure after "Project is ready" was reported as
+// `E_STARTUP_INCOMPLETE: Native authored startup failed`, a coded error. The
+// project had started, so the command line prints one line instead.
+test("HACK-2978: a run that failed after ready prints one line and throws no coded error", () => {
+  const written: string[] = [];
+  const write = (line: string) => written.push(line);
+  const removed = new NativeAuthoredEndedAfterReadyError({
+    outcome: "removed",
+    canceled: false,
+    nativeCode: "native_graph_foreground",
+  });
+  const kept = new NativeAuthoredEndedAfterReadyError({
+    outcome: "retained",
+    canceled: false,
+  });
+  expect(nativeAuthoredEndedAfterReadyExit(removed, write)).toBe(1);
+  expect(nativeAuthoredEndedAfterReadyExit(kept, write)).toBe(1);
+  expect(written).toEqual([
+    `${NATIVE_AUTHORED_ENDED_AFTER_READY} Reported cause: native_graph_foreground.\n`,
+    `${NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT}\n`,
+  ]);
+  for (const text of written) {
+    expect(text.trimEnd()).not.toContain("\n");
+    // No error code, no error class name and no stack frame.
+    expect(text).not.toMatch(/E_[A-Z_]+|HackCliError|startup failed|^\s+at /m);
+  }
+  // A failure before ready, and any other error, keeps its own report.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+    }),
+    new NativeAuthoredHttpsOwnerEndedError(),
+    new Error(NATIVE_AUTHORED_ENDED_AFTER_READY),
+  ]) {
+    expect(nativeAuthoredEndedAfterReadyExit(other, write)).toBeUndefined();
+  }
+  expect(written).toHaveLength(2);
+});
+
+macTest.each([
+  ["removed", NATIVE_AUTHORED_ENDED_AFTER_READY],
+  ["retained", NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT],
+] as const)(
+  "HACK-2978: native up exits 1 with one stderr line when its ready run failed (%s)",
+  async (outcome, line) => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      // The command resolves: no coded error reaches the top-level printer.
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () =>
+            Promise.reject(
+              new NativeAuthoredEndedAfterReadyError({
+                outcome,
+                canceled: false,
+              })
+            ),
+        })
+      ).toBe(1);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(
+        lines.filter((text) => text.includes("had started and was ready"))
+      ).toEqual([`${line}\n`]);
+      expect(lines.join("")).not.toMatch(
+        /E_STARTUP_INCOMPLETE|HackCliError|startup failed|^\s+at /m
+      );
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+);
+
+macTest(
+  "HACK-2978: a Ctrl-C that stopped a ready run keeps its canceled note and exit 130",
+  async () => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () =>
+            Promise.reject(
+              new NativeAuthoredEndedAfterReadyError({
+                outcome: "removed",
+                canceled: true,
+              })
+            ),
+        })
+      ).toBe(130);
+      expect(
+        stderr.mock.calls
+          .map(([chunk]) => String(chunk))
+          .filter((text) => text.includes("had started and was ready"))
+      ).toEqual([]);
+    } finally {
+      stderr.mockRestore();
+    }
   }
 );
 

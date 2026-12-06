@@ -27,6 +27,7 @@ import { parseNativeAuthoredReceipt } from "../src/backends/native-authored-grap
 import {
   withNativeAuthoredProjectAdmission as admit,
   loadNativeAuthoredProjectRun as load,
+  nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover as nothingToRecover,
   prepareNativeAuthoredProjectRunStorage as prepare,
   removeNativeAuthoredProjectRun as remove,
@@ -1264,6 +1265,11 @@ test("HACK-2908: a run's HTTPS lease identity is recorded once, privately, and c
   // and a later start finds it as a lease still to release.
   await admit(opts, async (admission) => {
     expect(await admission.httpsLease.pending()).toEqual([{ run, identity }]);
+    // The read-only check `hack down` uses sees the same record, per instance.
+    expect(await nativeAuthoredLeaseRecordsPending(opts)).toBe(true);
+    expect(
+      await nativeAuthoredLeaseRecordsPending({ ...opts, branch: "other" })
+    ).toBe(false);
     await admission.httpsLease.clear(run);
     expect(await admission.httpsLease.pending()).toEqual([]);
     await admission.httpsLease.clear(run);

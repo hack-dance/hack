@@ -28,13 +28,19 @@ import {
 import {
   loadNativeAuthoredProjectRun,
   type NativeAuthoredProjectRunScope,
+  nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover,
   nativeAuthoredSelectedRun,
   stopNativeAuthoredProject,
+  withNativeAuthoredProjectAdmission,
 } from "../backends/native-authored-project-run.ts";
 import {
   exitNativeAuthoredOwnerLost,
+  exitNativeAuthoredPoolEnded,
+  NativeAuthoredEndedAfterReadyError,
+  NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
+  releasePendingRouteLeases,
   serveNativeAuthoredProject,
 } from "../backends/native-authored-project-start.ts";
 import type { NativeAuthoredHttpsSelection } from "../backends/native-authored-route-https.ts";
@@ -70,6 +76,7 @@ import {
   NativeAuthoredExecSelectionUnknownError,
   resolveNativeAuthoredExecStaleEnvWarning,
 } from "../backends/native-exec-stale-env.ts";
+import { recoverNativeHttpsLease } from "../backends/native-https-owner.ts";
 import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
 import { resolveNativeHttpsSelection } from "../backends/native-project-settings.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
@@ -89,6 +96,7 @@ import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { nativeStartRefusalDetail } from "./native-authored-start-admission.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
   nativeStartTimeoutEnvWins,
@@ -366,7 +374,49 @@ export function nativeAuthoredStartStartedNothing(
   return error.outcome === "not-started";
 }
 
+/**
+ * HACK-2972: the exit of a foreground `up` or `restart` whose run was stopped
+ * because the shared HTTPS owner ended under it, or undefined for any other
+ * failure. The run had started, so this is not a startup refusal: one line on
+ * stderr says what ended and what to do, as for a lost graph owner, and the
+ * command exits 1. No coded error is thrown, so nothing else is printed (no
+ * second copy, and no stack with `HACK_DEBUG=1`).
+ */
+export function nativeAuthoredHttpsOwnerEndedExit(
+  error: unknown,
+  write: (line: string) => unknown = (line) => process.stderr.write(line)
+): number | undefined {
+  if (!(error instanceof NativeAuthoredHttpsOwnerEndedError)) {
+    return;
+  }
+  write(`${error.message}\n`);
+  return 1;
+}
+
+/**
+ * HACK-2978: the exit of a foreground `up` or `restart` whose run failed after
+ * the project was reported ready, or undefined for any other failure. The
+ * project had started, so this is not a startup refusal: one line on stderr
+ * says what happened to the run and what to do, and the command exits 1. No
+ * coded error is thrown, so nothing else is printed.
+ */
+export function nativeAuthoredEndedAfterReadyExit(
+  error: unknown,
+  write: (line: string) => unknown = (line) => process.stderr.write(line)
+): number | undefined {
+  if (!(error instanceof NativeAuthoredEndedAfterReadyError)) {
+    return;
+  }
+  write(`${error.message}\n`);
+  return 1;
+}
+
 function startupFailure(error: unknown): number {
+  // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
+  return nativeAuthoredHttpsOwnerEndedExit(error) ?? startupRefusal(error);
+}
+
+function startupRefusal(error: unknown): number {
   if (error instanceof NativeAuthoredProjectStartError) {
     const canceledNote = error.canceled
       ? CANCELED_STARTUP_NOTES[error.outcome]
@@ -386,27 +436,49 @@ function startupFailure(error: unknown): number {
     if (error.nativeCode === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
       throw new NativeAuthoredAttemptLimitError();
     }
-    let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
-    if (error.nativeCode === "native_graph_subset") {
-      code = "E_NATIVE_PROJECT_UNSUPPORTED";
-    } else if (error.environmentName) {
-      code = error.environmentName.code;
+    // Last, in place of the generic refusal only: a canceled note (a Ctrl-C
+    // that stopped a ready run keeps its 130) and every more specific report
+    // above come first.
+    const endedAfterReady = nativeAuthoredEndedAfterReadyExit(error);
+    if (endedAfterReady !== undefined) {
+      return endedAfterReady;
     }
-    throw new HackCliError({
-      code,
-      message: error.message,
-      detail: {
-        outcome: error.outcome,
-        canceled: error.canceled,
-        stage: error.stage,
-        ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
-        ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
-      },
-    });
+    throw nativeAuthoredStartRefusal(error);
   }
   throw new HackCliError({
     code: "E_CONFIG_INVALID",
     message: "Native authored startup selection is invalid; values omitted.",
+  });
+}
+
+/**
+ * The closed CLI error of a failed start that no more specific report covers.
+ * Its `detail` is what `hack up --json` prints as `error.detail`. For a subset
+ * refusal whose cause this frontend could name (HACK-2963) it also carries
+ * `unsupported`, the list `hack config validate --json` gives in
+ * `native_start.unsupported`, and `reasons`, one fixed sentence per cause;
+ * both are absent when no cause is known. Pure.
+ */
+export function nativeAuthoredStartRefusal(
+  error: NativeAuthoredProjectStartError
+): HackCliError {
+  let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
+  if (error.nativeCode === "native_graph_subset") {
+    code = "E_NATIVE_PROJECT_UNSUPPORTED";
+  } else if (error.environmentName) {
+    code = error.environmentName.code;
+  }
+  return new HackCliError({
+    code,
+    message: error.message,
+    detail: {
+      outcome: error.outcome,
+      canceled: error.canceled,
+      stage: error.stage,
+      ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
+      ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
+      ...nativeStartRefusalDetail(error.subsetRefusals),
+    },
   });
 }
 
@@ -755,6 +827,12 @@ function commandFailure(options: {
     if (lost) {
       throw lost;
     }
+    if (options.error instanceof NativeAuthoredLeaseReleaseRefusedError) {
+      throw new HackCliError({
+        code: "E_LIFECYCLE_FAILED",
+        message: NATIVE_AUTHORED_LEASE_RELEASE_REFUSED,
+      });
+    }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
       // HACK-2715 review round 2 (M1): plain `hack down` sends a still-running
       // owner its stop before it reports this refusal; the stop needs no pool.
@@ -805,6 +883,9 @@ type Seams = {
   readonly retireUnreserved?: typeof retireNativeAuthoredUnreservedStart;
   /** Read-only empty-selection seam for repeated recovery (HACK-1312). */
   readonly nothingToRecover?: typeof nativeAuthoredProjectNothingToRecover;
+  /** Leftover HTTPS lease seams for `hack down` (HACK-2959). */
+  readonly leaseRecordsPending?: typeof nativeAuthoredLeaseRecordsPending;
+  readonly releaseLeaseRecords?: (input: LifecycleInput) => Promise<void>;
   /** Starts a stopped pool before a stop or recovery of an ended boot's run (HACK-2715). */
   readonly startStoppedPool?: typeof startStoppedPoolForAuthoredRecovery;
   /** Names a boot-bound ended-boot run after a failed stop (HACK-2715 review round 2). */
@@ -1012,6 +1093,16 @@ async function runRecovery(
       input.seams.nothingToRecover ?? nativeAuthoredProjectNothingToRecover
     )(input.scope)
   ) {
+    // HACK-2959: an earlier run may have stopped with its shared HTTPS lease
+    // unreleased (the release was refused then). Only its lease record is
+    // left; settle it here instead of leaving it for the next `hack up`.
+    if (await releaseLeftoverLeases(input)) {
+      logger.info({
+        message:
+          "Released the native HTTPS lease an earlier run of this project left recorded; nothing else was retained.",
+      });
+      return 0;
+    }
     // A repeat after a completed recovery or retirement is a no-op, not a
     // refusal: no saved generation, intent or owner evidence remains.
     logger.info({
@@ -1043,6 +1134,65 @@ async function runRecovery(
     message: "Selected native project recovered; persistent data is retained.",
   });
   return 0;
+}
+
+/**
+ * Release every shared HTTPS lease this project instance still has recorded,
+ * under the project's admission so no start runs beside it. False when there
+ * is none. A lease that still cannot be released keeps its record and fails
+ * the command with what to do next.
+ */
+async function releaseLeftoverLeases(input: LifecycleInput): Promise<boolean> {
+  if (
+    !(await (
+      input.seams.leaseRecordsPending ?? nativeAuthoredLeaseRecordsPending
+    )(input.scope))
+  ) {
+    return false;
+  }
+  const deadline = performance.now() + input.startupTimeoutMs;
+  const remaining = () => {
+    const left = Math.floor(deadline - performance.now());
+    if (left < 1 || input.signal.aborted) {
+      throw new Error("Native lease release budget is spent; values omitted.");
+    }
+    return left;
+  };
+  try {
+    await (
+      input.seams.releaseLeaseRecords ??
+      ((selected: LifecycleInput) =>
+        withNativeAuthoredProjectAdmission(selected.scope, (admission) =>
+          releasePendingRouteLeases({
+            runtime: selected.runtime,
+            admission,
+            recover: recoverNativeHttpsLease,
+            remaining,
+            signal: selected.signal,
+          })
+        ))
+    )(input);
+  } catch (error) {
+    if (input.signal.aborted) {
+      throw error;
+    }
+    throw new NativeAuthoredLeaseReleaseRefusedError();
+  }
+  return true;
+}
+
+const NATIVE_AUTHORED_LEASE_RELEASE_REFUSED =
+  "The native HTTPS lease an earlier run of this project left recorded could not be released; its record is kept and nothing else is retained. Make sure the native runtime is running, then run hack down again.";
+
+/**
+ * `hack down` found only a recorded HTTPS lease and could not release it
+ * (HACK-2959). A class of its own so the stop and recovery catch-all, which
+ * replaces every other error with its generic text, reports this one as it is.
+ */
+class NativeAuthoredLeaseReleaseRefusedError extends Error {
+  constructor() {
+    super(NATIVE_AUTHORED_LEASE_RELEASE_REFUSED);
+  }
 }
 
 async function runStop(input: LifecycleInput): Promise<number> {
@@ -1243,6 +1393,8 @@ function startupSelection(
     // HACK-2962: a graph owner killed under a ready run ends this command as
     // a crash would, so `hack down` can recover the run.
     exitOnOwnerLost: exitNativeAuthoredOwnerLost,
+    // HACK-2715: likewise when the pool boot ends under a ready run.
+    exitOnPoolEnd: exitNativeAuthoredPoolEnded,
     startupTimeoutMs: input.startupTimeoutMs,
     ...(input.expectedStartTimeoutSeconds === undefined
       ? {}

@@ -1234,6 +1234,94 @@ test("native release proof rejects live compute, pending journals, bridges, and 
   ).rejects.toThrow();
 });
 
+test("HACK-2966: a retired owner's native-format lease is verified against the current boot once its own boot ended", async () => {
+  const bootId = "12345678-abcd-abcd-abcd-123456789abc";
+  const current = "22222222-2222-2222-2222-222222222222";
+  const binding = {
+    runtime: { home: "/unused", binary: "/unused/native" },
+    pool: { owner: "a".repeat(32), bootId },
+  } as NativeHttpsOwnerBinding;
+  const selected = lease("b");
+  const removed = {
+    receipt: {
+      kind: "native-graph-runtime",
+      owner: binding.pool.owner,
+      // The run's journal is of the lease's boot, which has ended.
+      boot: bootId,
+      review: {
+        provenance: { run: selected.run, namespace: selected.namespace },
+        review_id: selected.planId,
+      },
+      phase: "removed",
+      resources: {
+        "container:web": { phase: "removed" },
+        "network:default": { phase: "removed" },
+      },
+    },
+    observations: { web: null },
+  };
+  let poolBoot = current;
+  let native: unknown = removed;
+  let nativeFormat = true;
+  let bridges: unknown = { run: selected.run, slots: {} };
+  let claims: unknown[] = [];
+  const invoke: typeof invokeNativeRuntime = async ({ args }) => {
+    if (args[1] === "status") {
+      return { phase: "running", process_alive: true, guest_boot_id: poolBoot };
+    }
+    if (args[1] === "inspect") {
+      if (nativeFormat) {
+        throw new NativeRuntimeRequestError({
+          message: "graph_native_run",
+          nativeCode: "graph_native_run",
+        });
+      }
+      return { journal_incomplete: false, receipt: {}, observations: {} };
+    }
+    if (args[1] === "native") {
+      return native;
+    }
+    if (args[1] === "bridges") {
+      return bridges;
+    }
+    return { scope: "durable-ownership-only", claims };
+  };
+  const ended = () =>
+    verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke, {
+      endedBoot: true,
+    });
+  // The ordinary verification can never pass again: the lease's boot is gone.
+  await expect(
+    verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke)
+  ).rejects.toThrow();
+  await ended();
+  // While the lease's own boot still runs, only the ordinary rule applies.
+  poolBoot = bootId;
+  await expect(ended()).rejects.toThrow();
+  poolBoot = current;
+  // The run must be removed, of the lease's boot, with nothing left of it.
+  for (const changed of [
+    { ...removed, receipt: { ...removed.receipt, phase: "ready-observed" } },
+    { ...removed, receipt: { ...removed.receipt, boot: current } },
+    { ...removed, observations: { web: { state: "running" } } },
+  ]) {
+    native = changed;
+    await expect(ended()).rejects.toThrow();
+  }
+  native = removed;
+  bridges = { run: selected.run, slots: { "0": {} } };
+  await expect(ended()).rejects.toThrow();
+  bridges = { run: selected.run, slots: {} };
+  claims = [{ run: selected.run }];
+  await expect(ended()).rejects.toThrow();
+  claims = [];
+  // A Compose-format run never qualifies for this rule.
+  nativeFormat = false;
+  await expect(ended()).rejects.toThrow();
+  nativeFormat = true;
+  await ended();
+});
+
 test("HACK-2908: a native-format run is verified through its own inspection, under the same conditions", async () => {
   const bootId = "12345678-abcd-abcd-abcd-123456789abc";
   const binding = {
@@ -2021,6 +2109,38 @@ describe("a shared owner that exited while serving", () => {
     expect(release.binding).toEqual(started.configuration.binding);
     await recover();
     expect(verified).toEqual(["release"]);
+  }, 25_000);
+
+  test("HACK-2966: a native-format caller settles a retired owner's lease after its boot ended; a Compose-format caller still refuses", async () => {
+    const { f, identity } = await killedOwner();
+    const modes: string[] = [];
+    const recover = (releasedIsFinal: boolean) =>
+      recoverNativeHttpsLease({
+        runtime: f.binding.runtime,
+        identity,
+        ...(releasedIsFinal ? { releasedIsFinal: true as const } : {}),
+        // The lease's boot ended: the ordinary rule refuses, the ended-boot
+        // rule passes.
+        verifyReleased: (_binding, _lease, _phase, _invoke, opts) => {
+          modes.push(opts?.endedBoot === true ? "ended-boot" : "ordinary");
+          return opts?.endedBoot === true
+            ? Promise.resolve()
+            : Promise.reject(new Error("the lease's boot has ended"));
+        },
+        exitedOwner: {
+          poolBoot: async () => f.binding.pool.bootId,
+          retireChildren: async ({ beforeRemoval }) => {
+            await beforeRemoval();
+          },
+        },
+      });
+    await expect(recover(false)).rejects.toThrow("boot has ended");
+    expect(modes).toEqual(["ordinary"]);
+    await recover(true);
+    expect(modes).toEqual(["ordinary", "ordinary", "ended-boot"]);
+    // The settlement is recorded, so a retry verifies nothing.
+    await recover(true);
+    expect(modes).toHaveLength(3);
   }, 25_000);
 
   /**

@@ -37,7 +37,12 @@ import {
   testBudgetMs,
   withinCaseCeilingMs,
 } from "./test-budget.ts";
+
 /** Each file owns an independent case context; importing this helper registers no tests. */
+/** The `web` service's image: the content ID of the stand-in's receipt unless a case names one. */
+const fixtureImage = (image: string | undefined): string =>
+  image ?? `sha256:${"3".repeat(64)}`;
+
 export function createNativeAuthoredStartHarness() {
   const run = "a".repeat(32);
 
@@ -324,6 +329,22 @@ export function createNativeAuthoredStartHarness() {
      */
     readonly runtimeStoppedOnRecheck?: boolean;
     /**
+     * HACK-3008: the image the `web` service names; a content ID unless set.
+     * A reference makes the start resolve it. The stand-in runtime admits
+     * every reference except one that starts with `Refused` (`runtime
+     * admit-image`, refused as `registry_image`) and answers `runtime
+     * ensure-image` as `imagePull` says. Every planning and serving source's
+     * `image_pins` are recorded in `imageSources`, and the stand-in's review
+     * of a source with pins carries their hash, as the runtime's does.
+     */
+    readonly image?: string;
+    /**
+     * HACK-3008: `resolves` (the default) answers `runtime ensure-image` with
+     * the content ID of the fixture's receipt; `not-found` refuses it with the
+     * closed code `registry_image_not_found`.
+     */
+    readonly imagePull?: "resolves" | "not-found";
+    /**
      * HACK-2715 review round 2: once the test writes `pool-ended` in the fixture
      * root, the ready live-stop graph owner exits the way it does when its pool
      * boot ends under it (`native_graph_pool_ended`), with its receipt left
@@ -481,7 +502,7 @@ export function createNativeAuthoredStartHarness() {
         : {}),
       services: {
         web: {
-          image: `sha256:${"3".repeat(64)}`,
+          image: fixtureImage(options.image),
           ...(options.storage
             ? {
                 mounts: [
@@ -571,6 +592,7 @@ console.log(JSON.stringify(result));
     const delivery = join(root, "delivery.json");
     const sources = join(root, "sources.jsonl");
     const routeSources = join(root, "route-sources.jsonl");
+    const imageSources = join(root, "image-sources.jsonl");
     const ownerPid = join(root, "owner.pid");
     // Each stand-in owner appends its PID; a detached owner leads its own group.
     owner.settlement.record({
@@ -607,6 +629,9 @@ if(${options.runtimeUp === "refused"}&&args[2]==='runtime'&&args[3]==='up'){cons
 if(${options.runtimeStoppedOnRecheck === true}&&args[2]==='runtime'&&args[3]==='status'){if(await exists(${JSON.stringify(statusSeen)})){console.log(JSON.stringify({phase:'stopped',process_alive:false}));process.exit(0)}await writeFile(${JSON.stringify(statusSeen)},'')}
 if(${options.runtimeStatusHangs === true}&&args[2]==='runtime'&&args[3]==='status'){const staged=${JSON.stringify(statusPid)}+'.'+process.pid;await writeFile(staged,process.pid+'\\n');await rename(staged,${JSON.stringify(statusPid)});await new Promise((resolve)=>setTimeout(resolve,${STAND_IN_CAP_MS}));process.exit(0)}
 if(${options.runtimeStatusWrappedStop === true}&&args[2]==='runtime'&&args[3]==='status'){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
+if(args[2]==='runtime'&&args[3]==='admit-image'){const reference=args[args.indexOf('--reference')+1];if(reference.startsWith('Refused')){console.error(JSON.stringify({code:'registry_image',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({reference:'docker.io/library/'+reference,kind:'docker_hub'}));process.exit(0)}
+if(args[2]==='runtime'&&args[3]==='ensure-image'){if(${options.imagePull === "not-found"}){console.error(JSON.stringify({code:'registry_image_not_found',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({image_id:'sha256:'+'3'.repeat(64),platform:'linux/arm64'}));process.exit(0)}
+const pinsHash=(pins)=>createHash('sha256').update('hack.native-image-pins/v1\\0').update('{'+Object.keys(pins).sort().map((reference)=>JSON.stringify(reference)+':'+JSON.stringify(pins[reference])).join(',')+'}').digest('hex');
 const journal=${JSON.stringify(journal)};
 const root=${JSON.stringify(join(projectDir, ".internal", "native-authored-runs"))};
 if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
@@ -615,10 +640,11 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
  const path=args[args.indexOf('--source-file')+1];const input=JSON.parse(await readFile(path,'utf8'));
  if(planning)await appendFile(${JSON.stringify(sources)},JSON.stringify(input.env_metadata)+'\\n');
  await appendFile(${JSON.stringify(routeSources)},JSON.stringify({action,version:input.version,publish_route:input.publish_route??null,global_domain:input.global_domain??null})+'\\n');
+ await appendFile(${JSON.stringify(imageSources)},JSON.stringify({action,image_pins:input.image_pins??null})+'\\n');
  const digest=createHash('sha256');
  if(input.branch!==null)digest.update('hack-native-branch-namespace-v1\\0');
  digest.update(input.project);if(input.branch!==null)digest.update('\\0').update(input.branch);
- const provenance={version:1,kind:'native',namespace:digest.digest('hex'),run:input.run,input:{semantic_hash:'c'.repeat(64),local_resolution_hash:'d'.repeat(64),environment_policy_hash:'e'.repeat(64),selected_profiles:[]}};
+ const provenance={version:1,kind:'native',namespace:digest.digest('hex'),run:input.run,input:{semantic_hash:'c'.repeat(64),local_resolution_hash:'d'.repeat(64),environment_policy_hash:'e'.repeat(64),selected_profiles:[],...(input.image_pins===undefined?{}:{image_pins_hash:pinsHash(input.image_pins)})}};
  const review={provenance,review_id:createHash('sha256').update('hack.native-graph-review/v1\\0').update(JSON.stringify(provenance)).digest('hex')};
  const planner=${JSON.stringify(realPlanner)};
  if(planner!==undefined){
@@ -732,6 +758,7 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
       delivery,
       sources,
       routeSources,
+      imageSources,
       statusPid,
     };
   }

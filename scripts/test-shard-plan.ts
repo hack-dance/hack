@@ -504,6 +504,12 @@ export const PLATFORM_SENSITIVE_SOURCE =
  */
 export const MACOS_POOL_FILES: Readonly<Record<string, string>> = {};
 
+/** Portable files that match the platform pattern in synthetic fixture text. */
+const LINUX_POOL_FILES: Readonly<Record<string, string>> = {
+  "tests/native-refusal-cli.test.ts":
+    "Checks macOS admission messages from a stub runtime, without querying the host (HACK-3005).",
+};
+
 /**
  * Files that need both hosts, with the reason: their macOS run (they match
  * {@link PLATFORM_SENSITIVE_SOURCE} or are listed in {@link MACOS_POOL_FILES})
@@ -759,13 +765,14 @@ export async function classifyTestPools(opts: {
     }
     const sensitive =
       Object.hasOwn(macosFiles, file) ||
-      (await testSourceMatches({
-        repoRoot: opts.repoRoot,
-        file,
-        pattern: PLATFORM_SENSITIVE_SOURCE,
-        cache,
-        sources: opts.sources,
-      }));
+      (!Object.hasOwn(LINUX_POOL_FILES, file) &&
+        (await testSourceMatches({
+          repoRoot: opts.repoRoot,
+          file,
+          pattern: PLATFORM_SENSITIVE_SOURCE,
+          cache,
+          sources: opts.sources,
+        })));
     (sensitive ? macos : linux).push(file);
   }
   return { macos, linux, both };

@@ -1549,7 +1549,7 @@ macTest(
       NATIVE_AUTHORED_POOL_START_NOTICE,
       "started",
       "images",
-      "Resolving 1 image reference; an image that is not in the native VM is pulled first.",
+      "Resolving 1 image reference.",
       `Image busybox:1.37.0: ready, resolved to sha256:${"3".repeat(64)}`,
       "resolved",
       "ready",

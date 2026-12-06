@@ -270,8 +270,8 @@ plan stage:
    check uses no VM and no registry and is bounded at 10 seconds. A form the runtime
    refuses is `native_image_reference` too.
 3. It starts the VM when it is not running ([the VM for a start](#the-vm-for-a-start)).
-4. It writes "Resolving N image references; an image that is not in the native VM
-   is pulled first." and resolves each distinct reference, in the order of its text, with
+4. It writes "Resolving N image references." and resolves each distinct reference,
+   in the order of its text, with
    `runtime ensure-image --reference R --json` and the machine's image policy. An
    image that is not in the VM is pulled; one that is there is not pulled again.
    Two spellings of one image (`busybox:1.37.0` and
@@ -299,7 +299,12 @@ looks a present tag up again: see
 **Credentials.** `ensure-image` reads the user's Docker configuration read-only
 (`DOCKER_CONFIG`, else `~/.docker`) and tries anonymous access first, as for a
 Compose-format start. The start handles no credential itself. A registry that refuses
-access is a named refusal that says to sign in with `docker login`.
+access is a named refusal that says to sign in with `docker login`: the runtime
+reports the registry's 401 or 403 as the cause (`registry_http_401`,
+`registry_http_403`) whether it had credentials the registry refused or none to
+answer with. Docker Hub answers 401 for a repository that does not exist, so a
+misspelled Docker Hub name reads as refused access; the line says to check the
+name too.
 
 **Refusals.** Each one is a line "Service <name>: image <reference> <reason>
 (<code>)." (several services that share the image are listed together), and `--json`

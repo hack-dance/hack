@@ -1,4 +1,7 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   admitNativeAuthoredImages,
   nativeAuthoredImageFormRefusals,
@@ -21,7 +24,8 @@ import {
  * HACK-3008: the runtime requests that resolve a native-format project's image
  * references, against a scripted runtime. No runtime binary, VM or registry is
  * reached: every request goes to the `invoke` stand-in, so these tests make no
- * registry request.
+ * registry request. The last case sends the request through the real client to
+ * a script that prints what the runtime prints.
  */
 const runtime = { binary: "/fixture/native", home: "/fixture/home" };
 const projectRoot = "/fixture/project";
@@ -674,11 +678,12 @@ test("validation without a runtime to ask reports no refusal it cannot know", as
 });
 
 test("the progress lines say how many references are resolved and stay within a notice", () => {
+  // True for every start: it does not claim a pull that may not happen.
   expect(nativeAuthoredResolvingImagesLine(1)).toBe(
-    "Resolving 1 image reference; an image that is not in the native VM is pulled first."
+    "Resolving 1 image reference."
   );
   expect(nativeAuthoredResolvingImagesLine(3)).toBe(
-    "Resolving 3 image references; an image that is not in the native VM is pulled first."
+    "Resolving 3 image references."
   );
   // A detached owner's notice holds at most 512 characters.
   const long = `registry.example/${"a".repeat(480)}:1`;
@@ -691,4 +696,100 @@ test("the progress lines say how many references are resolved and stay within a 
     `Image ${long.slice(0, 384)}...: ready, resolved to ${id("1")}`
   );
   expect(line.length).toBeLessThanOrEqual(512);
+});
+
+const roots: string[] = [];
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
+  );
+});
+
+const REFUSED = "example-does-not-exist/private:1";
+const REFUSED_BY_DIGEST = `example-does-not-exist/private@sha256:${"a".repeat(64)}`;
+
+/**
+ * A script in the runtime's place that prints what the runtime prints for
+ * `runtime ensure-image` when a registry refuses access: its serialized error
+ * (`code`, `message`, `message_fixed`, `cause_code`) on stderr and exit 2.
+ * Docker Hub answers 401 for a repository it does not show to this user, the
+ * runtime has no credentials to answer with, and it reports the registry's 401
+ * as the cause (`registry_image.rs`); a failed lookup of a tag is then a tag
+ * that is not loaded, with that cause (`image_tag_store.rs`).
+ */
+async function printedRuntime() {
+  const home = await mkdtemp(join(tmpdir(), "hack-native-images-"));
+  roots.push(home);
+  const binary = join(home, "native");
+  await Bun.write(
+    binary,
+    `#!${process.execPath}
+const reference = process.argv[process.argv.indexOf("--reference") + 1];
+if (reference === ${JSON.stringify(REFUSED)}) {
+  console.error(JSON.stringify({code:"image_tag_offline_missing",message:"Registry unavailable and this image tag has no usable recorded resolution.",message_fixed:true,cause_code:"registry_http_401"}));
+  process.exit(2);
+}
+if (reference === ${JSON.stringify(REFUSED_BY_DIGEST)}) {
+  console.error(JSON.stringify({code:"registry_image",message:"The registry requires credentials; none are configured for it in the Docker configuration.",message_fixed:true,cause_code:"registry_http_401"}));
+  process.exit(2);
+}
+console.error(JSON.stringify({code:"unexpected_fixture_request"}));
+process.exit(2);
+`
+  );
+  await chmod(binary, 0o700);
+  return { binary, home };
+}
+
+test.each([
+  [
+    "a tag",
+    REFUSED,
+    "image_tag_offline_missing",
+    "is not in the native VM and could not be pulled: registry refused access (401); check the image name, and for a private image sign in to that registry with docker login (the native engine reads the Docker sign-in of this user), then run the command again",
+  ],
+  [
+    "a digest",
+    REFUSED_BY_DIGEST,
+    "registry_image",
+    "could not be pulled: registry refused access (401); check the image name, and for a private image sign in to that registry with docker login (the native engine reads the Docker sign-in of this user), then run the command again",
+  ],
+])("the runtime's printed answer for %s the registry refuses access to names the refusal and the sign-in", async (_name, image, code, reason) => {
+  const selection = await printedRuntime();
+  const result = await resolveNativeAuthoredImages({
+    runtime: selection,
+    projectRoot: selection.home,
+    references: references({ web: image }),
+    canonical: new Map([[image, canonicalOf(image)]]),
+    signal: new AbortController().signal,
+    env: {},
+  }).then(
+    (pins): Outcome => ({ pins }),
+    (error: unknown): Outcome => ({ error })
+  );
+  expect(result.error).toBeInstanceOf(NativeAuthoredImageError);
+  expect(result.error).toMatchObject({
+    unsupported: false,
+    refusals: [{ workloads: ["web"], reference: image, code, reason }],
+  });
+});
+
+test("a refused registry without the runtime's cause keeps the plain sentence", async () => {
+  // The answer of a runtime older than the cause: no sentence is guessed.
+  const run = await resolve({
+    images: { web: REFUSED },
+    ensure: () => {
+      throw refusal("registry_image");
+    },
+  });
+  expect(run.error).toMatchObject({
+    refusals: [
+      {
+        workloads: ["web"],
+        reference: REFUSED,
+        code: "registry_image",
+        reason: "could not be pulled",
+      },
+    ],
+  });
 });

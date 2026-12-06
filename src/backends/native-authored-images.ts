@@ -401,9 +401,13 @@ export async function resolveNativeAuthoredImages(
   return pins;
 }
 
-/** The line a start writes before the first request that can pull an image. */
+/**
+ * The line a start writes before its first image request. It says nothing
+ * about a pull: the start does not know whether one happens until the
+ * request answers.
+ */
 export function nativeAuthoredResolvingImagesLine(count: number): string {
-  return `Resolving ${count} image ${count === 1 ? "reference" : "references"}; an image that is not in the native VM is pulled first.`;
+  return `Resolving ${count} image ${count === 1 ? "reference" : "references"}.`;
 }
 
 /** The longest reference a line repeats in full; a detached owner's notice is bounded. */

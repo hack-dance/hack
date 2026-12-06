@@ -127,10 +127,12 @@ A native-format project names each service's image in one of four ways:
 service, it looks for each tag or digest in the VM and pulls the ones that are
 missing, as a Compose-format project on the native engine does. An image that
 is already in the VM is not pulled again. The first start in a new VM pulls
-every image, so allow time for it. `up` says "Resolving 2 image references; an
-image that is not in the native VM is pulled first." and then gives each image
-one line, "Image busybox:1.37.0: ready, resolved to sha256:…", which shows the
-exact image a tag stood for; `up -d` prints the same lines.
+every image, so allow time for it. `up` says "Resolving 2 image references."
+and then gives each image one line when it is in the VM, "Image
+busybox:1.37.0: ready, resolved to sha256:…", which shows the exact image a
+tag stood for; `up -d` prints the same lines. `up` does not say yet whether
+an image is being pulled, so the first start in a new VM can stay on this step
+for a while.
 
 A tag can move: the registry can point `app:1.2` at a new image. Hack asks the
 registry about a tag at most once in 24 hours. Inside that time `hack up` runs

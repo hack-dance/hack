@@ -1,0 +1,27 @@
+---
+title: Stopping a shell-form service on the Compose backend
+---
+sequenceDiagram
+  autonumber
+  participant H as hack down
+  participant D as Docker
+  participant I as docker-init
+  participant S as /bin/sh -c
+  participant P as Program
+  alt before, or with init false: the shell is process 1
+    H->>D: compose down
+    D->>S: stop signal
+    Note over S,P: process 1 takes no action
+    D-->>D: waits the grace period (10 s)
+    D->>S: SIGKILL
+    D->>P: SIGKILL
+    D-->>H: stopped after about 10 s
+  else now, no authored init: docker-init is process 1
+    H->>D: compose down
+    D->>I: stop signal
+    I->>S: same signal
+    S-->>I: exits at once
+    I-->>D: container exits
+    D->>P: SIGKILL with the container
+    D-->>H: stopped in under 1 s
+  end

@@ -1300,3 +1300,312 @@ test("retired cleanup can retry on the same open store without leaking a directo
   await result.assertHeld(current.reference);
   expect(await fs.readdir(join(ownerPath(root), "retired"))).toHaveLength(0);
 });
+
+/** Record directory syncs, mkdir and link in call order, starting now. */
+function recordWrites() {
+  const events: string[] = [];
+  const open = fs.open;
+  const mkdir = fs.mkdir;
+  const link = fs.link;
+  const spies = [
+    spyOn(fs, "open").mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        events.push(`sync ${String(args[0])}`);
+        await sync();
+      };
+      return handle;
+    }),
+    spyOn(fs, "mkdir").mockImplementation((async (
+      ...args: Parameters<typeof fs.mkdir>
+    ) => {
+      events.push(`mkdir ${String(args[0])}`);
+      return await mkdir(...args);
+    }) as typeof fs.mkdir),
+    spyOn(fs, "link").mockImplementation(async (...args) => {
+      events.push(`link ${String(args[1])}`);
+      await link(...args);
+    }),
+  ];
+  return {
+    events,
+    restore: () => {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    },
+  };
+}
+
+test("an existing store is opened and read without mkdir or sync; the first write syncs the chain first", async () => {
+  const root = await fixture();
+  const writer = await store(root);
+  const attempt = await acquire(writer);
+  await complete(writer, attempt);
+  await writer.close();
+  const writes = recordWrites();
+  try {
+    const reader = await store(root);
+    await reader.reopen(attempt.reference);
+    await reader.assertHeld(attempt.reference);
+    expect(writes.events).toEqual([]);
+    await acquire(reader, ["second.fixture.hack.local"]);
+  } finally {
+    writes.restore();
+  }
+  const first = writes.events.findIndex((event) => !event.startsWith("sync "));
+  expect(writes.events[first]).toStartWith(
+    `mkdir ${join(ownerPath(root), "attempts")}/`
+  );
+  const synced = new Set(writes.events.slice(0, first));
+  for (const path of [
+    root,
+    join(root, "compose-routing"),
+    namespace(root),
+    join(namespace(root), "claims"),
+    join(namespace(root), "owners"),
+    ownerPath(root),
+    join(ownerPath(root), "attempts"),
+    join(ownerPath(root), "retired"),
+    join(ownerPath(root), "releases"),
+  ]) {
+    expect(synced.has(`sync ${path}`)).toBe(true);
+  }
+});
+
+test("a partly created store syncs every directory it found before it creates the next one", async () => {
+  const root = await fixture();
+  // A writer that stopped after mkdir and before its sync: the store root, the
+  // namespace and the owners directory exist; the claims directory does not.
+  await fs.mkdir(join(namespace(root), "owners"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const writes = recordWrites();
+  try {
+    await store(root);
+  } finally {
+    writes.restore();
+  }
+  const { events } = writes;
+  const before = (earlier: string, later: string) => {
+    const from = events.indexOf(earlier);
+    const to = events.indexOf(later);
+    expect(from).toBeGreaterThanOrEqual(0);
+    expect(to).toBeGreaterThan(from);
+  };
+  const claims = join(namespace(root), "claims");
+  before(`sync ${join(root, "compose-routing")}`, `mkdir ${claims}`);
+  before(`sync ${root}`, `mkdir ${claims}`);
+  before(`sync ${namespace(root)}`, `mkdir ${claims}`);
+  before(`mkdir ${claims}`, `sync ${claims}`);
+  before(`sync ${join(namespace(root), "owners")}`, `mkdir ${ownerPath(root)}`);
+  before(`mkdir ${ownerPath(root)}`, `sync ${ownerPath(root)}`);
+  expect(events.filter((event) => event.startsWith("mkdir "))).toEqual(
+    [
+      claims,
+      ownerPath(root),
+      join(ownerPath(root), "attempts"),
+      join(ownerPath(root), "retired"),
+      join(ownerPath(root), "releases"),
+    ].map((path) => `mkdir ${path}`)
+  );
+});
+
+const SWAPS = {
+  "symlink to the moved store": async (root: string) => {
+    const path = join(root, "compose-routing");
+    await fs.rename(path, `${path}.old`);
+    await fs.symlink(`${path}.old`, path);
+  },
+  "new directory holding the moved namespace": async (root: string) => {
+    const path = join(root, "compose-routing");
+    await fs.rename(path, `${path}.old`);
+    await fs.mkdir(path, { mode: 0o700 });
+    await fs.rename(
+      join(`${path}.old`, hash(BINDING.engineId)),
+      namespace(root)
+    );
+  },
+  "copy in place of the file's own directory": async (root: string) => {
+    const claims = join(namespace(root), "claims");
+    await fs.rename(claims, `${claims}.old`);
+    await fs.mkdir(claims, { mode: 0o700 });
+    await fs.writeFile(
+      claimPath(root),
+      await fs.readFile(join(`${claims}.old`, `${hash(HOST)}.json`)),
+      { mode: 0o600 }
+    );
+  },
+} as const;
+
+/** Run the swap once, after the descent, at the open of the claim file. */
+function swapAtClaimRead(root: string, swap: (root: string) => Promise<void>) {
+  const open = fs.open;
+  const state = { swapped: false };
+  const spy = spyOn(fs, "open").mockImplementation(async (...args) => {
+    if (!state.swapped && String(args[0]) === claimPath(root)) {
+      state.swapped = true;
+      await swap(root);
+    }
+    return await open(...args);
+  });
+  return { state, restore: () => spy.mockRestore() };
+}
+
+for (const [name, swap] of Object.entries(SWAPS)) {
+  test(`${name} between the descent and a file read refuses before proof or unlink`, async () => {
+    const root = await fixture();
+    const result = await store(root);
+    const attempt = await acquire(result);
+    await complete(result, attempt);
+    const claim = await fs.lstat(claimPath(root));
+    const text = await Bun.file(claimPath(root)).text();
+    const armed = swapAtClaimRead(root, swap);
+    let proof = false;
+    try {
+      await expect(
+        result.release({
+          assertAbsent: async () => {
+            proof = true;
+          },
+        })
+      ).rejects.toThrow("values omitted");
+    } finally {
+      armed.restore();
+    }
+    expect(armed.state.swapped).toBe(true);
+    expect(proof).toBe(false);
+    const moved = name.startsWith("copy")
+      ? join(namespace(root), "claims.old", `${hash(HOST)}.json`)
+      : claimPath(root);
+    expect((await fs.lstat(moved)).ino).toBe(claim.ino);
+    expect(await Bun.file(moved).text()).toBe(text);
+    expect(await Bun.file(claimPath(root)).text()).toBe(text);
+    await expect(result.assertHeld(attempt.reference)).rejects.toThrow(
+      "values omitted"
+    );
+  });
+
+  test(`${name} between the descent and a file read refuses a read-only reopen`, async () => {
+    const root = await fixture();
+    const writer = await store(root);
+    const attempt = await acquire(writer);
+    await complete(writer, attempt);
+    const reader = await store(root);
+    const armed = swapAtClaimRead(root, swap);
+    try {
+      await expect(reader.reopen(attempt.reference)).rejects.toThrow(
+        "values omitted"
+      );
+    } finally {
+      armed.restore();
+    }
+    expect(armed.state.swapped).toBe(true);
+  });
+}
+
+test("a deeper home adds the same cost to a read whatever the number of journal files", async () => {
+  const LEVELS = 6;
+  const lstats = async (levels: number, attempts: number) => {
+    let home = await fixture();
+    for (let level = 0; level < levels; level++) {
+      home = join(home, `level-${level}`);
+      await fs.mkdir(home, { mode: 0o755 });
+    }
+    const writer = await store(home);
+    let last = await acquire(writer);
+    await complete(writer, last);
+    for (let index = 1; index < attempts; index++) {
+      last = await acquire(writer, [`host-${index}.fixture.hack.local`]);
+      await complete(writer, last);
+    }
+    await writer.close();
+    const spy = spyOn(fs, "lstat");
+    try {
+      const reader = await store(home);
+      await reader.reopen(last.reference);
+      await reader.assertHeld(last.reference);
+      return spy.mock.calls.length;
+    } finally {
+      spy.mockRestore();
+    }
+  };
+  const few = (await lstats(LEVELS, 1)) - (await lstats(0, 1));
+  const many = (await lstats(LEVELS, 5)) - (await lstats(0, 5));
+  // One lstat per level when the store opens and one per full check: ten full
+  // checks in an open, a reopen and an assertHeld. None per file.
+  expect(few).toBe(LEVELS * 11);
+  expect(many).toBe(few);
+}, 60_000);
+
+test("an attempt directory swapped only while its files are read is refused at that read", async () => {
+  const root = await fixture();
+  const writer = await store(root);
+  await complete(writer, await acquire(writer));
+  const uncertain = await acquire(writer, ["retained.fixture.hack.local"]);
+  await writer.markEffectsPossible(uncertain);
+  await writer.retain(uncertain);
+  await writer.close();
+  // The same intent and reservation without the armed and retained markers:
+  // read alone, this journal has no uncertainty left.
+  const real = attemptPath(root, uncertain);
+  const parked = join(root, "parked");
+  const forged = join(root, "forged");
+  await fs.mkdir(forged, { mode: 0o700 });
+  for (const file of ["intent.json", "reserved.json"]) {
+    await fs.writeFile(
+      join(forged, file),
+      await fs.readFile(join(real, file)),
+      { mode: 0o600 }
+    );
+  }
+  const reader = await store(root);
+  const open = fs.open;
+  const lstat = fs.lstat;
+  const state = { swapped: false, inPlace: false };
+  const restore = async () => {
+    if (state.inPlace) {
+      state.inPlace = false;
+      await fs.rename(real, forged);
+      await fs.rename(parked, real);
+    }
+  };
+  const opened = spyOn(fs, "open").mockImplementation(async (...args) => {
+    if (!state.swapped && String(args[0]) === join(real, "intent.json")) {
+      state.swapped = true;
+      state.inPlace = true;
+      await fs.rename(real, parked);
+      await fs.rename(forged, real);
+    }
+    return await open(...args);
+  });
+  // The original comes back when the next check of every held directory starts.
+  const named = spyOn(fs, "lstat").mockImplementation((async (
+    ...args: Parameters<typeof fs.lstat>
+  ) => {
+    if (String(args[0]) === "/") {
+      await restore();
+    }
+    return await lstat(...args);
+  }) as typeof fs.lstat);
+  let proof = false;
+  try {
+    await expect(
+      reader.verifyAbsent({
+        references: [],
+        assertAbsent: async () => {
+          proof = true;
+        },
+      })
+    ).rejects.toThrow();
+  } finally {
+    opened.mockRestore();
+    named.mockRestore();
+    await restore();
+  }
+  expect(state.swapped).toBe(true);
+  expect(proof).toBe(false);
+  expect(await Bun.file(join(real, "retained.json")).exists()).toBe(true);
+});

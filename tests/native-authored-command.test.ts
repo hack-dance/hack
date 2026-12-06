@@ -32,6 +32,8 @@ import {
   nativeAuthoredCommandFailure,
   nativeAuthoredEndedAfterReadyExit,
   nativeAuthoredHttpsOwnerEndedExit,
+  nativeAuthoredStartReachesLauncher,
+  nativeAuthoredStartRefusal,
   nativeAuthoredStartStartedNothing,
   tryNativeAuthoredCommand,
 } from "../src/lib/native-authored-command.ts";
@@ -2306,4 +2308,68 @@ test("HACK-2909: only a start that started and reserved nothing is a detached pr
   for (const outcome of ["retained", "removed", "unreserved"] as const) {
     expect(started(outcome)).toBe(false);
   }
+});
+
+test("HACK-2946: an unanswered route is reported with the route and the port, in the message and in error.detail", () => {
+  const route = {
+    hostname: "fixture.hack.local",
+    port: 3000,
+    service: "web",
+    seen: "frontend" as const,
+    statusCode: 502,
+    waitedMs: 30_000,
+  };
+  const failed = (
+    outcome: NativeAuthoredProjectStartError["outcome"],
+    canceled = false
+  ) =>
+    new NativeAuthoredProjectStartError({
+      outcome,
+      canceled,
+      stage: "runtime",
+      routeUnanswered: route,
+    });
+  const refusal = nativeAuthoredStartRefusal(failed("removed"));
+  expect(refusal.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(refusal.message).toBe(
+    "Native authored startup failed; stage runtime; exact native cleanup was confirmed. Values omitted.\nThe route https://fixture.hack.local did not answer within 30 s: the native HTTPS frontend answered with status 502 by itself, and no answer came from port 3000 of service web. Check that the service listens on port 3000, on an address other containers can reach (0.0.0.0, not only 127.0.0.1). A service that needs longer to start needs a health check."
+  );
+  expect(refusal.detail).toEqual({
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+    route,
+  });
+  // A start that named no route keeps the detail it had.
+  expect(
+    nativeAuthoredStartRefusal(
+      new NativeAuthoredProjectStartError({
+        outcome: "removed",
+        canceled: false,
+        stage: "runtime",
+      })
+    ).detail
+  ).toEqual({ outcome: "removed", canceled: false, stage: "runtime" });
+
+  // `up -d` and `up --json` start through a detached owner. Its launcher is
+  // sent this report only once the cleanup is confirmed; a start that kept
+  // evidence keeps "startup was not confirmed" and is inspected.
+  expect(nativeAuthoredStartReachesLauncher(failed("removed"))).toBe(true);
+  expect(nativeAuthoredStartReachesLauncher(failed("not-started"))).toBe(true);
+  for (const outcome of ["retained", "unreserved"] as const) {
+    expect(nativeAuthoredStartReachesLauncher(failed(outcome))).toBe(false);
+  }
+  // A canceled start blames no route, so it is not sent either.
+  expect(nativeAuthoredStartReachesLauncher(failed("removed", true))).toBe(
+    false
+  );
+  expect(
+    nativeAuthoredStartReachesLauncher(
+      new NativeAuthoredProjectStartError({
+        outcome: "removed",
+        canceled: false,
+        stage: "runtime",
+      })
+    )
+  ).toBe(false);
 });

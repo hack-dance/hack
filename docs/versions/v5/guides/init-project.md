@@ -64,6 +64,10 @@ When `hack up` refuses for one of these reasons it names the reason too. With
 and `error.detail.reasons` has one sentence for each cause; read those, not the
 message text. Both are absent when `hack up` cannot name the cause.
 `hack open` and the URL column of `hack ps` do not cover these projects yet.
+"Answers" means the service returned a status below 500 to one request made
+through the route. When it does not within 30 seconds, `hack up` stops the
+project and names the route, the service's port and what the last request
+showed ([Troubleshooting](../troubleshooting.md)).
 The preview shows where each project setting (`dev_host`, `internal`, `tools` and so on)
 goes in the native file. A setting that native projects do not apply yet is listed as
 `native_application_pending` and blocks the conversion rather than being dropped.

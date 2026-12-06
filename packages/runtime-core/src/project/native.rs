@@ -20,6 +20,17 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Never serialize, log or hash this map into a public identity.
 pub type ManagedValues = BTreeMap<String, BTreeMap<String, String>>;
 
+/// Authored image references the caller resolved, each to the immutable
+/// `sha256:` content ID it found or pulled (HACK-3008). The consumer runs
+/// content IDs only; a caller that resolved a tag or a `repository@sha256:`
+/// digest hands the result over here, and the review binds it (see
+/// [`ReviewIdentity::image_pins_hash`]). Never a credential or a registry
+/// request: the consumer pulls nothing.
+pub type ImagePins = BTreeMap<String, String>;
+
+const MAX_IMAGE_PINS: usize = 256;
+const MAX_IMAGE_REFERENCE_BYTES: usize = 512;
+
 /// Compiler metadata request and private delivery remain independent inputs.
 pub struct CompileOptions<'a> {
     /// The existing compiler EnvPlanRequest wire: raw authored text, locals and metadata only.
@@ -50,6 +61,9 @@ pub struct NativeInputs {
     pub managed_environment: ManagedValues,
     /// The one route a publishing graph owner admitted; see [`RoutePermit`].
     pub route: Option<RouteIntent>,
+    /// Set once [`NativeInputs::pin_images`] replaced authored references
+    /// with the caller's content IDs; the hash of exactly those pins.
+    pub image_pins_hash: Option<String>,
 }
 
 /// Compiler-selected logical topology, without physical engine identities.
@@ -70,6 +84,13 @@ pub struct ReviewIdentity {
     pub local_resolution_hash: String,
     pub environment_policy_hash: String,
     pub selected_profiles: Vec<String>,
+    /// Present only when the caller pinned authored image references to
+    /// content IDs (HACK-3008): the hash of the reference-to-ID map. A review
+    /// with other pins, or with none, is a different review, so an owner that
+    /// was told one review cannot run another image for the same authored
+    /// files. Absent, the identity serializes exactly as it did before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pins_hash: Option<String>,
 }
 impl NativeInputs {
     pub fn review_identity(&self) -> ReviewIdentity {
@@ -78,8 +99,73 @@ impl NativeInputs {
             local_resolution_hash: self.local_resolution.resolution_hash.clone(),
             environment_policy_hash: self.environment_policy_hash.clone(),
             selected_profiles: self.selected_profiles.clone(),
+            image_pins_hash: self.image_pins_hash.clone(),
         }
     }
+    /// Run each workload whose authored image is a pinned reference from the
+    /// caller's content ID, and bind the pins into the review identity.
+    ///
+    /// Every pin must name the authored image of a selected workload; a pin
+    /// that names none is stale or mistaken and refuses. A workload that is
+    /// not pinned keeps its authored image, and the consumer still refuses
+    /// one that is not a content ID. An empty map changes nothing.
+    pub(crate) fn pin_images(&mut self, pins: &ImagePins) -> Result<(), CandidateError> {
+        if pins.is_empty() {
+            return Ok(());
+        }
+        if self.image_pins_hash.is_some() || !valid_image_pins(pins) {
+            return Err(image_pins_refused());
+        }
+        let mut used = BTreeSet::new();
+        for workload in self.workloads.values_mut() {
+            if let Some((reference, id)) = pins.get_key_value(&workload.image) {
+                used.insert(reference);
+                workload.image = id.clone();
+            }
+        }
+        if used.len() != pins.len() {
+            return Err(image_pins_refused());
+        }
+        let bytes = serde_json::to_vec(pins).map_err(|_| image_pins_refused())?;
+        let mut hash = Sha256::new();
+        hash.update(b"hack.native-image-pins/v1\0");
+        hash.update(bytes);
+        self.image_pins_hash = Some(format!("{:x}", crate::Hex(hash.finalize())));
+        Ok(())
+    }
+}
+
+fn image_pins_refused() -> CandidateError {
+    CandidateError::new(
+        "native_image_pins",
+        "Native image pins require one immutable sha256 content ID for each authored image reference of a selected workload, and no other entry; values omitted.",
+    )
+}
+fn content_id(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+/// A tag or repository-digest reference a caller may pin: bounded, plain
+/// reference characters, and never text that reads as a content ID.
+fn pinnable_reference(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IMAGE_REFERENCE_BYTES
+        && !value.starts_with("sha256:")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-_".contains(&byte))
+}
+/// Whether a caller's pins have the closed shape. Which workloads they name
+/// is checked when they are applied ([`NativeInputs::pin_images`]).
+pub fn valid_image_pins(pins: &ImagePins) -> bool {
+    pins.len() <= MAX_IMAGE_PINS
+        && pins
+            .iter()
+            .all(|(reference, id)| pinnable_reference(reference) && content_id(id))
 }
 
 fn policy_hash(plan: &Plan, bindings: &EnvironmentPlan) -> Result<String, CandidateError> {
@@ -817,6 +903,7 @@ fn compile_inputs(
         host: plan.host,
         managed_environment,
         route,
+        image_pins_hash: None,
     })
 }
 

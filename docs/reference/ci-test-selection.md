@@ -189,6 +189,12 @@ bun scripts/test-pool-scan.ts --write  # rewrite the two scanned parts
 The two scanned parts are a record of the code. The other four are decisions:
 review a diff that moves a file out of a macOS part as a loss of macOS coverage
 for that file.
+
+On macOS the temp folder is behind a symlink; on Linux only the symlinked
+`TMPDIR` step of shard 8 gives a test one. When a file that asserts on a link, a
+file mode or a path leaves the macOS pool, add it to
+`scripts/test-shard-symlink-temp-files.json`. The files that left the macOS pool
+when the table was introduced and make such an assertion are in that list.
 `tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
 the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
 on the Compose backend, which need no engine, and takes about ten Linux seconds.

@@ -155,6 +155,30 @@ an engine that loses a listed container during all eight inspects.
 
 ![The two-pass route inventory](../diagrams/native-route-inventory-read.svg)
 
+`hack up` and `hack restart` make a routing check (the ingress binding, the proxy's
+admin API and the inventory) between every two of their effects: before the
+hostname claim, before the saved intent, at the entry of the workload step, before
+the claim records that effects may follow, before Compose starts, after readiness,
+and before the claim is completed and released. Two of these checks can directly
+follow another routing check with only reads by the command in between. Those two
+are not made a second time:
+
+- The check before the claim records that effects may follow, when the project
+  has no storage volume and no image build. The guard at the entry of the
+  workload step is then the step before it and has made the same check.
+- The routing part of the first finalization pass, when the command runs no
+  after hook. The route transition check after readiness is then the step before it. It
+  read the same ingress, and its inventory refuses everything this check refuses.
+  The ownership read of the pass is still made.
+
+With a storage volume, a build or an after hook, an effect runs before the check
+in question, and the check is made. Every other routing check is always made.
+Within one routing check, the read that selects the ingress binding is also the
+opening read of the admin API check, which reads the binding again after the API
+answered.
+
+![Routing checks of up and restart](../diagrams/native-route-check-schedule.svg)
+
 The global template uses the official `2.10.0-alpine` Caddy proxy variant, which
 includes curl for bounded, read-only checks of its live localhost admin API. The
 admin port is not published. An existing distroless proxy refuses this prerequisite

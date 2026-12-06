@@ -85,7 +85,7 @@ path or project detail. The two refusal columns are separate, stable contracts:
 
 | Command | Supported form | `E_NATIVE_PROJECT_UNSUPPORTED` | `E_USAGE` |
 | --- | --- | --- | --- |
-| `up` | Whole-project foreground or detached (`-d`, `--detach`, or `--json`); `--branch`, `--profile` and `--env` (including `--env base`) keep their compiler contracts. A second detached `up` of a running project exits 0 and reports it as already running, in the same JSON shape as a Compose-file project. With `--env` or `--profile`, that answer needs the selection the run started with, compared as given (an explicit `--env` naming the default overlay does not match a run started without `--env`); a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE` and names the `down` to run first. A detached start refused before anything was started or reserved reports the same code and sentence as the foreground `up` (for example `E_NATIVE_PROJECT_UNSUPPORTED`); `Native detached startup was not confirmed` is kept for an owner whose outcome is unknown. An `Owner stderr:` path is printed only when the owner wrote something. `--refresh-images` looks every image tag up again and `--offline` makes no registry request ([image references](#image-references)) | Service subsets (`up SERVICE...`, which Compose-file projects accept) | `--recover`; single-service selection; `--target` and `--progress`; command, workdir, follow, tail and format options |
+| `up` | Whole-project foreground or detached (`-d`, `--detach`, or `--json`); `--branch`, `--profile` and `--env` (including `--env base`) keep their compiler contracts. A second detached `up` of a running project exits 0 and reports it as already running, in the same JSON shape as a Compose-file project. With `--env` or `--profile`, that answer needs the selection the run started with, compared as given (an explicit `--env` naming the default overlay does not match a run started without `--env`); a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE` and names the `down` to run first. A detached start that fails reports the same code, sentences and detail as the foreground `up`, for every outcome: a refusal before anything was started (for example `E_NATIVE_PROJECT_UNSUPPORTED`) and [a failure after the VM is up](#a-failure-after-the-vm-is-up); `Native detached startup was not confirmed` is kept for an owner that ended without reporting anything. An `Owner stderr:` path is printed only when the owner wrote something. `--refresh-images` looks every image tag up again and `--offline` makes no registry request ([image references](#image-references)) | Service subsets (`up SERVICE...`, which Compose-file projects accept) | `--recover`; single-service selection; `--target` and `--progress`; command, workdir, follow, tail and format options |
 | `down` | Whole-project owner-mediated stop of a ready generation through its live foreground owner or private no-host endpoint | `--json`; `--profile` and `--env` overrides; `--remove-data`, `--prune-caches`, `--yes` and `--target` | `--detach`; `--timeout`; service subsets, including an empty selection; single-service, command, workdir, follow, tail and format options |
 | `down --recover` | Explicit retirement of a complete stored generation whose owners are dead, or of a pending startup intent that never reserved runtime state; omit `--profile` | `--json`; explicit empty or named `--profile`; `--env` overrides | `--detach`; `--timeout`; service subsets; single-service, command, workdir, follow, tail and format options |
 | `ps` | `ps` and `ps --json` for the exact saved project and explicit `--branch`. A project with no saved attempt, including one whose only remaining record is authenticated completed recovery history, reports `not_started` and exits 0 | `--profile` | `--env`; service subsets or a single service; `--recover`, `--detach`, command, workdir, follow, tail and format options |
@@ -332,6 +332,59 @@ finished downloading is kept.
 native-format project runs linux/arm64 images only. This change adds nothing to
 `hack pull`, and a refresh applies when a project starts, so stop a running project
 with `hack down` before `hack up --refresh-images`.
+
+### A failure after the VM is up
+
+A start can fail once the native VM runs and its images are resolved: the
+runtime's graph owner refuses the run or ends it before it is ready. `up` then
+reports what the start left and the cause the owner named (HACK-3012):
+
+```text
+Native authored startup failed (<code>); stage runtime; <what the start left>. Values omitted.
+<cause>
+```
+
+What the start left is one of "no native consumer was started", "exact native
+cleanup was confirmed", "native runtime state was never reserved; the startup
+intent was retired and nothing is retained" and "startup evidence is retained;
+inspect owned state before retrying". The cause is one line, built only from the
+runtime's fixed sentence, the service it named and, for an image, the reference
+in the project configuration:
+
+| Cause | `nativeCode` | Line |
+| --- | --- | --- |
+| A service's image is named by content ID and is not in the native VM | `graph_image_not_loaded` | "Service web: image sha256:… is not loaded in the native VM, and an image named by its content ID cannot be pulled. Name the image by tag or as name@sha256:<digest> in the project configuration; the start then pulls it." |
+| A tag or digest this start resolved left the VM before the run was created | `graph_image_not_loaded` | "Service web: image busybox:1.37.0 (resolved to sha256:…) is no longer loaded in the native VM. Run the command again: a start pulls an image that is not in the native VM." |
+| The VM was created without capacity for a route or a published port | `bridge_unavailable` | "Runtime: The pool has no application bridge capacity. The native VM of this home was created without capacity for routes and published ports, and an existing VM is not given more. To start with fresh volumes, …": a new native home, as for a project larger than its pool |
+| Every bridge socket is in use by other projects | `bridge_capacity_exhausted` | The runtime's sentence, then "Run hack down in a project using the bridge sockets, then retry this command. Its data is retained." |
+| Any other failure the owner named | the runtime's code | "Service <name>: <sentence>" or "Runtime: <sentence>", with the runtime's fixed sentence |
+
+`--json` carries the line as `error.detail.cause`: `{ code, service, image,
+reason }`, with `service` and `image` only when they are known. An owner that
+named no cause, or whose sentence is not one of the runtime's fixed ones, leaves
+the first line alone. A start the user canceled carries no cause, and neither
+does a start whose published route did not answer, which has its own line.
+
+`up -d` and `up --json` start through a background owner. That owner sends its
+launcher the closed error of a failed start for every outcome, so the detached
+output has the same code, lines and detail. Before, only a start that reserved
+nothing was sent, and every failure after `Pool: ready` read "Native detached
+startup was not confirmed" with no cause. That sentence is now printed only when
+the owner ended without reporting anything (it was killed, crashed, or failed
+with an error that has no closed report): "Native detached startup was not
+confirmed: the start ended without reporting a result. Run hack ps to see what
+it left. If hack ps shows a run or retained state of this project, run hack down
+first, then start again." It makes no claim about what was kept. A detached
+`restart` keeps its own report.
+
+![Owner report state chart](../diagrams/native-owner-report.png)
+[SVG](../diagrams/native-owner-report.svg) ·
+[Source](../diagrams/native-owner-report.mmd) ·
+[Model](../../tests/models/tla/native-owner-report/COVERAGE.md)
+
+A runtime request that is refused before the graph owner starts (the plan, the
+review or the reservation) keeps its code in the first line and adds no cause
+line.
 
 ## `open`
 

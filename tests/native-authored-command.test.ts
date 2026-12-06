@@ -2714,6 +2714,103 @@ macTest(
   }
 );
 
+macTest(
+  "HACK-3013: ps asks with the machine's HTTPS port and shows a routed service's address in the table and in JSON",
+  async () => {
+    const selected = await fixture();
+    const item = {
+      container: "2".repeat(64),
+      state: "running",
+      health: "healthy",
+      exitCode: null,
+    } as const;
+    const ports: unknown[] = [];
+    const written: string[] = [];
+    const write = spyOn(process.stdout, "write").mockImplementation(
+      (chunk: string | Uint8Array) => {
+        written.push(String(chunk));
+        return true;
+      }
+    );
+    const ps = (
+      options: { readonly json?: true; readonly psWide?: boolean },
+      httpsSelection: () => Promise<
+        | {
+            readonly caddyBinary: string;
+            readonly caddySha256: string;
+            readonly httpsPort: number;
+          }
+        | undefined
+      >
+    ) =>
+      tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation: "ps", ...options },
+        httpsSelection,
+        observe: ({ httpsPort }) => {
+          ports.push(httpsPort);
+          return Promise.resolve({
+            backend: "native",
+            status: "observed",
+            run: "a".repeat(32),
+            phase: "ready-observed",
+            items: [
+              { ...item, service: "db" },
+              {
+                ...item,
+                service: "web",
+                ...(httpsPort === 8443
+                  ? { address: "https://fixture.hack.local:8443" }
+                  : {}),
+              },
+            ],
+          });
+        },
+        frontendLost: () => Promise.resolve(false),
+      });
+    const selection = () =>
+      Promise.resolve({
+        caddyBinary: "/opt/caddy",
+        caddySha256: "0".repeat(64),
+        httpsPort: 8443,
+      });
+    try {
+      expect(await ps({ psWide: false }, selection)).toBe(0);
+      const table = written.join("");
+      expect(table).toContain("https://fixture.hack.local:8443");
+      // Only the service without a route has no address.
+      expect(table.match(/no address/g)).toHaveLength(1);
+      written.length = 0;
+      expect(await ps({ json: true }, selection)).toBe(0);
+      expect(
+        JSON.parse(written.join("")).data.items.map(
+          (entry: { readonly service: string; readonly address?: string }) => [
+            entry.service,
+            entry.address,
+          ]
+        )
+      ).toEqual([
+        ["db", undefined],
+        ["web", "https://fixture.hack.local:8443"],
+      ]);
+      // No HTTPS selection, or one that cannot be read: ps still answers.
+      written.length = 0;
+      expect(
+        await ps({ psWide: false }, () => Promise.resolve(undefined))
+      ).toBe(0);
+      expect(
+        await ps({ psWide: false }, () =>
+          Promise.reject(new Error("unreadable settings"))
+        )
+      ).toBe(0);
+      expect(written.join("")).not.toContain("https://");
+      expect(ports).toEqual([8443, 8443, undefined, undefined]);
+    } finally {
+      write.mockRestore();
+    }
+  }
+);
+
 // HACK-2823 (seen on a real VM at next.33): a `hack down` killed mid-recovery
 // left the next one refusing once with "run hack down again", which did not
 // work; `down --recover` did. The refusal names it, with the launcher in use.

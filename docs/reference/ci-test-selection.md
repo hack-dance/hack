@@ -1,7 +1,7 @@
 # Pull-request CI evidence
 
 A PR uses a light tier by default: typecheck, lint/privacy, secret scan, docs
-checks when relevant, and selected Linux unit files on five Linux shards. It runs
+checks when relevant, and selected Linux unit files on four Linux shards. It runs
 no macOS jobs, Docker E2E shards or state-model job. Ready PRs changing CLI
 source (`src/`, `index.ts`, `packages/cli/`) retain the existing Linux x64
 Config compiler job, including its release build and relocated CLI acceptance.

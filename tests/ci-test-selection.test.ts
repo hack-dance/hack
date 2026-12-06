@@ -415,7 +415,7 @@ describe("PR matrix policy", () => {
       selection,
     });
     expect(plan.test_files).toBe(JSON.stringify(selection.files));
-    expect(plan.test_shards).toBe("[4,5,6,7,8]");
+    expect(plan.test_shards).toBe("[5,6,7,8]");
     expect(plan.defer_macos).toBe(true);
     const pools = await classifyTestPools({ repoRoot, files: selection.files });
     expect(pools.linux).toContain(file);
@@ -444,7 +444,7 @@ describe("PR matrix policy", () => {
       full: false,
       selection,
     });
-    expect(plan.test_shards).toBe("[4,5,6,7,8]");
+    expect(plan.test_shards).toBe("[5,6,7,8]");
     expect(plan.defer_macos).toBe(true);
     const pools = await classifyTestPools({ repoRoot, files: selection.files });
     expect(pools.linux).toContain(file);
@@ -490,7 +490,7 @@ describe("PR matrix policy", () => {
         docker_suite: false,
         defer_macos: true,
         build_smoke: false,
-        test_shards: "[4,5,6,7,8]",
+        test_shards: "[5,6,7,8]",
         test_files: JSON.stringify(selection.files),
       });
     }
@@ -513,7 +513,7 @@ describe("PR matrix policy", () => {
       runtime_core: true,
       docker_suite: true,
       build_smoke: false,
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
     });
     expect(await planPullRequest({ ...input, full: true })).toMatchObject({
       defer_macos: false,
@@ -552,7 +552,7 @@ describe("PR matrix policy", () => {
       defer_macos: true,
       docker_suite: false,
       build_smoke: false,
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
     });
     expect(await planPullRequest({ ...input, draft: true })).toMatchObject({
       runtime_core: false,
@@ -641,7 +641,7 @@ describe("PR matrix policy", () => {
       expect(plan).toMatchObject({
         selection_mode: "full",
         runtime_core: true,
-        test_shards: mac ? "[1,2,3,4,5,6,7,8]" : "[4,5,6,7,8]",
+        test_shards: mac ? "[1,2,3,4,5,6,7,8]" : "[5,6,7,8]",
         docker_suite: true,
         defer_macos: !mac,
         build_smoke: true,
@@ -668,7 +668,7 @@ describe("PR matrix policy", () => {
       draft: true,
       compiler_hosts: "[]",
       runtime_core: false,
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
       suite: true,
       test_focus: "",
     });
@@ -689,7 +689,7 @@ describe("PR matrix policy", () => {
         files: ["packages/db/tests/smoke.test.ts"],
       },
     });
-    expect(JSON.parse(linux.test_shards)).toEqual([4, 5, 6, 7, 8]);
+    expect(JSON.parse(linux.test_shards)).toEqual([5, 6, 7, 8]);
     const native = await planPullRequest({
       ...input,
       selection: {

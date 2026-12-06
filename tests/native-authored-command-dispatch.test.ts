@@ -452,14 +452,18 @@ test.each([
   }
 });
 
-test("source CLI omitted backend retains the existing Compose foreground refusal", async () => {
+test("source CLI omitted backend takes a foreground up to the Compose start, not the native runtime (HACK-3014)", async () => {
   const selected = await fixture();
   const value = await invoke({ selected, args: ["up"] });
   expect(value.code).toBe(1);
-  expect(value.stdout + value.stderr).toContain(
-    "whole-project detached startup"
-  );
+  expect(value.stdout + value.stderr).toContain("E_CONFIG_INVALID");
+  expect(value.stdout + value.stderr).not.toContain(PRIVATE);
+  // The start reads the project: the fixture's file is malformed, so it stops
+  // there, as `hack up --detach` does.
   expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
+    true
+  );
+  expect(await Bun.file(join(selected.root, "runtime-called")).exists()).toBe(
     false
   );
   expect(await readdir(join(selected.root, ".hack"))).toEqual([

@@ -543,6 +543,11 @@ import {
 import { tryNativeComposeCommand } from "../lib/native-compose-command.ts";
 import { tryNativeComposeOpen } from "../lib/native-compose-open.ts";
 import {
+  composeUpUsageRefusal,
+  composeUpWaitRefusal,
+  givenOptionNames,
+} from "../lib/native-compose-option-refusal.ts";
+import {
   type NativeOwnerDiagnosticScope,
   retireNativeOwnerStderr,
 } from "../lib/native-detached-stderr.ts";
@@ -9084,7 +9089,17 @@ async function handleUpUnlocked({
     detach: args.options.detach,
     services: args.positionals.services,
     imageTagMode: nativeImageTagMode(args.options),
-    unsupportedOptions: Boolean(args.options.target || args.options.progress),
+    ...refusedNativeFormatOptions({
+      "--target": args.options.target,
+      "--progress": args.options.progress,
+    }),
+    // Raised only on the Compose backend, as a usage error ahead of the
+    // project's prerequisites, like the Compose-format path below.
+    ...composeUpUsageRefusal({
+      wait: args.options.wait,
+      detach: args.options.detach,
+      json: args.options.json,
+    }),
   });
   if (authored !== null) {
     return authored;
@@ -9188,11 +9203,13 @@ async function runUpCommand({
   readonly lockedComposeName?: string;
 }): Promise<number> {
   const detach = args.options.detach || json;
-  if (args.options.wait && !detach) {
-    // An attached Compose `up` does not return; `--wait` applies with -d.
-    throw new CliUsageError(
-      "On the Compose backend, --wait needs -d (or --json): docker compose up --wait runs detached."
-    );
+  // An attached Compose `up` does not return; `--wait` applies with -d.
+  const waitRefusal = composeUpWaitRefusal({
+    wait: args.options.wait,
+    detach,
+  });
+  if (waitRefusal !== undefined) {
+    throw new CliUsageError(waitRefusal);
   }
   const startedAt = performance.now();
   let budgets = resolveDetachedComposeBudgets(detach);
@@ -12086,14 +12103,14 @@ async function handleDownUnlocked({
     overlay: args.options.env,
     json: args.options.json,
     recover: args.options.recoverNativeCompose,
-    unsupportedOptions: [
-      args.options.target,
-      args.options.timeout !== undefined,
-      args.options.pruneCaches,
-      args.options.removeData,
-      args.options.yes,
-      args.options.progress,
-    ].some(Boolean),
+    ...refusedNativeFormatOptions({
+      "--target": args.options.target,
+      "--timeout": args.options.timeout !== undefined,
+      "--prune-caches": args.options.pruneCaches,
+      "--remove-data": args.options.removeData,
+      "--yes": args.options.yes,
+      "--progress": args.options.progress,
+    }),
   });
   if (authored !== null) {
     return authored;
@@ -13910,13 +13927,13 @@ async function handleRestart({
     overlay: args.options.env,
     json: args.options.json,
     services: args.positionals.services,
-    unsupportedOptions: [
-      args.options.target,
-      recover,
-      expectAttempt,
-      legacyPid,
-      args.options.progress,
-    ].some(Boolean),
+    ...refusedNativeFormatOptions({
+      "--target": args.options.target,
+      "--recover-frontend": recover,
+      "--expect-finalization-attempt": expectAttempt,
+      "--expect-frontend-pid": legacyPid,
+      "--progress": args.options.progress,
+    }),
     ...(args.options.wait
       ? { composeUsageRefusal: RESTART_WAIT_ON_COMPOSE_REFUSAL }
       : {}),
@@ -15887,7 +15904,10 @@ async function handleExec({
         service: args.positionals.service,
         command: args.positionals.cmd,
         workdir: args.options.workdir,
-        unsupportedOptions: args.options.expectComposeProject !== undefined,
+        ...refusedNativeFormatOptions({
+          "--expect-compose-project":
+            args.options.expectComposeProject !== undefined,
+        }),
       }),
   });
   if (authored !== null) {
@@ -17139,29 +17159,42 @@ function writeNativeAllLogs(opts: {
   return 0;
 }
 
-function logsHaveUnsupportedNativeOptions(
+/**
+ * Both forms of the options a native-format project refuses: the flag for the
+ * native engine's own refusals, and the names for the Compose-backend line.
+ */
+function refusedNativeFormatOptions(flags: Readonly<Record<string, unknown>>): {
+  readonly unsupportedOptions: boolean;
+  readonly refusedOptions: readonly string[];
+} {
+  const refusedOptions = givenOptionNames(flags);
+  return { unsupportedOptions: refusedOptions.length > 0, refusedOptions };
+}
+
+/** The given flags a native-format project's logs do not take, by flag. */
+function logsUnsupportedNativeOptions(
   options: LogsArgs["options"]
-): boolean {
+): Record<string, boolean> {
   if (activeRuntimeEngine().engine === "native") {
-    return Boolean(
-      options.loki ||
-        options.compose ||
-        options.pretty ||
-        options.query !== undefined ||
-        options.services !== undefined ||
-        options.maxLineBytes !== undefined ||
-        options.until !== undefined ||
-        (options.follow && options.noFollow)
-    );
+    return {
+      "--loki": Boolean(options.loki),
+      "--compose": Boolean(options.compose),
+      "--pretty": Boolean(options.pretty),
+      "--query": options.query !== undefined,
+      "--services": options.services !== undefined,
+      "--max-line-bytes": options.maxLineBytes !== undefined,
+      "--until": options.until !== undefined,
+      "--follow with --no-follow": Boolean(options.follow && options.noFollow),
+    };
   }
-  return Boolean(
-    options.loki ||
-      options.query ||
-      options.services ||
-      options.maxLineBytes !== undefined ||
-      options.since ||
-      options.until
-  );
+  return {
+    "--loki": Boolean(options.loki),
+    "--query": Boolean(options.query),
+    "--services": Boolean(options.services),
+    "--max-line-bytes": options.maxLineBytes !== undefined,
+    "--since": Boolean(options.since),
+    "--until": Boolean(options.until),
+  };
 }
 
 async function handleLogs({
@@ -17202,8 +17235,10 @@ async function handleLogs({
       json: args.options.json,
       pretty: args.options.pretty,
     }),
-    unsupportedOptions:
-      expected !== undefined || logsHaveUnsupportedNativeOptions(args.options),
+    ...refusedNativeFormatOptions({
+      "--expect-compose-project": expected !== undefined,
+      ...logsUnsupportedNativeOptions(args.options),
+    }),
   });
   if (authored !== null) {
     return authored;

@@ -1,0 +1,56 @@
+---
+title: FinishCopy · seed new volumes from adopted ones
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    state "active (adopted owner)" as active
+    state "prepared (stopped, space ok)" as prepared
+    state "copying (seed pending)" as copying
+    state "enrollment unknown" as expected
+    state "partial copy" as partial
+    state "verified" as verified
+    state "switching (native current)" as switching
+    state "finished (native owner)" as finished
+    state "rollback refused" as refused
+
+    [*] --> active
+    active --> prepared : finish [project stopped]
+    prepared --> copying : seed starts
+    copying --> expected : enroll interrupted
+    expected --> copying : abandon unused seed
+    copying --> partial : copy cut off
+    partial --> copying : empty target, recopy
+    copying --> verified : manifests match
+    verified --> switching : native commit
+    switching --> finished : write finished
+    prepared --> active : rollback
+    copying --> active : rollback, remove seed
+    verified --> active : rollback, remove seed
+    switching --> refused : rollback
+    finished --> refused : rollback
+
+    note right of copying
+        No workload can mount a
+        target: the seed is never
+        current and every other
+        operation refuses.
+    end note
+
+    note right of finished
+        Originals are never
+        touched or deleted.
+    end note
+
+    class active ok
+    class finished ok
+    class verified ok
+    class prepared wait
+    class copying wait
+    class switching wait
+    class expected fail
+    class partial fail
+    class refused fail

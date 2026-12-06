@@ -37,6 +37,10 @@ reservation pins every acquired claim before returning. Persist this reference i
 the private generated-document metadata; never put these anchors in engine labels
 or public logs. `reopen(reference)` validates the saved reference and claims for
 saved operations without gaining live completion authority.
+`assertHeld(reference)` makes the same validation, also proves that every
+claim of the attempt is still active with its original token and inode, and
+returns the same attempt. A caller that needs both reads the journals once
+(HACK-2992).
 Issued attempts, references, anchors and hostname arrays are frozen. Live
 capabilities bind their originally issued reference separately from caller input;
 retargeting an object cannot complete another attempt. Operation options and proof

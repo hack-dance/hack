@@ -1559,7 +1559,15 @@ async function readInputs(
         observed
       );
       try {
-        const attempt = await claims.reopen(meta.routingClaims);
+        // One scan of the claim journals per read. The held check reads every
+        // journal a reopen reads and returns the attempt it proved, so the
+        // attempt is compared from the scan that also proved the tokens. Only
+        // a release in progress, which no longer holds them, reopens instead.
+        const current = preparing ? undefined : await publicationState(ctx);
+        const attempt =
+          current?.routingHandoff === "releasing"
+            ? await claims.reopen(meta.routingClaims)
+            : await claims.assertHeld(meta.routingClaims);
         if (
           attempt.reference.generationIdentity !== selected.id ||
           JSON.stringify(attempt.hostnames) !==
@@ -1572,10 +1580,6 @@ async function readInputs(
             )
         ) {
           refuse();
-        }
-        const current = preparing ? undefined : await publicationState(ctx);
-        if (current?.routingHandoff !== "releasing") {
-          await claims.assertHeld(meta.routingClaims);
         }
       } finally {
         await claims.close();
@@ -4088,7 +4092,9 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
         refuse("E_LEGACY_ADOPTION_CHANGED");
       }
       await recheckDirectories(directories);
-      await gitCheckout.assertFresh();
+      // That batch holds the checkout's folders, so the checkout does not
+      // recheck a `.git` directory a second time directly after it.
+      await gitCheckout.assertFresh({ directoriesRechecked: true });
       const currentIgnore = await readPrivate(ignorePath, 2);
       if (
         !sameFile(ignore.info, currentIgnore.info) ||

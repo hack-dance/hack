@@ -163,6 +163,9 @@ versions refuse; omitted fields retain their documented defaults.
   `{ "exec": [] }` form clears the image entrypoint; an empty `command.exec`
   still refuses. A nonempty argv needs a nonempty executable. Omission preserves
   image defaults. Optional `init` is a strict boolean; explicit false stays false.
+  On the Compose backend a `shell` command or entrypoint with no authored `init`
+  runs under an init process so that it stops promptly; see
+  [stopping a shell command](native-compose-renderer.md#stopping-a-shell-command).
 - Optional `shutdown` has `signal`, `grace`, or both. Signals use the 31 canonical
   `SIG`-prefixed Linux names enumerated in the schema; aliases, numeric
   signals and realtime signal tokens refuse. Grace is a positive integer in

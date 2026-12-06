@@ -709,6 +709,31 @@ function foregroundStartFailure(opts: {
   }
   return httpsCleanupFailure(opts.httpsAcquisitionFailure, opts.error);
 }
+/**
+ * The stop request a failed foreground start ended with, if any. This start's
+ * own recorded request wins, with its exit code. A runtime request child that
+ * the same terminal signal ended can report before this process has run its
+ * own signal handler (HACK-3042): that child's stop signal is then the stop
+ * request, with the signal's exit code. The controller is left as it is, so a
+ * handler that runs later still counts as the first request, not as a forced
+ * stop.
+ */
+function foregroundStartStop(opts: {
+  readonly error: unknown;
+  readonly aborted: boolean;
+  readonly interruptedExit: number;
+}): { readonly requested: boolean; readonly interruptedExit: number } {
+  if (opts.aborted) {
+    return { requested: true, interruptedExit: opts.interruptedExit };
+  }
+  if (isNativeRuntimeStopError(opts.error)) {
+    return {
+      requested: true,
+      interruptedExit: opts.error.stopSignal === "SIGTERM" ? 143 : 130,
+    };
+  }
+  return { requested: false, interruptedExit: opts.interruptedExit };
+}
 function canceled(): Error {
   return new NativeStartupCanceledError();
 }
@@ -5180,12 +5205,17 @@ async function startNativeProjectAttempt(
       }
       throw nativeStartOutcomeUnknown();
     }
+    const stop = foregroundStartStop({
+      error,
+      aborted: controller.signal.aborted,
+      interruptedExit: stopSignals.interruptedExit(),
+    });
     throw foregroundStartFailure({
       error,
-      stopRequested: controller.signal.aborted,
+      stopRequested: stop.requested,
       servicesRequested,
       httpsAcquisitionFailure,
-      interruptedExit: stopSignals.interruptedExit(),
+      interruptedExit: stop.interruptedExit,
     });
   } finally {
     cancelAwsExpiry?.();

@@ -2,24 +2,31 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  NATIVE_GRAPH_ADMISSION_CODE,
-  NATIVE_GRAPH_ADMISSION_MESSAGE,
-  nativeConsumerAdmitsImages,
-} from "../src/lib/native-authored-image-admission.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 /**
- * HACK-1300: with the native backend selected, `config validate` refuses a
- * selected image that the native consumer would refuse at plan and serve.
- * Every CLI case uses a stub compiler and a temporary HOME; nothing reaches a
- * runtime, registry, Docker socket or the real home directory.
+ * HACK-1300, HACK-3008: with the native engine selected, `config validate`
+ * accepts every image reference form `hack up` resolves (a tag, a registry
+ * host, a repository digest, a content ID) and refuses, by service and
+ * reference, only a form `hack up` refuses. The `pull_policy` refusal needs
+ * the real compiler and is covered in `doctor-native-format.test.ts`.
+ *
+ * Every CLI case uses a stub compiler and a temporary HOME, and names no native
+ * runtime (`HACK_NATIVE_BINARY` is not a path), so the answer is this
+ * frontend's own check on every platform; the runtime's half of the check is
+ * covered against a stand-in in `native-authored-images.test.ts`. Nothing
+ * reaches a runtime, registry, Docker socket or the real home directory.
  */
 const root = resolve(import.meta.dir, "..");
 /** Each case spawns the source CLI; its cold start can exceed bun's default. */
 const CLI_TIMEOUT_MS = 30_000;
 const CONTENT_ID = `sha256:${"d".repeat(64)}`;
 const DIGEST = `docker.io/library/busybox@sha256:${"e".repeat(64)}`;
+const FORMS =
+  "use name:tag, registry-host/name:tag, name@sha256:<digest> or a sha256:<image ID>";
+const REASON = `is not an image reference the native engine accepts; ${FORMS}`;
+const HOW_UP_REFUSES =
+  "hack up refuses this project with E_NATIVE_PROJECT_UNSUPPORTED (native_image_reference).";
 let directory = "";
 
 beforeEach(async () => {
@@ -40,47 +47,17 @@ function plan(images: Readonly<Record<string, string>>, jobs = {}) {
   };
 }
 
-test("only sha256 content IDs of selected workloads are admitted", () => {
-  expect(nativeConsumerAdmitsImages(plan({ web: CONTENT_ID }))).toBe(true);
-  expect(
-    nativeConsumerAdmitsImages(plan({}, { seed: { image: CONTENT_ID } }))
-  ).toBe(true);
-  // Build-only workloads are the native planner's own subset refusal.
-  expect(
-    nativeConsumerAdmitsImages(plan({}, { seed: { build: { context: "." } } }))
-  ).toBe(true);
-  for (const image of [
-    DIGEST,
-    `busybox@sha256:${"e".repeat(64)}`,
-    "busybox:1.37",
-    "busybox",
-    `sha256:${"D".repeat(64)}`,
-    `sha256:${"d".repeat(63)}`,
-    ` ${CONTENT_ID}`,
-  ]) {
-    expect(nativeConsumerAdmitsImages(plan({ web: image }))).toBe(false);
-    expect(
-      nativeConsumerAdmitsImages(plan({ web: CONTENT_ID }, { seed: { image } }))
-    ).toBe(false);
-  }
-  for (const malformed of [
-    null,
-    [],
-    { services: [] },
-    { services: { web: null } },
-    { services: { web: { image: 1 } } },
-  ]) {
-    expect(nativeConsumerAdmitsImages(malformed)).toBe(false);
-  }
-});
-
-test("the TypeScript refusal is byte-identical to the native lowering refusal", async () => {
-  const source = await Bun.file(
-    join(root, "packages/runtime-core/src/provider/graph/native/mod.rs")
-  ).text();
-  expect(source).toContain(
-    `"${NATIVE_GRAPH_ADMISSION_CODE}",\n        "${NATIVE_GRAPH_ADMISSION_MESSAGE}",`
+test("the bare native_graph_admission text is the runtime's alone", async () => {
+  // The frontend no longer repeats the runtime's value-free refusal for an
+  // image: a reference it can name is refused by name, before the runtime.
+  const frontend = await Promise.all(
+    ["src/commands/config-validate.ts", "src/commands/doctor.ts"].map((file) =>
+      Bun.file(join(root, file)).text()
+    )
   );
+  for (const source of frontend) {
+    expect(source).not.toContain("native_graph_admission");
+  }
 });
 
 async function runValidate(opts: {
@@ -144,6 +121,8 @@ async function runValidate(opts: {
           PATH: "/usr/bin:/bin",
           HACK_LOGGER: "console",
           HACK_CONFIG_COMPILER_BINARY: compiler,
+          // Not a path: no native runtime is asked, on any platform.
+          HACK_NATIVE_BINARY: "none",
           ...(opts.backend === undefined
             ? {}
             : { HACK_RUNTIME_BACKEND: opts.backend }),
@@ -163,15 +142,14 @@ async function runValidate(opts: {
 }
 
 test.each([
-  ["repository digest, explicit file", DIGEST, false],
-  ["repository digest, discovered project", DIGEST, true],
-  ["registry tag, explicit file", "busybox:1.37", false],
+  ["a character outside the reference class, explicit file", false],
+  ["a character outside the reference class, discovered project", true],
 ])(
-  "native backend refuses a %s closed, before any state",
-  async (_name, image, project) => {
+  "native engine refuses %s by service and reference, before any state",
+  async (_name, project) => {
     const result = await runValidate({
       backend: "native",
-      images: { web: image },
+      images: { web: "busybox:1.37.0!", api: "busybox:1.37.0" },
       project,
     });
     expect(result.exit).toBe(1);
@@ -179,11 +157,21 @@ test.each([
       transport_version: 1,
       ok: false,
       error: {
-        code: NATIVE_GRAPH_ADMISSION_CODE,
-        message: NATIVE_GRAPH_ADMISSION_MESSAGE,
+        code: "native_image_reference",
+        message: `Service web: image busybox:1.37.0! ${REASON} (native_image_reference).\n${HOW_UP_REFUSES}`,
+        images: [
+          {
+            workloads: ["web"],
+            reference: "busybox:1.37.0!",
+            code: "native_image_reference",
+            reason: REASON,
+          },
+        ],
       },
     });
-    expect(result.stdout + result.stderr).not.toContain("busybox");
+    expect(result.stdout + result.stderr).not.toContain(
+      "native_graph_admission"
+    );
     // No runtime, registry or project state was created: only the fixture remains.
     expect((await readdir(directory)).sort()).toEqual(
       [
@@ -205,28 +193,43 @@ test.each([
 );
 
 test(
-  "native human refusal is one closed line without help or stack",
+  "native human refusal names each service and reference, without help or stack",
   async () => {
     const result = await runValidate({
       backend: "native",
-      images: { web: DIGEST },
+      images: {
+        web: `sha256:${"D".repeat(64)}`,
+        api: `sha256:${"D".repeat(64)}`,
+        db: "busybox:1.37.0!",
+      },
       json: false,
     });
     expect(result.exit).toBe(1);
     expect(result.stdout).toBe("");
+    // One line per reference, in the order of the references' text.
     expect(result.stderr).toBe(
-      `${NATIVE_GRAPH_ADMISSION_CODE}: ${NATIVE_GRAPH_ADMISSION_MESSAGE}\n`
+      `native_image_reference: Service db: image busybox:1.37.0! ${REASON} (native_image_reference).\nServices api, web: image sha256:${"D".repeat(64)} ${REASON} (native_image_reference).\n${HOW_UP_REFUSES}\n`
     );
   },
   CLI_TIMEOUT_MS
 );
 
 test.each([
+  ["native engine, registry tag", "native", "busybox:1.37.0"],
+  ["native engine, name without a tag", "native", "busybox"],
+  ["native engine, registry host", "native", "ghcr.io/example/app:1.2.3"],
+  ["native engine, repository digest", "native", DIGEST],
+  ["native engine, content ID", "native", CONTENT_ID],
   ["unset backend, repository digest", undefined, DIGEST],
   ["compose backend, repository digest", "compose", DIGEST],
-  ["native backend, content ID", "native", CONTENT_ID],
+  // The Compose engine has its own image handling; this check is the native engine's.
+  [
+    "compose backend, a form the native engine refuses",
+    "compose",
+    "busybox:1!",
+  ],
 ])(
-  "control: %s stays valid",
+  "%s is valid",
   async (_name, backend, image) => {
     const result = await runValidate({ backend, images: { web: image } });
     expect(result.exit).toBe(0);
@@ -234,6 +237,21 @@ test.each([
       ok: true,
       plan: { services: { web: { image } } },
     });
+  },
+  CLI_TIMEOUT_MS
+);
+
+test(
+  "native engine, discovered project: a registry tag is valid and creates no state",
+  async () => {
+    const result = await runValidate({
+      backend: "native",
+      images: { web: "busybox:1.37.0" },
+      project: true,
+    });
+    expect(result.exit).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: true });
+    expect(await readdir(result.home, { recursive: true })).toEqual([]);
   },
   CLI_TIMEOUT_MS
 );

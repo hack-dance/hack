@@ -45,6 +45,12 @@ export type NativeAuthoredReview = {
       readonly local_resolution_hash: string;
       readonly environment_policy_hash: string;
       readonly selected_profiles: readonly string[];
+      /**
+       * Present only when the graph source pinned authored image references
+       * to content IDs (HACK-3008): the hash of those pins, which the review
+       * identity covers. Absent, the review is what it was before.
+       */
+      readonly image_pins_hash?: string;
     };
   };
   readonly review_id: string;
@@ -66,6 +72,29 @@ export type NativeAuthoredRoute = {
   readonly hostnames: readonly string[];
   readonly port: number;
 };
+/**
+ * The address of a ready run's published route (HACK-3013): its hostname on
+ * the HTTPS port the machine serves native routes on, written without the
+ * port when that is 443. Undefined when the run published no route or the
+ * machine has no native HTTPS port, so no address is invented. Pure.
+ */
+export function nativeAuthoredRouteAddress(opts: {
+  readonly route: NativeAuthoredRoute | undefined;
+  readonly httpsPort: number | null | undefined;
+}): string | undefined {
+  const hostname = opts.route?.hostnames[0];
+  const port = opts.httpsPort;
+  if (
+    hostname === undefined ||
+    typeof port !== "number" ||
+    !Number.isSafeInteger(port) ||
+    port < 1 ||
+    port > 65_535
+  ) {
+    return;
+  }
+  return `https://${hostname}${port === 443 ? "" : `:${port}`}`;
+}
 const HOSTNAME =
   /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 /** One to eight sorted, distinct canonical hostnames and a port; anything else refuses. */
@@ -394,16 +423,21 @@ export function parseNativeAuthoredReview(
     !hash(provenance.namespace) ||
     typeof provenance.run !== "string" ||
     !HEX32.test(provenance.run) ||
-    !fields(input, [
-      "semantic_hash",
-      "local_resolution_hash",
-      "environment_policy_hash",
-      "selected_profiles",
-    ]) ||
+    !fields(
+      input,
+      [
+        "semantic_hash",
+        "local_resolution_hash",
+        "environment_policy_hash",
+        "selected_profiles",
+      ],
+      ["image_pins_hash"]
+    ) ||
     !hash(input.semantic_hash) ||
     !hash(input.local_resolution_hash) ||
     !hash(input.environment_policy_hash) ||
-    !profiles(input.selected_profiles)
+    !profiles(input.selected_profiles) ||
+    !(input.image_pins_hash === undefined || hash(input.image_pins_hash))
   ) {
     return refused();
   }
@@ -418,6 +452,11 @@ export function parseNativeAuthoredReview(
         local_resolution_hash: input.local_resolution_hash,
         environment_policy_hash: input.environment_policy_hash,
         selected_profiles: [...input.selected_profiles],
+        // Last and only when present, as the runtime serializes it: the
+        // identity below hashes this exact text.
+        ...(input.image_pins_hash === undefined
+          ? {}
+          : { image_pins_hash: input.image_pins_hash }),
       },
     },
     review_id: value.review_id,

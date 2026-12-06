@@ -5098,6 +5098,23 @@ fn resolve_named_user(
     Ok(())
 }
 
+/// The code of a start whose service names an image the native VM does not hold.
+const IMAGE_NOT_LOADED: &str = "graph_image_not_loaded";
+
+/// The refusal of a pinned image the engine does not have (HACK-3012). The engine's
+/// own not-found answer names neither the cause nor the service, and a start that
+/// ends on it leaves the user nothing to act on. Every other failure passes unchanged.
+fn image_not_loaded(service: &str, failure: CandidateError) -> CandidateError {
+    if failure.code != "engine_not_found" {
+        return failure;
+    }
+    error(
+        IMAGE_NOT_LOADED,
+        "The image of this service is not loaded in the native VM; nothing of the service was created.",
+    )
+    .with_service(service)
+}
+
 fn verify_images(
     engine: &Engine<'_>,
     resources: &BTreeMap<String, Resource>,
@@ -5115,14 +5132,16 @@ fn verify_images(
             .get(&format!("container:{service}"))
             .filter(|resource| resource.kind == Kind::Container)
             .ok_or_else(|| error("graph_image", "Selected service has no container resource."))?;
-        let image = engine.request(
-            Method::GET,
-            &format!(
-                "/v1.53/images/{}/json",
-                resource.image.as_deref().expect("image")
-            ),
-            None,
-        )?;
+        let image = engine
+            .request(
+                Method::GET,
+                &format!(
+                    "/v1.53/images/{}/json",
+                    resource.image.as_deref().expect("image")
+                ),
+                None,
+            )
+            .map_err(|failure| image_not_loaded(&resource.key, failure))?;
         if image["Id"].as_str() != resource.image.as_deref()
             || !admitted_architecture(engine, resource, &image)
         {
@@ -5189,6 +5208,44 @@ fn verify_images(
     // Every wrapped service is checked before the first refusal is reported.
     refusals.finish()?;
     Ok(expected)
+}
+
+#[cfg(test)]
+mod image_not_loaded_tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_image_the_engine_does_not_have_is_named_with_its_service() {
+        // The engine's own answer carries a formatted message, which never leaves the runtime.
+        let absent = CandidateError::new("engine_not_found", format!("status {}", 404));
+        assert!(!absent.message_fixed);
+        let refused = image_not_loaded("web-1.api_x", absent);
+        assert_eq!(refused.code, IMAGE_NOT_LOADED);
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            json!({
+                "code": "graph_image_not_loaded",
+                "message": "The image of this service is not loaded in the native VM; nothing of the service was created.",
+                "message_fixed": true,
+                "service": "web-1.api_x"
+            })
+        );
+    }
+
+    #[test]
+    fn every_other_engine_failure_passes_unchanged() {
+        for code in [
+            "engine_rejected",
+            "engine_protocol",
+            "native_graph_canceled",
+        ] {
+            let failure = CandidateError::new(code, format!("status {}", 500));
+            let passed = image_not_loaded("web", failure);
+            assert_eq!(passed.code, code);
+            assert_eq!(passed.message, "status 500");
+            assert!(passed.service.is_none() && !passed.message_fixed);
+        }
+    }
 }
 
 #[cfg(test)]

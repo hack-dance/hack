@@ -2,6 +2,11 @@ import { ChildProcess, spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { NativeAuthoredProjectStartError } from "../../src/backends/native-authored-project-start.ts";
+import {
+  type NativeAuthoredOwnerFailure,
+  nativeAuthoredStartCause,
+} from "../../src/backends/native-authored-start-cause.ts";
 import {
   batchImageFailure,
   NativeImageBatchError,
@@ -18,6 +23,7 @@ import {
   startupTimingSpawn,
   withCommandTimings,
 } from "../../src/lib/command-timings.ts";
+import { nativeAuthoredStartFailureExit } from "../../src/lib/native-authored-command.ts";
 import type { NativeDetachedStartPhase } from "../../src/lib/native-detached-start-deadline.ts";
 import {
   nativeDetachedUnitFinished,
@@ -366,6 +372,96 @@ async function publishFixturePrestartFailure(
   );
 }
 
+/**
+ * HACK-3012 modes: a native-format start its graph owner ended after the pool
+ * was ready, by what the start left behind and what the owner said.
+ * tests/native-detached-up.test.ts repeats the sentences.
+ */
+const AUTHORED_FAILURES: Readonly<
+  Record<
+    string,
+    {
+      readonly outcome: NativeAuthoredProjectStartError["outcome"];
+      readonly failure?: NativeAuthoredOwnerFailure;
+      readonly plan?: unknown;
+    }
+  >
+> = {
+  // The image of a service is not in the native VM; the run was cleaned up.
+  "authored-image-missing": {
+    outcome: "removed",
+    failure: {
+      nativeCode: "graph_image_not_loaded",
+      nativeMessage:
+        "The image of this service is not loaded in the native VM; nothing of the service was created.",
+      nativeService: "web",
+    },
+    plan: { services: { web: { image: `sha256:${"a".repeat(64)}` } } },
+  },
+  // The pool has no capacity for the project's route; nothing was reserved.
+  "authored-bridge-capacity": {
+    outcome: "unreserved",
+    failure: {
+      nativeCode: "bridge_unavailable",
+      nativeMessage: "The pool has no application bridge capacity.",
+    },
+  },
+  // A failure whose cleanup was not confirmed: the evidence is kept.
+  "authored-retained": {
+    outcome: "retained",
+    failure: {
+      nativeCode: "graph_port_publication",
+      nativeMessage:
+        "Native publishes only TCP ports; keep UDP publication on the Compose backend.",
+      nativeService: "web",
+    },
+  },
+  // The owner named no cause: the outcome still crosses.
+  "authored-no-cause": { outcome: "removed" },
+};
+
+/** HACK-3012: the same owner ending with an error that is not a closed report. */
+const AUTHORED_SILENT = "authored-silent";
+const AUTHORED_MODES = [...Object.keys(AUTHORED_FAILURES), AUTHORED_SILENT];
+
+/**
+ * Fail as a native-format `up` does in its detached owner (HACK-3012): the
+ * command opens the refusal phase before it starts, the pool is reported
+ * ready, the start fails, and the closed error the command throws goes to the
+ * launcher the way the CLI entry sends an owner's error.
+ */
+async function publishFixtureAuthoredFailure(
+  fixtureMode: string
+): Promise<void> {
+  const spec = AUTHORED_FAILURES[fixtureMode];
+  if (!AUTHORED_MODES.includes(fixtureMode)) {
+    return;
+  }
+  nativeDetachedUpPrestart(true);
+  nativeDetachedUnitFinished({ kind: "pool-ready" });
+  if (!spec) {
+    // Not a closed report: nothing of it may cross, in the phase or not.
+    await nativeDetachedUpFailure(new Error("synthetic-private-value"));
+    return;
+  }
+  try {
+    nativeAuthoredStartFailureExit(
+      new NativeAuthoredProjectStartError({
+        outcome: spec.outcome,
+        canceled: false,
+        stage: "runtime",
+        nativeCode: spec.failure?.nativeCode,
+        ownerCause: nativeAuthoredStartCause({
+          failure: spec.failure,
+          plan: spec.plan,
+        }),
+      })
+    );
+  } catch (error) {
+    await nativeDetachedUpFailure(error);
+  }
+}
+
 /** Malformed pre-VM refusals the launcher must ignore. */
 function sendUnsafePrestartRefusals(fixtureMode: string): void {
   if (fixtureMode !== "unsafe-prestart-refusal") {
@@ -587,6 +683,7 @@ if (role === "channel-holder") {
       "prestart-long",
       "prestart-hook-long-line",
       "prestart-persistent-hook",
+      ...AUTHORED_MODES,
       "slow-runtime",
       "images-ceiling",
       "images-wait-ceiling",
@@ -706,9 +803,11 @@ if (role === "channel-holder") {
         return 1;
       }
       await publishFixturePrestartFailure(mode, root);
+      await publishFixtureAuthoredFailure(mode);
       if (
         [
           ...PRESTART_MODES,
+          ...AUTHORED_MODES,
           "fail",
           "builder-missing",
           "build-registry-limit",

@@ -232,7 +232,7 @@ Read [CI](../../../.github/workflows/ci.yml) for current hosted gates. A local p
 does not mean CI ran.
 
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
-light PRs run only the five Linux shards and report selected macOS paths as
+light PRs run only the four Linux shards and report selected macOS paths as
 deferred to the integration run. `ci:mac`/`ci:e2e` opt into selected tiers;
 `ci:full` opts into all ordinary PR tiers. Ready CLI-source PRs (`src/`, `index.ts`, `packages/cli/`) retain Linux x64
 Config compiler and relocated acceptance, including refusal HOME/output contracts.

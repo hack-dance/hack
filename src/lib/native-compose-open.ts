@@ -1,5 +1,8 @@
+import { realpath } from "node:fs/promises";
 import { CliUsageError } from "../cli/command.ts";
 import { HackCliError } from "./cli-result.ts";
+import { nativeAuthoredCommandEnvironment } from "./native-authored-command.ts";
+import { nativeAuthoredOpen } from "./native-authored-open.ts";
 import { selectLegacyComposeAdoptedRoot } from "./native-compose-adoption-command.ts";
 import {
   LegacyComposeAdoptedGenerationError,
@@ -150,9 +153,15 @@ export function resolveNativeComposeOpenOrigin(opts: {
 }
 
 /**
- * Select native inputs before legacy context/registration. Read the immutable saved
- * routing report under its generation lease. Retained routing also rechecks its
- * original resource owner; neither path compiles, decrypts or invents a host.
+ * Select native inputs before legacy context/registration. On the Compose
+ * backend, read the immutable saved routing report under its generation lease.
+ * Retained routing also rechecks its original resource owner; neither of those
+ * paths compiles, decrypts or invents a host.
+ *
+ * A native-format project on the native engine has no saved generation: its
+ * address is resolved from its configuration and the machine's native HTTPS
+ * port, whether or not it runs (HACK-3024, {@link nativeAuthoredOpen}). An
+ * adopted Compose project still needs the Compose backend.
  */
 export async function tryNativeComposeOpen(
   input: NativeComposeOpenOptions
@@ -199,6 +208,16 @@ export async function tryNativeComposeOpen(
   const selected = await selectNativeComposeProject(opts);
   if (!selected) {
     return null;
+  }
+  if (activeRuntimeEngine().engine === "native") {
+    return await nativeAuthoredOpen({
+      // The root a start uses: machine settings are kept for that path.
+      projectRoot: await realpath(selected.projectRoot),
+      instance: opts.instance,
+      target: opts.target,
+      prefer: opts.prefer,
+      env: nativeAuthoredCommandEnvironment(),
+    });
   }
   requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
   try {

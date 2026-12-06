@@ -829,6 +829,46 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // Which transport a planned routing or ownership read uses, the Docker CLI
+    // or one request on the engine socket; see
+    // docs/reference/native-compose-ownership.md.
+    name: "native-engine-read-transport",
+    module: "EngineReads",
+    states: 1536,
+    invariant: "SameEngine",
+    fields: ["explicit = FALSE", "wrong = TRUE"],
+    additionalControls: [
+      {
+        name: "one-table",
+        negative: true,
+        invariant: "Safe",
+        fields: ["binding = 2", "stale = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "fallback",
+        negative: true,
+        invariant: "NoFallback",
+        fields: ["fellBack = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "direct-context-reachable",
+        negative: true,
+        invariant: "NeverDirectContext",
+        fields: ["explicit = FALSE", "directContext = TRUE", "wrong = FALSE"],
+        workers: 1,
+      },
+      {
+        name: "cli-kept-reachable",
+        negative: true,
+        invariant: "NeverKeepsCli",
+        fields: ["keptCli = TRUE"],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "native-storage-witness",
     module: "Witness",
     states: 352,

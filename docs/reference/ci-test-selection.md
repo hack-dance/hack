@@ -157,6 +157,10 @@ test fails when a Doctor test file would run only on macOS.
 `tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
 the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
 on the Compose backend, which need no engine, and takes about ten Linux seconds.
+`tests/native-compose-engine-reads.test.ts` is listed for the opposite reason:
+the platform pattern would keep it on Linux, and its direct Engine API reads on
+a Unix socket also have to hold on macOS, where a Docker context is the usual
+selection.
 The
 deferral report separates files already run on Linux
 from files awaiting all execution; both still await macOS qualification.

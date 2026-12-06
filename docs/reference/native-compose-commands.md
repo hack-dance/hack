@@ -70,6 +70,13 @@ A Compose-file project differs here: its foreground `hack up` stays attached to
 `docker compose up`, and Ctrl-C leaves the containers stopped, keeps the network
 and skips down hooks.
 
+`--wait` belongs to a detached start. `hack up --wait` without `--detach` or
+`--json` is a usage error on the Compose backend, with the same line for both
+configuration formats: `On the Compose backend, --wait needs -d (or --json):
+docker compose up --wait runs detached.` A detached start of a native-format
+project always waits for its services and routes, as described below, so
+`hack up --detach --wait` is accepted and behaves as `hack up --detach`.
+
 Startup runs in two phases. Native image
 builds use the image budget (`HACK_COMPOSE_IMAGE_TIMEOUT_MS`, default 30
 minutes); container start, readiness and route verification then use the start

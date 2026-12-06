@@ -107,3 +107,36 @@ export function nativeComposeOptionRefusal(
   }
   return null;
 }
+
+/**
+ * `hack up --wait` without `-d` or `--json` on the Compose backend, in either
+ * configuration format: `docker compose up --wait` runs detached, so an
+ * attached `up` cannot take it.
+ */
+export const UP_WAIT_ON_COMPOSE_REFUSAL =
+  "On the Compose backend, --wait needs -d (or --json): docker compose up --wait runs detached.";
+
+/**
+ * The usage error for `hack up` with these flags on the Compose backend, or
+ * undefined when they are accepted. `--json` implies a detached start.
+ */
+export function composeUpWaitRefusal(flags: {
+  readonly wait?: boolean;
+  readonly detach?: boolean;
+  readonly json?: boolean;
+}): string | undefined {
+  return flags.wait && !(flags.detach || flags.json)
+    ? UP_WAIT_ON_COMPOSE_REFUSAL
+    : undefined;
+}
+
+/**
+ * {@link composeUpWaitRefusal} as the dispatch option of a native-format
+ * project: raised there only when the backend is Compose.
+ */
+export function composeUpUsageRefusal(
+  flags: Parameters<typeof composeUpWaitRefusal>[0]
+): { readonly composeUsageRefusal?: string } {
+  const refusal = composeUpWaitRefusal(flags);
+  return refusal === undefined ? {} : { composeUsageRefusal: refusal };
+}

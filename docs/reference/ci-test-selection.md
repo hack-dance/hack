@@ -153,7 +153,11 @@ files that the platform pattern would keep on macOS: a pull request that adds or
 rewords a Doctor row runs every Doctor test on its Linux shards, where the cases
 that need macOS skip themselves. Together they take about two Linux minutes when
 all are selected, most of it in `tests/doctor-fix-noninteractive.test.ts`. A
-test fails when a Doctor test file would run only on macOS. The
+test fails when a Doctor test file would run only on macOS.
+`tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
+the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
+on the Compose backend, which need no engine, and takes about ten Linux seconds.
+The
 deferral report separates files already run on Linux
 from files awaiting all execution; both still await macOS qualification.
 Each file retains its suite

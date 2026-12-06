@@ -225,6 +225,43 @@ retains the private journal and input. Journal bytes do not replace these actual
 stop and absence observations. Ordinary command admission calls this port on the
 cataloged platforms; PostgreSQL data roots and crash durability remain unqualified.
 
+### Holder read on a busy engine
+
+One holder read lists every volume and container on the engine, inspects the
+mounts of every listed container, inspects the selected volume again and lists
+both again. It is accepted only when the two lists are identical, so every
+container that could hold the volume was present, and was read, between them.
+
+On an engine where other projects start and remove containers, a list often
+differs although nothing touched this project (HACK-3025). The read then discards
+everything it saw and starts again from the engine identity, up to eight attempts
+in all. The rule that accepts a read is unchanged: each attempt is a complete
+read between two identical lists, and a repeat keeps nothing from a discarded
+attempt. A new container that mounts the selected volume is therefore read and
+judged by the same holder rules on the attempt that lists it.
+
+![One storage holder read on a busy engine](../diagrams/native-storage-holder-read.svg)
+
+These still refuse at once, with no repeat: a change to the selected volume
+itself, a different engine, a holder the rules do not admit, and a failed or
+short container inspect while the container list is unchanged. A listed
+container that is removed before its inspect makes Docker fail the whole
+inspect; the read lists again, and repeats only when that list differs.
+
+An engine that changes during all eight attempts refuses with the reason
+`engine-inventory-changed`. The summary says that other containers or volumes
+kept changing and to retry when that activity settles. The reason is kept past
+the carrier deadline, because a larger storage budget does not address it.
+
+Limits. A holder that mounts the volume and is removed before a complete
+attempt is not observed; that was already so for one removed just before the
+read began. The repeat adds at most seven further reads to one observation, and
+all of them count against the same carrier deadline. A refusal after the helper
+intent is written still leaves the project pending, like any other carrier
+refusal (HACK-3018). The model is
+[native-storage-holder-read](../../tests/models/tla/native-storage-holder-read/HolderRead.tla);
+see [the coverage map](v5-model-coverage.md).
+
 ### Fence cost within one command
 
 Every engine-ID fence, target observation and executable identity check still

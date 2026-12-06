@@ -2,6 +2,11 @@ import { isRecord } from "./guards.ts";
 import { createNativeComposeProbe } from "./native-compose-ownership.ts";
 import { NativeComposeRoutingError } from "./native-compose-routing.ts";
 
+/**
+ * Lists one inventory pass may inspect while listed containers disappear under
+ * it. Every attempt inspects a whole fresh list; none relaxes the policy.
+ */
+export const NATIVE_COMPOSE_ROUTE_INVENTORY_ATTEMPTS = 8;
 const ID = /^[a-f0-9]{64}$/;
 const SITE_SEPARATOR = /[\s,]+/;
 // Read only root site labels. Never fetch full config, environment, images or
@@ -158,20 +163,46 @@ export async function assertNativeComposeRouteInventory(
         "--format",
         "{{json .ID}}",
       ]);
-    // Fence the relevant policy twice. Unrelated worktree containers may be
-    // created between reads; their existence does not conflict with these hosts.
-    for (let pass = 0; pass < 2; pass++) {
-      const selected = ids(await list());
+    // Docker fails the whole inspect when a listed container is already gone.
+    // The new list then lacks that container, and the pass starts again on it.
+    // Any other failure, or a failure with every listed container still
+    // present, refuses.
+    const inspect = async (
+      selected: readonly string[]
+    ): Promise<string[] | null> => {
       for (let offset = 0; offset < selected.length; offset += 64) {
         const batch = selected.slice(offset, offset + 64);
-        const text = await probe([
-          "container",
-          "inspect",
-          "--format",
-          FORMAT,
-          ...batch,
-        ]);
+        let text: string;
+        try {
+          text = await probe([
+            "container",
+            "inspect",
+            "--format",
+            FORMAT,
+            ...batch,
+          ]);
+        } catch (error) {
+          const current = ids(await list());
+          if (batch.every((id) => current.includes(id))) {
+            throw error;
+          }
+          return current;
+        }
         inspectRows(text, batch, selectedOptions);
+      }
+      return null;
+    };
+    // Fence the relevant policy twice. Unrelated worktree containers may be
+    // created between reads; their existence does not conflict with these hosts.
+    // One removed between a list and its inspect conflicts with nothing either
+    // (HACK-3029): each pass still ends with one complete inspect of one list.
+    for (let pass = 0; pass < 2; pass++) {
+      let selected: string[] | null = ids(await list());
+      for (let attempt = 1; selected; attempt++) {
+        selected = await inspect(selected);
+        if (selected && attempt >= NATIVE_COMPOSE_ROUTE_INVENTORY_ATTEMPTS) {
+          return refused();
+        }
       }
     }
   } catch {

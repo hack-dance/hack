@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -9,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   resolveModernComposeEnvOverrides,
   resolveRuntimeHostMetadataOverride,
@@ -21,8 +24,11 @@ import {
 } from "../src/lib/compose-managed-env.ts";
 import {
   hasLegacyComposeGeneratedSources,
+  LegacyAdoptionInternalOverrideChangedError,
   LegacyComposeAdoptionProjection,
+  legacyAdoptionInternalOverridePath,
   readSavedLegacyComposeAdoptionProjection,
+  savedLegacyComposeEnvOverrideChanged,
 } from "../src/lib/native-compose-adoption-projection.ts";
 import {
   compileNativeConfig,
@@ -46,8 +52,18 @@ import {
 } from "./helpers/owned-fixture.ts";
 
 const CANARY = "synthetic-projection-private-value";
-const KEYS = ["CI", "HACK_EXECUTION_MODE", "HACK_ENV_SECRET_KEY"] as const;
+const KEYS = [
+  "CI",
+  "HACK_EXECUTION_MODE",
+  "HACK_ENV_SECRET_KEY",
+  "HACK_HOME",
+] as const;
+/** Synthetic internal override in the shape `hack up` writes. */
+const INTERNAL =
+  "services:\n  web:\n    dns:\n      - 192.0.2.53\n    extra_hosts:\n      fixture.hack: 192.0.2.80\n  worker:\n    dns:\n      - 192.0.2.53\n";
 let root: string;
+/** Hack's home for this case, so no read reaches the developer's own. */
+let home: string;
 let saved: Record<string, string | undefined>;
 let compose: string;
 beforeEach(async () => {
@@ -56,6 +72,10 @@ beforeEach(async () => {
     Reflect.deleteProperty(process.env, key);
   }
   root = await realpath(await mkdtemp(join(tmpdir(), "adoption-projection-")));
+  home = await realpath(
+    await mkdtemp(join(tmpdir(), "adoption-projection-home-"))
+  );
+  process.env.HACK_HOME = home;
   await mkdirOwnedFixture(join(root, ".hack/.internal"), true);
   await writeOwnedFixture(
     join(root, ".hack/hack.config.json"),
@@ -80,7 +100,15 @@ afterEach(async () => {
     restoreEnv(key, saved[key]);
   }
   await rm(root, { force: true, recursive: true });
+  await rm(home, { force: true, recursive: true });
 });
+/** Hack's internal override as `hack up` stores it: private, in Hack's home. */
+async function internalOverride(text = INTERNAL) {
+  const path = legacyAdoptionInternalOverridePath(root);
+  await mkdirOwnedFixture(dirname(path), true);
+  await writeOwnedFixture(path, text);
+  return path;
+}
 async function source() {
   return await acquireNativeConfigImportInputs({ projectRoot: root });
 }
@@ -138,7 +166,9 @@ async function refuses(run: () => Promise<unknown>) {
   expect(error.message).toContain("values omitted");
   expect(error.message).not.toContain(CANARY);
   expect(error.message).not.toContain(root);
+  expect(error.message).not.toContain(home);
   expect(error.cause).toBeUndefined();
+  return error;
 }
 
 test("absent generated directory remains an ordinary static source, while a symlink refuses", async () => {
@@ -505,4 +535,224 @@ test.each([
     async () =>
       await LegacyComposeAdoptionProjection.acquire({ source: await source() })
   );
+});
+
+test("projection binds Hack's internal override in hack up's file order (HACK-2967)", async () => {
+  await layer();
+  await generated();
+  const base = join(root, ".hack/docker-compose.yml");
+  const runtime = join(root, ".hack/.internal/compose.runtime.override.yml");
+  const env = join(root, ".hack/.internal/compose.env.override.yml");
+  // Without a stored override the proof binds its absence.
+  const absent = await (
+    await LegacyComposeAdoptionProjection.acquire({ source: await source() })
+  ).resolve();
+  expect(absent.composeFiles).toEqual([base, runtime, env]);
+  expect(absent.projectionProof.generated.internal).toBeNull();
+
+  const path = await internalOverride();
+  expect(path.startsWith(`${join(home, "compose-overrides")}/`)).toBe(true);
+  expect(path.endsWith("/@base.yml")).toBe(true);
+  const projection = await LegacyComposeAdoptionProjection.acquire({
+    source: await source(),
+  });
+  // The report lists the project's own files only.
+  expect(projection.report.files).toEqual([
+    "docker-compose.yml",
+    ".internal/compose.runtime.override.yml",
+    ".internal/compose.env.override.yml",
+  ]);
+  const resolved = await projection.resolve();
+  expect(resolved.composeFiles).toEqual([base, path, runtime, env]);
+  const info = await lstat(path);
+  expect(resolved.projectionProof.generated.internal).toEqual({
+    path,
+    hash: createHash("sha256").update(INTERNAL).digest("hex"),
+    info: {
+      dev: info.dev,
+      ino: info.ino,
+      mode: info.mode,
+      nlink: info.nlink,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
+      uid: info.uid,
+    },
+  });
+  // Bytes and identity only: the proof never holds the override's content.
+  expect(JSON.stringify(resolved.projectionProof)).not.toContain("192.0.2.53");
+});
+
+test.each([
+  "added",
+  "removed",
+  "rewritten",
+  "replaced",
+])("an internal override %s after acquisition refuses before private delivery", async (kind) => {
+  await layer();
+  await generated();
+  const path =
+    kind === "added"
+      ? legacyAdoptionInternalOverridePath(root)
+      : await internalOverride();
+  const projection = await LegacyComposeAdoptionProjection.acquire({
+    source: await source(),
+  });
+  if (kind === "added") {
+    await internalOverride();
+  } else if (kind === "removed") {
+    await rm(path);
+  } else if (kind === "rewritten") {
+    await writeFile(path, `${INTERNAL}\n`);
+  } else {
+    // The same bytes in a new file: only the identity proof can notice.
+    await rm(path);
+    await writeOwnedFixture(path, INTERNAL);
+  }
+  await refuses(() => projection.assertFresh());
+  await refuses(() => projection.resolve());
+});
+
+test.each([
+  "group-writable file",
+  "group-writable folder",
+  "symlink",
+  "directory",
+])("an unsafe internal override (%s) refuses", async (kind) => {
+  await layer();
+  await generated();
+  const path = await internalOverride();
+  if (kind === "group-writable file") {
+    await chmod(path, 0o660);
+  } else if (kind === "group-writable folder") {
+    await chmod(dirname(path), 0o770);
+  } else if (kind === "symlink") {
+    await rm(path);
+    await symlink(join(root, ".hack/docker-compose.yml"), path);
+  } else {
+    await rm(path);
+    await mkdirOwnedFixture(path);
+  }
+  await refuses(
+    async () =>
+      await LegacyComposeAdoptionProjection.acquire({ source: await source() })
+  );
+});
+
+test("a saved read names a changed internal override, and rollback's read releases it (HACK-2967)", async () => {
+  await layer();
+  await generated();
+  const path = await internalOverride();
+  const captured = await source();
+  if (!captured.ok) {
+    throw new Error("Expected synthetic source");
+  }
+  const resolved = await (
+    await LegacyComposeAdoptionProjection.acquire({ source: captured })
+  ).resolve();
+  const proof = structuredClone(resolved.projectionProof);
+  const read = (envOverride?: "released") =>
+    readSavedLegacyComposeAdoptionProjection({
+      projectRoot: root,
+      configText: captured.configText,
+      composeText: captured.composeText,
+      proof,
+      checkOwner: async () => {},
+      ...(envOverride ? { envOverride } : {}),
+    });
+  expect((await read()).composeFiles).toEqual([...resolved.composeFiles]);
+  const named = async () => {
+    const error = await refuses(read);
+    expect(error).toBeInstanceOf(LegacyAdoptionInternalOverrideChangedError);
+    expect(error.message).toContain("compose-overrides/<project>/@base.yml");
+    expect(error.message).toContain("changed");
+    expect(error.message).not.toContain("192.0.2.53");
+  };
+  // The same bytes written again: a later `hack up` of another checkout or a
+  // manual copy changes the identity, which is all the proof can trust.
+  await rm(path);
+  await writeOwnedFixture(path, INTERNAL);
+  await named();
+  await writeFile(path, INTERNAL.replace("192.0.2.80", "192.0.2.81"));
+  await named();
+  await rm(path);
+  await named();
+  // Rollback neither reads nor requires the file, and keeps its saved place
+  // in the file list that the containers' label records.
+  expect((await read("released")).composeFiles).toEqual([
+    ...resolved.composeFiles,
+  ]);
+  // Another generated input changed as well: the generic refusal, since the
+  // named sentence would then promise a rollback that still refuses.
+  const runtime = join(root, ".hack/.internal/compose.runtime.override.yml");
+  const runtimeText = await readFile(runtime, "utf8");
+  await rm(runtime);
+  await writeOwnedFixture(runtime, runtimeText);
+  expect(await refuses(read)).not.toBeInstanceOf(
+    LegacyAdoptionInternalOverrideChangedError
+  );
+  await refuses(() => read("released"));
+});
+
+test("a proof saved before Hack bound the internal override keeps reading as saved", async () => {
+  await layer();
+  await generated();
+  const captured = await source();
+  if (!captured.ok) {
+    throw new Error("Expected synthetic source");
+  }
+  const resolved = await (
+    await LegacyComposeAdoptionProjection.acquire({ source: captured })
+  ).resolve();
+  // An earlier version's proof has no entry for the internal override.
+  const { internal: _unbound, ...generatedProof } = structuredClone(
+    resolved.projectionProof.generated
+  );
+  const proof = {
+    ...structuredClone(resolved.projectionProof),
+    generated: generatedProof,
+  };
+  expect(Object.hasOwn(proof.generated, "internal")).toBe(false);
+  const read = (envOverride?: "released") =>
+    readSavedLegacyComposeAdoptionProjection({
+      projectRoot: root,
+      configText: captured.configText,
+      composeText: captured.composeText,
+      proof,
+      checkOwner: async () => {},
+      ...(envOverride ? { envOverride } : {}),
+    });
+  const files = [
+    join(root, ".hack/docker-compose.yml"),
+    join(root, ".hack/.internal/compose.runtime.override.yml"),
+    join(root, ".hack/.internal/compose.env.override.yml"),
+  ];
+  expect((await read()).composeFiles).toEqual(files);
+  // Its containers were never started with a stored override, so one that
+  // appears later is not part of that adoption.
+  await internalOverride();
+  expect((await read()).composeFiles).toEqual(files);
+  expect((await read("released")).composeFiles).toEqual(files);
+});
+
+test("the pending-switch env override hint releases the internal override", async () => {
+  await layer();
+  await generated();
+  const path = await internalOverride();
+  const resolved = await (
+    await LegacyComposeAdoptionProjection.acquire({ source: await source() })
+  ).resolve();
+  const proof = structuredClone(resolved.projectionProof);
+  const changed = () =>
+    savedLegacyComposeEnvOverrideChanged({ projectRoot: root, proof });
+  expect(await changed()).toBe(false);
+  // A changed internal override is not an env override change, and the hint
+  // still answers: completion then names the internal override itself.
+  await writeFile(path, `${INTERNAL}\n`);
+  expect(await changed()).toBe(false);
+  const env = join(root, ".hack/.internal/compose.env.override.yml");
+  const envText = await readFile(env, "utf8");
+  await rm(env);
+  await writeOwnedFixture(env, envText);
+  expect(await changed()).toBe(true);
 });

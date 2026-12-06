@@ -30,6 +30,13 @@ import {
 import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { stepStoreRuntimeArgs } from "../lib/step-store/location.ts";
 import type { SubprocessSignal } from "../lib/subprocess-signal.ts";
+import {
+  type NativeAdmissionRefusal,
+  nativeAdmissionRefusalMessage,
+  nativeAdmissionRefusalText,
+  nativeAdmissionUnreadMessage,
+  readNativeAdmissionRefusal,
+} from "./native-admission-refusal.ts";
 import { nativeAdmissionReuseEnvironment } from "./native-admission-reuse.ts";
 import { nativeAuthoredExecOptions } from "./native-authored-exec-options.ts";
 import {
@@ -68,7 +75,14 @@ const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const NATIVE_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const NATIVE_TAIL = /^[1-9][0-9]{0,3}$/;
 const NATIVE_RUN = /^[a-f0-9]{32}$/;
+const NATIVE_REVIEW = /^[a-f0-9]{64}$/;
 const NATIVE_HASH = /^[a-f0-9]{64}$/;
+/**
+ * Native code of a pool start the runtime refused before booting its VM: free
+ * disk or memory under the budget, memory pressure, a thermal warning or swap
+ * activity during the check (HACK-3001).
+ */
+export const NATIVE_ADMISSION_REJECTED = "admission_rejected";
 export interface NativeFailure {
   readonly configurationRefusals?: readonly NativeConfigurationRefusal[];
   readonly code: string;
@@ -83,6 +97,8 @@ export interface NativeFailure {
   /** Services and closed fields a process wrapper refused; value-free. */
   readonly processRefusals?: readonly NativeProcessRefusal[];
   readonly planChange?: NativePlanChange;
+  /** Why a pool start was refused before boot (HACK-3001); closed kinds and numbers. */
+  readonly admission?: NativeAdmissionRefusal;
 }
 
 const NATIVE_LOG_PHASES = [
@@ -234,6 +250,10 @@ export function nativeIdlePoolNote(): string {
   return `The native VM pool may still be running. Run ${currentLauncherCommand(["doctor"])} for its state and the idle pool stop command.`;
 }
 
+/** The runtime's sentence for a pool that was created with no bridge sockets. */
+const NATIVE_POOL_WITHOUT_BRIDGES =
+  "The pool has no application bridge capacity.";
+
 /** The source check distinguishes occupied slots from a pool too small even when idle. */
 export function nativeBridgeCapacityGuidance(failure: {
   readonly code: string;
@@ -244,11 +264,17 @@ export function nativeBridgeCapacityGuidance(failure: {
   if (code === "bridge_capacity_exhausted") {
     return `Run ${currentLauncherCommand(["down"])} in a project using the bridge sockets, then retry this command. Its data is retained.`;
   }
+  // HACK-3012: a pool created with no bridge sockets at all refuses a route or
+  // a published port with its own code; the remedy is the same new home.
+  const none =
+    code === "bridge_unavailable" &&
+    failure.message?.startsWith(NATIVE_POOL_WITHOUT_BRIDGES) === true;
   if (
-    code === "bridge_conflict" &&
-    failure.message?.startsWith(
-      "Existing pool has insufficient bridge capacity."
-    )
+    none ||
+    (code === "bridge_conflict" &&
+      failure.message?.startsWith(
+        "Existing pool has insufficient bridge capacity."
+      ))
   ) {
     const current = currentCandidateLauncher();
     const launcher =
@@ -260,7 +286,10 @@ export function nativeBridgeCapacityGuidance(failure: {
       args: ["native", "setup"],
     });
     const up = homeRelativeLauncherCommand({ launcher, args: ["up", "-d"] });
-    return `Stopping a project cannot increase total capacity. To start with fresh volumes, open a new shell in this project and run export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")", then ${setup} and ${up}. Keep the original home for its data.`;
+    const why = none
+      ? "The native VM of this home was created without capacity for routes and published ports, and an existing VM is not given more."
+      : "Stopping a project cannot increase total capacity.";
+    return `${why} To start with fresh volumes, open a new shell in this project and run export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")", then ${setup} and ${up}. Keep the original home for its data.`;
   }
   return undefined;
 }
@@ -475,6 +504,26 @@ function routeProbeFailureMessage(
   return `Inferred route probe on port ${probe.port} is unhealthy.${observed} Check hack logs ${service} in the same project/branch, fix the route port, or declare healthcheck.x-hack-http with a longer start_period_ms and a readiness path, within the 300-second graph budget.`;
 }
 
+/** The closed admission refusal of an `admission_rejected` reply, or undefined. */
+function admissionRefusalOf(
+  value: Record<string, unknown>
+): NativeAdmissionRefusal | undefined {
+  return value.code === NATIVE_ADMISSION_REJECTED
+    ? readNativeAdmissionRefusal(value.admission)
+    : undefined;
+}
+
+/**
+ * Render the closed admission refusal (HACK-3001): one sentence per reason with
+ * its numbers, in place of the runtime's own sentences, which carry none.
+ */
+function admissionFailureMessage(
+  value: Record<string, unknown>
+): string | undefined {
+  const refusal = admissionRefusalOf(value);
+  return refusal ? nativeAdmissionRefusalText(refusal) : undefined;
+}
+
 /** Fixed/closed diagnostic text and the validated service a failure carries. */
 export function nativeFailureDetail(value: Record<string, unknown>): {
   message?: string;
@@ -491,6 +540,7 @@ export function nativeFailureDetail(value: Record<string, unknown>): {
     bridgeSocketsFailureMessage(value) ??
     execStageFailureMessage(value) ??
     routeProbeFailureMessage(value, service) ??
+    admissionFailureMessage(value) ??
     fixedNativeMessage(value);
   return {
     ...(message ? { message } : {}),
@@ -505,6 +555,8 @@ type SafeNativeFailure = Readonly<{
   service?: string;
   /** Set only by the frontend's effect-free static review, never runtime output. */
   startupPhase?: "static-preflight";
+  /** Why a pool start was refused before boot; see {@link NativeAdmissionRefusal}. */
+  admission?: NativeAdmissionRefusal;
 }>;
 /** Opaque association: never retain an error, its text, logs, causes or getters. */
 const retainedFailures = new WeakMap<object, SafeNativeFailure>();
@@ -562,6 +614,8 @@ export class NativeRuntimeRequestError extends ClosedCliError {
   readonly nativeConfigurationRefusals:
     | readonly NativeConfigurationRefusal[]
     | undefined;
+  /** Why a pool start was refused before boot (HACK-3001); nothing was started. */
+  readonly nativeAdmission: NativeAdmissionRefusal | undefined;
 
   constructor(opts: {
     readonly stopSignal?: "SIGINT" | "SIGTERM";
@@ -574,6 +628,8 @@ export class NativeRuntimeRequestError extends ClosedCliError {
     readonly nativeStopFailures?: readonly NativeStopFailure[];
     readonly nativeConfigurationRefusals?: readonly NativeConfigurationRefusal[];
     readonly nativeStartupPhase?: "static-preflight";
+    /** Only the validated diagnostic of an `admission_rejected` reply. */
+    readonly nativeAdmission?: NativeAdmissionRefusal;
   }) {
     super(opts.message);
     this.stopSignal = opts.stopSignal;
@@ -583,6 +639,10 @@ export class NativeRuntimeRequestError extends ClosedCliError {
     this.nativeService = opts.nativeService;
     this.nativeStopFailures = opts.nativeStopFailures;
     this.nativeConfigurationRefusals = opts.nativeConfigurationRefusals;
+    this.nativeAdmission =
+      opts.nativeCode === NATIVE_ADMISSION_REJECTED
+        ? opts.nativeAdmission
+        : undefined;
     if (opts.nativeCode && ERROR_CODE.test(opts.nativeCode)) {
       retainedFailures.set(
         this,
@@ -599,6 +659,7 @@ export class NativeRuntimeRequestError extends ClosedCliError {
             message_fixed: true,
             service: opts.nativeService,
           }),
+          ...(this.nativeAdmission ? { admission: this.nativeAdmission } : {}),
         })
       );
     }
@@ -1333,6 +1394,12 @@ export function nativeFailureMessage(
   if (failure?.code === "graph_service_exec_environment_changed") {
     return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
   }
+  if (failure?.code === NATIVE_ADMISSION_REJECTED) {
+    // Nothing was started and nothing is retained: the reasons are the report.
+    return failure.admission
+      ? nativeAdmissionRefusalMessage(failure.admission)
+      : nativeAdmissionUnreadMessage(currentLauncherCommand(["doctor"]));
+  }
   const code = failure
     ? ` (${failure.code}${failure.causeCode ? `: ${failure.causeCode}` : ""})`
     : "";
@@ -1363,19 +1430,23 @@ function completionResponse(
   if (serviceExecResponse && !timedOut && !failure) {
     return parseExecCompletion(bytes, code);
   }
-  if (timedOut || code !== 0 || (serviceExecResponse && failure)) {
+  if (timedOut) {
     throw new NativeRuntimeRequestError({
-      message: timedOut
-        ? "Native runtime request timed out; inspect owned state before retrying."
-        : nativeFailureMessage(failure, args),
-      nativeCode: timedOut ? "native_request_timeout" : failure?.code,
-      nativeCauseCode: timedOut ? undefined : failure?.causeCode,
-      nativeMessage: timedOut ? undefined : failure?.message,
-      nativeService: timedOut ? undefined : failure?.service,
-      nativeStopFailures: timedOut ? undefined : failure?.stopFailures,
-      nativeConfigurationRefusals: timedOut
-        ? undefined
-        : failure?.configurationRefusals,
+      message:
+        "Native runtime request timed out; inspect owned state before retrying.",
+      nativeCode: "native_request_timeout",
+    });
+  }
+  if (code !== 0 || (serviceExecResponse && failure)) {
+    throw new NativeRuntimeRequestError({
+      message: nativeFailureMessage(failure, args),
+      nativeCode: failure?.code,
+      nativeCauseCode: failure?.causeCode,
+      nativeMessage: failure?.message,
+      nativeService: failure?.service,
+      nativeStopFailures: failure?.stopFailures,
+      nativeConfigurationRefusals: failure?.configurationRefusals,
+      nativeAdmission: failure?.admission,
     });
   }
   try {
@@ -1495,7 +1566,13 @@ function nativeFailureCause(input: {
         input.cause === "graph_authored_run_lease_busy" ||
         input.cause === "graph_authored_command_not_started" ||
         // HACK-2752: a one-off of a storage-backed or live-source service.
-        input.cause === "graph_authored_run_mounts_unsupported"))
+        input.cause === "graph_authored_run_mounts_unsupported" ||
+        // HACK-2944: an exec whose service's env values could not be passed.
+        input.cause === "graph_authored_exec_environment_unsupported" ||
+        input.cause === "graph_service_exec_environment_changed" ||
+        input.cause === "graph_service_exec_launcher" ||
+        // HACK-2949: a one-off whose service's env values could not be passed.
+        input.cause === "graph_authored_run_environment_unsupported"))
     ? input.cause
     : undefined;
 }
@@ -1519,6 +1596,7 @@ function nativeFailureFromReply(
     cause: value.cause_code,
   });
   const planChange = readNativePlanChange(value.plan_change);
+  const admission = admissionRefusalOf(value);
   const logPhase = nativeLogPhase(value.log_phase);
   return {
     code: value.code,
@@ -1529,6 +1607,7 @@ function nativeFailureFromReply(
       value.configuration_refusals
     ),
     ...(planChange ? { planChange } : {}),
+    ...(admission ? { admission } : {}),
     ...(["engine_protocol", "engine_rejected", "engine_not_found"].includes(
       value.code === "graph_owner_recovery" &&
         typeof value.cause_code === "string"
@@ -1781,15 +1860,39 @@ export function rethrowNativeInputFailure(
   }
 }
 
+/**
+ * The authored exec's or one-off's optional fresh-value flags after any workdir
+ * (HACK-2944, HACK-2948): the exact review its private stdin is bound to, then
+ * `--environment-stdin`.
+ * Returns the index of `--json` and whether the flags are present, or
+ * undefined for a malformed pair.
+ */
+function authoredExecValueFlags(
+  args: readonly string[],
+  at: number
+): { readonly json: number; readonly fresh: boolean } | undefined {
+  if (args[at] !== "--expect-review") {
+    return { json: at, fresh: false };
+  }
+  return NATIVE_REVIEW.test(args[at + 1] ?? "") &&
+    args[at + 2] === "--environment-stdin"
+    ? { json: at + 3, fresh: true }
+    : undefined;
+}
+
 function validNativeAuthoredExecDrainSelection(
   args: readonly string[],
   privateInput: boolean,
   action: "exec" | "one-off"
 ): boolean {
   const workdir = args[7] === "--workdir" ? args[8] : undefined;
-  const json = workdir === undefined ? 7 : 9;
+  const flags = authoredExecValueFlags(args, workdir === undefined ? 7 : 9);
+  // Private input is exactly the fresh values of an exec or a one-off run.
+  if (!flags || flags.fresh !== privateInput) {
+    return false;
+  }
+  const json = flags.json;
   return (
-    !privateInput &&
     args[0] === "graph" &&
     args[1] === "native" &&
     args[2] === action &&

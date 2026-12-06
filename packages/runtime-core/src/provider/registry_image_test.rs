@@ -542,6 +542,9 @@ fn bearer_challenges_try_an_anonymous_token_before_the_users_docker_credentials(
         failure.message.contains("requires credentials"),
         "{failure:?}"
     );
+    // HACK-3008: the registry's 401 is the cause, as it is when configured
+    // credentials are refused, so a start can say that access was refused.
+    assert_eq!(failure.cause_code.as_deref(), Some("registry_http_401"));
     assert_eq!(output.entries(), 0);
     // With an `auths` entry the second token request carries Basic credentials, and only
     // registry-origin requests carry the resulting bearer token.

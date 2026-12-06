@@ -13,7 +13,7 @@ pub mod store;
 mod test_root;
 pub mod timings;
 #[cfg(test)]
-pub(crate) use test_root::{private_test_root, unique_test_root};
+pub(crate) use test_root::{private_test_root, socket_test_parent, unique_test_root};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -47,7 +47,10 @@ mod error_stop_diagnostics;
 mod hex;
 pub mod sha256_backend;
 mod sha256_guard;
-pub use error::{CandidateError, ErrorMessage, LogFailurePhase, ProbeFinding, ProbeReason};
+pub use error::{
+    AdmissionDiagnostic, AdmissionReason, CandidateError, ErrorMessage, LogFailurePhase,
+    ProbeFinding, ProbeReason,
+};
 pub use hex::Hex;
 #[cfg(all(test, feature = "native-config-plan"))]
 mod test_budget;

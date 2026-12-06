@@ -305,6 +305,7 @@ hack init [options]
 | `--oauth` | Enable OAuth-safe alias host |
 | `--oauth-tld <tld>` | OAuth alias TLD override (default: gy) |
 | `--no-discovery` | Skip discovery and generate a minimal compose |
+| `--native` | Write the native-format project file (.hack/hack.config.json with schema_version) and no Compose file; not with --with |
 | `--with <claude|codex>` | After init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
@@ -911,7 +912,7 @@ hack logs [service] [options]
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--expect-compose-project <name>` | Require this exact local Compose project |
-| `--follow, -f` | Follow logs (default for `hack logs`) |
+| `--follow, -f` | Follow logs. Default in a terminal; without a TTY or with --no-interactive, logs print and exit unless --follow is given |
 | `--no-follow` | Print logs and exit (do not follow) |
 | `--tail <n>` | Tail last N log lines (default: 200) |
 | `--pretty` | Pretty-print logs (best-effort JSON parsing + formatting) |
@@ -1233,7 +1234,7 @@ Validate project configuration without starting workloads
 hack config validate [options]
 ```
 
-Reads a Compose config patch on stdin with --json when --file, --profile and --domain are omitted. Otherwise checks the on-disk configuration, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode decrypts env secrets, writes state, or starts workloads.
+With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
 
 ### Options
 
@@ -1242,6 +1243,7 @@ Reads a Compose config patch on stdin with --json when --file, --profile and --d
 | `--file <path>` | Validate only this native project JSON file, without discovery or local overrides |
 | `--profile <names>` | Comma-separated declared native profiles |
 | `--domain <suffix>` | Select the generated native routing domain suffix |
+| `--stdin` | Read a JSON Compose config patch from stdin and check it (requires --json; not with --file, --profile or --domain) |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
@@ -1330,7 +1332,7 @@ Explicitly adopt a stopped, verified existing Compose instance
 hack config adopt [options]
 ```
 
-Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Local inheritance, generated overrides and container recreation remain unsupported.
+Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Containers started by 'hack up' keep the generated overrides they record: Hack's internal override in its home and the runtime and env overrides in .hack/.internal, each bound as preparation found it. Any other override file, local inheritance and container recreation remain unsupported.
 
 ### Options
 
@@ -3719,7 +3721,7 @@ Alias for env add
 hack env set [key] [value] [options]
 ```
 
-Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments.
+Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments. With --ref, `hack env set --ref KEY=<reference>` stores a reference to a secret in an outside secret store instead of a value.
 
 ### Arguments
 
@@ -3736,6 +3738,7 @@ Same value rules as `hack env add`: pipe secrets with --value-stdin or use the h
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
+| `--ref` | Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider |
 | `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
@@ -4015,6 +4018,7 @@ Run a one-off command on the host with the selected Hack env overlay injected. U
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--scope <global|service>` | Resolve values for one env scope while still running the command on the host |
+| `--service <global|service>` | Same as --scope: the name `hack env` commands use |
 | `--target <host|compose>` | Env view for host commands (default: host rewrites container-oriented addresses for local host execution) |
 | `--shell <command>` | Run a shell command string via /bin/sh -lc after env injection so `$VAR` expansion happens inside the child shell |
 | `--timeout <seconds>` | Bound a non-TTY host command; terminate its process group and return 124 on expiry |
@@ -4043,6 +4047,7 @@ Start an interactive host shell with the selected Hack env overlay injected. Use
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--scope <global|service>` | Resolve values for one env scope while still running the command on the host |
+| `--service <global|service>` | Same as --scope: the name `hack env` commands use |
 | `--target <host|compose>` | Env view for host commands (default: host rewrites container-oriented addresses for local host execution) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |

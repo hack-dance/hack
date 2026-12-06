@@ -119,7 +119,7 @@ success behavior stays covered by command-specific suites.
 | `hack config plan --json` | Native compiler protocol object (`transport_version`, `ok`, result / diagnostics) |
 | `hack config set --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config show --json` | Envelope; versioned `data.schema`: `hack.config.v1` |
-| `hack config validate --json` | Envelope with `data.schema: hack.config.v1` for a Compose patch on stdin when `--file`, `--profile` and `--domain` are omitted. Otherwise a file validation object with `transport_version` |
+| `hack config validate --json` | Envelope with `data.schema: hack.config.v1` for a Compose patch on stdin with `--stdin`. Otherwise a file validation object with `transport_version` |
 | `hack daemon install --json` | Envelope; versioned `data.schema`: `hack.daemon-install.v1` |
 | `hack daemon restart --json` | Envelope; versioned `data.schema`: `hack.daemon-restart.v1` |
 | `hack daemon start --json` | Envelope; versioned `data.schema`: `hack.daemon-start.v1` |
@@ -298,9 +298,11 @@ checks the complete migration and records the patch's file revisions in the
 migration journal so rollback can restore the original files and remove newly
 created layers.
 
-Pass the same checkout and overlay flags to `config validate --json` and
+Pass the same checkout and overlay flags to `config validate --json --stdin` and
 `config apply --json`. Omit `--file`, `--profile` and `--domain` when validating
 a patch. Read revisions from a fresh `show` and send the patch on stdin.
+Without `--stdin`, `config validate` checks the on-disk configuration and never
+reads stdin, so an inherited open stdin cannot make it wait.
 Each revision identifies the resolved checkout, layer file and its
 contents or absence. The minimum base includes every edited layer. Additional
 revisions can protect inputs the client used to prepare the patch.

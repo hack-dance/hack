@@ -8,6 +8,7 @@ import type {
   invokeNativeRuntime,
   NativeRuntimeSelection,
 } from "../backends/native-runtime-client.ts";
+import { nativeRuntimeIsSetUp } from "../backends/native-runtime-setup-state.ts";
 import { HackCliError } from "./cli-result.ts";
 
 /** Doctor check id for the native source content limit. */
@@ -36,6 +37,14 @@ export async function checkNativeSourceSize(opts: {
   readonly message: string;
   readonly nativeSource?: NativeSourceReport;
 }> {
+  if (!(await nativeRuntimeIsSetUp(opts.runtime.home))) {
+    return {
+      name: NATIVE_SOURCE_CHECK,
+      status: "warn",
+      message:
+        "The native runtime is not set up yet, so native source size was not measured. Run hack native setup, then hack doctor again.",
+    };
+  }
   let size: NativeSourceSize;
   try {
     size = await readNativeSourceSize(opts);

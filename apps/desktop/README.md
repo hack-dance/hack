@@ -98,7 +98,7 @@ can change. The CLI's version comes from `hack version --json`.
 | Doctor | `hack doctor --json` once for the machine and once per registered checkout; Fix all runs repairs one at a time in the terminal panel |
 | Upgrade | `hack upgrade check`, `review`, `snapshot`, `rollback` with `--json` |
 | Add a service | `hack service add <id> --json --dry-run`, then `--expect-revision <rev>` to save |
-| Configuration | `hack config get` / `set` (`--global` for global keys) |
+| Global config | The CLI's global `hack.config.json`, edited in place (path by the CLI's rule) |
 | Changes | `git status --porcelain=v1` limited to `.hack/` |
 
 The app never runs `hack autostart` and never runs a repair, upgrade step or

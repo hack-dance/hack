@@ -429,6 +429,21 @@ test("a missing project env key is reported as such, not as invalid Compose", as
   }
 });
 
+test("an external secret reference refuses by variable name and provider, never by reference", async () => {
+  const opts = await fixture({ services: { api: { image: "bun:1" } } });
+  await env(opts.projectDir, "default", {
+    global: { TOKEN: { ref: "op://synthetic-vault/synthetic-item/field" } },
+  });
+  const error = await prepareNativeProjectInput(opts).catch(
+    (caught: unknown) => caught
+  );
+  expect(error).toBeInstanceOf(HackCliError);
+  const { code, message } = error as HackCliError;
+  expect(code).toBe("E_ENV_SOURCE_UNAVAILABLE");
+  expect(message).toContain("TOKEN (op)");
+  expect(message).not.toContain("synthetic-vault");
+});
+
 /** A Compose reference to `name`, built so this file has no template placeholders. */
 function reference(name: string, word?: string): string {
   return word === undefined ? `$\{${name}}` : `$\{${name}:-${word}}`;

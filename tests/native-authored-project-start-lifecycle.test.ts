@@ -1,6 +1,11 @@
 import { expect, spyOn } from "bun:test";
-import { readdir } from "node:fs/promises";
+import { readdirSync } from "node:fs";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  parseNativeAuthoredReady,
+  parseNativeAuthoredReview,
+} from "../src/backends/native-authored-graph-protocol.ts";
 import { nativeAuthoredProjectPs } from "../src/backends/native-authored-project-observe.ts";
 import {
   loadNativeAuthoredProjectRun,
@@ -8,11 +13,19 @@ import {
   withNativeAuthoredProjectAdmission,
 } from "../src/backends/native-authored-project-run.ts";
 import { NativeAuthoredProjectStartError } from "../src/backends/native-authored-project-start.ts";
+import { nativeAuthoredReceiptRoute } from "../src/backends/native-authored-route-https.ts";
+import type { NativeHttpsLease } from "../src/backends/native-https-owner.ts";
 import { nativeCodesReportRuntimeNotRunning } from "../src/backends/native-runtime-client.ts";
 import {
   type ComposeEnvFingerprintRecord,
   evaluateComposeServiceEnvFreshness,
 } from "../src/lib/compose-env-fingerprint.ts";
+import {
+  NATIVE_ROUTE_HOST_PROCESSES_REASON,
+  nativeAuthoredRoute,
+  nativeStartRefusals,
+} from "../src/lib/native-authored-start-admission.ts";
+import { acquireNativeExecutionInputs } from "../src/lib/native-execution-inputs.ts";
 import { awaitPidFile } from "./helpers/native-authored-settlement.ts";
 import { createNativeAuthoredStartHarness } from "./helpers/native-authored-start-fixture.ts";
 
@@ -27,6 +40,7 @@ const {
   artifacts,
   failure,
   macTest,
+  test,
   confirmTestGroupAbsent,
   slowCompilerOnce,
 } = createNativeAuthoredStartHarness();
@@ -76,7 +90,7 @@ macTest(
 );
 
 macTest(
-  "cancel during the runtime status check refuses before the startup intent",
+  "cancel during the first runtime status check refuses before any hook or startup intent",
   async () => {
     const selected = await fixture({ runtimeStatusHangs: true });
     const signal = new AbortController();
@@ -87,15 +101,17 @@ macTest(
       startupTimeoutMs: STARTUP_TIMEOUT_MS,
     });
     // Cancel once the status request is in flight and has published its PID.
-    // The check treats the aborted request as inconclusive; the start must
-    // still not reserve. The stand-in request hangs past the case budget, so
+    // That request is the check after review that starts a stopped runtime
+    // (HACK-3007). It treats the aborted request as inconclusive and starts
+    // nothing; the start ends there, in stage `review`, and must not go on
+    // to a hook or reserve. The stand-in request hangs past the case budget, so
     // this waits on the request's own identity rather than a fixed window, and
     // the cancel cannot land while the stand-in is still recording it.
     await awaitPidFile(selected.statusPid, { budgetMs: CASE_TIMEOUT_MS });
     signal.abort();
     const error = await failure(started, "not-started");
     expect(error).toHaveProperty("canceled", true);
-    expect(error).toHaveProperty("stage", "reservation");
+    expect(error).toHaveProperty("stage", "review");
     const calls = (await Bun.file(selected.calls).text())
       .trim()
       .split("\n")
@@ -587,4 +603,366 @@ macTest(
     ).toBe(false);
     expect(files.some((name) => name.endsWith(".hooks.json"))).toBe(false);
   }
+);
+
+// HACK-2947: a native-format project with lifecycle hooks and the one served
+// route. Its hook owner used to refuse `routes`; it now publishes the route
+// like the plain graph owner, takes the shared HTTPS lease before up.after and
+// releases it after down.after.
+
+type Routed = Awaited<ReturnType<typeof fixture>>;
+
+/** What each planning and serving source of a routed case said about the route. */
+async function routeSources(selected: Routed) {
+  const text = await readFile(selected.routeSources, "utf8").catch(() => "");
+  return text
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const value = JSON.parse(line) as {
+        action: string;
+        version: number;
+        publish_route: true | null;
+      };
+      return [value.action, value.version, value.publish_route];
+    });
+}
+
+/** The run store's lease records, read synchronously for a ready observer. */
+function leaseRecords(selected: Routed): string[] {
+  return readdirSync(
+    join(selected.scope.projectDir, ".internal", "native-authored-runs")
+  ).filter((name) => name.endsWith(".https-lease.json"));
+}
+
+/**
+ * The shared HTTPS owner of a routed case, replaced by seams: nothing starts a
+ * process or opens a socket. Each event records the hooks that had run by then.
+ */
+function routeOwner(selected: Routed) {
+  const events: string[] = [];
+  const hooksRun = async () =>
+    (
+      await readFile(
+        join(selected.scope.projectRoot, "hook-order"),
+        "utf8"
+      ).catch(() => "")
+    )
+      .split("\n")
+      .filter(Boolean)
+      .join(",");
+  const routeHttps: NonNullable<
+    Parameters<typeof serveNativeAuthoredProject>[0]["routeHttps"]
+  > = {
+    sleep: () => Promise.resolve(),
+    recoverLease: () => {
+      events.push("confirm");
+      return Promise.resolve();
+    },
+    acquireLease: async (request) => {
+      const identity = {
+        version: 1 as const,
+        ownerGeneration: "1".repeat(32),
+        leaseId: "2".repeat(32),
+        owner: request.pool.owner,
+        run: request.lease.run,
+        attempt: request.lease.attempt,
+        namespace: request.lease.namespace,
+        planId: request.lease.planId,
+      };
+      await request.onIntent?.(identity);
+      events.push(`acquire after [${await hooksRun()}]`);
+      return {
+        identity,
+        exited: new Promise(() => undefined),
+        verifyHostname: (hostname: string, path: string) => {
+          events.push(`verify ${hostname}${path}`);
+          return Promise.resolve({ statusCode: 200, upstreamVerified: true });
+        },
+        releaseAfterCleanup: async () => {
+          events.push(`release after [${await hooksRun()}]`);
+        },
+      } as unknown as NativeHttpsLease;
+    },
+  };
+  return {
+    events,
+    routeHttps,
+    https: {
+      caddyBinary: "/fixture/caddy",
+      caddySha256: "d".repeat(64),
+      httpsPort: 18_443,
+    },
+  };
+}
+
+/** Run the stand-in owner on a source and read the one line it answers with. */
+async function standInOwner(
+  selected: Routed,
+  action: "frontend-plan" | "frontend-serve",
+  source: string
+) {
+  const child = Bun.spawn(
+    [
+      selected.runtime.binary,
+      "--candidate-root",
+      selected.runtime.home,
+      "graph",
+      "native",
+      action,
+      "--source-file",
+      source,
+      "--json",
+    ],
+    { detached: true, stdin: "ignore", stdout: "pipe", stderr: "inherit" }
+  );
+  const reader = child.stdout.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  while (!text.includes("\n")) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  reader.releaseLock();
+  return { child, answer: JSON.parse(text) as unknown };
+}
+
+// Every platform: the routed fixture itself. The Mac-only cases below drive a
+// start with it, so this proves the stand-in compiler's routed answers pass the
+// frontend's own validation and have the served shape, that a finite-hook
+// source carries the route under both permits, and that the stand-in owner's
+// routed ready receipt is one the frontend accepts.
+test("HACK-2947: the routed hook fixture compiles to the one served route, its hook sources carry the route and its stand-in owner reports it", async () => {
+  const selected = await fixture({ finiteHooks: true, route: true });
+  expect(selected.scope.branch).toBeNull();
+  const inputs = await acquireNativeExecutionInputs({
+    projectRoot: selected.scope.projectRoot,
+    runtimeMetadata: { branch: null, httpsPort: null },
+  });
+  const plan = inputs.result.plan;
+  const resolution = inputs.result.routing_resolution;
+  expect(nativeAuthoredRoute({ plan, resolution })).toEqual({
+    service: "web",
+    hostname: "fixture.hack.local",
+    port: 80,
+  });
+  expect(
+    nativeStartRefusals(plan, resolution, { https: true, hostProcesses: false })
+  ).toEqual([]);
+  expect(
+    nativeStartRefusals(plan, resolution, { https: true, hostProcesses: true })
+  ).toEqual([
+    { setting: "routes", reason: NATIVE_ROUTE_HOST_PROCESSES_REASON },
+  ]);
+  await withNativeAuthoredProjectAdmission(
+    selected.scope,
+    async (admission) => {
+      const owner = await admission.createHooks({
+        run,
+        selectionHash: "b".repeat(64),
+      });
+      const routed = async (role: "preflight" | "execution") =>
+        await admission.prepareSource({
+          run,
+          metadata: inputs.metadata,
+          publishRoute: true,
+          hookPermit: await owner.permit({
+            role,
+            semanticHash: inputs.result.semantic_hash,
+          }),
+        });
+      const preflight = await routed("preflight");
+      await preflight.assertFresh();
+      expect(JSON.parse(await readFile(preflight.path, "utf8"))).toMatchObject({
+        version: 3,
+        publish_route: true,
+      });
+      await preflight.remove();
+      await owner.phase({
+        phase: "up.before",
+        assertFresh: admission.assertHeld,
+        beforeSpawn: () => undefined,
+        prepare: async () => async () => ({
+          outcome: "complete",
+          exitCode: 0,
+          timedOut: false,
+          canceled: false,
+        }),
+      });
+      const source = await routed("execution");
+      await source.assertFresh();
+      const planned = await standInOwner(
+        selected,
+        "frontend-plan",
+        source.path
+      );
+      expect(await planned.child.exited).toBe(0);
+      const review = parseNativeAuthoredReview(planned.answer);
+      await admission.reserve({ review });
+      const served = await standInOwner(
+        selected,
+        "frontend-serve",
+        source.path
+      );
+      try {
+        const receipt = parseNativeAuthoredReady(served.answer, review);
+        expect(nativeAuthoredReceiptRoute(receipt)).toEqual({
+          hostnames: ["fixture.hack.local"],
+          port: 80,
+        });
+      } finally {
+        served.child.kill("SIGTERM");
+        await served.child.exited;
+      }
+    }
+  );
+  expect(await routeSources(selected)).toEqual([
+    ["frontend-plan", 3, true],
+    ["frontend-serve", 3, true],
+  ]);
+});
+
+macTest(
+  "HACK-2947: a hook project with the served route publishes it; the lease is taken before up.after and released after down.after",
+  async () => {
+    const selected = await fixture({ finiteHooks: true, route: true });
+    const owner = routeOwner(selected);
+    let stop: Promise<void> | undefined;
+    let heldAtReady: string[] | undefined;
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      https: owner.https,
+      routeHttps: owner.routeHttps,
+      onReady: () => {
+        heldAtReady = leaseRecords(selected);
+        stop = stopNativeAuthoredProject({
+          scope: selected.scope,
+          timeoutMs: STOP_TIMEOUT_MS,
+        });
+        return undefined;
+      },
+    });
+    await stop;
+    expect(code).toBe(0);
+    // The preflight source, the execution source and the serving owner's
+    // source all name the route under the finite-hook permit.
+    expect(await routeSources(selected)).toEqual([
+      ["frontend-plan", 3, true],
+      ["frontend-plan", 3, true],
+      ["frontend-serve", 3, true],
+    ]);
+    expect(owner.events).toEqual([
+      "acquire after [up-before]",
+      "verify fixture.hack.local/",
+      "release after [up-before,up-after,down-before,down-after]",
+      "confirm",
+    ]);
+    expect(heldAtReady).toHaveLength(1);
+    expect(leaseRecords(selected)).toEqual([]);
+    expect(await loadNativeAuthoredProjectRun(selected.scope)).toBeNull();
+    const files = await artifacts(selected.scope);
+    expect(files.some((name) => name.endsWith(".hooks.json"))).toBe(false);
+    expect(await Bun.file(selected.calls).text()).not.toContain(CANARY);
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
+  "HACK-2947: a failed up.before of a routed hook project publishes nothing: no owner starts and no lease is asked for",
+  async () => {
+    const selected = await fixture({
+      finiteHooks: true,
+      route: true,
+      failBefore: true,
+    });
+    const owner = routeOwner(selected);
+    const error = await failure(
+      serveNativeAuthoredProject({
+        ...selected,
+        run,
+        startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        https: owner.https,
+        routeHttps: owner.routeHttps,
+      }),
+      "not-started"
+    );
+    expect(error).toHaveProperty("stage", "hook-up-before");
+    // Only the preflight review saw the route; nothing served or published it.
+    expect(await routeSources(selected)).toEqual([["frontend-plan", 3, true]]);
+    expect(owner.events).toEqual([]);
+    expect(leaseRecords(selected)).toEqual([]);
+    expect(
+      await Bun.file(join(selected.scope.projectRoot, "hook-order")).text()
+    ).toBe("up-before\n");
+  },
+  CASE_TIMEOUT_MS
+);
+
+// Before HACK-2947 a hook owner whose graph owner was killed unwound: it
+// released its admission lock and left its hook journal, its ready and start
+// records and (once routed) its lease record where `hack down` could not select
+// them, with the run still up. It now ends as a crash would, like a live-stop
+// owner (HACK-2908), so the dead-owner recovery stops the run and releases the
+// lease. `tests/native-authored-project-recovery.test.ts` covers that recovery.
+macTest(
+  "HACK-2947: a ready routed hook owner whose graph owner was killed exits as a crash would, keeping its hook journal, lease record and admission lock",
+  async () => {
+    const selected = await fixture({
+      finiteHooks: true,
+      route: true,
+      ownerKilledAfterReady: true,
+    });
+    const owner = routeOwner(selected);
+    const ended = new Error("ended as a crash would");
+    let kept: string[] | undefined;
+    let hookOrder: string | undefined;
+    const result = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      https: owner.https,
+      routeHttps: owner.routeHttps,
+      onReady: () => {
+        void writeFile(join(selected.root, "owner-killed"), "killed", {
+          mode: 0o600,
+        });
+        return undefined;
+      },
+      exitOnOwnerLost: async () => {
+        kept = readdirSync(
+          join(selected.scope.projectDir, ".internal", "native-authored-runs")
+        ).sort();
+        hookOrder = await readFile(
+          join(selected.scope.projectRoot, "hook-order"),
+          "utf8"
+        ).catch(() => "");
+        throw ended;
+      },
+    }).catch((error: unknown) => error);
+    // The real exit never returns; the test seam throws, and the start reports it retained.
+    expect(result).toBeInstanceOf(NativeAuthoredProjectStartError);
+    expect(kept).toBeDefined();
+    const names = kept ?? [];
+    for (const suffix of [
+      ".admission.lock",
+      ".start.json",
+      ".hooks.json",
+      ".https-lease.json",
+    ]) {
+      expect(names.some((name) => name.endsWith(suffix))).toBe(true);
+    }
+    expect(names).toContain(`${run}.source.json`);
+    // No down hook ran, and this frontend released nothing: the recovery does.
+    expect(hookOrder ?? "").toBe("up-before\nup-after\n");
+    expect(owner.events).toEqual([
+      "acquire after [up-before]",
+      "verify fixture.hack.local/",
+    ]);
+  },
+  CASE_TIMEOUT_MS
 );

@@ -233,7 +233,6 @@ import {
   DEFAULT_NEW_PROJECT_TLD,
   DEFAULT_OAUTH_ALIAS_TLD,
   DEFAULT_PROJECT_TLD,
-  GLOBAL_CADDY_DIR_NAME,
   HACK_PROJECT_DIR_PRIMARY,
   PROJECT_COMPOSE_FILENAME,
   PROJECT_CONFIG_FILENAME,
@@ -244,6 +243,7 @@ import {
 } from "../constants.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
 import {
+  INIT_DEFAULT_SERVICE_IMAGE,
   type InitComposeBackend,
   renderCompose,
   TODO_IMAGE_SENTINEL,
@@ -257,6 +257,21 @@ import {
   guessServiceName,
   inferPortFromScript,
 } from "../init/heuristics.ts";
+import { renderNativeProjectConfigJson } from "../init/native-config.ts";
+import {
+  assertNativeInitConfigAccepted,
+  assertNativeInitNotAlreadyNative,
+  assertNativeInitPreconditions,
+  assertNativeInitTargetEmpty,
+  buildBackingServiceFindings,
+  type InitScaffoldFormat,
+  initNativeNextSteps,
+  nativeInitConfigIsRouted,
+  nativeInitEngineNotice,
+  nativeInitPlaceholderNotice,
+  nativeInitUncheckedComposeNotice,
+  renderNativeHackFolderReadme,
+} from "../init/native-init.ts";
 import type {
   InitDiscoveryFinding,
   PortCollisionDraft,
@@ -334,6 +349,16 @@ import {
 } from "../lib/compose-env-at-rest.ts";
 import { withComposeServiceEnvFingerprints } from "../lib/compose-env-fingerprint.ts";
 import {
+  acceptOwnComposeFileRewrite,
+  assertComposeReferenceInputsUnchanged,
+  type ComposeReferenceMode,
+  composeReferenceResolveOptions,
+  composeReferenceView,
+  emptyDeliveryNames,
+  hostOmissionWarning,
+  prepareComposeReferenceDelivery,
+} from "../lib/compose-env-references.ts";
+import {
   buildComposeDownRetryFailure,
   type ComposeDownRetryFailure,
   classifyDownObservation,
@@ -358,6 +383,7 @@ import {
   EMPTY_COMPOSE_ENV_REFERENCE_OVERRIDE,
   renderComposeEnvReferenceOverride,
 } from "../lib/compose-managed-env.ts";
+import { composeModelUsesOmittedValues } from "../lib/compose-omission-probe.ts";
 import {
   effectiveComposeProfiles,
   readComposeInterpolationEnv,
@@ -428,6 +454,12 @@ import {
 } from "../lib/docker-launch-identity.ts";
 import { parseDurationMs } from "../lib/duration.ts";
 import {
+  assertOmittedEncryptedNamesAreSafe,
+  type EncryptedEnvOmissionCommand,
+  encryptedEnvOmissionCommand,
+  withEncryptedEnvOmitted,
+} from "../lib/env-encrypted-omission.ts";
+import {
   isSlimExecutionMode,
   renderSlimModeUnavailableMessage,
 } from "../lib/execution-mode.ts";
@@ -477,6 +509,9 @@ import {
 import {
   appendHackHostTrustEnvironment,
   findHackHostTrustBundlePath,
+  findHackLocalCaCertPath,
+  HACK_INTERNAL_CA_CONTAINER_PATH,
+  HACK_INTERNAL_TRUST_BUNDLE_CONTAINER_PATH,
 } from "../lib/local-ca.ts";
 import {
   reportNativeLocalDirectories,
@@ -495,8 +530,10 @@ import {
   resolveUseLoki,
   runLokiSnapshotWithFallback,
 } from "../lib/logs.ts";
+import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
+import { assertNativeAuthoredStartTimeoutWithinCap } from "../lib/native-authored-start-timeout.ts";
 import { nativeCommandTruncatedMessage } from "../lib/native-command-output.ts";
 import { withNativeCommandTimings } from "../lib/native-command-timings.ts";
 import {
@@ -505,6 +542,11 @@ import {
 } from "../lib/native-compose-backend-features.ts";
 import { tryNativeComposeCommand } from "../lib/native-compose-command.ts";
 import { tryNativeComposeOpen } from "../lib/native-compose-open.ts";
+import {
+  composeUpUsageRefusal,
+  composeUpWaitRefusal,
+  givenOptionNames,
+} from "../lib/native-compose-option-refusal.ts";
 import {
   type NativeOwnerDiagnosticScope,
   retireNativeOwnerStderr,
@@ -525,6 +567,7 @@ import {
   createNativeEnvFingerprintEntry,
   createNativeEnvFingerprintSession,
 } from "../lib/native-env-fingerprint-state.ts";
+import { warnNativeSettingsNotApplied } from "../lib/native-settings-not-applied.ts";
 import { refuseUnsupportedNativeUpOptions } from "../lib/native-up-refusals.ts";
 import { nativeUpWaitsForReady } from "../lib/native-up-wait.ts";
 import { readNodesRegistry } from "../lib/nodes-registry.ts";
@@ -598,6 +641,7 @@ import {
   type SharedHelperSessionOwnership,
   type SharedHelperShutdownGeneration,
   SharedHelperSupersededError,
+  sharedHelperEnvNames,
   startProjectSharedHelpers,
   withTerminationAbort,
 } from "../lib/project-shared-helpers.ts";
@@ -778,6 +822,14 @@ const optNoDiscovery = defineOption({
   description: "Skip discovery and generate a minimal compose",
 } as const);
 
+const optNative = defineOption({
+  name: "native",
+  type: "boolean",
+  long: "--native",
+  description:
+    "Write the native-format project file (.hack/hack.config.json with schema_version) and no Compose file; not with --with",
+} as const);
+
 const optWith = defineOption({
   name: "with",
   type: "string",
@@ -842,6 +894,7 @@ const initOptions = [
   optOauth,
   optOauthTld,
   optNoDiscovery,
+  optNative,
   optWith,
 ] as const;
 const optProgress = defineOption({
@@ -1092,13 +1145,19 @@ const optLogTimestamps = defineOption({
   description: "Include Engine timestamps in native followed logs",
 } as const);
 
+const optLogsFollow = defineOption({
+  ...optFollow,
+  description:
+    "Follow logs. Default in a terminal; without a TTY or with --no-interactive, logs print and exit unless --follow is given",
+} as const);
+
 const logsOptions = [
   optLogTimestamps,
   optPath,
   optProject,
   optBranch,
   optExpectComposeProject,
-  optFollow,
+  optLogsFollow,
   optNoFollow,
   optTail,
   optPretty,
@@ -1198,7 +1257,12 @@ const downSpec = defineCommand({
 
 export const downCommand = withHandler(
   downSpec,
-  withBackgroundSweep(withActivity("down", handleDown))
+  withBackgroundSweep(
+    withActivity("down", (input: Parameters<typeof handleDown>[0]) =>
+      // Stopping needs no secret values (HACK-2939).
+      withEncryptedEnvOmitted("down", () => handleDown(input))
+    )
+  )
 );
 
 const restartSpec = defineCommand({
@@ -1260,7 +1324,12 @@ const logsSpec = defineCommand({
   subcommands: [],
 } as const);
 
-export const logsCommand = withHandler(logsSpec, handleLogs);
+export const logsCommand = withHandler(
+  logsSpec,
+  (input: Parameters<typeof handleLogs>[0]) =>
+    // Reading logs needs no secret values (HACK-2939).
+    withEncryptedEnvOmitted("logs", () => handleLogs(input))
+);
 
 const openSpec = defineCommand({
   name: "open",
@@ -2248,6 +2317,32 @@ function composeEnvOverrideServices(opts: {
   return [...new Set([...opts.allServiceNames, ...opts.targetServices])];
 }
 
+/**
+ * First env step of `up`, `restart` and `run` on the Compose engine: resolve
+ * the external secret references the services receive, before anything is
+ * recorded, rewritten or started. See prepareComposeReferenceDelivery.
+ */
+async function prepareProjectReferenceDelivery(opts: {
+  readonly command: "up" | "restart" | "run";
+  readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
+  readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
+  readonly envName?: string | null;
+}): Promise<void> {
+  await prepareComposeReferenceDelivery({
+    command: opts.command,
+    projectRoot: opts.project.projectRoot,
+    projectDir: opts.project.projectDir,
+    composeFile: opts.project.composeFile,
+    configFile: opts.cfg.configPath ?? opts.project.configFile,
+    envName: opts.envName,
+    serviceNames: await readComposeServiceNames(opts.project.composeFile),
+    runsHostCommands: Object.keys(opts.cfg.lifecycle ?? {}).length > 0,
+    hostControlNames: sharedHelperEnvNames(opts.cfg.lifecycle?.sharedHelpers),
+    unattended: process.env.HACK_AUTOSTART_LOGIN === "1",
+    warn: (message) => logger.warn({ message }),
+  });
+}
+
 export async function resolveModernComposeEnvOverrides(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly targetServices: readonly string[];
@@ -2255,6 +2350,8 @@ export async function resolveModernComposeEnvOverrides(opts: {
   readonly envName?: string | null;
   /** See resolveComposeEnvOverrides. */
   readonly persist?: boolean;
+  /** See resolveComposeEnvOverrides. */
+  readonly references?: ComposeReferenceMode;
 }): Promise<{
   readonly composeFiles: readonly string[];
   readonly referenceText?: string;
@@ -2267,12 +2364,32 @@ export async function resolveModernComposeEnvOverrides(opts: {
   /** See composeEnvPlainValues; absent means every added value is redacted. */
   readonly plainValues?: readonly string[];
 } | null> {
+  const omission = await encryptedEnvOmissionFor(opts.project);
   const modern = await resolveProjectEnvConfig({
     projectRoot: opts.project.projectRoot,
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames: opts.allServiceNames,
+    encrypted: omission === undefined ? "decrypt" : "omit-without-key",
+    ...composeReferenceResolveOptions(),
   });
+  if (modern && omission !== undefined) {
+    await assertOmittedEncryptedNamesAreSafe({
+      command: omission,
+      omitted: modern.omittedEncrypted,
+      modelCheck: () =>
+        composeModelUsesOmittedValues({
+          composeFile: opts.project.composeFile,
+          env: modern.globalEnv,
+          omitted: modern.omittedEncrypted,
+        }),
+      composeInputsRedirected: ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
+        (name) =>
+          Boolean(modern.globalEnv[name]?.trim()) ||
+          Boolean(process.env[name]?.trim())
+      ),
+    });
+  }
   // After a successful read, so a refusal stays one line.
   await reportLooseEnvLayerModes({ projectDir: opts.project.projectDir });
   if (!modern) {
@@ -2288,15 +2405,22 @@ export async function resolveModernComposeEnvOverrides(opts: {
       message: `This checkout ${describeUnmigratedLegacyDotenv(unmigrated)} in its legacy .hack/.env files, and the env layers don't deliver those values, so services that rely on them may not get them. Run \`hack doctor --migrate-env-config\`, which moves them to this checkout's local layers or says what to change first.`,
     });
   }
-  const lifecycleEnv = selectProjectEnvValuesForExecutionTarget({
+  // External secret references: see src/lib/compose-env-references.ts.
+  const view = composeReferenceView({
     resolved: modern,
-    scopeName: "global",
-    target: "host",
+    serviceNames: opts.allServiceNames,
+    mode: opts.references ?? "deliver",
+    hostEnv: selectProjectEnvValuesForExecutionTarget({
+      resolved: modern,
+      scopeName: "global",
+      target: "host",
+    }),
   });
+  const lifecycleEnv = view.hostEnv;
   const preflightEnvByService = Object.fromEntries(
     opts.targetServices.map((service) => [
       service,
-      modern.serviceEnv[service] ?? modern.globalEnv,
+      view.fingerprintEnv(service),
     ])
   );
 
@@ -2314,13 +2438,29 @@ export async function resolveModernComposeEnvOverrides(opts: {
   // targets: see composeEnvOverrideServices.
   const override = renderComposeEnvReferenceOverride({
     targetServices: composeEnvOverrideServices(opts),
-    globalEnv: modern.globalEnv,
-    serviceEnv: modern.serviceEnv,
+    globalEnv: view.globalEnv,
+    serviceEnv: view.serviceEnv,
     effectiveScopes: modern.effectiveMetadata,
   });
-  const composeEnv = override
-    ? { ...modern.globalEnv, ...override.env }
-    : modern.globalEnv;
+  // Own names carry no reference-backed value; delivery names do.
+  const deliveredEnv = override
+    ? { ...view.interpolationEnv, ...override.env }
+    : view.interpolationEnv;
+  // A command that reuses the file `up` left sets every delivery name that
+  // file reads, so none is taken from the caller's environment.
+  const composeEnv =
+    opts.references === "omit"
+      ? {
+          ...deliveredEnv,
+          ...emptyDeliveryNames({
+            rendered: undefined,
+            storedOverrideText: await readTextFile(
+              composeEnvOverridePath({ projectDir: opts.project.projectDir })
+            ),
+            env: deliveredEnv,
+          }),
+        }
+      : deliveredEnv;
   // Fail closed before any write or spawn when Compose could not start.
   assertComposeSpawnEnvFits({ env: composeEnv });
   const plainValues = composeEnvPlainValues({
@@ -2342,7 +2482,7 @@ export async function resolveModernComposeEnvOverrides(opts: {
     }
     return {
       composeFiles: [],
-      env: modern.globalEnv,
+      env: composeEnv,
       lifecycleEnv,
       preflightEnvByService,
       effectiveEnvName: modern.selection.effectiveEnv,
@@ -2390,6 +2530,7 @@ export async function resolveComposeProcessEnv(opts: {
     allServiceNames,
     envName: opts.envName,
     persist: false,
+    references: "omit",
   });
   return overrides.env;
 }
@@ -2401,6 +2542,27 @@ export async function resolveLifecycleEnvForProject(opts: {
 }): Promise<Readonly<Record<string, string>>> {
   return (await resolveProjectExecutionEnv(opts)).lifecycleEnv;
 }
+
+/**
+ * Whether this read may leave encrypted values undecrypted (HACK-2939):
+ * inside `down` or `logs`, which pass no value to a new process. `down` still
+ * decrypts when the project has `down` lifecycle hooks, since those commands
+ * run with the project's env.
+ */
+async function encryptedEnvOmissionFor(
+  project: Awaited<ReturnType<typeof requireProjectContext>>
+): Promise<EncryptedEnvOmissionCommand | undefined> {
+  const command = encryptedEnvOmissionCommand();
+  if (command !== "down") {
+    return command;
+  }
+  const cfg = await readProjectConfig(project);
+  const down = cfg.lifecycle?.down;
+  return down?.before?.length || down?.after?.length ? undefined : command;
+}
+
+/** One warning per command about `down` hooks that run without references. */
+let warnedDownHookReferences = false;
 
 export async function resolveProjectExecutionEnv(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
@@ -2424,24 +2586,82 @@ export async function resolveProjectExecutionEnv(opts: {
       serviceNames,
     });
   }
+  const omission = await encryptedEnvOmissionFor(opts.project);
   const modern = await resolveProjectEnvConfig({
     projectRoot: opts.project.projectRoot,
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames,
+    encrypted: omission === undefined ? "decrypt" : "omit-without-key",
+    ...composeReferenceResolveOptions(),
   });
+  if (modern && omission !== undefined) {
+    await assertOmittedEncryptedNamesAreSafe({
+      command: omission,
+      omitted: modern.omittedEncrypted,
+      modelCheck: () =>
+        composeModelUsesOmittedValues({
+          composeFile: opts.project.composeFile,
+          env: modern.globalEnv,
+          omitted: modern.omittedEncrypted,
+        }),
+      composeInputsRedirected: ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
+        (name) =>
+          Boolean(modern.globalEnv[name]?.trim()) ||
+          Boolean(process.env[name]?.trim())
+      ),
+    });
+  }
   // After a successful read, so a refusal stays one line.
   if (!opts.readOnly) {
     await reportLooseEnvLayerModes({ projectDir: opts.project.projectDir });
   }
   if (modern) {
-    return {
-      env: modern.globalEnv,
-      lifecycleEnv: selectProjectEnvValuesForExecutionTarget({
+    // This env addresses the project and runs host commands; neither
+    // receives an external secret reference, so no provider is needed.
+    const view = composeReferenceView({
+      resolved: modern,
+      serviceNames,
+      mode: "omit",
+      hostEnv: selectProjectEnvValuesForExecutionTarget({
         resolved: modern,
         scopeName: "global",
         target: "host",
       }),
+    });
+    if (
+      view.hostOmitted.length > 0 &&
+      omission === undefined &&
+      encryptedEnvOmissionCommand() === "down" &&
+      !warnedDownHookReferences
+    ) {
+      // `down` with lifecycle hooks: they run without these values.
+      warnedDownHookReferences = true;
+      logger.warn({ message: hostOmissionWarning(view.hostOmitted) });
+    }
+    if (!view.hasReferences) {
+      return { env: view.interpolationEnv, lifecycleEnv: view.hostEnv };
+    }
+    // Compose loads the generated file `up` left; set every delivery name
+    // it reads for a reference, so none comes from the caller's environment.
+    const rendered = renderComposeEnvReferenceOverride({
+      targetServices: serviceNames,
+      globalEnv: view.globalEnv,
+      serviceEnv: view.serviceEnv,
+      effectiveScopes: modern.effectiveMetadata,
+    });
+    return {
+      env: {
+        ...view.interpolationEnv,
+        ...emptyDeliveryNames({
+          rendered: rendered?.env,
+          storedOverrideText: await readTextFile(
+            composeEnvOverridePath({ projectDir: opts.project.projectDir })
+          ),
+          env: view.interpolationEnv,
+        }),
+      },
+      lifecycleEnv: view.hostEnv,
     };
   }
 
@@ -2474,6 +2694,15 @@ async function resolveComposeEnvOverrides(opts: {
    * already exists, so its environment came from that file.
    */
   readonly persist?: boolean;
+  /**
+   * External secret references. A command that starts services leaves this
+   * out: each service's references must have the values the command
+   * resolved first (prepareComposeReferenceDelivery), or it refuses. `omit`
+   * is for a command that starts no service with these values (`exec` into
+   * a running container, `pull`, `data`, `login`): references are left out
+   * and no provider runs.
+   */
+  readonly references?: ComposeReferenceMode;
 }): Promise<{
   readonly composeFiles: readonly string[];
   readonly referenceText?: string;
@@ -3168,6 +3397,10 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
         signalCleanup: null,
       };
     }
+    // The before hooks have run, and a hook can rewrite Compose inputs:
+    // check once more that resolved external references still go only
+    // where they were checked to go. No-op without resolved references.
+    await assertComposeReferenceInputsUnchanged();
     if (
       opts.beforeManagedProcesses &&
       (sharedHelperConfigs.length > 0 ||
@@ -3253,6 +3486,8 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
     };
   }
 
+  // As above: after the before hooks, before anything else starts.
+  await assertComposeReferenceInputsUnchanged().catch(abortOnFailure);
   await opts.beforeManagedProcesses?.().catch(abortOnFailure);
 
   const started = await startWithSharedHelpers({
@@ -4114,6 +4349,7 @@ export async function resolveComposeRuntimeModel(opts: {
     allServiceNames,
     envName,
     persist: false,
+    references: "omit",
   });
   // The internal override holds routing and trust settings, not volumes; a
   // read-only command passes the one the last start stored, as is.
@@ -4284,9 +4520,11 @@ async function resolveRuntimeDevHost(opts: {
   );
 }
 
-const INTERNAL_CA_CONTAINER_DIR = "/etc/hack/ca";
-const INTERNAL_CA_CONTAINER_PATH = `${INTERNAL_CA_CONTAINER_DIR}/caddy-local-authority.crt`;
-const INTERNAL_TRUST_BUNDLE_CONTAINER_PATH = `${INTERNAL_CA_CONTAINER_DIR}/trust-bundle.pem`;
+// Adoption accepts exactly these two mounts on a container `hack up` started
+// (`resolveHackInternalTrustMounts`), so the paths have one definition.
+const INTERNAL_CA_CONTAINER_PATH = HACK_INTERNAL_CA_CONTAINER_PATH;
+const INTERNAL_TRUST_BUNDLE_CONTAINER_PATH =
+  HACK_INTERNAL_TRUST_BUNDLE_CONTAINER_PATH;
 
 type InternalOverrideOptions = Parameters<
   typeof renderInternalComposeOverrideText
@@ -4891,14 +5129,9 @@ async function resolveCoreDnsServer(): Promise<string | null> {
   return (await resolveGlobalIngressAddresses("fresh")).coreDns;
 }
 
-async function resolveCaddyLocalCaPath(): Promise<string | null> {
-  const certPath = resolve(
-    resolveGlobalHackDir(),
-    GLOBAL_CADDY_DIR_NAME,
-    "pki",
-    "caddy-local-authority.crt"
-  );
-  return (await pathExists(certPath)) ? certPath : null;
+/** The one source path adoption accepts for the CA mount (HACK-2982). */
+function resolveCaddyLocalCaPath(): Promise<string | null> {
+  return findHackLocalCaCertPath();
 }
 
 async function resolveBranchDevHost(opts: {
@@ -4992,8 +5225,9 @@ export type InitInteractiveIo = {
     readonly initialValue: boolean;
   }) => Promise<boolean | symbol>;
   /**
-   * Service wizard that renders `.hack/docker-compose.yml`: the discovered
-   * wizard when `useDiscovery`, otherwise the manual one.
+   * Service wizard that renders `.hack/docker-compose.yml`, or the
+   * native-format `.hack/hack.config.json` when `input.format` is `native`:
+   * the discovered wizard when `useDiscovery`, otherwise the manual one.
    */
   readonly composeWizard: (opts: {
     readonly useDiscovery: boolean;
@@ -5232,16 +5466,23 @@ export async function handleInit({
   readonly io?: InitInteractiveIo;
 }): Promise<number> {
   const withValue = resolveInitWithOption({ withRaw: args.options.with });
+  const format = resolveInitScaffoldFormat({
+    native: args.options.native === true,
+    withValue,
+  });
   const startDir = resolveStartDir(ctx, args.options.path);
-  await assertLegacyProjectDiscovery({ startDir });
+  await assertInitProjectDiscovery({ startDir, format });
 
   if (args.options.auto) {
-    return await handleInitAuto({ ctx, args, withValue });
+    return await handleInitAuto({ ctx, args, withValue, format });
   }
 
   const repoRoot = await findRepoRootForInit(startDir);
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   const backend = resolveInitComposeBackend();
+  if (format === "native") {
+    await checkNativeInitPreconditions({ repoRoot });
+  }
 
   if (!io.canPrompt()) {
     requireInteractive({
@@ -5335,8 +5576,23 @@ export async function handleInit({
       candidates: discovery.candidates,
       oauth: { enabled: oauth.enabled, tld: oauth.tld },
       backend,
+      format,
     },
   });
+  if (format === "native") {
+    return await finishNativeInit({
+      repoRoot,
+      hackDir,
+      configFile,
+      config: compose,
+      slug,
+      devHost,
+      oauth: { enabled: oauth.enabled, tld: oauth.tld },
+      backend,
+      report: "note",
+      placeholder: false,
+    });
+  }
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   await ensureDir(hackDir, 0o755);
 
@@ -5435,15 +5691,20 @@ async function handleInitAuto({
   ctx,
   args,
   withValue,
+  format,
 }: {
   readonly ctx: CliContext;
   readonly args: InitArgs;
   readonly withValue: OnboardingWith | null;
+  readonly format: InitScaffoldFormat;
 }): Promise<number> {
   const startDir = resolveStartDir(ctx, args.options.path);
   const repoRoot = await findRepoRootForInit(startDir);
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   const backend = resolveInitComposeBackend();
+  if (format === "native") {
+    await checkNativeInitPreconditions({ repoRoot });
+  }
 
   const slug = resolveInitSlug({
     repoRoot,
@@ -5506,6 +5767,7 @@ async function handleInitAuto({
         candidates: discovery.candidates,
         oauth,
         backend,
+        format,
       })
     : await buildManualComposeAuto({
         repoRoot,
@@ -5513,7 +5775,23 @@ async function handleInitAuto({
         projectSlug: slug,
         oauth,
         backend,
+        format,
       });
+  if (format === "native") {
+    return await finishNativeInit({
+      repoRoot,
+      hackDir,
+      configFile,
+      config: compose,
+      slug,
+      devHost,
+      oauth: { enabled: oauth.enabled, tld: oauth.tld },
+      backend,
+      report: "log",
+      // Same rule as the Compose path below: discovery ran and found nothing.
+      placeholder: !(useDiscovery || skipDiscovery),
+    });
+  }
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   await ensureDir(hackDir, 0o755);
 
@@ -5602,6 +5880,173 @@ async function handleInitAuto({
     });
   }
 
+  return 0;
+}
+
+/**
+ * Which project file `hack init` writes. `--with` hands off to an onboarding
+ * prompt that covers the Compose format only, so the two flags do not combine.
+ */
+function resolveInitScaffoldFormat(opts: {
+  readonly native: boolean;
+  readonly withValue: OnboardingWith | null;
+}): InitScaffoldFormat {
+  if (!opts.native) {
+    return "compose";
+  }
+  if (opts.withValue) {
+    throw new CliUsageError(
+      "--native cannot be combined with --with: the onboarding prompt covers the Compose format only."
+    );
+  }
+  return "native";
+}
+
+/**
+ * The first check of `hack init`. `--native` run again in a native-format
+ * project gets its own refusal; every other shape gets the legacy-format guard
+ * as before.
+ */
+async function assertInitProjectDiscovery(opts: {
+  readonly startDir: string;
+  readonly format: InitScaffoldFormat;
+}): Promise<void> {
+  if (opts.format === "native") {
+    await assertNativeInitNotAlreadyNative({ startDir: opts.startDir });
+  }
+  await assertLegacyProjectDiscovery({ startDir: opts.startDir });
+}
+
+/**
+ * `hack init --native` checks before any prompt or write: the target holds no
+ * project yet, and no existing Compose file uses a field the native format
+ * cannot express. A Compose file that could not be read is named, not passed
+ * silently.
+ */
+async function checkNativeInitPreconditions(opts: {
+  readonly repoRoot: string;
+}): Promise<void> {
+  const { unreadable } = await assertNativeInitPreconditions({
+    repoRoot: opts.repoRoot,
+    hackDir: resolve(opts.repoRoot, HACK_PROJECT_DIR_PRIMARY),
+  });
+  for (const file of unreadable) {
+    logger.warn({ message: nativeInitUncheckedComposeNotice(file) });
+  }
+}
+
+/**
+ * Writes and registers the `hack init --native` scaffold, then prints the
+ * result: a note for interactive init, log lines for `--auto`.
+ *
+ * `config` is checked with the config compiler before anything is written.
+ * The project file is written last: once it exists the root is a
+ * native-format project, and the legacy guard the scaffold writers run
+ * refuses it. Registration then uses the native guard instead.
+ */
+async function finishNativeInit(opts: {
+  readonly repoRoot: string;
+  readonly hackDir: string;
+  readonly configFile: string;
+  readonly config: string;
+  readonly slug: string;
+  readonly devHost: string;
+  readonly oauth: { readonly enabled: boolean; readonly tld: string };
+  readonly backend: InitComposeBackend;
+  readonly report: "note" | "log";
+  readonly placeholder: boolean;
+}): Promise<number> {
+  const { repoRoot, hackDir, configFile } = opts;
+  const routed = nativeInitConfigIsRouted(opts.config);
+  await assertNativeInitConfigAccepted({ config: opts.config });
+  await assertNativeInitTargetEmpty({ repoRoot, hackDir });
+  await ensureDir(hackDir, 0o755);
+  await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
+  await ensureInitHackDirGitignore({ hackDir });
+  await writeInitScaffoldFile({
+    repoRoot,
+    file: resolve(hackDir, "README.md"),
+    content: renderNativeHackFolderReadme({
+      devHost: opts.devHost,
+      routed,
+      oauthAliasHost: resolveProjectOauthAliasHost({
+        devHost: opts.devHost,
+        oauth: {
+          enabled: opts.oauth.enabled,
+          tld: opts.oauth.enabled
+            ? normalizeOauthTld(opts.oauth.tld)
+            : undefined,
+        },
+      }),
+    }),
+  });
+  await writeInitScaffoldFile({
+    repoRoot,
+    file: resolve(hackDir, PROJECT_ENV_CONFIG_DEFAULT_FILENAME),
+    content: renderProjectEnvConfigYaml(),
+  });
+  await writeInitScaffoldFile({
+    repoRoot,
+    file: configFile,
+    content: opts.config,
+  });
+
+  const registration = await upsertProjectRegistration({
+    project: {
+      projectRoot: repoRoot,
+      projectDirName: HACK_PROJECT_DIR_PRIMARY,
+      projectDir: hackDir,
+      // A native-format project has no Compose file; the registry stores
+      // neither this path nor the env file path.
+      composeFile: resolve(hackDir, PROJECT_COMPOSE_FILENAME),
+      envFile: resolve(hackDir, PROJECT_ENV_FILENAME),
+      configFile,
+    },
+    inputFamily: "native",
+  });
+  if (registration.status === "conflict") {
+    throw new Error(
+      [
+        `Project name conflict: "${registration.conflictName}" is already registered at ${registration.existing.repoRoot}`,
+        `Incoming project dir: ${registration.incoming.projectDir}`,
+        "Tip: choose a different name in 'hack init'.",
+      ].join("\n")
+    );
+  }
+
+  const next = initNativeNextSteps({ devHost: opts.devHost, routed });
+  const configPath = `${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_CONFIG_FILENAME}`;
+  if (opts.report === "note") {
+    note(
+      [
+        `Wrote: ${configPath} (native format)`,
+        `Wrote: ${HACK_PROJECT_DIR_PRIMARY}/README.md`,
+        `Wrote: ${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_ENV_CONFIG_DEFAULT_FILENAME}`,
+        "",
+        "Next:",
+        ...next.commands.map((command) => `  ${command}`),
+        "",
+        next.routing,
+      ].join("\n"),
+      "Initialized"
+    );
+  } else {
+    logger.success({
+      message: `Initialized ${HACK_PROJECT_DIR_PRIMARY}/ for ${opts.slug} (native format: ${configPath})`,
+    });
+    if (opts.placeholder) {
+      logger.warn({ message: nativeInitPlaceholderNotice() });
+    }
+    logger.info({
+      message: opts.placeholder
+        ? `Next: edit ${configPath}, then ${next.autoCommand}`
+        : `Next: ${next.autoCommand}`,
+    });
+    logger.info({ message: next.routing });
+  }
+  if (opts.backend === "native") {
+    logger.warn({ message: nativeInitEngineNotice() });
+  }
   return 0;
 }
 
@@ -5786,6 +6231,8 @@ export interface ComposeWizardInput {
   };
   /** Backend the scaffold targets; omitted means `compose`. */
   readonly backend?: InitComposeBackend;
+  /** File the wizard renders; omitted means `compose`. */
+  readonly format?: InitScaffoldFormat;
 }
 
 /** The engine used to scaffold a new project. */
@@ -5806,26 +6253,34 @@ export function resolveInitComposeBackend(
 export function initNextSteps(opts: {
   readonly backend: InitComposeBackend;
   readonly devHost: string;
+  /**
+   * Renders a command for the launcher the user ran (default
+   * {@link currentLauncherCommand}): `hack` for stable, the `hack-next`
+   * launcher for a candidate, so the printed steps run as pasted.
+   */
+  readonly command?: (args: readonly string[]) => string;
 }): {
   readonly commands: readonly string[];
   readonly autoCommand: string;
   readonly routing: string;
 } {
+  const command = opts.command ?? currentLauncherCommand;
   if (opts.backend === "native") {
-    const up = "HACK_NATIVE_SHARED_SOURCE=1 hack up";
+    const up = `HACK_NATIVE_SHARED_SOURCE=1 ${command(["up"])}`;
+    const open = command(["open"]);
     return {
       commands: [
         `${up}   (foreground; keep it running)`,
-        "hack open   (from another terminal)",
+        `${open}   (from another terminal)`,
       ],
-      autoCommand: `${up} (foreground; keep it running), then hack open from another terminal`,
-      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with hack doctor --browser-url https://${opts.devHost}.`,
+      autoCommand: `${up} (foreground; keep it running), then ${open} from another terminal`,
+      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with ${command(["doctor"])} --browser-url https://${opts.devHost}.`,
     };
   }
   return {
-    commands: ["hack up", "hack open"],
-    autoCommand: "hack up --detach && hack open",
-    routing: `Check DNS/TLS for ${opts.devHost}; hack global install configures managed global domains (needs sudo).`,
+    commands: [command(["up"]), command(["open"])],
+    autoCommand: `${command(["up", "--detach"])} && ${command(["open"])}`,
+    routing: `Check DNS/TLS for ${opts.devHost}; ${command(["global", "install"])} configures managed global domains (needs sudo).`,
   };
 }
 
@@ -6024,6 +6479,9 @@ async function maybeSyncOauthAliasesInCompose(opts: {
   }
 
   await writeTextFileIfChanged(opts.project.composeFile, patched.text);
+  // Not an outside change to the inputs external references were resolved
+  // for: see acceptOwnComposeFileRewrite.
+  acceptOwnComposeFileRewrite({ before: yamlText, after: patched.text });
 }
 
 function unwrapPromptValue<T>(value: T | symbol): T {
@@ -6318,23 +6776,22 @@ async function buildDiscoveredCompose(
     repoRoot: input.repoRoot,
   });
   findings.push(...buildExistingComposeFindings({ existingComposeFiles }));
+  if (input.format === "native") {
+    // The Compose scaffold carries these as header comments; JSON has none.
+    findings.push(
+      ...buildBackingServiceFindings({ detections: backingServices })
+    );
+  }
 
   reportInitDiscoveryFindings({ findings });
 
-  const services = buildServicesFromDrafts({
+  return renderInitServicesFile({
+    input,
     drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
     headerComments: buildDiscoveryHeaderComments({
       detections: backingServices,
       existingComposeFiles,
     }),
-    backend: input.backend ?? "compose",
   });
 }
 
@@ -6492,23 +6949,22 @@ export async function buildDiscoveredComposeAuto(
     repoRoot: input.repoRoot,
   });
   findings.push(...buildExistingComposeFindings({ existingComposeFiles }));
+  if (input.format === "native") {
+    // The Compose scaffold carries these as header comments; JSON has none.
+    findings.push(
+      ...buildBackingServiceFindings({ detections: backingServices })
+    );
+  }
 
   reportInitDiscoveryFindings({ findings });
 
-  const services = buildServicesFromDrafts({
+  return renderInitServicesFile({
+    input,
     drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
     headerComments: buildDiscoveryHeaderComments({
       detections: backingServices,
       existingComposeFiles,
     }),
-    backend: input.backend ?? "compose",
   });
 }
 
@@ -6521,6 +6977,8 @@ interface ManualComposeWizardInput {
     readonly tld: string;
   };
   readonly backend?: InitComposeBackend;
+  /** File the wizard renders; omitted means `compose`. */
+  readonly format?: InitScaffoldFormat;
 }
 
 function validateRepoRelativeWorkingDir(
@@ -6669,17 +7127,7 @@ async function buildManualCompose(
     primaryDefaultStrategy: "first",
   });
 
-  const services = buildServicesFromDrafts({
-    drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
-    backend: input.backend ?? "compose",
-  });
+  return renderInitServicesFile({ input, drafts });
 }
 
 function buildManualComposeAuto(input: ManualComposeWizardInput): string {
@@ -6695,17 +7143,7 @@ function buildManualComposeAuto(input: ManualComposeWizardInput): string {
     },
   ];
 
-  const services = buildServicesFromDrafts({
-    drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
-    backend: input.backend ?? "compose",
-  });
+  return renderInitServicesFile({ input, drafts });
 }
 
 function formatCandidateLabel(c: ServiceCandidate): string {
@@ -6809,6 +7247,37 @@ function uniqueSubdomain(opts: {
   return `${normalized}-${Date.now()}`;
 }
 
+/**
+ * The file `hack init` writes for its service drafts: the Compose file, or
+ * the whole native-format project file when `input.format` is `native`. The
+ * native file is JSON, so `headerComments` and draft comments are not in it.
+ */
+function renderInitServicesFile(opts: {
+  readonly input: ManualComposeWizardInput;
+  readonly drafts: readonly AutoComposeDraft[];
+  readonly headerComments?: readonly string[];
+}): string {
+  const { input, drafts } = opts;
+  if (input.format === "native") {
+    return renderNativeProjectConfigJson({
+      name: input.projectSlug,
+      devHost: input.devHost,
+      oauth: input.oauth,
+      services: drafts,
+    });
+  }
+  return renderCompose({
+    name: input.projectSlug,
+    services: buildServicesFromDrafts({
+      drafts,
+      devHost: input.devHost,
+      oauth: input.oauth,
+    }),
+    ...(opts.headerComments ? { headerComments: opts.headerComments } : {}),
+    backend: input.backend ?? "compose",
+  });
+}
+
 function buildServicesFromDrafts(opts: {
   readonly drafts: readonly AutoComposeDraft[];
   readonly devHost: string;
@@ -6838,7 +7307,7 @@ function buildServicesFromDrafts(opts: {
     return {
       name: d.name,
       role: d.role,
-      image: d.image ?? "imbios/bun-node:latest",
+      image: d.image ?? INIT_DEFAULT_SERVICE_IMAGE,
       workingDir: d.workingDir,
       command: d.command,
       env,
@@ -8324,6 +8793,16 @@ async function launchNativeDetachedUp(opts: {
     typeof explainUnconfirmedNativeDetachedStart
   >[0]["scope"];
 }): Promise<number> {
+  // The detached owner's output is not shown, so a native-format project's
+  // start deadline over the native engine's cap refuses here (HACK-2854).
+  const projectRoot =
+    opts.diagnosticScope?.projectRoot ?? opts.scope?.projectRoot;
+  if (projectRoot !== undefined) {
+    await assertNativeAuthoredStartTimeoutWithinCap({
+      projectRoot,
+      env: process.env,
+    });
+  }
   try {
     return await startNativeDetachedUp({
       cwd: opts.cwd,
@@ -8563,6 +9042,14 @@ async function handleUpUnlocked({
         }
       },
     });
+    // A native-format project's settings that the native engine does not
+    // apply yet (HACK-2854): reported once here, by the launcher, for both a
+    // fresh launch and an already-running instance. The detached owner's
+    // output is not shown, and it stays quiet.
+    await reportAuthoredSettingsNotApplied({
+      scope: authoredScope,
+      json: args.options.json === true,
+    });
     if (alreadyRunning !== null) {
       const scope = authoredScope ?? launchScope;
       if (scope) {
@@ -8601,7 +9088,18 @@ async function handleUpUnlocked({
     json: args.options.json,
     detach: args.options.detach,
     services: args.positionals.services,
-    unsupportedOptions: Boolean(args.options.target || args.options.progress),
+    imageTagMode: nativeImageTagMode(args.options),
+    ...refusedNativeFormatOptions({
+      "--target": args.options.target,
+      "--progress": args.options.progress,
+    }),
+    // Raised only on the Compose backend, as a usage error ahead of the
+    // project's prerequisites, like the Compose-format path below.
+    ...composeUpUsageRefusal({
+      wait: args.options.wait,
+      detach: args.options.detach,
+      json: args.options.json,
+    }),
   });
   if (authored !== null) {
     return authored;
@@ -8705,11 +9203,13 @@ async function runUpCommand({
   readonly lockedComposeName?: string;
 }): Promise<number> {
   const detach = args.options.detach || json;
-  if (args.options.wait && !detach) {
-    // An attached Compose `up` does not return; `--wait` applies with -d.
-    throw new CliUsageError(
-      "On the Compose backend, --wait needs -d (or --json): docker compose up --wait runs detached."
-    );
+  // An attached Compose `up` does not return; `--wait` applies with -d.
+  const waitRefusal = composeUpWaitRefusal({
+    wait: args.options.wait,
+    detach,
+  });
+  if (waitRefusal !== undefined) {
+    throw new CliUsageError(waitRefusal);
   }
   const startedAt = performance.now();
   let budgets = resolveDetachedComposeBudgets(detach);
@@ -8754,6 +9254,13 @@ async function runUpCommand({
   budgets = await withProjectComposeBudgets({ budgets, detach, project });
   const envName = resolveRequestedEnvName({
     envOption: args.options.env,
+  });
+  // Before anything is recorded, rewritten or started.
+  await prepareProjectReferenceDelivery({
+    command: "up",
+    project,
+    cfg,
+    envName,
   });
   const branchIdentity = await resolveEffectiveBranchIdentityForCommand({
     project,
@@ -10957,6 +11464,7 @@ async function resolveLoginComposeBase(opts: {
     targetServices: allServiceNames,
     envName: resolveRequestedEnvName({ envOption: opts.envOption }),
     persist: false,
+    references: "omit",
   });
   const input = {
     project,
@@ -11595,14 +12103,14 @@ async function handleDownUnlocked({
     overlay: args.options.env,
     json: args.options.json,
     recover: args.options.recoverNativeCompose,
-    unsupportedOptions: [
-      args.options.target,
-      args.options.timeout !== undefined,
-      args.options.pruneCaches,
-      args.options.removeData,
-      args.options.yes,
-      args.options.progress,
-    ].some(Boolean),
+    ...refusedNativeFormatOptions({
+      "--target": args.options.target,
+      "--timeout": args.options.timeout !== undefined,
+      "--prune-caches": args.options.pruneCaches,
+      "--remove-data": args.options.removeData,
+      "--yes": args.options.yes,
+      "--progress": args.options.progress,
+    }),
   });
   if (authored !== null) {
     return authored;
@@ -12574,6 +13082,21 @@ export async function reportNativeLocalDirectoriesBeforeLaunch(opts: {
  * Where native `localDirectories` notices go: stderr under `--json`, so the
  * result envelope stays the only thing on stdout; the logger otherwise.
  */
+/** The not-applied settings of an authored project, when one was selected. */
+async function reportAuthoredSettingsNotApplied(opts: {
+  readonly scope: NativeOwnerDiagnosticScope | undefined;
+  readonly json: boolean;
+}): Promise<void> {
+  if (opts.scope === undefined) {
+    return;
+  }
+  await warnNativeSettingsNotApplied({
+    projectRoot: opts.scope.projectRoot,
+    backend: "native",
+    warn: nativeLocalDirectoriesWarn(opts.json),
+  });
+}
+
 export function nativeLocalDirectoriesWarn(
   json: boolean
 ): (message: string) => void {
@@ -13404,13 +13927,13 @@ async function handleRestart({
     overlay: args.options.env,
     json: args.options.json,
     services: args.positionals.services,
-    unsupportedOptions: [
-      args.options.target,
-      recover,
-      expectAttempt,
-      legacyPid,
-      args.options.progress,
-    ].some(Boolean),
+    ...refusedNativeFormatOptions({
+      "--target": args.options.target,
+      "--recover-frontend": recover,
+      "--expect-finalization-attempt": expectAttempt,
+      "--expect-frontend-pid": legacyPid,
+      "--progress": args.options.progress,
+    }),
     ...(args.options.wait
       ? { composeUsageRefusal: RESTART_WAIT_ON_COMPOSE_REFUSAL }
       : {}),
@@ -13666,6 +14189,13 @@ async function runLocalRestart({
     envName: effectiveEnvName,
   } = compose;
   const { projectName, lifecycleComposeProject } = lifecycle;
+  // Before any override file is rewritten or any service is touched.
+  await prepareProjectReferenceDelivery({
+    command: "restart",
+    project,
+    cfg,
+    envName: effectiveEnvName,
+  });
   if (
     resolveLifecycleRunner({ runner: cfg.lifecycle?.runner }) === "supervisor"
   ) {
@@ -15124,6 +15654,13 @@ async function handleRun({
     lifecycle,
     envName,
   } = compose;
+  // Before any generated Compose file is written.
+  await prepareProjectReferenceDelivery({
+    command: "run",
+    project,
+    cfg,
+    envName,
+  });
   // One-offs without a saved base launch retain Compose's default selection.
   const composeProjectName =
     branch || compose.selected?.hasSavedLaunch ? selectedName : null;
@@ -15367,7 +15904,10 @@ async function handleExec({
         service: args.positionals.service,
         command: args.positionals.cmd,
         workdir: args.options.workdir,
-        unsupportedOptions: args.options.expectComposeProject !== undefined,
+        ...refusedNativeFormatOptions({
+          "--expect-compose-project":
+            args.options.expectComposeProject !== undefined,
+        }),
       }),
   });
   if (authored !== null) {
@@ -15475,6 +16015,7 @@ async function handleExec({
     allServiceNames,
     envName,
     persist: false,
+    references: "omit",
   });
   if (args.options.expectComposeProject !== undefined) {
     await assertSavedDockerEngine({
@@ -16511,7 +17052,7 @@ async function handleNativeLogs({
   const service = args.positionals.service;
   const tail = args.options.tail ?? 200;
   assertNativeLogFlags(args.options);
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const scope = {
     projectRoot: project.projectRoot,
     projectDir: project.projectDir,
@@ -16618,29 +17159,42 @@ function writeNativeAllLogs(opts: {
   return 0;
 }
 
-function logsHaveUnsupportedNativeOptions(
+/**
+ * Both forms of the options a native-format project refuses: the flag for the
+ * native engine's own refusals, and the names for the Compose-backend line.
+ */
+function refusedNativeFormatOptions(flags: Readonly<Record<string, unknown>>): {
+  readonly unsupportedOptions: boolean;
+  readonly refusedOptions: readonly string[];
+} {
+  const refusedOptions = givenOptionNames(flags);
+  return { unsupportedOptions: refusedOptions.length > 0, refusedOptions };
+}
+
+/** The given flags a native-format project's logs do not take, by flag. */
+function logsUnsupportedNativeOptions(
   options: LogsArgs["options"]
-): boolean {
+): Record<string, boolean> {
   if (activeRuntimeEngine().engine === "native") {
-    return Boolean(
-      options.loki ||
-        options.compose ||
-        options.pretty ||
-        options.query !== undefined ||
-        options.services !== undefined ||
-        options.maxLineBytes !== undefined ||
-        options.until !== undefined ||
-        (options.follow && options.noFollow)
-    );
+    return {
+      "--loki": Boolean(options.loki),
+      "--compose": Boolean(options.compose),
+      "--pretty": Boolean(options.pretty),
+      "--query": options.query !== undefined,
+      "--services": options.services !== undefined,
+      "--max-line-bytes": options.maxLineBytes !== undefined,
+      "--until": options.until !== undefined,
+      "--follow with --no-follow": Boolean(options.follow && options.noFollow),
+    };
   }
-  return Boolean(
-    options.loki ||
-      options.query ||
-      options.services ||
-      options.maxLineBytes !== undefined ||
-      options.since ||
-      options.until
-  );
+  return {
+    "--loki": Boolean(options.loki),
+    "--query": Boolean(options.query),
+    "--services": Boolean(options.services),
+    "--max-line-bytes": options.maxLineBytes !== undefined,
+    "--since": Boolean(options.since),
+    "--until": Boolean(options.until),
+  };
 }
 
 async function handleLogs({
@@ -16673,7 +17227,7 @@ async function handleLogs({
         : parseCsvList(args.options.profile),
     service: args.positionals.service,
     json: args.options.json,
-    follow: !args.options.noFollow,
+    follow: resolveLogsFollow(args.options),
     tail: args.options.tail,
     since: args.options.since,
     timestamps: args.options.timestamps,
@@ -16681,8 +17235,10 @@ async function handleLogs({
       json: args.options.json,
       pretty: args.options.pretty,
     }),
-    unsupportedOptions:
-      expected !== undefined || logsHaveUnsupportedNativeOptions(args.options),
+    ...refusedNativeFormatOptions({
+      "--expect-compose-project": expected !== undefined,
+      ...logsUnsupportedNativeOptions(args.options),
+    }),
   });
   if (authored !== null) {
     return authored;
@@ -16699,7 +17255,7 @@ async function handleLogs({
     branchOption: args.options.branch,
     noticeToStderr: json,
   });
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const tail = args.options.tail ?? 200;
   const service = args.positionals.service;
   const native = resolveNativeRuntimeSelection();

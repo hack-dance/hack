@@ -94,6 +94,7 @@ export type NativeComposeEffectRefusal = {
     | "helper-storage-identity"
     | "helper-storage-mount"
     | "helper-policy-stability"
+    | "engine-inventory-changed"
     | "unclassified";
 };
 
@@ -176,6 +177,7 @@ const reasons: readonly NativeComposeEffectRefusal["reason"][] = [
   "helper-storage-identity",
   "helper-storage-mount",
   "helper-policy-stability",
+  "engine-inventory-changed",
   "unclassified",
 ];
 
@@ -250,13 +252,43 @@ function storageBudgetRefusal(error: unknown): boolean {
   );
 }
 
+/**
+ * Refusals issued because the engine's container or volume list kept changing
+ * through every attempt of one native storage holder read.
+ */
+const engineInventoryRefusals = new WeakSet<object>();
+
+/**
+ * Mark a refusal whose cause is other activity on the Docker engine during a
+ * native storage holder read, so its effect reason names that cause. It grants
+ * nothing and changes no check, deadline or retention.
+ */
+export function markNativeComposeEngineInventoryRefusal(error: object): void {
+  engineInventoryRefusals.add(error);
+}
+
+/** The reason of a refusal marked by its issuer, read without touching the error's properties. */
+function markedRefusalReason(
+  error: unknown
+): "storage-budget" | "engine-inventory-changed" | null {
+  if (storageBudgetRefusal(error)) {
+    return "storage-budget";
+  }
+  return typeof error === "object" &&
+    error !== null &&
+    engineInventoryRefusals.has(error)
+    ? "engine-inventory-changed"
+    : null;
+}
+
 /** Classify only a trusted error class's own closed data property; never invoke error getters. */
 export function nativeComposeEffectReason(
   error: unknown
 ): NativeComposeEffectRefusal["reason"] {
   try {
-    if (storageBudgetRefusal(error)) {
-      return "storage-budget";
+    const marked = markedRefusalReason(error);
+    if (marked) {
+      return marked;
     }
     const code =
       typeof error === "object" && error !== null
@@ -333,9 +365,13 @@ export function nativeComposeEffectRefusalSummary(
     if (!(stage && reason)) {
       return null;
     }
-    return reason === "storage-budget"
-      ? `Refusal boundary: ${stage} (${reason}); the native storage budget ${NATIVE_STORAGE_TIMEOUT_ENV} was exhausted; values omitted.`
-      : `Refusal boundary: ${stage} (${reason}); values omitted.`;
+    if (reason === "storage-budget") {
+      return `Refusal boundary: ${stage} (${reason}); the native storage budget ${NATIVE_STORAGE_TIMEOUT_ENV} was exhausted; values omitted.`;
+    }
+    if (reason === "engine-inventory-changed") {
+      return `Refusal boundary: ${stage} (${reason}); other containers or volumes on this Docker engine kept changing during the storage check, so retry when that activity settles; values omitted.`;
+    }
+    return `Refusal boundary: ${stage} (${reason}); values omitted.`;
   } catch {
     return null;
   }

@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn an_inherited_copy_of_an_unlistened_socket_still_refuses_connections() {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::socket_test_parent().join(format!(
             "hack-test-socket-{}-{}",
             std::process::id(),
             crate::next_test_scratch()

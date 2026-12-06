@@ -163,6 +163,21 @@
 \*   HookExitsAsCrash - the same for a project with lifecycle hooks (review round
 \*                     4): its hook path ends as a crash would too. FALSE is
 \*                     c0e29741: `hook-owner-exits-released`.
+\* HACK-3007 (seen on a real VM): a native-authored `hack up` needed a pool that was
+\* already running. On a stopped one, and in a home with no VM yet, it refused with
+\* "Native runtime is not running" and named no command that starts it.
+\*   NativeUpStartsPool - its `hack up` starts a pool that is not running first
+\*                     (`startNativePoolForAuthoredStart`: `runtime up`, after
+\*                     `runtime recover` when the provider died), then starts as on
+\*                     a running pool. The two are separate requests, so they are
+\*                     separate steps here (`NativeRuntimeUp`, then `NativeStart`),
+\*                     and a fault may stop the pool between them: the start then
+\*                     refuses and the same command starts the pool again. FALSE:
+\*                     a stopped or crashed pool refuses its `hack up`, as before
+\*                     HACK-3007: `native-up-stopped-pool` (invariant
+\*                     `NativeUpActs`). The control keeps the first boot of a home
+\*                     (which HACK-3007 also added), because a violation in the
+\*                     initial state is not a witness the control runner takes.
 \* nstartedFor  - this `hack down` started the pool for a live owner's stop.
 \* nunconfirmed - a `hack down` ended with an unconfirmed stop and the run left.
 \* forcedOwner  - a forced stop left a native owner running.
@@ -173,7 +188,7 @@ CONSTANTS Fixed, Strict, ByHand, OtherBoots, RecoveryFaults, MaxBoot, MaxFaults,
           TwoProjects, AdmitEndedBoot, NativeCrossBoot, NativeStartsPool,
           NativeMidStart, OwnerStopsEndedBoot, NativeChecksFirst, NativeBoundState,
           OwnerStopFirst, OwnerWatchesPool, CrashSeen, ExitsAsCrash,
-          HookExitsAsCrash
+          HookExitsAsCrash, NativeUpStartsPool
 
 VARIABLES pool, boot, run, runBoot, owner, pub, faults, recovering, https,
           httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive,
@@ -445,8 +460,8 @@ Restart == RestartCheck \/ RestartStop \/ RestartRefused
 \* --- The native-authored project (TwoProjects, HACK-2715) ------------------
 NU == <<pool, boot, run, runBoot, owner, pub, faults, recovering>>
 NH == <<https, httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive, downOverLive>>
-\* Its `hack up`: a native-authored start needs a running pool (a stopped one
-\* refuses and names `runtime up`) and admits the Compose run in any boot, as
+\* Its `hack up` on a running pool (on any other pool it starts the pool first:
+\* `NativeRuntimeUp`, HACK-3007). It admits the Compose run in any boot, as
 \* Compose admission counts an ended boot's containers. Its receipt is written
 \* `preparing` first; the run may keep boot-bound state.
 NativeStart ==
@@ -476,13 +491,25 @@ NativeOwnerCrash ==
     /\ nowner' = "dead" /\ faults' = faults + 1
     /\ UNCHANGED <<nrun, nrunBoot, nbound, nwasted>> /\ UNCHANGED X
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, recovering>> /\ UNCHANGED NH
-\* `runtime up`, which the refusal of its start on a stopped pool names: only when
-\* it would start (the code names it nowhere else).
+\* HACK-3007: its `hack up` on a stopped pool starts the pool first (`runtime up`,
+\* `startNativePoolForAuthoredStart`), only when the start itself could go on:
+\* nothing of an earlier run is left. `boot = 0` is a home with no VM yet, which
+\* the start creates. Before HACK-3007 the start refused here and named no
+\* command; the model counted a `runtime up` typed by hand as this step.
 NativeRuntimeUp ==
     /\ TwoProjects /\ pool = "stopped" /\ CanBoot
+    /\ NativeUpStartsPool \/ boot = 0
     /\ nrun \in {"none", "removed"} /\ nowner = "none"
     /\ pool' = "running" /\ boot' = boot + 1
     /\ UNCHANGED <<run, runBoot, owner, pub, faults, recovering>> /\ UNCHANGED H
+\* HACK-3007: on a pool whose provider died, that `hack up` first runs the
+\* existing `runtime recover` (`recoverExitedNativeRuntime`, HACK-2579), which
+\* records the pool stopped; it then starts it as above.
+NativeUpRecoversCrash ==
+    /\ TwoProjects /\ NativeUpStartsPool /\ pool = "crashed"
+    /\ nrun \in {"none", "removed"} /\ nowner = "none"
+    /\ pool' = "stopped"
+    /\ UNCHANGED <<boot, run, runBoot, owner, pub, faults, recovering>> /\ UNCHANGED H
 \* Its `hack down` of a ready run with a live owner: the owner's stop, data kept.
 \* In its own boot as before; from an ended boot with OwnerStopsEndedBoot, when the
 \* cleanup from an ended boot admits the run.
@@ -565,7 +592,7 @@ NativeDownRecoversCrash ==
     /\ nrun \in {"preparing", "ready"}
     /\ pool' = "stopped"
     /\ UNCHANGED <<boot, run, runBoot, owner, pub, faults, recovering>> /\ UNCHANGED H
-NativeUp == NativeStart \/ NativeRuntimeUp
+NativeUp == NativeStart \/ NativeRuntimeUp \/ NativeUpRecoversCrash
 NativeDown == NativeStop \/ NativeRecover \/ NativeDownStartsPool \/ NativeStopEnded
               \/ NativeStopAfterStartFails \/ NativeDownRecoversCrash
 NativeUser == NativeUp \/ NativeDown \/ PoolRecover
@@ -639,6 +666,13 @@ NoOwnerLeftByForce == ~forcedOwner
 NativeDownActs ==
     (TwoProjects /\ nrun \in {"preparing", "ready"} /\ ~NativeUpNow /\ ~NativeStranded)
         => ENABLED (NativeDown \/ NativeProgress \/ NativeOwnerNotices)
+\* HACK-3007: whenever nothing of the native project's run is left, its own `hack
+\* up` acts, whatever the pool's state: it starts the run, starts the pool, or
+\* recovers a pool whose provider died. No `runtime up` or `hack native recover`
+\* typed by hand comes first.
+NativeUpActs ==
+    (TwoProjects /\ nrun \in {"none", "removed"} /\ nowner = "none")
+        => ENABLED NativeUp
 NativeRecovers == []<>NativeSettled
 \* The boot bound is a model limit, not a dead end: it must never be what stops a command.
 BootBoundUnreached == CanBoot

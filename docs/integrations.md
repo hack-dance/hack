@@ -67,7 +67,7 @@ tracker's own tools.
 
 ## Optional native plugins
 
-The `hack` plugin (`plugins/hack`) is the default way to give a coding agent Hack guidance. It ships eight
+The `hack` plugin (`plugins/hack`) is the default way to give a coding agent Hack guidance. It ships ten
 skills and nothing else: no hooks, no rules, no MCP server.
 
 | Skill | Purpose |
@@ -76,9 +76,11 @@ skills and nothing else: no hooks, no rules, no MCP server.
 | `hack-branches` | Parallel branch instances and aliases |
 | `hack-env` | Env layers and value-safe configuration changes |
 | `hack-diagnose` | Read-first diagnosis and the `--json` error-code reference |
+| `hack-config` | Project config files in either format: validate, read, set, plan, import and adopt |
+| `hack-native` | The native engine preview: select, set up, preflight and recover |
 | `hack-feedback` | Privacy-reviewed feedback drafts about Hack |
 | `hack-init` | Project onboarding through the CLI's onboarding prompt |
-| `hack-install` | Installation, stable or native preview selection, upgrade and rollback |
+| `hack-install` | Installation, update, the v4 upgrade, and stable or `hack-next` prerelease selection |
 | `hack-remote` | Prepare a project on a fresh dev machine, Codex Cloud or a CI container |
 
 ### Install
@@ -102,7 +104,7 @@ project or user installation scope. For local development, copy `plugins/hack`
 into `~/.cursor/plugins/local/`; Cursor rejects symlinks outside its local-plugin
 root. See [Cursor's plugin documentation](https://cursor.com/docs/plugins).
 
-After installing, verify in a fresh session that the eight skills are discoverable.
+After installing, verify in a fresh session that the ten skills are discoverable.
 A successful marketplace registration alone does not prove they loaded. Plugin
 updates are managed by the client. The skills run whichever `hack` is on the
 client's PATH. They do not call `hack-next`.

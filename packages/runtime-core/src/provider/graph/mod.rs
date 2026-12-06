@@ -513,6 +513,26 @@ fn directory(candidate: &Candidate, run: &str) -> Result<PathBuf, CandidateError
     }
     Ok(candidate.state_root.join("run/graphs").join(run))
 }
+/// Whether a native-format run keeps a journal under this run id, live or in
+/// the bounded history of removed runs (`run/native-graph-archive`): a removed
+/// run moves there once other runs are created, and a caller holding only its
+/// id (a shared HTTPS lease still to release) must keep reading it as
+/// native-format. Anything other than a confirmed absence counts as present.
+fn native_journal_exists(candidate: &Candidate, run: &std::ffi::OsStr) -> bool {
+    ["run/native-graphs", "run/native-graph-archive"]
+        .iter()
+        .any(|parent| {
+            !fs::symlink_metadata(candidate.state_root.join(parent).join(run))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+/// Whether a Compose-format run keeps a journal under this run id. Anything
+/// other than a confirmed absence counts as present.
+#[cfg(feature = "native-config-plan")]
+pub(super) fn compose_journal_exists(candidate: &Candidate, run: &str) -> bool {
+    !fs::symlink_metadata(candidate.state_root.join("run/graphs").join(run))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
 fn inspect_resource(
     engine: &impl Inspection,
     receipt: &Receipt,
@@ -3587,6 +3607,25 @@ fn run_inputs(
     if let Some(driver) = startup.as_ref() {
         driver.check_cancelled()?;
     }
+    let create_graph_root = || -> Result<(), CandidateError> {
+        state::private_directory(root.parent().expect("graph parent"))?;
+        // HACK-2908: bridge slots and host publications are keyed by run id alone,
+        // and a native-format run keeps its journal elsewhere. Under this provider
+        // lease, an id that already names a native-format run is never reused.
+        if root
+            .file_name()
+            .is_some_and(|run| native_journal_exists(candidate, run))
+        {
+            return Err(error(
+                "graph_run_id",
+                "This graph attempt ID already names a native-format run; nothing was created.",
+            ));
+        }
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(state::io)
+    };
     let (launcher, probe_states) =
         if !environments.is_empty() && !prepared.probes.is_empty() && !engine.is_fixture_active() {
             let (launcher_path, probe_states) = overlap_pair(
@@ -3598,11 +3637,7 @@ fn run_inputs(
             if let Some(driver) = startup.as_ref() {
                 driver.check_cancelled()?;
             }
-            state::private_directory(root.parent().expect("graph parent"))?;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&root)
-                .map_err(state::io)?;
+            create_graph_root()?;
             (Some(launcher_path), probe_states)
         } else {
             let launcher = if environments.is_empty() {
@@ -3613,11 +3648,7 @@ fn run_inputs(
             if let Some(driver) = startup.as_ref() {
                 driver.check_cancelled()?;
             }
-            state::private_directory(root.parent().expect("graph parent"))?;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&root)
-                .map_err(state::io)?;
+            create_graph_root()?;
             let probe_states = probes::fresh(&engine, &prepared.configs, prepared.probes)?;
             (launcher, probe_states)
         };
@@ -3852,6 +3883,15 @@ pub fn inspect_with_startup_wait(
     run: &str,
     startup_wait: bool,
 ) -> Result<Snapshot, CandidateError> {
+    // HACK-2908: a native-format run keeps its own journal. Name that
+    // plainly, so a caller that holds only a run id (the shared HTTPS owner)
+    // knows to ask `graph native inspect` instead of reading this as absent.
+    if native_journal_exists(candidate, std::ffi::OsStr::new(run)) {
+        return Err(error(
+            "graph_native_run",
+            "This run is a native-format run; inspect it with graph native inspect.",
+        ));
+    }
     #[cfg(target_os = "macos")]
     if unreserved(candidate, run)? {
         return Err(error(
@@ -5620,6 +5660,23 @@ fn resolve_named_user(
     Ok(())
 }
 
+/// The code of a start whose service names an image the native VM does not hold.
+const IMAGE_NOT_LOADED: &str = "graph_image_not_loaded";
+
+/// The refusal of a pinned image the engine does not have (HACK-3012). The engine's
+/// own not-found answer names neither the cause nor the service, and a start that
+/// ends on it leaves the user nothing to act on. Every other failure passes unchanged.
+fn image_not_loaded(service: &str, failure: CandidateError) -> CandidateError {
+    if failure.code != "engine_not_found" {
+        return failure;
+    }
+    error(
+        IMAGE_NOT_LOADED,
+        "The image of this service is not loaded in the native VM; nothing of the service was created.",
+    )
+    .with_service(service)
+}
+
 fn verify_images(
     engine: &Engine<'_>,
     resources: &BTreeMap<String, Resource>,
@@ -5629,7 +5686,7 @@ fn verify_images(
     mut cadence: Option<&mut BTreeMap<String, config::DefaultHealthCadence>>,
 ) -> Result<BTreeMap<String, image_environment::Expected>, CandidateError> {
     let services: Vec<String> = configs.keys().cloned().collect();
-    let mut unique_images: Vec<&str> = Vec::new();
+    let mut unique_images: Vec<(&str, &str)> = Vec::new();
     let mut seen_images: BTreeSet<&str> = BTreeSet::new();
     for service in &services {
         let resource = resources
@@ -5638,7 +5695,7 @@ fn verify_images(
             .ok_or_else(|| error("graph_image", "Selected service has no container resource."))?;
         let image_id = resource.image.as_deref().expect("image");
         if seen_images.insert(image_id) {
-            unique_images.push(image_id);
+            unique_images.push((image_id, resource.key.as_str()));
         }
     }
     let mut fetched_images: BTreeMap<&str, Value> = BTreeMap::new();
@@ -5646,14 +5703,14 @@ fn verify_images(
         let outcomes: Vec<Result<Value, CandidateError>> = if chunk.len() == 1 {
             vec![engine.request(
                 Method::GET,
-                &format!("/v1.53/images/{}/json", chunk[0]),
+                &format!("/v1.53/images/{}/json", chunk[0].0),
                 None,
             )]
         } else {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
-                    .map(|image_id| {
+                    .map(|&(image_id, _)| {
                         scope.spawn(move || {
                             engine.request(
                                 Method::GET,
@@ -5676,8 +5733,9 @@ fn verify_images(
                     .collect()
             })
         };
-        for (&image_id, outcome) in chunk.iter().zip(outcomes) {
-            fetched_images.insert(image_id, outcome?);
+        for (&(image_id, service_key), outcome) in chunk.iter().zip(outcomes) {
+            let image = outcome.map_err(|failure| image_not_loaded(service_key, failure))?;
+            fetched_images.insert(image_id, image);
         }
     }
     let mut expected = BTreeMap::new();
@@ -5756,6 +5814,44 @@ fn verify_images(
     // Every wrapped service is checked before the first refusal is reported.
     refusals.finish()?;
     Ok(expected)
+}
+
+#[cfg(test)]
+mod image_not_loaded_tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_image_the_engine_does_not_have_is_named_with_its_service() {
+        // The engine's own answer carries a formatted message, which never leaves the runtime.
+        let absent = CandidateError::new("engine_not_found", format!("status {}", 404));
+        assert!(!absent.message_fixed);
+        let refused = image_not_loaded("web-1.api_x", absent);
+        assert_eq!(refused.code, IMAGE_NOT_LOADED);
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            json!({
+                "code": "graph_image_not_loaded",
+                "message": "The image of this service is not loaded in the native VM; nothing of the service was created.",
+                "message_fixed": true,
+                "service": "web-1.api_x"
+            })
+        );
+    }
+
+    #[test]
+    fn every_other_engine_failure_passes_unchanged() {
+        for code in [
+            "engine_rejected",
+            "engine_protocol",
+            "native_graph_canceled",
+        ] {
+            let failure = CandidateError::new(code, format!("status {}", 500));
+            let passed = image_not_loaded("web", failure);
+            assert_eq!(passed.code, code);
+            assert_eq!(passed.message, "status 500");
+            assert!(passed.service.is_none() && !passed.message_fixed);
+        }
+    }
 }
 
 #[cfg(test)]

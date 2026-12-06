@@ -67,6 +67,7 @@ const PLAN_FIELDS = {
   routes: true,
   open: true,
   dev_host: true,
+  oauth: true,
   host_bindings: true,
   selected_profiles: true,
   storage: true,
@@ -810,6 +811,16 @@ function command(value: unknown, entrypoint: boolean): string[] {
     : ["/bin/sh", "-c", tagged.shell];
 }
 
+/** True for an authored `{ shell }` command or entrypoint; `command` validates its shape. */
+function shellForm(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.hasOwn(value, "shell")
+  );
+}
+
 function processPolicy(
   workload: Record<string, unknown>,
   output: JsonObject
@@ -817,6 +828,10 @@ function processPolicy(
   if (Object.hasOwn(workload, "init")) {
     assert(typeof workload.init === "boolean", "E_COMPOSE_PROCESS");
     output.init = workload.init;
+  } else if (shellForm(workload.command) || shellForm(workload.entrypoint)) {
+    // `/bin/sh -c` as process 1 neither forwards the stop signal nor exits on it, so
+    // every stop would wait out the grace period. An authored `init` always wins.
+    output.init = true;
   }
   if (Object.hasOwn(workload, "shutdown")) {
     const shutdown = record(workload.shutdown);

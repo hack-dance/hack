@@ -1,0 +1,65 @@
+---
+title: OwnerReport · detached up report
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    state "owner starting" as starting
+    state "pool ready" as pool
+    state "start failed" as failed
+    state "owner ready" as ready
+    state "owner exited" as exited
+    state "owner dead" as dead
+    state "prints ready summary" as lready
+    state "prints code and cause" as lrefusal
+    state "prints not confirmed" as lunconfirmed
+
+    [*] --> starting : hack up -d
+    starting --> pool : VM is up
+    starting --> failed : refused before VM
+    pool --> failed : graph owner ends the run
+    pool --> ready : project ready
+    starting --> dead : killed
+    pool --> dead : killed
+    failed --> exited : closed error sent
+    ready --> lready : ready message
+    exited --> lrefusal : message read first
+    dead --> lunconfirmed : channel closed, no message
+
+    note right of failed
+        Outcome: not-started, removed,
+        unreserved or retained.
+        Cause: the runtime's fixed
+        sentence, and the service
+        when it names one.
+    end note
+    note right of exited
+        Sent for every outcome.
+        Before, only not-started
+        was sent and the rest read
+        "not confirmed".
+        INV FailureIsReported.
+    end note
+    note right of lrefusal
+        The code, lines and detail
+        that foreground hack up
+        prints: what the start left,
+        then the cause.
+    end note
+    note left of lunconfirmed
+        Only when nothing was sent.
+        Says to run hack ps; makes no
+        claim about what was kept.
+        INV UnconfirmedMeansSilent,
+        ClaimsOnlyWhatWasKept.
+    end note
+
+    class lready ok
+    class ready ok
+    class lrefusal fail
+    class failed fail
+    class lunconfirmed wait
+    class dead wait

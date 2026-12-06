@@ -260,6 +260,7 @@ const TARGET_PATH_MAX_LENGTH = 4096;
 
 const READ_ONLY_TOOL_ANNOTATIONS = Object.freeze({
   readOnlyHint: true,
+  destructiveHint: false,
   openWorldHint: false,
 }) satisfies ToolAnnotations;
 
@@ -941,6 +942,9 @@ function registerTools(opts: {
         ...buildBranchArgs({ branch: input.branch }),
         ...buildProfileArgs({ profiles: input.profiles }),
         "--json",
+        // The tool collects live events until maxEvents or maxMs. Its stdout is
+        // a pipe, so `hack logs` follows only when asked (HACK-2938).
+        "--follow",
         ...buildLogSelectionArgs(input),
       ];
 
@@ -1748,11 +1752,17 @@ function buildCommandToolResult(opts: {
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
+type ExplicitToolAnnotations = ToolAnnotations & {
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+  readonly openWorldHint: boolean;
+};
+
 type HackToolDefinition<Shape extends z.ZodRawShape> = {
   readonly name: string;
   readonly title: string;
   readonly description: string;
-  readonly annotations: ToolAnnotations;
+  readonly annotations: ExplicitToolAnnotations;
   readonly inputSchema: Shape;
   readonly handler: (
     input: z.output<z.ZodObject<Shape>>,

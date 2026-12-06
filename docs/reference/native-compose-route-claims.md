@@ -13,7 +13,8 @@ only by the verified stable engine ID. Replacing the proxy or network therefore
 does not create a second namespace that could bypass an existing hostname claim.
 The existing home is not chmodded; new directories are user-owned `0700` and files
 are `0600`. The API pins ancestor and private-directory descriptors, refuses
-symlinks/rebinding, and rechecks named and descriptor identities around effects.
+symlinks/rebinding, and rechecks named and descriptor identities around effects
+(see [Directory checks and the read path](#directory-checks-and-the-read-path)).
 
 `acquire({ hostnames, generationIdentity })` sorts and deduplicates canonical
 lowercase ASCII DNS names. It records all intended random claim tokens in a
@@ -78,6 +79,74 @@ transaction or protection against a hostile process with the same UID. Filesyste
 checks alone do not prove route or engine ownership. Tests cover publication races,
 kill/interruption retention and filesystem refusal; root command integration must
 qualify real Docker routing, saved operations and normal/recovery cleanup separately.
+
+## Directory checks and the read path
+
+The store holds a descriptor on every directory from the filesystem root down
+to the store root, on its own eight directories, and on each attempt directory
+it reads. One check of a held directory compares the descriptor with the name:
+the same inode, a directory, the expected owner and mode. The deepest held
+directories are also resolved to their canonical path. A path that resolves to
+itself has no symlink in any component, so one resolution covers every
+directory above it.
+
+Every held directory is checked:
+
+- when the store opens;
+- at the start and end of each journal scan and at the start of each scan of
+  the release records;
+- directly before every effect: a mkdir, the creation and the hardlink of a
+  record, an unlink, a rename and an rmdir;
+- directly before a caller's proof callback (`assertAbsent`,
+  `assertTransition`);
+- at the end of every operation, before its result returns.
+
+Each file read also checks the file's own directory, with the same tests,
+before and after the read. A file is accepted only when its directory was the
+held one, at a canonical path, on both sides of the read.
+
+The cost of a read therefore follows the number of journal and claim files,
+plus a fixed number of full checks per operation. It does not grow with the
+number of files times the depth of the Hack home. Before HACK-2988 every file
+read ran two full checks, and a full check resolved every held directory.
+
+What changed in strength: the owner, mode and identity of the folders *above*
+a file's directory are sampled at the points listed, not around each file. A
+replaced folder that is still in place at the next full check is refused, as
+before, and no effect, proof callback or result comes before that check. A
+folder that is replaced and put back between two checks is seen by neither
+design; a hostile process with the same UID is outside this boundary.
+
+Opening an existing store writes nothing. It creates no directory and syncs
+none, so a caller that only reads (`reopen`, `assertHeld`, `verifyAbsent`)
+never syncs. A missing directory is created and synced with its parent at
+once. The directories an instance found existing are synced, each with its
+parent, before that instance's first write of any kind. A directory left by a
+writer that stopped between its mkdir and its sync is therefore durable
+before any record is linked into it. Before HACK-2988 every open ran mkdir on
+all eight directories and synced each with its parent: 16 syncs per open.
+
+Regressions in `tests/native-compose-route-claims.test.ts`:
+
+- a store root replaced by a symlink, a store root replaced by a new
+  directory that holds the moved namespace, and a claims directory replaced
+  by a copy, each made after the store opened and at the open of a claim
+  file: a release refuses before its proof callback and unlinks nothing; a
+  read-only `reopen` refuses;
+- an attempt directory replaced only while its files are read, by a copy
+  without its uncertainty markers, and put back when the next full check
+  starts: refused at that read, and the proof callback does not run;
+- an existing store opened and read: no mkdir and no sync; the first write
+  after it syncs all eight directories and the store root's parent before its
+  first mkdir;
+- a partly created store: each directory found is synced before the next one
+  is created;
+- a Hack home six folders deeper adds 66 `lstat` calls to an open, a `reopen`
+  and an `assertHeld`, with one journal and with five.
+
+Not modelled in TLA+: the checks sample a filesystem that another process may
+change at any time, and no finite model of that adds to the cases above. No
+lifecycle transition of a claim changed.
 
 ## Settled retained lifecycle attempts
 

@@ -592,11 +592,15 @@ async function expectAdoptionLoginRefused() {
   ).toBe("adopted_project_requires_manual_start");
   const prior = {
     HOME: process.env.HOME,
+    HACK_HOME: process.env.HACK_HOME,
     HACK_AUTOSTART_LOGIN: process.env.HACK_AUTOSTART_LOGIN,
     HACK_AUTOSTART_PROJECT_ID: process.env.HACK_AUTOSTART_PROJECT_ID,
   };
   try {
     process.env.HOME = home;
+    // The registry above is under the fixture HOME. An exported HACK_HOME
+    // would take precedence and point the login path at another registry.
+    restoreEnv("HACK_HOME", undefined);
     process.env.HACK_AUTOSTART_LOGIN = "1";
     process.env.HACK_AUTOSTART_PROJECT_ID = "fixture";
     const refusal = {

@@ -136,6 +136,12 @@ if [ -f '${stub}/'"$3-$4"'.hold' ]; then
   printf '%s' ready > './interrupt-ready'
   exec sleep 20
 fi
+if [ -f '${stub}/'"$3-$4"'.signal' ]; then
+  # Ends by a signal that the command itself never receives (HACK-3042).
+  kill -s "$(cat '${stub}/'"$3-$4"'.signal')" "$$"
+  sleep 5
+  exit 99
+fi
 printf '%s\\n' "$*" >> '${stub}/calls'
 if [ "$3-$4" = graph-extend ]; then
   previous=
@@ -202,10 +208,17 @@ exit 1
     );
   const hold = async (request: string) =>
     await writeFile(join(stub, `${request.replace(" ", "-")}.hold`), "");
+  /**
+   * Make `request` end by `signal`, sent to that request alone: the command
+   * learns of the stop only from its request child.
+   */
+  const endBySignal = async (request: string, signal: "INT" | "TERM") =>
+    await writeFile(join(stub, `${request.replace(" ", "-")}.signal`), signal);
   return {
     root,
     project,
     hold,
+    endBySignal,
     projectDir,
     scope,
     binary,
@@ -1704,6 +1717,41 @@ test.each(["fetch", "graph", "hook", "build"] as const)(
         await child.exited;
       }
     }
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+// HACK-3042. Ctrl-C reaches the command and its runtime request child at the
+// same time, and the child's end can be handled first: the request then fails
+// with its stop signal while the command has recorded no stop request. Here
+// only the request child gets the signal, so that order is the only one
+// possible. The command used to exit 1 with the request's own error.
+test.each([
+  ["INT", 130, ["Native project startup interrupted."]],
+  ["TERM", 143, []],
+] as const)(
+  "a startup fetch ended by SIG%s before the command saw the signal is the same interruption (exit %i)",
+  async (signal, exit, interruptions) => {
+    const f = await fixture(REGISTRY_COMPOSE);
+    await scriptUpThroughReview(f);
+    await f.reply("runtime admit-image", {
+      reference: "localhost:5000/example/app:1",
+      kind: "registry",
+    });
+    await f.endBySignal("runtime ensure-image", signal);
+    const result = await cli({ fixture: f, args: ["up"], env: SHARED });
+    expect(result.code, result.stderr).toBe(exit);
+    expect(
+      result.output.split("\n").filter((line) => /interrupted/i.test(line))
+    ).toEqual([...interruptions]);
+    expect(result.output).not.toMatch(/failed/i);
+    expect(result.output).not.toContain("ERROR:");
+    expect(result.output).not.toMatch(STACK_FRAME);
+    const calls = await f.calls();
+    expect(calls).toContain("runtime up");
+    expect(calls).not.toContain("graph inspect");
+    expect(calls).not.toContain("graph serve");
+    expect(await loadNativeProjectRun(f.scope)).toBeNull();
   },
   SPAWN_TIMEOUT_MS
 );

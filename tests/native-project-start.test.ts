@@ -1748,6 +1748,91 @@ test("a stop request whose cleanup fails is not reported as a confirmed cancella
   ).toBe(false);
 });
 
+/** `runtime up` ends as a request child that `signal` ended, with no stop request recorded. */
+function stoppedRuntimeUp(
+  invoke: NonNullable<
+    Parameters<typeof startNativeProject>[0]["dependencies"]
+  >["invoke"],
+  signal: "SIGINT" | "SIGTERM"
+) {
+  return async (call: Parameters<NonNullable<typeof invoke>>[0]) => {
+    if (call.args[0] === "runtime" && call.args[1] === "up") {
+      throw new NativeRuntimeRequestError({
+        message: "Native runtime request was interrupted.",
+        stopSignal: signal,
+      });
+    }
+    return await invoke!(call);
+  };
+}
+
+// HACK-3042: the terminal's signal reaches this process and its request child
+// together, and the child's end can be handled before this process has run its
+// own signal handler.
+test.each([
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+] as const)("a request child ended by %s before any stop request was recorded is the same confirmed cancellation (exit %i)", async (signal, interruptedExit) => {
+  const { opts, events } = await fixture(false);
+  const controller = new AbortController();
+  opts.dependencies.invoke = stoppedRuntimeUp(opts.dependencies.invoke, signal);
+  const error = await startNativeProject({
+    ...opts,
+    signal: controller.signal,
+  }).then(
+    () => undefined,
+    (caught: unknown) => caught
+  );
+  expect(controller.signal.aborted).toBe(false);
+  expect(error).toBeInstanceOf(NativeStartupCanceledError);
+  expect(error).toMatchObject({ beforeServices: true, interruptedExit });
+  expect(events.at(-1)).toBe("cleanup");
+  expect(events).not.toContain("save");
+});
+
+test("the stop request that arrives during cleanup, after its request child's end, changes nothing", async () => {
+  const { opts } = await fixture(false);
+  const controller = new AbortController();
+  opts.dependencies.invoke = stoppedRuntimeUp(
+    opts.dependencies.invoke,
+    "SIGINT"
+  );
+  const error = await startNativeProject({
+    ...opts,
+    signal: controller.signal,
+    before: async () => ({
+      // The late handler: the first, and only, stop request of this start.
+      cleanup: async () => controller.abort(),
+      ready: async () => undefined,
+    }),
+  }).then(
+    () => undefined,
+    (caught: unknown) => caught
+  );
+  expect(error).toBeInstanceOf(NativeStartupCanceledError);
+  expect(error).toMatchObject({ beforeServices: true, interruptedExit: 130 });
+});
+
+test("a request child's failure that is not a stop stays the start's failure", async () => {
+  const { opts } = await fixture(false);
+  const failure = new NativeRuntimeRequestError({
+    message: "Native runtime request failed (runtime_not_running).",
+    nativeCode: "runtime_not_running",
+  });
+  const invoke = opts.dependencies.invoke;
+  opts.dependencies.invoke = async (call) => {
+    if (call.args[0] === "runtime" && call.args[1] === "up") {
+      throw failure;
+    }
+    return await invoke!(call);
+  };
+  const error = await startNativeProject(opts).then(
+    () => undefined,
+    (caught: unknown) => caught
+  );
+  expect(error).not.toBeInstanceOf(NativeStartupCanceledError);
+});
+
 test("cancellation after readiness retains mapping when data is preserved", async () => {
   const { opts, events } = await fixture();
   const controller = new AbortController();

@@ -257,6 +257,21 @@ import {
   guessServiceName,
   inferPortFromScript,
 } from "../init/heuristics.ts";
+import { renderNativeProjectConfigJson } from "../init/native-config.ts";
+import {
+  assertNativeInitConfigAccepted,
+  assertNativeInitNotAlreadyNative,
+  assertNativeInitPreconditions,
+  assertNativeInitTargetEmpty,
+  buildBackingServiceFindings,
+  type InitScaffoldFormat,
+  initNativeNextSteps,
+  nativeInitConfigIsRouted,
+  nativeInitEngineNotice,
+  nativeInitPlaceholderNotice,
+  nativeInitUncheckedComposeNotice,
+  renderNativeHackFolderReadme,
+} from "../init/native-init.ts";
 import type {
   InitDiscoveryFinding,
   PortCollisionDraft,
@@ -807,6 +822,14 @@ const optNoDiscovery = defineOption({
   description: "Skip discovery and generate a minimal compose",
 } as const);
 
+const optNative = defineOption({
+  name: "native",
+  type: "boolean",
+  long: "--native",
+  description:
+    "Write the native-format project file (.hack/hack.config.json with schema_version) and no Compose file; not with --with",
+} as const);
+
 const optWith = defineOption({
   name: "with",
   type: "string",
@@ -871,6 +894,7 @@ const initOptions = [
   optOauth,
   optOauthTld,
   optNoDiscovery,
+  optNative,
   optWith,
 ] as const;
 const optProgress = defineOption({
@@ -5201,8 +5225,9 @@ export type InitInteractiveIo = {
     readonly initialValue: boolean;
   }) => Promise<boolean | symbol>;
   /**
-   * Service wizard that renders `.hack/docker-compose.yml`: the discovered
-   * wizard when `useDiscovery`, otherwise the manual one.
+   * Service wizard that renders `.hack/docker-compose.yml`, or the
+   * native-format `.hack/hack.config.json` when `input.format` is `native`:
+   * the discovered wizard when `useDiscovery`, otherwise the manual one.
    */
   readonly composeWizard: (opts: {
     readonly useDiscovery: boolean;
@@ -5441,16 +5466,23 @@ export async function handleInit({
   readonly io?: InitInteractiveIo;
 }): Promise<number> {
   const withValue = resolveInitWithOption({ withRaw: args.options.with });
+  const format = resolveInitScaffoldFormat({
+    native: args.options.native === true,
+    withValue,
+  });
   const startDir = resolveStartDir(ctx, args.options.path);
-  await assertLegacyProjectDiscovery({ startDir });
+  await assertInitProjectDiscovery({ startDir, format });
 
   if (args.options.auto) {
-    return await handleInitAuto({ ctx, args, withValue });
+    return await handleInitAuto({ ctx, args, withValue, format });
   }
 
   const repoRoot = await findRepoRootForInit(startDir);
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   const backend = resolveInitComposeBackend();
+  if (format === "native") {
+    await checkNativeInitPreconditions({ repoRoot });
+  }
 
   if (!io.canPrompt()) {
     requireInteractive({
@@ -5544,8 +5576,23 @@ export async function handleInit({
       candidates: discovery.candidates,
       oauth: { enabled: oauth.enabled, tld: oauth.tld },
       backend,
+      format,
     },
   });
+  if (format === "native") {
+    return await finishNativeInit({
+      repoRoot,
+      hackDir,
+      configFile,
+      config: compose,
+      slug,
+      devHost,
+      oauth: { enabled: oauth.enabled, tld: oauth.tld },
+      backend,
+      report: "note",
+      placeholder: false,
+    });
+  }
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   await ensureDir(hackDir, 0o755);
 
@@ -5644,15 +5691,20 @@ async function handleInitAuto({
   ctx,
   args,
   withValue,
+  format,
 }: {
   readonly ctx: CliContext;
   readonly args: InitArgs;
   readonly withValue: OnboardingWith | null;
+  readonly format: InitScaffoldFormat;
 }): Promise<number> {
   const startDir = resolveStartDir(ctx, args.options.path);
   const repoRoot = await findRepoRootForInit(startDir);
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   const backend = resolveInitComposeBackend();
+  if (format === "native") {
+    await checkNativeInitPreconditions({ repoRoot });
+  }
 
   const slug = resolveInitSlug({
     repoRoot,
@@ -5715,6 +5767,7 @@ async function handleInitAuto({
         candidates: discovery.candidates,
         oauth,
         backend,
+        format,
       })
     : await buildManualComposeAuto({
         repoRoot,
@@ -5722,7 +5775,23 @@ async function handleInitAuto({
         projectSlug: slug,
         oauth,
         backend,
+        format,
       });
+  if (format === "native") {
+    return await finishNativeInit({
+      repoRoot,
+      hackDir,
+      configFile,
+      config: compose,
+      slug,
+      devHost,
+      oauth: { enabled: oauth.enabled, tld: oauth.tld },
+      backend,
+      report: "log",
+      // Same rule as the Compose path below: discovery ran and found nothing.
+      placeholder: !(useDiscovery || skipDiscovery),
+    });
+  }
   await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
   await ensureDir(hackDir, 0o755);
 
@@ -5811,6 +5880,173 @@ async function handleInitAuto({
     });
   }
 
+  return 0;
+}
+
+/**
+ * Which project file `hack init` writes. `--with` hands off to an onboarding
+ * prompt that covers the Compose format only, so the two flags do not combine.
+ */
+function resolveInitScaffoldFormat(opts: {
+  readonly native: boolean;
+  readonly withValue: OnboardingWith | null;
+}): InitScaffoldFormat {
+  if (!opts.native) {
+    return "compose";
+  }
+  if (opts.withValue) {
+    throw new CliUsageError(
+      "--native cannot be combined with --with: the onboarding prompt covers the Compose format only."
+    );
+  }
+  return "native";
+}
+
+/**
+ * The first check of `hack init`. `--native` run again in a native-format
+ * project gets its own refusal; every other shape gets the legacy-format guard
+ * as before.
+ */
+async function assertInitProjectDiscovery(opts: {
+  readonly startDir: string;
+  readonly format: InitScaffoldFormat;
+}): Promise<void> {
+  if (opts.format === "native") {
+    await assertNativeInitNotAlreadyNative({ startDir: opts.startDir });
+  }
+  await assertLegacyProjectDiscovery({ startDir: opts.startDir });
+}
+
+/**
+ * `hack init --native` checks before any prompt or write: the target holds no
+ * project yet, and no existing Compose file uses a field the native format
+ * cannot express. A Compose file that could not be read is named, not passed
+ * silently.
+ */
+async function checkNativeInitPreconditions(opts: {
+  readonly repoRoot: string;
+}): Promise<void> {
+  const { unreadable } = await assertNativeInitPreconditions({
+    repoRoot: opts.repoRoot,
+    hackDir: resolve(opts.repoRoot, HACK_PROJECT_DIR_PRIMARY),
+  });
+  for (const file of unreadable) {
+    logger.warn({ message: nativeInitUncheckedComposeNotice(file) });
+  }
+}
+
+/**
+ * Writes and registers the `hack init --native` scaffold, then prints the
+ * result: a note for interactive init, log lines for `--auto`.
+ *
+ * `config` is checked with the config compiler before anything is written.
+ * The project file is written last: once it exists the root is a
+ * native-format project, and the legacy guard the scaffold writers run
+ * refuses it. Registration then uses the native guard instead.
+ */
+async function finishNativeInit(opts: {
+  readonly repoRoot: string;
+  readonly hackDir: string;
+  readonly configFile: string;
+  readonly config: string;
+  readonly slug: string;
+  readonly devHost: string;
+  readonly oauth: { readonly enabled: boolean; readonly tld: string };
+  readonly backend: InitComposeBackend;
+  readonly report: "note" | "log";
+  readonly placeholder: boolean;
+}): Promise<number> {
+  const { repoRoot, hackDir, configFile } = opts;
+  const routed = nativeInitConfigIsRouted(opts.config);
+  await assertNativeInitConfigAccepted({ config: opts.config });
+  await assertNativeInitTargetEmpty({ repoRoot, hackDir });
+  await ensureDir(hackDir, 0o755);
+  await assertLegacyProjectInputFamily({ projectRoot: repoRoot });
+  await ensureInitHackDirGitignore({ hackDir });
+  await writeInitScaffoldFile({
+    repoRoot,
+    file: resolve(hackDir, "README.md"),
+    content: renderNativeHackFolderReadme({
+      devHost: opts.devHost,
+      routed,
+      oauthAliasHost: resolveProjectOauthAliasHost({
+        devHost: opts.devHost,
+        oauth: {
+          enabled: opts.oauth.enabled,
+          tld: opts.oauth.enabled
+            ? normalizeOauthTld(opts.oauth.tld)
+            : undefined,
+        },
+      }),
+    }),
+  });
+  await writeInitScaffoldFile({
+    repoRoot,
+    file: resolve(hackDir, PROJECT_ENV_CONFIG_DEFAULT_FILENAME),
+    content: renderProjectEnvConfigYaml(),
+  });
+  await writeInitScaffoldFile({
+    repoRoot,
+    file: configFile,
+    content: opts.config,
+  });
+
+  const registration = await upsertProjectRegistration({
+    project: {
+      projectRoot: repoRoot,
+      projectDirName: HACK_PROJECT_DIR_PRIMARY,
+      projectDir: hackDir,
+      // A native-format project has no Compose file; the registry stores
+      // neither this path nor the env file path.
+      composeFile: resolve(hackDir, PROJECT_COMPOSE_FILENAME),
+      envFile: resolve(hackDir, PROJECT_ENV_FILENAME),
+      configFile,
+    },
+    inputFamily: "native",
+  });
+  if (registration.status === "conflict") {
+    throw new Error(
+      [
+        `Project name conflict: "${registration.conflictName}" is already registered at ${registration.existing.repoRoot}`,
+        `Incoming project dir: ${registration.incoming.projectDir}`,
+        "Tip: choose a different name in 'hack init'.",
+      ].join("\n")
+    );
+  }
+
+  const next = initNativeNextSteps({ devHost: opts.devHost, routed });
+  const configPath = `${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_CONFIG_FILENAME}`;
+  if (opts.report === "note") {
+    note(
+      [
+        `Wrote: ${configPath} (native format)`,
+        `Wrote: ${HACK_PROJECT_DIR_PRIMARY}/README.md`,
+        `Wrote: ${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_ENV_CONFIG_DEFAULT_FILENAME}`,
+        "",
+        "Next:",
+        ...next.commands.map((command) => `  ${command}`),
+        "",
+        next.routing,
+      ].join("\n"),
+      "Initialized"
+    );
+  } else {
+    logger.success({
+      message: `Initialized ${HACK_PROJECT_DIR_PRIMARY}/ for ${opts.slug} (native format: ${configPath})`,
+    });
+    if (opts.placeholder) {
+      logger.warn({ message: nativeInitPlaceholderNotice() });
+    }
+    logger.info({
+      message: opts.placeholder
+        ? `Next: edit ${configPath}, then ${next.autoCommand}`
+        : `Next: ${next.autoCommand}`,
+    });
+    logger.info({ message: next.routing });
+  }
+  if (opts.backend === "native") {
+    logger.warn({ message: nativeInitEngineNotice() });
+  }
   return 0;
 }
 
@@ -5995,6 +6231,8 @@ export interface ComposeWizardInput {
   };
   /** Backend the scaffold targets; omitted means `compose`. */
   readonly backend?: InitComposeBackend;
+  /** File the wizard renders; omitted means `compose`. */
+  readonly format?: InitScaffoldFormat;
 }
 
 /** The engine used to scaffold a new project. */
@@ -6538,23 +6776,22 @@ async function buildDiscoveredCompose(
     repoRoot: input.repoRoot,
   });
   findings.push(...buildExistingComposeFindings({ existingComposeFiles }));
+  if (input.format === "native") {
+    // The Compose scaffold carries these as header comments; JSON has none.
+    findings.push(
+      ...buildBackingServiceFindings({ detections: backingServices })
+    );
+  }
 
   reportInitDiscoveryFindings({ findings });
 
-  const services = buildServicesFromDrafts({
+  return renderInitServicesFile({
+    input,
     drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
     headerComments: buildDiscoveryHeaderComments({
       detections: backingServices,
       existingComposeFiles,
     }),
-    backend: input.backend ?? "compose",
   });
 }
 
@@ -6712,23 +6949,22 @@ export async function buildDiscoveredComposeAuto(
     repoRoot: input.repoRoot,
   });
   findings.push(...buildExistingComposeFindings({ existingComposeFiles }));
+  if (input.format === "native") {
+    // The Compose scaffold carries these as header comments; JSON has none.
+    findings.push(
+      ...buildBackingServiceFindings({ detections: backingServices })
+    );
+  }
 
   reportInitDiscoveryFindings({ findings });
 
-  const services = buildServicesFromDrafts({
+  return renderInitServicesFile({
+    input,
     drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
     headerComments: buildDiscoveryHeaderComments({
       detections: backingServices,
       existingComposeFiles,
     }),
-    backend: input.backend ?? "compose",
   });
 }
 
@@ -6741,6 +6977,8 @@ interface ManualComposeWizardInput {
     readonly tld: string;
   };
   readonly backend?: InitComposeBackend;
+  /** File the wizard renders; omitted means `compose`. */
+  readonly format?: InitScaffoldFormat;
 }
 
 function validateRepoRelativeWorkingDir(
@@ -6889,17 +7127,7 @@ async function buildManualCompose(
     primaryDefaultStrategy: "first",
   });
 
-  const services = buildServicesFromDrafts({
-    drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
-    backend: input.backend ?? "compose",
-  });
+  return renderInitServicesFile({ input, drafts });
 }
 
 function buildManualComposeAuto(input: ManualComposeWizardInput): string {
@@ -6915,17 +7143,7 @@ function buildManualComposeAuto(input: ManualComposeWizardInput): string {
     },
   ];
 
-  const services = buildServicesFromDrafts({
-    drafts,
-    devHost: input.devHost,
-    oauth: input.oauth,
-  });
-
-  return renderCompose({
-    name: input.projectSlug,
-    services,
-    backend: input.backend ?? "compose",
-  });
+  return renderInitServicesFile({ input, drafts });
 }
 
 function formatCandidateLabel(c: ServiceCandidate): string {
@@ -7027,6 +7245,37 @@ function uniqueSubdomain(opts: {
     }
   }
   return `${normalized}-${Date.now()}`;
+}
+
+/**
+ * The file `hack init` writes for its service drafts: the Compose file, or
+ * the whole native-format project file when `input.format` is `native`. The
+ * native file is JSON, so `headerComments` and draft comments are not in it.
+ */
+function renderInitServicesFile(opts: {
+  readonly input: ManualComposeWizardInput;
+  readonly drafts: readonly AutoComposeDraft[];
+  readonly headerComments?: readonly string[];
+}): string {
+  const { input, drafts } = opts;
+  if (input.format === "native") {
+    return renderNativeProjectConfigJson({
+      name: input.projectSlug,
+      devHost: input.devHost,
+      oauth: input.oauth,
+      services: drafts,
+    });
+  }
+  return renderCompose({
+    name: input.projectSlug,
+    services: buildServicesFromDrafts({
+      drafts,
+      devHost: input.devHost,
+      oauth: input.oauth,
+    }),
+    ...(opts.headerComments ? { headerComments: opts.headerComments } : {}),
+    backend: input.backend ?? "compose",
+  });
 }
 
 function buildServicesFromDrafts(opts: {
@@ -8839,6 +9088,7 @@ async function handleUpUnlocked({
     json: args.options.json,
     detach: args.options.detach,
     services: args.positionals.services,
+    imageTagMode: nativeImageTagMode(args.options),
     ...refusedNativeFormatOptions({
       "--target": args.options.target,
       "--progress": args.options.progress,

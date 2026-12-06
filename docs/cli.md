@@ -546,7 +546,10 @@ When a carrier budget or the whole-phase cap runs out, the command reports the
 closed effect reason `storage-budget` in `error.detail.native_compose_effect_refusal`,
 and the human summary names `HACK_NATIVE_STORAGE_TIMEOUT_MS`. A refusal with its own
 cause, such as a helper policy refusal, keeps that reason even when it is caught after
-the carrier deadline; raising the storage budget does not address it. Exhaustion leaves the
+the carrier deadline; raising the storage budget does not address it. The reason
+`engine-inventory-changed` means that other containers or volumes on the same Docker
+engine were created or removed during every attempt of one storage check; retry when
+that activity settles. Exhaustion leaves the
 same retained, uncertain state as any other storage refusal; inspect saved state
 before retrying.
 

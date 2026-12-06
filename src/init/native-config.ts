@@ -62,6 +62,10 @@ export type NativeInitConfigInput = {
  * service can be served under that subdomain: one that asks for it is
  * numbered too (`project-2`).
  *
+ * A project with no routed service gets neither `routes` nor `open`: an
+ * `open` preference without a route makes the Compose backend refuse the
+ * start, because it then plans routing and finds no origin.
+ *
  * The file leaves out what the native format refuses or does not apply yet:
  * `$schema` (an unknown field), `logs` and `internal` (accepted, not applied,
  * and reported on every start), and readiness (the Compose backend refuses
@@ -94,6 +98,7 @@ export function renderNativeProjectConfigJson(
   }
 
   const tld = input.oauth.tld.trim();
+  const routed = hostnames.size > 0;
   const config: Project = {
     schema_version: 1,
     name: input.name,
@@ -102,9 +107,9 @@ export function renderNativeProjectConfigJson(
       enabled: input.oauth.enabled,
       tld: tld.length > 0 ? tld : DEFAULT_OAUTH_ALIAS_TLD,
     },
-    open: { prefer: "auto" },
+    ...(routed ? { open: { prefer: "auto" } } : {}),
     services,
-    ...(hostnames.size > 0 ? { routes: { http: routes } } : {}),
+    ...(routed ? { routes: { http: routes } } : {}),
   };
 
   return `${JSON.stringify(config, null, 2)}\n`;

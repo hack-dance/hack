@@ -45,6 +45,7 @@ import { downProfilesScenario } from "./scenarios/down-profiles.ts";
 import { envSecretsScenario } from "./scenarios/env-secrets.ts";
 import { execStaleEnvScenario } from "./scenarios/exec-stale-env.ts";
 import { initScenario } from "./scenarios/init.ts";
+import { initNativeComposeBackendScenario } from "./scenarios/init-native.ts";
 import { lifecycleHostProcessScenario } from "./scenarios/lifecycle-host-process.ts";
 import { lifecycleSessionRecoveryScenario } from "./scenarios/lifecycle-session-recovery.ts";
 import { mcpLogsComposeScenario } from "./scenarios/mcp-logs-compose.ts";
@@ -153,6 +154,7 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   nativeFormatComposeBackendScenario,
   nativeFormatComposeBackendConfigScenario,
   nativeFormatComposeForegroundScenario,
+  initNativeComposeBackendScenario,
   nativeConfigComposeScenario,
   nativeConfigBuildScenario,
   nativeConfigDownHooksScenario,

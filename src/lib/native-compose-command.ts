@@ -220,6 +220,12 @@ export type NativeComposeCommandOptions = {
   readonly since?: string;
   readonly timestamps?: boolean;
   readonly logFormat?: LogOutputFormat;
+  /**
+   * `up --refresh-images` or `up --offline`, for a native-format start that
+   * resolves image references (HACK-3008). The Compose-format start reads the
+   * flags from its own arguments.
+   */
+  readonly imageTagMode?: "refresh" | "offline";
   readonly unsupportedOptions?: boolean;
   /**
    * The flags behind `unsupportedOptions`, as typed, so the Compose-backend

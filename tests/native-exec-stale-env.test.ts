@@ -976,10 +976,14 @@ describe("authored native command wiring", () => {
             fingerprint({ web: { [KEY]: SECRET_BEFORE } })
           );
           request.onReady?.(
-            // Only readiness is observed by this notification seam; it grants
-            // no receipt authority and does not exercise receipt admission.
+            // This notification seam observes the receipt's readiness and
+            // its resources (for the route address, HACK-3013); it grants no
+            // receipt authority and does not exercise receipt admission. A
+            // parsed receipt always has `resources`; this run has no route.
             {
-              record: { receipt: { readiness: { web: "started" } } },
+              record: {
+                receipt: { readiness: { web: "started" }, resources: {} },
+              },
             } as unknown as Parameters<NonNullable<typeof request.onReady>>[0],
             { projectName: "fixture" }
           );

@@ -444,8 +444,10 @@ workload (`native_image_pins` otherwise), a content ID is never pinned again, an
 reference that no entry resolves still refuses with `native_graph_admission`. The
 review then carries `image_pins_hash`, the hash of the map, so `run|serve
 --expect-review` refuses any other pins for the same authored files. Without the
-field, or with an empty map, the review is byte for byte what it was. No frontend
-sets the field yet.
+field, or with an empty map, the review is byte for byte what it was. The CLI sets
+the field for a native-format project: it resolves each tag and repository digest with
+`runtime ensure-image` before its plan stage
+([image references](../../docs/reference/native-authored-commands.md#image-references)).
 Optional `run|serve --environment-stdin` receives a bounded private pipe envelope with
 `version: 2`, `kind: "native-graph-environment"`, `review`, `run`,
 `lifetime_seconds` (1..300), and selected source-keyed `services`. Public selection

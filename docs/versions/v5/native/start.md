@@ -305,6 +305,13 @@ project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
 
+`hack restart` in a native-format project that has nothing running starts the
+project. It prints "Nothing is running for this project, so there is nothing to
+stop. Starting it." and then does what `hack up` does. That covers a project
+that was never started and one that was stopped with `hack down`. When an
+earlier run left state behind, for example after an interrupted start or stop,
+`hack restart` still refuses and starts nothing; run `hack down` first.
+
 `hack down` in a native-format project that has nothing running and nothing
 retained prints "Nothing to recover: no native project state is retained for
 this selection; nothing was changed." and exits 0. That is the answer for a

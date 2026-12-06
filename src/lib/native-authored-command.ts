@@ -1623,6 +1623,10 @@ async function runStart(input: LifecycleInput): Promise<number> {
   }
 }
 
+/** Shown when `hack restart` finds nothing to stop and starts the project (HACK-3004). */
+export const NATIVE_AUTHORED_RESTART_NOTHING_RUNNING =
+  "Nothing is running for this project, so there is nothing to stop. Starting it.";
+
 async function runRestart(input: LifecycleInput): Promise<number> {
   const envFingerprints = envFingerprintSession(input);
   try {
@@ -1642,7 +1646,15 @@ async function runRestart(input: LifecycleInput): Promise<number> {
         });
         return undefined;
       },
-      dependencies: { stop: input.seams.stop, serve: input.seams.serve },
+      onNothingRunning: () => {
+        logger.info({ message: NATIVE_AUTHORED_RESTART_NOTHING_RUNNING });
+        return undefined;
+      },
+      dependencies: {
+        stop: input.seams.stop,
+        serve: input.seams.serve,
+        nothingRetained: input.seams.nothingToRecover,
+      },
     });
   } finally {
     await envFingerprints.release();

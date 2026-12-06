@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
   NativeAuthoredProjectStartError,
   type serveNativeAuthoredProject,
 } from "../src/backends/native-authored-project-start.ts";
+import { NativeAuthoredStopUnavailableError } from "../src/backends/native-authored-stop-errors.ts";
 import { hasLogRestart } from "../src/backends/native-log-restart.ts";
 
 type Stop = Parameters<typeof stopNativeAuthoredProject>[0];
@@ -59,37 +60,143 @@ function recorder() {
   };
 }
 
-macTest("restart admission refusal leaves the native home empty", async () => {
-  const home = await realpath(
-    await mkdtemp(join(tmpdir(), "restart-refusal-"))
-  );
-  try {
-    let starts = 0;
-    const input = selection();
-    await expect(
-      restartNativeAuthoredProject({
-        ...input,
-        runtime: { ...input.runtime, home },
-        scope: {
-          ...input.scope,
-          projectRoot: home,
-          projectDir: join(home, ".hack"),
-          nativeHome: home,
+// HACK-3004: a selection that was never started has no generation to stop. The
+// real stop owner sends no request, the real retained-state check finds
+// nothing, and the restart is the start half alone. The stop half and the check
+// leave the native home empty.
+macTest(
+  "restart of a never-started selection starts it and its stop half leaves the project and the native home empty",
+  async () => {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "restart-never-started-"))
+    );
+    try {
+      const projectDir = join(root, ".hack");
+      const home = join(root, "native-home");
+      await mkdir(projectDir, { mode: 0o700 });
+      await mkdir(home, { mode: 0o700 });
+      const events: string[] = [];
+      const input = selection();
+      expect(
+        await restartNativeAuthoredProject({
+          ...input,
+          runtime: { ...input.runtime, home },
+          scope: {
+            ...input.scope,
+            projectRoot: root,
+            projectDir,
+            nativeHome: home,
+          },
+          onStopped: () => {
+            events.push("stopped");
+            return undefined;
+          },
+          onNothingRunning: () => {
+            events.push("nothing-running");
+            return undefined;
+          },
+          dependencies: {
+            serve: async () => {
+              events.push("serve");
+              expect(await readdir(home)).toEqual([]);
+              expect(await readdir(projectDir)).toEqual([]);
+              return 19;
+            },
+          },
+        })
+      ).toBe(19);
+      expect(events).toEqual(["nothing-running", "serve"]);
+      expect(await readdir(home)).toEqual([]);
+      expect(await readdir(projectDir)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+);
+
+macTest.each([
+  {
+    name: "state is retained",
+    nothingRetained: () => Promise.resolve(false),
+  },
+  {
+    name: "the retained-state check fails",
+    nothingRetained: () => Promise.reject(new Error(PRIVATE)),
+  },
+])(
+  "a stop owner that is unavailable refuses the restart when $name",
+  async ({ nothingRetained }) => {
+    const seams = recorder();
+    const error = await restartNativeAuthoredProject(
+      selection({
+        onNothingRunning: () => {
+          seams.events.push("nothing-running");
+          return undefined;
         },
         dependencies: {
-          serve: async () => {
-            starts++;
-            return 0;
+          stop: () => Promise.reject(new NativeAuthoredStopUnavailableError()),
+          serve: seams.serve,
+          nothingRetained,
+        },
+      })
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(NativeAuthoredProjectRestartError);
+    expect(error).toHaveProperty("phase", "stop");
+    expect(String(error)).not.toContain(PRIVATE);
+    expect(seams.events).toEqual([]);
+  }
+);
+
+macTest(
+  "only an unavailable stop owner asks the retained-state check; any other stop refusal starts nothing",
+  async () => {
+    const seams = recorder();
+    let asked = 0;
+    const error = await restartNativeAuthoredProject(
+      selection({
+        dependencies: {
+          stop: () => Promise.reject(new Error(PRIVATE)),
+          serve: seams.serve,
+          nothingRetained: () => {
+            asked++;
+            return Promise.resolve(true);
           },
         },
       })
-    ).rejects.toMatchObject({ phase: "stop" });
-    expect(starts).toBe(0);
-    expect(await readdir(home)).toEqual([]);
-  } finally {
-    await rm(home, { recursive: true, force: true });
+    ).catch((caught: unknown) => caught);
+    expect(error).toHaveProperty("phase", "stop");
+    expect(asked).toBe(0);
+    expect(seams.events).toEqual([]);
   }
-});
+);
+
+macTest.each(["signal", "forceSignal"] as const)(
+  "%s cancellation while the stop owner is unavailable starts nothing",
+  async (name) => {
+    const seams = recorder();
+    const controller = new AbortController();
+    let asked = 0;
+    const error = await restartNativeAuthoredProject(
+      selection({
+        [name]: controller.signal,
+        dependencies: {
+          stop: () => {
+            controller.abort();
+            return Promise.reject(new NativeAuthoredStopUnavailableError());
+          },
+          serve: seams.serve,
+          nothingRetained: () => {
+            asked++;
+            return Promise.resolve(true);
+          },
+        },
+      })
+    ).catch((caught: unknown) => caught);
+    expect(error).toHaveProperty("phase", "stop");
+    expect(asked).toBe(0);
+    expect(seams.events).toEqual([]);
+  }
+);
 
 macTest.each(["ready", "stop-failed", "start-failed"] as const)(
   "restart notice starts at stop admission and retires on %s",

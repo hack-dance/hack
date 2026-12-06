@@ -92,7 +92,7 @@ path or project detail. The two refusal columns are separate, stable contracts:
 | `logs` | `logs SERVICE --follow` (the default), or `--no-follow`; `--tail` from 0 through 1000 with follow, 1 through 1000 with no-follow (default 200), plain or `--json`; `--since` and `--timestamps` with follow | Omitted or malformed service selection; out-of-range `--tail`; TTY-configured services in follow mode | More than one service; non-integer `--tail`; pretty format, `--until`, query filters and `--profile` (native logs refuse them for every project); `--env`, `--recover`, `--detach`, command and workdir options |
 | `exec` | `exec SERVICE -- COMMAND ARG...`; terminal input/output selects a TTY session, otherwise finite exec with closed stdin; optional absolute `--workdir` | Empty command or empty first argument, NUL bytes, more than 256 arguments, an argument over 16 KiB or 64 KiB in total, relative `--workdir`, `--profile`, `--env` | `--detach` (background commands do not run authored projects yet); `--json` (it requires `--detach`); service subsets, follow, tail and format options, `--recover` |
 | `run` | `run SERVICE -- COMMAND ARG...` through a ready foreground owner, closed stdin, no TTY, optional absolute `--workdir`; the service's managed env as `exec` gets it; member must have no mounts other than its own env launcher | The `exec` refusals in this column; source, persistent-data or env-file mounts, and env values that cannot be passed, refuse before the one-off effect | The `exec` refusals in this column |
-| `restart` | Whole-project proven stop followed by fresh foreground `up`; `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing, because the foreground restart already returns only at ready. `--json` restarts detached through the launcher and prints one JSON result | Service subsets, `--target`, frontend recovery and other unsupported foreground options; missing or unproven stop prevents startup | `--detach` (no backend accepts it); `--recover`; a malformed `--target` or frontend recovery value |
+| `restart` | Whole-project proven stop followed by fresh foreground `up`; `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing, because the foreground restart already returns only at ready. `--json` restarts detached through the launcher and prints one JSON result | Service subsets, `--target`, frontend recovery and other unsupported foreground options; an unproven stop prevents startup (with nothing running and nothing retained, `restart` starts the project) | `--detach` (no backend accepts it); `--recover`; a malformed `--target` or frontend recovery value |
 
 Both backends remain experimental. This table records the refusal boundary of the
 current slices; it is not a parity claim against the Compose owner and does not
@@ -629,10 +629,25 @@ and then starts a fresh foreground generation in one command. The stop half is t
 same owner-mediated whole-project `down`: it asks the live foreground owner, or the
 private no-host endpoint of a ready no-host generation, to stop and requires
 authenticated Removed with exact endpoint/start/Ready/source retirement. Nothing
-starts until that proof completes. A missing, changed or dead owner, an uncertain
+starts until that proof completes. A changed or dead owner, an uncertain
 stop or a cancellation during the stop refuses with `E_LIFECYCLE_FAILED`, restarts
-nothing and retains the selected state; a project with no running generation
-refuses here, so use `up`. Compute shutdown retains persistent data, and the fresh
+nothing and retains the selected state.
+
+A project with nothing running and nothing retained has no generation to stop,
+so `restart` is then the start half alone, as `restart` of a stopped project is
+on the Compose engine (HACK-3004). Two facts together select this path: the
+stop owner found no owner to ask and sent no request, and the read-only check
+`down` uses finds no saved Ready mapping, startup intent, recovery intent or
+owner record for the selection. The command prints "Nothing is running for this
+project, so there is nothing to stop. Starting it." and continues with the start
+half below. This covers a project that was never started and one that was
+stopped. With anything retained (a pending start, an unfinished recovery, a
+live-stop or hook owner record), or when the check cannot be completed, the
+refusal above stands; run `down` first.
+
+![What hack restart does when nothing is running](../diagrams/native-restart-nothing-running.svg)
+
+Compute shutdown retains persistent data, and the fresh
 generation reuses the same project and `--branch` namespace, so persistent-data
 identity is unchanged across the cycle. This command adds no volume deletion,
 data migration or dead-owner recovery authority.

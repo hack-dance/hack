@@ -1,12 +1,14 @@
 import { isAbsolute } from "node:path";
 import {
   type NativeAuthoredProjectRunScope,
+  nativeAuthoredProjectNothingToRecover,
   stopNativeAuthoredProject,
 } from "./native-authored-project-run.ts";
 import {
   NativeAuthoredProjectStartError,
   serveNativeAuthoredProject,
 } from "./native-authored-project-start.ts";
+import { NativeAuthoredStopUnavailableError } from "./native-authored-stop-errors.ts";
 import { publishLogRestart } from "./native-log-restart.ts";
 import type { NativeRuntimeSelection } from "./native-runtime-client.ts";
 
@@ -60,6 +62,8 @@ export class NativeAuthoredProjectRestartError extends Error {
 type Dependencies = {
   readonly stop: typeof stopNativeAuthoredProject;
   readonly serve: typeof serveNativeAuthoredProject;
+  /** True only when the selection retains nothing a stop or recovery could act on. */
+  readonly nothingRetained: typeof nativeAuthoredProjectNothingToRecover;
 };
 
 export type NativeAuthoredProjectRestartOptions = {
@@ -89,6 +93,11 @@ export type NativeAuthoredProjectRestartOptions = {
   readonly forceSignal?: AbortSignal;
   /** Observation between the proven stop and the fresh start; grants no authority. */
   readonly onStopped?: () => undefined;
+  /**
+   * Observation before the start when there was no generation to stop
+   * (HACK-3004); `onStopped` is not called then. Grants no authority.
+   */
+  readonly onNothingRunning?: () => undefined;
   readonly onReady?: ServeOptions["onReady"];
   readonly onExitDiagnostic?: ServeOptions["onExitDiagnostic"];
   readonly onHookDiagnostic?: ServeOptions["onHookDiagnostic"];
@@ -133,12 +142,73 @@ function validSelection(opts: NativeAuthoredProjectRestartOptions): boolean {
 }
 
 /**
+ * True when a refused stop found no generation at all (HACK-3004): no stop
+ * request was dispatched, the command was not canceled, and the selection
+ * retains nothing. The stop owner's hint alone is never that proof, and a
+ * failing check counts as retained state.
+ */
+async function nothingToStop(
+  error: unknown,
+  opts: NativeAuthoredProjectRestartOptions,
+  deps: Dependencies
+): Promise<boolean> {
+  if (
+    !(error instanceof NativeAuthoredStopUnavailableError) ||
+    opts.signal?.aborted ||
+    opts.forceSignal?.aborted
+  ) {
+    return false;
+  }
+  try {
+    return await deps.nothingRetained(opts.scope);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The stop half of a restart. Resolves true when the owner stopped the
+ * generation, and false when there was none to stop (HACK-3004). Every other
+ * outcome is a restart error of phase `stop`: the generation is kept.
+ */
+async function stopGeneration(
+  opts: NativeAuthoredProjectRestartOptions,
+  deps: Dependencies,
+  onStopping: (remainingMs: number) => Promise<void>
+): Promise<boolean> {
+  try {
+    await deps.stop({
+      scope: opts.scope,
+      timeoutMs: opts.stopTimeoutMs ?? opts.startupTimeoutMs,
+      signal: opts.signal,
+      onStopping: ({ remainingMs }) => onStopping(remainingMs),
+    });
+    return true;
+  } catch (error: unknown) {
+    if (await nothingToStop(error, opts, deps)) {
+      return false;
+    }
+    throw new NativeAuthoredProjectRestartError({
+      phase: "stop",
+      canceled: opts.signal?.aborted === true,
+    });
+  }
+}
+
+/**
  * Whole-project restart as owner-mediated stop followed by a fresh foreground up.
  * The stop half is the same authenticated `down` owner: it resolves only after
  * exact Removed and retirement, so nothing starts on refusal, uncertainty or
  * cancellation. The start half reuses the foreground `up` owner with the given
  * selection, so hooks and host processes run again as on `up`. Persistent data is
  * retained across the cycle; no volume or data identity changes.
+ *
+ * A project with nothing running and nothing retained has no generation to
+ * stop (HACK-3004): the stop owner sent no request, and the read-only check
+ * `down` uses finds no saved run, startup intent or owner record. The restart
+ * is then the start half alone, as `restart` of a stopped project is on the
+ * Compose engine. Every other stop refusal keeps the generation and starts
+ * nothing.
  */
 export async function restartNativeAuthoredProject(
   input: NativeAuthoredProjectRestartOptions
@@ -146,6 +216,9 @@ export async function restartNativeAuthoredProject(
   const deps: Dependencies = {
     stop: input.dependencies?.stop ?? stopNativeAuthoredProject,
     serve: input.dependencies?.serve ?? serveNativeAuthoredProject,
+    nothingRetained:
+      input.dependencies?.nothingRetained ??
+      nativeAuthoredProjectNothingToRecover,
   };
   const opts = captureOptions(input);
   if (!validSelection(opts)) {
@@ -157,24 +230,9 @@ export async function restartNativeAuthoredProject(
   let retireNotice: (() => Promise<void>) | undefined;
   let retired: Promise<void> | undefined;
   try {
-    try {
-      await deps.stop({
-        scope: opts.scope,
-        timeoutMs: opts.stopTimeoutMs ?? opts.startupTimeoutMs,
-        signal: opts.signal,
-        onStopping: async ({ remainingMs }) => {
-          retireNotice = await publishLogRestart(
-            opts.scope,
-            remainingMs + 30_000
-          );
-        },
-      });
-    } catch {
-      throw new NativeAuthoredProjectRestartError({
-        phase: "stop",
-        canceled: opts.signal?.aborted === true,
-      });
-    }
+    const stopped = await stopGeneration(opts, deps, async (remainingMs) => {
+      retireNotice = await publishLogRestart(opts.scope, remainingMs + 30_000);
+    });
     // Only a settled stop proves authenticated Removed; a cancellation here starts nothing.
     if (opts.signal?.aborted || opts.forceSignal?.aborted) {
       throw new NativeAuthoredProjectRestartError({
@@ -182,7 +240,11 @@ export async function restartNativeAuthoredProject(
         canceled: true,
       });
     }
-    opts.onStopped?.();
+    if (stopped) {
+      opts.onStopped?.();
+    } else {
+      opts.onNothingRunning?.();
+    }
     try {
       return await deps.serve({
         runtime: opts.runtime,

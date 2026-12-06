@@ -805,6 +805,30 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-storage-holder-read",
+    module: "HolderRead",
+    states: 217,
+    invariant: "Safe",
+    fields: ["attempt = 2", 'pc = "accepted"'],
+    alternativeWitnesses: [["attempt = 3", 'pc = "accepted"']],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRetry",
+        fields: ["attempt = 2", 'pc = "accepted"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "native-storage-witness",
     module: "Witness",
     states: 352,

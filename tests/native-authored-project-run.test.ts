@@ -170,6 +170,58 @@ test("missing Ready reaches the stop caller as an unavailable owner through real
   expect(failure).toBeInstanceOf(NativeAuthoredStopUnavailableError);
 });
 
+// HACK-2997: a project that was never started has no run folder. Its stop
+// raises the same hint as a folder with no Ready file, so `hack down` answers
+// from its own check of what is retained instead of the catch-all refusal.
+test.each([
+  { name: "no .internal folder", internal: false },
+  { name: "an .internal folder without the run folder", internal: true },
+])("a stop with $name reaches the caller as an unavailable owner and creates nothing", async ({
+  internal,
+}) => {
+  const scope = await fixture();
+  if (internal) {
+    await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  }
+  const failure = await stopNativeAuthoredProject({
+    scope,
+    timeoutMs: 5000,
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(NativeAuthoredStopUnavailableError);
+  expect(await nothingToRecover(scope)).toBe(true);
+  expect(await readdir(scope.projectDir)).toEqual(
+    internal ? [".internal"] : []
+  );
+});
+
+// HACK-2997: only an absent folder is "never started". One that exists but
+// cannot be held as the private store keeps the stop's refusal.
+test.each([
+  {
+    name: "a file",
+    make: (path: string) => writeFile(path, "", { mode: 0o600 }),
+  },
+  {
+    name: "a link to a folder",
+    make: async (path: string) => {
+      await mkdir(`${path}-target`, { mode: 0o700 });
+      await symlink(`${path}-target`, path);
+    },
+  },
+])("a stop whose run folder is $name still refuses as an unsafe artifact", async ({
+  make,
+}) => {
+  const scope = await fixture();
+  await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  await make(join(scope.projectDir, ".internal", "native-authored-runs"));
+  const failure = await stopNativeAuthoredProject({
+    scope,
+    timeoutMs: 5000,
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(NativeAuthoredArtifactError);
+  expect(failure).not.toBeInstanceOf(NativeAuthoredStopUnavailableError);
+});
+
 // HACK-2715 (Codex P2): the live stop raises the owner-exited hint inside the
 // recovery storage, so it must cross the redaction boundary for `hack down` to
 // recover the ended-boot run in the same command.

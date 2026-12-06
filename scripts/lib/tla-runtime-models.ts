@@ -5271,12 +5271,13 @@ const contracts: readonly ModelContract[] = [
     // held. Each control drops the engine part of the read that stays and
     // lets the foreign actor change the engine in the gap named by
     // `foreignAt`. `baseline` is the order before the change. `ProofShape`
-    // opens one routing proof for candidates T3a and T3b. `stranded-claim`
-    // is a known gap, the same before and after. Witnesses are the violating
-    // states.
+    // opens one routing proof for candidates T3a and T3b. HACK-2987: a
+    // refusal at the store's read rolls the new route claim back
+    // (`stranded-claim`); `stranded-before` and `p1-claim` are the order
+    // before it. Witnesses are the violating states.
     name: "adoption-routing-reads",
     module: "RoutingReads",
-    states: 6253,
+    states: 6245,
     invariant: "NoUnprovenEffect",
     fields: ['bad = {"engine"}', 'foreignAt = "R2"'],
     additionalControls: [
@@ -5373,10 +5374,15 @@ const contracts: readonly ModelContract[] = [
       {
         name: "claim-rolled-back",
         negative: false,
-        states: 589,
+        states: 711,
       },
       {
         name: "stranded-claim",
+        negative: false,
+        states: 95,
+      },
+      {
+        name: "stranded-before",
         negative: true,
         invariant: "NoStrandedClaim",
         fields: [

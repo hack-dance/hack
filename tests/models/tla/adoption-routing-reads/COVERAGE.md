@@ -1,7 +1,8 @@
-# Routed adoption reads model coverage (HACK-2986)
+# Routed adoption reads model coverage (HACK-2986, HACK-2987)
 
 `RoutingReads.tla` checks the order of reads and effects in a routed adoption
-after HACK-2986 removed engine reads from it. One Hack process runs one
+after HACK-2986 removed engine reads from it, and the rollback of a new route
+claim when preparation is refused (HACK-2987). One Hack process runs one
 command step by step: `hack up` or `hack down` on an adopted routed project, a
 leased command (`ps`, `logs`, `exec`, `open`), `hack config adopt --stop`
 (preparation, the stop step, publication) or `hack config adopt --rollback`.
@@ -27,7 +28,7 @@ decision; no code follows from it.
 | --- | --- |
 | `hack up`, `hack down`, the stop step | `L` files only, lock, **`R1`** + begin, `R2` files only, **`F`** + engine call, settle, **`R3`**, `R4` = `R3`, `W1`, **`R5`** + complete, stage, `R6` = `R5`, `W2`, **`R7`** + commit |
 | `ps`, `logs`, `exec`, `open` | `L` files only, lock, **`G1`** + the command, **`G2`** |
-| preparation | lock, **`B1`**, `B2` and `B3` files only, **`B4`** + generation folder and route claim, `B5` files only, **`B6`**, **`B7`** + receipt |
+| preparation | lock, **`B1`**, `B2` and `B3` files only, **`B4`** + generation folder and route claim, `B5` and `B6` files only, **`B7`** + receipt |
 | publication | lock, **`Q0`** + switching, `Q1` = `Q0`, `Wq1`, **`Q2`** + file swap, **`Q3`**, stage, `Wq2`, **`Q4`** + active |
 | rollback | lock, **`K0`** + rolling-back, **`K1`** + file restore, **`K2`**, stage, `K3` = `K2`, `Wk1`, **`K4`** + releasing, `K4e` = `K4`, `Wk2`, **`K5`** + release, stage, `K5e` = `K5`, `Wk3`, **`K6`** + rolled-back |
 
@@ -45,9 +46,13 @@ engine observations. `K4e` and `K5e` reuse since HACK-2981.
 - `HandoffOrder`: the receipt records the handoff before a claim is released;
   the phases, the project files and the claims agree.
 - `NoStrandedClaim`: a refused preparation leaves no route claim that no
-  receipt names. It is not part of `Safe`: see the known gap below.
+  receipt names.
 
-`positive` checks `Safe` (`TypeOK` and the first four).
+`positive` checks `Safe`: `TypeOK` and all five. `ReadsSafe` is `Safe` without
+`NoStrandedClaim`: what the order before HACK-2987 holds.
+
+`RollbackAtStore = FALSE` is the order before HACK-2987: a refusal at the
+store's read (`B7`) keeps the new route claim.
 
 ## Configurations
 
@@ -56,16 +61,16 @@ actor to the gap named.
 
 | Configuration | Change from `positive` | Result |
 | --- | --- | --- |
-| `positive` | the shipped order | no error, 6,253 distinct states |
-| `baseline` | the order before HACK-2986 (`NoEngine` = `K4e`, `K5e`) | no error, 6,224 distinct states |
+| `positive` | the shipped order | no error, 6,245 distinct states |
+| `baseline` | the order before HACK-2986 (`NoEngine` = `K4e`, `K5e`, no rollback at `B7`); invariant `ReadsSafe` | no error, 6,224 distinct states |
 | `negative` | `F` takes no engine read; change before `R2` | `NoUnprovenEffect`: the engine call runs on the change |
 | `u0` | `R1` takes none; change before `L` (`hack up`) | `NoUnprovenEffect`: the pending operation is saved |
 | `u0-lease` | `G1` takes none; change before `L` | `NoUnprovenEffect`: the leased command runs |
 | `s2` | no `W1` engine read, `R5` takes none; change before `R4` | `NoUnprovenEffect`: the route claim is completed |
 | `s3` | no `W2` engine read, `R7` takes none; change before `R6` | `NoUnprovenEffect`: the receipt is committed |
 | `p1-generate` | `B4` takes none; change before `B2` | `NoUnprovenEffect`: the generation folder and claim are written |
-| `p1-claim` | `B6` takes none; change before `B5` | `NoStrandedClaim`: the store's read refuses with the claim held |
-| `p1-prepared` | `B6` and `B7` take none; change before `B5` | `NoUnprovenEffect`: the receipt is saved `prepared` |
+| `p1-claim` | no rollback at `B7`, as before HACK-2987; change before `B5` | `NoStrandedClaim`: the store's read refuses with the claim held. `B6` could not take no engine read before the rollback at `B7` existed |
+| `p1-prepared` | `B7` takes none; change before `B5` | `NoUnprovenEffect`: the receipt is saved `prepared` |
 | `q1` | no `Wq1` engine read, `Q2` takes none; change before `Q1` | `NoUnprovenEffect`: the project files are swapped |
 | `x2` | no `Wk1` engine read, `K4` takes none; change before `K3` | `NoUnprovenEffect`: the `releasing` handoff is saved |
 | `x1-candidate` | `K1` takes none; change before `K1` | `NoUnprovenEffect`: the originals are restored. This cut was proposed and is not taken |
@@ -74,8 +79,9 @@ actor to the gap named.
 | `carry-across-unlock` | `Q0` takes no engine read | `ReuseRule`: `Q1` enters with nothing read under this lock |
 | `keep-staged` | a refusal keeps the staged receipt; change before `R6` | `NothingStagedAfterRefusal` |
 | `release-before-handoff` | rollback releases the claims first | `HandoffOrder` |
-| `claim-rolled-back` | `adopt` only; changes before `B1` to `B6`; invariant `NoStrandedClaim` | no error, 589 distinct states |
-| `stranded-claim` | `adopt` only; change before `B7`; invariant `NoStrandedClaim` | violated: the known gap below |
+| `claim-rolled-back` | `adopt` only; changes before `B1` to `B7`; invariant `NoStrandedClaim` | no error, 711 distinct states |
+| `stranded-claim` | `adopt` only; change before `B7`; invariant `NoStrandedClaim` | no error, 95 distinct states: the claim is rolled back |
+| `stranded-before` | the order before HACK-2987 (`B6` complete, no rollback at `B7`); change before `B7`; invariant `NoStrandedClaim` | violated: the store's read refuses with the claim held and no receipt naming it |
 | `done-up`, `done-down`, `done-adopt`, `done-rollback` | invariant `NeverDone` | violated: each command does finish, so the invariants are not vacuous |
 
 `ProofShape`:
@@ -100,14 +106,19 @@ probe is accepted by that read.
 
 Witnesses are the violating states, listed in `scripts/lib/tla-runtime-models.ts`.
 
-## Known gap
+## The stranded claim (HACK-2987)
 
-`stranded-claim`: a foreign engine change between preparation's last recheck
-(`B6`) and the store's read of the new generation (`B7`) is refused with the
-new route claim held and no receipt naming it. A later preparation then stops
-on that claim. The gap is the same before and after HACK-2986. `B6` stays a
-complete read so that the gap does not grow: with `B6` reduced to its file
-checks, any engine change after `B4` would end there (`p1-claim`).
+Before HACK-2987 a foreign engine change between preparation's last recheck
+(`B6`) and the store's read of the new generation (`B7`) was refused with the
+new route claim held and no receipt naming it, and a later preparation
+stopped on that claim (`stranded-before`). `B6` stayed a complete read only
+to keep that gap narrow (`p1-claim`).
+
+Preparation now hands the live attempt of its new claim to the store. The
+store rolls the claim back when its read or the receipt save refuses before
+the receipt commit, and keeps it once the commit has replaced the receipt.
+`B6` reads the files only: `B7` is the complete read that follows, and its
+refusal has the same result as a refusal at `B6` had.
 
 ## Source mapping
 
@@ -116,7 +127,8 @@ checks, any engine change after `B4` would end there (`p1-claim`).
 | `L` files only | `loadSavedActive` and `readWithObservation` in `native-compose-adoption-generation.ts` | `native-compose-adoption-routing-windows.test.ts`: an engine change before the load is refused by the first locked read (`u0`, `u0-lease`) |
 | `R2` files only, `F` complete | the read before the callback and `assertFresh` in the mutation | same file: a change beside the pending save is refused by the runner's complete read (`negative`) |
 | `R4` = `R3`, `R6` = `R5` | `confirmRoutingCommit` entering `assertRetainedRouteState` with the read after the effect, then with each exit read | same file: a change after the read that follows the engine effect (`s2`); a change beside the claim's completion (`s3`) |
-| `B2`, `B3`, `B5` files only; `B4`, `B6` complete | `assertSourceFresh` and `assertFresh` of `native-compose-adoption-binding.ts`; the rechecks in `prepare` | same file: a change after the baseline read (`p1-generate`); a change after the generation folder exists (`p1-claim`) |
+| `B2`, `B3`, `B5`, `B6` files only; `B4` complete | `assertSourceFresh` and `assertFresh` of `native-compose-adoption-binding.ts`; the rechecks in `prepare` | same file: a change after the baseline read (`p1-generate`); a change after the generation folder exists (`p1-claim`) |
+| `B7` complete; `Refuse` at `B7` rolls the claim back | `readInputs` and `save` in the store's `prepare`; `settleRouteAttempt` | same file: a change between the last recheck and the store's read is refused, the claim is rolled back and the same preparation succeeds (`stranded-claim`, `stranded-before`); a refusal after the receipt commit keeps the claim (the model's `B7` is one step and has no such state) |
 | `Q1` = `Q0` | `completePublication` entering with the read `publish` took | same file: a change beside the `switching` commit (`q1`) |
 | `K3` = `K2`, `K1` complete | `completeRollback` (`proveStoppedAndRestored`) | `native-compose-adoption-routing-reads.test.ts`: a volume change after the read of the restored files (`x2`); a change beside the `rolling-back` commit (`x1-candidate`) |
 | `Refuse` discards the staged receipt | `save` | same file: the `releasing` save discards its staged receipt (`keep-staged`) |
@@ -131,7 +143,12 @@ State charts, rendered with Pele:
 ## Not covered
 
 - A second Hack process and a crash followed by recovery. One process holds
-  the lock here; `--recover` paths are not modelled.
+  the lock here; `--recover` paths are not modelled. A process killed between
+  `B4` and `B7` still leaves the new route claim held with no receipt naming
+  it.
+- A rollback of the claim that itself fails. `Refuse` always releases the
+  claim; in the code a refused rollback keeps it and the caller sees that
+  refusal.
 - Time: the 60 s routing clock, the operation deadline and the proxy's delay
   as durations. The proxy's delay is only an order of steps.
 - A foreign change that is undone before the next read. The engine and the

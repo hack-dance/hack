@@ -59,10 +59,32 @@ fn requests_and_replies() {
         });
     }
     check(Release { handle: handle() });
+    check(MemoryStats {});
+    for drop_caches in 0..=3 {
+        check(MemoryReclaim {
+            sync_first: drop_caches % 2 == 1,
+            drop_caches,
+            compact: drop_caches >= 2,
+        });
+    }
+    check(Shutdown { sync_first: true });
+    check(Shutdown { sync_first: false });
+    check(SyncClock {
+        host_unix_ns: 1_765_432_109_876_543_210,
+    });
     for reply in [
         Response::Welcome {
             version: 1,
             capabilities: 0,
+            max_frame: 65536,
+            max_jobs: 16,
+            output_retention: 65536,
+            boot: UUID.into(),
+            incarnation: UUID.into(),
+        },
+        Response::Welcome {
+            version: 2,
+            capabilities: CAP_MEMORY | CAP_POWER,
             max_frame: 65536,
             max_jobs: 16,
             output_retention: 65536,
@@ -96,6 +118,24 @@ fn requests_and_replies() {
         Response::Invalid {},
         Response::Handles {
             handles: vec![handle()],
+        },
+        Response::MemoryStats {
+            total_kib: 16_384_000,
+            available_kib: 12_288_000,
+            free_kib: 8_192_000,
+            buffers_kib: 512_000,
+            cached_kib: 3_072_000,
+            reclaimable_kib: 256_000,
+            psi_some_avg10_x100: 1_234,
+            psi_full_avg10_x100: 10_000,
+        },
+        Response::MemoryReclaimed {
+            reclaimed_kib: 1_048_576,
+            available_after_kib: 13_336_576,
+        },
+        Response::ShuttingDown {},
+        Response::ClockSynced {
+            guest_unix_ns: 1_765_432_109_876_543_210,
         },
     ] {
         check(reply);
@@ -333,3 +373,1193 @@ fn welcome_retention_is_bounded_on_both_sides_of_the_wire() {
         assert_eq!(read_frame::<Response>(&frame[..]).is_ok(), valid);
     }
 }
+
+#[test]
+fn v2_capabilities_version_negotiation_and_bounds() {
+    assert_eq!(VERSION, 2);
+    assert_eq!(CAP_BOOTSTRAP, 1 << 0);
+    assert_eq!(CAP_DAEMON, 1 << 1);
+    assert_eq!(CAP_SOCKETS, 1 << 2);
+    assert_eq!(CAP_MEMORY, 1 << 3);
+    assert_eq!(CAP_POWER, 1 << 4);
+    assert_eq!(CAP_FS_NOTIFY, 1 << 5);
+
+    assert_eq!(negotiate(1, 1), Some(1));
+    assert_eq!(negotiate(1, 2), Some(2));
+    assert_eq!(negotiate(2, 2), Some(2));
+    assert_eq!(negotiate(1, 9), Some(2));
+    assert_eq!(negotiate(3, 5), None);
+
+    assert_eq!(Request::List {}.required_capability(), 0);
+    assert_eq!(Request::MemoryStats {}.required_capability(), CAP_MEMORY);
+    assert_eq!(
+        Request::MemoryReclaim {
+            sync_first: true,
+            drop_caches: 3,
+            compact: false,
+        }
+        .required_capability(),
+        CAP_MEMORY
+    );
+    assert_eq!(
+        Request::Shutdown { sync_first: true }.required_capability(),
+        CAP_POWER
+    );
+    assert_eq!(
+        Request::SyncClock { host_unix_ns: 1 }.required_capability(),
+        CAP_POWER
+    );
+
+    // drop_caches must be strictly 0..=3 on both encode and decode.
+    for drop_caches in [4u8, 5, 127, 255] {
+        let mut out = Vec::new();
+        assert_eq!(
+            write_frame(
+                &mut out,
+                7,
+                true,
+                &Request::MemoryReclaim {
+                    sync_first: true,
+                    drop_caches,
+                    compact: false,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+        assert!(out.is_empty());
+
+        let mut frame = encoded(&Request::MemoryReclaim {
+            sync_first: true,
+            drop_caches: 3,
+            compact: false,
+        });
+        // Prefix (4) + header (7) + sync_first (1) -> drop_caches byte at index 12.
+        frame[12] = drop_caches;
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+
+    // Invalid Flag bytes in MemoryReclaim and Shutdown are refused on decode.
+    let mut reclaim = encoded(&Request::MemoryReclaim {
+        sync_first: true,
+        drop_caches: 1,
+        compact: true,
+    });
+    reclaim[11] = 2;
+    assert_eq!(read_frame::<Request>(&reclaim[..]), Err(Error::Invalid));
+    reclaim[11] = 1;
+    reclaim[13] = 2;
+    assert_eq!(read_frame::<Request>(&reclaim[..]), Err(Error::Invalid));
+
+    let mut shutdown = encoded(&Request::Shutdown { sync_first: true });
+    shutdown[11] = 2;
+    assert_eq!(read_frame::<Request>(&shutdown[..]), Err(Error::Invalid));
+
+    // PSI fixed-point percentages must be bounded to 0..=10_000 on both sides of the wire.
+    for bad_psi in [10_001u32, 100_000, u32::MAX] {
+        let stats = Response::MemoryStats {
+            total_kib: 1024,
+            available_kib: 512,
+            free_kib: 256,
+            buffers_kib: 64,
+            cached_kib: 128,
+            reclaimable_kib: 32,
+            psi_some_avg10_x100: bad_psi,
+            psi_full_avg10_x100: 0,
+        };
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 7, true, &stats), Err(Error::Invalid));
+        assert!(out.is_empty());
+
+        let mut frame = encoded(&Response::MemoryStats {
+            total_kib: 1024,
+            available_kib: 512,
+            free_kib: 256,
+            buffers_kib: 64,
+            cached_kib: 128,
+            reclaimable_kib: 32,
+            psi_some_avg10_x100: 100,
+            psi_full_avg10_x100: 50,
+        });
+        // Prefix (4) + header (7) + 6 * u64 (48) = offset 59 for psi_some, 63 for psi_full.
+        frame[59..63].copy_from_slice(&bad_psi.to_be_bytes());
+        assert_eq!(read_frame::<Response>(&frame[..]), Err(Error::Invalid));
+        frame[59..63].copy_from_slice(&100u32.to_be_bytes());
+        frame[63..67].copy_from_slice(&bad_psi.to_be_bytes());
+        assert_eq!(read_frame::<Response>(&frame[..]), Err(Error::Invalid));
+    }
+
+    // Wire byte fixtures & Debug redaction for v2 messages.
+    assert_eq!(
+        encoded(&Request::MemoryReclaim {
+            sync_first: true,
+            drop_caches: 3,
+            compact: false,
+        }),
+        [0, 0, 0, 10, 1, 10, 1, 0, 0, 0, 7, 1, 3, 0]
+    );
+    assert_eq!(
+        encoded(&Request::SyncClock {
+            host_unix_ns: 0x0102_0304_0506_0708,
+        }),
+        [0, 0, 0, 15, 1, 12, 1, 0, 0, 0, 7, 1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!(
+        format!("{:?}", Request::SyncClock { host_unix_ns: 42 }),
+        "SyncClock"
+    );
+    assert_eq!(format!("{:?}", Response::ShuttingDown {}), "ShuttingDown");
+}
+
+#[test]
+fn v2_control_plane_roundtrip_and_required_capabilities() {
+    assert_eq!(CAP_CONTAINER, 1 << 6);
+    assert_eq!(
+        ALL_CAPABILITIES,
+        CAP_BOOTSTRAP
+            | CAP_DAEMON
+            | CAP_SOCKETS
+            | CAP_MEMORY
+            | CAP_POWER
+            | CAP_FS_NOTIFY
+            | CAP_CONTAINER
+    );
+
+    let requests = [
+        (
+            Request::ConfigureMount {
+                tag: "hack-engine".into(),
+                guest_path: "/opt/hack-engine".into(),
+                readonly: true,
+            },
+            CAP_BOOTSTRAP,
+            13u8,
+            "ConfigureMount",
+        ),
+        (
+            Request::ConfigureNetwork {
+                mtu: 1500,
+                nameservers: vec!["1.1.1.1".into(), "2606:4700:4700::1111".into()],
+                search_domains: vec!["hack.internal".into(), "svc.local.".into()],
+            },
+            CAP_BOOTSTRAP,
+            14u8,
+            "ConfigureNetwork",
+        ),
+        (
+            Request::EnableRosetta {
+                binfmt_path: "/mnt/rosetta/rosetta".into(),
+            },
+            CAP_BOOTSTRAP,
+            15u8,
+            "EnableRosetta",
+        ),
+        (
+            Request::VerifyOwner {
+                expected_token: "owner-secret-token-abc123".into(),
+            },
+            CAP_BOOTSTRAP,
+            16u8,
+            "VerifyOwner",
+        ),
+        (
+            Request::DaemonStart {
+                kind: DaemonKind::Dockerd,
+                socket_path: "/run/hack-local/docker.sock".into(),
+                data_root: "/var/lib/docker".into(),
+                args: vec!["--bridge=none".into(), "--log-level=warn".into()],
+            },
+            CAP_DAEMON,
+            17u8,
+            "DaemonStart",
+        ),
+        (
+            Request::DaemonStart {
+                kind: DaemonKind::Containerd,
+                socket_path: "/run/containerd/containerd.sock".into(),
+                data_root: "/var/lib/containerd".into(),
+                args: vec![],
+            },
+            CAP_DAEMON,
+            17u8,
+            "DaemonStart",
+        ),
+        (
+            Request::DaemonStart {
+                kind: DaemonKind::Buildkitd,
+                socket_path: "/run/buildkit/buildkitd.sock".into(),
+                data_root: "/var/lib/buildkit".into(),
+                args: vec!["--oci-worker=true".into()],
+            },
+            CAP_DAEMON,
+            17u8,
+            "DaemonStart",
+        ),
+        (
+            Request::DaemonStatus {
+                kind: DaemonKind::Dockerd,
+            },
+            CAP_DAEMON,
+            18u8,
+            "DaemonStatus",
+        ),
+        (
+            Request::DaemonQuiesce {
+                kind: DaemonKind::Buildkitd,
+                timeout_ms: 30_000,
+            },
+            CAP_DAEMON,
+            19u8,
+            "DaemonQuiesce",
+        ),
+        (
+            Request::ExposeUnixSocket {
+                guest_path: "/run/hack-local/docker.sock".into(),
+                vsock_port: 2375,
+                mode: 0o600,
+            },
+            CAP_SOCKETS,
+            20u8,
+            "ExposeUnixSocket",
+        ),
+        (
+            Request::MountUnixSocket {
+                guest_path: "/run/hack-local/host.sock".into(),
+                vsock_port: 5000,
+                mode: 0o660,
+            },
+            CAP_SOCKETS,
+            21u8,
+            "MountUnixSocket",
+        ),
+        (
+            Request::RemoveSocket {
+                guest_path: "/run/hack-local/host.sock".into(),
+            },
+            CAP_SOCKETS,
+            22u8,
+            "RemoveSocket",
+        ),
+        (
+            Request::InvalidatePaths {
+                mount_tag: "workspace_0".into(),
+                paths: vec!["src/main.rs".into(), "dir/a..b/file.txt".into(), ".".into()],
+            },
+            CAP_FS_NOTIFY,
+            23u8,
+            "InvalidatePaths",
+        ),
+    ];
+
+    for (req, expected_cap, expected_opcode, expected_debug) in requests {
+        assert_eq!(req.required_capability(), expected_cap);
+        assert_eq!(format!("{req:?}"), expected_debug);
+        let wire = encoded(&req);
+        assert_eq!(wire[4], 1);
+        assert_eq!(wire[5], expected_opcode);
+        check(req);
+    }
+
+    let responses = [
+        (
+            Response::BootstrapOk {
+                detail: "mounted".into(),
+            },
+            20u8,
+            "BootstrapOk",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Stopped,
+                pid: 0,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Starting,
+                pid: 42,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Running,
+                pid: 42,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Quiescing,
+                pid: 42,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::SocketReady {
+                guest_path: "/run/hack-local/docker.sock".into(),
+                mode: 0o770,
+            },
+            22u8,
+            "SocketReady",
+        ),
+        (Response::Invalidated { count: 3 }, 23u8, "Invalidated"),
+    ];
+
+    for (resp, expected_opcode, expected_debug) in responses {
+        assert_eq!(format!("{resp:?}"), expected_debug);
+        let wire = encoded(&resp);
+        assert_eq!(wire[4], 2);
+        assert_eq!(wire[5], expected_opcode);
+        check(resp);
+    }
+}
+
+#[test]
+fn v2_control_plane_rejects_malformed_and_boundary_inputs() {
+    fn refuses_req(req: &Request, expected: Error) {
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 1, true, req), Err(expected));
+        assert!(out.is_empty());
+    }
+
+    // 1. ConfigureMount bounds.
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "".into(),
+            guest_path: "/mnt/a".into(),
+            readonly: false,
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "bad/tag".into(),
+            guest_path: "/mnt/a".into(),
+            readonly: false,
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "a".repeat(65),
+            guest_path: "/mnt/a".into(),
+            readonly: false,
+        },
+        Error::Size,
+    );
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "valid".into(),
+            guest_path: "relative/path".into(),
+            readonly: false,
+        },
+        Error::Invalid,
+    );
+
+    // 2. ConfigureNetwork MTU, IP, and domain bounds (encode & decode).
+    for bad_mtu in [0u16, 68, 575] {
+        refuses_req(
+            &Request::ConfigureNetwork {
+                mtu: bad_mtu,
+                nameservers: vec![],
+                search_domains: vec![],
+            },
+            Error::Invalid,
+        );
+        let mut frame = encoded(&Request::ConfigureNetwork {
+            mtu: 576,
+            nameservers: vec![],
+            search_domains: vec![],
+        });
+        frame[11..13].copy_from_slice(&bad_mtu.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+    check(Request::ConfigureNetwork {
+        mtu: 576,
+        nameservers: vec![],
+        search_domains: vec![],
+    });
+    check(Request::ConfigureNetwork {
+        mtu: 65535,
+        nameservers: vec!["8.8.8.8".into(); 8],
+        search_domains: vec!["a.example".into(); 8],
+    });
+    refuses_req(
+        &Request::ConfigureNetwork {
+            mtu: 1500,
+            nameservers: vec!["1.1.1.1".into(); 9],
+            search_domains: vec![],
+        },
+        Error::Size,
+    );
+    for bad_ip in ["", "not-an-ip", "1.1.1.1\nnameserver 2.2.2.2", "1.1.1.1:53"] {
+        refuses_req(
+            &Request::ConfigureNetwork {
+                mtu: 1500,
+                nameservers: vec![bad_ip.into()],
+                search_domains: vec![],
+            },
+            Error::Invalid,
+        );
+    }
+    refuses_req(
+        &Request::ConfigureNetwork {
+            mtu: 1500,
+            nameservers: vec![],
+            search_domains: vec!["a.example".into(); 9],
+        },
+        Error::Size,
+    );
+    for bad_domain in [
+        "",
+        ".",
+        "..",
+        "-bad.example",
+        "bad-.example",
+        "a..b.example",
+        "bad domain",
+        "bad\nnameserver 9.9.9.9",
+        &"a".repeat(64),
+    ] {
+        refuses_req(
+            &Request::ConfigureNetwork {
+                mtu: 1500,
+                nameservers: vec![],
+                search_domains: vec![bad_domain.into()],
+            },
+            Error::Invalid,
+        );
+    }
+
+    // 3. EnableRosetta and VerifyOwner bounds.
+    for bad_path in [
+        "mnt/rosetta",
+        "/mnt/rosetta:bad",
+        "/mnt/rosetta\nfoo",
+        "/mnt/../etc/passwd",
+    ] {
+        refuses_req(
+            &Request::EnableRosetta {
+                binfmt_path: bad_path.into(),
+            },
+            Error::Invalid,
+        );
+    }
+    refuses_req(
+        &Request::VerifyOwner {
+            expected_token: "".into(),
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::VerifyOwner {
+            expected_token: "line1\nline2".into(),
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::VerifyOwner {
+            expected_token: "x".repeat(129),
+        },
+        Error::Size,
+    );
+
+    // 4. DaemonKind / DaemonLifecycle wire code bounds and DaemonArgs limit.
+    let mut status_frame = encoded(&Request::DaemonStatus {
+        kind: DaemonKind::Dockerd,
+    });
+    for bad_kind in [0u8, 4, 255] {
+        status_frame[11] = bad_kind;
+        assert_eq!(
+            read_frame::<Request>(&status_frame[..]),
+            Err(Error::Invalid)
+        );
+    }
+    let mut state_frame = encoded(&Response::DaemonState {
+        state: DaemonLifecycle::Running,
+        pid: 100,
+    });
+    for bad_state in [0u8, 5, 255] {
+        state_frame[11] = bad_state;
+        assert_eq!(
+            read_frame::<Response>(&state_frame[..]),
+            Err(Error::Invalid)
+        );
+    }
+    refuses_req(
+        &Request::DaemonStart {
+            kind: DaemonKind::Dockerd,
+            socket_path: "/run/docker.sock".into(),
+            data_root: "/var/lib/docker".into(),
+            args: vec!["--flag".into(); 129],
+        },
+        Error::Size,
+    );
+
+    // 5. Socket FileMode (0o600..=0o770, never world-accessible) and VsockPort bounds.
+    for good_mode in [0o600u32, 0o640, 0o660, 0o700, 0o750, 0o770] {
+        check(Request::ExposeUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: good_mode,
+        });
+        check(Request::MountUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: good_mode,
+        });
+        check(Response::SocketReady {
+            guest_path: "/run/s.sock".into(),
+            mode: good_mode,
+        });
+    }
+    for bad_mode in [
+        0u32, 0o400, 0o500, 0o602, 0o604, 0o606, 0o644, 0o666, 0o755, 0o775, 0o777, 0o1770, 0o4600,
+    ] {
+        refuses_req(
+            &Request::ExposeUnixSocket {
+                guest_path: "/run/s.sock".into(),
+                vsock_port: 1024,
+                mode: bad_mode,
+            },
+            Error::Invalid,
+        );
+        refuses_req(
+            &Request::MountUnixSocket {
+                guest_path: "/run/s.sock".into(),
+                vsock_port: 1024,
+                mode: bad_mode,
+            },
+            Error::Invalid,
+        );
+        assert_eq!(
+            write_frame(
+                Vec::new(),
+                1,
+                true,
+                &Response::SocketReady {
+                    guest_path: "/run/s.sock".into(),
+                    mode: bad_mode,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+        // Verify decode also refuses corrupted wire mode bytes.
+        let mut frame = encoded(&Request::MountUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: 0o600,
+        });
+        let mode_offset = frame.len() - 4;
+        frame[mode_offset..].copy_from_slice(&bad_mode.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+    for bad_port in [0u32, u32::MAX] {
+        refuses_req(
+            &Request::ExposeUnixSocket {
+                guest_path: "/run/s.sock".into(),
+                vsock_port: bad_port,
+                mode: 0o600,
+            },
+            Error::Invalid,
+        );
+        let mut frame = encoded(&Request::ExposeUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: 0o600,
+        });
+        let port_offset = frame.len() - 8;
+        frame[port_offset..port_offset + 4].copy_from_slice(&bad_port.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+
+    // 6. InvalidatePaths rejects traversal, absolute paths, NUL bytes, and oversized lists.
+    for bad_rel in [
+        "",
+        "/etc/passwd",
+        "..",
+        "../secret",
+        "a/../b",
+        "a/b/..",
+        "a\0b",
+    ] {
+        refuses_req(
+            &Request::InvalidatePaths {
+                mount_tag: "work".into(),
+                paths: vec![bad_rel.into()],
+            },
+            Error::Invalid,
+        );
+    }
+    refuses_req(
+        &Request::InvalidatePaths {
+            mount_tag: "work".into(),
+            paths: vec!["a".into(); 129],
+        },
+        Error::Size,
+    );
+    // Corrupt valid InvalidatePaths path on wire to contain ".." and verify decode rejects it.
+    let mut inv = encoded(&Request::InvalidatePaths {
+        mount_tag: "work".into(),
+        paths: vec!["ab".into()],
+    });
+    let len = inv.len();
+    inv[len - 2] = b'.';
+    inv[len - 1] = b'.';
+    assert_eq!(read_frame::<Request>(&inv[..]), Err(Error::Invalid));
+}
+
+#[test]
+fn mount_disk_wire_roundtrip_and_refusals() {
+    for fstype in ["erofs", "ext4", "xfs", "squashfs", "iso9660"] {
+        let req = Request::MountDisk {
+            device: "/dev/vda".into(),
+            guest_path: "/mnt/layer".into(),
+            fstype: fstype.into(),
+            readonly: true,
+        };
+        assert_eq!(req.required_capability(), CAP_BOOTSTRAP);
+        check(req);
+    }
+
+    for bad_dev in ["", "vda", "/dev/", "/etc/passwd", "/dev/../vda", "/dev/vda\0"] {
+        let mut out = Vec::new();
+        assert_eq!(
+            write_frame(
+                &mut out,
+                1,
+                true,
+                &Request::MountDisk {
+                    device: bad_dev.into(),
+                    guest_path: "/mnt/layer".into(),
+                    fstype: "erofs".into(),
+                    readonly: true,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+    }
+
+    for bad_fs in ["", "proc", "tmpfs", "virtiofs", "overlay", "erofs\0"] {
+        let mut out = Vec::new();
+        assert_eq!(
+            write_frame(
+                &mut out,
+                1,
+                true,
+                &Request::MountDisk {
+                    device: "/dev/vda".into(),
+                    guest_path: "/mnt/layer".into(),
+                    fstype: bad_fs.into(),
+                    readonly: true,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+    }
+}
+
+#[test]
+fn container_run_and_memory_trim_wire_roundtrip_and_refusals() {
+    let run_some = Request::ContainerRun {
+        id: "ctr-alpine_01".into(),
+        erofs_devices: vec!["/dev/vda".into(), "/dev/vdb".into()],
+        argv: vec!["/bin/sh".into(), "-c".into(), "echo hello".into()],
+        env: vec!["PATH=/bin:/usr/bin".into(), "FOO=bar=baz".into()],
+        workdir: "/app".into(),
+        memory_max_bytes: Some(128 * 1024 * 1024),
+        timeout_ms: 15_000,
+        max_output_bytes: 32_768,
+    };
+    assert_eq!(run_some.required_capability(), CAP_CONTAINER);
+    assert_eq!(format!("{run_some:?}"), "ContainerRun");
+    let wire_some = encoded(&run_some);
+    assert_eq!(wire_some[4], 1);
+    assert_eq!(wire_some[5], 25);
+    check(run_some);
+
+    let run_none = Request::ContainerRun {
+        id: "ctr_minimal".into(),
+        erofs_devices: vec!["/dev/vdz".into()],
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_bytes: None,
+        timeout_ms: 1,
+        max_output_bytes: 0,
+    };
+    check(run_none);
+
+    let run_result = Response::ContainerRunResult {
+        id: "ctr-alpine_01".into(),
+        exit_code: 0,
+        stdout: "hello\n".into(),
+        stderr: "".into(),
+        erofs_mount_us: 410,
+        overlay_mount_us: 230,
+        exec_us: 1_850,
+        total_us: 2_900,
+    };
+    assert_eq!(format!("{run_result:?}"), "ContainerRunResult");
+    let wire_res = encoded(&run_result);
+    assert_eq!(wire_res[4], 2);
+    assert_eq!(wire_res[5], 24);
+    check(run_result);
+
+    // Negative / signaled exit code is also representable within -128..=255.
+    check(Response::ContainerRunResult {
+        id: "ctr-sig".into(),
+        exit_code: -9,
+        stdout: String::new(),
+        stderr: "killed\n".into(),
+        erofs_mount_us: 100,
+        overlay_mount_us: 100,
+        exec_us: 5000,
+        total_us: 5300,
+    });
+
+    let trim_req = Request::MemoryTrim {
+        drop_caches: true,
+        compact_memory: false,
+    };
+    assert_eq!(trim_req.required_capability(), CAP_MEMORY);
+    assert_eq!(format!("{trim_req:?}"), "MemoryTrim");
+    let wire_trim = encoded(&trim_req);
+    assert_eq!(wire_trim[4], 1);
+    assert_eq!(wire_trim[5], 26);
+    check(trim_req);
+
+    let trim_res = Response::MemoryTrimResult {
+        before_available_kb: 1_500_000,
+        after_available_kb: 1_750_000,
+        before_cached_kb: 300_000,
+        after_cached_kb: 50_000,
+        elapsed_us: 1_234,
+    };
+    assert_eq!(format!("{trim_res:?}"), "MemoryTrimResult");
+    let wire_trim_res = encoded(&trim_res);
+    assert_eq!(wire_trim_res[4], 2);
+    assert_eq!(wire_trim_res[5], 25);
+    check(trim_res);
+
+    fn refuses_req(req: &Request, expected: Error) {
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 1, true, req), Err(expected));
+        assert!(out.is_empty());
+    }
+
+    let valid = || Request::ContainerRun {
+        id: "ok-1".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/bin/true".into()],
+        env: vec!["A=1".into()],
+        workdir: "/".into(),
+        memory_max_bytes: None,
+        timeout_ms: 5_000,
+        max_output_bytes: 16_384,
+    };
+
+    // Invalid IDs.
+    for bad_id in ["", "../escape", "a/b", "has space", "bad.dot", "nul\0id"] {
+        let mut req = valid();
+        if let Request::ContainerRun { id, .. } = &mut req {
+            *id = bad_id.into();
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+    let mut long_id = valid();
+    if let Request::ContainerRun { id, .. } = &mut long_id {
+        *id = "a".repeat(65);
+    }
+    refuses_req(&long_id, Error::Size);
+
+    // Invalid EROFS device lists.
+    let mut empty_devs = valid();
+    if let Request::ContainerRun { erofs_devices, .. } = &mut empty_devs {
+        *erofs_devices = vec![];
+    }
+    refuses_req(&empty_devs, Error::Invalid);
+
+    for bad_dev in [
+        "",
+        "/dev/vd",
+        "/dev/vd1",
+        "/dev/vda1",
+        "/dev/vdA",
+        "/dev/sda",
+        "/etc/passwd",
+        "/dev/vda\0",
+    ] {
+        let mut req = valid();
+        if let Request::ContainerRun { erofs_devices, .. } = &mut req {
+            *erofs_devices = vec![bad_dev.into()];
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    // Invalid argv, env, workdir, timeout_ms, max_output_bytes.
+    let mut empty_argv = valid();
+    if let Request::ContainerRun { argv, .. } = &mut empty_argv {
+        *argv = vec![];
+    }
+    refuses_req(&empty_argv, Error::Invalid);
+
+    for bad_env in ["NO_EQUALS", "=emptykey", "A\0=1"] {
+        let mut req = valid();
+        if let Request::ContainerRun { env, .. } = &mut req {
+            *env = vec![bad_env.into()];
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    for bad_wd in ["relative", "/a/../b", "/bad\nline"] {
+        let mut req = valid();
+        if let Request::ContainerRun { workdir, .. } = &mut req {
+            *workdir = bad_wd.into();
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    for bad_timeout in [0u32, 600_001] {
+        let mut req = valid();
+        if let Request::ContainerRun { timeout_ms, .. } = &mut req {
+            *timeout_ms = bad_timeout;
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    let mut huge_out = valid();
+    if let Request::ContainerRun {
+        max_output_bytes, ..
+    } = &mut huge_out
+    {
+        *max_output_bytes = (MAX_FRAME as u32) + 1;
+    }
+    refuses_req(&huge_out, Error::Invalid);
+
+    // Corrupt OptU64 tag byte on the wire (2 instead of 0/1) and verify decode rejects cleanly.
+    let mut raw = encoded(&Request::ContainerRun {
+        id: "ok".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/bin/sh".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_bytes: None,
+        timeout_ms: 1_000,
+        max_output_bytes: 1_024,
+    });
+    // Last 9 bytes are: OptU64(1 byte = 0) + timeout_ms(4 bytes) + max_output_bytes(4 bytes).
+    let opt_idx = raw.len() - 9;
+    assert_eq!(raw[opt_idx], 0);
+    raw[opt_idx] = 2;
+    assert_eq!(read_frame::<Request>(&raw[..]), Err(Error::Invalid));
+
+    // Corrupt MemoryTrim flag byte on the wire.
+    let mut bad_trim = encoded(&Request::MemoryTrim {
+        drop_caches: true,
+        compact_memory: true,
+    });
+    bad_trim[11] = 2;
+    assert_eq!(read_frame::<Request>(&bad_trim[..]), Err(Error::Invalid));
+}
+
+#[test]
+fn persistent_containers_and_tcp_forward_wire_roundtrip_and_refusals() {
+    let requests = [
+        (
+            Request::ContainerStart {
+                id: "web-01".into(),
+                erofs_devices: vec!["/dev/vda".into(), "/dev/vdb".into()],
+                argv: vec!["/bin/sh".into(), "-c".into(), "exec httpd".into()],
+                env: vec!["PORT=8080".into()],
+                workdir: "/".into(),
+                memory_max_mib: 256,
+            },
+            CAP_CONTAINER,
+            27u8,
+            "ContainerStart",
+        ),
+        (
+            Request::ContainerExec {
+                id: "web-01".into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                env: vec!["FOO=bar".into()],
+                workdir: "/tmp".into(),
+                timeout_ms: 5_000,
+                max_output_bytes: 16_384,
+            },
+            CAP_CONTAINER,
+            28u8,
+            "ContainerExec",
+        ),
+        (Request::ContainerPs {}, CAP_CONTAINER, 29u8, "ContainerPs"),
+        (
+            Request::ContainerFreeze {
+                id: "web-01".into(),
+            },
+            CAP_CONTAINER,
+            30u8,
+            "ContainerFreeze",
+        ),
+        (
+            Request::ContainerThaw {
+                id: "web-01".into(),
+            },
+            CAP_CONTAINER,
+            31u8,
+            "ContainerThaw",
+        ),
+        (
+            Request::ContainerStop {
+                id: "web-01".into(),
+                grace_ms: 5_000,
+            },
+            CAP_CONTAINER,
+            32u8,
+            "ContainerStop",
+        ),
+        (
+            Request::TcpForwardStart {
+                vsock_port: 8080,
+                guest_port: 8080,
+            },
+            CAP_SOCKETS,
+            33u8,
+            "TcpForwardStart",
+        ),
+        (
+            Request::TcpForwardStop { vsock_port: 8080 },
+            CAP_SOCKETS,
+            34u8,
+            "TcpForwardStop",
+        ),
+    ];
+
+    for (req, expected_cap, expected_opcode, expected_debug) in requests {
+        assert_eq!(req.required_capability(), expected_cap);
+        assert_eq!(format!("{req:?}"), expected_debug);
+        let wire = encoded(&req);
+        assert_eq!(wire[4], 1);
+        assert_eq!(wire[5], expected_opcode);
+        check(req);
+    }
+
+    let responses = [
+        (
+            Response::ContainerStarted {
+                id: "web-01".into(),
+                pid: 42,
+                erofs_mount_us: 320,
+                overlay_mount_us: 190,
+                start_us: 1_200,
+            },
+            26u8,
+            "ContainerStarted",
+        ),
+        (
+            Response::ContainerExecResult {
+                exit_code: 0,
+                stdout: b"exec-setns-ok\n\x00\xff".to_vec(),
+                stderr: b"".to_vec(),
+                exec_us: 850,
+            },
+            27u8,
+            "ContainerExecResult",
+        ),
+        (
+            Response::ContainerPsResult {
+                containers: vec![
+                    ContainerSummary {
+                        id: "web-01".into(),
+                        pid: 42,
+                        state: "running".into(),
+                        exit_code: 0,
+                        memory_current_bytes: 12_582_912,
+                    },
+                    ContainerSummary {
+                        id: "worker-01".into(),
+                        pid: 43,
+                        state: "frozen".into(),
+                        exit_code: 0,
+                        memory_current_bytes: 4_194_304,
+                    },
+                    ContainerSummary {
+                        id: "job-01".into(),
+                        pid: 44,
+                        state: "exited".into(),
+                        exit_code: 137,
+                        memory_current_bytes: 0,
+                    },
+                ],
+            },
+            28u8,
+            "ContainerPsResult",
+        ),
+        (
+            Response::ContainerFreezeResult {
+                id: "web-01".into(),
+                frozen: true,
+                elapsed_us: 450,
+            },
+            29u8,
+            "ContainerFreezeResult",
+        ),
+        (
+            Response::ContainerThawResult {
+                id: "web-01".into(),
+                frozen: false,
+                elapsed_us: 210,
+            },
+            30u8,
+            "ContainerThawResult",
+        ),
+        (
+            Response::ContainerStopped {
+                id: "web-01".into(),
+                exit_code: 0,
+                stop_us: 1_100,
+            },
+            31u8,
+            "ContainerStopped",
+        ),
+        (
+            Response::TcpForwardStarted {
+                vsock_port: 8080,
+                guest_port: 8080,
+                active: true,
+            },
+            32u8,
+            "TcpForwardStarted",
+        ),
+        (
+            Response::TcpForwardStopped {
+                vsock_port: 8080,
+                stopped: true,
+            },
+            33u8,
+            "TcpForwardStopped",
+        ),
+    ];
+
+    for (resp, expected_opcode, expected_debug) in responses {
+        assert_eq!(format!("{resp:?}"), expected_debug);
+        let wire = encoded(&resp);
+        assert_eq!(wire[4], 2);
+        assert_eq!(wire[5], expected_opcode);
+        check(resp);
+    }
+
+    fn refuses_req(req: &Request, expected: Error) {
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 1, true, req), Err(expected));
+        assert!(out.is_empty());
+    }
+
+    // ContainerStop grace_ms must be 0..=60_000 on encode and decode.
+    check(Request::ContainerStop {
+        id: "web".into(),
+        grace_ms: 0,
+    });
+    check(Request::ContainerStop {
+        id: "web".into(),
+        grace_ms: 60_000,
+    });
+    refuses_req(
+        &Request::ContainerStop {
+            id: "web".into(),
+            grace_ms: 60_001,
+        },
+        Error::Invalid,
+    );
+    let mut stop_wire = encoded(&Request::ContainerStop {
+        id: "web".into(),
+        grace_ms: 1000,
+    });
+    let len = stop_wire.len();
+    stop_wire[len - 4..].copy_from_slice(&60_001u32.to_be_bytes());
+    assert_eq!(read_frame::<Request>(&stop_wire[..]), Err(Error::Invalid));
+
+    // TcpForwardStart / TcpForwardStop must refuse ports < 1024, > 65535, port 5000, and guest_port == 0.
+    for bad_vsock in [0u32, 1, 1023, 5000, 65536, u32::MAX] {
+        refuses_req(
+            &Request::TcpForwardStart {
+                vsock_port: bad_vsock,
+                guest_port: 80,
+            },
+            Error::Invalid,
+        );
+        refuses_req(
+            &Request::TcpForwardStop {
+                vsock_port: bad_vsock,
+            },
+            Error::Invalid,
+        );
+        let mut fwd_wire = encoded(&Request::TcpForwardStart {
+            vsock_port: 8080,
+            guest_port: 80,
+        });
+        // vsock_port is right after 4-byte length + 7-byte header = offset 11..15.
+        fwd_wire[11..15].copy_from_slice(&bad_vsock.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&fwd_wire[..]), Err(Error::Invalid));
+    }
+    refuses_req(
+        &Request::TcpForwardStart {
+            vsock_port: 8080,
+            guest_port: 0,
+        },
+        Error::Invalid,
+    );
+    check(Request::TcpForwardStart {
+        vsock_port: 1024,
+        guest_port: 1,
+    });
+    check(Request::TcpForwardStart {
+        vsock_port: 65535,
+        guest_port: 65535,
+    });
+
+    // ContainerPsResult refuses invalid state strings and > 64 entries.
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Response::ContainerPsResult {
+                containers: vec![ContainerSummary {
+                    id: "bad".into(),
+                    pid: 1,
+                    state: "paused".into(),
+                    exit_code: 0,
+                    memory_current_bytes: 0,
+                }],
+            }
+        ),
+        Err(Error::Invalid)
+    );
+    let too_many: Vec<ContainerSummary> = (0..65)
+        .map(|i| ContainerSummary {
+            id: format!("c-{i}"),
+            pid: i + 1,
+            state: "running".into(),
+            exit_code: 0,
+            memory_current_bytes: 0,
+        })
+        .collect();
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Response::ContainerPsResult {
+                containers: too_many,
+            }
+        ),
+        Err(Error::Size)
+    );
+}
+

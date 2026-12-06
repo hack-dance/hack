@@ -3453,6 +3453,39 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // Which routing checks `hack up` and `hack restart` make for a routed
+    // native-format project on the Compose backend, and the two that stand on
+    // the routing check directly before them.
+    name: "native-route-check-schedule",
+    module: "RouteChecks",
+    states: 168,
+    invariant: "EffectsGuarded",
+    fields: ['unguarded = {"armed"}', "storage = TRUE", "builds = FALSE"],
+    additionalControls: [
+      {
+        name: "record-kept",
+        negative: true,
+        invariant: "EffectsGuarded",
+        fields: ['unguarded = {"hook"}', "hooks = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "guard-reuse-reachable",
+        negative: true,
+        invariant: "NeverReusesGuard",
+        fields: ['reused = {"arm"}'],
+        workers: 1,
+      },
+      {
+        name: "transition-reuse-reachable",
+        negative: true,
+        invariant: "NeverReusesTransition",
+        fields: ['reused = {"arm", "finalize"}'],
+        workers: 1,
+      },
+    ],
+  },
+  {
     // One native-format run with one HTTP route (HACK-2908): the owner
     // publishes before it reports ready, and the run's cleanup releases the
     // publication, relay and slot before any container stops; see

@@ -708,6 +708,57 @@ test.each([
   expect(checks.events.some((value) => value.startsWith("proxy-"))).toBe(false);
 });
 
+test("arming checks routing itself unless the caller's guard has just done so", async () => {
+  // Default: one ingress recheck and one inventory read directly before the
+  // armed record is written.
+  const checks = probes();
+  const owner = await prepare(fixture(), checks);
+  const prepared = checks.events.length;
+  await owner.markEffectsPossible();
+  expect(checks.events.slice(prepared)).toEqual([
+    "ingress-recheck",
+    "inventory-admission",
+  ]);
+  await owner.close();
+
+  // Guarded: the caller's `assertBeforeEffects` is the check before arming,
+  // so arming adds no read. The claim is armed all the same: closing retains
+  // it, and another project cannot acquire the hostname.
+  await rm(join(root, "compose-routing"), { recursive: true, force: true });
+  const guardedChecks = probes();
+  const guarded = await prepare(fixture(), guardedChecks);
+  await guarded.assertBeforeEffects();
+  const guardedEvents = guardedChecks.events.length;
+  await guarded.markEffectsPossible({ guarded: true });
+  expect(guardedChecks.events.slice(guardedEvents)).toEqual([]);
+  await guarded.close();
+  const metadata = readNativeComposeRouteMetadata({
+    generationId: GENERATION,
+    document: guarded.document,
+  });
+  if (!metadata) {
+    throw new Error("Expected metadata");
+  }
+  expect((await (await claims()).reopen(metadata.reference)).phase).toBe(
+    "retained"
+  );
+  await expect(
+    (await claims(OTHER)).acquire({
+      hostnames: ["fixture.dev.test"],
+      generationIdentity: NEXT,
+    })
+  ).rejects.toBeInstanceOf(NativeComposeRouteClaimError);
+
+  // A guard that refuses never reaches arming, guarded or not.
+  await rm(join(root, "compose-routing"), { recursive: true, force: true });
+  const refusedChecks = probes();
+  const refusedOwner = await prepare(fixture(), refusedChecks);
+  refusedChecks.collideInventory();
+  await expect(refusedOwner.assertBeforeEffects()).rejects.toThrow();
+  await expect(refusedOwner.markEffectsPossible()).rejects.toThrow();
+  await refusedOwner.close();
+});
+
 test("completion requires current-generation inventory and actual proxy proof", async () => {
   const checks = probes();
   const owner = await prepare(fixture(), checks);

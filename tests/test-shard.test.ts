@@ -605,6 +605,9 @@ describe("pooled layout and focused runs (HACK-1960)", () => {
     });
     expect(linuxPlan.scope).toContain("tests/tmux-private-input.test.ts");
     expect(macosPlan.scope).not.toContain("tests/tmux-private-input.test.ts");
+    // Stubbed admission diagnostics name macOS without exercising its APIs.
+    expect(linuxPlan.scope).toContain("tests/native-refusal-cli.test.ts");
+    expect(macosPlan.scope).not.toContain("tests/native-refusal-cli.test.ts");
     // Each pool's shards partition that pool; together they run every file
     // once, and only the BOTH_POOL_FILES on both hosts (HACK-2142).
     const both = new Set(Object.keys(BOTH_POOL_FILES));

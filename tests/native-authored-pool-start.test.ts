@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   NATIVE_AUTHORED_POOL_CREATE_NOTICE,
   NATIVE_AUTHORED_POOL_START_NOTICE,
+  NativeAuthoredPoolSettingsUnknownError,
   nativeAuthoredPlanMountsSource,
   nativeAuthoredPoolCreateArgs,
   nativeAuthoredPoolStartReport,
@@ -29,6 +30,8 @@ async function start(opts: {
   readonly settings?: Parameters<
     typeof startNativePoolForAuthoredStart
   >[0]["settings"];
+  /** The machine's choices could not be looked up: no settings at all. */
+  readonly settingsUnknown?: boolean;
   readonly signal?: AbortSignal;
 }) {
   const requests: Request[] = [];
@@ -37,7 +40,7 @@ async function start(opts: {
     runtime,
     projectRoot,
     needs: opts.needs ?? { source: false, route: false },
-    settings: opts.settings ?? plain,
+    settings: opts.settingsUnknown ? undefined : (opts.settings ?? plain),
     signal: opts.signal ?? new AbortController().signal,
     starting: (created) => events.push(`starting:${created}`),
     started: () => events.push("started"),
@@ -132,6 +135,42 @@ test("a home with no VM creates one for the project and says so first", async ()
   // The start request has no bound of its own; the start's cancellation ends it.
   expect(requests[1]?.timeoutMs).toBeUndefined();
   expect(requests[1]?.onLeaseWait).toBeDefined();
+});
+
+test("HACK-3007 review: a home with no VM and no machine settings creates none", async () => {
+  const { result, args, events } = await start({
+    status: () => ({ phase: "uninitialized", process_alive: false }),
+    up: () => ({ phase: "running", process_alive: true }),
+    needs: { source: true, route: true },
+    settingsUnknown: true,
+  });
+  // No request that can change the runtime, and no line that says a VM is
+  // being created: a VM made without the machine's choices would get
+  // unrestricted outbound access.
+  expect(result).toBeInstanceOf(NativeAuthoredPoolSettingsUnknownError);
+  expect(args).toEqual([["runtime", "status", "--json"]]);
+  expect(events).toEqual(["runtime status", "starting:true"]);
+  const report = nativeAuthoredPoolStartReport(result);
+  expect(report).toStartWith(
+    "The native runtime has no VM yet, and the machine's settings for a new one (source sharing, approved outbound hosts and the prepared base) could not be looked up because this project's name could not be read. No VM was created, so this project was not started. Run "
+  );
+  expect(report).toEndWith(
+    "config validate in this project, then run this command again."
+  );
+  expect(report).not.toContain("\n");
+});
+
+test("HACK-3007 review: an existing VM starts as its record describes without machine settings", async () => {
+  const { result, args } = await start({
+    status: () => ({ phase: "stopped", process_alive: false }),
+    up: () => ({ phase: "running", process_alive: true }),
+    settingsUnknown: true,
+  });
+  expect(result).toBe("started");
+  expect(args).toEqual([
+    ["runtime", "status", "--json"],
+    ["runtime", "up", "--json"],
+  ]);
 });
 
 test.each([

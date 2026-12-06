@@ -90,10 +90,10 @@ async function fixture() {
       projectRoot,
       uid: UID,
     });
-  const pool = (extra: Record<string, string | undefined> = {}, named = true) =>
+  const pool = (extra: Record<string, string | undefined> = {}) =>
     resolveNativePoolStartSettings({
       env: { ...env, ...extra },
-      projectName: named ? "settings-fixture" : undefined,
+      projectName: "settings-fixture",
       projectRoot,
       uid: UID,
     });
@@ -422,15 +422,36 @@ test("HACK-3007: a native-format start reads the machine's choices for a VM it c
       HACK_NATIVE_PREPARED_BASE: "off",
     })
   ).toEqual({ sharedSource: false, allowedHosts: ["mirror.example.org"] });
-  // A project whose name cannot be read has no machine file.
-  expect(await f.pool({}, false)).toEqual({
+});
+
+test("HACK-3007 review: the machine's choices are read from XDG_CONFIG_HOME, as for a Compose-format start", async () => {
+  const f = await fixture();
+  // The record is kept outside $HOME/.config: only XDG_CONFIG_HOME names it.
+  const config = join(f.root, "elsewhere");
+  const directory = join(config, "hack", "native", "settings-fixture");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await chmod(directory, 0o700);
+  const file = join(directory, "settings.json");
+  await writeFile(
+    file,
+    JSON.stringify({
+      version: 1,
+      projectRoots: [f.projectRoot],
+      allowHosts: ["registry.example.com"],
+    }),
+    { mode: 0o600 }
+  );
+  await chmod(file, 0o600);
+  const xdg = { XDG_CONFIG_HOME: config };
+  expect(await f.pool(xdg)).toEqual({
     sharedSource: false,
-    allowedHosts: [],
+    allowedHosts: ["registry.example.com"],
   });
-  expect(await f.pool({ HACK_NATIVE_SHARED_SOURCE: "1" }, false)).toEqual({
-    sharedSource: true,
-    allowedHosts: [],
-  });
+  expect((await f.host(xdg)).allowedHosts).toEqual(["registry.example.com"]);
+  // Without the variable both look under $HOME/.config and find no record.
+  const home = { XDG_CONFIG_HOME: undefined };
+  expect(await f.pool(home)).toEqual({ sharedSource: false, allowedHosts: [] });
+  expect((await f.host(home)).allowedHosts).toEqual([]);
 });
 
 test("HACK-3007: a native-format start refuses machine choices it cannot use", async () => {

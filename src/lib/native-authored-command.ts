@@ -1431,19 +1431,27 @@ function authoredProjectName(
  * HTTPS frontend, and the choices for a native VM this start creates. Both
  * come from the environment, then the machine settings file kept under the
  * project's name, as for a Compose-format project.
+ *
+ * `pool` is undefined when the project's name cannot be read: the machine
+ * file is kept under that name, so its approved hosts are unknown, and the
+ * start then creates no VM (it refuses in a home that has none) instead of
+ * creating one with unrestricted outbound access.
  */
 async function authoredMachineSelection(input: LifecycleInput): Promise<{
   readonly https: NativeAuthoredHttpsSelection | undefined;
-  readonly pool: NativeAuthoredPoolSettings;
+  readonly pool: NativeAuthoredPoolSettings | undefined;
 }> {
   const projectName = await authoredProjectName(input);
   return {
     https: await authoredHttpsSelection(input, projectName),
-    pool: await resolveNativePoolStartSettings({
-      env: input.env,
-      projectName,
-      projectRoot: input.scope.projectRoot,
-    }),
+    pool:
+      projectName === undefined
+        ? undefined
+        : await resolveNativePoolStartSettings({
+            env: input.env,
+            projectName,
+            projectRoot: input.scope.projectRoot,
+          }),
   };
 }
 
@@ -1810,6 +1818,63 @@ function settleBeforeAbort(
 }
 
 /**
+ * The variables a native-format command reads besides the engine selection.
+ * Everything the machine settings lookup reads is listed: a variable left out
+ * here is unset for it, and the lookup then answers from another place than a
+ * Compose-format start does (`tests/native-authored-command.test.ts` checks
+ * every variable the lookup reads against this list).
+ */
+export const NATIVE_AUTHORED_COMMAND_ENV_KEYS = [
+  "HACK_NATIVE_BINARY",
+  "HACK_NATIVE_HOME",
+  "HACK_HOME",
+  "HACK_ASSETS_DIR",
+  "HOME",
+  // Where the machine settings file is kept: `$XDG_CONFIG_HOME` when it is
+  // absolute, else `$HOME/.config` (HACK-3007 review). Without it a machine
+  // that keeps its settings elsewhere would have its HTTPS selection, its
+  // source-sharing grant and its approved outbound hosts ignored.
+  "XDG_CONFIG_HOME",
+  "HACK_COMPOSE_STARTUP_TIMEOUT_MS",
+  "HACK_NATIVE_CADDY_BINARY",
+  "HACK_NATIVE_CADDY_SHA256",
+  "HACK_NATIVE_HTTPS_PORT",
+  // HACK-3007: the machine's choices for a native VM a start creates.
+  "HACK_NATIVE_SHARED_SOURCE",
+  "HACK_NATIVE_ALLOW_HOSTS",
+  "HACK_NATIVE_PREPARED_BASE",
+  "HACK_NATIVE_PREPARED_BASE_STORE",
+] as const;
+
+type NativeAuthoredCommandEnvKey =
+  (typeof NATIVE_AUTHORED_COMMAND_ENV_KEYS)[number];
+
+/**
+ * The closed environment of a native-format command: the engine selection
+ * (the given environment's own, or the process's resolved one) and
+ * {@link NATIVE_AUTHORED_COMMAND_ENV_KEYS} of the source environment.
+ */
+export function nativeAuthoredCommandEnvironment(
+  explicit?: Readonly<Record<string, string | undefined>>
+): Readonly<
+  Record<
+    NativeAuthoredCommandEnvKey | "HACK_RUNTIME_BACKEND",
+    string | undefined
+  >
+> {
+  const source = explicit ?? process.env;
+  const selected = Object.fromEntries(
+    NATIVE_AUTHORED_COMMAND_ENV_KEYS.map((key) => [key, source[key]])
+  ) as Record<NativeAuthoredCommandEnvKey, string | undefined>;
+  return {
+    ...selected,
+    HACK_RUNTIME_BACKEND: explicit
+      ? source.HACK_RUNTIME_BACKEND
+      : activeRuntimeEngine().engine,
+  };
+}
+
+/**
  * Explicit native dispatch after exact authored-family and adoption selection.
  * Compose and omitted selections retain their existing owner. Foreground up delegates
  * to the tagged lifetime owner; ordinary down uses its authenticated stop. Foreground
@@ -1828,26 +1893,7 @@ export async function tryNativeAuthoredCommand(
     readonly env?: Readonly<Record<string, string | undefined>>;
   }
 ): Promise<number | null> {
-  const sourceEnv = opts.env ?? process.env;
-  const env = {
-    HACK_RUNTIME_BACKEND: opts.env
-      ? sourceEnv.HACK_RUNTIME_BACKEND
-      : activeRuntimeEngine().engine,
-    HACK_NATIVE_BINARY: sourceEnv.HACK_NATIVE_BINARY,
-    HACK_NATIVE_HOME: sourceEnv.HACK_NATIVE_HOME,
-    HACK_HOME: sourceEnv.HACK_HOME,
-    HACK_ASSETS_DIR: sourceEnv.HACK_ASSETS_DIR,
-    HOME: sourceEnv.HOME,
-    HACK_COMPOSE_STARTUP_TIMEOUT_MS: sourceEnv.HACK_COMPOSE_STARTUP_TIMEOUT_MS,
-    HACK_NATIVE_CADDY_BINARY: sourceEnv.HACK_NATIVE_CADDY_BINARY,
-    HACK_NATIVE_CADDY_SHA256: sourceEnv.HACK_NATIVE_CADDY_SHA256,
-    HACK_NATIVE_HTTPS_PORT: sourceEnv.HACK_NATIVE_HTTPS_PORT,
-    // HACK-3007: the machine's choices for a native VM a start creates.
-    HACK_NATIVE_SHARED_SOURCE: sourceEnv.HACK_NATIVE_SHARED_SOURCE,
-    HACK_NATIVE_ALLOW_HOSTS: sourceEnv.HACK_NATIVE_ALLOW_HOSTS,
-    HACK_NATIVE_PREPARED_BASE: sourceEnv.HACK_NATIVE_PREPARED_BASE,
-    HACK_NATIVE_PREPARED_BASE_STORE: sourceEnv.HACK_NATIVE_PREPARED_BASE_STORE,
-  };
+  const env = nativeAuthoredCommandEnvironment(opts.env);
   if (env.HACK_RUNTIME_BACKEND !== "native") {
     return null;
   }

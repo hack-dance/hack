@@ -24,6 +24,11 @@
  *
  * Starting the VM grants nothing: the start's review, reservation and the
  * runtime's own admission of the graph follow as on a VM that was running.
+ *
+ * A VM is created only from the machine's own choices. A start that could not
+ * look them up (see {@link NativeAuthoredPoolSettingsUnknownError}) creates
+ * none: a VM made without them would have unrestricted outbound access even
+ * on a machine that approves named hosts only.
  */
 
 import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
@@ -65,6 +70,21 @@ export type NativeAuthoredPoolSettings = {
   readonly allowedHosts: readonly string[];
   readonly preparedBase?: NativePreparedBase;
 };
+
+/**
+ * The home has no VM yet and this start does not know the machine's choices
+ * for a new one, because the project's name, which the machine settings file
+ * is kept under, could not be read. No VM is created and no request that can
+ * change the runtime is sent.
+ */
+export class NativeAuthoredPoolSettingsUnknownError extends Error {
+  constructor() {
+    super(
+      "The machine's settings for a new native VM could not be looked up; no VM was created."
+    );
+    this.name = "NativeAuthoredPoolSettingsUnknownError";
+  }
+}
 
 /** Upper bound of the read-only status check that decides whether to start. */
 const STATUS_TIMEOUT_MS = 5000;
@@ -156,7 +176,13 @@ export async function startNativePoolForAuthoredStart(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly projectRoot: string;
   readonly needs: NativeAuthoredPoolNeeds;
-  readonly settings: NativeAuthoredPoolSettings;
+  /**
+   * The machine's choices for a VM this start creates; undefined when they
+   * could not be looked up, and then a home without a VM refuses
+   * ({@link NativeAuthoredPoolSettingsUnknownError}). An existing VM starts
+   * as its record describes and needs none.
+   */
+  readonly settings: NativeAuthoredPoolSettings | undefined;
   /** The start's cancellation; every request observes it. */
   readonly signal: AbortSignal;
   /** The bound of the status check; at most {@link STATUS_TIMEOUT_MS}. */
@@ -190,6 +216,10 @@ export async function startNativePoolForAuthoredStart(opts: {
   const phase = isRecord(status) ? status.phase : undefined;
   const created = phase === "uninitialized";
   opts.starting?.(created);
+  const settings = opts.settings;
+  if (created && settings === undefined) {
+    throw new NativeAuthoredPoolSettingsUnknownError();
+  }
   notice(
     created
       ? NATIVE_AUTHORED_POOL_CREATE_NOTICE
@@ -215,13 +245,14 @@ export async function startNativePoolForAuthoredStart(opts: {
   await invoke({
     runtime: opts.runtime,
     cwd: opts.projectRoot,
-    args: created
-      ? nativeAuthoredPoolCreateArgs({
-          projectRoot: opts.projectRoot,
-          needs: opts.needs,
-          settings: opts.settings,
-        })
-      : ["runtime", "up", "--json"],
+    args:
+      created && settings !== undefined
+        ? nativeAuthoredPoolCreateArgs({
+            projectRoot: opts.projectRoot,
+            needs: opts.needs,
+            settings,
+          })
+        : ["runtime", "up", "--json"],
     signal: opts.signal,
     ...(opts.onLeaseWait ? { onLeaseWait: opts.onLeaseWait } : {}),
   });
@@ -241,9 +272,15 @@ const CODE = /^[a-z][a-z0-9_]{0,63}$/;
  * free disk or memory under the budget, pressure, a thermal warning or swap)
  * is reported in the same words as for a Compose-format start (HACK-3001):
  * the reasons with their numbers and what to do about them.
+ *
+ * A home without a VM whose machine settings could not be looked up says so:
+ * no VM was created (see {@link NativeAuthoredPoolSettingsUnknownError}).
  */
 export function nativeAuthoredPoolStartReport(error: unknown): string {
   const refused = "so this project was not started.";
+  if (error instanceof NativeAuthoredPoolSettingsUnknownError) {
+    return `The native runtime has no VM yet, and the machine's settings for a new one (source sharing, approved outbound hosts and the prepared base) could not be looked up because this project's name could not be read. No VM was created, ${refused} Run ${currentLauncherCommand(["config", "validate"])} in this project, then run this command again.`;
+  }
   const next = `Run ${currentLauncherCommand(["doctor"])} for the native runtime's state, then run this command again.`;
   if (
     !(

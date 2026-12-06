@@ -642,8 +642,10 @@ type Options = {
   /**
    * How this start boots the native VM when it is not running (HACK-3007):
    * the machine's choices for a VM created for it, and where its progress
-   * goes. Without `settings` a new VM gets no project share, plain internet
-   * access and no prepared base.
+   * goes. Without `settings` the start creates no VM: a home that has none
+   * refuses at stage `runtime-start`, so a VM never gets unrestricted
+   * outbound access because the machine's choices were not looked up. An
+   * existing VM is started as its record describes either way.
    */
   readonly pool?: {
     readonly settings?: NativeAuthoredPoolSettings;
@@ -728,7 +730,7 @@ async function startPoolForStart(ctx: {
         routeSource(ctx.inputs, ctx.options, ctx.hostProcesses).publishRoute ===
         true,
     },
-    settings: pool?.settings ?? { sharedSource: false, allowedHosts: [] },
+    settings: pool?.settings,
     signal: ctx.signal,
     statusTimeoutMs: ctx.remaining(),
     starting: (created) => {

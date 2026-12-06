@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -9,7 +10,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { nativeAuthoredPoolStartReport } from "../src/backends/native-authored-pool-start.ts";
+import {
+  nativeAuthoredPoolCreateArgs,
+  nativeAuthoredPoolStartReport,
+} from "../src/backends/native-authored-pool-start.ts";
 import type { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
 import type { stopNativeAuthoredProject } from "../src/backends/native-authored-project-run.ts";
 import {
@@ -26,11 +30,18 @@ import {
   NativeAuthoredReservedStartError,
   NativeAuthoredStopUnavailableError,
 } from "../src/backends/native-authored-stop-errors.ts";
+import {
+  resolveNativeHostSettings,
+  resolveNativeHttpsSelection,
+  resolveNativePoolStartSettings,
+} from "../src/backends/native-project-settings.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
+  NATIVE_AUTHORED_COMMAND_ENV_KEYS,
   nativeAuthoredCanceledRuntimeStartNote,
+  nativeAuthoredCommandEnvironment,
   nativeAuthoredCommandFailure,
   nativeAuthoredEndedAfterReadyExit,
   nativeAuthoredHttpsOwnerEndedExit,
@@ -1703,15 +1714,30 @@ onDarwinTest(
   }
 );
 
+/** Gives the fixture project a name, so its machine settings can be looked up. */
+async function named(root: string, name: string): Promise<void> {
+  await writeFile(
+    join(root, ".hack/hack.config.json"),
+    JSON.stringify({
+      schema_version: 1,
+      name,
+      services: { web: { image: `sha256:${"a".repeat(64)}` } },
+    })
+  );
+}
+
 onDarwinTest(
   "HACK-3007: a start hands over the machine's choices for a native VM it creates",
   async () => {
     const selected = await fixture();
+    await named(selected.root, "pool-fixture");
     const seen: Startup["pool"][] = [];
+    // A home of its own, with no machine record: never the contributor's.
+    const home = join(selected.root, "home");
     const run = (env: Record<string, string>) =>
       tryNativeAuthoredCommand({
         ...selected,
-        env: { ...selected.env, ...env },
+        env: { ...selected.env, HOME: home, ...env },
         serve: (startup) => {
           seen.push(startup.pool);
           return Promise.resolve(0);
@@ -1741,7 +1767,11 @@ onDarwinTest(
     let calls = 0;
     const refused = await tryNativeAuthoredCommand({
       ...selected,
-      env: { ...selected.env, HACK_NATIVE_ALLOW_HOSTS: "not a host" },
+      env: {
+        ...selected.env,
+        HOME: home,
+        HACK_NATIVE_ALLOW_HOSTS: "not a host",
+      },
       serve: () => {
         calls++;
         return Promise.resolve(0);
@@ -1751,6 +1781,155 @@ onDarwinTest(
     expect(calls).toBe(0);
   }
 );
+
+onDarwinTest(
+  "HACK-3007 review: machine settings under a custom XDG_CONFIG_HOME reach the VM a start creates",
+  async () => {
+    const selected = await fixture();
+    await named(selected.root, "xdg-fixture");
+    // The machine record lives outside $HOME/.config and outside the project.
+    const base = await realpath(
+      await mkdtemp(join(tmpdir(), "native-authored-command-xdg-"))
+    );
+    roots.push(base);
+    const home = join(base, "home");
+    const config = join(base, "config");
+    const directory = join(config, "hack", "native", "xdg-fixture");
+    await mkdir(home, { mode: 0o700 });
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await chmod(directory, 0o700);
+    const file = join(directory, "settings.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        projectRoots: [selected.root],
+        allowHosts: ["registry.example.com", "mirror.example.org"],
+      }),
+      { mode: 0o600 }
+    );
+    await chmod(file, 0o600);
+    const env = { ...selected.env, HOME: home, XDG_CONFIG_HOME: config };
+    let pool: Startup["pool"];
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env,
+        serve: (startup) => {
+          pool = startup.pool;
+          return Promise.resolve(0);
+        },
+      })
+    ).toBe(0);
+    const settings = pool?.settings;
+    // Approved hosts are kept sorted, as for a Compose-format start.
+    expect(settings).toEqual({
+      sharedSource: false,
+      allowedHosts: ["mirror.example.org", "registry.example.com"],
+    });
+    if (settings === undefined) {
+      throw new Error("the start handed over no machine settings");
+    }
+    // The VM is created with the approved hosts only, never open access.
+    const args = nativeAuthoredPoolCreateArgs({
+      projectRoot: selected.root,
+      needs: { source: false, route: false },
+      settings,
+    });
+    expect(args).toEqual([
+      "runtime",
+      "up",
+      "--profile",
+      "development",
+      "--allow-host",
+      "mirror.example.org",
+      "--allow-host",
+      "registry.example.com",
+      "--json",
+    ]);
+    expect(args).not.toContain("--internet");
+    // A Compose-format start of the same project resolves the same choices
+    // from the same record.
+    const host = await resolveNativeHostSettings({
+      env,
+      projectName: "xdg-fixture",
+      projectRoot: selected.root,
+    });
+    expect(host.machineFile).toBe(file);
+    expect(settings).toEqual({
+      sharedSource: host.sharedSource,
+      allowedHosts: host.allowedHosts,
+    });
+  }
+);
+
+onDarwinTest(
+  "HACK-3007 review: a start that cannot read the project's name hands over no settings for a new VM",
+  async () => {
+    // No project document: the name the machine record is kept under is
+    // unknown, so the start must not create a VM from the environment alone.
+    const selected = await fixture();
+    let pool: Startup["pool"];
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env: {
+          ...selected.env,
+          HACK_NATIVE_ALLOW_HOSTS: "registry.example.com",
+        },
+        serve: (startup) => {
+          pool = startup.pool;
+          return Promise.resolve(0);
+        },
+      })
+    ).toBe(0);
+    expect(pool).toBeDefined();
+    expect(pool?.settings).toBeUndefined();
+  }
+);
+
+test("HACK-3007 review: every variable the machine settings lookup reads reaches a native-format command", async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "native-authored-command-env-"))
+  );
+  roots.push(root);
+  const read = new Set<string>();
+  const env = new Proxy<Record<string, string | undefined>>(
+    { HOME: join(root, "home") },
+    {
+      get: (target, key) => {
+        if (typeof key === "string") {
+          read.add(key);
+          return target[key];
+        }
+        return;
+      },
+      has: (target, key) => {
+        if (typeof key === "string") {
+          read.add(key);
+        }
+        return key in target;
+      },
+    }
+  );
+  const lookup = { env, projectName: "env-fixture", projectRoot: root };
+  await resolveNativePoolStartSettings(lookup);
+  await resolveNativeHttpsSelection(lookup);
+  expect(read.has("XDG_CONFIG_HOME")).toBe(true);
+  const forwarded = new Set<string>(NATIVE_AUTHORED_COMMAND_ENV_KEYS);
+  expect([...read].filter((key) => !forwarded.has(key))).toEqual([]);
+  // The command keeps each of them from the environment it is given.
+  const given = Object.fromEntries(
+    NATIVE_AUTHORED_COMMAND_ENV_KEYS.map((key) => [key, `value of ${key}`])
+  );
+  const kept: Readonly<Record<string, string | undefined>> =
+    nativeAuthoredCommandEnvironment({
+      ...given,
+      HACK_RUNTIME_BACKEND: "native",
+      UNRELATED: "dropped",
+    });
+  expect(kept).toEqual({ ...given, HACK_RUNTIME_BACKEND: "native" });
+});
 
 // HACK-2972 (seen on a real VM): the shared HTTPS owner was killed under a
 // ready foreground run. `hack up` stopped the run, then reported a failed

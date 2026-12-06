@@ -209,7 +209,12 @@ five seconds) and starts the VM when that status proves it is not running:
 
 The machine's choices are the ones a Compose-format start uses: `HACK_NATIVE_SHARED_SOURCE`,
 `HACK_NATIVE_ALLOW_HOSTS`, `HACK_NATIVE_PREPARED_BASE` and
-`HACK_NATIVE_PREPARED_BASE_STORE`, else the same fields of the machine settings file.
+`HACK_NATIVE_PREPARED_BASE_STORE`, else the same fields of the same machine settings file,
+`${XDG_CONFIG_HOME:-$HOME/.config}/hack/native/<project>/settings.json`, kept under the
+project's `name`. A file that is present and cannot be used refuses the command before
+anything starts. A start that cannot read the project's name cannot look the file up, so
+it creates no VM: in a home that has none it fails at stage `runtime-start` and says that
+no VM was created, instead of creating one with unrestricted outbound access.
 `up` prints one line before the request ("The native runtime has no VM yet; creating
 and starting it for this project. The first start takes longer." or "The native
 runtime is not running; starting it for this project."). A detached owner reports the

@@ -721,12 +721,14 @@ export async function resolveNativeHttpsSelection(opts: {
  * (HACK-3007): whether this project's tree may be shared with the VM, the
  * approved outbound hosts, and the prepared-base store. Each is the
  * environment's value, else the machine settings file's, as `up` resolves them
- * for a Compose-format project. Only these fields are read; a project whose
- * name cannot be read has no machine file and uses the environment alone.
+ * for a Compose-format project, from the same file. Only these fields are
+ * read. The caller needs the project's name: the file is kept under it, and
+ * a caller that cannot read the name must not create a VM from the
+ * environment alone (the file may approve named outbound hosts only).
  */
 export async function resolveNativePoolStartSettings(opts: {
   readonly env: Environment;
-  readonly projectName: string | undefined;
+  readonly projectName: string;
   readonly projectRoot: string;
   /** Defaults to the current process user; tests inject it. */
   readonly uid?: number;
@@ -736,19 +738,14 @@ export async function resolveNativePoolStartSettings(opts: {
   readonly preparedBase?: NativePreparedBase;
 }> {
   const env = opts.env;
-  const machine =
-    opts.projectName === undefined
-      ? undefined
-      : await readMachineSettings({
-          env,
-          projectName: opts.projectName,
-          projectRoot: opts.projectRoot,
-          uid:
-            opts.uid ??
-            (typeof process.getuid === "function"
-              ? process.getuid()
-              : undefined),
-        });
+  const machine = await readMachineSettings({
+    env,
+    projectName: opts.projectName,
+    projectRoot: opts.projectRoot,
+    uid:
+      opts.uid ??
+      (typeof process.getuid === "function" ? process.getuid() : undefined),
+  });
   if (machine && !(isRecord(machine.value) && machine.value.version === 1)) {
     throw machineRefused("require version 1");
   }

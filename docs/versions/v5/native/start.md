@@ -56,6 +56,11 @@ download, use [setup and recovery details](setup.md).
 `hack upgrade check` reviews a project's native configuration, but not runtime
 setup or runtime admission, so a clean result there is not permission to start. Run setup above and the full preflight below.
 
+A first start also needs 58 GiB of free disk and 10 GiB of available memory
+([what the native engine needs](../install.md#what-the-native-engine-needs)).
+`hack doctor` reports whether the Mac has that room now, as
+`native start capacity`.
+
 ```sh
 hack doctor --native-preflight --path /absolute/project
 ```
@@ -109,6 +114,19 @@ each service's `name` and `exitCode`, and `error.detail.nativeCode` keeps the
 runtime's own code. A foreground `up` also prints each failed service's last
 output lines with managed values redacted. A detached `up` never carries service
 output, so run `hack up` without `-d` in a terminal to see them.
+
+If the Mac is short of free disk or memory, `up` is refused before the VM
+starts and says why with the numbers, for example "Free disk is 55.7 GiB; the
+first native start needs 58 GiB free". Nothing was started, so there is nothing
+to stop or recover: free the space or memory and run the command again.
+`hack doctor` shows the same numbers under `native start capacity`, and
+[What the native engine needs](../install.md#what-the-native-engine-needs)
+lists the requirements. With `--json`, `error.detail.nativeCode` is
+`admission_rejected` and `error.detail.admission.reasons` lists each reason:
+its `kind` (`disk`, `memory`, `memory_pressure`, `thermal`, `swap`, `load` or
+`host`) and, for disk and memory, the byte counts (`freeBytes` or
+`availableBytes`, `requiredBytes`, and for a first start
+`existingPoolRequiredBytes`).
 
 For a native project backed by a Compose file, use `hack up redis` or pass
 several service names to start that selection and its `depends_on` dependencies.

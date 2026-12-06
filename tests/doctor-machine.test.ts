@@ -42,7 +42,7 @@ if (nativeHome && command === JSON.stringify(["runtime", "setup", "inspect", "--
   console.log(${JSON.stringify(JSON.stringify(nativeSetupInspection("not_set_up")))});
   process.exit(0);
 }
-const readOnlyStatus = nativeHome && command === JSON.stringify(["runtime", "status", "--json"]);
+const readOnlyStatus = nativeHome && (command === JSON.stringify(["runtime", "status", "--json"]) || command === JSON.stringify(["runtime", "probe", "--profile", "development", "--json"]));
 if (!(allowed || readOnlyService || readOnlyStatus)) await Bun.write(${JSON.stringify(forbidden)}, "unexpected-effect");
 process.exit(1);\n`
     );
@@ -205,6 +205,26 @@ for (const native of [false, true]) {
           scope: "machine",
           nativePool: { state: "unknown" },
         });
+        // HACK-3001: the start-capacity check asks the runtime's host probe,
+        // which reads counters only; the failed stub leaves it unknown too.
+        expect(
+          checks.find((check) => check.id === "native start capacity")
+        ).toMatchObject({
+          status: "warn",
+          scope: "machine",
+          nativeStartCapacity: { state: "unknown", reasons: [] },
+        });
+        const nativeCalls = (await Bun.file(f.calls).text())
+          .split("\n")
+          .filter((line) => line.startsWith("native-runtime "));
+        expect(
+          nativeCalls.some((line) =>
+            line.endsWith(" runtime probe --profile development --json")
+          )
+        ).toBe(true);
+        expect(nativeCalls.some((line) => line.includes(" runtime up"))).toBe(
+          false
+        );
       }
       if (!native) {
         expect(

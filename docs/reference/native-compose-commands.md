@@ -95,6 +95,18 @@ This path does not start or repair global services, change DNS, install trust, o
 open a browser. Arbitrary external Docker writers are outside the cooperative
 claim boundary; fresh inventory checks detect observed collisions.
 
+Each inventory check makes two passes. A pass lists every container on the engine
+and inspects the site labels of all of them. Containers of other projects may be
+created between the passes without effect. One that is removed between a list and
+its inspect makes Docker fail the whole inspect; the pass then lists again and
+inspects that new list, up to eight inspects for one pass (HACK-3029). A pass is
+complete only after one whole inspect of one list, so a foreign container that
+claims a selected hostname and stays present is still read and refused. A failed
+inspect while every listed container is still present refuses at once, and so does
+an engine that loses a listed container during all eight inspects.
+
+![The two-pass route inventory](../diagrams/native-route-inventory-read.svg)
+
 The global template uses the official `2.10.0-alpine` Caddy proxy variant, which
 includes curl for bounded, read-only checks of its live localhost admin API. The
 admin port is not published. An existing distroless proxy refuses this prerequisite

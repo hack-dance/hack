@@ -20,9 +20,11 @@ import {
   defaultProjectSlugFromPath,
   findProjectContextAtRoot,
   readProjectConfig,
+  readProjectConfigFiles,
 } from "./project.ts";
 import {
   assertLegacyProjectDirectory,
+  assertNativeFormatProjectDirectory,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import {
@@ -457,6 +459,13 @@ async function readProjectsRegistryForMutation(): Promise<ProjectsRegistry> {
 
 type RegistrationUpsertOptions = {
   readonly project: ProjectContext;
+  /**
+   * Format of the project being registered. The default, `legacy`, refuses a
+   * native-format directory as before. `native` registers a project whose
+   * `.hack/hack.config.json` is in the native format and refuses any other
+   * shape; only `hack init --native` passes it, for the file it just wrote.
+   */
+  readonly inputFamily?: RegistrationInputFamily;
   readonly nowIso?: string;
   /** Optional maintenance may abandon a busy lock without waiting or reclaiming it. */
   readonly waitForLock?: boolean;
@@ -477,11 +486,31 @@ export async function upsertProjectRegistration(
   return await upsertObservedRegistration({ options: opts });
 }
 
+type RegistrationInputFamily = "legacy" | "native";
+
+/** The project-format guard a registration write runs before and under the lock. */
+async function assertRegistrationInputFamily(opts: {
+  readonly projectDir: string;
+  readonly inputFamily: RegistrationInputFamily;
+}): Promise<void> {
+  if (opts.inputFamily === "native") {
+    await assertNativeFormatProjectDirectory({ projectDir: opts.projectDir });
+    return;
+  }
+  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+}
+
 async function readRegistrationObservation(
-  project: ProjectContext
+  project: ProjectContext,
+  inputFamily: RegistrationInputFamily = "legacy"
 ): Promise<RegistrationObservation> {
   const [cfg, repoRoot, projectDir] = await Promise.all([
-    readProjectConfig(project),
+    // `name` and `dev_host` are the same keys in both formats. The legacy
+    // reader refuses a native-format directory, so the native family reads
+    // the file without that check, after its own guard admitted it.
+    inputFamily === "native"
+      ? readProjectConfigFiles(project.projectDir)
+      : readProjectConfig(project),
     tryRealpath(project.projectRoot),
     tryRealpath(project.projectDir),
   ]);
@@ -499,7 +528,11 @@ async function upsertObservedRegistration(input: {
   readonly observation?: RegistrationObservation;
 }): Promise<RegisterOutcome> {
   const opts = input.options;
-  await assertLegacyProjectDirectory({ projectDir: opts.project.projectDir });
+  const inputFamily = opts.inputFamily ?? "legacy";
+  await assertRegistrationInputFamily({
+    projectDir: opts.project.projectDir,
+    inputFamily,
+  });
   const nowIso = opts.nowIso ?? new Date().toISOString();
   const registryPath = getRegistryPath();
   const registryDir = dirname(registryPath);
@@ -516,15 +549,17 @@ async function upsertObservedRegistration(input: {
   // A touch can reuse only its own observation. Public upserts always observe
   // independently after admission; registry mutation still rereads under lock.
   const observation =
-    input.observation ?? (await readRegistrationObservation(opts.project));
+    input.observation ??
+    (await readRegistrationObservation(opts.project, inputFamily));
   const { repoIdentity, gitBranch } = await resolveGitRegistrationMetadata({
     repoRoot: observation.repoRoot,
   });
 
   return await withRegistryLock(
     async () => {
-      await assertLegacyProjectDirectory({
+      await assertRegistrationInputFamily({
         projectDir: opts.project.projectDir,
+        inputFamily,
       });
       const current = await readProjectsRegistryForMutation();
       const update = await upsertInMemory({
@@ -543,6 +578,7 @@ async function upsertObservedRegistration(input: {
         registryPath,
         signal: opts.signal,
         projectDir: opts.project.projectDir,
+        inputFamily,
       });
     },
     { waitForLock: opts.waitForLock, signal: opts.signal }
@@ -555,13 +591,18 @@ async function commitRegistrationUpdate(opts: {
   readonly registryPath: string;
   readonly signal?: AbortSignal;
   readonly projectDir: string;
+  /** Omitted means `legacy`. */
+  readonly inputFamily?: RegistrationInputFamily;
 }): Promise<RegisterOutcome> {
   const { project, status } = opts.update;
   if (status.status === "conflict") {
     return status;
   }
   if (status.status !== "noop" || status.changed) {
-    await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+    await assertRegistrationInputFamily({
+      projectDir: opts.projectDir,
+      inputFamily: opts.inputFamily ?? "legacy",
+    });
     await writeRegistryAtomic(
       opts.registryPath,
       { ...opts.registry, projects: status.projects },

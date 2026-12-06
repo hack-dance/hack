@@ -1,0 +1,37 @@
+---
+title: RouteInventory · two passes
+---
+stateDiagram-v2
+  direction TB
+  classDef live stroke-width:1.6px
+  [*] --> list
+  list --> inspect : List
+  inspect --> list : Inspect [pass 1 clean]
+  inspect --> accepted : Inspect [pass 2 clean]
+  inspect --> collision : Inspect [collision]
+  inspect --> relist : Inspect [one gone]
+  relist --> inspect : Relist [more left]
+  relist --> refused : Relist [none left]
+  accepted --> [*]
+  collision --> [*]
+  refused --> [*]
+  note right of list
+    Other containers appear or
+    vanish at any step. A pass
+    is one whole inspect of
+    one list.
+  end note
+  note left of accepted
+    INV Safe: no foreign
+    container that claims a
+    hostname since the first
+    list was passed over.
+  end note
+  note right of refused
+    Limit: 8 inspects a pass
+    in the code, 3 in the
+    model.
+  end note
+  class list,inspect,relist live
+  class accepted ok
+  class collision,refused fail

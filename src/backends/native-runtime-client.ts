@@ -239,6 +239,10 @@ export function nativeIdlePoolNote(): string {
   return `The native VM pool may still be running. Run ${currentLauncherCommand(["doctor"])} for its state and the idle pool stop command.`;
 }
 
+/** The runtime's sentence for a pool that was created with no bridge sockets. */
+const NATIVE_POOL_WITHOUT_BRIDGES =
+  "The pool has no application bridge capacity.";
+
 /** The source check distinguishes occupied slots from a pool too small even when idle. */
 export function nativeBridgeCapacityGuidance(failure: {
   readonly code: string;
@@ -249,11 +253,17 @@ export function nativeBridgeCapacityGuidance(failure: {
   if (code === "bridge_capacity_exhausted") {
     return `Run ${currentLauncherCommand(["down"])} in a project using the bridge sockets, then retry this command. Its data is retained.`;
   }
+  // HACK-3012: a pool created with no bridge sockets at all refuses a route or
+  // a published port with its own code; the remedy is the same new home.
+  const none =
+    code === "bridge_unavailable" &&
+    failure.message?.startsWith(NATIVE_POOL_WITHOUT_BRIDGES) === true;
   if (
-    code === "bridge_conflict" &&
-    failure.message?.startsWith(
-      "Existing pool has insufficient bridge capacity."
-    )
+    none ||
+    (code === "bridge_conflict" &&
+      failure.message?.startsWith(
+        "Existing pool has insufficient bridge capacity."
+      ))
   ) {
     const current = currentCandidateLauncher();
     const launcher =
@@ -265,7 +275,10 @@ export function nativeBridgeCapacityGuidance(failure: {
       args: ["native", "setup"],
     });
     const up = homeRelativeLauncherCommand({ launcher, args: ["up", "-d"] });
-    return `Stopping a project cannot increase total capacity. To start with fresh volumes, open a new shell in this project and run export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")", then ${setup} and ${up}. Keep the original home for its data.`;
+    const why = none
+      ? "The native VM of this home was created without capacity for routes and published ports, and an existing VM is not given more."
+      : "Stopping a project cannot increase total capacity.";
+    return `${why} To start with fresh volumes, open a new shell in this project and run export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")", then ${setup} and ${up}. Keep the original home for its data.`;
   }
   return undefined;
 }

@@ -2629,6 +2629,30 @@ and `reachable` reaches a completed start.
 source mapping, the controls, the regressions and what is not modelled. Nothing
 here ran on a real VM or against a real registry.
 
+## The failure report of a detached native-format start
+
+`native-owner-report/OwnerReport.tla` (HACK-3012) bounds what the launcher of
+a detached native-format `hack up` prints for a start that does not become
+ready. The background owner runs the start and sends one message. A start that
+fails, before or after the VM is up, sends its closed error for every outcome,
+and the launcher prints it as the foreground does. Only an owner that sent
+nothing is reported as "not confirmed", and that text makes no claim about
+what was kept.
+
+![Owner report state chart](../../../docs/diagrams/native-owner-report.png)
+[SVG](../../../docs/diagrams/native-owner-report.svg) ·
+[Source](../../../docs/diagrams/native-owner-report.mmd)
+
+The positive configuration explores 32 states and checks `TypeOK`,
+`FailureIsReported`, `UnconfirmedMeansSilent`, `ClaimsOnlyWhatWasKept` and
+`ReadyMeansReady`. `negative.cfg` restores the earlier gate (only a start that
+reserved nothing is sent) and must violate `FailureIsReported`. `claims-kept`
+and `no-drain` each remove one guard; `reachable` and `silent` reach a printed
+cause and an unconfirmed start.
+[native-owner-report/COVERAGE.md](native-owner-report/COVERAGE.md) has the
+source mapping, the controls, the regressions and what is not modelled. Nothing
+here ran on a real VM.
+
 ## A routed native-format run with lifecycle hooks
 
 `native-route-hooks/RouteHooks.tla` (HACK-2947) bounds one native-format run

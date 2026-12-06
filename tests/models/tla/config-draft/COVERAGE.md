@@ -22,6 +22,16 @@ version numbers: `disk` is the file, `base` the version the user loaded,
 | `noop-writes` | an unchanged draft still writes | `NoopWritesNothing` at the first `Save` |
 | `quit-before-clean` | Save all quits after its save whatever the outcome | `QuitKeepsEdits` at `FinishSaveAll` after an outside write refused the save |
 
+Every negative control runs with one TLC worker (`negativeWorkers: 1` and
+`workers: 1` in `scripts/lib/tla-runtime-models.ts`); the positive check keeps the
+runner's two. Each control's invariant is broken by more than one trace, and the
+runner accepts one final state per control. With two workers the order of the
+search depends on the host's load: in 320 runs of `negative` on a loaded build host,
+63 reported another blind save first (after an outside delete 48 times, after an
+edit and then an outside write 3 times, and one step later, after two outside
+writes, 12 times). One worker searches breadth-first in a fixed order and reports
+the save after an outside write and an edit every time (HACK-2999).
+
 | Model action | Source |
 | --- | --- |
 | `Edit` | `Buffer::edit`, `Buffer::remove`, `Buffer::set_text` |

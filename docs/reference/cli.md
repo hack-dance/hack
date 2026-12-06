@@ -367,6 +367,7 @@ hack up [services...] [options]
 | `--refresh-images` | Native backend: refresh the project's mutable image tags from the registry. |
 | `--offline` | Native backend: use recorded image resolutions and local archives without contacting a registry. |
 | `--wait` | Native: return once every service is ready and every route answers (default: once every container has started). Compose: passed to docker compose up --wait (needs -d) |
+| `--host-ca-bundle <auto|off|path>` | Compose backend: mount the host's CA bundle into every service and point the CA variables at it for this start (auto: SSL_CERT_FILE, else NODE_EXTRA_CA_CERTS); overrides containers.host_ca_bundle |
 | `--timings` | Native backend: print the startup timeline to stderr |
 | `--timings-file <file>` | Native backend: write startup timing records to a new JSONL file |
 | `--always` | Mark this project for machine-local autostart and start it |

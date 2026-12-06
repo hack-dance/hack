@@ -108,7 +108,11 @@ import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
 import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
-import { nativeStartRefusalDetail } from "./native-authored-start-admission.ts";
+import {
+  nativeAuthoredOpenHostname,
+  nativeAuthoredRoute,
+  nativeStartRefusalDetail,
+} from "./native-authored-start-admission.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
   nativeStartTimeoutEnvWins,
@@ -138,6 +142,7 @@ import {
   createNativeEnvFingerprintSession,
   type NativeEnvFingerprintSession,
 } from "./native-env-fingerprint-state.ts";
+import { validateNativeProject } from "./native-project-validation.ts";
 import {
   NATIVE_AUTHORED_ATTEMPT_LIMIT,
   NativeAuthoredAttemptLimitError,
@@ -967,6 +972,8 @@ type Seams = {
   readonly observe?: typeof nativeAuthoredProjectPs;
   /** The machine's native HTTPS selection as `ps` reads it (HACK-3013). */
   readonly httpsSelection?: typeof authoredHttpsSelection;
+  /** The host `hack open` gives, as `ps` reads it (HACK-3048). */
+  readonly openHostname?: typeof authoredOpenHostname;
   /** Read-only lost-frontend probe of `ps` (HACK-2780). */
   readonly frontendLost?: typeof nativeAuthoredFrontendLost;
   readonly logs?: typeof nativeAuthoredProjectLogs;
@@ -998,23 +1005,46 @@ type LifecycleInput = RunnerInput & {
 };
 
 /**
- * The HTTPS port `ps` writes a published route with (HACK-3013): the machine's
- * selection, read as a start reads it. A selection that cannot be read gives
- * no port, so `ps` still reports the services and shows no address.
+ * What `ps` writes a published route with.
+ *
+ * `httpsPort` (HACK-3013) is the machine's selection, read as a start reads
+ * it. A selection that cannot be read gives no port, so `ps` still reports
+ * the services and shows no address.
+ *
+ * `preferredHostname` (HACK-3048) is the host `hack open` gives. A route has
+ * more than one host only when the project asks for an OAuth alias, so only
+ * such a project pays the configuration read; any other project, and one
+ * whose configuration cannot be read, shows the route's first host.
  */
-async function statusHttpsPort(
-  input: LifecycleInput
-): Promise<number | undefined> {
+async function statusAddressing(input: LifecycleInput): Promise<{
+  readonly httpsPort: number | undefined;
+  readonly preferredHostname?: string;
+}> {
+  const document = await authoredDocument(input);
+  let httpsPort: number | undefined;
   try {
-    return (
+    httpsPort = (
       await (input.seams.httpsSelection ?? authoredHttpsSelection)(
         input,
-        await authoredProjectName(input)
+        documentName(document)
       )
     )?.httpsPort;
   } catch {
-    return;
+    return { httpsPort: undefined };
   }
+  if (
+    httpsPort === undefined ||
+    !(isRecord(document?.oauth) && document.oauth.enabled === true)
+  ) {
+    return { httpsPort };
+  }
+  const preferredHostname = await (
+    input.seams.openHostname ?? authoredOpenHostname
+  )(input).catch(() => undefined);
+  return {
+    httpsPort,
+    ...(preferredHostname === undefined ? {} : { preferredHostname }),
+  };
 }
 
 async function runStatus(input: LifecycleInput): Promise<number> {
@@ -1022,7 +1052,7 @@ async function runStatus(input: LifecycleInput): Promise<number> {
     runtime: input.runtime,
     scope: input.scope,
     signal: input.signal,
-    httpsPort: await statusHttpsPort(input),
+    ...(await statusAddressing(input)),
   });
   if (input.signal.aborted) {
     return 130;
@@ -1404,10 +1434,16 @@ export function nativeAuthoredUpReadyData(opts: {
   readonly route?: NativeAuthoredRoute;
   /** The HTTPS port native routes are served on, when the machine has one. */
   readonly httpsPort?: number | null;
+  /**
+   * The host `hack open` gives (HACK-3048). The closing line shows it when
+   * the run serves it, and the route's first host otherwise.
+   */
+  readonly preferredHostname?: string;
 }) {
   const address = nativeAuthoredRouteAddress({
     route: opts.route,
     httpsPort: opts.httpsPort,
+    preferred: opts.preferredHostname,
   });
   return {
     project: opts.projectName,
@@ -1449,10 +1485,10 @@ async function authoredHttpsSelection(
   });
 }
 
-/** The project's name as its configuration states it, or undefined when unreadable. */
-function authoredProjectName(
+/** The project's configuration document as written, or undefined when unreadable. */
+function authoredDocument(
   input: LifecycleInput
-): Promise<string | undefined> {
+): Promise<Record<string, unknown> | undefined> {
   return (async () => {
     const selected = await inspectProjectInputsAtRoot({
       projectRoot: input.scope.projectRoot,
@@ -1465,10 +1501,48 @@ function authoredProjectName(
         await readNativeConfigInput({ path: selected.nativeFile })
       )
     );
-    return isRecord(document) && typeof document.name === "string"
-      ? document.name
-      : undefined;
+    return isRecord(document) ? document : undefined;
   })().catch(() => undefined);
+}
+
+function documentName(
+  document: Record<string, unknown> | undefined
+): string | undefined {
+  return typeof document?.name === "string" ? document.name : undefined;
+}
+
+/** The project's name as its configuration states it, or undefined when unreadable. */
+async function authoredProjectName(
+  input: LifecycleInput
+): Promise<string | undefined> {
+  return documentName(await authoredDocument(input));
+}
+
+/**
+ * The host `hack open` gives for this project's served route (HACK-3048),
+ * resolved through the compiler as `hack open` and a start resolve it.
+ * Undefined when the project has no served route. Reads the configuration
+ * only: no runtime request, and nothing is written.
+ */
+async function authoredOpenHostname(
+  input: LifecycleInput
+): Promise<string | undefined> {
+  const result = await validateNativeProject({
+    startDir: input.scope.projectRoot,
+    ...(input.scope.branch === null
+      ? {}
+      : { compilerBranch: input.scope.branch }),
+  });
+  if (!result.ok) {
+    return;
+  }
+  const route = nativeAuthoredRoute({
+    plan: result.plan,
+    resolution: result.routing_resolution,
+  });
+  return route === undefined
+    ? undefined
+    : nativeAuthoredOpenHostname(route, "auto");
 }
 
 /**
@@ -1597,6 +1671,7 @@ function startupSelection(
           readiness: receipt.readiness,
           route: nativeAuthoredReceiptRoute(receipt),
           httpsPort: https?.httpsPort,
+          preferredHostname: identity.openHostname,
         })
       );
       logger.info({ message: "Project is ready. Press Ctrl-C to stop." });

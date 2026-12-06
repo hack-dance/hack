@@ -258,6 +258,18 @@ and keeps interrupted writes as evidence. After a retaining `down`, `ps` shows
 `stopped-data-retained`. A later `up` selects services from the current Compose
 review and reattaches the named data that those services still use.
 
+Which routes start on each engine: on Compose, every route shape the
+configuration allows. On the native engine, a native-format project starts with
+one HTTP route on the project hostname, to a plain-HTTP port of one of its
+services, and with `oauth.enabled` also on the OAuth alias host the
+configuration derives (for example `https://<project>.hack.gy` beside
+`https://<project>.hack.local`). Both hosts share one bridge slot and one
+HTTPS lease, and `hack down` retires both. Not
+served on the native engine yet: more than one route, another hostname, an
+HTTPS service port, an authored alias (`routes.aliases`, `routes.oauth_alias`),
+an `open` preference and a branch instance (`hack up --branch`). `hack config
+validate` names each of these under `native_start`, with one reason per cause.
+
 A native-format project can have lifecycle hooks and its one route together.
 `up.before` runs first, and a failed `up.before` publishes nothing. `up.after`
 runs once the address answers. On a stop, `down.before` runs, the run is
@@ -286,21 +298,25 @@ If no such answer comes, `hack up` stops the project and fails with "The route
 https://<host> did not answer within <N> s", the service's port and what the
 last request showed; `hack up -d` and `--json` report the same once the cleanup
 is confirmed. [Troubleshooting](../troubleshooting.md) lists the three cases
-and what to change.
+and what to change. A route with an OAuth alias is ready only once both hosts
+answered, and the message names the host that did not.
 
 Once it is ready, `hack up -d` ends with the project's address, for example
 "https://app.hack.local:8443  up in 3.2s · native", and `hack ps` shows the
 same address in the row of the routed service (`ps --json`: `address` on that
 item). The port is the machine's native HTTPS port and is left out when it is
 443. A project without a route, or a machine without native HTTPS, shows "no
-address".
+address". With `oauth.enabled` both show the OAuth alias host, the address
+`hack open` gives.
 
 `hack open` opens the same address, and `hack open --json` prints it as `url`.
 It reads the address from the project configuration and the machine's native
 HTTPS port, so it gives the same answer before the first `hack up`, while the
 project runs and after `hack down`; it starts nothing and does not check that
 the address answers. `hack open web` (the name of the route) gives the same
-address. A project without a route has no address: `hack open` says "This
+address. With `oauth.enabled`, `hack open` and `--prefer alias` give the OAuth
+alias host and `--prefer dev` gives the project host; without it, `--prefer
+alias` is refused because the project has no alias address. A project without a route has no address: `hack open` says "This
 project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.

@@ -882,6 +882,12 @@ fn pinned_tag_and_repository_digest_references_run_the_callers_content_ids() {
         review["provenance"]["input"]["image_pins_hash"],
         json!(format!("{:x}", crate::Hex(hash.finalize())))
     );
+    // A fixed vector: a frontend that computes the hash from the same pins
+    // checks this literal too, so the two cannot drift apart silently.
+    assert_eq!(
+        review["provenance"]["input"]["image_pins_hash"],
+        json!("fcb7fa9ee94d5d534c4d9ddda311b1f693594f0c42197c49a5ffef58196a2c39")
+    );
     // The fresh preparation runs the same content IDs under the same review.
     let prepared = selected
         .prepare(&fixture.candidate, &native::ManagedValues::new())

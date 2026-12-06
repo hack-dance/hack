@@ -451,7 +451,11 @@ budget or otherwise unclassified refusal that finds its carrier's storage budget
 exhausted, and not cancelled, reports `storage-budget`, which names
 `HACK_NATIVE_STORAGE_TIMEOUT_MS`; an image or start phase
 that spends its whole-phase storage cap reports the same reason at
-`guard-storage`. Unknown errors
+`guard-storage`. A storage holder read that other containers or volumes on the
+engine interrupted on every one of its bounded attempts reports
+`engine-inventory-changed`, also past the deadline; see
+[the holder read](native-compose-storage-xattr-carrier.md#holder-read-on-a-busy-engine).
+Unknown errors
 remain `unclassified`. Diagnostics contain no paths, resource names, helper replies,
 error messages or causes. They add no observation, retry, repair or cleanup and
 do not change pending-state, deadline or effect admission rules. A stage names

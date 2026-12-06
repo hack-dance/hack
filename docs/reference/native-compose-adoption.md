@@ -1221,6 +1221,48 @@ build adopts the project and this one runs and rolls it back. Not covered: a
 second Hack process, a process killed between steps (beyond the existing
 recovery tests), and a real engine slower than the measured delay.
 
+### The route claim store's read cost (HACK-2988)
+
+Each read of an adopted routed generation opens the route claim store once
+and checks its claims there. Before this change, opening the store ran mkdir
+and two syncs on each of its eight directories, and each file it read had a
+check of every folder from the filesystem root down before and after it. The
+store now opens an existing tree without a write, and a file read checks the
+file's own directory. See
+[Directory checks and the read path](native-compose-route-claims.md#directory-checks-and-the-read-path).
+No engine read, proof, receipt or version changed.
+
+The `config-adopt-routed` Docker scenario on one private Linux engine, two
+runs each. The number of Docker calls is the same before and after.
+
+| Command | Calls | Time before | Time after | Between Docker calls before | After |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `hack config adopt --stop` | 1,017 | 50 s, 50 s | 42 s, 43 s | 18.9 s, 19.1 s | 11.3 s, 11.4 s |
+| `hack up --detach` | 423 | 25 s, 26 s | 19 s, 19 s | 11.0 s, 11.4 s | 4.9 s, 4.9 s |
+| `hack down` | 415 | 25 s, 24 s | 18 s, 18 s | 11.5 s, 10.9 s | 4.9 s, 4.9 s |
+| `hack config adopt --rollback` | 567 | 27 s, 26 s | 23 s, 22 s | 9.6 s, 9.2 s | 6.1 s, 5.8 s |
+
+Time inside Docker reads is unchanged (30, 13, 12 and 17 seconds), and the
+engine's own start or stop stays under a second.
+
+The time between Docker calls in `hack up` has two parts:
+
+| Part | Before | After |
+| --- | ---: | ---: |
+| 26 pauses, one where each read opens the claim store | 9.6 s to 10.0 s, 0.36 s to 0.39 s each (median) | 3.5 s, 0.14 s each |
+| About 3.5 ms after each of the other 396 calls | 1.4 s | 1.4 s |
+
+The second part includes the start of the measuring wrapper around each
+Docker call and does not come from the store.
+
+A system call trace of the adopted `hack up` after the change shows 26 opens
+of the claim store and 35 syncs in it, all on its write path. Before, each
+open alone made 16. Inside the 26 pauses the claim store is still the largest
+single part, about four tenths of the traced time: it is opened once per
+read, and each open checks every held directory again. The checks of the
+project folder, the folders above it, its `.git` marker and the adoption
+generation folder are a little under half. Neither is changed here.
+
 ## Retained directory binds
 
 Version 12 is a distinct retained source-directory owner. It accepts literal

@@ -1280,6 +1280,83 @@ read, and each open checks every held directory again. The checks of the
 project folder, the folders above it, its `.git` marker and the adoption
 generation folder are a little under half. Neither is changed here.
 
+### Local checks in a read (HACK-2992)
+
+Between its Docker calls, a read of an adopted routed generation checks the
+project's folders, the saved generation, the receipt and the route claims.
+Two of those checks ran twice in a row. Each now runs once:
+
+- The read scanned the route claim journals twice: once to reopen the saved
+  attempt, and again to check that its claims are still held. The held check
+  reads every journal the reopen reads, so it now returns the attempt, and
+  the read compares the attempt's generation and hostnames from that one
+  scan. The read's receipt check comes directly before the scan. A read made
+  while a rollback releases the claims no longer holds them: it reopens the
+  attempt, as before.
+- Each check of the project's folders named a `.git` directory twice: in the
+  batch of all held folders, and again in the checkout's own check directly
+  after it. The batch alone names it now. A linked worktree is unchanged: its
+  checkout check reads the Git pointer files and rechecks its folders after
+  them.
+
+No engine read, proof, receipt or version changed, and every check that came
+directly before an effect still does. The route claim store keeps its own
+checks: only the number of scans a read asks for changed.
+
+One `hack up` on the synthetic engine of the unit tests made 32,895 file
+system calls between its 497 Docker reads before this change and makes 25,393
+after it.
+
+The `config-adopt-routed` Docker scenario on one private Linux engine, two
+runs each. The number of Docker calls and the time inside them are the same
+before and after; the time inside them differs by one to two seconds between
+runs, so the whole-command time does not show the change.
+
+| Command | Calls | Time before | Time after | Between Docker calls before | After |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `hack config adopt --stop` | 962 | 45 s, 42 s | 41 s, 42 s | 11.9 s, 10.8 s | 10.1 s, 10.1 s |
+| `hack up --detach` | 423 | 20 s, 19 s | 21 s, 19 s | 5.2 s, 5.0 s | 4.8 s, 4.5 s |
+| `hack down` | 415 | 19 s, 18 s | 19 s, 18 s | 5.2 s, 5.2 s | 4.5 s, 4.4 s |
+| `hack config adopt --rollback` | 567 | 25 s, 24 s | 24 s, 24 s | 6.6 s, 6.2 s | 5.9 s, 5.8 s |
+
+In `hack up` the pauses where a read does its local checks fall from 3.6 and
+3.7 seconds to 2.8 and 3.0. The measuring wrapper around each Docker call
+adds about 2 ms per call to these figures, 0.85 seconds for `hack up`.
+
+The aim of under 3 seconds between Docker calls for `hack up` is not met.
+What remains in a read:
+
+- The saved projection is read before and after the Docker inspection, and
+  each of those reads checks the project's folders around every managed env
+  file it opens: about a third of the file system calls. Up to half of these
+  checks follow another one with only parsing between. The env reader they
+  pass through is shared with the native path and does not tell its caller
+  so; joining them needs a change to that reader.
+- The route claim store is opened once per read and checks every held
+  directory at each scan boundary: about four tenths. Two of its six full
+  checks per read directly follow another one; the store's own test pins
+  that count, and this change leaves the store's checks alone.
+- The store that owns the adoption rechecks its folders before each receipt
+  and generation read.
+
+`native-compose-adoption-routing-local-checks.test.ts` holds the change on
+the synthetic engine:
+
+- every read of `hack up` opens the claim store once and makes one call on
+  it, the held check; every read of a rollback makes one call;
+- a claim file moved away where a read's first scan used to run is refused
+  by the scan that remains, with no claim acquired, no engine call and the
+  receipt unchanged, and the same command runs once the file is back;
+- a different folder under the `.git` name for the length of one check is
+  refused by the one look at it, before any engine call, and the same command
+  runs afterwards; over that run `.git` is named as often as the adoption's
+  generations folder, which only that check names.
+
+Not modelled in TLA+: the
+[adoption-routing-reads](../../tests/models/tla/adoption-routing-reads/COVERAGE.md)
+model takes the local part of a read (files, receipt, claims) as one step.
+The order inside that step is below it, and no lifecycle transition changed.
+
 ## Retained directory binds
 
 Version 12 is a distinct retained source-directory owner. It accepts literal

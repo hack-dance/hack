@@ -280,6 +280,7 @@
     "tests/native-compose-adoption-routing-execution.test.ts": 0.2,
     "tests/native-compose-adoption-routing-fixture.test.ts": 1,
     "tests/native-compose-adoption-routing-generation.test.ts": 277,
+    "tests/native-compose-adoption-routing-local-checks.test.ts": 35,
     "tests/native-compose-adoption-routing-reads.test.ts": 140,
     "tests/native-compose-adoption-routing-receipt.test.ts": 0.4,
     "tests/native-compose-adoption-routing-resolution.test.ts": 0,

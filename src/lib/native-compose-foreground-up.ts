@@ -10,7 +10,10 @@
  *   `hack up --detach`. No stop runs; the start reports its own outcome.
  * - following: the signal ends the log follower (it is forwarded to the
  *   follower, and the follower's cancellation is raised for a signal that
- *   arrives before the follower runs). The project is then stopped.
+ *   arrives before the follower runs). The project is then stopped. In an
+ *   interactive terminal the follower is the terminal's foreground process
+ *   group, so Ctrl-C reaches the follower and never this process. The
+ *   follower reports that cancellation, and it counts as the signal.
  * - stopping: a further signal cancels the stop, exactly as it cancels
  *   `hack down`.
  *
@@ -29,8 +32,15 @@ export type NativeComposeForegroundUpSteps = {
   readonly start: (signal: AbortSignal) => Promise<number>;
   /** Print the started summary. */
   readonly started: (durationMs: number) => Promise<void>;
-  /** Follow logs until they end. The cancellation ends them after a signal. */
-  readonly follow: (signal: AbortSignal) => Promise<number>;
+  /**
+   * Follow logs until they end. The cancellation ends them after a signal.
+   * `cancelled` is called when a signal ended the follower itself, which is
+   * the only notice of a terminal Ctrl-C (see "following" above).
+   */
+  readonly follow: (
+    signal: AbortSignal,
+    cancelled: (exit: ForegroundSignalExit) => void
+  ) => Promise<number>;
   /** Stop the project as `hack down` does; it prints its own stopped line. */
   readonly stop: (signal: AbortSignal) => Promise<number>;
   /** Subscribe to SIGINT and SIGTERM; the result unsubscribes. */
@@ -74,7 +84,9 @@ export async function runNativeComposeForegroundUp(
     let followCode = 0;
     if (interrupted() === undefined) {
       try {
-        followCode = await steps.follow(followCancel.signal);
+        followCode = await steps.follow(followCancel.signal, (exit) => {
+          signalExit ??= exit;
+        });
       } catch (error: unknown) {
         // A follower the signal cut short may fail; the stop still runs.
         if (interrupted() === undefined) {

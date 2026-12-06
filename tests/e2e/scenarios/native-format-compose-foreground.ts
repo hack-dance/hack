@@ -1,5 +1,5 @@
 import { mkdir, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { Project } from "../../../packages/config-compiler/generated/native-config.ts";
 import { isRecord } from "../../../src/lib/guards.ts";
 import { openNativeComposeGenerationStore } from "../../../src/lib/native-compose-generation.ts";
@@ -25,11 +25,18 @@ const ENV = {
   HACK_DAEMON_DISABLE_DOCKER_EVENTS: "1",
 } as const;
 
+const TERMINAL_FIXTURE = resolve(
+  import.meta.dir,
+  "../../fixtures/terminal-interrupt-pty.py"
+);
+
 /**
  * Plain `hack up` for a native-format project on the Compose backend: it
- * starts the project, prints the started line, follows logs, and one terminal
+ * starts the project, prints the started line, follows logs, and one
  * interrupt stops the project (containers and network removed) before the CLI
- * exits 130.
+ * exits 130. Checked twice: with a signal sent to the CLI's process group
+ * (no terminal), and with Ctrl-C typed into a real terminal, where the log
+ * follower holds the terminal's foreground and the CLI itself gets no signal.
  */
 export const nativeFormatComposeForegroundScenario: Scenario = {
   name: "native-format-compose-foreground",
@@ -208,22 +215,80 @@ export const nativeFormatComposeForegroundScenario: Scenario = {
           message:
             "one Ctrl-C must leave no owned container or network at CLI exit",
         });
-        const ps = await ctx.cli({
-          args: ["ps", "--json"],
-          cwd: root,
-          timeoutMs: TIMEOUT,
-          env: ENV,
+        const assertStopped = async (how: string): Promise<void> => {
+          const ps = await ctx.cli({
+            args: ["ps", "--json"],
+            cwd: root,
+            timeoutMs: TIMEOUT,
+            env: ENV,
+          });
+          expectExit({ result: ps, codes: [0], message: `ps after ${how}` });
+          const envelope: unknown = JSON.parse(ps.stdout);
+          expect({
+            that:
+              isRecord(envelope) &&
+              isRecord(envelope.data) &&
+              envelope.data.stopped === true,
+            message: `hack ps must report the project stopped after ${how}`,
+            result: ps,
+          });
+        };
+        await assertStopped("the interrupt signal");
+
+        // The same command as the foreground job of a real terminal.
+        expect({
+          that: Bun.which("python3") !== null,
+          message: "the terminal pass needs python3 for its pseudo-terminal",
         });
-        expectExit({ result: ps, codes: [0], message: "ps after Ctrl-C" });
-        const envelope: unknown = JSON.parse(ps.stdout);
+        const terminal = await runCommand({
+          argv: [
+            "python3",
+            TERMINAL_FIXTURE,
+            `output:${READY_LOG}`,
+            "200",
+            ...resolveCliSpawnArgs(["up"]),
+          ],
+          cwd: root,
+          env: buildCliEnv({ hackHome: ctx.hackHome, extra: ENV }),
+          timeoutMs: 240_000,
+        });
+        expectExit({
+          result: terminal,
+          codes: [0],
+          message: "the terminal fixture must report an outcome",
+        });
+        const typed: unknown = JSON.parse(terminal.stdout);
+        const shown =
+          isRecord(typed) && typeof typed.output === "string"
+            ? typed.output
+            : "";
+        ctx.log(`terminal pass: ${terminal.stdout}`);
+        expect({
+          that: isRecord(typed) && typed.pressed === true,
+          message: "Ctrl-C must be typed once the followed logs appear",
+        });
+        expect({
+          that: shown.search(STARTED_LINE) < shown.indexOf(READY_LOG),
+          message:
+            "in a terminal the started line must come before the followed logs",
+        });
+        expect({
+          that: isRecord(typed) && typed.exit === 130,
+          message: "Ctrl-C typed into the terminal must exit 130",
+        });
+        expect({
+          that: STOPPED_LINE.test(shown),
+          message: "Ctrl-C typed into the terminal must print the stopped line",
+        });
         expect({
           that:
-            isRecord(envelope) &&
-            isRecord(envelope.data) &&
-            envelope.data.stopped === true,
-          message: "hack ps must report the project stopped after Ctrl-C",
-          result: ps,
+            token !== null &&
+            (await owned("container", token)).length === 0 &&
+            (await owned("network", token)).length === 0,
+          message:
+            "Ctrl-C typed into the terminal must leave no owned container or network",
         });
+        await assertStopped("Ctrl-C in a terminal");
       },
       cleanup: async () => {
         clearTimeout(watchdog);

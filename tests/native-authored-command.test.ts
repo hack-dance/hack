@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -9,6 +10,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  nativeAuthoredPoolCreateArgs,
+  nativeAuthoredPoolStartReport,
+} from "../src/backends/native-authored-pool-start.ts";
 import type { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
 import type { stopNativeAuthoredProject } from "../src/backends/native-authored-project-run.ts";
 import {
@@ -25,10 +30,18 @@ import {
   NativeAuthoredReservedStartError,
   NativeAuthoredStopUnavailableError,
 } from "../src/backends/native-authored-stop-errors.ts";
+import {
+  resolveNativeHostSettings,
+  resolveNativeHttpsSelection,
+  resolveNativePoolStartSettings,
+} from "../src/backends/native-project-settings.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
+  NATIVE_AUTHORED_COMMAND_ENV_KEYS,
+  nativeAuthoredCanceledRuntimeStartNote,
+  nativeAuthoredCommandEnvironment,
   nativeAuthoredCommandFailure,
   nativeAuthoredEndedAfterReadyExit,
   nativeAuthoredHttpsOwnerEndedExit,
@@ -272,6 +285,14 @@ test.each([
 });
 
 const macTest = process.platform === "darwin" ? test : test.skip;
+/**
+ * A case that reaches the start through its `serve` seam only: it passes the
+ * platform gate with `process.platform` reading as macOS, so it runs on every
+ * host.
+ */
+function onDarwinTest(name: string, body: () => Promise<void>): void {
+  test(name, () => onPlatform("darwin", body));
+}
 macTest(
   "public ps suppresses success after its completed status owner is canceled",
   async () => {
@@ -1430,7 +1451,9 @@ macTest.each([
     outcome: "not-started" as const,
     stage: "reservation" as const,
     nativeCode: "runtime_not_running",
-    text: "Native runtime is not running; nothing was started. Start the native runtime, then run this command again.",
+    // HACK-3007: a start boots a runtime that is not running, so this is one
+    // that stopped under the start; the next command is the same one.
+    text: "Native runtime is not running; nothing was started. Run this command again: it starts the native runtime.",
   },
   {
     outcome: "retained" as const,
@@ -1482,6 +1505,435 @@ macTest.each([
     });
   }
 );
+
+/** A start whose native VM could not be started, as the start module reports it. */
+function poolStartFailure(
+  refusal: NativeRuntimeRequestError,
+  opts: { readonly canceled?: boolean } = {}
+): NativeAuthoredProjectStartError {
+  return new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: opts.canceled ?? false,
+    stage: "runtime-start",
+    nativeCode: refusal.nativeCode,
+    nativeCauseCode: refusal.nativeCauseCode,
+    runtimeStart: nativeAuthoredPoolStartReport(refusal),
+    admission: refusal.nativeAdmission,
+  });
+}
+
+const GIB = 1024 ** 3;
+/** A first start refused for free disk, as the runtime's diagnostic reads. */
+const diskAdmission = {
+  reasons: [
+    {
+      kind: "disk",
+      freeBytes: 56.5 * GIB,
+      requiredBytes: 58 * GIB,
+      basis: "new-pool-storage-overlay-host-reserve",
+      existingPoolRequiredBytes: 16 * GIB,
+    },
+  ],
+} as const;
+const diskAdmissionSentence =
+  "Native start refused (admission_rejected): the native VM was not started. Free disk is 56.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.";
+
+function admissionRefused(): NativeRuntimeRequestError {
+  return new NativeRuntimeRequestError({
+    message: "Native runtime request failed (admission_rejected).",
+    nativeCode: "admission_rejected",
+    nativeAdmission: diskAdmission,
+  });
+}
+
+test("HACK-3001: a native-format start the runtime refused for free disk prints the refusal with both numbers", () => {
+  const error = poolStartFailure(admissionRefused());
+  expect(error.admission).toEqual(diskAdmission);
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(cli.message).toBe(diskAdmissionSentence);
+  expect(cli.message).not.toContain("Native runtime is not running");
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "runtime-start",
+    nativeCode: "admission_rejected",
+    admission: diskAdmission,
+  });
+  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
+
+  // Only a checked refusal is kept, and only beside the runtime-start report.
+  const unchecked = new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: false,
+    stage: "runtime-start",
+    nativeCode: "admission_rejected",
+    runtimeStart: diskAdmissionSentence,
+    admission: { reasons: [{ kind: "disk", freeBytes: "56" }] },
+  });
+  expect(unchecked.admission).toBeUndefined();
+  const elsewhere = new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: false,
+    stage: "reservation",
+    nativeCode: "admission_rejected",
+    admission: diskAdmission,
+  });
+  expect(elsewhere.admission).toBeUndefined();
+});
+
+test("HACK-3007: a native VM that could not be started is reported with the runtime's code and the next command", () => {
+  const refusal = new NativeRuntimeRequestError({
+    message: "Native runtime request failed (recovery_required).",
+    nativeCode: "recovery_required",
+  });
+  const error = poolStartFailure(refusal);
+  expect(error.runtimeStart).toBe(nativeAuthoredPoolStartReport(refusal));
+  expect(error.message).toBe(
+    "Native authored startup failed (recovery_required); stage runtime-start; the native runtime could not be started, so no native consumer was started. Values omitted."
+  );
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(cli.message).toStartWith(
+    "The native runtime could not be started (recovery_required), so this project was not started."
+  );
+  expect(cli.message).toEndWith(
+    "doctor for the native runtime's state, then run this command again."
+  );
+  expect(cli.message).not.toContain("Native runtime is not running");
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "runtime-start",
+    nativeCode: "recovery_required",
+  });
+  // Nothing of the project exists, so `up -d` and `up --json` print the same.
+  expect(nativeAuthoredStartStartedNothing(error)).toBe(true);
+  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
+});
+
+test("HACK-3007: the report is kept only for a start that started nothing at the runtime-start stage", () => {
+  const report =
+    "The native runtime could not be started, so this project was not started.";
+  for (const [stage, outcome] of [
+    ["reservation", "not-started"],
+    ["runtime-start", "retained"],
+    ["runtime", "removed"],
+  ] as const) {
+    const error = new NativeAuthoredProjectStartError({
+      outcome,
+      canceled: false,
+      stage,
+      runtimeStart: report,
+    });
+    expect(error.runtimeStart).toBeUndefined();
+    expect(error.message).not.toContain("could not be started");
+  }
+});
+
+test("HACK-3007: a start canceled while the native VM was starting says the runtime may be running", () => {
+  const note = nativeAuthoredCanceledRuntimeStartNote();
+  expect(note).toStartWith(
+    "Native project start was canceled while the native runtime was starting; no project service was started and no startup intent was reserved. The native runtime may be running: run "
+  );
+  expect(note).toEndWith("doctor for its state.");
+});
+
+onDarwinTest(
+  "HACK-3007: up and restart report a native VM that could not be started, and never as a runtime that is not running",
+  async () => {
+    const selected = await fixture();
+    for (const nativeCode of ["recovery_required", "runtime_not_running"]) {
+      for (const operation of ["up", "restart"] as const) {
+        const value = await tryNativeAuthoredCommand({
+          ...selected,
+          options: { ...selected.options, operation },
+          stop: () => Promise.resolve(),
+          serve: () =>
+            Promise.reject(
+              poolStartFailure(
+                new NativeRuntimeRequestError({
+                  message: `Native runtime request failed (${nativeCode}).`,
+                  nativeCode,
+                })
+              )
+            ),
+        }).catch((error: unknown) => error);
+        expect(value).toBeInstanceOf(HackCliError);
+        expect(value).toHaveProperty("code", "E_STARTUP_INCOMPLETE");
+        expect(value).toHaveProperty(
+          "message",
+          expect.stringContaining(
+            `The native runtime could not be started (${nativeCode}), so this project was not started.`
+          )
+        );
+        expect(value).toHaveProperty("detail.stage", "runtime-start");
+        expect(value).toHaveProperty("startBlocker", undefined);
+      }
+    }
+  }
+);
+
+onDarwinTest(
+  "HACK-3001: up and restart of a native-format project print the admission refusal, not a runtime that is not running",
+  async () => {
+    const selected = await fixture();
+    for (const operation of ["up", "restart"] as const) {
+      const value = await tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation },
+        stop: () => Promise.resolve(),
+        serve: () => Promise.reject(poolStartFailure(admissionRefused())),
+      }).catch((error: unknown) => error);
+      expect(value).toBeInstanceOf(HackCliError);
+      expect(value).toHaveProperty("code", "E_STARTUP_INCOMPLETE");
+      expect(value).toHaveProperty("message", diskAdmissionSentence);
+      expect(value).toHaveProperty("detail.admission", diskAdmission);
+      expect(value).toHaveProperty("detail.nativeCode", "admission_rejected");
+      expect(value).toHaveProperty("startBlocker", undefined);
+    }
+  }
+);
+
+onDarwinTest(
+  "HACK-3007: a start canceled while the native VM was starting exits 130",
+  async () => {
+    const selected = await fixture();
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        serve: () =>
+          Promise.reject(
+            poolStartFailure(
+              new NativeRuntimeRequestError({ message: "canceled" }),
+              { canceled: true }
+            )
+          ),
+      })
+    ).toBe(130);
+  }
+);
+
+/** Gives the fixture project a name, so its machine settings can be looked up. */
+async function named(root: string, name: string): Promise<void> {
+  await writeFile(
+    join(root, ".hack/hack.config.json"),
+    JSON.stringify({
+      schema_version: 1,
+      name,
+      services: { web: { image: `sha256:${"a".repeat(64)}` } },
+    })
+  );
+}
+
+onDarwinTest(
+  "HACK-3007: a start hands over the machine's choices for a native VM it creates",
+  async () => {
+    const selected = await fixture();
+    await named(selected.root, "pool-fixture");
+    const seen: Startup["pool"][] = [];
+    // A home of its own, with no machine record: never the contributor's.
+    const home = join(selected.root, "home");
+    const run = (env: Record<string, string>) =>
+      tryNativeAuthoredCommand({
+        ...selected,
+        env: { ...selected.env, HOME: home, ...env },
+        serve: (startup) => {
+          seen.push(startup.pool);
+          return Promise.resolve(0);
+        },
+      });
+    expect(await run({})).toBe(0);
+    expect(seen[0]?.settings).toEqual({
+      sharedSource: false,
+      allowedHosts: [],
+    });
+    expect(seen[0]?.starting).toBeFunction();
+    expect(seen[0]?.started).toBeFunction();
+    expect(seen[0]?.notice).toBeFunction();
+    expect(seen[0]?.onLeaseWait).toBeFunction();
+    expect(
+      await run({
+        HACK_NATIVE_SHARED_SOURCE: "1",
+        HACK_NATIVE_ALLOW_HOSTS: "a.example.test,b.example.test",
+      })
+    ).toBe(0);
+    expect(seen[1]?.settings).toEqual({
+      sharedSource: true,
+      allowedHosts: ["a.example.test", "b.example.test"],
+    });
+    // A value that cannot be used refuses before the start, as for a
+    // Compose-format project.
+    let calls = 0;
+    const refused = await tryNativeAuthoredCommand({
+      ...selected,
+      env: {
+        ...selected.env,
+        HOME: home,
+        HACK_NATIVE_ALLOW_HOSTS: "not a host",
+      },
+      serve: () => {
+        calls++;
+        return Promise.resolve(0);
+      },
+    }).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(Error);
+    expect(calls).toBe(0);
+  }
+);
+
+onDarwinTest(
+  "HACK-3007 review: machine settings under a custom XDG_CONFIG_HOME reach the VM a start creates",
+  async () => {
+    const selected = await fixture();
+    await named(selected.root, "xdg-fixture");
+    // The machine record lives outside $HOME/.config and outside the project.
+    const base = await realpath(
+      await mkdtemp(join(tmpdir(), "native-authored-command-xdg-"))
+    );
+    roots.push(base);
+    const home = join(base, "home");
+    const config = join(base, "config");
+    const directory = join(config, "hack", "native", "xdg-fixture");
+    await mkdir(home, { mode: 0o700 });
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await chmod(directory, 0o700);
+    const file = join(directory, "settings.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        projectRoots: [selected.root],
+        allowHosts: ["registry.example.com", "mirror.example.org"],
+      }),
+      { mode: 0o600 }
+    );
+    await chmod(file, 0o600);
+    const env = { ...selected.env, HOME: home, XDG_CONFIG_HOME: config };
+    let pool: Startup["pool"];
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env,
+        serve: (startup) => {
+          pool = startup.pool;
+          return Promise.resolve(0);
+        },
+      })
+    ).toBe(0);
+    const settings = pool?.settings;
+    // Approved hosts are kept sorted, as for a Compose-format start.
+    expect(settings).toEqual({
+      sharedSource: false,
+      allowedHosts: ["mirror.example.org", "registry.example.com"],
+    });
+    if (settings === undefined) {
+      throw new Error("the start handed over no machine settings");
+    }
+    // The VM is created with the approved hosts only, never open access.
+    const args = nativeAuthoredPoolCreateArgs({
+      projectRoot: selected.root,
+      needs: { source: false, route: false },
+      settings,
+    });
+    expect(args).toEqual([
+      "runtime",
+      "up",
+      "--profile",
+      "development",
+      "--minimum-bridge-sockets",
+      "16",
+      "--minimum-dependency-sockets",
+      "8",
+      "--allow-host",
+      "mirror.example.org",
+      "--allow-host",
+      "registry.example.com",
+      "--json",
+    ]);
+    expect(args).not.toContain("--internet");
+    // A Compose-format start of the same project resolves the same choices
+    // from the same record.
+    const host = await resolveNativeHostSettings({
+      env,
+      projectName: "xdg-fixture",
+      projectRoot: selected.root,
+    });
+    expect(host.machineFile).toBe(file);
+    expect(settings).toEqual({
+      sharedSource: host.sharedSource,
+      allowedHosts: host.allowedHosts,
+    });
+  }
+);
+
+onDarwinTest(
+  "HACK-3007 review: a start that cannot read the project's name hands over no settings for a new VM",
+  async () => {
+    // No project document: the name the machine record is kept under is
+    // unknown, so the start must not create a VM from the environment alone.
+    const selected = await fixture();
+    let pool: Startup["pool"];
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env: {
+          ...selected.env,
+          HACK_NATIVE_ALLOW_HOSTS: "registry.example.com",
+        },
+        serve: (startup) => {
+          pool = startup.pool;
+          return Promise.resolve(0);
+        },
+      })
+    ).toBe(0);
+    expect(pool).toBeDefined();
+    expect(pool?.settings).toBeUndefined();
+  }
+);
+
+test("HACK-3007 review: every variable the machine settings lookup reads reaches a native-format command", async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "native-authored-command-env-"))
+  );
+  roots.push(root);
+  const read = new Set<string>();
+  const env = new Proxy<Record<string, string | undefined>>(
+    { HOME: join(root, "home") },
+    {
+      get: (target, key) => {
+        if (typeof key === "string") {
+          read.add(key);
+          return target[key];
+        }
+        return;
+      },
+      has: (target, key) => {
+        if (typeof key === "string") {
+          read.add(key);
+        }
+        return key in target;
+      },
+    }
+  );
+  const lookup = { env, projectName: "env-fixture", projectRoot: root };
+  await resolveNativePoolStartSettings(lookup);
+  await resolveNativeHttpsSelection(lookup);
+  expect(read.has("XDG_CONFIG_HOME")).toBe(true);
+  const forwarded = new Set<string>(NATIVE_AUTHORED_COMMAND_ENV_KEYS);
+  expect([...read].filter((key) => !forwarded.has(key))).toEqual([]);
+  // The command keeps each of them from the environment it is given.
+  const given = Object.fromEntries(
+    NATIVE_AUTHORED_COMMAND_ENV_KEYS.map((key) => [key, `value of ${key}`])
+  );
+  const kept: Readonly<Record<string, string | undefined>> =
+    nativeAuthoredCommandEnvironment({
+      ...given,
+      HACK_RUNTIME_BACKEND: "native",
+      UNRELATED: "dropped",
+    });
+  expect(kept).toEqual({ ...given, HACK_RUNTIME_BACKEND: "native" });
+});
 
 // HACK-2972 (seen on a real VM): the shared HTTPS owner was killed under a
 // ready foreground run. `hack up` stopped the run, then reported a failed

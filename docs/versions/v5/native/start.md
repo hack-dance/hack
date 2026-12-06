@@ -101,6 +101,26 @@ If writable source sharing asks for consent, review the exact source roots and
 [sharing limits](full-reference.md#explicit-writable-development-source) before
 opting in. Check the app and saved data yourself; a running VM is not acceptance.
 
+`hack up` starts the native VM itself when it is not running. This holds for a
+Compose-format project and for a native-format one (`hack.config.json`). In a
+home that has no VM yet, the first `hack up` creates the VM, which takes longer
+than a later start. A VM that was stopped is started again as it was created. A
+native-format start says which of the two it does, in one line ("The native
+runtime has no VM yet; creating and starting it for this project. The first
+start takes longer." or "The native runtime is not running; starting it for this
+project."), and `up -d` reports `Pool: ready` once the VM is up.
+
+A native-format project's first start creates the VM for what that project
+needs: room for its one route when it has a route, and the project's source
+share when a service mounts project source and this Mac grants source sharing.
+A VM that already exists is started unchanged; Hack does not resize or re-share
+it for a start. If the VM cannot be started, nothing of the project is started
+and `up` fails with `E_STARTUP_INCOMPLETE`: "The native runtime could not be
+started (<code>), so this project was not started.", then the runtime's reason
+when it gave one, and `hack doctor` as the next command. `up -d` and
+`up --json` report the same line. A Mac short of free disk or memory is refused
+in the same words for both formats (see below).
+
 If a service's own process exits before the start is ready, for example because
 its command names a script that does not exist, `up` stops the failed start and
 fails with `E_SERVICE_EXITED`. The message names each service and its exit code

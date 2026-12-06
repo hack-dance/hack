@@ -1612,6 +1612,46 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-owner-report",
+    module: "OwnerReport",
+    states: 32,
+    invariant: "FailureIsReported",
+    // The gate before HACK-3012: an owner whose start failed after the VM was
+    // up exited without sending its error, and the launcher printed an
+    // unconfirmed start.
+    fields: [
+      'owner = "exited"',
+      'launcher = "unconfirmed"',
+      'sent = "nothing"',
+    ],
+    additionalControls: [
+      {
+        name: "claims-kept",
+        negative: true,
+        invariant: "ClaimsOnlyWhatWasKept",
+        fields: ["claims = TRUE", "kept = FALSE"],
+      },
+      {
+        name: "no-drain",
+        negative: true,
+        invariant: "UnconfirmedMeansSilent",
+        fields: ['launcher = "unconfirmed"', 'sent = "refusal"'],
+      },
+      {
+        name: "reachable",
+        negative: true,
+        invariant: "NeverNamedCause",
+        fields: ['launcher = "refusal"', 'shown = "outcome-and-cause"'],
+      },
+      {
+        name: "silent",
+        negative: true,
+        invariant: "NeverUnconfirmed",
+        fields: ['owner = "dead"', 'launcher = "unconfirmed"'],
+      },
+    ],
+  },
+  {
     name: "native-route-stop",
     module: "Stop",
     states: 202,

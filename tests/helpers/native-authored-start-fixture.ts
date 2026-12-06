@@ -288,6 +288,16 @@ export function createNativeAuthoredStartHarness() {
     readonly stoppedDuringServe?: boolean;
     /** Native startup code for failBeforeReceipt; defaults to graph_network_intent. */
     readonly failBeforeReceiptCode?: string;
+    /**
+     * HACK-3012: what failBeforeReceipt says besides its code. The stand-in
+     * marks this sentence as one of the runtime's fixed ones and names the
+     * service; without it the failure carries only a sentence that is not
+     * marked fixed, which no frontend may repeat.
+     */
+    readonly failBeforeReceiptReport?: {
+      readonly message: string;
+      readonly service?: string;
+    };
     /** Inspection after failBeforeReceipt proves the journal was never reserved. */
     readonly unreservedInspection?: boolean;
     readonly foreignPlan?: boolean;
@@ -380,6 +390,25 @@ export function createNativeAuthoredStartHarness() {
   };
 
   let compilerFixtureNode: Promise<string | null> | undefined;
+
+  /**
+   * What the stand-in's serve prints when `failBeforeReceipt` ends it: a code
+   * and a sentence it does not mark as fixed, or (HACK-3012) the report a
+   * case gives, marked as one of the runtime's fixed sentences.
+   */
+  function serveFailure(options: FixtureOptions): Record<string, unknown> {
+    const code = options.failBeforeReceiptCode ?? "graph_network_intent";
+    const report = options.failBeforeReceiptReport;
+    if (report === undefined) {
+      return { code, message: CANARY };
+    }
+    return {
+      code,
+      message: report.message,
+      message_fixed: true,
+      ...(report.service === undefined ? {} : { service: report.service }),
+    };
+  }
 
   /** Fake compiler/engine transport; real managed inputs, admission, process and storage owners. */
   async function fixture(options: FixtureOptions = {}) {
@@ -677,7 +706,7 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
   const digests=Object.fromEntries(Object.entries(services).map(([name,values])=>[name,Object.fromEntries(Object.entries(values).map(([key,value])=>[key,createHash('sha256').update(value).digest('hex')]))]));
   await writeFile(${JSON.stringify(delivery)},JSON.stringify({version:input.version,kind:input.kind,review:input.review,run:input.run,lifetime_seconds:input.lifetime_seconds,keys,digests,expectedDigest:${JSON.stringify(digest)}}));
  }
- if(${options.failBeforeReceipt === true}){console.error(JSON.stringify({code:${JSON.stringify(options.failBeforeReceiptCode ?? "graph_network_intent")},message:${JSON.stringify(CANARY)}}));process.exit(2)}
+ if(${options.failBeforeReceipt === true}){console.error(JSON.stringify(${JSON.stringify(serveFailure(options))}));process.exit(2)}
  if(${options.stoppedDuringServe === true}){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
  const receipt={version:2,kind:'native-graph-runtime',owner:'f'.repeat(32),boot:'00000000-0000-0000-0000-000000000001',review,phase:'ready-observed',readiness:{web:'started'},resources:{'network:default':{kind:'network',key:'default',name:'hkn-'+input.run+'-network-0',id:'1'.repeat(64),image:null,phase:'created',outbound:true},'container:web':{kind:'container',key:'web',name:'hkn-'+input.run+'-container-0',id:'2'.repeat(64),image:'sha256:'+ '3'.repeat(64),phase:'started',networks:['default']}}};
  if(input.publish_route===true)receipt.resources['container:web'].routing={hostnames:['fixture.'+(input.global_domain??'hack.local')],port:80};

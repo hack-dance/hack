@@ -46,9 +46,8 @@ import {
   nativeAuthoredCommandFailure,
   nativeAuthoredEndedAfterReadyExit,
   nativeAuthoredHttpsOwnerEndedExit,
-  nativeAuthoredStartReachesLauncher,
+  nativeAuthoredStartFailureExit,
   nativeAuthoredStartRefusal,
-  nativeAuthoredStartStartedNothing,
   tryNativeAuthoredCommand,
 } from "../src/lib/native-authored-command.ts";
 import { NativeAuthoredImageError } from "../src/lib/native-authored-image-references.ts";
@@ -1565,7 +1564,6 @@ test("HACK-3001: a native-format start the runtime refused for free disk prints 
     nativeCode: "admission_rejected",
     admission: diskAdmission,
   });
-  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
 
   // Only a checked refusal is kept, and only beside the runtime-start report.
   const unchecked = new NativeAuthoredProjectStartError({
@@ -1612,9 +1610,6 @@ test("HACK-3007: a native VM that could not be started is reported with the runt
     stage: "runtime-start",
     nativeCode: "recovery_required",
   });
-  // Nothing of the project exists, so `up -d` and `up --json` print the same.
-  expect(nativeAuthoredStartStartedNothing(error)).toBe(true);
-  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
 });
 
 test("HACK-3007: the report is kept only for a start that started nothing at the runtime-start stage", () => {
@@ -1688,9 +1683,6 @@ test("HACK-3008: an image that could not be pulled is reported by service, refer
     nativeCode: "registry_image_not_found",
     images: refusals,
   });
-  // Nothing of the project exists, so `up -d` and `up --json` print the same.
-  expect(nativeAuthoredStartStartedNothing(error)).toBe(true);
-  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
 });
 
 test("HACK-3008: a refused reference form is an unsupported project, named the same way", () => {
@@ -1722,7 +1714,6 @@ test("HACK-3008: a refused reference form is an unsupported project, named the s
     nativeCode: "native_image_reference",
     images: refusals,
   });
-  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
 });
 
 test("HACK-3008: a pull_policy is refused by service with its own code before anything starts", () => {
@@ -2985,21 +2976,120 @@ test("HACK-2823: a stop refused over an interrupted recovery names down --recove
   }
 });
 
-test("HACK-2909: only a start that started and reserved nothing is a detached pre-VM refusal", () => {
-  const started = (outcome: NativeAuthoredProjectStartError["outcome"]) =>
-    nativeAuthoredStartStartedNothing(
-      new NativeAuthoredProjectStartError({
-        outcome,
-        canceled: false,
-        stage: "native-plan",
-        nativeCode: "native_graph_subset",
-      })
+// `up -d` and `up --json` start through a detached owner, which sends its
+// launcher the closed error thrown here. HACK-2909 sent it only for a start
+// that reserved nothing and HACK-2946 added an unanswered route; HACK-3012
+// sends it for every outcome, so there is no outcome left that reads
+// "startup was not confirmed". tests/native-detached-up.test.ts runs the
+// owner and the launcher.
+test("HACK-3012: a failed start throws its closed refusal for every outcome, with the cause its owner named", () => {
+  const cause = {
+    code: "graph_image_not_loaded",
+    service: "web",
+    reason:
+      "Service web: The image of this service is not loaded in the native VM; nothing of the service was created.",
+  };
+  const thrown = (
+    outcome: NativeAuthoredProjectStartError["outcome"],
+    ownerCause?: unknown
+  ): HackCliError => {
+    try {
+      nativeAuthoredStartFailureExit(
+        new NativeAuthoredProjectStartError({
+          outcome,
+          canceled: false,
+          stage: "runtime",
+          nativeCode: "graph_image_not_loaded",
+          ownerCause,
+        })
+      );
+    } catch (error) {
+      if (error instanceof HackCliError) {
+        return error;
+      }
+      throw error;
+    }
+    throw new Error("the failed start threw nothing");
+  };
+  const left = {
+    "not-started": "no native consumer was started",
+    removed: "exact native cleanup was confirmed",
+    unreserved:
+      "native runtime state was never reserved; the startup intent was retired and nothing is retained",
+    retained:
+      "startup evidence is retained; inspect owned state before retrying",
+  } as const;
+  for (const outcome of [
+    "not-started",
+    "removed",
+    "unreserved",
+    "retained",
+  ] as const) {
+    const error = thrown(outcome, cause);
+    expect(error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(error.message).toBe(
+      `Native authored startup failed (graph_image_not_loaded); stage runtime; ${left[outcome]}. Values omitted.\n${cause.reason}`
     );
-  expect(started("not-started")).toBe(true);
-  // Unknown or retained outcomes keep "startup was not confirmed".
-  for (const outcome of ["retained", "removed", "unreserved"] as const) {
-    expect(started(outcome)).toBe(false);
+    expect(error.detail).toEqual({
+      outcome,
+      canceled: false,
+      stage: "runtime",
+      nativeCode: "graph_image_not_loaded",
+      cause,
+    });
+    // An owner that named no cause adds no line and no detail.
+    const bare = thrown(outcome);
+    expect(bare.message).toBe(
+      `Native authored startup failed (graph_image_not_loaded); stage runtime; ${left[outcome]}. Values omitted.`
+    );
+    expect(bare.detail).toEqual({
+      outcome,
+      canceled: false,
+      stage: "runtime",
+      nativeCode: "graph_image_not_loaded",
+    });
+    // Anything that is not the closed cause shape is dropped.
+    expect(thrown(outcome, { ...cause, reason: "two\nlines" }).detail).toEqual(
+      bare.detail
+    );
+    expect(thrown(outcome, { ...cause, extra: "x" }).detail).toEqual(
+      bare.detail
+    );
   }
+});
+
+test("HACK-3012: a canceled start and an unanswered route do not repeat the owner's cause", () => {
+  const cause = {
+    code: "native_graph_foreground",
+    reason: "Runtime: The run ended before it was ready.",
+  };
+  const canceled = new NativeAuthoredProjectStartError({
+    outcome: "removed",
+    canceled: true,
+    stage: "runtime",
+    ownerCause: cause,
+  });
+  expect(canceled.ownerCause).toBeUndefined();
+  expect(canceled.message).not.toContain(cause.reason);
+  // A canceled start that retained nothing exits 130 and throws nothing.
+  expect(nativeAuthoredStartFailureExit(canceled)).toBe(130);
+  const unanswered = new NativeAuthoredProjectStartError({
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+    routeUnanswered: {
+      hostname: "fixture.hack.local",
+      port: 3000,
+      service: "web",
+      seen: "frontend",
+      statusCode: 502,
+      waitedMs: 30_000,
+    },
+    ownerCause: cause,
+  });
+  expect(unanswered.routeUnanswered).toBeDefined();
+  expect(unanswered.ownerCause).toBeUndefined();
+  expect(unanswered.message).not.toContain(cause.reason);
 });
 
 test("HACK-2946: an unanswered route is reported with the route and the port, in the message and in error.detail", () => {
@@ -3043,25 +3133,11 @@ test("HACK-2946: an unanswered route is reported with the route and the port, in
     ).detail
   ).toEqual({ outcome: "removed", canceled: false, stage: "runtime" });
 
-  // `up -d` and `up --json` start through a detached owner. Its launcher is
-  // sent this report only once the cleanup is confirmed; a start that kept
-  // evidence keeps "startup was not confirmed" and is inspected.
-  expect(nativeAuthoredStartReachesLauncher(failed("removed"))).toBe(true);
-  expect(nativeAuthoredStartReachesLauncher(failed("not-started"))).toBe(true);
-  for (const outcome of ["retained", "unreserved"] as const) {
-    expect(nativeAuthoredStartReachesLauncher(failed(outcome))).toBe(false);
-  }
-  // A canceled start blames no route, so it is not sent either.
-  expect(nativeAuthoredStartReachesLauncher(failed("removed", true))).toBe(
-    false
-  );
-  expect(
-    nativeAuthoredStartReachesLauncher(
-      new NativeAuthoredProjectStartError({
-        outcome: "removed",
-        canceled: false,
-        stage: "runtime",
-      })
-    )
-  ).toBe(false);
+  // A canceled start blames no route.
+  expect(failed("removed", true).routeUnanswered).toBeUndefined();
+  expect(nativeAuthoredStartRefusal(failed("removed", true)).detail).toEqual({
+    outcome: "removed",
+    canceled: true,
+    stage: "runtime",
+  });
 });

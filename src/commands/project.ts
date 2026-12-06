@@ -243,6 +243,7 @@ import {
 } from "../constants.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
 import {
+  INIT_DEFAULT_SERVICE_IMAGE,
   type InitComposeBackend,
   renderCompose,
   TODO_IMAGE_SENTINEL,
@@ -526,7 +527,11 @@ import {
 } from "../lib/native-compose-backend-features.ts";
 import { tryNativeComposeCommand } from "../lib/native-compose-command.ts";
 import { tryNativeComposeOpen } from "../lib/native-compose-open.ts";
-import { givenOptionNames } from "../lib/native-compose-option-refusal.ts";
+import {
+  composeUpUsageRefusal,
+  composeUpWaitRefusal,
+  givenOptionNames,
+} from "../lib/native-compose-option-refusal.ts";
 import {
   type NativeOwnerDiagnosticScope,
   retireNativeOwnerStderr,
@@ -7053,7 +7058,7 @@ function buildServicesFromDrafts(opts: {
     return {
       name: d.name,
       role: d.role,
-      image: d.image ?? "imbios/bun-node:latest",
+      image: d.image ?? INIT_DEFAULT_SERVICE_IMAGE,
       workingDir: d.workingDir,
       command: d.command,
       env,
@@ -8838,6 +8843,13 @@ async function handleUpUnlocked({
       "--target": args.options.target,
       "--progress": args.options.progress,
     }),
+    // Raised only on the Compose backend, as a usage error ahead of the
+    // project's prerequisites, like the Compose-format path below.
+    ...composeUpUsageRefusal({
+      wait: args.options.wait,
+      detach: args.options.detach,
+      json: args.options.json,
+    }),
   });
   if (authored !== null) {
     return authored;
@@ -8941,11 +8953,13 @@ async function runUpCommand({
   readonly lockedComposeName?: string;
 }): Promise<number> {
   const detach = args.options.detach || json;
-  if (args.options.wait && !detach) {
-    // An attached Compose `up` does not return; `--wait` applies with -d.
-    throw new CliUsageError(
-      "On the Compose backend, --wait needs -d (or --json): docker compose up --wait runs detached."
-    );
+  // An attached Compose `up` does not return; `--wait` applies with -d.
+  const waitRefusal = composeUpWaitRefusal({
+    wait: args.options.wait,
+    detach,
+  });
+  if (waitRefusal !== undefined) {
+    throw new CliUsageError(waitRefusal);
   }
   const startedAt = performance.now();
   let budgets = resolveDetachedComposeBudgets(detach);

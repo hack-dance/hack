@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import {
+  composeUpUsageRefusal,
+  composeUpWaitRefusal,
   givenOptionNames,
   nativeComposeOptionRefusal,
+  UP_WAIT_ON_COMPOSE_REFUSAL,
 } from "../src/lib/native-compose-option-refusal.ts";
 
 const INTERNAL_WORDS = /native Compose slice|retained generation|ownership/i;
@@ -117,4 +120,28 @@ test("givenOptionNames keeps the flags with a truthy value, in order", () => {
       "--query": "",
     })
   ).toEqual(["--timeout", "--progress"]);
+});
+
+test("up --wait on Compose is refused unless the start is detached", () => {
+  expect(UP_WAIT_ON_COMPOSE_REFUSAL).toBe(
+    "On the Compose backend, --wait needs -d (or --json): docker compose up --wait runs detached."
+  );
+  expect(composeUpWaitRefusal({ wait: true })).toBe(UP_WAIT_ON_COMPOSE_REFUSAL);
+  expect(composeUpWaitRefusal({ wait: true, detach: false, json: false })).toBe(
+    UP_WAIT_ON_COMPOSE_REFUSAL
+  );
+  for (const flags of [
+    {},
+    { wait: false },
+    { detach: true },
+    { wait: true, detach: true },
+    { wait: true, json: true },
+    { wait: true, detach: true, json: true },
+  ]) {
+    expect(composeUpWaitRefusal(flags)).toBeUndefined();
+  }
+  expect(composeUpUsageRefusal({ wait: true })).toEqual({
+    composeUsageRefusal: UP_WAIT_ON_COMPOSE_REFUSAL,
+  });
+  expect(composeUpUsageRefusal({ wait: true, json: true })).toEqual({});
 });

@@ -1839,10 +1839,7 @@ fn start_pool_observed(
         .inspect_err(|_| forget_record())?;
     if !admission.admitted {
         forget_record();
-        return Err(CandidateError::new(
-            "admission_rejected",
-            admission.reasons.join(" "),
-        ));
+        return Err(admission::rejected(&admission));
     }
     // Development qualifies on two chained samples at least the admission window apart:
     // this one, and one under the startup lease. The checks between them fill the window,

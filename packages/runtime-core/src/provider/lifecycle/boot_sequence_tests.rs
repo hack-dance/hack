@@ -29,7 +29,7 @@ fn fresh_boot_waits_before_audit_and_never_adopts_failed_socket_readiness() {
         "provider-before",
         "provider-after",
     ] {
-        let directory = crate::unique_test_root(&std::env::temp_dir(), "boot-bridge");
+        let directory = crate::unique_test_root(&crate::socket_test_parent(), "boot-bridge");
         // The provider's socket directory is owned and private; the wait requires it.
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         let path = directory.join("bridge-00.sock");

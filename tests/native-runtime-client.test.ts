@@ -193,6 +193,7 @@ if (process.argv.includes("provider-line-urls")) { console.error(JSON.stringify(
 if (process.argv.includes("provider-line-spaced")) { console.error(JSON.stringify({code:"provider_command_failed",message:"x",provider_line:'Authorization: Bearer  synthetic-token-value then "https://user:hunter2@registry.example/v2" done'})); process.exit(2); }
 if (process.argv.includes("provider-line-expanding")) { console.error(JSON.stringify({code:"provider_command_failed",message:"x",provider_line:Array(18).fill("http://a@b").join(" ")})); process.exit(2); }
 if (process.argv.includes("provider-line-unsafe")) { console.error(JSON.stringify({code:"provider_command_failed",message:"x",provider_line:process.argv.includes("unsafe-newline") ? "two\\nlines" : process.argv.includes("unsafe-escape") ? "esc\\u001b[0m" : process.argv.includes("unsafe-long") ? "x".repeat(201) : process.argv.includes("unsafe-unicode") ? "caf\\u00e9" : process.argv.includes("unsafe-empty") ? "" : 7})); process.exit(2); }
+if (process.argv.includes("admission-refusal")) { console.error(JSON.stringify({code:"admission_rejected",message:"synthetic-secret-diagnostic",admission:JSON.parse(process.argv[process.argv.indexOf("admission-refusal") + 1])})); process.exit(2); }
 if (process.argv.includes("fixed-message")) { console.error(JSON.stringify({code:"graph_image",message:"Pinned image architecture or implicit volumes are incompatible.",message_fixed:true,service:"web"})); process.exit(2); }
 if (process.argv.includes("bridge-socket-failure")) { console.error(JSON.stringify({code:"bridge_socket_timeout",message:"Native bridge sockets did not become private and owned before the startup deadline. Run the same selected executor with the identical --candidate-root argument used for the failed start, followed by runtime recover --json before retrying.",message_fixed:true})); process.exit(2); }
 if (process.argv.includes("route-probe-failure")) { console.error(JSON.stringify({code:"graph_service_failed",message:"synthetic-private-response",service:"web",route_probe:{version:1,port:3000}})); process.exit(2); }
@@ -1148,6 +1149,147 @@ test("a runtime message marked fixed is shown with its validated service", async
     "Native runtime request failed (graph_image); inspect owned state before retrying."
   );
   expect(String(unsafe)).not.toContain("synthetic-secret-diagnostic");
+});
+
+test("HACK-3001: a refused start says each reason with its numbers and never the runtime's text", async () => {
+  const runtime = await fixture();
+  const GIB = 1024 ** 3;
+  const refused = async (admission: unknown) =>
+    await invokeNativeRuntime({
+      runtime,
+      cwd: runtime.home,
+      args: ["admission-refusal", JSON.stringify(admission)],
+    }).catch((caught: unknown) => caught);
+  const reasons: readonly (readonly [Record<string, unknown>, string])[] = [
+    [{ kind: "host" }, "The native engine needs an Apple Silicon Mac."],
+    [
+      {
+        kind: "memory",
+        available_bytes: 6.25 * GIB,
+        required_bytes: 10 * GIB,
+        basis: "free-plus-file-cache-estimate",
+      },
+      "Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB.",
+    ],
+    [
+      { kind: "memory_pressure", state: "critical" },
+      "macOS reports critical memory pressure; a native start needs it to ease first.",
+    ],
+    [
+      { kind: "load" },
+      "The one-minute load is at or above this profile's ceiling.",
+    ],
+    [
+      {
+        kind: "disk",
+        free_bytes: 55.5 * GIB,
+        required_bytes: 58 * GIB,
+        basis: "new-pool-storage-overlay-host-reserve",
+        existing_pool_required_bytes: 16 * GIB,
+      },
+      "Free disk is 55.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.",
+    ],
+    [
+      { kind: "thermal" },
+      "macOS reports a thermal or performance warning; a native start needs none.",
+    ],
+    [
+      { kind: "swap" },
+      "macOS swapped memory out while the start was being checked; a native start needs a host that is not swapping.",
+    ],
+  ];
+  for (const [reason, sentence] of reasons) {
+    const error = await refused({ version: 1, reasons: [reason] });
+    expect(error).toBeInstanceOf(NativeRuntimeRequestError);
+    const failure = error as NativeRuntimeRequestError;
+    expect(failure.nativeCode).toBe("admission_rejected");
+    expect(failure.message).toStartWith(
+      `Native start refused (admission_rejected): the native VM was not started. ${sentence} `
+    );
+    expect(failure.message).toEndWith(", then run the command again.");
+    expect(failure.nativeAdmission?.reasons.map((item) => item.kind)).toEqual([
+      reason.kind as never,
+    ]);
+    // Nothing was started, so nothing points at state to inspect or stop.
+    for (const text of [
+      "inspect owned state",
+      "hack ps",
+      "retained",
+      "may still be running",
+      "synthetic-secret-diagnostic",
+    ]) {
+      expect(failure.message).not.toContain(text);
+    }
+  }
+  // Every reason of one refusal is said, in the runtime's order.
+  const both = (await refused({
+    version: 1,
+    reasons: [reasons[1]?.[0], reasons[4]?.[0]],
+  })) as NativeRuntimeRequestError;
+  expect(both.message).toBe(
+    `Native start refused (admission_rejected): the native VM was not started. ${reasons[1]?.[1]} ${reasons[4]?.[1]} Free disk space and close applications to free memory, then run the command again.`
+  );
+  expect(both.nativeAdmission).toEqual({
+    reasons: [
+      {
+        kind: "memory",
+        availableBytes: 6.25 * GIB,
+        requiredBytes: 10 * GIB,
+        basis: "free-plus-file-cache-estimate",
+      },
+      {
+        kind: "disk",
+        freeBytes: 55.5 * GIB,
+        requiredBytes: 58 * GIB,
+        basis: "new-pool-storage-overlay-host-reserve",
+        existingPoolRequiredBytes: 16 * GIB,
+      },
+    ],
+  });
+  // A diagnostic this version cannot read is not printed in part. The start
+  // was refused all the same, so the line still names nothing to inspect.
+  for (const admission of [
+    { version: 2, reasons: [{ kind: "host" }] },
+    { version: 1, reasons: [{ kind: "host" }, { kind: "synthetic" }] },
+    {
+      version: 1,
+      reasons: [{ kind: "host", note: "synthetic-secret-diagnostic" }],
+    },
+    "synthetic-secret-diagnostic",
+  ]) {
+    const error = (await refused(admission)) as NativeRuntimeRequestError;
+    expect(error.message).toStartWith(
+      "Native start refused (admission_rejected): the native VM was not started. The runtime did not name its reasons in a form this version reads. Run "
+    );
+    expect(error.message).toEndWith(
+      " doctor for the native start capacity check."
+    );
+    expect(error.message).not.toContain("synthetic");
+    expect(error.message).not.toContain("inspect owned state");
+    expect(error.nativeAdmission).toBeUndefined();
+  }
+});
+
+test("HACK-3001: reasons belong to a refused admission only", () => {
+  const admission = { version: 1, reasons: [{ kind: "thermal" }] };
+  expect(
+    nativeFailureDetail({
+      code: "admission_rejected",
+      message: "synthetic-secret-diagnostic",
+      admission,
+    })
+  ).toEqual({
+    message:
+      "macOS reports a thermal or performance warning; a native start needs none.",
+  });
+  // Any other code ignores the field, and its unfixed message stays unprinted.
+  expect(
+    nativeFailureDetail({
+      code: "runtime_pressure",
+      message: "synthetic-secret-diagnostic",
+      admission,
+    })
+  ).toEqual({});
 });
 
 test("a failed bridge boot names its one recovery command through the runtime client", async () => {

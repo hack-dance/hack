@@ -865,7 +865,7 @@ mod tests {
             atomic::{AtomicU64, Ordering},
         };
 
-        let root = crate::private_test_root(&std::env::temp_dir(), "hack-auth-idle");
+        let root = crate::private_test_root(&crate::socket_test_parent(), "hack-auth-idle");
         let candidate = Candidate::discover(&root).unwrap();
         let sock_path = root.join("auth.sock");
         let fifo_path = root.join("owner.fifo");
@@ -930,7 +930,7 @@ mod tests {
 
     #[test]
     fn serving_loop_handles_http_requests_and_cooperative_stop() {
-        let root = crate::private_test_root(&std::env::temp_dir(), "hack-auth-stop");
+        let root = crate::private_test_root(&crate::socket_test_parent(), "hack-auth-stop");
         let candidate = Candidate::discover(&root).unwrap();
         let sock_path = root.join("auth.sock");
         let fifo_path = root.join("owner.fifo");
@@ -997,7 +997,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        let root = crate::private_test_root(&std::env::temp_dir(), "hack-auth-read-err");
+        let root = crate::private_test_root(&crate::socket_test_parent(), "hack-auth-read-err");
         let candidate = Candidate::discover(&root).unwrap();
         let sock_path = root.join("auth.sock");
         let fifo_path = root.join("owner.fifo");

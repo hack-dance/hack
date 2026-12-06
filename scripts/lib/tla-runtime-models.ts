@@ -3393,6 +3393,29 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-route-inventory-read",
+    module: "RouteInventory",
+    states: 1238,
+    invariant: "Safe",
+    fields: ['pc = "accepted"', 'since = {"c"}'],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRepeat",
+        fields: ["repeated = TRUE", 'pc = "accepted"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
     // One native-format run with one HTTP route (HACK-2908): the owner
     // publishes before it reports ready, and the run's cleanup releases the
     // publication, relay and slot before any container stops; see

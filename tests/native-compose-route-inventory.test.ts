@@ -2,7 +2,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertNativeComposeRouteInventory } from "../src/lib/native-compose-route-inventory.ts";
+import {
+  assertNativeComposeRouteInventory,
+  NATIVE_COMPOSE_ROUTE_INVENTORY_ATTEMPTS,
+} from "../src/lib/native-compose-route-inventory.ts";
 import { NativeComposeRoutingError } from "../src/lib/native-compose-routing.ts";
 import { restoreEnv } from "./helpers/env.ts";
 
@@ -11,6 +14,7 @@ const OWNER = "a".repeat(32);
 const GENERATION = "b".repeat(32);
 const ID = "c".repeat(64);
 const OTHER_ID = "d".repeat(64);
+const GONE_ID = "e".repeat(64);
 const HOST = "app.v5.hack.gy";
 const OTHER_HOST = "unrelated.v5.hack.gy";
 const CANARY = "synthetic-private-route-inventory-canary";
@@ -69,6 +73,8 @@ if (args[1] === "ls") {
  const selected = args.slice(args.indexOf("--format") + 2);
  const rows = snapshot.rows ?? [${JSON.stringify(row())}];
  for (const value of snapshot.overrideRows ?? rows.filter(value => selected.includes(value.id))) console.log(JSON.stringify(value));
+ // Docker prints the containers it found and fails the whole inspect when one is gone.
+ if (snapshot.gone?.some(id => selected.includes(id))) { console.error("No such container"); process.exit(1); }
 }
 `
   );
@@ -170,6 +176,74 @@ test("unrelated new containers between snapshots are accepted; a new collision i
     ],
   });
   await refusal();
+});
+async function commands(): Promise<string[]> {
+  return (await readFile(join(root, "commands"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => (JSON.parse(line) as string[])[1] ?? "");
+}
+// HACK-3029. Another project's container is removed after it was listed and
+// before its inspect, so Docker fails the whole inspect.
+test("a listed container removed before its inspect is listed again and the pass completed", async () => {
+  const quiet = { ids: [ID], rows: [row()] };
+  await prepare({
+    snapshots: [
+      { ids: [OTHER_ID, ID], rows: [row()], gone: [OTHER_ID] },
+      quiet,
+      quiet,
+    ],
+  });
+  await assertNativeComposeRouteInventory(options());
+  // First pass: list, failed inspect, new list, inspect. Second pass: list, inspect.
+  expect(await commands()).toEqual([
+    "ls",
+    "inspect",
+    "ls",
+    "inspect",
+    "ls",
+    "inspect",
+  ]);
+  expect(await Bun.file(join(root, "mutated")).exists()).toBe(false);
+});
+test("a collision is still refused when another container was removed before its inspect", async () => {
+  const collision = { ...row([HOST, null]), id: OTHER_ID };
+  await prepare({
+    snapshots: [
+      {
+        ids: [GONE_ID, OTHER_ID, ID],
+        rows: [row(), collision],
+        gone: [GONE_ID],
+      },
+      { ids: [OTHER_ID, ID], rows: [row(), collision] },
+    ],
+  });
+  await refusal();
+  expect(await commands()).toEqual(["ls", "inspect", "ls", "inspect"]);
+});
+test("a failed inspect with every listed container still present refuses without a repeat", async () => {
+  // The inspect fails although the list after it is the same list.
+  await prepare({ ids: [OTHER_ID, ID], rows: [row()], gone: [OTHER_ID] });
+  await refusal();
+  expect(await commands()).toEqual(["ls", "inspect", "ls"]);
+});
+test("an engine that loses a listed container in every attempt refuses after the bounded attempts", async () => {
+  const moving = Array.from(
+    { length: NATIVE_COMPOSE_ROUTE_INVENTORY_ATTEMPTS + 1 },
+    (_, index) => {
+      const gone = (index + 1).toString(16).padStart(64, "0");
+      return { ids: [gone, ID], rows: [row()], gone: [gone] };
+    }
+  );
+  await prepare({ snapshots: moving });
+  await refusal();
+  expect(await commands()).toEqual([
+    "ls",
+    ...Array.from({ length: NATIVE_COMPOSE_ROUTE_INVENTORY_ATTEMPTS }, () => [
+      "inspect",
+      "ls",
+    ]).flat(),
+  ]);
 });
 test("inventory batches inspect arguments without limiting total observed containers", async () => {
   const selected = Array.from({ length: 65 }, (_, index) =>

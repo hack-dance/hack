@@ -57,7 +57,10 @@ export type NativeInitConfigInput = {
  * HTTP route named after it: the service whose subdomain is empty (else the
  * first routed service without one) is served at the dev host, the others
  * under their subdomain. A routed service left without a subdomain after that
- * takes its own name, numbered when the name is already a route host.
+ * takes its own name, numbered when the name is already a route host. The
+ * native format reads the hostname `project` as the dev host itself, so no
+ * service can be served under that subdomain: one that asks for it is
+ * numbered too (`project-2`).
  *
  * The file leaves out what the native format refuses or does not apply yet:
  * `$schema` (an unknown field), `logs` and `internal` (accepted, not applied,
@@ -125,31 +128,44 @@ function routeHostnames(
     routed.find((draft) => draft.subdomain === "") ??
     routed.find((draft) => draft.subdomain === undefined);
   const used = new Set<string>(
-    routed.flatMap((draft) =>
-      draft === primary || !draft.subdomain ? [] : [draft.subdomain]
-    )
+    routed.flatMap((draft) => ownSubdomain(draft) ?? [])
   );
 
   const hostnames = new Map<NativeInitServiceDraft, string>();
   for (const draft of routed) {
     if (draft === primary) {
       hostnames.set(draft, PROJECT_HOSTNAME);
-    } else if (draft.subdomain) {
-      hostnames.set(draft, draft.subdomain);
-    } else {
-      const hostname = unusedHostname({ base: draft.name, used });
-      used.add(hostname);
-      hostnames.set(draft, hostname);
+      continue;
     }
+    const subdomain = ownSubdomain(draft);
+    if (subdomain !== undefined) {
+      hostnames.set(draft, subdomain);
+      continue;
+    }
+    const hostname = unusedHostname({
+      base: draft.subdomain || draft.name,
+      used,
+    });
+    used.add(hostname);
+    hostnames.set(draft, hostname);
   }
   return hostnames;
+}
+
+/**
+ * The subdomain a draft asks for that a route hostname can express: not an
+ * empty one, and not `project`, which as a route hostname means the dev host.
+ */
+function ownSubdomain(draft: NativeInitServiceDraft): string | undefined {
+  return draft.subdomain && draft.subdomain !== PROJECT_HOSTNAME
+    ? draft.subdomain
+    : undefined;
 }
 
 function unusedHostname(opts: {
   readonly base: string;
   readonly used: ReadonlySet<string>;
 }): string {
-  // `project` as a route hostname means the dev host, never a subdomain.
   if (opts.base !== PROJECT_HOSTNAME && !opts.used.has(opts.base)) {
     return opts.base;
   }

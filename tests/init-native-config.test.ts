@@ -302,6 +302,37 @@ test(
   COMPILER_TEST_TIMEOUT_MS
 );
 
+test(
+  "a secondary service that asks for the subdomain project does not collide with the dev host",
+  async () => {
+    // `hostname: "project"` means the dev host in the native format, so the
+    // subdomain itself cannot be written: the route is numbered instead.
+    const input: NativeInitConfigInput = {
+      ...WORKSPACE,
+      services: [
+        { ...service("web"), subdomain: "" },
+        { ...service("project"), subdomain: "project" },
+        { ...service("docs"), subdomain: "project" },
+      ],
+    };
+
+    expect(rendered(input).routes).toEqual({
+      http: {
+        web: { service: "web", port: 3000, hostname: "project" },
+        project: { service: "project", port: 3000, hostname: "project-2" },
+        docs: { service: "docs", port: 3000, hostname: "project-3" },
+      },
+    });
+    const result = await compiled(input);
+    expect(routeOrigins(result)).toEqual({
+      web: "https://acme-shop.hack.local",
+      project: "https://project-2.acme-shop.hack.local",
+      docs: "https://project-3.acme-shop.hack.local",
+    });
+  },
+  COMPILER_TEST_TIMEOUT_MS
+);
+
 test("the service marked primary takes the dev host even when it is not first", () => {
   const config = rendered({
     ...WORKSPACE,

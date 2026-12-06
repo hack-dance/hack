@@ -1682,6 +1682,8 @@ async function save(
   expected: Receipt,
   opts?: {
     readonly beforeCommit?: () => Promise<void>;
+    /** Called once the rename has replaced the receipt, before any later check. */
+    readonly committed?: () => void;
     readonly publication?: true;
   }
 ): Promise<Receipt> {
@@ -1735,6 +1737,7 @@ async function save(
     stage = "publication-save-active-rename";
     await rename(temporary, ctx.receiptPath);
     uncommitted = undefined;
+    opts?.committed?.();
     stage = "publication-save-active-sync";
     await ctx.directories.at(-2)?.file.sync();
     stage = "publication-save-active-published";
@@ -1866,10 +1869,37 @@ function preparedManifestVersion(opts: {
     opts.files
   );
 }
+/** Ends a preparation's live route claim attempt: kept when its receipt was saved. */
+async function settleRouteAttempt(
+  claims: NativeComposeRouteClaims | undefined,
+  attempt: NativeComposeRouteAttempt | undefined,
+  saved: boolean
+) {
+  try {
+    if (!saved && attempt) {
+      await claims?.rollback(attempt);
+    }
+  } finally {
+    await claims?.close();
+  }
+}
+/**
+ * A new generation folder and, for a routed project, its route claim.
+ *
+ * A routed preparation's claim is held by a live attempt that only this call's
+ * claim store can roll back, and no receipt names it until the caller saves
+ * one. The caller owns that attempt after a return: it calls `settle` exactly
+ * once, with whether the receipt that names the generation was committed.
+ * `settle(false)` rolls the claim back; both close the claim store. A refusal
+ * inside this call rolls the claim back itself.
+ */
 async function prepare(
   ctx: Context,
   binary: string | undefined
-): Promise<Anchor> {
+): Promise<{
+  readonly generation: Anchor;
+  readonly settle: (saved: boolean) => Promise<void>;
+}> {
   const binding = await acquireLegacyComposeAdoptionPreparationBinding({
     projectRoot: ctx.root,
     requestedBranch: ctx.requestedBranch,
@@ -2063,22 +2093,29 @@ async function prepare(
     await ctx.check();
     if (routeAttempt) {
       await routeClaims?.assertHeld(routeAttempt.reference);
-      // The last read that can still roll the route claim back: a refusal
-      // after `prepared` leaves the claim held with no receipt that names it.
-      // It stays complete.
-      await binding.assertFresh({ projectRoot: ctx.root, signal: ctx.signal });
+      // Only the claim read came since the recheck above, and the caller's
+      // complete read of the new generation follows with the claim still
+      // able to roll back (HACK-2987). This recheck takes no Docker read.
+      await binding.assertSourceFresh({
+        projectRoot: ctx.root,
+        signal: ctx.signal,
+      });
       await ctx.check();
     }
     prepared = true;
-    return { id, manifest: { ...fileIdentity(written), hash: hash(text) } };
+    const claims = routeClaims;
+    const attempt = routeAttempt;
+    return {
+      generation: {
+        id,
+        manifest: { ...fileIdentity(written), hash: hash(text) },
+      },
+      settle: (saved) => settleRouteAttempt(claims, attempt, saved),
+    };
   } finally {
     try {
-      try {
-        if (!prepared && routeAttempt) {
-          await routeClaims?.rollback(routeAttempt);
-        }
-      } finally {
-        await routeClaims?.close();
+      if (!prepared) {
+        await settleRouteAttempt(routeClaims, routeAttempt, false);
       }
     } finally {
       await held.file.close();
@@ -4150,41 +4187,61 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
               await previous.lease.close();
               sourceBind.current = undefined;
             }
-            const generated = await prepare(ctx, binary);
-            const loaded = await readInputs(ctx, generated, true);
-            await save(
+            const { generation: generated, settle } = await prepare(
               ctx,
-              {
-                adoption_receipt_version: preparedReceiptVersion(
-                  loaded.manifest.adoption_generation_version,
-                  prior,
-                  checkout
-                ),
-                kind: KIND,
-                checkout,
-                prepared: generated,
-                publication: null,
-                pendingOperation: null,
-                ...(loaded.manifest.adoption_generation_version === 14
-                  ? { routingOperation: null, routingHandoff: "held" as const }
-                  : {}),
-              },
-              prior,
-              loaded.manifest.adoption_generation_version === 8
-                ? {
-                    beforeCommit: async () => {
-                      await readInputs(ctx, generated, true);
-                    },
-                  }
-                : undefined
+              binary
             );
-            return claim(
-              generated,
-              known,
-              loaded.manifest.binding,
-              "prepared",
-              loaded.manifest.adoption_generation_version
-            );
+            // Until the receipt names the new generation, nothing else names
+            // its route claim. A refusal of the read or of the save before
+            // its commit rolls the claim back; a refusal after the commit
+            // keeps it, because the receipt then names it (HACK-2987).
+            let saved = false;
+            try {
+              const loaded = await readInputs(ctx, generated, true);
+              await save(
+                ctx,
+                {
+                  adoption_receipt_version: preparedReceiptVersion(
+                    loaded.manifest.adoption_generation_version,
+                    prior,
+                    checkout
+                  ),
+                  kind: KIND,
+                  checkout,
+                  prepared: generated,
+                  publication: null,
+                  pendingOperation: null,
+                  ...(loaded.manifest.adoption_generation_version === 14
+                    ? {
+                        routingOperation: null,
+                        routingHandoff: "held" as const,
+                      }
+                    : {}),
+                },
+                prior,
+                {
+                  ...(loaded.manifest.adoption_generation_version === 8
+                    ? {
+                        beforeCommit: async () => {
+                          await readInputs(ctx, generated, true);
+                        },
+                      }
+                    : {}),
+                  committed: () => {
+                    saved = true;
+                  },
+                }
+              );
+              return claim(
+                generated,
+                known,
+                loaded.manifest.binding,
+                "prepared",
+                loaded.manifest.adoption_generation_version
+              );
+            } finally {
+              await settle(saved);
+            }
           });
         } catch (error: unknown) {
           translate(error, signal, deadline);

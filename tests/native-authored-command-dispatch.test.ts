@@ -482,21 +482,35 @@ test("source CLI mixed authored families refuse before native dispatch", async (
 });
 
 const macTest = process.platform === "darwin" ? test : test.skip;
-macTest(
-  "ordinary source CLI down with no live hook owner refuses without compiler or runtime work",
-  async () => {
-    const selected = await fixture();
-    const value = await invoke({ selected, args: ["down"], backend: "native" });
-    expect(value.code).toBe(1);
-    expect(value.stdout + value.stderr).toContain("E_LIFECYCLE_FAILED");
-    expect(
-      await Bun.file(join(selected.root, "compiler-called")).exists()
-    ).toBe(false);
-    expect(await readdir(join(selected.root, ".hack"))).toEqual([
-      "hack.project.json",
-    ]);
-  }
-);
+// HACK-2997: a project that was never started has no run folder, and its plain
+// `hack down` says so and exits 0, as it does after an earlier stop. It used to
+// exit 1 with the catch-all stop refusal, which failed a teardown step that
+// runs `hack down` in every project. The stop reads no project input (the
+// fixture's is malformed and the compiler is never called), so a routed and an
+// unrouted project take this same path. The darwin child takes the macOS
+// branches on any host; nothing here needs a runtime.
+test("ordinary source CLI down in a project that was never started says nothing is retained, without compiler or runtime work", async () => {
+  const selected = await fixture();
+  const value = await invoke({
+    selected,
+    args: ["down"],
+    backend: "native",
+    logger: "console",
+    platform: "darwin",
+  });
+  expect(value.stdout + value.stderr).toContain(
+    "Nothing to recover: no native project state is retained for this selection; nothing was changed."
+  );
+  expect(value.stdout + value.stderr).not.toContain("ERROR:");
+  expect(value.stdout + value.stderr).not.toContain("E_LIFECYCLE_FAILED");
+  expect(value.code).toBe(0);
+  expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
+    false
+  );
+  expect(await readdir(join(selected.root, ".hack"))).toEqual([
+    "hack.project.json",
+  ]);
+});
 
 macTest(
   "source CLI restart with no live hook owner refuses the stop half without compiler or runtime work",

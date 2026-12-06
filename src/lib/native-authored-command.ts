@@ -107,6 +107,7 @@ import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
 import { nativeStartRefusalDetail } from "./native-authored-start-admission.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
@@ -127,6 +128,7 @@ import {
   nativeDetachedUpPrestart,
   nativeDetachedUpProgress,
   nativeDetachedUpReady,
+  reportNativeImageDownloadWait,
   reportNativeImageNotice,
   reportNativeStartLeaseWait,
   startNativeDetachedUp,
@@ -459,10 +461,20 @@ function canceledStartupNote(
   if (!error.canceled) {
     return;
   }
+  if (error.stage === "images" && error.outcome === "not-started") {
+    return NATIVE_AUTHORED_CANCELED_IMAGES_NOTE;
+  }
   return error.stage === "runtime-start" && error.outcome === "not-started"
     ? nativeAuthoredCanceledRuntimeStartNote()
     : CANCELED_STARTUP_NOTES[error.outcome];
 }
+
+/**
+ * What a start canceled while it was resolving its images says (HACK-3008):
+ * the native VM may have been started for it, and a finished download stays.
+ */
+export const NATIVE_AUTHORED_CANCELED_IMAGES_NOTE =
+  "Native project start was canceled while its images were being resolved; no project service was started and no startup intent was reserved. The native runtime stays as it is, and an image that finished downloading is kept.";
 
 /** What a start canceled while it was starting the native VM says (HACK-3007). */
 export function nativeAuthoredCanceledRuntimeStartNote(): string {
@@ -521,20 +533,27 @@ function startupRefusal(error: unknown): number {
  * When the runtime refused to boot it for disk, memory or host state
  * (HACK-3001) the message is that refusal with its numbers, and `admission`
  * carries the reasons as for a Compose-format start.
+ * For an image reference that was refused or could not be resolved
+ * (HACK-3008) the message names each service, its reference and the cause,
+ * and `images` carries the same as `{ workloads, reference, code, reason }`
+ * entries; a refused reference form is `E_NATIVE_PROJECT_UNSUPPORTED`.
  * Pure.
  */
 export function nativeAuthoredStartRefusal(
   error: NativeAuthoredProjectStartError
 ): HackCliError {
   let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
-  if (error.nativeCode === "native_graph_subset") {
+  if (
+    error.nativeCode === "native_graph_subset" ||
+    error.imageUnsupported === true
+  ) {
     code = "E_NATIVE_PROJECT_UNSUPPORTED";
   } else if (error.environmentName) {
     code = error.environmentName.code;
   }
   return new HackCliError({
     code,
-    message: error.runtimeStart ?? error.message,
+    message: error.runtimeStart ?? error.imageReport ?? error.message,
     detail: {
       outcome: error.outcome,
       canceled: error.canceled,
@@ -544,6 +563,7 @@ export function nativeAuthoredStartRefusal(
       ...nativeStartRefusalDetail(error.subsetRefusals),
       ...(error.routeUnanswered ? { route: error.routeUnanswered } : {}),
       ...(error.admission ? { admission: error.admission } : {}),
+      ...nativeAuthoredImageRefusalDetail(error.imageRefusals),
     },
   });
 }
@@ -1553,6 +1573,18 @@ function startupSelection(
       },
       notice: writeStartNotice,
       onLeaseWait: reportNativeStartLeaseWait,
+    },
+    // HACK-3008: image references are resolved before the plan. Downloads
+    // have their own bound, so a detached owner reports the phase to its
+    // launcher as a Compose-format start does, and each resolved reference
+    // as a notice with the content ID it resolved to.
+    images: {
+      starting: () => nativeDetachedUpProgress("images"),
+      resolved: () => nativeDetachedUpProgress("services"),
+      notice: writeStartNotice,
+      onWait: reportNativeImageDownloadWait,
+      env: input.env,
+      tagMode: input.options.imageTagMode,
     },
     // HACK-2962: a graph owner killed under a ready run ends this command as
     // a crash would, so `hack down` can recover the run.

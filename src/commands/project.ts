@@ -8834,6 +8834,7 @@ async function handleUpUnlocked({
     json: args.options.json,
     detach: args.options.detach,
     services: args.positionals.services,
+    imageTagMode: nativeImageTagMode(args.options),
     unsupportedOptions: Boolean(args.options.target || args.options.progress),
   });
   if (authored !== null) {

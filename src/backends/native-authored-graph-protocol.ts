@@ -45,6 +45,12 @@ export type NativeAuthoredReview = {
       readonly local_resolution_hash: string;
       readonly environment_policy_hash: string;
       readonly selected_profiles: readonly string[];
+      /**
+       * Present only when the graph source pinned authored image references
+       * to content IDs (HACK-3008): the hash of those pins, which the review
+       * identity covers. Absent, the review is what it was before.
+       */
+      readonly image_pins_hash?: string;
     };
   };
   readonly review_id: string;
@@ -417,16 +423,21 @@ export function parseNativeAuthoredReview(
     !hash(provenance.namespace) ||
     typeof provenance.run !== "string" ||
     !HEX32.test(provenance.run) ||
-    !fields(input, [
-      "semantic_hash",
-      "local_resolution_hash",
-      "environment_policy_hash",
-      "selected_profiles",
-    ]) ||
+    !fields(
+      input,
+      [
+        "semantic_hash",
+        "local_resolution_hash",
+        "environment_policy_hash",
+        "selected_profiles",
+      ],
+      ["image_pins_hash"]
+    ) ||
     !hash(input.semantic_hash) ||
     !hash(input.local_resolution_hash) ||
     !hash(input.environment_policy_hash) ||
-    !profiles(input.selected_profiles)
+    !profiles(input.selected_profiles) ||
+    !(input.image_pins_hash === undefined || hash(input.image_pins_hash))
   ) {
     return refused();
   }
@@ -441,6 +452,11 @@ export function parseNativeAuthoredReview(
         local_resolution_hash: input.local_resolution_hash,
         environment_policy_hash: input.environment_policy_hash,
         selected_profiles: [...input.selected_profiles],
+        // Last and only when present, as the runtime serializes it: the
+        // identity below hashes this exact text.
+        ...(input.image_pins_hash === undefined
+          ? {}
+          : { image_pins_hash: input.image_pins_hash }),
       },
     },
     review_id: value.review_id,

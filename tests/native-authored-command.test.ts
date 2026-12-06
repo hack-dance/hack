@@ -39,6 +39,7 @@ import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client
 import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
+  NATIVE_AUTHORED_CANCELED_IMAGES_NOTE,
   NATIVE_AUTHORED_COMMAND_ENV_KEYS,
   nativeAuthoredCanceledRuntimeStartNote,
   nativeAuthoredCommandEnvironment,
@@ -50,6 +51,7 @@ import {
   nativeAuthoredStartStartedNothing,
   tryNativeAuthoredCommand,
 } from "../src/lib/native-authored-command.ts";
+import { NativeAuthoredImageError } from "../src/lib/native-authored-image-references.ts";
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
 import { NativeEnvironmentNameError } from "../src/lib/native-environment-name-error.ts";
 import { refuseUnsupportedNativeUpOptions } from "../src/lib/native-up-refusals.ts";
@@ -1169,6 +1171,7 @@ macTest(
       instance: "feature/$exact",
       profiles: ["b", "a"],
       overlay: "dev",
+      imageTagMode: "offline" as const,
     };
     const original = { ...selected.env };
     const observed: Startup[] = [];
@@ -1205,6 +1208,8 @@ macTest(
     });
     expect(startup.profiles).toEqual(["b", "a"]);
     expect(startup.overlay).toBe("dev");
+    // HACK-3008: `up --offline` reaches the step that resolves images.
+    expect(startup.images?.tagMode).toBe("offline");
     expect(startup.startupTimeoutMs).toBe(1500);
     expect(startup.run).toMatch(/^[a-f0-9]{32}$/);
     expect(startup.signal?.aborted).toBe(false);
@@ -1637,6 +1642,144 @@ test("HACK-3007: a start canceled while the native VM was starting says the runt
     "Native project start was canceled while the native runtime was starting; no project service was started and no startup intent was reserved. The native runtime may be running: run "
   );
   expect(note).toEndWith("doctor for its state.");
+});
+
+/** A start that ended while resolving its image references, as the start module reports it. */
+function imageFailure(
+  images: unknown,
+  opts: {
+    readonly outcome?: NativeAuthoredProjectStartError["outcome"];
+    readonly stage?: NativeAuthoredProjectStartError["stage"];
+  } = {}
+): NativeAuthoredProjectStartError {
+  return new NativeAuthoredProjectStartError({
+    outcome: opts.outcome ?? "not-started",
+    canceled: false,
+    stage: opts.stage ?? "images",
+    nativeCode:
+      images instanceof NativeAuthoredImageError
+        ? images.refusals[0]?.code
+        : undefined,
+    images,
+  });
+}
+
+test("HACK-3008: an image that could not be pulled is reported by service, reference and cause", () => {
+  const refusals = [
+    {
+      workloads: ["api", "web"],
+      reference: "busybox:9.99",
+      code: "registry_image_not_found",
+      reason: "was not found in its registry; check the name and the tag",
+    },
+  ];
+  const error = imageFailure(new NativeAuthoredImageError(refusals, false));
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(cli.message).toBe(
+    "Services api, web: image busybox:9.99 was not found in its registry; check the name and the tag (registry_image_not_found).\nNo service of this project was started and nothing is retained."
+  );
+  expect(cli.message).not.toContain("native_graph_admission");
+  expect(cli.message).not.toContain("Values omitted");
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "images",
+    nativeCode: "registry_image_not_found",
+    images: refusals,
+  });
+  // Nothing of the project exists, so `up -d` and `up --json` print the same.
+  expect(nativeAuthoredStartStartedNothing(error)).toBe(true);
+  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
+});
+
+test("HACK-3008: a refused reference form is an unsupported project, named the same way", () => {
+  const refusals = [
+    {
+      workloads: ["web"],
+      reference: "Bad/Name:1",
+      code: "native_image_reference",
+      reason:
+        "is not an image reference the native engine can pull; use name:tag, registry-host/name:tag, name@sha256:<digest> or a sha256:<image ID> (a local registry needs HACK_NATIVE_LOCAL_REGISTRIES)",
+    },
+    {
+      workloads: ["db"],
+      code: "native_image_reference",
+      reason:
+        "is not an image reference the native engine accepts; use name:tag, registry-host/name:tag, name@sha256:<digest> or a sha256:<image ID>",
+    },
+  ];
+  const error = imageFailure(new NativeAuthoredImageError(refusals, true));
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(cli.message).toBe(
+    `Service web: image Bad/Name:1 ${refusals[0]?.reason} (native_image_reference).\nService db: its image ${refusals[1]?.reason} (native_image_reference).\nNothing was started. Correct the project's configuration; hack config validate checks it before hack up.`
+  );
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "images",
+    nativeCode: "native_image_reference",
+    images: refusals,
+  });
+  expect(nativeAuthoredStartReachesLauncher(error)).toBe(true);
+});
+
+test("HACK-3008: a pull_policy is refused by service with its own code before anything starts", () => {
+  const refusals = [
+    {
+      workloads: ["api", "web"],
+      code: "native_image_pull_policy",
+      reason:
+        "has a pull_policy, which the native engine does not apply; remove the field (a missing image is pulled, a present one is used as it is)",
+    },
+  ];
+  const error = imageFailure(new NativeAuthoredImageError(refusals, true));
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(cli.message).toBe(
+    `Services api, web: the image of each ${refusals[0]?.reason} (native_image_pull_policy).\nNothing was started. Correct the project's configuration; hack config validate checks it before hack up.`
+  );
+  expect(cli.message).not.toContain("native_graph_subset");
+  expect(cli.detail).toMatchObject({
+    stage: "images",
+    nativeCode: "native_image_pull_policy",
+    images: refusals,
+  });
+});
+
+test("HACK-3008: the image report is kept only for a genuine image refusal of a start that started nothing", () => {
+  const refusal = new NativeAuthoredImageError(
+    [
+      {
+        workloads: ["web"],
+        reference: "busybox:1",
+        code: "x",
+        reason: "is refused",
+      },
+    ],
+    true
+  );
+  for (const error of [
+    imageFailure(refusal, { outcome: "retained" }),
+    imageFailure(refusal, { outcome: "removed", stage: "runtime" }),
+    imageFailure(new Error("Service web: image busybox:1 is refused (x).")),
+    imageFailure({ refusals: refusal.refusals, unsupported: true }),
+  ]) {
+    expect(error.imageReport).toBeUndefined();
+    expect(error.imageRefusals).toBeUndefined();
+    expect(error.imageUnsupported).toBeUndefined();
+    expect(nativeAuthoredStartRefusal(error).detail).not.toHaveProperty(
+      "images"
+    );
+    expect(nativeAuthoredStartRefusal(error).message).not.toContain("busybox");
+  }
+});
+
+test("HACK-3008: a start canceled while resolving images says what stays", () => {
+  expect(NATIVE_AUTHORED_CANCELED_IMAGES_NOTE).toStartWith(
+    "Native project start was canceled while its images were being resolved; no project service was started and no startup intent was reserved."
+  );
 });
 
 onDarwinTest(

@@ -154,6 +154,18 @@ rewords a Doctor row runs every Doctor test on its Linux shards, where the cases
 that need macOS skip themselves. Together they take about two Linux minutes when
 all are selected, most of it in `tests/doctor-fix-noninteractive.test.ts`. A
 test fails when a Doctor test file would run only on macOS.
+`tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
+the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
+on the Compose backend, which need no engine, and takes about ten Linux seconds.
+`tests/native-compose-storage-docker-client.test.ts` runs on both hosts for a
+different reason: each host's C compiler builds the fake Docker client of the
+storage command fixture, storage command tests of both pools use that client,
+and this file holds it to the shell client it replaces. It takes about a second.
+The
+deferral report separates files already run on Linux
+from files awaiting all execution; both still await macOS qualification.
+Each file retains its suite
+working directory and Bun preload.
 
 ### Which pool a test file runs in
 
@@ -195,18 +207,6 @@ On macOS the temp folder is behind a symlink; on Linux only the symlinked
 file mode or a path leaves the macOS pool, add it to
 `scripts/test-shard-symlink-temp-files.json`. The files that left the macOS pool
 when the table was introduced and make such an assertion are in that list.
-`tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
-the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
-on the Compose backend, which need no engine, and takes about ten Linux seconds.
-`tests/native-compose-storage-docker-client.test.ts` runs on both hosts for a
-different reason: each host's C compiler builds the fake Docker client of the
-storage command fixture, storage command tests of both pools use that client,
-and this file holds it to the shell client it replaces. It takes about a second.
-The
-deferral report separates files already run on Linux
-from files awaiting all execution; both still await macOS qualification.
-Each file retains its suite
-working directory and Bun preload.
 
 The candidate job follows its crate, its config-compiler path dependency, guest, launcher, helper/toolchain and CI
 inputs. The compiler's native host matrix follows its crate/build/toolchain/CI

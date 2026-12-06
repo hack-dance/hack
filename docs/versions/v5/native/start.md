@@ -121,6 +121,21 @@ when it gave one, and `hack doctor` as the next command. `up -d` and
 `up --json` report the same line. A Mac short of free disk or memory is refused
 in the same words for both formats (see below).
 
+A native-format start can also fail after the VM is up. `up` then says what the
+start left behind and, on the next line, the cause the runtime named:
+
+```text
+E_STARTUP_INCOMPLETE: Native authored startup failed (graph_image_not_loaded); stage runtime; exact native cleanup was confirmed. Values omitted.
+Service web: image sha256:… is not loaded in the native VM, and an image named by its content ID cannot be pulled. Name the image by tag or as name@sha256:<digest> in the project configuration; the start then pulls it.
+```
+
+A VM that was created without room for a route or a published port says
+"Runtime: The pool has no application bridge capacity." and how to start in a
+new native home. `up -d` and `up --json` print the same code and lines, and
+`--json` carries the cause in `error.detail.cause`. "Native detached startup
+was not confirmed" is left for a background start that ended without reporting
+anything: run `hack ps` to see what it left.
+
 A native-format project names each service's image in one of four ways:
 `name:tag`, a name with a registry host (`ghcr.io/org/app:1.2`),
 `name@sha256:<digest>`, or a `sha256:` image ID. Before `hack up` starts any

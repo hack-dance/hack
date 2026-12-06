@@ -96,6 +96,12 @@ import {
   nativeAuthoredRouteUnansweredText,
 } from "./native-authored-route-https.ts";
 import {
+  type NativeAuthoredOwnerFailure,
+  type NativeAuthoredStartCause,
+  nativeAuthoredStartCause,
+  nativeAuthoredStartCauseOf,
+} from "./native-authored-start-cause.ts";
+import {
   type NativeAuthoredStorageTool,
   nativeAuthoredStorageToolRequired,
   resolveNativeAuthoredStorageTool,
@@ -132,6 +138,11 @@ type Inputs = Awaited<ReturnType<typeof acquireNativeExecutionInputs>>;
  * source were retired. Nothing is retained.
  */
 type Outcome = "not-started" | "removed" | "retained" | "unreserved";
+/** The compiled plan and the references a start resolved, for a named image. */
+type StartImages = {
+  readonly plan: unknown;
+  readonly pins: NativeAuthoredImagePins | undefined;
+};
 const STAGES = [
   "selection",
   "admission",
@@ -220,6 +231,21 @@ function routeUnansweredOf(
   value: unknown
 ): NativeAuthoredRouteUnanswered | undefined {
   return canceled ? undefined : nativeAuthoredRouteUnanswered(value);
+}
+
+/**
+ * The cause the graph owner named for a failed start (HACK-3012), checked. A
+ * canceled start was ended by its user, and a start whose route did not
+ * answer is reported by this frontend, so neither repeats the owner.
+ */
+function ownerCauseOf(opts: {
+  readonly canceled: boolean;
+  readonly routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
+  readonly value: unknown;
+}): NativeAuthoredStartCause | undefined {
+  return opts.canceled || opts.routeUnanswered
+    ? undefined
+    : nativeAuthoredStartCauseOf(opts.value);
 }
 
 /** The extra line that names the route that did not answer and its port. */
@@ -381,6 +407,15 @@ export class NativeAuthoredProjectStartError extends Error {
   readonly imageRefusals?: readonly NativeAuthoredImageRefusal[];
   /** The reference form is refused, so the configuration must change. */
   readonly imageUnsupported?: boolean;
+  /**
+   * What the run's graph owner said when it ended the start (HACK-3012): its
+   * code, the service it named and one line with the cause and, when this
+   * frontend knows one, what to do. Absent when the owner named no cause, for
+   * a canceled start and beside {@link routeUnanswered}, which is the
+   * frontend's own account of the same failure. `hack up` prints the line
+   * after the outcome and `hack up --json` reports it as `error.detail.cause`.
+   */
+  readonly ownerCause?: NativeAuthoredStartCause;
 
   constructor(opts: {
     readonly outcome: Outcome;
@@ -409,6 +444,12 @@ export class NativeAuthoredProjectStartError extends Error {
     readonly admission?: unknown;
     /** Only a genuine image refusal is used, by its own closed sentences. */
     readonly images?: unknown;
+    /**
+     * The cause the graph owner named (HACK-3012), as
+     * `nativeAuthoredStartCause` rendered it. Checked again here; anything
+     * that is not the closed shape is ignored.
+     */
+    readonly ownerCause?: unknown;
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -456,9 +497,17 @@ export class NativeAuthoredProjectStartError extends Error {
       opts.routeUnanswered
     );
     const route = routeUnansweredLine(routeUnanswered);
+    const ownerCause = ownerCauseOf({
+      canceled: opts.canceled,
+      routeUnanswered,
+      value: opts.ownerCause,
+    });
     super(
-      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${route}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${route}${ownerCause ? `\n${ownerCause.reason}` : ""}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
     );
+    if (ownerCause) {
+      this.ownerCause = ownerCause;
+    }
     this.routeUnanswered = routeUnanswered;
     this.runtimeStart = vmStart?.text;
     this.admission = vmStart?.admission;
@@ -1525,9 +1574,7 @@ async function runPreparedLifecycle(ctx: {
   readonly removed: () => void;
   readonly unreserved: () => void;
   readonly hookRetired: () => void;
-  readonly nativeCode: (
-    diagnostic: Pick<NativeExitDiagnostic, "nativeCode" | "nativeCauseCode">
-  ) => void;
+  readonly nativeCode: (diagnostic: NativeAuthoredOwnerFailure) => void;
   /** The shared HTTPS lease of the run's one route, when it has one. */
   readonly routeHttps: NativeAuthoredRouteHttps;
 }): Promise<number> {
@@ -1828,6 +1875,10 @@ async function failedAdmission(opts: {
   readonly routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
   /** The caller was told the project is ready before this failure. */
   readonly readyReported: boolean;
+  /** What the graph owner said when it ended the start (HACK-3012). */
+  readonly ownerFailure: NativeAuthoredOwnerFailure | undefined;
+  /** The plan and resolved references of the start, for a service's image. */
+  readonly startImages: StartImages | undefined;
 }): Promise<NativeAuthoredProjectStartError> {
   // HACK-3007: only a failed start of the native VM is reported in its words.
   const runtimeStart =
@@ -1891,6 +1942,11 @@ async function failedAdmission(opts: {
     routeUnanswered: opts.routeUnanswered,
     runtimeStart,
     images: error,
+    ownerCause: nativeAuthoredStartCause({
+      failure: opts.ownerFailure,
+      plan: opts.startImages?.plan,
+      pins: opts.startImages?.pins,
+    }),
     admission:
       error instanceof NativeRuntimeRequestError
         ? error.nativeAdmission
@@ -2061,6 +2117,9 @@ export async function serveNativeAuthoredProject(
         // refusal, so the user is told which setting to change.
         let subsetRefusals: readonly NativeStartRefusal[] | undefined;
         let nativeCauseCode: string | undefined;
+        // HACK-3012: what the graph owner said, and the images it ran.
+        let ownerFailure: NativeAuthoredOwnerFailure | undefined;
+        let startImages: StartImages | undefined;
         let routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
@@ -2218,6 +2277,7 @@ export async function serveNativeAuthoredProject(
             pauseClock,
             resumeClock,
           });
+          startImages = { plan: inputs.result.plan, pins: images.pins };
           stage = "source";
           source = await admission.prepareSource({
             run: opts.run,
@@ -2409,6 +2469,7 @@ export async function serveNativeAuthoredProject(
             nativeCode: (value) => {
               nativeCode = value.nativeCode;
               nativeCauseCode = value.nativeCauseCode;
+              ownerFailure = value;
             },
             routeHttps: createNativeAuthoredRouteHttps({
               runtime: opts.runtime,
@@ -2459,6 +2520,8 @@ export async function serveNativeAuthoredProject(
             subsetRefusals,
             routeUnanswered,
             readyReported,
+            ownerFailure,
+            startImages,
           });
           outcome = failure.outcome;
           return { ok: false as const, error: failure };

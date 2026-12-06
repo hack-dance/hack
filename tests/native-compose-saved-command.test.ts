@@ -1209,3 +1209,40 @@ test("MCP log tools read a native-format project at the working folder", async (
   expect(await logsCalls(fixture.root)).toHaveLength(2);
   expect(await readdir(fixture.leases)).toEqual([]);
 }, 60_000);
+
+/**
+ * Resolving a native-format project at the working folder is not limited to
+ * the log tools: every MCP project tool with no selector hands the folder to
+ * the CLI, which answers for its own command. Saved `ps --json` here.
+ */
+test("MCP status reads a native-format project at the working folder", async () => {
+  const fixture = await savedFixture();
+  await logsTransport({
+    dir: fixture.root,
+    script: snapshotScript(),
+    refuseInfo: true,
+  });
+  const client = await connectMcp(fixture.root);
+
+  const status = await client.callTool({
+    name: "hack.project.status",
+    arguments: {},
+  });
+
+  expect(status.isError ?? false, JSON.stringify(status)).toBe(false);
+  expect(status.structuredContent).toMatchObject({
+    ok: true,
+    data: {
+      ok: true,
+      data: {
+        composeProject: fixture.identity.composeProject,
+        stopped: false,
+        pending: false,
+      },
+    },
+  });
+  expect(await readdir(fixture.leases)).toEqual([]);
+  expect(await Bun.file(join(fixture.root, "ingress-read")).exists()).toBe(
+    false
+  );
+}, 30_000);

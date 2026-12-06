@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { nativeAuthoredExecOptions } from "../backends/native-authored-exec-options.ts";
-import type { NativeAuthoredReceipt } from "../backends/native-authored-graph-protocol.ts";
+import {
+  type NativeAuthoredReceipt,
+  type NativeAuthoredRoute,
+  nativeAuthoredRouteAddress,
+} from "../backends/native-authored-graph-protocol.ts";
 import { nativeAuthoredStopTakeover } from "../backends/native-authored-hook-takeover.ts";
 import type { NativeAuthoredPoolSettings } from "../backends/native-authored-pool-start.ts";
 import { nativeAuthoredProjectExec } from "../backends/native-authored-project-exec.ts";
@@ -44,7 +48,10 @@ import {
   releasePendingRouteLeases,
   serveNativeAuthoredProject,
 } from "../backends/native-authored-project-start.ts";
-import type { NativeAuthoredHttpsSelection } from "../backends/native-authored-route-https.ts";
+import {
+  type NativeAuthoredHttpsSelection,
+  nativeAuthoredReceiptRoute,
+} from "../backends/native-authored-route-https.ts";
 import { NativeAuthoredProjectNotStartedError } from "../backends/native-authored-runtime-binary.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
@@ -738,7 +745,7 @@ async function showStatus(options: {
       hintWhenEmpty: result.status === "not_started",
       rows: result.items.map((item) => ({
         ...item,
-        address: null,
+        address: item.address ?? null,
         state: psServiceState(item),
       })),
     });
@@ -956,6 +963,8 @@ type Seams = {
   /** Starts the stopped pool once that check found a recoverable run. */
   readonly startPool?: typeof startNativeRuntimeForAuthoredRecovery;
   readonly observe?: typeof nativeAuthoredProjectPs;
+  /** The machine's native HTTPS selection as `ps` reads it (HACK-3013). */
+  readonly httpsSelection?: typeof authoredHttpsSelection;
   /** Read-only lost-frontend probe of `ps` (HACK-2780). */
   readonly frontendLost?: typeof nativeAuthoredFrontendLost;
   readonly logs?: typeof nativeAuthoredProjectLogs;
@@ -986,11 +995,32 @@ type LifecycleInput = RunnerInput & {
   readonly forceSignal: AbortSignal;
 };
 
+/**
+ * The HTTPS port `ps` writes a published route with (HACK-3013): the machine's
+ * selection, read as a start reads it. A selection that cannot be read gives
+ * no port, so `ps` still reports the services and shows no address.
+ */
+async function statusHttpsPort(
+  input: LifecycleInput
+): Promise<number | undefined> {
+  try {
+    return (
+      await (input.seams.httpsSelection ?? authoredHttpsSelection)(
+        input,
+        await authoredProjectName(input)
+      )
+    )?.httpsPort;
+  } catch {
+    return;
+  }
+}
+
 async function runStatus(input: LifecycleInput): Promise<number> {
   const observed = await (input.seams.observe ?? nativeAuthoredProjectPs)({
     runtime: input.runtime,
     scope: input.scope,
     signal: input.signal,
+    httpsPort: await statusHttpsPort(input),
   });
   if (input.signal.aborted) {
     return 130;
@@ -1359,16 +1389,29 @@ function envFingerprintSession(
   });
 }
 
-/** Value-free detached identity uses the admitted name, as runtime metadata does. */
+/**
+ * Value-free detached identity uses the admitted name, as runtime metadata
+ * does. `address` is the published route of a routed run, which the launcher
+ * prints in its closing line as it does for a Compose-format project.
+ */
 export function nativeAuthoredUpReadyData(opts: {
   readonly projectName: string;
   readonly branch: string | null;
   readonly readiness: NativeAuthoredReceipt["readiness"];
+  /** The route the ready run published, from its receipt. */
+  readonly route?: NativeAuthoredRoute;
+  /** The HTTPS port native routes are served on, when the machine has one. */
+  readonly httpsPort?: number | null;
 }) {
+  const address = nativeAuthoredRouteAddress({
+    route: opts.route,
+    httpsPort: opts.httpsPort,
+  });
   return {
     project: opts.projectName,
     branch: opts.branch,
     composeProject: runtimeHostMetadataComposeProject(opts),
+    ...(address === undefined ? {} : { address }),
     started: Object.keys(opts.readiness).filter(
       (name) => opts.readiness[name] !== "completed"
     ),
@@ -1538,6 +1581,8 @@ function startupSelection(
           projectName: identity.projectName,
           branch: input.scope.branch,
           readiness: receipt.readiness,
+          route: nativeAuthoredReceiptRoute(receipt),
+          httpsPort: https?.httpsPort,
         })
       );
       logger.info({ message: "Project is ready. Press Ctrl-C to stop." });

@@ -1772,6 +1772,25 @@ async function requireStopPath(path: string): Promise<void> {
   }
 }
 
+/**
+ * HACK-2997: a project that was never started has no run folder. For a stop
+ * that is the same fact as a folder with no Ready or start file: no owner
+ * could be asked, and no stop request was dispatched. Raise the same routing
+ * hint, so `hack down` answers from its own read-only check of what is
+ * retained instead of the catch-all refusal. A folder that exists but cannot
+ * be held safely keeps its refusal.
+ */
+async function requireRunStore(
+  scope: NativeAuthoredProjectRunScope
+): Promise<void> {
+  await storage(scope, false, (store) => {
+    if (!store) {
+      throw new NativeAuthoredStopUnavailableError();
+    }
+    return Promise.resolve();
+  });
+}
+
 export async function stopNativeAuthoredProject(input: {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly timeoutMs: number;
@@ -1808,6 +1827,7 @@ export async function stopNativeAuthoredProject(input: {
         }
       }
     : undefined;
+  await requireRunStore(opts.scope);
   await withNativeAuthoredProjectRecoveryStorage(opts.scope, async (store) => {
     for (const path of [store.ready, store.start]) {
       await requireStopPath(path);

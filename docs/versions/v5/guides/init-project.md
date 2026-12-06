@@ -26,6 +26,50 @@ For an existing project, `hack agent onboard` prints an onboarding prompt that
 describes the services, env and routing a Hack setup should cover. See
 [Explicit agent setup](agent-first-setup.md).
 
+## Native-format project file
+
+```sh
+hack init --auto --native
+```
+
+`--native` is opt-in and experimental. It writes one project file,
+`.hack/hack.config.json` with `"schema_version": 1`, and no Compose file:
+services, routes and project settings all live in that file. It also writes the
+`.hack/README.md`, env YAML and `.gitignore`, and registers the project. Without
+the flag `hack init` writes the Compose format as before. The flag works with
+the interactive prompts and with `--auto`, `--manual`, `--name`, `--dev-host`
+and `--oauth`.
+
+Init checks the file with the config compiler before it writes anything, and
+refuses without writing when:
+
+- a Compose file in the repository root sets `ports`, `env_file` or build
+  `args`. The native format cannot express these, so init names the file,
+  service and field instead of writing a partial file. Run `hack init` without
+  `--native`, or remove those fields or move the file aside and rerun;
+- `.hack/` or another Hack project file already exists. `--native` starts a new
+  project; it does not convert or overwrite one. See
+  [Native config import](../../reference/native-config-import.md) for the
+  read-only conversion preview;
+- `--with` is also given. The onboarding prompt covers the Compose format only;
+- the compiler rejects a value, for example a dev host that is not a valid
+  hostname.
+
+Then run:
+
+```sh
+hack config validate
+hack up --detach
+hack open
+```
+
+A native-format project starts with `hack up --detach`. Its routes go through
+the global proxy, which `hack global install` sets up; start it before `hack up`.
+When discovery found nothing to run, init writes a placeholder service and says
+so: set its image and command before `hack up`.
+[Native configuration with Compose](../../reference/native-compose-commands.md)
+lists the commands this format supports.
+
 ## Check the result
 
 ```sh

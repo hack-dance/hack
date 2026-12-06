@@ -217,6 +217,13 @@ last request showed; `hack up -d` and `--json` report the same once the cleanup
 is confirmed. [Troubleshooting](../troubleshooting.md) lists the three cases
 and what to change.
 
+`hack down` in a native-format project that has nothing running and nothing
+retained prints "Nothing to recover: no native project state is retained for
+this selection; nothing was changed." and exits 0. That is the answer for a
+project that was never started and for one that was already stopped, so a
+teardown step can run `hack down` in every project. It still fails when a stop
+could not be confirmed or the run's ownership changed.
+
 Older `hack-next` versions cannot read these run receipts. Run `hack down`
 before you roll back.
 

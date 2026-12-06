@@ -1,5 +1,6 @@
 --------------------------- MODULE RoutingReads ---------------------------
-(* The order of reads and effects in a routed adoption (HACK-2986).
+(* The order of reads and effects in a routed adoption (HACK-2986), and the
+   rollback of a new route claim when preparation is refused (HACK-2987).
 
    One Hack process runs one command step by step: `hack up` or `hack down`
    on an adopted routed project, a leased command (`ps`, `logs`, `exec`,
@@ -32,11 +33,13 @@
    one gap (ForeignAt). A window in NoWindow is not run at all.
    DiscardOnRefusal = FALSE keeps a staged receipt after a refusal.
    HandoffFirst = FALSE releases the route claims before the receipt records
-   the handoff. *)
+   the handoff. RollbackAtStore = FALSE is the order before HACK-2987: a
+   refusal at the store's read of the new generation keeps the new route
+   claim. *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Commands, NoEngine, NoWindow, ForeignAt, DiscardOnRefusal,
-          HandoffFirst
+          HandoffFirst, RollbackAtStore
 
 VARIABLES cmd, pc, status, lock, engine, local, run, proxy, phase, pending,
           handoff, claims, layout, staged, obs, misuse, bad, flipped,
@@ -171,13 +174,17 @@ Advance ==
   /\ status' = IF pc = Len(Prog) THEN "done" ELSE status
 
 \* A refusal leaves the lock and discards a staged receipt. Preparation
-\* rolls its new route claim back while it still holds the live attempt:
-\* at the two rechecks after the generation folder, not at the store's read.
+\* holds the live attempt of its new route claim until the receipt names the
+\* generation, and rolls the claim back at every refusal before that: at the
+\* two rechecks after the generation folder and at the store's read.
+RollbackSteps ==
+  {"B5", "B6"} \cup (IF RollbackAtStore THEN {"B7"} ELSE {})
+
 Refuse ==
   /\ status' = "refused"
   /\ lock' = "free"
   /\ staged' = (staged /\ ~DiscardOnRefusal)
-  /\ claims' = IF Cur.n \in {"B5", "B6"} THEN "none" ELSE claims
+  /\ claims' = IF Cur.n \in RollbackSteps THEN "none" ELSE claims
   /\ UNCHANGED <<cmd, pc, engine, local, run, proxy, phase, pending, handoff,
                  layout, obs, misuse, bad, flipped, foreignAt>>
 
@@ -393,17 +400,22 @@ HandoffOrder ==
   /\ claims = "attempt" => pending # "none"
   /\ pending = "prospective" => claims = "attempt"
 
-\* A refused preparation leaves no route claim that no receipt names. It
-\* does not hold for a change made between the last recheck and the store's
-\* read (control `stranded-claim`), with or without this change.
+\* A refused preparation leaves no route claim that no receipt names. Before
+\* HACK-2987 it did not hold for a change made after the last recheck and
+\* before the store's read (control `stranded-before`).
 NoStrandedClaim == status = "refused" => ~(claims = "held" /\ phase = "none")
 
-Safe ==
+\* The read and effect order alone: what the order before HACK-2987 holds.
+ReadsSafe ==
   /\ TypeOK
   /\ NoUnprovenEffect
   /\ ReuseRule
   /\ NothingStagedAfterRefusal
   /\ HandoffOrder
+
+Safe ==
+  /\ ReadsSafe
+  /\ NoStrandedClaim
 
 \* Reachability: the command in Commands does finish.
 NeverDone == status # "done"

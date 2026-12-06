@@ -1,4 +1,5 @@
 import { expect, spyOn } from "bun:test";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -14,8 +15,10 @@ import {
 
 // HACK-2986: a routed adoption takes fewer complete Docker reads. The
 // lock-free load, the read before the routing runner, the entry of each
-// routing proof and three of preparation's rechecks no longer read the engine;
-// the complete read nearest each effect stays. Each case here makes one
+// routing proof and preparation's rechecks no longer read the engine; the
+// complete read nearest each effect stays. HACK-2987: preparation's last
+// complete read is the store's read of the new generation, and a refusal
+// there or at the save rolls the new route claim back. Each case here makes one
 // foreign change inside a window where a read was dropped or reused, and holds
 // that the read which remains refuses it before the effect it guards. The
 // change is to the volume, which only a complete read looks at: a routing
@@ -115,6 +118,42 @@ function watchReceiptCommits(
     }
   });
   return {
+    restore: () => {
+      if (h.canRestore()) {
+        spy.mockRestore();
+      }
+    },
+  };
+}
+/** The marker a rolled-back route claim attempt publishes. */
+const isClaimRollback = (path: unknown) =>
+  isRouteClaimFile(path) && String(path).endsWith("/aborted.json");
+/**
+ * Runs `at` once, when a saved generation's manifest is first opened for
+ * reading: the start of the store's read of a new generation, after every
+ * recheck of preparation.
+ */
+function atFirstManifestRead(h: RetainedRoutingFixture, at: () => void) {
+  const original = fs.open;
+  let seen = false;
+  const spy = spyOn(fs, "open").mockImplementation((async (
+    ...args: Parameters<typeof fs.open>
+  ) => {
+    const [path, flags] = args;
+    if (
+      !seen &&
+      typeof flags === "number" &&
+      (flags & (constants.O_WRONLY | constants.O_RDWR)) === 0 &&
+      String(path).includes("/generations/") &&
+      String(path).endsWith("/manifest.json")
+    ) {
+      seen = true;
+      at();
+    }
+    return await original(...args);
+  }) as typeof fs.open);
+  return {
+    seen: () => seen,
     restore: () => {
       if (h.canRestore()) {
         spy.mockRestore();
@@ -443,6 +482,7 @@ routedCase(
   async (h) => {
     const store = await h.store();
     const original = h.model.volumeBirth;
+    const claims = watchClaimWrites(h);
     let volumeReads = 0;
     try {
       const receiptBefore = await readFile(h.receiptPath, "utf8");
@@ -450,8 +490,8 @@ routedCase(
         if (isVolumeRead(args)) {
           volumeReads += 1;
           // Right after the read before the generation folder took its last
-          // look at this fact. The recheck after the manifest reads the
-          // sources only; the complete read before the route claim is kept
+          // look at this fact. The two rechecks after the manifest read the
+          // sources only; the store's complete read of the new generation
           // follows.
           if (volumeReads === 4) {
             h.model.volumeBirth = CHANGED_BIRTH;
@@ -460,9 +500,10 @@ routedCase(
         return Promise.resolve();
       };
       await red(h, store.prepare({ binary: h.compiler }));
-      // The baseline, the read before the first write, the read that keeps
-      // the claim. The store's read of the new generation never ran.
+      // The baseline, the read before the first write, the store's read of
+      // the new generation.
       expect(volumeReads).toBe(6);
+      expect(claims.written.filter(isClaimRollback)).toHaveLength(1);
       expect(await readFile(h.receiptPath, "utf8")).toBe(receiptBefore);
       expect(await stagedReceipts(h)).toEqual([]);
       // The route claim was rolled back: the same preparation succeeds once
@@ -474,6 +515,103 @@ routedCase(
     } finally {
       Reflect.deleteProperty(h.hooks, "afterProbe");
       h.model.volumeBirth = original;
+      claims.restore();
+      await store.close();
+    }
+  }
+);
+
+// HACK-2987. Before it, this change was refused with the new route claim
+// held and no receipt naming it, and every later preparation in the project
+// stopped on that claim.
+routedCase(
+  "a change made between preparation's last recheck and the store's read is refused with the route claim rolled back",
+  async (h) => {
+    const store = await h.store();
+    const original = h.model.volumeBirth;
+    const claims = watchClaimWrites(h);
+    let volumeReadsAfterChange = 0;
+    const manifest = atFirstManifestRead(h, () => {
+      h.model.volumeBirth = CHANGED_BIRTH;
+    });
+    try {
+      const receiptBefore = await readFile(h.receiptPath, "utf8");
+      h.hooks.afterProbe = (args) => {
+        if (manifest.seen() && isVolumeRead(args)) {
+          volumeReadsAfterChange += 1;
+        }
+        return Promise.resolve();
+      };
+      await red(h, store.prepare({ binary: h.compiler }));
+      expect(manifest.seen()).toBe(true);
+      // The store's complete read ran after the change and refused it.
+      expect(volumeReadsAfterChange).toBe(2);
+      // The claim was acquired, then rolled back by the attempt that held it.
+      expect(claims.written.length).toBeGreaterThan(1);
+      expect(claims.written.filter(isClaimRollback)).toHaveLength(1);
+      expect(await readFile(h.receiptPath, "utf8")).toBe(receiptBefore);
+      expect(await stagedReceipts(h)).toEqual([]);
+      // The same preparation succeeds once the change is gone, on a store
+      // opened afterwards and on the one that was refused.
+      Reflect.deleteProperty(h.hooks, "afterProbe");
+      h.model.volumeBirth = original;
+      const second = await h.store();
+      try {
+        const generation = await second.prepare({ binary: h.compiler });
+        expect(generation.report.adoption_generation_version).toBe(14);
+      } finally {
+        await second.close();
+      }
+    } finally {
+      Reflect.deleteProperty(h.hooks, "afterProbe");
+      h.model.volumeBirth = original;
+      manifest.restore();
+      claims.restore();
+      await store.close();
+    }
+  }
+);
+
+routedCase(
+  "a refusal after the prepared receipt is committed keeps the route claim the receipt names",
+  async (h) => {
+    const store = await h.store();
+    const claims = watchClaimWrites(h);
+    let replaced = false;
+    // Right after the commit, the receipt is replaced by a copy with the same
+    // content: the save's read of what it published refuses.
+    const original = fs.rename;
+    const spy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      await original(from, to);
+      if (!replaced && String(to) === h.receiptPath) {
+        replaced = true;
+        const copy = `${h.receiptPath}.copy`;
+        await fs.copyFile(h.receiptPath, copy);
+        await original(copy, h.receiptPath);
+      }
+    });
+    try {
+      await red(h, store.prepare({ binary: h.compiler }));
+      expect(replaced).toBe(true);
+      const saved = await h.receipt();
+      expect(saved.prepared).not.toBeNull();
+      expect(saved.routingHandoff).toBe("held");
+      expect(claims.written.filter(isClaimRollback)).toEqual([]);
+      expect(await stagedReceipts(h)).toEqual([]);
+      // The receipt names the generation and its claim is still held: a store
+      // opened afterwards loads it.
+      const second = await h.store();
+      try {
+        const prepared = await second.loadPrepared();
+        expect(prepared?.report.adoption_generation_version).toBe(14);
+      } finally {
+        await second.close();
+      }
+    } finally {
+      if (h.canRestore()) {
+        spy.mockRestore();
+      }
+      claims.restore();
       await store.close();
     }
   }

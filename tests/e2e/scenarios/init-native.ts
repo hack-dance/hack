@@ -59,8 +59,10 @@ function listedProject(opts: {
  * What this does not prove: the file is edited before `up` for the hosted
  * runner. The image becomes the cached `oven/bun:1.4.4-slim` content ID with
  * `pull_policy: never` (the default init image is not cached and this
- * scenario never pulls), and the route is removed (the runner has no global
- * proxy, which a routed native-format start needs). The services, commands,
+ * scenario never pulls), and the route and the `open` preference are removed
+ * (the runner has no global proxy, which a routed native-format start needs,
+ * and `open` without a route is refused at start). The result is the file
+ * init writes for a project with no routed service. The services, commands,
  * working directory and source mount are the ones init wrote. A start of the
  * unedited file with its route is not covered here.
  */
@@ -207,7 +209,8 @@ export const initNativeComposeBackendScenario: Scenario = {
     });
 
     // Hosted-runner edits, described in the scenario comment: cached image
-    // content ID, no pull, no route. Everything else stays as init wrote it.
+    // content ID, no pull, no route and no open preference. Everything else
+    // stays as init wrote it.
     if (!(isRecord(config) && isRecord(config.services))) {
       throw new Error("init --native project file has no services");
     }
@@ -219,7 +222,7 @@ export const initNativeComposeBackendScenario: Scenario = {
         pull_policy: "never",
       };
     }
-    const { routes: _routes, ...unrouted } = config;
+    const { routes: _routes, open: _open, ...unrouted } = config;
     const startable = `${JSON.stringify({ ...unrouted, services }, null, 2)}\n`;
     await Bun.write(configPath, startable);
     await cli(["config", "validate"]);

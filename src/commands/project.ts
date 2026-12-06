@@ -266,6 +266,7 @@ import {
   buildBackingServiceFindings,
   type InitScaffoldFormat,
   initNativeNextSteps,
+  nativeInitConfigIsRouted,
   nativeInitEngineNotice,
   nativeInitPlaceholderNotice,
   nativeInitUncheckedComposeNotice,
@@ -5951,6 +5952,7 @@ async function finishNativeInit(opts: {
   readonly placeholder: boolean;
 }): Promise<number> {
   const { repoRoot, hackDir, configFile } = opts;
+  const routed = nativeInitConfigIsRouted(opts.config);
   await assertNativeInitConfigAccepted({ config: opts.config });
   await assertNativeInitTargetEmpty({ repoRoot, hackDir });
   await ensureDir(hackDir, 0o755);
@@ -5961,6 +5963,7 @@ async function finishNativeInit(opts: {
     file: resolve(hackDir, "README.md"),
     content: renderNativeHackFolderReadme({
       devHost: opts.devHost,
+      routed,
       oauthAliasHost: resolveProjectOauthAliasHost({
         devHost: opts.devHost,
         oauth: {
@@ -6006,7 +6009,7 @@ async function finishNativeInit(opts: {
     );
   }
 
-  const next = initNativeNextSteps({ devHost: opts.devHost });
+  const next = initNativeNextSteps({ devHost: opts.devHost, routed });
   const configPath = `${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_CONFIG_FILENAME}`;
   if (opts.report === "note") {
     note(

@@ -230,6 +230,26 @@ export function nativeInitUncheckedComposeNotice(file: string): string {
   return `${file} could not be read as a Compose file, so it was not checked for fields the native format cannot express (ports, env_file, build args).`;
 }
 
+function topLevelKeys(config: string): readonly string[] {
+  try {
+    const parsed: unknown = JSON.parse(config);
+    return isRecord(parsed) ? Object.keys(parsed) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Whether the rendered project file has any HTTP route. */
+export function nativeInitConfigIsRouted(config: string): boolean {
+  return topLevelKeys(config).includes("routes");
+}
+
+/** Whether the compiler plans routing for the file: it has `routes` or `open`. */
+function nativeInitConfigPlansRouting(config: string): boolean {
+  const keys = topLevelKeys(config);
+  return keys.includes("routes") || keys.includes("open");
+}
+
 /**
  * Runs the rendered project file through the bundled config compiler, the
  * same check as `hack config validate`, so init never writes a file that
@@ -247,7 +267,9 @@ export async function assertNativeInitConfigAccepted(opts: {
   try {
     result = await resolveNativeConfig({
       input: new TextEncoder().encode(opts.config),
-      requireRoutingPlanning: true,
+      // As `hack config validate` does: routing is planned only for a file
+      // that asks for it.
+      requireRoutingPlanning: nativeInitConfigPlansRouting(opts.config),
     });
   } catch (error: unknown) {
     if (error instanceof NativeConfigCompilerError) {
@@ -289,10 +311,13 @@ export function buildBackingServiceFindings(opts: {
 /**
  * Follow-up commands `hack init --native` prints. A native-format project on
  * the Compose engine starts detached only, and its routes need the global
- * proxy to be running first.
+ * proxy to be running first. A project with no HTTP route has nothing to
+ * open, so its steps end with `hack ps`.
  */
 export function initNativeNextSteps(opts: {
   readonly devHost: string;
+  /** Whether the project file has an HTTP route (default true). */
+  readonly routed?: boolean;
   /** Renders a command for the launcher the user ran. */
   readonly command?: (args: readonly string[]) => string;
 }): {
@@ -304,6 +329,14 @@ export function initNativeNextSteps(opts: {
   const validate = command(["config", "validate"]);
   const up = command(["up", "--detach"]);
   const open = command(["open"]);
+  if (opts.routed === false) {
+    const ps = command(["ps"]);
+    return {
+      commands: [validate, up, ps],
+      autoCommand: `${validate} && ${up} && ${ps}`,
+      routing: `No service has an HTTP route, so there is nothing to open yet; add one under routes.http in ${NATIVE_CONFIG_PATH} to serve a service at ${opts.devHost}.`,
+    };
+  }
   return {
     commands: [validate, up, open],
     autoCommand: `${validate} && ${up} && ${open}`,
@@ -326,6 +359,8 @@ export function renderNativeHackFolderReadme(opts: {
   readonly devHost: string;
   /** OAuth-safe alias host, when the project enables one. */
   readonly oauthAliasHost?: string | null;
+  /** Whether the project file has an HTTP route (default true). */
+  readonly routed?: boolean;
 }): string {
   const example = {
     services: {
@@ -366,6 +401,13 @@ export function renderNativeHackFolderReadme(opts: {
     "",
     "## Hostnames",
     "",
+    ...(opts.routed === false
+      ? [
+          "No service has an HTTP route yet, so nothing is served and `hack open` has",
+          "nothing to open. Once `routes.http` has an entry:",
+          "",
+        ]
+      : []),
     `- Primary app: https://${opts.devHost}`,
     `- Other routes: https://<hostname>.${opts.devHost} (e.g. api.${opts.devHost})`,
     ...(opts.oauthAliasHost

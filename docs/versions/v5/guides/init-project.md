@@ -66,7 +66,9 @@ hack open
 A native-format project starts with `hack up --detach`. Its routes go through
 the global proxy, which `hack global install` sets up; start it before `hack up`.
 When discovery found nothing to run, init writes a placeholder service and says
-so: set its image and command before `hack up`.
+so: set its image and command before `hack up`. When no service serves HTTP,
+the file has no `routes` and no `open` preference, and the steps end with
+`hack ps` in place of `hack open`.
 [Native configuration with Compose](../../reference/native-compose-commands.md)
 lists the commands this format supports. `hack status` and `hack projects` list
 the project by name but show it as `unavailable` and do not report its state

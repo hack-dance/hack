@@ -325,6 +325,42 @@ test(
 );
 
 test(
+  "a project with no routed service gets no routes or open preference, and steps that end with ps",
+  async () => {
+    const fx = await fixture();
+    // A worker script: discovery drafts it as an internal service.
+    await withDevScript(fx, "bun worker.ts");
+
+    const init = await hack(fx, ["init", "--auto", "--native"]);
+    expect(init.exitCode, init.output).toBe(0);
+    const config = JSON.parse(
+      await readFile(join(fx.hackDir, "hack.config.json"), "utf8")
+    );
+    expect(Object.keys(config)).toEqual([
+      "schema_version",
+      "name",
+      "dev_host",
+      "oauth",
+      "services",
+    ]);
+    expect(Object.keys(config.services)).toHaveLength(1);
+    expect(init.output).toContain(
+      "Next: hack config validate && hack up --detach && hack ps"
+    );
+    expect(init.output).toContain("No service has an HTTP route");
+    expect(init.output).not.toContain("hack open");
+    expect(init.output).not.toContain("global proxy");
+    expect(await readFile(join(fx.hackDir, "README.md"), "utf8")).toContain(
+      "No service has an HTTP route yet"
+    );
+
+    const validate = await hack(fx, ["config", "validate"]);
+    expect(validate.exitCode, validate.output).toBe(0);
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
   "an existing Compose file with ports, env_file or build args is refused by field and nothing is written",
   async () => {
     const fx = await fixture();

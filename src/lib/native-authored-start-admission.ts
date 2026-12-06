@@ -128,11 +128,19 @@ export type NativeStartContext = {
   /** Whether native HTTPS is configured on this machine (HACK-2960). */
   readonly https?: boolean;
   /**
-   * Whether the project needs a host owner (lifecycle hooks or host
-   * processes); such a project cannot publish a route yet.
+   * Whether the project has host processes or host bindings; such a project
+   * cannot publish a route yet. Lifecycle hooks alone do not refuse one
+   * (HACK-2947).
    */
-  readonly hostOwner?: boolean;
+  readonly hostProcesses?: boolean;
 };
+
+/**
+ * Why a served route is still refused: the project has host processes or host
+ * bindings. A project with lifecycle hooks only publishes its route.
+ */
+export const NATIVE_ROUTE_HOST_PROCESSES_REASON =
+  "its route cannot be published yet while the project has host processes or host bindings (lifecycle hooks alone are supported)";
 
 /** One cause of a refused start: the setting to change and a fixed sentence. */
 export type NativeStartRefusal = {
@@ -145,9 +153,10 @@ export type NativeStartRefusal = {
  * per cause, in a fixed order. Empty when it starts. `open` is refused whole.
  * `routes` is refused unless {@link nativeAuthoredRoute} accepts its shape,
  * and then still needs native HTTPS on the machine and a project without
- * lifecycle hooks or host processes. Without a routing resolution (validation of one explicit file) the
- * shape cannot be judged and is not reported. This covers only these
- * refusals, not the rest of the native subset (images, mounts, readiness).
+ * host processes or host bindings. Without a routing resolution (validation
+ * of one explicit file) the shape cannot be judged and is not reported. This
+ * covers only these refusals, not the rest of the native subset (images,
+ * mounts, readiness).
  */
 export function nativeStartRefusals(
   plan: unknown,
@@ -175,11 +184,10 @@ export function nativeStartRefusals(
             "its route needs native HTTPS, which is not configured on this machine",
         });
       }
-      if (context.hostOwner === true) {
+      if (context.hostProcesses === true) {
         found.push({
           setting: "routes",
-          reason:
-            "its route cannot be published yet while the project has lifecycle hooks or host processes",
+          reason: NATIVE_ROUTE_HOST_PROCESSES_REASON,
         });
       }
     }

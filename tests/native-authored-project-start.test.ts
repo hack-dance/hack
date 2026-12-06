@@ -73,7 +73,7 @@ test("HACK-2963: a subset refusal says what the engine does not support, and no 
     {
       setting: "routes" as const,
       reason:
-        "its route cannot be published yet while the project has lifecycle hooks or host processes",
+        "its route cannot be published yet while the project has host processes or host bindings (lifecycle hooks alone are supported)",
     },
   ];
   const refused = new NativeAuthoredProjectStartError({

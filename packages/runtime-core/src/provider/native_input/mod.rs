@@ -235,6 +235,18 @@ pub(crate) fn prepare_frontend(
     finish_prepare(options.scope, options.expected_review, deadline, inputs)
 }
 
+/// [`prepare_frontend`] for a hook owner that publishes the project's one route.
+pub(crate) fn prepare_frontend_routed(
+    options: PrepareOptions<'_>,
+    hooks: &native::FrontendHooks,
+    permit: &native::RoutePermit,
+) -> Result<Prepared, CandidateError> {
+    options.expected_review.validate(options.scope)?;
+    let deadline = Deadline::from_instant(options.deadline)?;
+    let inputs = native::compile_frontend_routed(options.compile, hooks, permit)?;
+    finish_prepare(options.scope, options.expected_review, deadline, inputs)
+}
+
 fn finish_prepare(
     scope: Scope<'_>,
     expected_review: &Review,

@@ -1342,3 +1342,128 @@ fn only_a_publishing_owner_admits_the_supported_route_into_native_inputs() {
         .is_none()
     );
 }
+
+#[test]
+fn a_hook_owner_admits_the_supported_route_and_a_host_process_owner_refuses_it() {
+    // HACK-2947: the hook capability and the route permit combine; neither
+    // admits the other's intent, and host processes with a route stay refused.
+    let empty = BTreeMap::new();
+    let permit = RoutePermit::publishing_owner();
+    let host_request = |project: &Value| {
+        let mut value: Value =
+            serde_json::from_slice(&request(project, json!({"web":{}}))).unwrap();
+        value["env_metadata"]["host"] = json!({"default":{},"workloads":{}});
+        serde_json::to_vec(&value).unwrap()
+    };
+    let semantic = |bytes: &[u8]| {
+        let PlanResult::Success { semantic_hash, .. } =
+            hack_config_compiler::environment::plan(bytes, &[])
+        else {
+            panic!("fixture must compile")
+        };
+        semantic_hash
+    };
+    let project = routed(json!({"host":{
+        "up":{"before":[{"name":"prepare","command":{"exec":["true"]}}]},
+        "down":{"after":[{"name":"done","command":{"shell":"true"}}]}
+    }}));
+    let bytes = host_request(&project);
+    let hooks = FrontendHooks::verified(semantic(&bytes));
+    // Each capability alone still refuses the project.
+    refusal(review_frontend(&bytes, &[], &hooks), "native_graph_subset");
+    refusal(review_routed(&bytes, &[], &permit), "native_graph_subset");
+    refusal(review_inputs(&bytes, &[]), "native_graph_subset");
+    let reviewed = review_frontend_routed(&bytes, &[], &hooks, &permit).unwrap();
+    assert_eq!(reviewed.host.as_ref().unwrap().up.before[0].name, "prepare");
+    assert_eq!(reviewed.route, review_route(&bytes, &[]).unwrap());
+    assert!(reviewed.route.is_some());
+    let compiled = compile_frontend_routed(
+        CompileOptions {
+            request: &bytes,
+            profiles: &[],
+            managed_values: &empty,
+        },
+        &hooks,
+        &permit,
+    )
+    .unwrap();
+    assert_eq!(compiled.route, reviewed.route);
+    assert_eq!(compiled.review_identity(), reviewed.review_identity());
+    // The hook permit still binds the compiled plan.
+    refusal(
+        review_frontend_routed(
+            &bytes,
+            &[],
+            &FrontendHooks::verified("f".repeat(64)),
+            &permit,
+        ),
+        "native_graph_subset",
+    );
+    // The route permit does not widen the route shape for a hook owner.
+    let mut widened = project.clone();
+    widened["open"] = json!({"prefer":"dev"});
+    let other = host_request(&widened);
+    refusal(
+        review_frontend_routed(
+            &other,
+            &[],
+            &FrontendHooks::verified(semantic(&other)),
+            &permit,
+        ),
+        "native_graph_subset",
+    );
+    // An unrouted hook project has no route under both capabilities.
+    let mut unrouted = project.clone();
+    unrouted.as_object_mut().unwrap().remove("routes");
+    let plain = host_request(&unrouted);
+    assert!(
+        review_frontend_routed(
+            &plain,
+            &[],
+            &FrontendHooks::verified(semantic(&plain)),
+            &permit,
+        )
+        .unwrap()
+        .route
+        .is_none()
+    );
+    // Host processes with a route refuse, with or without the process names.
+    let mut persistent = project.clone();
+    persistent["host"]["processes"] = json!({"tunnel":{"command":{"exec":["sleep","60"]}}});
+    let persistent_bytes = host_request(&persistent);
+    let persistent_hash = semantic(&persistent_bytes);
+    let processes =
+        FrontendHooks::verified_processes(persistent_hash.clone(), Some(vec!["tunnel".into()]));
+    refusal(
+        review_frontend_routed(&persistent_bytes, &[], &processes, &permit),
+        "native_graph_subset",
+    );
+    refusal(
+        review_frontend_routed(
+            &persistent_bytes,
+            &[],
+            &FrontendHooks::verified(persistent_hash),
+            &permit,
+        ),
+        "native_graph_subset",
+    );
+    // The same host-process project without its route is admitted as before,
+    // so the refusal above is the route's.
+    let mut unrouted_persistent = persistent.clone();
+    unrouted_persistent
+        .as_object_mut()
+        .unwrap()
+        .remove("routes");
+    let unrouted_bytes = host_request(&unrouted_persistent);
+    assert!(
+        review_frontend(
+            &unrouted_bytes,
+            &[],
+            &FrontendHooks::verified_processes(
+                semantic(&unrouted_bytes),
+                Some(vec!["tunnel".into()])
+            ),
+        )
+        .is_ok()
+    );
+}

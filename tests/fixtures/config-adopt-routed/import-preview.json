@@ -76,7 +76,16 @@
       "document": "compose",
       "pointer": "/services/db/command/1",
       "line": 13,
-      "column": 24,
+      "column": 21,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/db/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/command/2",
+      "line": 13,
+      "column": 27,
       "status": "exact",
       "code": "exact",
       "target": "/services/db/command"

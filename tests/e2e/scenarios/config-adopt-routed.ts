@@ -449,7 +449,10 @@ async function writeRoutedFixture(opts: {
       2
     )}\n`
   );
-  const app = `Bun.serve({hostname:"0.0.0.0",port:${WEB_PORT},fetch(){return new Response("${BODY}")}})`;
+  // Both services stop on TERM, so `hack down` and the adoption's stop step
+  // are not measured against the engine's ten-second grace period per
+  // container (HACK-2986).
+  const app = `process.on("SIGTERM",()=>process.exit(0));Bun.serve({hostname:"0.0.0.0",port:${WEB_PORT},fetch(){return new Response("${BODY}")}})`;
   await writeFile(
     join(hackDir, "docker-compose.yml"),
     [
@@ -465,7 +468,7 @@ async function writeRoutedFixture(opts: {
       "    networks: [hack-dev, default]",
       "  db:",
       "    image: alpine:3.20",
-      '    command: ["sleep", "86400"]',
+      `    command: ["sh", "-c", "trap 'exit 0' TERM; sleep 86400 & wait"]`,
       '    volumes: ["data:/data"]',
       "networks:",
       "  hack-dev:",

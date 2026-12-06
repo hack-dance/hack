@@ -2788,6 +2788,17 @@ configuration must confirm. An amd64 archive is cached under its own address, ne
 reused for arm64, and imports only into a pool booted with translation; see
 [amd64 emulation with Rosetta 2](#amd64-emulation-with-rosetta-2).
 
+`ensure-image` alone also takes `--report-download`, as the first argument after
+`--json` and before the image policy flags. With it the runtime writes
+`hack.image-wait:working <pinned reference>` to stderr just before it downloads an
+image archive from the registry, and `hack.image-wait:finished <pinned reference>`
+when that download ends, whatever its result. An image that is loaded in the guest,
+and one whose archive the host already holds, is not downloaded and writes neither
+line. Without the argument nothing is written. A native-format `hack up` passes it
+to say "Image <reference>: not in the native VM; pulling it." On every other request
+that takes image policy flags, and in any other position, the argument is refused
+(`image_policy`).
+
 A completed load receipt bound to the requested registry pin lets
 `ensure-image` check the running guest by exact image ID and platform without
 a provider mutation lease or an archive read. A digest reference hashes the

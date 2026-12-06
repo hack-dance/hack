@@ -351,9 +351,12 @@ export function createNativeAuthoredStartHarness() {
     /**
      * HACK-3008: `resolves` (the default) answers `runtime ensure-image` with
      * the content ID of the fixture's receipt; `not-found` refuses it with the
-     * closed code `registry_image_not_found`.
+     * closed code `registry_image_not_found`. HACK-3032: `downloads` answers
+     * like `resolves` after it wrote the runtime's two download lines to
+     * stderr, which it does only for a request that passes
+     * `--report-download` right after `--json`.
      */
-    readonly imagePull?: "resolves" | "not-found";
+    readonly imagePull?: "resolves" | "not-found" | "downloads";
     /**
      * HACK-2715 review round 2: once the test writes `pool-ended` in the fixture
      * root, the ready live-stop graph owner exits the way it does when its pool
@@ -659,7 +662,7 @@ if(${options.runtimeStoppedOnRecheck === true}&&args[2]==='runtime'&&args[3]==='
 if(${options.runtimeStatusHangs === true}&&args[2]==='runtime'&&args[3]==='status'){const staged=${JSON.stringify(statusPid)}+'.'+process.pid;await writeFile(staged,process.pid+'\\n');await rename(staged,${JSON.stringify(statusPid)});await new Promise((resolve)=>setTimeout(resolve,${STAND_IN_CAP_MS}));process.exit(0)}
 if(${options.runtimeStatusWrappedStop === true}&&args[2]==='runtime'&&args[3]==='status'){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
 if(args[2]==='runtime'&&args[3]==='admit-image'){const reference=args[args.indexOf('--reference')+1];if(reference.startsWith('Refused')){console.error(JSON.stringify({code:'registry_image',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({reference:'docker.io/library/'+reference,kind:'docker_hub'}));process.exit(0)}
-if(args[2]==='runtime'&&args[3]==='ensure-image'){if(${options.imagePull === "not-found"}){console.error(JSON.stringify({code:'registry_image_not_found',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({image_id:'sha256:'+'3'.repeat(64),platform:'linux/arm64'}));process.exit(0)}
+if(args[2]==='runtime'&&args[3]==='ensure-image'){if(${options.imagePull === "not-found"}){console.error(JSON.stringify({code:'registry_image_not_found',message:${JSON.stringify(CANARY)}}));process.exit(2)}if(${options.imagePull === "downloads"}&&args[args.indexOf('--json')+1]==='--report-download'){const pinned='docker.io/library/busybox@sha256:'+'5'.repeat(64);console.error('hack.image-wait:working '+pinned);console.error('hack.image-wait:finished '+pinned)}console.log(JSON.stringify({image_id:'sha256:'+'3'.repeat(64),platform:'linux/arm64'}));process.exit(0)}
 const pinsHash=(pins)=>createHash('sha256').update('hack.native-image-pins/v1\\0').update('{'+Object.keys(pins).sort().map((reference)=>JSON.stringify(reference)+':'+JSON.stringify(pins[reference])).join(',')+'}').digest('hex');
 const journal=${JSON.stringify(journal)};
 const root=${JSON.stringify(join(projectDir, ".internal", "native-authored-runs"))};

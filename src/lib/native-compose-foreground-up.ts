@@ -14,6 +14,9 @@
  * - stopping: a further signal cancels the stop, exactly as it cancels
  *   `hack down`.
  *
+ * The start prints nothing of its own in the foreground, so the started line
+ * is a step here; the stop prints its own stopped line, as `hack down` does.
+ *
  * A log follower that ends without a signal (every container exited, or the
  * engine went away) leaves the project as it is and returns its exit code.
  */
@@ -28,10 +31,8 @@ export type NativeComposeForegroundUpSteps = {
   readonly started: (durationMs: number) => Promise<void>;
   /** Follow logs until they end. The cancellation ends them after a signal. */
   readonly follow: (signal: AbortSignal) => Promise<number>;
-  /** Stop the project as `hack down` does. */
+  /** Stop the project as `hack down` does; it prints its own stopped line. */
   readonly stop: (signal: AbortSignal) => Promise<number>;
-  /** Print the stopped summary. */
-  readonly stopped: (durationMs: number) => Promise<void>;
   /** Subscribe to SIGINT and SIGTERM; the result unsubscribes. */
   readonly onSignal: (
     handler: (exit: ForegroundSignalExit) => void
@@ -86,13 +87,8 @@ export async function runNativeComposeForegroundUp(
       return followCode;
     }
     phase = "stopping";
-    const stoppingAt = now();
     const stopCode = await steps.stop(stopCancel.signal);
-    if (stopCode !== 0) {
-      return stopCode;
-    }
-    await steps.stopped(now() - stoppingAt);
-    return exit;
+    return stopCode === 0 ? exit : stopCode;
   } finally {
     unsubscribe();
   }

@@ -44,10 +44,6 @@ function harness(
       events.push("stop");
       return Promise.resolve(0);
     },
-    stopped: () => {
-      events.push("stopped");
-      return Promise.resolve();
-    },
     onSignal: (next) => {
       handler = next;
       return () => {
@@ -117,14 +113,10 @@ test("Ctrl-C while following stops the project and exits 130", async () => {
       // The forwarded signal ends the follower with its own code.
       return Promise.resolve(130);
     },
-    stopped: (durationMs) => {
-      durations.push(durationMs);
-      return run.steps.stopped(durationMs);
-    },
   });
   expect(code).toBe(130);
-  expect(run.events).toEqual(["start", "started", "follow", "stop", "stopped"]);
-  expect(durations).toEqual([1000, 1000]);
+  expect(run.events).toEqual(["start", "started", "follow", "stop"]);
+  expect(durations).toEqual([1000]);
   expect(run.subscribed()).toBe(false);
 });
 
@@ -138,7 +130,7 @@ test("SIGTERM while following stops the project and exits 143", async () => {
     },
   });
   expect(code).toBe(143);
-  expect(run.events).toEqual(["start", "started", "stop", "stopped"]);
+  expect(run.events).toEqual(["start", "started", "stop"]);
 });
 
 test("the first signal decides the exit code", async () => {
@@ -185,7 +177,7 @@ test("a signal during the stop cancels the stop, not the start", async () => {
   expect(run.events).toEqual(["started"]);
 });
 
-test("a failed stop returns its code and prints no stopped line", async () => {
+test("a failed stop returns its code, not the signal's", async () => {
   const run = harness();
   const code = await runNativeComposeForegroundUp({
     ...run.steps,
@@ -226,7 +218,7 @@ test("a signal that loses the race with a finished start still stops it", async 
     },
   });
   expect(code).toBe(130);
-  expect(run.events).toEqual(["start", "stop", "stopped"]);
+  expect(run.events).toEqual(["start", "stop"]);
 });
 
 test("a signal while following raises the follower's cancellation", async () => {
@@ -245,7 +237,7 @@ test("a signal while following raises the follower's cancellation", async () => 
   });
   expect(followAborted).toBe(true);
   expect(code).toBe(130);
-  expect(run.events).toEqual(["start", "started", "stop", "stopped"]);
+  expect(run.events).toEqual(["start", "started", "stop"]);
 });
 
 test("a follower that fails after a signal still stops the project", async () => {
@@ -258,7 +250,7 @@ test("a follower that fails after a signal still stops the project", async () =>
     },
   });
   expect(code).toBe(130);
-  expect(run.events).toEqual(["start", "started", "stop", "stopped"]);
+  expect(run.events).toEqual(["start", "started", "stop"]);
 });
 
 test("a follower that fails without a signal reports its failure", async () => {

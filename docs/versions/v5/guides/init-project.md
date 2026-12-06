@@ -111,7 +111,9 @@ When `hack up` refuses for one of these reasons it names the reason too. With
 `--json`, `error.detail.unsupported` is the same list as `native_start.unsupported`
 and `error.detail.reasons` has one sentence for each cause; read those, not the
 message text. Both are absent when `hack up` cannot name the cause.
-`hack open` and the URL column of `hack ps` do not cover these projects yet.
+`hack ps` shows the address of a running routed project in the row of its routed
+service. `hack open` opens that address, and `hack open --json` prints it, whether
+or not the project is running.
 "Answers" means the service returned a status below 500 to one request made
 through the route. When it does not within 30 seconds, `hack up` stops the
 project and names the route, the service's port and what the last request

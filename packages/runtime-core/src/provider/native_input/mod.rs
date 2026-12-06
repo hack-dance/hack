@@ -4,7 +4,9 @@ mod storage;
 use super::{environment::PendingEnvironment, private_deadline::Deadline};
 use crate::{
     CandidateError,
-    project::native::{self, CompileOptions, ManagedValues, NativeInputs, ReviewIdentity},
+    project::native::{
+        self, CompileOptions, ImagePins, ManagedValues, NativeInputs, ReviewIdentity,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -123,6 +125,10 @@ impl Review {
             .iter()
             .all(|hash| hex(hash, 64))
             || !valid_profiles(&input.selected_profiles)
+            || input
+                .image_pins_hash
+                .as_ref()
+                .is_some_and(|hash| !hex(hash, 64))
             || !hex(&self.review_id, 64)
             || identity(provenance)? != self.review_id
         {
@@ -197,6 +203,26 @@ impl Prepared {
     }
     pub(in crate::provider) fn private_services(&self) -> std::collections::BTreeSet<String> {
         self.environments.keys().cloned().collect()
+    }
+    /// Replace the authored image references of the freshly prepared inputs
+    /// with the caller's content IDs (HACK-3008), and take the review that
+    /// binds them. The result must be `expected`, the review the caller was
+    /// shown for these pins; anything else is stale. Preparation itself
+    /// compared the authored files with the review they had before pinning.
+    /// The preparation is consumed, so a refusal leaves no half-pinned one.
+    pub(in crate::provider) fn pin_images(
+        mut self,
+        pins: &ImagePins,
+        expected: &Review,
+    ) -> Result<Self, CandidateError> {
+        self.remaining()?;
+        self.inputs.pin_images(pins)?;
+        let review = Review::new(self.review.scope(), self.inputs.review_identity())?;
+        if &review != expected {
+            return Err(stale());
+        }
+        self.review = review;
+        Ok(self)
     }
     /// Transfer once; a future consumer must retain the deadline and recheck effect admission.
     pub fn into_parts(

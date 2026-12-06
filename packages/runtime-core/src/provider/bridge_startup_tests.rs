@@ -19,7 +19,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = crate::unique_test_root(&std::env::temp_dir(), "bridge-wait");
+        let root = crate::unique_test_root(&crate::socket_test_parent(), "bridge-wait");
         // The provider's socket directory is owned and private; the wait requires it.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         Self {

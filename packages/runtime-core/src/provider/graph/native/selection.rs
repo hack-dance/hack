@@ -97,11 +97,13 @@ struct SourceInput {
     #[serde(default)]
     hook_permit: Option<hooks::Pin>,
     /// The frontend takes an HTTPS lease for the project's one route, so the
-    /// owner may admit and publish it. Ordinary sources only.
+    /// owner may admit and publish it. Ordinary sources and finite-hook
+    /// sources (version 3) only; a host-process source (version 5) refuses it.
     #[serde(default)]
     publish_route: bool,
     /// The machine's routing domain the frontend acquired, so this review
-    /// resolves the same hostnames as the frontend's own. Ordinary sources only.
+    /// resolves the same hostnames as the frontend's own. Accepted on the
+    /// same sources as `publish_route`.
     #[serde(default)]
     global_domain: Option<String>,
 }
@@ -134,7 +136,11 @@ impl Source {
         } else {
             input.version == 2
         }) || (execution.is_none() && raw.get("hook_permit").is_some())
-            || (execution.is_some() && (input.publish_route || input.global_domain.is_some()))
+            // HACK-2947: a finite-hook source may carry the route fields; a
+            // host-process source still may not.
+            || (execution.is_some()
+                && input.version != 3
+                && (input.publish_route || input.global_domain.is_some()))
             || input
                 .global_domain
                 .as_ref()
@@ -359,7 +365,8 @@ pub struct Options<'a> {
     /// Original ingress deadline, before authored selection and private preparation.
     pub deadline: Instant,
     /// Admit the project's one supported route; the caller's owner publishes it
-    /// before reporting ready. Never with frontend hooks.
+    /// before reporting ready. With a frontend hook permit only when the
+    /// permit names no host processes.
     pub publish_route: bool,
     /// The global routing domain for the compiler request; the compiler
     /// validates it. `None` leaves the project's own domain or the default.
@@ -510,7 +517,15 @@ impl Selected {
             deadline: self.remaining()?,
         };
         let prepared = if let Some(hooks) = &self.hooks {
-            native_input::prepare_frontend(options, &hooks.capability())?
+            if self.publish_route {
+                native_input::prepare_frontend_routed(
+                    options,
+                    &hooks.capability(),
+                    &native::RoutePermit::publishing_owner(),
+                )?
+            } else {
+                native_input::prepare_frontend(options, &hooks.capability())?
+            }
         } else if self.publish_route {
             native_input::prepare_routed(options, &native::RoutePermit::publishing_owner())?
         } else {
@@ -609,11 +624,19 @@ fn select_frontend(
     )
     .map_err(|_| refused())?;
     let inputs = if let Some(hooks) = &hooks {
-        if options.publish_route {
-            return Err(refused());
-        }
         hooks.verify()?;
-        native::review_frontend(&writer.0, options.profiles, &hooks.capability())?
+        if options.publish_route {
+            // HACK-2947: a hook owner publishes the route like the plain graph
+            // owner. The review refuses a permit that names host processes.
+            native::review_frontend_routed(
+                &writer.0,
+                options.profiles,
+                &hooks.capability(),
+                &native::RoutePermit::publishing_owner(),
+            )?
+        } else {
+            native::review_frontend(&writer.0, options.profiles, &hooks.capability())?
+        }
     } else if options.publish_route {
         native::review_routed(
             &writer.0,

@@ -426,3 +426,47 @@ fn native_artifact_retention_is_serialized_and_bounded_without_deleting_evidence
     assert!(!root.exists());
     assert_eq!(fs::read_dir(parent).unwrap().count(), 65);
 }
+
+#[test]
+fn image_pins_replace_prepared_references_only_under_the_review_that_binds_them() {
+    let bytes = request(&project(), json!({"web":{}}));
+    let id = format!("sha256:{}", "1".repeat(64));
+    let pins = ImagePins::from([("fixture/web:1".to_owned(), id.clone())]);
+    // The review a caller is shown for these pins.
+    let mut reviewed = native::review_inputs(&bytes, &[]).unwrap();
+    reviewed.pin_images(&pins).unwrap();
+    let expected = Review::new(scope(), reviewed.review_identity()).unwrap();
+    let authored = review(&bytes, &[], scope()).unwrap();
+    assert_ne!(expected.review_id(), authored.review_id());
+    // Under the review of the authored files alone, or of another content ID
+    // for the same reference, the pins are stale.
+    let mut moved = native::review_inputs(&bytes, &[]).unwrap();
+    moved
+        .pin_images(&ImagePins::from([(
+            "fixture/web:1".to_owned(),
+            format!("sha256:{}", "2".repeat(64)),
+        )]))
+        .unwrap();
+    let moved = Review::new(scope(), moved.review_identity()).unwrap();
+    for other in [&authored, &moved] {
+        let error = prepare_request(&bytes, &ManagedValues::new())
+            .pin_images(&pins, other)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "native_input_stale");
+    }
+    let prepared = prepare_request(&bytes, &ManagedValues::new())
+        .pin_images(&pins, &expected)
+        .unwrap();
+    assert_eq!(prepared.review(), &expected);
+    assert_eq!(prepared.inputs().workloads["web"].image, id);
+    // Pinned inputs are not pinned again.
+    let error = prepared.pin_images(&pins, &expected).err().unwrap();
+    assert_eq!(error.code, "native_image_pins");
+    // No pins keep the preparation and its review as they were.
+    let plain = prepare_request(&bytes, &ManagedValues::new())
+        .pin_images(&ImagePins::new(), &authored)
+        .unwrap();
+    assert_eq!(plain.review(), &authored);
+    assert_eq!(plain.inputs().workloads["web"].image, "fixture/web:1");
+}

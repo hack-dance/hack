@@ -304,11 +304,25 @@ export function createNativeAuthoredStartHarness() {
     readonly changeDuringPlan?: boolean;
     readonly noManaged?: boolean;
     /**
-     * `runtime status --json` reports a stopped candidate runtime. Otherwise the
-     * status request fails like any unknown action, which the start treats as
+     * `runtime status --json` reports a stopped candidate runtime, until a
+     * `runtime up` request started it (see `runtimeUp`). Otherwise the status
+     * request fails like any unknown action, which the start treats as
      * inconclusive.
      */
     readonly runtimeStopped?: boolean;
+    /**
+     * HACK-3007: what `runtime up --json` does on the stopped runtime. `starts`
+     * answers with a running runtime, and `runtime status` reports it running
+     * from then on; `refused` fails with the closed code `recovery_required`.
+     * Unset, the request fails like any unknown action.
+     */
+    readonly runtimeUp?: "starts" | "refused";
+    /**
+     * HACK-3007: the first `runtime status --json` fails like any unknown
+     * action (inconclusive) and every later one reports a stopped runtime: a
+     * runtime whose state the start could not read at first.
+     */
+    readonly runtimeStoppedOnRecheck?: boolean;
     /**
      * HACK-2715 review round 2: once the test writes `pool-ended` in the fixture
      * root, the ready live-stop graph owner exits the way it does when its pool
@@ -569,6 +583,9 @@ console.log(JSON.stringify(result));
     // The stand-in publishes its PID by rename, so the file is either absent or
     // complete: a cancel that lands mid-write must not leave an empty record that
     // settlement reads as a write still in progress.
+    // HACK-3007: markers of the stand-in runtime's own state.
+    const poolUp = join(root, "pool-up");
+    const statusSeen = join(root, "status-seen");
     const statusPid = join(root, "status.pid");
     owner.settlement.record({
       kind: "pid-file",
@@ -583,7 +600,11 @@ console.log(JSON.stringify(result));
 import {appendFile,readFile,readdir,rename,unlink,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';import {join} from 'node:path';
 const args=process.argv.slice(2);const action=args[4];await appendFile(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');
-if(${options.runtimeStopped === true}&&args[2]==='runtime'&&args[3]==='status'){console.log(JSON.stringify({phase:'stopped',process_alive:false}));process.exit(0)}
+const exists=async(path)=>{try{await readFile(path);return true}catch{return false}};
+if(${options.runtimeStopped === true}&&args[2]==='runtime'&&args[3]==='status'){console.log(JSON.stringify(await exists(${JSON.stringify(poolUp)})?{phase:'running',process_alive:true}:{phase:'stopped',process_alive:false}));process.exit(0)}
+if(${options.runtimeUp === "starts"}&&args[2]==='runtime'&&args[3]==='up'){await writeFile(${JSON.stringify(poolUp)},'');console.log(JSON.stringify({phase:'running',process_alive:true}));process.exit(0)}
+if(${options.runtimeUp === "refused"}&&args[2]==='runtime'&&args[3]==='up'){console.error(JSON.stringify({code:'recovery_required',message:${JSON.stringify(CANARY)}}));process.exit(2)}
+if(${options.runtimeStoppedOnRecheck === true}&&args[2]==='runtime'&&args[3]==='status'){if(await exists(${JSON.stringify(statusSeen)})){console.log(JSON.stringify({phase:'stopped',process_alive:false}));process.exit(0)}await writeFile(${JSON.stringify(statusSeen)},'')}
 if(${options.runtimeStatusHangs === true}&&args[2]==='runtime'&&args[3]==='status'){const staged=${JSON.stringify(statusPid)}+'.'+process.pid;await writeFile(staged,process.pid+'\\n');await rename(staged,${JSON.stringify(statusPid)});await new Promise((resolve)=>setTimeout(resolve,${STAND_IN_CAP_MS}));process.exit(0)}
 if(${options.runtimeStatusWrappedStop === true}&&args[2]==='runtime'&&args[3]==='status'){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
 const journal=${JSON.stringify(journal)};

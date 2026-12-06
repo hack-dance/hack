@@ -169,6 +169,14 @@ and keeps interrupted writes as evidence. After a retaining `down`, `ps` shows
 `stopped-data-retained`. A later `up` selects services from the current Compose
 review and reattaches the named data that those services still use.
 
+A native-format project can have lifecycle hooks and its one route together.
+`up.before` runs first, and a failed `up.before` publishes nothing. `up.after`
+runs once the address answers. On a stop, `down.before` runs, the run is
+removed, `down.after` runs, and only then is the HTTPS lease released. If the
+runtime process that owns the run is killed, `hack up` ends at once and
+`hack down` stops the run without running a down hook. A route beside host
+processes or host bindings is still refused.
+
 A routed native-format project holds a lease on the shared native HTTPS owner
 while it runs. If that lease cannot be released when the run stops, the run is
 still stopped and Hack keeps only a record of the lease. The next `hack up` of
@@ -180,6 +188,16 @@ refused, `hack down` fails with "The native HTTPS lease an earlier run of this
 project left recorded could not be released" and keeps the record. The native
 runtime must be running for the release: check it with `hack doctor`, then run
 `hack down` again.
+
+A routed native-format project is reported ready once its service has answered
+one request made through the route with a status below 500. `hack up` asks at
+once, so a project that already serves is not delayed, and then four times a
+second for at most 30 seconds, or for what is left of the start's time limit.
+If no such answer comes, `hack up` stops the project and fails with "The route
+https://<host> did not answer within <N> s", the service's port and what the
+last request showed; `hack up -d` and `--json` report the same once the cleanup
+is confirmed. [Troubleshooting](../troubleshooting.md) lists the three cases
+and what to change.
 
 Older `hack-next` versions cannot read these run receipts. Run `hack down`
 before you roll back.

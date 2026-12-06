@@ -191,7 +191,7 @@ test("the adapter still refuses what is listed, and admits a route only with its
   // Routes are refused unless the publishing owner's route review admitted one.
   expect(source).toContain("|| plan.routes.is_some() != route.is_some()");
   // The frontend asks for that permit only with native HTTPS selected and no
-  // host owner (HACK-2960, HACK-2963): the two reasons mirror these gates.
+  // host processes (HACK-2960, HACK-2963): the two reasons mirror these gates.
   const start = await Bun.file(
     join(root, "src/backends/native-authored-project-start.ts")
   ).text();
@@ -199,8 +199,24 @@ test("the adapter still refuses what is listed, and admits a route only with its
     start.indexOf("function routeSource("),
     start.indexOf("return {};", start.indexOf("function routeSource("))
   );
-  expect(gate).toContain("hooked ||");
+  expect(gate).toContain("hostProcesses ||");
   expect(gate).toContain("options.https === undefined ||");
+  // HACK-2947: lifecycle hooks alone no longer refuse a route. The start asks
+  // for it on the preflight source and again on the execution source, and
+  // reports the host-process refusal from the same fact.
+  expect(
+    start.match(/\.\.\.routeSource\(inputs, opts, persistent\),/g)
+  ).toHaveLength(2);
+  expect(start).toContain("hostProcesses: persistent,");
+  // The adapter refuses a route for an owner with host processes, and a
+  // host-process source (version 5) never carries the route fields.
+  expect(source).toContain(
+    "if publishing.is_some() && frontend.is_some_and(|owner| owner.processes.is_some()) {"
+  );
+  const selection = await Bun.file(
+    join(root, "packages/runtime-core/src/provider/graph/native/selection.rs")
+  ).text();
+  expect(selection).toContain("&& input.version != 3");
 });
 
 /** A native-format project with no route, the served route shape, or an unserved one. */
@@ -406,30 +422,35 @@ test(
   CLI_TIMEOUT_MS * 2
 );
 
-test("HACK-2960, HACK-2963: a served route still needs native HTTPS and a project without a host owner, each with its own reason", () => {
+test("HACK-2960, HACK-2963, HACK-2947: a served route still needs native HTTPS and a project without host processes, each with its own reason", () => {
   const routed = plan({ routes: ROUTES });
   // What the caller does not know is not reported.
   expect(nativeStartPreview(routed, resolution(), {})).toBeUndefined();
   expect(
-    nativeStartPreview(routed, resolution(), { https: true, hostOwner: false })
+    nativeStartPreview(routed, resolution(), {
+      https: true,
+      hostProcesses: false,
+    })
   ).toBeUndefined();
   const noHttps = nativeStartPreview(routed, resolution(), { https: false });
   expect(noHttps?.unsupported).toEqual(["routes"]);
   expect(noHttps?.message).toContain(
     "its route needs native HTTPS, which is not configured on this machine"
   );
-  const hooked = nativeStartPreview(routed, resolution(), { hostOwner: true });
-  expect(hooked?.message).toContain(
-    "its route cannot be published yet while the project has lifecycle hooks or host processes"
+  const hosted = nativeStartPreview(routed, resolution(), {
+    hostProcesses: true,
+  });
+  expect(hosted?.message).toContain(
+    "its route cannot be published yet while the project has host processes or host bindings (lifecycle hooks alone are supported)"
   );
   // Both causes are named, and the setting is listed once.
   const both = nativeStartPreview(routed, resolution(), {
     https: false,
-    hostOwner: true,
+    hostProcesses: true,
   });
   expect(both?.unsupported).toEqual(["routes"]);
   expect(both?.message).toContain("native HTTPS");
-  expect(both?.message).toContain("lifecycle hooks or host processes");
+  expect(both?.message).toContain("host processes or host bindings");
   // A shape the engine does not serve is reported as that, not as HTTPS.
   const shaped = nativeStartPreview(
     plan({ routes: ROUTES, open: {} }),
@@ -442,7 +463,7 @@ test("HACK-2960, HACK-2963: a served route still needs native HTTPS and a projec
   expect(
     nativeStartPreview(plan({}), resolution(), {
       https: false,
-      hostOwner: true,
+      hostProcesses: true,
     })
   ).toBeUndefined();
 });
@@ -457,7 +478,7 @@ test.each([
     name: "a route shape the engine does not serve",
     plan: () => plan({ routes: ROUTES }),
     resolution: () => resolution({ branch: "b1" }),
-    context: { https: true, hostOwner: false },
+    context: { https: true, hostProcesses: false },
     unsupported: ["routes"],
     reasons: [
       "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
@@ -467,27 +488,27 @@ test.each([
     name: "no native HTTPS on the machine",
     plan: () => plan({ routes: ROUTES }),
     resolution: () => resolution(),
-    context: { https: false, hostOwner: false },
+    context: { https: false, hostProcesses: false },
     unsupported: ["routes"],
     reasons: [
       "its route needs native HTTPS, which is not configured on this machine",
     ],
   },
   {
-    name: "lifecycle hooks or host processes",
+    name: "host processes or host bindings",
     plan: () => plan({ routes: ROUTES }),
     resolution: () => resolution(),
-    context: { https: true, hostOwner: true },
+    context: { https: true, hostProcesses: true },
     unsupported: ["routes"],
     reasons: [
-      "its route cannot be published yet while the project has lifecycle hooks or host processes",
+      "its route cannot be published yet while the project has host processes or host bindings (lifecycle hooks alone are supported)",
     ],
   },
   {
     name: "two causes and a second setting",
     plan: () => plan({ routes: ROUTES, open: {} }),
     resolution: () => resolution(),
-    context: { https: false, hostOwner: true },
+    context: { https: false, hostProcesses: true },
     unsupported: ["routes", "open"],
     reasons: [
       "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",

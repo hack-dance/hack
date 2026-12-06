@@ -22,6 +22,9 @@ const WORKLOAD = "io.hack.native-config.workload";
 const COMPOSE_PROJECT = "com.docker.compose.project";
 const COMPOSE_SERVICE = "com.docker.compose.service";
 const NATIVE_FILES = ["hack.project.json", "hack.config.json"] as const;
+const STARTED_LINE = /^no address {2}up in \S+ · compose$/m;
+const RESTARTED_LINE = /^no address {2}restarted in \S+ · compose$/m;
+const STOPPED_LINE = /services\s+stopped · \S+/;
 type NativeFile = (typeof NATIVE_FILES)[number];
 
 type Runtime = {
@@ -323,8 +326,21 @@ function nativeFormatScenario(nativeFile: NativeFile): Scenario {
               (await containers({ all: false })).length === 0,
             message: "hack down must stop the native project's containers",
           });
+
+          // Without --json each lifecycle command ends with one closing line.
+          const started = await cli(["up", "--detach"]);
+          const restarted = await cli(["restart"]);
+          const stopped = await cli(["down"]);
+          expect({
+            that:
+              STARTED_LINE.test(started.stdout) &&
+              RESTARTED_LINE.test(restarted.stdout) &&
+              STOPPED_LINE.test(stopped.stdout) &&
+              (await containers({ all: true })).length === 0,
+            message: `up --detach, restart and down must each end with their closing line; got:\n${started.stdout}\n${restarted.stdout}\n${stopped.stdout}`,
+          });
           ctx.log(
-            `native-format .hack/${nativeFile} ran on the Compose backend: up, ps, down`
+            `native-format .hack/${nativeFile} ran on the Compose backend: up, ps, down, then up, restart, down as text`
           );
         },
         cleanup: async () => {

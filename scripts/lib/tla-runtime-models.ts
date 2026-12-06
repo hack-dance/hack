@@ -14,6 +14,12 @@ type ModelContract = {
   readonly invariant: string;
   readonly fields: WitnessFields;
   readonly alternativeWitnesses?: readonly WitnessFields[];
+  /**
+   * TLC workers for the model's own `negative` control (default 2). One worker
+   * makes breadth-first search report the same shortest violation every time,
+   * for a control whose invariant several traces break.
+   */
+  readonly negativeWorkers?: 1;
   readonly additionalControls?: readonly {
     readonly name: string;
     readonly module?:
@@ -805,6 +811,30 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-storage-holder-read",
+    module: "HolderRead",
+    states: 217,
+    invariant: "Safe",
+    fields: ["attempt = 2", 'pc = "accepted"'],
+    alternativeWitnesses: [["attempt = 3", 'pc = "accepted"']],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRetry",
+        fields: ["attempt = 2", 'pc = "accepted"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "native-storage-witness",
     module: "Witness",
     states: 352,
@@ -1547,6 +1577,77 @@ const contracts: readonly ModelContract[] = [
           'opened = [a |-> "original", b |-> "staged"]',
           'committed = [a |-> "original", b |-> "absent"]',
         ],
+      },
+    ],
+  },
+  {
+    name: "native-image-resolve",
+    module: "ImageResolve",
+    states: 125,
+    invariant: "FormsBeforeEffects",
+    // The first effect of a start whose form only the runtime refuses: the
+    // VM start when the VM was stopped, else the first pull request.
+    fields: ["vmStarts = 1", "asked = {}"],
+    alternativeWitnesses: [["vmStarts = 0", "asked = {1}"]],
+    additionalControls: [
+      { name: "rebound", negative: false, states: 173 },
+      {
+        name: "unbound",
+        negative: true,
+        invariant: "RunsWhatWasReviewed",
+        fields: ['phase = "started"', "asked = {1, 2}"],
+      },
+      {
+        name: "keep-pulling",
+        negative: true,
+        invariant: "StopsAtFirstFailure",
+        fields: ["asked = {1, 2}", "failed = TRUE"],
+      },
+      {
+        name: "reachable",
+        negative: true,
+        invariant: "NeverStarted",
+        fields: ['phase = "started"', "failed = FALSE"],
+      },
+    ],
+  },
+  {
+    name: "native-owner-report",
+    module: "OwnerReport",
+    states: 32,
+    invariant: "FailureIsReported",
+    // The gate before HACK-3012: an owner whose start failed after the VM was
+    // up exited without sending its error, and the launcher printed an
+    // unconfirmed start.
+    fields: [
+      'owner = "exited"',
+      'launcher = "unconfirmed"',
+      'sent = "nothing"',
+    ],
+    additionalControls: [
+      {
+        name: "claims-kept",
+        negative: true,
+        invariant: "ClaimsOnlyWhatWasKept",
+        fields: ["claims = TRUE", "kept = FALSE"],
+      },
+      {
+        name: "no-drain",
+        negative: true,
+        invariant: "UnconfirmedMeansSilent",
+        fields: ['launcher = "unconfirmed"', 'sent = "refusal"'],
+      },
+      {
+        name: "reachable",
+        negative: true,
+        invariant: "NeverNamedCause",
+        fields: ['launcher = "refusal"', 'shown = "outcome-and-cause"'],
+      },
+      {
+        name: "silent",
+        negative: true,
+        invariant: "NeverUnconfirmed",
+        fields: ['owner = "dead"', 'launcher = "unconfirmed"'],
       },
     ],
   },
@@ -3068,6 +3169,13 @@ const contracts: readonly ModelContract[] = [
     states: 2702,
     invariant: "NoBlindOverwrite",
     fields: ["draft = 3", "blind = TRUE", "base = 3", "disk = 3", "mine = -3"],
+    // Several saves overwrite blindly once the save trusts its last check: the
+    // witness is the save after an outside write and an edit. With two workers
+    // a loaded host reported other ones first (a save after an outside delete,
+    // after an edit and then an outside write, or one step later after two
+    // outside writes) in 63 of 320 runs (HACK-2999). One worker reports the
+    // witness every time.
+    negativeWorkers: 1,
     additionalControls: [
       {
         name: "quiet-reload-dirty",
@@ -3358,6 +3466,62 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverStaleStop",
         fields: ['opc = "failed"', 'lease = "free"'],
+      },
+    ],
+  },
+  {
+    name: "native-route-inventory-read",
+    module: "RouteInventory",
+    states: 1238,
+    invariant: "Safe",
+    fields: ['pc = "accepted"', 'since = {"c"}'],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRepeat",
+        fields: ["repeated = TRUE", 'pc = "accepted"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
+    // Which routing checks `hack up` and `hack restart` make for a routed
+    // native-format project on the Compose backend, and the two that stand on
+    // the routing check directly before them.
+    name: "native-route-check-schedule",
+    module: "RouteChecks",
+    states: 168,
+    invariant: "EffectsGuarded",
+    fields: ['unguarded = {"armed"}', "storage = TRUE", "builds = FALSE"],
+    additionalControls: [
+      {
+        name: "record-kept",
+        negative: true,
+        invariant: "EffectsGuarded",
+        fields: ['unguarded = {"hook"}', "hooks = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "guard-reuse-reachable",
+        negative: true,
+        invariant: "NeverReusesGuard",
+        fields: ['reused = {"arm"}'],
+        workers: 1,
+      },
+      {
+        name: "transition-reuse-reachable",
+        negative: true,
+        invariant: "NeverReusesTransition",
+        fields: ['reused = {"arm", "finalize"}'],
+        workers: 1,
       },
     ],
   },
@@ -4503,6 +4667,21 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NativeCanComeUp",
         fields: ['nowner = "gone"', 'nrun = "ready"', "nhooks = TRUE"],
+      },
+      // HACK-3007 (seen on a real VM): a native-authored `hack up` needed a pool
+      // that was already running and named no command that starts one. It now
+      // starts a stopped pool itself, after `runtime recover` when the provider
+      // died (`NativeUpActs`, also checked by `two-projects`). The control
+      // refuses a stopped or crashed pool as before; it keeps the first boot of
+      // a home, since the runner takes no violation of the initial state.
+      {
+        name: "native-up-stopped-pool",
+        negative: true,
+        invariant: "NativeUpActs",
+        fields: ['pool = "stopped"', 'nrun = "none"', 'nowner = "none"'],
+        alternativeWitnesses: [
+          ['pool = "crashed"', 'nrun = "none"', 'nowner = "none"'],
+        ],
       },
     ],
   },

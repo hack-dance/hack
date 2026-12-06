@@ -778,3 +778,52 @@ test("native-pool-stop https-stopped accepts its stranded finalization after a l
     expect(verify(invalid)).toBe(false);
   }
 });
+
+test("config-draft pins its negative controls to one TLC worker and accepts only the intended blind save (HACK-2999)", () => {
+  const model = runtimeModels.find((entry) => entry.name === "config-draft");
+  expect(model).toBeDefined();
+  // Each control's invariant is broken by several traces, and two workers do
+  // not report the same one every time.
+  expect(model?.negativeWorkers).toBe(1);
+  expect(
+    model?.additionalControls.map((control) => [control.name, control.workers])
+  ).toEqual([
+    ["quiet-reload-dirty", 1],
+    ["keep-mine-any", 1],
+    ["noop-writes", 1],
+    ["quit-before-clean", 1],
+  ]);
+  const saved = (version: number, outsides: number, next: number) =>
+    tlaWitness({
+      invariant: "NoBlindOverwrite",
+      fields: [
+        "mine = -3",
+        `disk = ${version}`,
+        `checked = ${version}`,
+        `draft = ${version}`,
+        `outsides = ${outsides}`,
+        "armed = -1",
+        `next = ${next}`,
+        `base = ${version}`,
+        "chosen = -1",
+        "bogus = FALSE",
+        "blind = TRUE",
+        "edits = 1",
+        "outside = -1",
+      ],
+    });
+  const verify = (output: string) =>
+    model?.verify({ negative: true, exitCode: 12, output });
+  // One worker: an outside write, an edit, then the save.
+  expect(verify(saved(3, 1, 4))).toBe(true);
+  for (const other of [
+    // The final states two workers reported first on a loaded host: the save
+    // after an outside delete, after an edit and then an outside write, and
+    // one step later after two outside writes.
+    saved(2, 1, 3),
+    saved(2, 1, 4),
+    saved(4, 2, 5),
+  ]) {
+    expect(verify(other)).toBe(false);
+  }
+});

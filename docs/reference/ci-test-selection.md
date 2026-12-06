@@ -1,7 +1,7 @@
 # Pull-request CI evidence
 
 A PR uses a light tier by default: typecheck, lint/privacy, secret scan, docs
-checks when relevant, and selected Linux unit files on five Linux shards. It runs
+checks when relevant, and selected Linux unit files on four Linux shards. It runs
 no macOS jobs, Docker E2E shards or state-model job. Ready PRs changing CLI
 source (`src/`, `index.ts`, `packages/cli/`) retain the existing Linux x64
 Config compiler job, including its release build and relocated CLI acceptance.
@@ -153,7 +153,15 @@ files that the platform pattern would keep on macOS: a pull request that adds or
 rewords a Doctor row runs every Doctor test on its Linux shards, where the cases
 that need macOS skip themselves. Together they take about two Linux minutes when
 all are selected, most of it in `tests/doctor-fix-noninteractive.test.ts`. A
-test fails when a Doctor test file would run only on macOS. The
+test fails when a Doctor test file would run only on macOS.
+`tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
+the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
+on the Compose backend, which need no engine, and takes about ten Linux seconds.
+`tests/native-compose-storage-docker-client.test.ts` runs on both hosts for a
+different reason: each host's C compiler builds the fake Docker client of the
+storage command fixture, storage command tests of both pools use that client,
+and this file holds it to the shell client it replaces. It takes about a second.
+The
 deferral report separates files already run on Linux
 from files awaiting all execution; both still await macOS qualification.
 Each file retains its suite

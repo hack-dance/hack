@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     fn exchange(response: &'static [u8]) -> Result<Value, CandidateError> {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::socket_test_parent().join(format!(
             "hc-{}-{}.sock",
             std::process::id(),
             crate::node::now()

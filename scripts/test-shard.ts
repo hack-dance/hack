@@ -38,6 +38,7 @@ import {
   DURATION_TABLE_PATH,
   DURATION_TABLE_SCHEMA,
   discoverTestFiles,
+  POOLED_MACOS_SHARDS,
   parseDurationTable,
   parseShardSelection,
   parseTestFocus,
@@ -723,7 +724,7 @@ async function commandVerify(args: readonly string[]): Promise<number> {
 async function commandReportDeferred(): Promise<number> {
   const plan = await buildVerifiedPlan({
     repoRoot: REPO_ROOT,
-    count: 3,
+    count: POOLED_MACOS_SHARDS,
     pool: "macos",
     selectedFiles: selectionInput(),
   });

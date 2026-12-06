@@ -1014,7 +1014,8 @@ boot (`OwnerStopsEndedBoot`); and `hack down` starts a stopped pool only when th
 run's receipt shows its cleanup can proceed (`NativeChecksFirst`, invariant
 `NoWastedPoolStart`). A native run of an ended boot is not live (`NativeLive`), so it
 keeps no plain `runtime down` refused and no idle check failing. `NativeRuntimeUp`
-fires only where the code names `runtime up`: a start refused on a stopped pool.
+fires only where a start on a stopped pool could go on: nothing of an earlier run is
+left.
 
 The second review round adds two switches, from the review and from a real-VM run at
 `c1dfac73` where a native owner outlived `runtime down --force`.
@@ -1055,6 +1056,26 @@ The second review round adds two switches, from the review and from a real-VM ru
   runs no down hook on the ended pool, and the recovery after Removed retires its host
   processes and hook journal as after any crash.
 
+HACK-3007 (seen on a real VM): a native-authored `hack up` needed a pool that was
+already running. On a stopped one, and in a home with no VM yet, it refused with
+"Native runtime is not running" and named no command that starts it, while a
+Compose-format project in the same home started the VM. Until then the model
+counted a `runtime up` typed by hand as that step. `NativeUpStartsPool` is the
+change: the start itself starts a pool that is not running (`NativeRuntimeUp`:
+`runtime up`, which creates the VM when `boot = 0`), after the existing
+`runtime recover` when the provider died (`NativeUpRecoversCrash`), and then starts
+as on a running pool (`NativeStart`). These are separate requests in the CLI and
+separate steps here, so a fault may stop the pool between them; the start then
+refuses and the same command starts the pool again. Invariant `NativeUpActs`:
+whenever nothing of the native project's run is left, its own `hack up` acts,
+whatever the pool's state. The control `native-up-stopped-pool` keeps the first
+boot of a home and refuses every later stopped or crashed pool. It cannot refuse
+the first boot as the code before HACK-3007 did: that violation is in the initial
+state, which the runner does not take as a witness. A `runtime up` that fails (the
+host has too little free disk or memory, or the pool needs `hack native recover`)
+is not a state here: the start refuses with nothing of the project started and the
+pool as it was.
+
 `NoDeadEnd` says that from every reachable state some named command can act, or
 the owner is still noticing its guest is gone. `Recovers` (`[]<>Settled` under weak
 fairness of the user commands) says the project keeps reaching up or down. Up means
@@ -1064,7 +1085,7 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | Control | Switches | Result |
 | --- | --- | --- |
 | `positive` | stopped-pool recovery and recovery from any earlier boot; something else may boot the pool; a fault may strike between a recovery's boot and its graph recovery | 210 states; `NoDeadEnd`, `CanComeUp`, `BootBoundUnreached`, `NoDownOverLiveRun` and `Recovers` hold |
-| `two-projects` | `positive` plus the native-authored project, with every HACK-2715 part and its review fixes; the native run may start, be caught mid-start, and keep boot-bound state | 12290 states; `NoDeadEnd`, `CanComeUp`, `NativeCanComeUp`, `NoWastedPoolStart`, `DownConfirms`, `NoOwnerLeftByForce`, `NativeDownActs`, `BootBoundUnreached`, `NoDownOverLiveRun`, `Recovers` and `NativeRecovers` hold |
+| `two-projects` | `positive` plus the native-authored project, with every HACK-2715 part and its review fixes; the native run may start, be caught mid-start, and keep boot-bound state | 12290 states; `NoDeadEnd`, `CanComeUp`, `NativeCanComeUp`, `NoWastedPoolStart`, `DownConfirms`, `NoOwnerLeftByForce`, `NativeDownActs`, `NativeUpActs`, `BootBoundUnreached`, `NoDownOverLiveRun`, `Recovers` and `NativeRecovers` hold |
 | `admission-ended-boot` | `two-projects`, but admission refuses the native run of an ended boot (`AdmitEndedBoot = FALSE`, `next` before HACK-2715) | `CanComeUp` fails: the native run (ready or mid-start) of an earlier boot, and the Compose start is refused |
 | `native-same-boot` | `two-projects`, but the native recovery accepts only its own boot (`NativeCrossBoot = FALSE`) | `NativeCanComeUp` fails: pool running in a later boot, the native run left, `nowner = "dead"` |
 | `native-stopped-pool` | `two-projects`, but the native `hack down` does not start a stopped pool (`NativeStartsPool = FALSE`) | `NativeCanComeUp` fails: pool stopped, the native run left |
@@ -1077,6 +1098,7 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | `hook-owner-exits-released` | `two-projects`, but a project with lifecycle hooks (`nhooks`) still returns through its hook path and releases its admission lock (`HookExitsAsCrash = FALSE`, c0e29741) | `NativeCanComeUp` fails: `nowner = "gone"`, `nrun = "ready"`, `nhooks = TRUE` |
 | `owner-exits-released` | `two-projects`, but an owner whose pool boot ended returns normally and releases its admission lock (`ExitsAsCrash = FALSE`, 3c88966f) | `NativeCanComeUp` fails: `nowner = "gone"`, `nrun = "ready"`, and nothing recovers the run |
 | `native-down-on-crash` | `two-projects`, but `hack down` does not recover a pool whose provider died, and owners do not see a dead provider (`CrashSeen = FALSE`) | `NativeDownActs` fails: `pool = "crashed"` with the native run left, and only `hack native recover` acts |
+| `native-up-stopped-pool` | `two-projects`, but the native `hack up` does not start a stopped pool or recover a crashed one after the first boot (`NativeUpStartsPool = FALSE`, the code before HACK-3007 for a VM that exists) | `NativeUpActs` fails: pool stopped (or crashed) in boot 1, nothing of the native run left, and its `hack up` cannot act |
 | `negative` | `next` before HACK-2456 | `NoDeadEnd` fails in an `OwnerCrash` or `OwnerNotices` state: stopped pool, ready run, dead owner, publication left |
 | `by-hand` | `next`, counting an unnamed `runtime up` | fails in a `RuntimeUp` state with `boot = 3`, `runBoot = 1` |
 | `strict` | stopped-pool recovery with the old predecessor-only rule, while something else boots the pool | fails in `RecoverStopped` (or `RuntimeUp`) with `boot = 3`, `runBoot = 1` |
@@ -2581,6 +2603,55 @@ a `hack down` that settles the lease after an earlier refused one.
 [native-route-lease/COVERAGE.md](native-route-lease/COVERAGE.md) has the source
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
+
+## Image references of a native-format start
+
+`native-image-resolve/ImageResolve.tla` (HACK-3008) bounds the step a
+native-format `hack up` runs before its plan stage when a service names its
+image by tag or by repository digest. The frontend refuses a `pull_policy` and
+a form it does not take, asks the runtime's pure form check for every
+reference, makes sure the VM runs, resolves each reference to a content ID in
+the order of its text and stops at the first failure. The planner's review is
+bound to the pins, and the serving request refuses other pins.
+
+![Image references state chart](../../../docs/diagrams/native-image-resolve.png)
+[SVG](../../../docs/diagrams/native-image-resolve.svg) ·
+[Source](../../../docs/diagrams/native-image-resolve.mmd)
+
+The positive configuration explores 125 states and checks `TypeOK`,
+`FormsBeforeEffects`, `PullsNeedRunningPool`, `StopsAtFirstFailure`,
+`PlanHasEveryPin`, `RunsWhatWasReviewed` and `RefusedStartsNothing`.
+`negative.cfg` removes the form check before the VM step and must violate
+`FormsBeforeEffects`. `rebound` (173 states) lets the serving pins change and
+keeps the review binding; `unbound` and `keep-pulling` each remove one guard,
+and `reachable` reaches a completed start.
+[native-image-resolve/COVERAGE.md](native-image-resolve/COVERAGE.md) has the
+source mapping, the controls, the regressions and what is not modelled. Nothing
+here ran on a real VM or against a real registry.
+
+## The failure report of a detached native-format start
+
+`native-owner-report/OwnerReport.tla` (HACK-3012) bounds what the launcher of
+a detached native-format `hack up` prints for a start that does not become
+ready. The background owner runs the start and sends one message. A start that
+fails, before or after the VM is up, sends its closed error for every outcome,
+and the launcher prints it as the foreground does. Only an owner that sent
+nothing is reported as "not confirmed", and that text makes no claim about
+what was kept.
+
+![Owner report state chart](../../../docs/diagrams/native-owner-report.png)
+[SVG](../../../docs/diagrams/native-owner-report.svg) ·
+[Source](../../../docs/diagrams/native-owner-report.mmd)
+
+The positive configuration explores 32 states and checks `TypeOK`,
+`FailureIsReported`, `UnconfirmedMeansSilent`, `ClaimsOnlyWhatWasKept` and
+`ReadyMeansReady`. `negative.cfg` restores the earlier gate (only a start that
+reserved nothing is sent) and must violate `FailureIsReported`. `claims-kept`
+and `no-drain` each remove one guard; `reachable` and `silent` reach a printed
+cause and an unconfirmed start.
+[native-owner-report/COVERAGE.md](native-owner-report/COVERAGE.md) has the
+source mapping, the controls, the regressions and what is not modelled. Nothing
+here ran on a real VM.
 
 ## A routed native-format run with lifecycle hooks
 

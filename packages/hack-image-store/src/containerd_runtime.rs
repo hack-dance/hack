@@ -161,6 +161,9 @@ struct ActiveLayerMount {
     attachment: Option<VirtioBlkAttachment>,
     mount: GuestErofsMount,
     holders: BTreeSet<ContainerId>,
+    /// False when mount/unmount rollback failed and the guest mount state is unverified;
+    /// reserves the mountpoint and `virtio-blk` slot until cleanup succeeds without allowing reuse.
+    reusable: bool,
 }
 
 #[derive(Debug, Default)]
@@ -554,11 +557,12 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
             }
         }
 
-        let (unshared_attachments, unshared_mounts) = {
+        let (unshared_keys, unshared_attachments, unshared_mounts) = {
             let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "unmount_erofs_layers",
                 detail: "containerd runtime state lock poisoned".to_owned(),
             })?;
+            let mut keys = Vec::new();
             let mut mounts = Vec::new();
             let mut attachments = Vec::new();
             for key in &unique_keys {
@@ -566,6 +570,7 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
                     let is_unshared = entry.holders.is_empty()
                         || (entry.holders.len() == 1 && entry.holders.contains(container_id));
                     if is_unshared {
+                        keys.push(key.clone());
                         mounts.push(entry.mount.clone());
                         if let Some(att) = &entry.attachment {
                             attachments.push(att.clone());
@@ -573,12 +578,24 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
                     }
                 }
             }
-            (attachments, mounts)
+            (keys, attachments, mounts)
         };
 
-        if !unshared_mounts.is_empty() || !unshared_attachments.is_empty() {
-            self.transport
-                .unmount_erofs_layers(&unshared_attachments, &unshared_mounts)?;
+        if (!unshared_mounts.is_empty() || !unshared_attachments.is_empty())
+            && let Err(err) = self
+                .transport
+                .unmount_erofs_layers(&unshared_attachments, &unshared_mounts)
+        {
+            // A failed unmount may have partially unmounted/detached some of `unshared_keys`.
+            // Keep their reservations and holders intact for retry, but forbid reusing them.
+            if let Ok(mut guard) = self.state.lock() {
+                for key in &unshared_keys {
+                    if let Some(entry) = guard.active_layer_mounts.get_mut(key) {
+                        entry.reusable = false;
+                    }
+                }
+            }
+            return Err(err);
         }
 
         let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
@@ -966,6 +983,23 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     }
 
                     if let Some(existing) = guard.active_layer_mounts.get(&key) {
+                        if !existing.reusable {
+                            drop(guard);
+                            let _ = self.rollback_layer_refs(
+                                &pinned_container_layers,
+                                &container_owner_ref,
+                            );
+                            release_reservation(&self.state, &spec.name);
+                            return Err(RuntimeError::InvalidState {
+                                container_id: container_id.to_string(),
+                                detail: format!(
+                                    "guest mountpoint '{}' for ({}, {}) is awaiting rollback cleanup and cannot be reused until reconciled",
+                                    mount_point,
+                                    key.erofs_sha256,
+                                    key.block_size.human_label()
+                                ),
+                            });
+                        }
                         plan.guest_erofs_mounts[idx].source = existing.mount.source.clone();
                         plan.guest_erofs_mounts[idx].options = existing.mount.options.clone();
                         plan.guest_erofs_mounts[idx].mount_argv = existing.mount.mount_argv.clone();
@@ -1048,8 +1082,9 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     .mount_erofs_layers(&new_attachments, &new_mounts)
             {
                 // A partial mount failure may have attached/mounted a prefix of `new_mounts`.
-                // Roll them back immediately; if rollback fails, retain claims, device slots,
-                // store pins, and a retryable cleanup record so GC cannot unlink in-use blobs.
+                // Roll them back immediately; if rollback fails, retain non-reusable claims,
+                // device slots, store pins, and a retryable cleanup record so GC cannot unlink
+                // in-use blobs and later creates cannot falsely reuse unmounted layers.
                 let rollback_ok = self
                     .transport
                     .unmount_erofs_layers(&new_attachments, &new_mounts)
@@ -1090,6 +1125,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                                     attachment: item.attachment,
                                     mount: item.mount,
                                     holders,
+                                    reusable: false,
                                 },
                             );
                         }
@@ -1141,6 +1177,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                         attachment: item.attachment,
                         mount: item.mount,
                         holders,
+                        reusable: true,
                     },
                 );
             }
@@ -1156,60 +1193,16 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             .transport
             .setup_overlay(&container_id, &plan.overlayfs_mount)
         {
-            let layers_ok = self
-                .layer_ops_lock
-                .lock()
-                .ok()
-                .map(|_layer_guard| {
-                    self.unmount_and_unclaim_unused_layers(&container_id, &layer_keys)
-                        .is_ok()
-                })
-                .unwrap_or(false);
-            if layers_ok {
-                let refs_ok =
-                    self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
-                if refs_ok {
-                    release_reservation(&self.state, &spec.name);
-                } else {
-                    self.record_pending_cleanup_container(
-                        container_id,
-                        spec,
-                        plan,
-                        layer_keys,
-                        container_owner_ref,
-                        ContainerCleanupProgress {
-                            removing: true,
-                            crun_deleted: true,
-                            overlay_torn_down: true,
-                            layers_unmounted: true,
-                            store_refs_released: false,
-                        },
-                    );
-                }
-            } else {
-                self.record_pending_cleanup_container(
-                    container_id,
-                    spec,
-                    plan,
-                    layer_keys,
-                    container_owner_ref,
-                    ContainerCleanupProgress {
-                        removing: true,
-                        crun_deleted: true,
-                        overlay_torn_down: true,
-                        layers_unmounted: false,
-                        store_refs_released: false,
-                    },
-                );
-            }
-            return Err(err);
-        }
-
-        if let Err(err) = self.transport.create_crun_container(&plan) {
-            let overlay_ok = self
+            // A failed `setup_overlay` call (for example a lost reply or timeout) may still have
+            // mounted the overlay in the guest. Reconcile via `teardown_overlay` before touching
+            // lower-layer mounts, and retain pending cleanup + store pins if teardown fails.
+            let overlay_ok = match self
                 .transport
                 .teardown_overlay(&container_id, &plan.overlayfs_mount)
-                .is_ok();
+            {
+                Ok(()) | Err(RuntimeError::ContainerNotFound { .. }) => true,
+                Err(_) => false,
+            };
             let layers_ok = if overlay_ok {
                 self.layer_ops_lock
                     .lock()
@@ -1222,7 +1215,6 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             } else {
                 false
             };
-
             if overlay_ok && layers_ok {
                 let refs_ok =
                     self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
@@ -1254,6 +1246,79 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     ContainerCleanupProgress {
                         removing: true,
                         crun_deleted: true,
+                        overlay_torn_down: overlay_ok,
+                        layers_unmounted: layers_ok,
+                        store_refs_released: false,
+                    },
+                );
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = self.transport.create_crun_container(&plan) {
+            // A failed `create_crun_container` call (for example a lost reply or timeout) may
+            // still have created the guest `crun` container. Reconcile `remove_crun_container`
+            // first, then `teardown_overlay`, then lower-layer unmount, retaining pending cleanup
+            // and store pins whenever any step fails.
+            let crun_ok = match self.transport.remove_crun_container(&container_id, true) {
+                Ok(()) | Err(RuntimeError::ContainerNotFound { .. }) => true,
+                Err(_) => false,
+            };
+            let overlay_ok = if crun_ok {
+                match self
+                    .transport
+                    .teardown_overlay(&container_id, &plan.overlayfs_mount)
+                {
+                    Ok(()) | Err(RuntimeError::ContainerNotFound { .. }) => true,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            let layers_ok = if crun_ok && overlay_ok {
+                self.layer_ops_lock
+                    .lock()
+                    .ok()
+                    .map(|_layer_guard| {
+                        self.unmount_and_unclaim_unused_layers(&container_id, &layer_keys)
+                            .is_ok()
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if crun_ok && overlay_ok && layers_ok {
+                let refs_ok =
+                    self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                if refs_ok {
+                    release_reservation(&self.state, &spec.name);
+                } else {
+                    self.record_pending_cleanup_container(
+                        container_id,
+                        spec,
+                        plan,
+                        layer_keys,
+                        container_owner_ref,
+                        ContainerCleanupProgress {
+                            removing: true,
+                            crun_deleted: true,
+                            overlay_torn_down: true,
+                            layers_unmounted: true,
+                            store_refs_released: false,
+                        },
+                    );
+                }
+            } else {
+                self.record_pending_cleanup_container(
+                    container_id,
+                    spec,
+                    plan,
+                    layer_keys,
+                    container_owner_ref,
+                    ContainerCleanupProgress {
+                        removing: true,
+                        crun_deleted: crun_ok,
                         overlay_torn_down: overlay_ok,
                         layers_unmounted: layers_ok,
                         store_refs_released: false,
@@ -1390,7 +1455,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             detail: "container lifecycle lock poisoned".to_owned(),
         })?;
 
-        let (plan, layer_keys, container_owner_ref, container_name, mut progress) = {
+        let (plan, layer_keys, container_owner_ref, container_name, mut progress, was_removing) = {
             let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "remove_container",
                 detail: "containerd runtime state lock poisoned".to_owned(),
@@ -1410,6 +1475,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     detail: "cannot remove running container without force=true".to_owned(),
                 });
             }
+            let was_removing = ctr.cleanup.removing;
             ctr.cleanup.removing = true;
             (
                 ctr.plan.clone(),
@@ -1417,6 +1483,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                 ctr.container_owner_ref.clone(),
                 ctr.name.clone(),
                 ctr.cleanup.clone(),
+                was_removing,
             )
         };
 
@@ -1441,7 +1508,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                         && let Some(ctr) = guard.containers.get_mut(id)
                         && !ctr.cleanup.crun_deleted
                     {
-                        ctr.cleanup.removing = false;
+                        ctr.cleanup.removing = was_removing;
                     }
                     return Err(err);
                 }
@@ -1450,14 +1517,18 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
 
         // Step 2: tear down per-container `overlayfs` (idempotent on retries).
         if !progress.overlay_torn_down {
-            self.transport.teardown_overlay(id, &plan.overlayfs_mount)?;
-            progress.overlay_torn_down = true;
-            let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
-                operation: "remove_container",
-                detail: "containerd runtime state lock poisoned".to_owned(),
-            })?;
-            if let Some(ctr) = guard.containers.get_mut(id) {
-                ctr.cleanup.overlay_torn_down = true;
+            match self.transport.teardown_overlay(id, &plan.overlayfs_mount) {
+                Ok(()) | Err(RuntimeError::ContainerNotFound { .. }) => {
+                    progress.overlay_torn_down = true;
+                    let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+                        operation: "remove_container",
+                        detail: "containerd runtime state lock poisoned".to_owned(),
+                    })?;
+                    if let Some(ctr) = guard.containers.get_mut(id) {
+                        ctr.cleanup.overlay_torn_down = true;
+                    }
+                }
+                Err(err) => return Err(err),
             }
         }
 

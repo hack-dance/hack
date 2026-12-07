@@ -118,6 +118,15 @@ const LEGACY_TAIL =
 const MAX_FAILED_RUNS = 3;
 const STDERR_FILE = "owner.stderr";
 
+/**
+ * Whether a run-store entry is only a failed launch's saved stderr (a
+ * `failed-start-*` directory or a legacy `*.owner-stderr` file): diagnostics,
+ * not native project state.
+ */
+export function isNativeOwnerStderrEntry(name: string): boolean {
+  return FAILED_RUN.test(name) || LEGACY_TAIL.test(name);
+}
+
 async function runStore(scope: NativeOwnerDiagnosticScope, create: boolean) {
   const mapping = scope.authored
     ? await (

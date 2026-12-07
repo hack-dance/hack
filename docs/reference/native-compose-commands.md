@@ -40,7 +40,7 @@ fallback.
 These commands act on the whole project: `up` (in the foreground, or detached
 with `--detach` or `--json`), `restart`, `run`, `down`, `ps`, `logs` (plain or
 `--json`), and `exec`. A form or option this path does not support yet is
-refused with one line that names it, for example `hack down: --remove-data is
+refused with one line that names it, for example `hack down: --timeout is
 not supported for a native-format project on the Compose backend yet.`
 
 `hack logs --json` writes the `hack.logs.v1` stream with the same records as a
@@ -146,7 +146,11 @@ Listening on port 443 alone does not satisfy this check. See
 [Caddy's automatic HTTPS contract](https://caddyserver.com/docs/automatic-https).
 Rendering labels or receiving a successful Compose exit does not prove routing.
 This path does not start or repair global services, change DNS, install trust, or
-open a browser. Arbitrary external Docker writers are outside the cooperative
+open a browser. When the first ingress read of a routed `up` or `restart` fails
+because the `hack-dev` network or the global proxy's `caddy` container is missing,
+or a proxy container is stopped, the command refuses with `E_GLOBAL_INFRA_DOWN`
+naming `hack global install` (or `hack global up` for a stopped proxy) before any
+hostname claim. Any other admission failure keeps its routing refusal. Arbitrary external Docker writers are outside the cooperative
 claim boundary; fresh inventory checks detect observed collisions.
 
 Each inventory check makes two passes. A pass lists every container on the engine
@@ -449,6 +453,63 @@ Generation identity is distinct from persistent worktree storage identity.
 `down` removes owned containers and networks while retaining persistent volumes.
 The following `up` can reuse that data. Ownership checks refuse foreign resources,
 including a matching Compose project or resource name with another owner token.
+
+### Removing the project's data
+
+`hack down --remove-data` stops the instance with the same owned stop as `hack down`
+and then deletes its data volumes. It uses the same confirmation as the native
+backend: it asks in a terminal (the default answer is no), `--yes` skips the
+question, and `--json` without `--yes` is refused before anything runs. A run
+that cannot ask refuses and says to add `--yes`. A declined question stops and
+removes nothing. `--branch` selects a branch instance; the base instance and
+other branches keep their data. `--recover` cannot be combined with it.
+
+Only the volumes the instance's saved state records are removed, and only after
+the stop is confirmed. Before the first removal Hack checks every one of them:
+its owner labels, its storage key and its creation time must match the saved
+record, and no container may use it. If any check fails, nothing is removed. A
+volume with a similar name, or with this project's labels but another owner, is
+never touched. Each volume is checked again just before `docker volume rm` (no
+force), and its saved record is dropped only after the engine removes it. When
+every volume is gone the instance starts over: the next `up` creates new, empty
+volumes.
+
+```sh
+hack down --remove-data --yes --json
+```
+
+On success the JSON `data` is `{status: "stopped", composeProject,
+dataRetained: false, removedVolumes: [...], absentVolumes: [...]}`. An instance
+that was never started here returns `status: "not_started"`, `composeProject:
+null` and empty lists, and changes nothing. If the stop cannot be confirmed (a
+failed down hook, an engine error), the command fails with the stop's own error
+and says that `--remove-data` removed nothing. If a removal fails part-way, the
+error is `E_COMPOSE_FAILED` and its `detail` lists `removedVolumes`,
+`keptVolumes` and `uncertainVolumes`; run `hack down --remove-data` again to
+finish. A check that refuses keeps every volume and saved record, so `hack up`
+still works.
+
+When `docker volume rm` fails or is cancelled, Hack checks the volume again
+with a fresh, bounded request: a volume that is gone counts as removed, and one
+that cannot be read back is listed under `uncertainVolumes`. Before its stop, a
+`down --remove-data` retry drops the saved record of any recorded volume the
+engine no longer lists (`absentVolumes`), because the ordinary stop refuses
+when a recorded volume is missing. This also recovers a run that died after
+Docker removed a volume but before Hack saved the updated record. Dropping a
+record removes no data, and it happens only on a stopped instance with no
+pending operation.
+
+Hack saves the record without a volume before it deletes that volume's private
+storage-witness directory. A run that stops between the two leaves only an
+unrecorded directory, which the next `down --remove-data` deletes before it
+removes anything. If a run is interrupted, run `hack down --remove-data` again
+before the next `hack up`.
+
+![down --remove-data: asking, stopping, checking, removing](state-charts/native-compose-down-remove-data.svg)
+
+The TLA+ model
+[native-compose-remove-data](../../tests/models/tla/README.md#removing-a-native-format-projects-data-on-compose)
+checks the ordering above.
 
 An interrupted or uncertain operation retains its intent. Inspect it with saved
 `ps` or `logs`; then explicitly request owned stop recovery:

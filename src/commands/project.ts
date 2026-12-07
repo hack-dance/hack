@@ -1021,7 +1021,7 @@ const downOptions = [
     type: "boolean",
     long: "--remove-data",
     description:
-      "Native backend: delete owned data volumes after confirmed stop (can cancel a service append, asks first)",
+      "Native backend, or a native-format project on Compose: delete owned data volumes after confirmed stop (can cancel a service append, asks first)",
   } as const),
   optYes,
   optJson,
@@ -12103,6 +12103,10 @@ async function handleDownUnlocked({
     overlay: args.options.env,
     json: args.options.json,
     recover: args.options.recoverNativeCompose,
+    // The Compose backend takes these two (HACK-3019); they stay in the
+    // refused list below for the paths that do not.
+    removeData: args.options.removeData === true,
+    yes: args.options.yes === true,
     ...refusedNativeFormatOptions({
       "--target": args.options.target,
       "--timeout": args.options.timeout !== undefined,

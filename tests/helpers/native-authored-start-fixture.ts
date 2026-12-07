@@ -358,6 +358,15 @@ export function createNativeAuthoredStartHarness() {
      */
     readonly imagePull?: "resolves" | "not-found" | "downloads";
     /**
+     * HACK-3046: the named `runtime` request ends itself by the signal, as it
+     * does when Ctrl-C reaches it before the frontend's own handler ran. The
+     * frontend itself receives no signal.
+     */
+    readonly requestEndedBySignal?: {
+      readonly request: "up" | "ensure-image";
+      readonly signal: "SIGINT" | "SIGTERM";
+    };
+    /**
      * HACK-2715 review round 2: once the test writes `pool-ended` in the fixture
      * root, the ready live-stop graph owner exits the way it does when its pool
      * boot ends under it (`native_graph_pool_ended`), with its receipt left
@@ -393,6 +402,17 @@ export function createNativeAuthoredStartHarness() {
   };
 
   let compilerFixtureNode: Promise<string | null> | undefined;
+
+  /**
+   * The stand-in's line for `requestEndedBySignal`: the named request sends
+   * itself the signal and never answers. Empty when the option is unset.
+   */
+  function endedBySignal(options: FixtureOptions): string {
+    const ended = options.requestEndedBySignal;
+    return ended
+      ? `if(args[2]==='runtime'&&args[3]===${JSON.stringify(ended.request)}){process.kill(process.pid,${JSON.stringify(ended.signal)});await new Promise((resolve)=>setTimeout(resolve,5000));process.exit(99)}`
+      : "";
+  }
 
   /**
    * What the stand-in's serve prints when `failBeforeReceipt` ends it: a code
@@ -656,6 +676,7 @@ import {createHash} from 'node:crypto';import {join} from 'node:path';
 const args=process.argv.slice(2);const action=args[4];await appendFile(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');
 const exists=async(path)=>{try{await readFile(path);return true}catch{return false}};
 if(${options.runtimeStopped === true}&&args[2]==='runtime'&&args[3]==='status'){console.log(JSON.stringify(await exists(${JSON.stringify(poolUp)})?{phase:'running',process_alive:true}:{phase:'stopped',process_alive:false}));process.exit(0)}
+${endedBySignal(options)}
 if(${options.runtimeUp === "starts"}&&args[2]==='runtime'&&args[3]==='up'){await writeFile(${JSON.stringify(poolUp)},'');console.log(JSON.stringify({phase:'running',process_alive:true}));process.exit(0)}
 if(${options.runtimeUp === "refused"}&&args[2]==='runtime'&&args[3]==='up'){console.error(JSON.stringify({code:'recovery_required',message:${JSON.stringify(CANARY)}}));process.exit(2)}
 if(${options.runtimeStoppedOnRecheck === true}&&args[2]==='runtime'&&args[3]==='status'){if(await exists(${JSON.stringify(statusSeen)})){console.log(JSON.stringify({phase:'stopped',process_alive:false}));process.exit(0)}await writeFile(${JSON.stringify(statusSeen)},'')}

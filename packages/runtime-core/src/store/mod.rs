@@ -39,6 +39,7 @@ pub use record::{Output, OutputRef, ProducedBy, Record};
 
 use crate::CandidateError;
 use crate::canonical_digest::{self, Digest, Domain};
+use crate::provider::state::LockFile;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::Sha256;
@@ -56,7 +57,7 @@ pub struct Store {
     directory: File,
     owner: u32,
     key: Zeroizing<[u8; 32]>,
-    _lock: File,
+    _lock: LockFile,
 }
 
 /// The result of checking a record and the evidence required by its step class.

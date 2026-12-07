@@ -120,6 +120,7 @@ import {
 import { recordNativeResourceOwner } from "./native-resource-runs.ts";
 import {
   invokeNativeRuntime,
+  isNativeRuntimeStopError,
   NATIVE_GRAPH_UNRESERVED,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
@@ -1862,6 +1863,20 @@ async function runPreparedLifecycle(ctx: {
   return code;
 }
 
+/**
+ * Whether the user stopped a start that failed with `error`. Ctrl-C reaches
+ * this command and the runtime request it is waiting for together, so the
+ * request can end as stopped before this command's own handler has aborted
+ * `signal` (HACK-3046; HACK-3042 for a Compose-format project). Both orders
+ * are the same cancel. Exported for its tests.
+ */
+export function nativeAuthoredStartCanceled(opts: {
+  readonly signal: AbortSignal | undefined;
+  readonly error: unknown;
+}): boolean {
+  return opts.signal?.aborted === true || isNativeRuntimeStopError(opts.error);
+}
+
 async function failedAdmission(opts: {
   readonly error: unknown;
   readonly options: Options;
@@ -1923,18 +1938,22 @@ async function failedAdmission(opts: {
     nativeCode = "native_graph_subset";
     nativeCauseCode = undefined;
   }
+  const canceled = nativeAuthoredStartCanceled({
+    signal: opts.options.signal,
+    error,
+  });
   const httpsOwnerEnded = nativeAuthoredHttpsOwnerEndedReport({
     httpsOwnerExited: error instanceof HttpsOwnerExited,
     ready: attempt?.ready !== undefined,
     outcome,
-    canceled: opts.options.signal?.aborted === true,
+    canceled,
   });
   if (httpsOwnerEnded) {
     return httpsOwnerEnded;
   }
   const report = new NativeAuthoredProjectStartError({
     outcome,
-    canceled: opts.options.signal?.aborted === true,
+    canceled,
     nativeCode,
     nativeCauseCode,
     stage: opts.stage,
@@ -2548,7 +2567,7 @@ export async function serveNativeAuthoredProject(
     }
     const report = new NativeAuthoredProjectStartError({
       outcome: "retained",
-      canceled: opts.signal?.aborted === true,
+      canceled: nativeAuthoredStartCanceled({ signal: opts.signal, error }),
       stage,
     });
     throw (

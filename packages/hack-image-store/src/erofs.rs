@@ -39,6 +39,8 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// EROFS v1 superblock magic (`EROFS_SUPER_MAGIC_V1`).
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
@@ -266,14 +268,35 @@ pub fn erofs_crc32c(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// Default maximum byte length of a single tar PAX/GNU extension record (64 KiB).
+pub const DEFAULT_MAX_TAR_EXTENSION_BYTES: usize = 64 * 1024;
+/// Default maximum decoded tar stream length in bytes (8.5 GiB).
+pub const DEFAULT_MAX_DECODED_TAR_BYTES: u64 = 8 * 1024 * 1024 * 1024 + 512 * 1024 * 1024;
+/// Default maximum total EROFS output image size in bytes (16 GiB).
+pub const DEFAULT_MAX_EROFS_OUTPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Default maximum file payload bytes allocated by [`read_erofs_file`] (64 MiB).
+pub const DEFAULT_MAX_READ_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum directory entries decoded per directory by EROFS readers/verifiers.
+pub const DEFAULT_MAX_READ_DIR_ENTRIES: usize = 200_000;
+/// Default maximum raw directory byte length decoded per directory (64 MiB).
+pub const DEFAULT_MAX_READ_DIR_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum total reachable inodes traversed by [`verify_erofs_image`].
+pub const DEFAULT_MAX_VERIFY_INODES: u64 = 200_001;
+/// Default maximum directory nesting depth traversed by [`verify_erofs_image`].
+pub const DEFAULT_MAX_VERIFY_DIR_DEPTH: usize = 128;
+/// Default maximum inline xattr buffer size allocated per inode (64 KiB).
+pub const DEFAULT_MAX_INLINE_XATTR_BYTES: usize = 64 * 1024;
+
 /// Resource ceilings enforced while ingesting untrusted OCI layer archives or trees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErofsBuildLimits {
-    /// Maximum total entries (files, directories, symlinks, whiteouts) per layer.
+    /// Maximum total entries / generated non-root inodes (including implicit parent
+    /// directories and resolved whiteouts) per layer.
     pub max_entries: u64,
     /// Maximum byte size of a single regular file.
     pub max_file_bytes: u64,
-    /// Maximum cumulative unpacked payload bytes across the entire layer.
+    /// Maximum cumulative unpacked payload bytes (regular files and symlink targets) across the layer.
     pub max_total_unpacked_bytes: u64,
     /// Maximum raw path length in bytes.
     pub max_path_bytes: usize,
@@ -281,6 +304,28 @@ pub struct ErofsBuildLimits {
     pub max_path_depth: usize,
     /// Maximum symlink target length in bytes.
     pub max_symlink_bytes: usize,
+    /// Maximum byte size of any single PAX (`x`/`g`) or GNU (`L`/`K`) tar extension record.
+    pub max_extension_bytes: usize,
+    /// Maximum total decoded tar stream bytes read before rejecting the archive.
+    pub max_decoded_tar_bytes: u64,
+    /// Maximum total EROFS output bytes written (including block padding, directories, and metadata).
+    pub max_output_bytes: u64,
+}
+
+impl ErofsBuildLimits {
+    /// Compute the effective decoded tar stream byte ceiling bounded by both
+    /// [`Self::max_decoded_tar_bytes`] and a tight framing upper bound derived from
+    /// [`Self::max_total_unpacked_bytes`], [`Self::max_entries`], and [`Self::max_extension_bytes`].
+    pub fn effective_decoded_tar_bytes(&self) -> u64 {
+        let per_entry_framing = self.max_entries.saturating_mul(4096);
+        let extension_headroom = (self.max_extension_bytes as u64).saturating_mul(2);
+        let derived = self
+            .max_total_unpacked_bytes
+            .saturating_add(per_entry_framing)
+            .saturating_add(extension_headroom)
+            .saturating_add(64 * 1024);
+        self.max_decoded_tar_bytes.min(derived)
+    }
 }
 
 impl Default for ErofsBuildLimits {
@@ -292,6 +337,40 @@ impl Default for ErofsBuildLimits {
             max_path_bytes: 4096,
             max_path_depth: 128,
             max_symlink_bytes: 4096,
+            max_extension_bytes: DEFAULT_MAX_TAR_EXTENSION_BYTES,
+            max_decoded_tar_bytes: DEFAULT_MAX_DECODED_TAR_BYTES,
+            max_output_bytes: DEFAULT_MAX_EROFS_OUTPUT_BYTES,
+        }
+    }
+}
+
+/// Explicit memory and traversal ceilings enforced when reading or verifying an EROFS image,
+/// independent of the image's on-disk or superblock-declared byte length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErofsReadLimits {
+    /// Maximum file or symlink payload bytes that [`read_erofs_file_with_limits`] will allocate.
+    pub max_file_bytes: u64,
+    /// Maximum directory entries decoded from a single directory.
+    pub max_dir_entries: usize,
+    /// Maximum raw directory byte size decoded from a single directory.
+    pub max_dir_bytes: u64,
+    /// Maximum reachable inodes traversed during [`verify_erofs_image_with_limits`].
+    pub max_verify_inodes: u64,
+    /// Maximum directory nesting depth traversed during [`verify_erofs_image_with_limits`].
+    pub max_dir_depth: usize,
+    /// Maximum inline xattr body bytes allocated per inode.
+    pub max_inline_xattr_bytes: usize,
+}
+
+impl Default for ErofsReadLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: DEFAULT_MAX_READ_FILE_BYTES,
+            max_dir_entries: DEFAULT_MAX_READ_DIR_ENTRIES,
+            max_dir_bytes: DEFAULT_MAX_READ_DIR_BYTES,
+            max_verify_inodes: DEFAULT_MAX_VERIFY_INODES,
+            max_dir_depth: DEFAULT_MAX_VERIFY_DIR_DEPTH,
+            max_inline_xattr_bytes: DEFAULT_MAX_INLINE_XATTR_BYTES,
         }
     }
 }
@@ -521,6 +600,7 @@ struct Node {
 enum NodeKind {
     Dir {
         children: BTreeMap<String, usize>,
+        whiteouts: BTreeSet<String>,
         opaque: bool,
         raw_blkaddr: u32,
         size: u64,
@@ -548,6 +628,7 @@ impl Node {
             mtime: 0,
             kind: NodeKind::Dir {
                 children: BTreeMap::new(),
+                whiteouts: BTreeSet::new(),
                 opaque: false,
                 raw_blkaddr: 0,
                 size: 0,
@@ -608,11 +689,151 @@ impl Node {
     }
 }
 
+/// Bounded pass-through reader that stops decompression/parsing immediately once
+/// cumulative decoded bytes exceed `max_bytes`.
+pub(crate) struct BoundedStreamReader<R> {
+    inner: R,
+    bytes_read: u64,
+    max_bytes: u64,
+    limit_breached: Arc<AtomicU64>,
+}
+
+impl<R: Read> BoundedStreamReader<R> {
+    pub(crate) fn new(inner: R, max_bytes: u64) -> (Self, Arc<AtomicU64>) {
+        let limit_breached = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                bytes_read: 0,
+                max_bytes,
+                limit_breached: Arc::clone(&limit_breached),
+            },
+            limit_breached,
+        )
+    }
+}
+
+impl<R: Read> Read for BoundedStreamReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.max_bytes.saturating_sub(self.bytes_read);
+        let max_read = if remaining == 0 {
+            1
+        } else {
+            remaining.saturating_add(1).min(buf.len() as u64) as usize
+        };
+        let n = self.inner.read(&mut buf[..max_read])?;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            self.limit_breached
+                .store(self.bytes_read, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "decoded tar stream exceeded max_decoded_tar_bytes ({} > {})",
+                    self.bytes_read, self.max_bytes
+                ),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct PaxOverrides {
+    path: Option<Vec<u8>>,
+    linkpath: Option<Vec<u8>>,
+    size: Option<u64>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+fn parse_pax_records(data: &[u8], out: &mut PaxOverrides) -> Result<(), StoreError> {
+    let mut cursor = 0usize;
+    while cursor < data.len() {
+        let rest = &data[cursor..];
+        let Some(space_rel) = rest.iter().position(|&b| b == b' ') else {
+            return Err(StoreError::Decompression {
+                codec: "tar",
+                detail: "malformed PAX extension record: missing length delimiter".to_owned(),
+            });
+        };
+        let len_str =
+            std::str::from_utf8(&rest[..space_rel]).map_err(|_| StoreError::Decompression {
+                codec: "tar",
+                detail: "malformed PAX extension record: non-UTF-8 length".to_owned(),
+            })?;
+        let rec_len: usize = len_str.parse().map_err(|_| StoreError::Decompression {
+            codec: "tar",
+            detail: format!("malformed PAX extension record length '{len_str}'"),
+        })?;
+        if rec_len <= space_rel + 1 || rec_len > rest.len() {
+            return Err(StoreError::Decompression {
+                codec: "tar",
+                detail: format!(
+                    "malformed PAX extension record length {rec_len} (remaining={})",
+                    rest.len()
+                ),
+            });
+        }
+        let record = &rest[..rec_len];
+        if record.last() != Some(&b'\n') {
+            return Err(StoreError::Decompression {
+                codec: "tar",
+                detail: "malformed PAX extension record: missing trailing newline".to_owned(),
+            });
+        }
+        let body = &record[space_rel + 1..rec_len - 1];
+        let Some(eq_pos) = body.iter().position(|&b| b == b'=') else {
+            return Err(StoreError::Decompression {
+                codec: "tar",
+                detail: "malformed PAX extension record: missing '='".to_owned(),
+            });
+        };
+        let key = &body[..eq_pos];
+        let val = &body[eq_pos + 1..];
+        match key {
+            b"path" => out.path = Some(val.to_vec()),
+            b"linkpath" => out.linkpath = Some(val.to_vec()),
+            b"size" => {
+                if let Ok(s) = std::str::from_utf8(val)
+                    && let Ok(parsed) = s.parse::<u64>()
+                {
+                    out.size = Some(parsed);
+                }
+            }
+            b"uid" => {
+                if let Ok(s) = std::str::from_utf8(val)
+                    && let Ok(parsed) = s.parse::<u64>()
+                {
+                    out.uid = Some(u32::try_from(parsed).unwrap_or(0));
+                }
+            }
+            b"gid" => {
+                if let Ok(s) = std::str::from_utf8(val)
+                    && let Ok(parsed) = s.parse::<u64>()
+                {
+                    out.gid = Some(u32::try_from(parsed).unwrap_or(0));
+                }
+            }
+            _ => {}
+        }
+        cursor += rec_len;
+    }
+    Ok(())
+}
+
 /// Streaming single-pass EROFS v1 image writer.
 ///
 /// Writes regular file and symlink payloads directly to block-aligned blocks of the
-/// target [`File`] via a 256 KiB [`BufWriter`] as entries arrive, then emits directory
-/// blocks, inode metadata, and the CRC32C-verified superblock in [`Self::finish`].
+/// target [`File`] via a 256 KiB [`BufWriter`] as entries arrive, then resolves deferred
+/// OCI whiteout markers against the complete same-layer tree and emits directory blocks,
+/// inode metadata, and the CRC32C-verified superblock in [`Self::finish`].
 pub struct ErofsStreamWriter {
     writer: BufWriter<File>,
     options: ErofsBuildOptions,
@@ -629,6 +850,14 @@ impl ErofsStreamWriter {
     /// Truncates/rewinds `file` and reserves block 0 (`options.block_size.bytes()`) for the superblock.
     pub fn new(mut file: File, options: ErofsBuildOptions) -> Result<Self, StoreError> {
         let block_size = options.block_size.bytes();
+        let block_size_u64 = options.block_size.bytes_u64();
+        if block_size_u64 > options.limits.max_output_bytes {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_output_bytes",
+                max: options.limits.max_output_bytes,
+                actual: block_size_u64,
+            });
+        }
         file.set_len(0)
             .map_err(|e| StoreError::io("failed to truncate EROFS output file", None, e))?;
         file.seek(SeekFrom::Start(0))
@@ -650,18 +879,73 @@ impl ErofsStreamWriter {
     }
 
     /// Stream every entry of a tar archive directly into block-aligned EROFS data blocks.
+    ///
+    /// Wraps `reader` in a [`BoundedStreamReader`] capped at
+    /// [`ErofsBuildLimits::effective_decoded_tar_bytes`] and iterates raw tar headers
+    /// so PAX/GNU extensions are validated against [`ErofsBuildLimits::max_extension_bytes`]
+    /// before any extension buffer allocation occurs.
     pub fn ingest_tar_archive<R: Read>(&mut self, reader: R) -> Result<(), StoreError> {
-        let mut archive = tar::Archive::new(reader);
-        let entries = archive.entries().map_err(|e| StoreError::Decompression {
-            codec: "tar",
-            detail: e.to_string(),
-        })?;
+        let max_decoded_tar = self.options.limits.effective_decoded_tar_bytes();
+        let (bounded_reader, limit_breached) = BoundedStreamReader::new(reader, max_decoded_tar);
+        let mut archive = tar::Archive::new(bounded_reader);
+
+        let check_stream_limit = |breached: &AtomicU64| -> Result<(), StoreError> {
+            let actual = breached.load(Ordering::Acquire);
+            if actual > 0 {
+                return Err(StoreError::LimitExceeded {
+                    limit: "max_decoded_tar_bytes",
+                    max: max_decoded_tar,
+                    actual,
+                });
+            }
+            Ok(())
+        };
+
+        let entries = archive
+            .entries()
+            .map_err(|e| {
+                if let Err(limit_err) = check_stream_limit(&limit_breached) {
+                    return limit_err;
+                }
+                StoreError::Decompression {
+                    codec: "tar",
+                    detail: e.to_string(),
+                }
+            })?
+            .raw(true);
+
+        let mut pending_gnu_longname: Option<Vec<u8>> = None;
+        let mut pending_gnu_longlink: Option<Vec<u8>> = None;
+        let mut pending_pax_local = PaxOverrides::default();
+        let mut pax_global = PaxOverrides::default();
+        let mut raw_headers_seen: u64 = 0;
+        let max_raw_headers = self
+            .options
+            .limits
+            .max_entries
+            .saturating_mul(4)
+            .saturating_add(16);
 
         for entry_res in entries {
-            let mut entry = entry_res.map_err(|e| StoreError::Decompression {
-                codec: "tar",
-                detail: e.to_string(),
+            let mut entry = entry_res.map_err(|e| {
+                if let Err(limit_err) = check_stream_limit(&limit_breached) {
+                    return limit_err;
+                }
+                StoreError::Decompression {
+                    codec: "tar",
+                    detail: e.to_string(),
+                }
             })?;
+            check_stream_limit(&limit_breached)?;
+
+            raw_headers_seen = raw_headers_seen.saturating_add(1);
+            if raw_headers_seen > max_raw_headers {
+                return Err(StoreError::LimitExceeded {
+                    limit: "max_entries",
+                    max: self.options.limits.max_entries,
+                    actual: raw_headers_seen,
+                });
+            }
 
             let entry_type = entry.header().entry_type();
             if matches!(
@@ -671,25 +955,95 @@ impl ErofsStreamWriter {
                     | tar::EntryType::GNULongName
                     | tar::EntryType::GNULongLink
             ) {
+                let ext_size = entry.size();
+                let max_ext = self.options.limits.max_extension_bytes as u64;
+                if ext_size > max_ext {
+                    return Err(StoreError::LimitExceeded {
+                        limit: "max_extension_bytes",
+                        max: max_ext,
+                        actual: ext_size,
+                    });
+                }
+                let mut ext_buf = Vec::with_capacity((ext_size as usize).min(4096));
+                (&mut entry)
+                    .take(max_ext.saturating_add(1))
+                    .read_to_end(&mut ext_buf)
+                    .map_err(|e| {
+                        if let Err(limit_err) = check_stream_limit(&limit_breached) {
+                            return limit_err;
+                        }
+                        StoreError::Decompression {
+                            codec: "tar",
+                            detail: format!("failed reading tar extension payload: {e}"),
+                        }
+                    })?;
+                check_stream_limit(&limit_breached)?;
+                if ext_buf.len() as u64 > max_ext {
+                    return Err(StoreError::LimitExceeded {
+                        limit: "max_extension_bytes",
+                        max: max_ext,
+                        actual: ext_buf.len() as u64,
+                    });
+                }
+
+                match entry_type {
+                    tar::EntryType::GNULongName => {
+                        while ext_buf.last() == Some(&0) {
+                            ext_buf.pop();
+                        }
+                        pending_gnu_longname = Some(ext_buf);
+                    }
+                    tar::EntryType::GNULongLink => {
+                        while ext_buf.last() == Some(&0) {
+                            ext_buf.pop();
+                        }
+                        pending_gnu_longlink = Some(ext_buf);
+                    }
+                    tar::EntryType::XHeader => {
+                        parse_pax_records(&ext_buf, &mut pending_pax_local)?;
+                    }
+                    tar::EntryType::XGlobalHeader => {
+                        parse_pax_records(&ext_buf, &mut pax_global)?;
+                    }
+                    _ => {}
+                }
                 continue;
             }
 
+            let gnu_longname = pending_gnu_longname.take();
+            let gnu_longlink = pending_gnu_longlink.take();
+            let pax_local = std::mem::take(&mut pending_pax_local);
+
             let mode_perm = (entry.header().mode().unwrap_or(0o644) & 0o7777) as u16;
-            let uid = u32::try_from(entry.header().uid().unwrap_or(0)).unwrap_or(0);
-            let gid = u32::try_from(entry.header().gid().unwrap_or(0)).unwrap_or(0);
+            let uid = pax_local
+                .uid
+                .or(pax_global.uid)
+                .unwrap_or_else(|| u32::try_from(entry.header().uid().unwrap_or(0)).unwrap_or(0));
+            let gid = pax_local
+                .gid
+                .or(pax_global.gid)
+                .unwrap_or_else(|| u32::try_from(entry.header().gid().unwrap_or(0)).unwrap_or(0));
+            let pax_size = pax_local.size.or(pax_global.size);
+
+            let raw_path_bytes: std::borrow::Cow<'_, [u8]> = if let Some(p) = pax_local.path {
+                std::borrow::Cow::Owned(p)
+            } else if let Some(p) = gnu_longname {
+                std::borrow::Cow::Owned(p)
+            } else if let Some(p) = pax_global.path.clone() {
+                std::borrow::Cow::Owned(p)
+            } else {
+                entry.header().path_bytes()
+            };
+
+            let raw_path_owned = String::from_utf8(raw_path_bytes.into_owned()).map_err(|e| {
+                StoreError::UnsafeTarPath {
+                    raw_path: String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                    reason: "path is not valid UTF-8".to_owned(),
+                }
+            })?;
 
             let (parent_id, name, is_root) = {
-                let raw_path_cow = entry.path().map_err(|e| StoreError::UnsafeTarPath {
-                    raw_path: "<non-utf8>".to_owned(),
-                    reason: e.to_string(),
-                })?;
-                let raw_path = raw_path_cow
-                    .to_str()
-                    .ok_or_else(|| StoreError::UnsafeTarPath {
-                        raw_path: raw_path_cow.to_string_lossy().into_owned(),
-                        reason: "path is not valid UTF-8".to_owned(),
-                    })?;
-                let components = sanitize_tar_path_slices(raw_path, &self.options.limits)?;
+                let components = sanitize_tar_path_slices(&raw_path_owned, &self.options.limits)?;
 
                 self.entries_seen = self.entries_seen.saturating_add(1);
                 if self.entries_seen > self.options.limits.max_entries {
@@ -731,17 +1085,27 @@ impl ErofsStreamWriter {
                     && target_name != "."
                     && target_name != ".."
                 {
-                    let node_id = self.push_node(Node {
-                        mode: S_IFCHR,
-                        uid: 0,
-                        gid: 0,
-                        mtime: 0,
-                        kind: NodeKind::Device { rdev: 0 },
-                    });
-                    self.insert_child(parent_id, target_name.to_owned(), node_id)?;
+                    // Record OCI whiteout markers separately and resolve them against the
+                    // complete same-layer tree in `finish()`, so a `.wh.<name>` appearing
+                    // after a same-layer replacement never erases the same-layer entry.
+                    if let NodeKind::Dir { whiteouts, .. } = &mut self.nodes[parent_id].kind {
+                        whiteouts.insert(target_name.to_owned());
+                    }
                     continue;
                 }
             }
+
+            let resolve_link_bytes = || -> Option<Vec<u8>> {
+                if let Some(l) = pax_local.linkpath.clone() {
+                    Some(l)
+                } else if let Some(l) = gnu_longlink.clone() {
+                    Some(l)
+                } else if let Some(l) = pax_global.linkpath.clone() {
+                    Some(l)
+                } else {
+                    entry.header().link_name_bytes().map(|c| c.into_owned())
+                }
+            };
 
             match entry_type {
                 tar::EntryType::Directory => {
@@ -753,12 +1117,30 @@ impl ErofsStreamWriter {
                         self.nodes[existing_id].uid = uid;
                         self.nodes[existing_id].gid = gid;
                     } else {
-                        let dir_id = self.push_node(Node::new_dir(mode_perm, uid, gid));
+                        let dir_id = self.push_node(Node::new_dir(mode_perm, uid, gid))?;
                         self.insert_child(parent_id, name, dir_id)?;
                     }
                 }
                 tar::EntryType::Regular | tar::EntryType::Continuous => {
-                    let declared_size = entry.size();
+                    let raw_size = entry.size();
+                    if let Some(ps) = pax_size {
+                        if ps > self.options.limits.max_file_bytes {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_file_bytes",
+                                max: self.options.limits.max_file_bytes,
+                                actual: ps,
+                            });
+                        }
+                        if ps != raw_size {
+                            return Err(StoreError::Decompression {
+                                codec: "tar",
+                                detail: format!(
+                                    "PAX size ({ps}) disagrees with raw tar header size ({raw_size}) for '{raw_path_owned}'"
+                                ),
+                            });
+                        }
+                    }
+                    let declared_size = raw_size;
                     if declared_size > self.options.limits.max_file_bytes {
                         return Err(StoreError::LimitExceeded {
                             limit: "max_file_bytes",
@@ -767,7 +1149,13 @@ impl ErofsStreamWriter {
                         });
                     }
                     let (raw_blkaddr, actual_size) =
-                        self.stream_payload_blocks(&mut entry, declared_size)?;
+                        match self.stream_payload_blocks(&mut entry, declared_size) {
+                            Ok(res) => res,
+                            Err(err) => {
+                                check_stream_limit(&limit_breached)?;
+                                return Err(err);
+                            }
+                        };
                     let node_id = self.push_node(Node {
                         mode: S_IFREG | mode_perm,
                         uid,
@@ -777,28 +1165,15 @@ impl ErofsStreamWriter {
                             raw_blkaddr,
                             size: actual_size,
                         },
-                    });
+                    })?;
                     self.insert_child(parent_id, name, node_id)?;
                 }
                 tar::EntryType::Symlink => {
-                    let raw_path_for_err = || {
-                        entry
-                            .path()
-                            .ok()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| name.clone())
-                    };
-                    let target_cow = entry
-                        .link_name()
-                        .map_err(|e| StoreError::UnsafeTarPath {
-                            raw_path: raw_path_for_err(),
-                            reason: format!("invalid symlink target: {e}"),
-                        })?
-                        .ok_or_else(|| StoreError::UnsafeTarPath {
-                            raw_path: raw_path_for_err(),
+                    let target_bytes =
+                        resolve_link_bytes().ok_or_else(|| StoreError::UnsafeTarPath {
+                            raw_path: raw_path_owned.clone(),
                             reason: "symlink entry missing target".to_owned(),
                         })?;
-                    let target_bytes = target_cow.as_os_str().as_encoded_bytes();
                     if target_bytes.len() > self.options.limits.max_symlink_bytes {
                         return Err(StoreError::LimitExceeded {
                             limit: "max_symlink_bytes",
@@ -808,55 +1183,44 @@ impl ErofsStreamWriter {
                     }
                     if target_bytes.contains(&0) {
                         return Err(StoreError::UnsafeTarPath {
-                            raw_path: raw_path_for_err(),
+                            raw_path: raw_path_owned.clone(),
                             reason: "symlink target contains NUL byte".to_owned(),
                         });
                     }
-                    let (raw_blkaddr, size) = self.write_slice_blocks(target_bytes)?;
+                    let (raw_blkaddr, size) = self.write_slice_blocks(&target_bytes)?;
                     let node_id = self.push_node(Node {
                         mode: S_IFLNK | 0o777,
                         uid,
                         gid,
                         mtime: 0,
                         kind: NodeKind::Symlink { raw_blkaddr, size },
-                    });
+                    })?;
                     self.insert_child(parent_id, name, node_id)?;
                 }
                 tar::EntryType::Link => {
-                    let raw_path_for_err = || {
-                        entry
-                            .path()
-                            .ok()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| name.clone())
-                    };
-                    let link_cow = entry
-                        .link_name()
-                        .map_err(|e| StoreError::UnsafeTarPath {
-                            raw_path: raw_path_for_err(),
-                            reason: format!("invalid hardlink target: {e}"),
-                        })?
-                        .ok_or_else(|| StoreError::UnsafeTarPath {
-                            raw_path: raw_path_for_err(),
+                    let link_bytes =
+                        resolve_link_bytes().ok_or_else(|| StoreError::UnsafeTarPath {
+                            raw_path: raw_path_owned.clone(),
                             reason: "hardlink entry missing target".to_owned(),
                         })?;
-                    let link_str = link_cow.to_str().ok_or_else(|| StoreError::UnsafeTarPath {
-                        raw_path: link_cow.to_string_lossy().into_owned(),
-                        reason: "hardlink target is not valid UTF-8".to_owned(),
-                    })?;
+                    let link_str =
+                        String::from_utf8(link_bytes).map_err(|e| StoreError::UnsafeTarPath {
+                            raw_path: String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                            reason: "hardlink target is not valid UTF-8".to_owned(),
+                        })?;
                     let target_components =
-                        sanitize_tar_path_slices(link_str, &self.options.limits)?;
+                        sanitize_tar_path_slices(&link_str, &self.options.limits)?;
                     let target_id =
                         self.resolve_path_slices(&target_components)
                             .ok_or_else(|| StoreError::UnsafeTarPath {
-                                raw_path: raw_path_for_err(),
+                                raw_path: raw_path_owned.clone(),
                                 reason: format!(
                                     "hardlink target '{link_str}' does not exist in layer"
                                 ),
                             })?;
                     if self.nodes[target_id].is_dir() {
                         return Err(StoreError::UnsafeTarPath {
-                            raw_path: raw_path_for_err(),
+                            raw_path: raw_path_owned.clone(),
                             reason: "hardlinks to directories are forbidden".to_owned(),
                         });
                     }
@@ -877,7 +1241,7 @@ impl ErofsStreamWriter {
                         gid,
                         mtime: 0,
                         kind: NodeKind::Device { rdev },
-                    });
+                    })?;
                     self.insert_child(parent_id, name, node_id)?;
                 }
                 tar::EntryType::Fifo => {
@@ -887,7 +1251,7 @@ impl ErofsStreamWriter {
                         gid,
                         mtime: 0,
                         kind: NodeKind::Fifo,
-                    });
+                    })?;
                     self.insert_child(parent_id, name, node_id)?;
                 }
                 _ => {
@@ -896,15 +1260,58 @@ impl ErofsStreamWriter {
             }
         }
 
+        check_stream_limit(&limit_breached)?;
         Ok(())
     }
 
-    /// Finalize the EROFS image by writing directory blocks, inode metadata blocks, and
-    /// the CRC32C-protected superblock at byte offset 1024.
+    /// Resolve recorded OCI `.wh.<name>` markers against the complete same-layer tree.
+    ///
+    /// - If `<name>` exists in the same layer as a directory, mark it opaque
+    ///   (`trusted.overlay.opaque = "y"`) so lower-layer contents are hidden while all
+    ///   same-layer entries under `<name>` are preserved.
+    /// - If `<name>` exists in the same layer as a non-directory entry (file, symlink,
+    ///   device, fifo), the same-layer entry automatically shadows any lower-layer entry
+    ///   in OverlayFS and is preserved intact.
+    /// - Only when `<name>` has no same-layer entry do we emit a 0/0 character device
+    ///   whiteout node.
+    fn resolve_whiteouts(&mut self) -> Result<(), StoreError> {
+        let initial_len = self.nodes.len();
+        for dir_id in 0..initial_len {
+            let pending = match &mut self.nodes[dir_id].kind {
+                NodeKind::Dir { whiteouts, .. } if !whiteouts.is_empty() => {
+                    std::mem::take(whiteouts)
+                }
+                _ => continue,
+            };
+            for target_name in pending {
+                if let Some(existing_id) = self.lookup_child(dir_id, &target_name) {
+                    if let NodeKind::Dir { opaque, .. } = &mut self.nodes[existing_id].kind {
+                        *opaque = true;
+                    }
+                    continue;
+                }
+                let wh_id = self.push_node(Node {
+                    mode: S_IFCHR,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                    kind: NodeKind::Device { rdev: 0 },
+                })?;
+                self.insert_child(dir_id, target_name, wh_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalize the EROFS image by resolving whiteouts, writing directory blocks, inode
+    /// metadata blocks, and the CRC32C-protected superblock at byte offset 1024.
     ///
     /// `uuid_seed` is hashed into the deterministic 128-bit superblock UUID (if
     /// `options.deterministic_uuid_seed` was not explicitly set).
     pub fn finish(mut self, uuid_seed: &[u8]) -> Result<(File, ErofsBuildReport), StoreError> {
+        // Resolve deferred OCI whiteouts against the complete same-layer tree before layout.
+        self.resolve_whiteouts()?;
+
         let seed = self
             .options
             .deterministic_uuid_seed
@@ -948,6 +1355,7 @@ impl ErofsStreamWriter {
         //    child BTreeMaps or re-sorting already byte-sorted entries.
         let mut dir_updates: Vec<(usize, u32, u64)> = Vec::new();
         let mut dir_block_buf = [0u8; EROFS_BLOCK_SIZE_16K];
+        let max_output_bytes = self.options.limits.max_output_bytes;
         {
             let nodes = &self.nodes;
             let mut entries: Vec<(&str, u64, u8)> = Vec::new();
@@ -986,6 +1394,7 @@ impl ErofsStreamWriter {
                     &mut self.writer,
                     &mut self.next_blk,
                     self.options.block_size,
+                    max_output_bytes,
                     &entries,
                     &mut dir_block_buf,
                 )?;
@@ -1007,6 +1416,9 @@ impl ErofsStreamWriter {
         let meta_blkaddr = self.next_blk;
         let total_meta_bytes = (next_slot as usize) * EROFS_ISLOT_SIZE;
         let meta_blocks = total_meta_bytes.div_ceil(block_size);
+        let meta_blocks_u32 = u32::try_from(meta_blocks)
+            .map_err(|_| StoreError::invalid_erofs(None, "metadata block count overflowed u32"))?;
+        self.check_additional_blocks(meta_blocks_u32)?;
         let mut meta_block_buf = [0u8; EROFS_BLOCK_SIZE_16K];
         let mut current_meta_block = 0usize;
 
@@ -1038,9 +1450,7 @@ impl ErofsStreamWriter {
             meta_block_buf[..block_size].fill(0);
             current_meta_block += 1;
         }
-        self.advance_blocks(u32::try_from(meta_blocks).map_err(|_| {
-            StoreError::invalid_erofs(None, "metadata block count overflowed u32")
-        })?)?;
+        self.advance_blocks(meta_blocks_u32)?;
 
         let total_blocks = self.next_blk;
         let inos = order.len() as u64;
@@ -1095,10 +1505,20 @@ impl ErofsStreamWriter {
         Ok((file, report))
     }
 
-    fn push_node(&mut self, node: Node) -> usize {
+    fn push_node(&mut self, node: Node) -> Result<usize, StoreError> {
+        // Root directory occupies index 0; every pushed node is a generated non-root inode
+        // (including implicit parent directories and resolved whiteouts) budgeted against `max_entries`.
+        let next_generated = self.nodes.len() as u64;
+        if next_generated > self.options.limits.max_entries {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_entries",
+                max: self.options.limits.max_entries,
+                actual: next_generated,
+            });
+        }
         let id = self.nodes.len();
         self.nodes.push(node);
-        id
+        Ok(id)
     }
 
     fn lookup_child(&self, parent_id: usize, name: &str) -> Option<usize> {
@@ -1140,12 +1560,12 @@ impl ErofsStreamWriter {
                 if self.nodes[existing].is_dir() {
                     existing
                 } else {
-                    let dir_id = self.push_node(Node::new_dir(0o755, 0, 0));
+                    let dir_id = self.push_node(Node::new_dir(0o755, 0, 0))?;
                     self.insert_child(current, segment.to_owned(), dir_id)?;
                     dir_id
                 }
             } else {
-                let dir_id = self.push_node(Node::new_dir(0o755, 0, 0));
+                let dir_id = self.push_node(Node::new_dir(0o755, 0, 0))?;
                 self.insert_child(current, segment.to_owned(), dir_id)?;
                 dir_id
             };
@@ -1171,6 +1591,12 @@ impl ErofsStreamWriter {
         if declared_size == 0 {
             return Ok((0, 0));
         }
+
+        let block_size = self.options.block_size.bytes();
+        let block_size_u64 = self.options.block_size.bytes_u64();
+        let declared_blocks = u32::try_from(declared_size.div_ceil(block_size_u64))
+            .map_err(|_| StoreError::invalid_erofs(None, "file block count overflowed u32"))?;
+        self.check_additional_blocks(declared_blocks)?;
 
         let start_blk = self.next_blk;
         let mut written: u64 = 0;
@@ -1198,6 +1624,9 @@ impl ErofsStreamWriter {
                     actual: self.unpacked_bytes,
                 });
             }
+            let running_blocks = u32::try_from(written.div_ceil(block_size_u64))
+                .map_err(|_| StoreError::invalid_erofs(None, "file block count overflowed u32"))?;
+            self.check_additional_blocks(running_blocks)?;
             self.writer
                 .write_all(&self.copy_buf[..n])
                 .map_err(|e| StoreError::io("failed writing EROFS file data block", None, e))?;
@@ -1207,7 +1636,6 @@ impl ErofsStreamWriter {
             return Ok((0, 0));
         }
 
-        let block_size = self.options.block_size.bytes();
         let rem = (written as usize) % block_size;
         if rem != 0 {
             let pad = block_size - rem;
@@ -1216,7 +1644,7 @@ impl ErofsStreamWriter {
                 .map_err(|e| StoreError::io("failed padding EROFS data block", None, e))?;
         }
 
-        let blocks = written.div_ceil(block_size as u64);
+        let blocks = written.div_ceil(block_size_u64);
         self.advance_blocks(
             u32::try_from(blocks)
                 .map_err(|_| StoreError::invalid_erofs(None, "file block count overflowed u32"))?,
@@ -1239,6 +1667,10 @@ impl ErofsStreamWriter {
             });
         }
         let block_size = self.options.block_size.bytes();
+        let blocks = u32::try_from(bytes.len().div_ceil(block_size))
+            .map_err(|_| StoreError::invalid_erofs(None, "payload block count overflowed u32"))?;
+        self.check_additional_blocks(blocks)?;
+
         let start_blk = self.next_blk;
         self.writer
             .write_all(bytes)
@@ -1249,16 +1681,28 @@ impl ErofsStreamWriter {
                 .write_all(&ZERO_BLOCK[..block_size - rem])
                 .map_err(|e| StoreError::io("failed padding EROFS payload block", None, e))?;
         }
-        let blocks = bytes.len().div_ceil(block_size);
-        self.advance_blocks(
-            u32::try_from(blocks).map_err(|_| {
-                StoreError::invalid_erofs(None, "payload block count overflowed u32")
-            })?,
-        )?;
+        self.advance_blocks(blocks)?;
         Ok((start_blk, len))
     }
 
+    fn check_additional_blocks(&self, count: u32) -> Result<(), StoreError> {
+        let next_total_blocks = self.next_blk.checked_add(count).ok_or_else(|| {
+            StoreError::invalid_erofs(None, "EROFS total block count overflowed u32")
+        })?;
+        let total_output_bytes =
+            u64::from(next_total_blocks).saturating_mul(self.options.block_size.bytes_u64());
+        if total_output_bytes > self.options.limits.max_output_bytes {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_output_bytes",
+                max: self.options.limits.max_output_bytes,
+                actual: total_output_bytes,
+            });
+        }
+        Ok(())
+    }
+
     fn advance_blocks(&mut self, count: u32) -> Result<(), StoreError> {
+        self.check_additional_blocks(count)?;
         self.next_blk = self.next_blk.checked_add(count).ok_or_else(|| {
             StoreError::invalid_erofs(None, "EROFS total block count overflowed u32")
         })?;
@@ -1310,10 +1754,12 @@ fn write_directory_blocks_buffered<W: Write>(
     writer: &mut W,
     next_blk: &mut u32,
     erofs_block_size: ErofsBlockSize,
+    max_output_bytes: u64,
     entries: &[(&str, u64, u8)],
     block_storage: &mut [u8; EROFS_BLOCK_SIZE_16K],
 ) -> Result<u64, StoreError> {
     let block_size = erofs_block_size.bytes();
+    let block_size_u64 = erofs_block_size.bytes_u64();
     let mut start = 0usize;
     let mut num_blocks = 0usize;
     let mut last_used = 0usize;
@@ -1339,6 +1785,18 @@ fn write_directory_blocks_buffered<W: Write>(
             ));
         }
 
+        let next_total_blocks = next_blk.checked_add(1).ok_or_else(|| {
+            StoreError::invalid_erofs(None, "EROFS total block count overflowed u32")
+        })?;
+        let projected_bytes = u64::from(next_total_blocks).saturating_mul(block_size_u64);
+        if projected_bytes > max_output_bytes {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_output_bytes",
+                max: max_output_bytes,
+                actual: projected_bytes,
+            });
+        }
+
         let chunk = &entries[start..end];
         let block = &mut block_storage[..block_size];
         let mut nameoff = chunk.len() * EROFS_DIRENT_SIZE;
@@ -1360,9 +1818,7 @@ fn write_directory_blocks_buffered<W: Write>(
         writer
             .write_all(block)
             .map_err(|e| StoreError::io("failed writing EROFS directory block", None, e))?;
-        *next_blk = next_blk.checked_add(1).ok_or_else(|| {
-            StoreError::invalid_erofs(None, "EROFS total block count overflowed u32")
-        })?;
+        *next_blk = next_total_blocks;
         num_blocks += 1;
         start = end;
     }
@@ -1375,7 +1831,7 @@ fn write_directory_blocks_buffered<W: Write>(
     Ok(total_size)
 }
 
-/// In-memory filesystem tree builder for constructing deterministic 16 KiB-aligned
+/// In-memory filesystem tree builder for constructing deterministic 4 KiB / 16 KiB-aligned
 /// EROFS images directly without an intermediate tar archive.
 #[derive(Debug, Default, Clone)]
 pub struct ErofsTreeBuilder {
@@ -1522,7 +1978,8 @@ impl ErofsTreeBuilder {
         Ok(self)
     }
 
-    /// Materialize the tree as a deterministic 16 KiB-aligned EROFS image at `output_path`.
+    /// Materialize the tree as a deterministic EROFS image at `output_path` using the block
+    /// size configured in `options` (`4 KiB` or `16 KiB`).
     pub fn write_to_path(
         &self,
         output_path: &Path,
@@ -1604,7 +2061,7 @@ impl ErofsTreeBuilder {
                         if let NodeKind::Dir { opaque: op, .. } = &mut node.kind {
                             *op = *opaque;
                         }
-                        let id = writer.push_node(node);
+                        let id = writer.push_node(node)?;
                         writer.insert_child(parent_id, name, id)?;
                     }
                 }
@@ -1630,7 +2087,7 @@ impl ErofsTreeBuilder {
                         gid: *gid,
                         mtime: 0,
                         kind: NodeKind::RegFile { raw_blkaddr, size },
-                    });
+                    })?;
                     writer.insert_child(parent_id, name, id)?;
                 }
                 TreeEntry::Symlink { target, uid, gid } => {
@@ -1650,7 +2107,7 @@ impl ErofsTreeBuilder {
                         gid: *gid,
                         mtime: 0,
                         kind: NodeKind::Symlink { raw_blkaddr, size },
-                    });
+                    })?;
                     writer.insert_child(parent_id, name, id)?;
                 }
                 TreeEntry::Whiteout => {
@@ -1661,7 +2118,7 @@ impl ErofsTreeBuilder {
                         gid: 0,
                         mtime: 0,
                         kind: NodeKind::Device { rdev: 0 },
-                    });
+                    })?;
                     writer.insert_child(parent_id, name, id)?;
                 }
             }
@@ -1680,7 +2137,8 @@ impl ErofsTreeBuilder {
     }
 }
 
-/// Build a 16 KiB-aligned EROFS image directly from an uncompressed tar stream.
+/// Build a block-aligned EROFS image directly from an uncompressed tar stream using the
+/// block size configured in `options` (`4 KiB` or `16 KiB`).
 pub fn build_erofs_from_tar_reader<R: Read>(
     tar_reader: R,
     output_path: &Path,
@@ -1700,10 +2158,32 @@ pub fn build_erofs_from_tar_reader<R: Read>(
             )
         })?;
 
-    let mut hashing = HashingStreamReader::new(tar_reader);
+    let max_decoded_tar = options.limits.effective_decoded_tar_bytes();
+    let (bounded, limit_breached) = BoundedStreamReader::new(tar_reader, max_decoded_tar);
+    let mut hashing = HashingStreamReader::new(bounded);
     let mut writer = ErofsStreamWriter::new(file, options.clone())?;
-    writer.ingest_tar_archive(&mut hashing)?;
-    hashing.drain_to_eof()?;
+    if let Err(err) = writer.ingest_tar_archive(&mut hashing) {
+        let actual = limit_breached.load(Ordering::Acquire);
+        if actual > 0 {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_decoded_tar_bytes",
+                max: max_decoded_tar,
+                actual,
+            });
+        }
+        return Err(err);
+    }
+    if let Err(err) = hashing.drain_to_eof() {
+        let actual = limit_breached.load(Ordering::Acquire);
+        if actual > 0 {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_decoded_tar_bytes",
+                max: max_decoded_tar,
+                actual,
+            });
+        }
+        return Err(err);
+    }
     let diff_id_bytes = hashing.finalize_bytes();
     let (file, report) = writer.finish(&diff_id_bytes)?;
     file.sync_all().map_err(|e| {
@@ -1922,10 +2402,19 @@ pub(crate) fn verify_erofs_header_from_block0(
     })
 }
 
-/// Thoroughly verify an EROFS image on disk: magic, 4 KiB / 16 KiB block size, CRC32C
-/// superblock checksum, root inode, every reachable inode, inline xattrs, block bounds,
-/// and sorted directory traversal integrity.
+/// Thoroughly verify an EROFS image on disk using [`ErofsReadLimits::default`]: magic,
+/// 4 KiB / 16 KiB block size, CRC32C superblock checksum, root inode, every reachable
+/// inode, inline xattrs, block bounds, and sorted directory traversal integrity.
 pub fn verify_erofs_image(path: &Path) -> Result<ErofsSummary, StoreError> {
+    verify_erofs_image_with_limits(path, &ErofsReadLimits::default())
+}
+
+/// Thoroughly verify an EROFS image on disk while enforcing explicit [`ErofsReadLimits`]
+/// independent of the image's on-disk or declared size.
+pub fn verify_erofs_image_with_limits(
+    path: &Path,
+    limits: &ErofsReadLimits,
+) -> Result<ErofsSummary, StoreError> {
     let mut file = File::open(path)
         .map_err(|e| StoreError::io("failed to open EROFS image", Some(path.to_path_buf()), e))?;
     let file_len = file
@@ -1934,8 +2423,16 @@ pub fn verify_erofs_image(path: &Path) -> Result<ErofsSummary, StoreError> {
         .len();
     let header = verify_erofs_header_from_file(&mut file, file_len, Some(path))?;
 
+    if header.inos > limits.max_verify_inodes {
+        return Err(StoreError::LimitExceeded {
+            limit: "max_verify_inodes",
+            max: limits.max_verify_inodes,
+            actual: header.inos,
+        });
+    }
+
     let root_nid_u64 = u64::from(header.root_nid);
-    let root_inode = read_inode(&mut file, &header, root_nid_u64, Some(path))?;
+    let root_inode = read_inode(&mut file, &header, root_nid_u64, Some(path), limits)?;
     if (root_inode.mode & S_IFMT) != S_IFDIR {
         return Err(StoreError::invalid_erofs(
             Some(path.to_path_buf()),
@@ -1945,7 +2442,7 @@ pub fn verify_erofs_image(path: &Path) -> Result<ErofsSummary, StoreError> {
 
     let mut visited_inodes: BTreeSet<u64> = BTreeSet::new();
     let mut visited_dirs: BTreeSet<u64> = BTreeSet::new();
-    let mut stack: Vec<(u64, u64)> = vec![(root_nid_u64, root_nid_u64)];
+    let mut stack: Vec<(u64, u64, usize)> = vec![(root_nid_u64, root_nid_u64, 0)];
 
     let mut regular_files = 0u64;
     let mut directories = 0u64;
@@ -1954,14 +2451,14 @@ pub fn verify_erofs_image(path: &Path) -> Result<ErofsSummary, StoreError> {
     let mut opaque_dirs = 0u64;
     let mut total_file_bytes = 0u64;
 
-    while let Some((dir_nid, expected_parent_nid)) = stack.pop() {
+    while let Some((dir_nid, expected_parent_nid, depth)) = stack.pop() {
         if !visited_dirs.insert(dir_nid) {
             return Err(StoreError::invalid_erofs(
                 Some(path.to_path_buf()),
                 format!("directory cycle detected at nid={dir_nid}"),
             ));
         }
-        let dir_inode = read_inode(&mut file, &header, dir_nid, Some(path))?;
+        let dir_inode = read_inode(&mut file, &header, dir_nid, Some(path), limits)?;
         if (dir_inode.mode & S_IFMT) != S_IFDIR {
             return Err(StoreError::invalid_erofs(
                 Some(path.to_path_buf()),
@@ -1970,78 +2467,130 @@ pub fn verify_erofs_image(path: &Path) -> Result<ErofsSummary, StoreError> {
         }
 
         if visited_inodes.insert(dir_nid) {
+            if visited_inodes.len() as u64 > limits.max_verify_inodes {
+                return Err(StoreError::LimitExceeded {
+                    limit: "max_verify_inodes",
+                    max: limits.max_verify_inodes,
+                    actual: visited_inodes.len() as u64,
+                });
+            }
             directories += 1;
             if dir_inode.is_opaque {
                 opaque_dirs += 1;
             }
         }
 
-        let entries = read_dir_entries(&mut file, &header, &dir_inode, Some(path))?;
         let mut saw_dot = false;
         let mut saw_dotdot = false;
 
-        for entry in entries {
-            if entry.name == "." {
-                if entry.nid != dir_nid || entry.file_type != EROFS_FT_DIR {
-                    return Err(StoreError::invalid_erofs(
-                        Some(path.to_path_buf()),
-                        format!("invalid '.' entry in directory nid={dir_nid}"),
-                    ));
+        visit_dir_entries(
+            &mut file,
+            &header,
+            &dir_inode,
+            Some(path),
+            limits,
+            |file, name, entry_nid, file_type| {
+                if name == "." {
+                    if entry_nid != dir_nid || file_type != EROFS_FT_DIR {
+                        return Err(StoreError::invalid_erofs(
+                            Some(path.to_path_buf()),
+                            format!("invalid '.' entry in directory nid={dir_nid}"),
+                        ));
+                    }
+                    saw_dot = true;
+                    return Ok(true);
                 }
-                saw_dot = true;
-                continue;
-            }
-            if entry.name == ".." {
-                if entry.nid != expected_parent_nid || entry.file_type != EROFS_FT_DIR {
+                if name == ".." {
+                    if entry_nid != expected_parent_nid || file_type != EROFS_FT_DIR {
+                        return Err(StoreError::invalid_erofs(
+                            Some(path.to_path_buf()),
+                            format!(
+                                "invalid '..' entry in directory nid={dir_nid}: expected {expected_parent_nid}, got {entry_nid}"
+                            ),
+                        ));
+                    }
+                    saw_dotdot = true;
+                    return Ok(true);
+                }
+
+                let child_inode = read_inode(file, &header, entry_nid, Some(path), limits)?;
+                let expected_ft = mode_to_file_type(child_inode.mode);
+                if file_type != expected_ft {
                     return Err(StoreError::invalid_erofs(
                         Some(path.to_path_buf()),
                         format!(
-                            "invalid '..' entry in directory nid={dir_nid}: expected {expected_parent_nid}, got {}",
-                            entry.nid
+                            "dirent '{name}' file_type {file_type} does not match inode mode 0o{:o}",
+                            child_inode.mode
                         ),
                     ));
                 }
-                saw_dotdot = true;
-                continue;
-            }
 
-            let child_inode = read_inode(&mut file, &header, entry.nid, Some(path))?;
-            let expected_ft = mode_to_file_type(child_inode.mode);
-            if entry.file_type != expected_ft {
-                return Err(StoreError::invalid_erofs(
-                    Some(path.to_path_buf()),
-                    format!(
-                        "dirent '{}' file_type {} does not match inode mode 0o{:o}",
-                        entry.name, entry.file_type, child_inode.mode
-                    ),
-                ));
-            }
-
-            match child_inode.mode & S_IFMT {
-                S_IFDIR => {
-                    stack.push((entry.nid, dir_nid));
-                }
-                S_IFREG => {
-                    if visited_inodes.insert(entry.nid) {
-                        regular_files += 1;
-                        total_file_bytes = total_file_bytes.saturating_add(child_inode.size);
+                match child_inode.mode & S_IFMT {
+                    S_IFDIR => {
+                        let next_depth = depth + 1;
+                        if next_depth > limits.max_dir_depth {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_dir_depth",
+                                max: limits.max_dir_depth as u64,
+                                actual: next_depth as u64,
+                            });
+                        }
+                        stack.push((entry_nid, dir_nid, next_depth));
+                    }
+                    S_IFREG => {
+                        if visited_inodes.insert(entry_nid) {
+                            if visited_inodes.len() as u64 > limits.max_verify_inodes {
+                                return Err(StoreError::LimitExceeded {
+                                    limit: "max_verify_inodes",
+                                    max: limits.max_verify_inodes,
+                                    actual: visited_inodes.len() as u64,
+                                });
+                            }
+                            regular_files += 1;
+                            total_file_bytes = total_file_bytes.saturating_add(child_inode.size);
+                        }
+                    }
+                    S_IFLNK => {
+                        if visited_inodes.insert(entry_nid) {
+                            if visited_inodes.len() as u64 > limits.max_verify_inodes {
+                                return Err(StoreError::LimitExceeded {
+                                    limit: "max_verify_inodes",
+                                    max: limits.max_verify_inodes,
+                                    actual: visited_inodes.len() as u64,
+                                });
+                            }
+                            symlinks += 1;
+                        }
+                    }
+                    S_IFCHR => {
+                        if visited_inodes.insert(entry_nid) {
+                            if visited_inodes.len() as u64 > limits.max_verify_inodes {
+                                return Err(StoreError::LimitExceeded {
+                                    limit: "max_verify_inodes",
+                                    max: limits.max_verify_inodes,
+                                    actual: visited_inodes.len() as u64,
+                                });
+                            }
+                            if child_inode.raw_blkaddr_or_rdev == 0 {
+                                whiteouts += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                        if visited_inodes.insert(entry_nid)
+                            && visited_inodes.len() as u64 > limits.max_verify_inodes
+                        {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_verify_inodes",
+                                max: limits.max_verify_inodes,
+                                actual: visited_inodes.len() as u64,
+                            });
+                        }
                     }
                 }
-                S_IFLNK => {
-                    if visited_inodes.insert(entry.nid) {
-                        symlinks += 1;
-                    }
-                }
-                S_IFCHR => {
-                    if visited_inodes.insert(entry.nid) && child_inode.raw_blkaddr_or_rdev == 0 {
-                        whiteouts += 1;
-                    }
-                }
-                _ => {
-                    visited_inodes.insert(entry.nid);
-                }
-            }
-        }
+                Ok(true)
+            },
+        )?;
 
         if !saw_dot || !saw_dotdot {
             return Err(StoreError::invalid_erofs(
@@ -2082,8 +2631,19 @@ pub fn verify_erofs_image(path: &Path) -> Result<ErofsSummary, StoreError> {
     })
 }
 
-/// Read the complete payload bytes of a regular file or symlink target inside an EROFS image.
+/// Read the complete payload bytes of a regular file or symlink target inside an EROFS image
+/// using [`ErofsReadLimits::default`].
 pub fn read_erofs_file(path: &Path, entry_path: &str) -> Result<Vec<u8>, StoreError> {
+    read_erofs_file_with_limits(path, entry_path, &ErofsReadLimits::default())
+}
+
+/// Read the complete payload bytes of a regular file or symlink target inside an EROFS image
+/// while enforcing explicit [`ErofsReadLimits`].
+pub fn read_erofs_file_with_limits(
+    path: &Path,
+    entry_path: &str,
+    limits: &ErofsReadLimits,
+) -> Result<Vec<u8>, StoreError> {
     let mut file = File::open(path)
         .map_err(|e| StoreError::io("failed to open EROFS image", Some(path.to_path_buf()), e))?;
     let file_len = file
@@ -2093,23 +2653,39 @@ pub fn read_erofs_file(path: &Path, entry_path: &str) -> Result<Vec<u8>, StoreEr
     let header = verify_erofs_header_from_file(&mut file, file_len, Some(path))?;
 
     let components = sanitize_tar_path(entry_path, &ErofsBuildLimits::default())?;
-    let target_nid =
-        resolve_erofs_nid(&mut file, &header, &components, Some(path))?.ok_or_else(|| {
-            StoreError::EntryNotFound {
-                entry_path: entry_path.to_owned(),
-            }
+    if components.len() > limits.max_dir_depth {
+        return Err(StoreError::LimitExceeded {
+            limit: "max_dir_depth",
+            max: limits.max_dir_depth as u64,
+            actual: components.len() as u64,
+        });
+    }
+    let target_nid = resolve_erofs_nid(&mut file, &header, &components, Some(path), limits)?
+        .ok_or_else(|| StoreError::EntryNotFound {
+            entry_path: entry_path.to_owned(),
         })?;
-    let inode = read_inode(&mut file, &header, target_nid, Some(path))?;
+    let inode = read_inode(&mut file, &header, target_nid, Some(path), limits)?;
     if !matches!(inode.mode & S_IFMT, S_IFREG | S_IFLNK) {
         return Err(StoreError::EntryNotFound {
             entry_path: entry_path.to_owned(),
         });
     }
-    read_flat_plain_payload(&mut file, &header, &inode, Some(path))
+    read_flat_plain_payload(&mut file, &header, &inode, Some(path), limits)
 }
 
-/// List sorted directory entries for `dir_path` (use `""` or `"."` for root) inside an EROFS image.
+/// List sorted directory entries for `dir_path` (use `""` or `"."` for root) inside an EROFS
+/// image using [`ErofsReadLimits::default`].
 pub fn list_erofs_dir(path: &Path, dir_path: &str) -> Result<Vec<ErofsDirEntry>, StoreError> {
+    list_erofs_dir_with_limits(path, dir_path, &ErofsReadLimits::default())
+}
+
+/// List sorted directory entries for `dir_path` (use `""` or `"."` for root) inside an EROFS
+/// image while enforcing explicit [`ErofsReadLimits`].
+pub fn list_erofs_dir_with_limits(
+    path: &Path,
+    dir_path: &str,
+    limits: &ErofsReadLimits,
+) -> Result<Vec<ErofsDirEntry>, StoreError> {
     let mut file = File::open(path)
         .map_err(|e| StoreError::io("failed to open EROFS image", Some(path.to_path_buf()), e))?;
     let file_len = file
@@ -2119,19 +2695,24 @@ pub fn list_erofs_dir(path: &Path, dir_path: &str) -> Result<Vec<ErofsDirEntry>,
     let header = verify_erofs_header_from_file(&mut file, file_len, Some(path))?;
 
     let components = sanitize_tar_path(dir_path, &ErofsBuildLimits::default())?;
-    let dir_nid =
-        resolve_erofs_nid(&mut file, &header, &components, Some(path))?.ok_or_else(|| {
-            StoreError::EntryNotFound {
-                entry_path: dir_path.to_owned(),
-            }
+    if components.len() > limits.max_dir_depth {
+        return Err(StoreError::LimitExceeded {
+            limit: "max_dir_depth",
+            max: limits.max_dir_depth as u64,
+            actual: components.len() as u64,
+        });
+    }
+    let dir_nid = resolve_erofs_nid(&mut file, &header, &components, Some(path), limits)?
+        .ok_or_else(|| StoreError::EntryNotFound {
+            entry_path: dir_path.to_owned(),
         })?;
-    let inode = read_inode(&mut file, &header, dir_nid, Some(path))?;
+    let inode = read_inode(&mut file, &header, dir_nid, Some(path), limits)?;
     if (inode.mode & S_IFMT) != S_IFDIR {
         return Err(StoreError::EntryNotFound {
             entry_path: dir_path.to_owned(),
         });
     }
-    read_dir_entries(&mut file, &header, &inode, Some(path))
+    read_dir_entries(&mut file, &header, &inode, Some(path), limits)
 }
 
 #[derive(Debug, Clone)]
@@ -2227,6 +2808,7 @@ fn read_inode(
     header: &ErofsHeaderInfo,
     nid: u64,
     path: Option<&Path>,
+    limits: &ErofsReadLimits,
 ) -> Result<DecodedInode, StoreError> {
     let path_buf = path.map(Path::to_path_buf);
     let block_size = u64::from(header.block_size);
@@ -2304,6 +2886,13 @@ fn read_inode(
     let mut is_opaque = false;
     if xattr_icount > 0 {
         let xattr_bytes = EROFS_XATTR_IBODY_HDR_SIZE + usize::from(xattr_icount - 1) * 4;
+        if xattr_bytes > limits.max_inline_xattr_bytes {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_inline_xattr_bytes",
+                max: limits.max_inline_xattr_bytes as u64,
+                actual: xattr_bytes as u64,
+            });
+        }
         let xattr_off = offset + inode_size;
         if xattr_off + (xattr_bytes as u64) > header.image_bytes {
             return Err(StoreError::invalid_erofs(
@@ -2376,12 +2965,17 @@ fn parse_has_opaque_xattr(xbuf: &[u8], path: Option<&Path>) -> Result<bool, Stor
     Ok(false)
 }
 
-fn read_dir_entries(
+fn visit_dir_entries<F>(
     file: &mut File,
     header: &ErofsHeaderInfo,
     dir_inode: &DecodedInode,
     path: Option<&Path>,
-) -> Result<Vec<ErofsDirEntry>, StoreError> {
+    limits: &ErofsReadLimits,
+    mut visitor: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(&mut File, &str, u64, u8) -> Result<bool, StoreError>,
+{
     let path_buf = path.map(Path::to_path_buf);
     if dir_inode.size == 0 {
         return Err(StoreError::invalid_erofs(
@@ -2389,13 +2983,20 @@ fn read_dir_entries(
             "directory inode has zero size (missing '.' and '..')",
         ));
     }
+    if dir_inode.size > limits.max_dir_bytes {
+        return Err(StoreError::LimitExceeded {
+            limit: "max_dir_bytes",
+            max: limits.max_dir_bytes,
+            actual: dir_inode.size,
+        });
+    }
 
     let block_size = header.block_size as usize;
     let block_size_u64 = u64::from(header.block_size);
     let nblocks = dir_inode.size.div_ceil(block_size_u64);
-    let mut all_entries = Vec::new();
     let mut prev_name: Option<Vec<u8>> = None;
     let mut block = vec![0u8; block_size];
+    let mut entries_seen = 0usize;
 
     for blk_idx in 0..nblocks {
         let phys_blk = u64::from(dir_inode.raw_blkaddr_or_rdev) + blk_idx;
@@ -2436,6 +3037,15 @@ fn read_dir_entries(
         let count = first_nameoff / EROFS_DIRENT_SIZE;
 
         for idx in 0..count {
+            entries_seen = entries_seen.saturating_add(1);
+            if entries_seen > limits.max_dir_entries {
+                return Err(StoreError::LimitExceeded {
+                    limit: "max_dir_entries",
+                    max: limits.max_dir_entries as u64,
+                    actual: entries_seen as u64,
+                });
+            }
+
             let off = idx * EROFS_DIRENT_SIZE;
             let nid = read_u64_le(&block, off);
             let nameoff = usize::from(read_u16_le(&block, off + 8));
@@ -2474,17 +3084,41 @@ fn read_dir_entries(
             }
             prev_name = Some(trimmed.to_vec());
 
-            let name = String::from_utf8(trimmed.to_vec()).map_err(|_| {
+            let name = std::str::from_utf8(trimmed).map_err(|_| {
                 StoreError::invalid_erofs(path_buf.clone(), "non-UTF-8 directory entry name")
             })?;
-            all_entries.push(ErofsDirEntry {
-                name,
-                nid,
-                file_type,
-            });
+            if !visitor(file, name, nid, file_type)? {
+                return Ok(());
+            }
         }
     }
 
+    Ok(())
+}
+
+fn read_dir_entries(
+    file: &mut File,
+    header: &ErofsHeaderInfo,
+    dir_inode: &DecodedInode,
+    path: Option<&Path>,
+    limits: &ErofsReadLimits,
+) -> Result<Vec<ErofsDirEntry>, StoreError> {
+    let mut all_entries = Vec::new();
+    visit_dir_entries(
+        file,
+        header,
+        dir_inode,
+        path,
+        limits,
+        |_file, name, nid, file_type| {
+            all_entries.push(ErofsDirEntry {
+                name: name.to_owned(),
+                nid,
+                file_type,
+            });
+            Ok(true)
+        },
+    )?;
     Ok(all_entries)
 }
 
@@ -2493,18 +3127,33 @@ fn resolve_erofs_nid(
     header: &ErofsHeaderInfo,
     components: &[String],
     path: Option<&Path>,
+    limits: &ErofsReadLimits,
 ) -> Result<Option<u64>, StoreError> {
     let mut current_nid = u64::from(header.root_nid);
     for segment in components {
-        let inode = read_inode(file, header, current_nid, path)?;
+        let inode = read_inode(file, header, current_nid, path, limits)?;
         if (inode.mode & S_IFMT) != S_IFDIR {
             return Ok(None);
         }
-        let entries = read_dir_entries(file, header, &inode, path)?;
-        let Some(found) = entries.into_iter().find(|e| &e.name == segment) else {
+        let mut found_nid = None;
+        visit_dir_entries(
+            file,
+            header,
+            &inode,
+            path,
+            limits,
+            |_file, name, nid, _file_type| {
+                if name == segment {
+                    found_nid = Some(nid);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        let Some(next_nid) = found_nid else {
             return Ok(None);
         };
-        current_nid = found.nid;
+        current_nid = next_nid;
     }
     Ok(Some(current_nid))
 }
@@ -2514,9 +3163,17 @@ fn read_flat_plain_payload(
     header: &ErofsHeaderInfo,
     inode: &DecodedInode,
     path: Option<&Path>,
+    limits: &ErofsReadLimits,
 ) -> Result<Vec<u8>, StoreError> {
     if inode.size == 0 {
         return Ok(Vec::new());
+    }
+    if inode.size > limits.max_file_bytes {
+        return Err(StoreError::LimitExceeded {
+            limit: "max_file_bytes",
+            max: limits.max_file_bytes,
+            actual: inode.size,
+        });
     }
     let path_buf = path.map(Path::to_path_buf);
     let size = usize::try_from(inode.size).map_err(|_| {
@@ -2531,9 +3188,19 @@ fn read_flat_plain_payload(
     }
     file.seek(SeekFrom::Start(start))
         .map_err(|e| StoreError::io("failed to seek EROFS payload", path_buf.clone(), e))?;
-    let mut buf = vec![0u8; size];
-    file.read_exact(&mut buf)
-        .map_err(|e| StoreError::io("failed to read EROFS payload", path_buf, e))?;
+    let mut buf = Vec::with_capacity(size.min(64 * 1024));
+    file.take(inode.size)
+        .read_to_end(&mut buf)
+        .map_err(|e| StoreError::io("failed to read EROFS payload", path_buf.clone(), e))?;
+    if buf.len() != size {
+        return Err(StoreError::invalid_erofs(
+            path_buf,
+            format!(
+                "truncated EROFS payload: expected {size} bytes, read {} bytes",
+                buf.len()
+            ),
+        ));
+    }
     Ok(buf)
 }
 

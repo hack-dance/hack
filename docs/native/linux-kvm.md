@@ -200,4 +200,3 @@ performs privileged EROFS/OverlayFS mounts and cgroup operations, including
 namespaces, delegated cgroups, explicit ownership, privilege boundaries and crash
 cleanup. It may avoid VM overhead, but is not a safe shortcut to the missing
 runtime-core adapter. KVM is the exercised isolation boundary here.
-

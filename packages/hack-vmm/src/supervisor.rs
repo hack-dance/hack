@@ -703,6 +703,7 @@ impl VmmSupervisor {
                             context: "executing guest memory reclaim",
                             source,
                         })?;
+                    self.memory.commit_reclaim(drop_caches, now_ms);
                     reclaim_executed = Some(ExecutedReclaim {
                         sync_first,
                         drop_caches,
@@ -719,20 +720,36 @@ impl VmmSupervisor {
                         .saturating_sub(target_balloon_mib);
                     if let Some(ctrl) = effective_control {
                         let reply = ctrl.resize_memory_mib(target_active_mib)?;
+                        let applied_active_mib = reply
+                            .memory_mib
+                            .and_then(|mib| u32::try_from(mib).ok())
+                            .unwrap_or(target_active_mib);
+                        self.memory.commit_memory_resize(applied_active_mib);
                         control_memory_reply = Some(reply);
+                    } else {
+                        self.memory.commit_balloon_target(target_balloon_mib);
                     }
-                    self.last_balloon_target_mib = target_balloon_mib;
-                    balloon_target_mib = Some(target_balloon_mib);
+                    let committed_balloon = self.memory.current_balloon_mib();
+                    self.last_balloon_target_mib = committed_balloon;
+                    balloon_target_mib = Some(committed_balloon);
                 }
                 MemoryAction::ScaleVcpus {
                     target_online_vcpus,
                 } => {
                     if let Some(ctrl) = effective_control {
                         let reply = ctrl.resize_vcpus(u32::from(target_online_vcpus))?;
+                        let applied_vcpus = reply
+                            .vcpus
+                            .and_then(|vcpus| u8::try_from(vcpus).ok())
+                            .unwrap_or(target_online_vcpus);
+                        self.memory.commit_vcpu_scale(applied_vcpus);
                         control_vcpu_reply = Some(reply);
+                    } else {
+                        self.memory.commit_vcpu_scale(target_online_vcpus);
                     }
-                    self.last_online_vcpus = target_online_vcpus;
-                    vcpu_target = Some(target_online_vcpus);
+                    let committed_vcpus = self.memory.online_vcpus();
+                    self.last_online_vcpus = committed_vcpus;
+                    vcpu_target = Some(committed_vcpus);
                 }
             }
         }
@@ -780,7 +797,8 @@ impl VmmSupervisor {
     /// is emitted, flushes dirty guest buffers (via `MemoryReclaim { sync_first: true,
     /// drop_caches: 0, compact: false }` when `CAP_MEMORY` is negotiated),
     /// dispatches `pause()` to any attached [`ControlTransport`], and
-    /// transitions cleanly to [`PowerState::Frozen`].
+    /// transitions cleanly to [`PowerState::Frozen`] only once `pause()`
+    /// succeeds.
     pub fn tick_power(
         &mut self,
         session: &mut Session<'_>,
@@ -806,6 +824,11 @@ impl VmmSupervisor {
         let effective_control = control.or(attached.as_deref());
 
         let actions = self.power.tick(active_workloads, now_ms);
+        let queued_sync_ns = actions.iter().find_map(|action| match *action {
+            PowerAction::SyncClock { host_unix_ns } => Some(host_unix_ns),
+            _ => None,
+        });
+
         for action in actions {
             match action {
                 PowerAction::None => {}
@@ -818,11 +841,12 @@ impl VmmSupervisor {
                             }
                         })?;
                     }
-                    if let Some(ctrl) = effective_control {
-                        let _ = ctrl.pause()?;
-                    }
                     let freeze_actions = self.power.on_quiesce_complete();
                     if freeze_actions.contains(&PowerAction::FreezeVcpus) {
+                        if let Some(ctrl) = effective_control {
+                            let _ = ctrl.pause()?;
+                        }
+                        let _ = self.power.on_vcpus_frozen();
                         self.vcpus_frozen = true;
                         self.freeze_count = self.freeze_count.saturating_add(1);
                     }
@@ -831,6 +855,7 @@ impl VmmSupervisor {
                     if let Some(ctrl) = effective_control {
                         let _ = ctrl.pause()?;
                     }
+                    let _ = self.power.on_vcpus_frozen();
                     self.vcpus_frozen = true;
                     self.freeze_count = self.freeze_count.saturating_add(1);
                 }
@@ -840,6 +865,7 @@ impl VmmSupervisor {
                     }
                     self.vcpus_frozen = false;
                     self.thaw_count = self.thaw_count.saturating_add(1);
+                    let _ = self.power.on_vcpus_thawed(queued_sync_ns);
                 }
                 PowerAction::SyncClock { host_unix_ns } => {
                     let guest_ns =
@@ -861,7 +887,7 @@ impl VmmSupervisor {
     /// Wake the microVM on incoming socket or workload activity, thawing vCPUs
     /// (dispatching `resume()` to any attached [`ControlTransport`]) and
     /// issuing a `CAP_POWER` `SyncClock` RPC when transitioning out of
-    /// [`PowerState::Frozen`].
+    /// [`PowerState::Frozen`] or retrying a pending [`PowerState::Thawing`].
     ///
     /// Returns the synchronized guest wall-clock Unix nanosecond timestamp.
     pub fn wake_on_activity(
@@ -890,6 +916,9 @@ impl VmmSupervisor {
         let effective_control = control.or(attached.as_deref());
 
         let actions = self.power.on_socket_activity(host_unix_ns);
+        let needs_sync_clock = actions
+            .iter()
+            .any(|action| matches!(action, PowerAction::SyncClock { .. }));
         let mut synced_guest_ns = None;
 
         for action in actions {
@@ -900,6 +929,7 @@ impl VmmSupervisor {
                     }
                     self.vcpus_frozen = false;
                     self.thaw_count = self.thaw_count.saturating_add(1);
+                    let _ = self.power.on_vcpus_thawed(Some(host_unix_ns));
                 }
                 PowerAction::SyncClock { host_unix_ns } => {
                     let guest_ns =
@@ -917,9 +947,26 @@ impl VmmSupervisor {
             }
         }
 
-        Ok(synced_guest_ns
-            .or(self.last_synced_guest_unix_ns)
-            .unwrap_or(host_unix_ns))
+        if self.power.state() != PowerState::Running {
+            return Err(VmmError::supervisor(
+                "waking VM on activity",
+                format!(
+                    "VM did not reach Running state after wake (state={:?})",
+                    self.power.state()
+                ),
+            ));
+        }
+
+        if needs_sync_clock {
+            synced_guest_ns.ok_or_else(|| {
+                VmmError::supervisor(
+                    "waking VM on activity",
+                    "guest clock sync did not produce a confirmed guest timestamp",
+                )
+            })
+        } else {
+            Ok(self.last_synced_guest_unix_ns.unwrap_or(host_unix_ns))
+        }
     }
 
     /// Flush dirty guest buffers (when `CAP_MEMORY` is negotiated) and trigger
@@ -971,12 +1018,13 @@ impl VmmSupervisor {
         let attached = self.control_transport.clone();
         let effective_control = control.or(attached.as_deref());
 
-        if self.vcpus_frozen {
+        if self.vcpus_frozen || self.power.is_pause_pending() {
             if let Some(ctrl) = effective_control {
                 let _ = ctrl.resume()?;
             }
             self.vcpus_frozen = false;
             self.thaw_count = self.thaw_count.saturating_add(1);
+            let _ = self.power.on_vcpus_thawed(None);
         }
 
         let quiesced = session

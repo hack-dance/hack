@@ -238,11 +238,20 @@ impl MemoryControllerConfig {
 
 /// Pure deterministic state machine controlling live memory return and elastic
 /// balloon / vCPU scaling.
+///
+/// Desired targets computed by [`Self::evaluate`] are kept strictly distinct
+/// from applied host/guest state. Callers must acknowledge each completed side
+/// effect via [`Self::commit_reclaim`], [`Self::commit_memory_resize`] (or
+/// [`Self::commit_balloon_target`]), and [`Self::commit_vcpu_scale`] so partial
+/// RPC failures preserve accurate applied state and retry still-needed actions
+/// on the next tick.
 #[derive(Debug, Clone)]
 pub struct MemoryController {
     config: MemoryControllerConfig,
-    current_balloon_mib: u32,
-    online_vcpus: u8,
+    applied_balloon_mib: u32,
+    applied_online_vcpus: u8,
+    desired_balloon_mib: u32,
+    desired_online_vcpus: u8,
     quiet_since_ms: Option<u64>,
     last_reclaim_ms: Option<u64>,
     last_reclaim_level: u8,
@@ -252,9 +261,12 @@ impl MemoryController {
     /// Construct a controller initialized at small-start RAM and vCPUs.
     pub fn new(config: MemoryControllerConfig) -> Self {
         let config = config.normalized();
+        let initial_balloon = config.initial_balloon_mib();
         Self {
-            current_balloon_mib: config.initial_balloon_mib(),
-            online_vcpus: config.initial_vcpus,
+            applied_balloon_mib: initial_balloon,
+            applied_online_vcpus: config.initial_vcpus,
+            desired_balloon_mib: initial_balloon,
+            desired_online_vcpus: config.initial_vcpus,
             quiet_since_ms: None,
             last_reclaim_ms: None,
             last_reclaim_level: 0,
@@ -267,21 +279,38 @@ impl MemoryController {
         self.config
     }
 
-    /// Return the current virtio-balloon target in MiB.
+    /// Return the currently applied virtio-balloon size in MiB.
     pub const fn current_balloon_mib(&self) -> u32 {
-        self.current_balloon_mib
+        self.applied_balloon_mib
     }
 
-    /// Return the current active guest RAM (`max_memory_mib - current_balloon_mib`).
+    /// Return the currently applied active guest RAM (`max_memory_mib - current_balloon_mib`).
     pub const fn active_memory_mib(&self) -> u32 {
         self.config
             .max_memory_mib
-            .saturating_sub(self.current_balloon_mib)
+            .saturating_sub(self.applied_balloon_mib)
     }
 
-    /// Return the current online vCPU target.
+    /// Return the currently applied online vCPU count.
     pub const fn online_vcpus(&self) -> u8 {
-        self.online_vcpus
+        self.applied_online_vcpus
+    }
+
+    /// Return the most recently evaluated desired virtio-balloon target in MiB.
+    pub const fn desired_balloon_mib(&self) -> u32 {
+        self.desired_balloon_mib
+    }
+
+    /// Return the most recently evaluated desired active guest RAM in MiB.
+    pub const fn desired_active_memory_mib(&self) -> u32 {
+        self.config
+            .max_memory_mib
+            .saturating_sub(self.desired_balloon_mib)
+    }
+
+    /// Return the most recently evaluated desired online vCPU count.
+    pub const fn desired_online_vcpus(&self) -> u8 {
+        self.desired_online_vcpus
     }
 
     /// Return the monotonic timestamp when the current quiet grace window began.
@@ -289,8 +318,63 @@ impl MemoryController {
         self.quiet_since_ms
     }
 
-    /// Evaluate one telemetry tick and emit one or more deterministic
-    /// [`MemoryAction`] values (`[MemoryAction::None]` when no change is needed).
+    /// Return the monotonic timestamp of the last acknowledged reclaim RPC, if any.
+    pub const fn last_reclaim_ms(&self) -> Option<u64> {
+        self.last_reclaim_ms
+    }
+
+    /// Commit an acknowledged `CAP_MEMORY` `MemoryReclaim` RPC at `now_ms`.
+    pub fn commit_reclaim(&mut self, drop_caches: u8, now_ms: u64) {
+        self.last_reclaim_ms = Some(now_ms);
+        self.last_reclaim_level = drop_caches;
+    }
+
+    /// Commit an acknowledged active guest RAM size in MiB (e.g. after
+    /// `ControlTransport::resize_memory_mib` succeeds).
+    pub fn commit_memory_resize(&mut self, applied_active_mib: u32) {
+        let clamped_active = applied_active_mib.min(self.config.max_memory_mib);
+        self.applied_balloon_mib = self.config.max_memory_mib.saturating_sub(clamped_active);
+    }
+
+    /// Commit an acknowledged virtio-balloon target in MiB.
+    pub fn commit_balloon_target(&mut self, applied_balloon_mib: u32) {
+        self.applied_balloon_mib = applied_balloon_mib.min(self.config.max_memory_mib);
+    }
+
+    /// Commit an acknowledged online vCPU count (e.g. after
+    /// `ControlTransport::resize_vcpus` succeeds).
+    pub fn commit_vcpu_scale(&mut self, applied_online_vcpus: u8) {
+        self.applied_online_vcpus = applied_online_vcpus.clamp(1, self.config.max_vcpus);
+    }
+
+    /// Convenience helper committing all actions in a batch as acknowledged.
+    pub fn commit_actions(&mut self, actions: &[MemoryAction], now_ms: u64) {
+        for &action in actions {
+            match action {
+                MemoryAction::None => {}
+                MemoryAction::Reclaim { drop_caches, .. } => {
+                    self.commit_reclaim(drop_caches, now_ms);
+                }
+                MemoryAction::AdjustBalloon { target_balloon_mib } => {
+                    self.commit_balloon_target(target_balloon_mib);
+                }
+                MemoryAction::ScaleVcpus {
+                    target_online_vcpus,
+                } => {
+                    self.commit_vcpu_scale(target_online_vcpus);
+                }
+            }
+        }
+    }
+
+    /// Evaluate one telemetry tick against the currently applied targets and
+    /// emit one or more deterministic [`MemoryAction`] values
+    /// (`[MemoryAction::None]` when no change is needed).
+    ///
+    /// Does **not** mutate applied memory/vCPU targets or reclaim cooldown
+    /// timestamps; callers must call [`Self::commit_reclaim`],
+    /// [`Self::commit_memory_resize`] / [`Self::commit_balloon_target`], and
+    /// [`Self::commit_vcpu_scale`] only after each corresponding RPC succeeds.
     pub fn evaluate(
         &mut self,
         sample: GuestMemorySample,
@@ -299,6 +383,8 @@ impl MemoryController {
         now_ms: u64,
     ) -> Vec<MemoryAction> {
         let mut actions = Vec::new();
+        self.desired_balloon_mib = self.applied_balloon_mib;
+        self.desired_online_vcpus = self.applied_online_vcpus;
 
         match host_pressure {
             HostMemoryPressure::Warn | HostMemoryPressure::Critical => {
@@ -340,8 +426,6 @@ impl MemoryController {
         let should_reclaim = reclaimable_total_kib > 0
             && (self.last_reclaim_level < 3 || self.reclaim_cooldown_elapsed(now_ms));
         if should_reclaim {
-            self.last_reclaim_ms = Some(now_ms);
-            self.last_reclaim_level = 3;
             actions.push(MemoryAction::Reclaim {
                 sync_first: true,
                 drop_caches: 3,
@@ -369,17 +453,17 @@ impl MemoryController {
             .config
             .max_memory_mib
             .saturating_sub(desired_active_mib);
-        if desired_balloon_mib > self.current_balloon_mib {
-            self.current_balloon_mib = desired_balloon_mib;
+        if desired_balloon_mib > self.applied_balloon_mib {
+            self.desired_balloon_mib = desired_balloon_mib;
             actions.push(MemoryAction::AdjustBalloon {
                 target_balloon_mib: desired_balloon_mib,
             });
         }
 
-        if active_workloads == 0 && self.online_vcpus > self.config.initial_vcpus {
-            self.online_vcpus = self.config.initial_vcpus;
+        if active_workloads == 0 && self.applied_online_vcpus > self.config.initial_vcpus {
+            self.desired_online_vcpus = self.config.initial_vcpus;
             actions.push(MemoryAction::ScaleVcpus {
-                target_online_vcpus: self.online_vcpus,
+                target_online_vcpus: self.config.initial_vcpus,
             });
         }
     }
@@ -399,8 +483,6 @@ impl MemoryController {
         if cached_mib >= self.config.reclaimable_cache_threshold_mib
             && self.reclaim_cooldown_elapsed(now_ms)
         {
-            self.last_reclaim_ms = Some(now_ms);
-            self.last_reclaim_level = 1;
             actions.push(MemoryAction::Reclaim {
                 sync_first: false,
                 drop_caches: 1,
@@ -419,21 +501,21 @@ impl MemoryController {
             .config
             .max_memory_mib
             .saturating_sub(desired_active_mib);
-        if desired_balloon_mib > self.current_balloon_mib {
+        if desired_balloon_mib > self.applied_balloon_mib {
             let next_balloon = self
-                .current_balloon_mib
+                .applied_balloon_mib
                 .saturating_add(self.config.balloon_inflate_step_mib)
                 .min(desired_balloon_mib);
-            self.current_balloon_mib = next_balloon;
+            self.desired_balloon_mib = next_balloon;
             actions.push(MemoryAction::AdjustBalloon {
                 target_balloon_mib: next_balloon,
             });
         }
 
-        if self.online_vcpus > self.config.initial_vcpus {
-            self.online_vcpus = self.config.initial_vcpus;
+        if self.applied_online_vcpus > self.config.initial_vcpus {
+            self.desired_online_vcpus = self.config.initial_vcpus;
             actions.push(MemoryAction::ScaleVcpus {
-                target_online_vcpus: self.online_vcpus,
+                target_online_vcpus: self.config.initial_vcpus,
             });
         }
     }
@@ -455,29 +537,29 @@ impl MemoryController {
         let initial_balloon = self.config.initial_balloon_mib();
 
         if under_pressure {
-            if self.current_balloon_mib > 0 {
+            if self.applied_balloon_mib > 0 {
                 let stepped = self
-                    .current_balloon_mib
+                    .applied_balloon_mib
                     .saturating_sub(self.config.balloon_deflate_step_mib);
-                let target_balloon_mib = if self.current_balloon_mib > initial_balloon {
+                let target_balloon_mib = if self.applied_balloon_mib > initial_balloon {
                     initial_balloon.min(stepped)
                 } else {
                     stepped
                 };
-                self.current_balloon_mib = target_balloon_mib;
+                self.desired_balloon_mib = target_balloon_mib;
                 actions.push(MemoryAction::AdjustBalloon { target_balloon_mib });
             }
 
-            if self.online_vcpus < self.config.max_vcpus {
-                self.online_vcpus = self.config.max_vcpus;
+            if self.applied_online_vcpus < self.config.max_vcpus {
+                self.desired_online_vcpus = self.config.max_vcpus;
                 actions.push(MemoryAction::ScaleVcpus {
-                    target_online_vcpus: self.online_vcpus,
+                    target_online_vcpus: self.config.max_vcpus,
                 });
             }
-        } else if self.current_balloon_mib > initial_balloon {
+        } else if self.applied_balloon_mib > initial_balloon {
             // Restore baseline small-start RAM immediately when a workload wakes
             // from an idle-shrunk guest.
-            self.current_balloon_mib = initial_balloon;
+            self.desired_balloon_mib = initial_balloon;
             actions.push(MemoryAction::AdjustBalloon {
                 target_balloon_mib: initial_balloon,
             });
@@ -767,6 +849,11 @@ mod tests {
                 },
             ]
         );
+        // Applied state has not changed yet until committed; desired reflects the new target.
+        assert_eq!(ctrl.active_memory_mib(), 2048);
+        assert_eq!(ctrl.desired_active_memory_mib(), 1536);
+
+        ctrl.commit_actions(&actions, 35_000);
         assert_eq!(ctrl.active_memory_mib(), 1536);
     }
 
@@ -778,7 +865,8 @@ mod tests {
         ctrl.evaluate(sample, HostMemoryPressure::Normal, 0, 0);
         let mut t = 15_000;
         for _ in 0..10 {
-            ctrl.evaluate(sample, HostMemoryPressure::Normal, 0, t);
+            let actions = ctrl.evaluate(sample, HostMemoryPressure::Normal, 0, t);
+            ctrl.commit_actions(&actions, t);
             t += 1_000;
         }
         assert_eq!(ctrl.active_memory_mib(), DEFAULT_IDLE_FLOOR_MIB);
@@ -809,12 +897,14 @@ mod tests {
                 },
             ]
         );
+        ctrl.commit_actions(&warn_actions, 1_500);
 
         // Further escalation to Critical shrinks to critical_floor_mib.
         let crit_actions = ctrl.evaluate(sample, HostMemoryPressure::Critical, 0, 2_000);
         assert!(crit_actions.contains(&MemoryAction::AdjustBalloon {
             target_balloon_mib: 6144 - DEFAULT_CRITICAL_FLOOR_MIB,
         }));
+        ctrl.commit_actions(&crit_actions, 2_000);
         assert_eq!(ctrl.active_memory_mib(), DEFAULT_CRITICAL_FLOOR_MIB);
     }
 
@@ -845,6 +935,7 @@ mod tests {
                 },
             ]
         );
+        ctrl.commit_actions(&first, 1_000);
 
         // Low available watermark also drives deflation in 512 MiB steps until 0 (max_memory_mib).
         let low_avail = GuestMemorySample {
@@ -865,10 +956,95 @@ mod tests {
                     target_balloon_mib: expected,
                 }]
             );
+            ctrl.commit_actions(&step, 2_000);
         }
         assert_eq!(ctrl.active_memory_mib(), 6144);
         assert_eq!(
             ctrl.evaluate(low_avail, HostMemoryPressure::Normal, 2, 3_000),
+            vec![MemoryAction::None]
+        );
+    }
+
+    #[test]
+    fn partial_failures_preserve_applied_state_and_retry_uncommitted_actions() {
+        let mut ctrl = MemoryController::new(MemoryControllerConfig::default());
+        // First scale up to 2560 MiB / 4 vCPUs and commit both.
+        let pressured = GuestMemorySample {
+            total_kib: 2048 * 1024,
+            available_kib: 128 * 1024,
+            cached_kib: 512 * 1024,
+            reclaimable_kib: 64 * 1024,
+            psi_some_avg10_x100: 600,
+            psi_full_avg10_x100: 0,
+        };
+        let up = ctrl.evaluate(pressured, HostMemoryPressure::Normal, 1, 1_000);
+        // Simulate memory resize failing before vCPU scale: commit nothing.
+        assert_eq!(ctrl.active_memory_mib(), 2048);
+        assert_eq!(ctrl.online_vcpus(), 2);
+        assert_eq!(ctrl.desired_active_memory_mib(), 2560);
+        assert_eq!(ctrl.desired_online_vcpus(), 4);
+        // Next tick retries exact same 512 MiB step (2560, not skipped to 3072) + vCPU scale.
+        assert_eq!(
+            ctrl.evaluate(pressured, HostMemoryPressure::Normal, 1, 1_100),
+            up
+        );
+
+        // Now simulate memory resize succeeding, vCPU scale failing.
+        ctrl.commit_memory_resize(2560);
+        assert_eq!(ctrl.active_memory_mib(), 2560);
+        assert_eq!(ctrl.online_vcpus(), 2);
+        // Next tick retries vCPU scale without losing track of 2 -> 4.
+        let retry_vcpu = ctrl.evaluate(pressured, HostMemoryPressure::Normal, 1, 1_200);
+        assert!(retry_vcpu.contains(&MemoryAction::ScaleVcpus {
+            target_online_vcpus: 4,
+        }));
+        ctrl.commit_vcpu_scale(4);
+        assert_eq!(ctrl.online_vcpus(), 4);
+
+        // Now go idle under Warn pressure: emits Reclaim + AdjustBalloon + ScaleVcpus.
+        let sample = idle_sample(512, 120);
+        let warn1 = ctrl.evaluate(sample, HostMemoryPressure::Warn, 0, 2_000);
+        assert_eq!(warn1.len(), 3);
+        // Simulate Reclaim failing -> nothing committed, including reclaim cooldown.
+        assert_eq!(ctrl.last_reclaim_ms(), None);
+        assert_eq!(
+            ctrl.evaluate(sample, HostMemoryPressure::Warn, 0, 2_100),
+            warn1
+        );
+
+        // Simulate Reclaim succeeding, AdjustBalloon failing.
+        ctrl.commit_reclaim(3, 2_100);
+        assert_eq!(ctrl.last_reclaim_ms(), Some(2_100));
+        let warn2 = ctrl.evaluate(sample, HostMemoryPressure::Warn, 0, 2_200);
+        assert_eq!(
+            warn2,
+            vec![
+                MemoryAction::AdjustBalloon {
+                    target_balloon_mib: 6144 - DEFAULT_IDLE_FLOOR_MIB,
+                },
+                MemoryAction::ScaleVcpus {
+                    target_online_vcpus: 2,
+                },
+            ]
+        );
+
+        // Simulate AdjustBalloon succeeding, ScaleVcpus failing.
+        ctrl.commit_memory_resize(DEFAULT_IDLE_FLOOR_MIB);
+        assert_eq!(ctrl.active_memory_mib(), DEFAULT_IDLE_FLOOR_MIB);
+        assert_eq!(ctrl.online_vcpus(), 4);
+        let warn3 = ctrl.evaluate(sample, HostMemoryPressure::Warn, 0, 2_300);
+        assert_eq!(
+            warn3,
+            vec![MemoryAction::ScaleVcpus {
+                target_online_vcpus: 2,
+            }]
+        );
+
+        // Commit vCPU scale -> fully converged.
+        ctrl.commit_vcpu_scale(2);
+        assert_eq!(ctrl.online_vcpus(), 2);
+        assert_eq!(
+            ctrl.evaluate(sample, HostMemoryPressure::Warn, 0, 2_400),
             vec![MemoryAction::None]
         );
     }

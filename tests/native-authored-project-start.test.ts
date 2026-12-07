@@ -1641,6 +1641,34 @@ macTest(
 );
 
 macTest(
+  "HACK-3032: a start says when the runtime downloads an image, before the line that it is ready",
+  async () => {
+    const selected = await fixture({
+      image: "busybox:1.37.0",
+      imagePull: "downloads",
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const lines: string[] = [];
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      pool: { notice: () => undefined },
+      images: { notice: (line) => lines.push(line), env: {} },
+      onReady: () => undefined,
+    });
+    expect(code).toBe(0);
+    expect(lines).toEqual([
+      "Resolving 1 image reference.",
+      "Image busybox:1.37.0: not in the native VM; pulling it.",
+      `Image busybox:1.37.0: ready, resolved to sha256:${"3".repeat(64)}`,
+    ]);
+  },
+  CASE_TIMEOUT_MS
+);
+
+macTest(
   "HACK-3008: an image its registry does not have ends the start before the plan, by name, with nothing reserved",
   async () => {
     const selected = await fixture({

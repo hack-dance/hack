@@ -4175,16 +4175,29 @@ pub(super) struct VerifiedGraphInspection {
     interrupted_start_cleanup_incomplete: bool,
     networks: BTreeMap<String, Option<Value>>,
     entries: BTreeMap<String, (Option<Value>, Option<Observation>)>,
+    guest_endpoints: BTreeMap<String, endpoints::GuestEndpoint>,
+    port_endpoints: BTreeMap<String, endpoints::GuestEndpoint>,
 }
 
 /// Fail-closed graph verification shared by full `inspect_using` and lightweight
 /// foreground `owner_status`: validates receipt location/archive phase, interrupted-start
-/// cleanup journals, every recorded resource's live identity/driver/labels, and container
-/// probe identity without forcing snapshot endpoint/diagnostic construction when unused.
+/// cleanup journals, every recorded resource's live identity/driver/labels, container
+/// probe identity, and eligible services' declared network attachments without forcing
+/// snapshot endpoint/diagnostic construction when unused.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn verify_graph_using(
     candidate: &Candidate,
     engine: &(impl Inspection + Sync),
     run: &str,
+) -> Result<VerifiedGraphInspection, CandidateError> {
+    verify_graph_using_inner(candidate, engine, run, false)
+}
+
+fn verify_graph_using_inner(
+    candidate: &Candidate,
+    engine: &(impl Inspection + Sync),
+    run: &str,
+    build_endpoints: bool,
 ) -> Result<VerifiedGraphInspection, CandidateError> {
     let (receipt, root) = load_at(inspection_root(candidate, run)?, run, engine.incarnation())?;
     if root.starts_with(candidate.state_root.join("run/graph-archive"))
@@ -4269,6 +4282,84 @@ pub(super) fn verify_graph_using(
             entries.insert(key.clone(), outcome);
         }
     }
+    let mut guest_endpoints = BTreeMap::new();
+    let mut port_endpoints = BTreeMap::new();
+    for (key, resource) in &receipt.resources {
+        if resource.kind != Kind::Container {
+            continue;
+        }
+        let Some((Some(v), Some(observation))) = entries.get(key) else {
+            continue;
+        };
+        if !journal_incomplete
+            && receipt.phase == "ready-observed"
+            && resource.id.is_some()
+            && *observation
+                == (Observation::Running {
+                    health: Health::Healthy,
+                })
+            && let Some(probe) = receipt.probes.get(&resource.key)
+            && endpoint_network(&receipt, v, &networks)?.is_some()
+        {
+            let boot = engine.boot_id()?;
+            if build_endpoints {
+                guest_endpoints.insert(
+                    resource.key.clone(),
+                    endpoints::resolve_attached(
+                        v,
+                        &networks,
+                        probe.config.port,
+                        &endpoints::EndpointScope {
+                            receipt: &receipt,
+                            boot,
+                            service: &resource.key,
+                        },
+                    )?,
+                );
+            } else {
+                endpoints::verify_attached(
+                    v,
+                    &networks,
+                    probe.config.port,
+                    &receipt,
+                    &resource.key,
+                )?;
+            }
+        }
+        if !journal_incomplete
+            && receipt.phase == "ready-observed"
+            && resource.id.is_some()
+            && !resource.loopback_ports.is_empty()
+            && matches!(
+                *observation,
+                Observation::Running {
+                    health: Health::Healthy | Health::None
+                }
+            )
+            && endpoint_network(&receipt, v, &networks)?.is_some()
+        {
+            let boot = engine.boot_id()?;
+            for port in &resource.loopback_ports {
+                if build_endpoints {
+                    port_endpoints.insert(
+                        port_endpoint_key(&resource.key, port.target),
+                        endpoints::resolve_attached(
+                            v,
+                            &networks,
+                            port.target,
+                            &endpoints::EndpointScope {
+                                receipt: &receipt,
+                                boot,
+                                service: &resource.key,
+                            },
+                        )?,
+                    );
+                } else {
+                    endpoints::verify_attached(v, &networks, port.target, &receipt, &resource.key)?;
+                }
+            }
+        }
+    }
     Ok(VerifiedGraphInspection {
         receipt,
         root,
@@ -4277,6 +4368,8 @@ pub(super) fn verify_graph_using(
         interrupted_start_cleanup_incomplete,
         networks,
         entries,
+        guest_endpoints,
+        port_endpoints,
     })
 }
 
@@ -4293,10 +4386,10 @@ fn inspect_using(
         interrupted_start_cleanup_incomplete,
         networks,
         mut entries,
-    } = verify_graph_using(candidate, engine, run)?;
+        guest_endpoints,
+        port_endpoints,
+    } = verify_graph_using_inner(candidate, engine, run, true)?;
     let mut observations = BTreeMap::new();
-    let mut guest_endpoints = BTreeMap::new();
-    let mut port_endpoints = BTreeMap::new();
     for (key, resource) in &receipt.resources {
         let (inspected, container_observation) = if resource.kind == Kind::Network {
             (networks.get(key).expect("network inspected").clone(), None)
@@ -4305,60 +4398,8 @@ fn inspect_using(
         };
         let value = match inspected {
             None => json!({"state":"absent"}),
-            Some(v) if resource.kind == Kind::Container => {
+            Some(_) if resource.kind == Kind::Container => {
                 let observation = container_observation.expect("container observation");
-                if !journal_incomplete
-                    && receipt.phase == "ready-observed"
-                    && resource.id.is_some()
-                    && observation
-                        == (Observation::Running {
-                            health: Health::Healthy,
-                        })
-                    && let Some(probe) = receipt.probes.get(&resource.key)
-                    && endpoint_network(&receipt, &v, &networks)?.is_some()
-                {
-                    guest_endpoints.insert(
-                        resource.key.clone(),
-                        endpoints::resolve_attached(
-                            &v,
-                            &networks,
-                            probe.config.port,
-                            &endpoints::EndpointScope {
-                                receipt: &receipt,
-                                boot: engine.boot_id()?,
-                                service: &resource.key,
-                            },
-                        )?,
-                    );
-                }
-                if !journal_incomplete
-                    && receipt.phase == "ready-observed"
-                    && resource.id.is_some()
-                    && !resource.loopback_ports.is_empty()
-                    && matches!(
-                        observation,
-                        Observation::Running {
-                            health: Health::Healthy | Health::None
-                        }
-                    )
-                    && endpoint_network(&receipt, &v, &networks)?.is_some()
-                {
-                    for port in &resource.loopback_ports {
-                        port_endpoints.insert(
-                            port_endpoint_key(&resource.key, port.target),
-                            endpoints::resolve_attached(
-                                &v,
-                                &networks,
-                                port.target,
-                                &endpoints::EndpointScope {
-                                    receipt: &receipt,
-                                    boot: engine.boot_id()?,
-                                    service: &resource.key,
-                                },
-                            )?,
-                        );
-                    }
-                }
                 serde_json::to_value(observation)
                     .map_err(|_| error("graph_state", "Cannot encode observation."))?
             }
@@ -9591,5 +9632,294 @@ mod parallel_wave_review_tests {
 
         stop_server.store(true, Ordering::SeqCst);
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn service_exec_pinned_disconnect_during_exec_create_never_starts_exec() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let f = PortableFixture::new();
+        let container_id = "2".repeat(64);
+        let mut receipt = base_receipt(&f, "ready-observed");
+        receipt.namespace = "a".repeat(64);
+        let mut web = container_resource(&f.run, "web", Some(&container_id), "started", None);
+        web.name = format!("hkg-{}-container-0", f.run);
+        receipt.readiness.insert("web".into(), Condition::Started);
+        receipt
+            .resources
+            .insert("container:web".into(), web.clone());
+        state::write(&f.root.join("state.json"), &receipt).unwrap();
+        let generation = service_exec_generation(&receipt).unwrap();
+
+        let real_data_dir = f.owner.real_data_dir(&f.candidate).unwrap();
+        fs::create_dir_all(&real_data_dir).unwrap();
+        let sock_path = f.owner.data_dir().join("docker.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let client_disconnected = Arc::new(AtomicBool::new(false));
+        let exec_create_calls = Arc::new(AtomicUsize::new(0));
+        let exec_start_calls = Arc::new(AtomicUsize::new(0));
+        let (create_entered_tx, create_entered_rx) = std::sync::mpsc::channel();
+        let (release_create_tx, release_create_rx) = std::sync::mpsc::channel();
+
+        let stop_s = Arc::clone(&stop_server);
+        let exec_create_s = Arc::clone(&exec_create_calls);
+        let exec_start_s = Arc::clone(&exec_start_calls);
+        let container_id_s = container_id.clone();
+        let exec_id = "7".repeat(64);
+        let exec_id_s = exec_id.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            while !stop_s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        let mut req_line = String::new();
+                        let mut content_len = 0usize;
+                        {
+                            let mut reader = BufReader::new(&mut stream);
+                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" {
+                                    break;
+                                }
+                                if let Some(rest) =
+                                    hdr.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = rest.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            if content_len > 0 {
+                                let mut discard = vec![0u8; content_len];
+                                let _ = std::io::Read::read_exact(&mut reader, &mut discard);
+                            }
+                        }
+                        if req_line
+                            .starts_with(&format!("POST /v1.53/containers/{container_id_s}/exec "))
+                        {
+                            exec_create_s.fetch_add(1, Ordering::SeqCst);
+                            let _ = create_entered_tx.send(());
+                            let _ = release_create_rx.recv_timeout(Duration::from_secs(5));
+                            let body = format!(r#"{{"Id":"{exec_id_s}"}}"#);
+                            let resp = format!(
+                                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if req_line
+                            .starts_with(&format!("POST /v1.53/exec/{exec_id_s}/start "))
+                        {
+                            exec_start_s.fetch_add(1, Ordering::SeqCst);
+                            let mut resp = b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".to_vec();
+                            resp.extend_from_slice(b"\x01\0\0\0\0\0\0\x03ok\n");
+                            let _ = stream.write_all(&resp);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client_disconnected_w = Arc::clone(&client_disconnected);
+        let disconnect_driver = std::thread::spawn(move || {
+            create_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("POST /containers/{id}/exec must arrive");
+            client_disconnected_w.store(true, Ordering::SeqCst);
+            let _ = release_create_tx.send(());
+        });
+
+        let container_id_e = container_id.clone();
+        let mut base_container =
+            inspected_container(&receipt, &web, &container_id, "running", true, false, "");
+        base_container["HostConfig"]["Mounts"] = json!([]);
+        base_container["State"]["StartedAt"] = json!("2026-09-17T00:00:00.000000000Z");
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET
+                    && path == format!("/v1.53/containers/{container_id_e}/json")
+                {
+                    return Ok(base_container.clone());
+                }
+                panic!("unexpected {method} {path}");
+            },
+            |_, _, _| panic!("unexpected guest execute"),
+            || {
+                let argv = vec!["/bin/true".into()];
+                let disconnected_flag = Arc::clone(&client_disconnected);
+                let live = || {
+                    if disconnected_flag.load(Ordering::SeqCst) {
+                        return Err(CandidateError::new(
+                            "service_client_disconnected",
+                            "client disconnected while exec create was in flight",
+                        ));
+                    }
+                    Ok(())
+                };
+                let err = service_exec_pinned_checked(
+                    &f.candidate,
+                    PinnedServiceExecOptions {
+                        run: &f.run,
+                        service: "web",
+                        expected_plan: &receipt.plan_id,
+                        expected_container: &container_id,
+                        expected_generation: &generation,
+                        argv: &argv,
+                        workdir: None,
+                        timeout: Duration::from_secs(5),
+                    },
+                    &live,
+                )
+                .err()
+                .expect("disconnect during exec create must fail before start");
+                assert!(!err.code.is_empty());
+            },
+        );
+
+        disconnect_driver.join().unwrap();
+        stop_server.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+
+        assert_eq!(
+            exec_create_calls.load(Ordering::SeqCst),
+            1,
+            "POST /containers/{{id}}/exec should have run once"
+        );
+        assert_eq!(
+            exec_start_calls.load(Ordering::SeqCst),
+            0,
+            "POST /exec/{{id}}/start must never fire after caller disconnects during create"
+        );
+    }
+
+    #[test]
+    fn verify_graph_using_fails_closed_on_undeclared_network_attachment() {
+        let f = PortableFixture::new();
+        let net_id = "1".repeat(64);
+        let container_id = "2".repeat(64);
+        let endpoint_id = "3".repeat(64);
+        let mut receipt = base_receipt(&f, "ready-observed");
+        receipt.namespace = "a".repeat(64);
+        let net: Resource = serde_json::from_value(json!({
+            "kind": "network",
+            "key": "default",
+            "name": format!("hkg-{}-network-0", f.run),
+            "id": net_id,
+            "image": null,
+            "phase": "created",
+        }))
+        .unwrap();
+        let mut web = container_resource(&f.run, "web", Some(&container_id), "started", None);
+        web.name = format!("hkg-{}-container-0", f.run);
+        web.networks = Some(vec!["default".into()]);
+        web.loopback_ports = vec![LoopbackPort {
+            host_port: 8787,
+            target: 3000,
+        }];
+        receipt.readiness.insert("web".into(), Condition::Started);
+        receipt
+            .resources
+            .insert("network:default".into(), net.clone());
+        receipt
+            .resources
+            .insert("container:web".into(), web.clone());
+        state::write(&f.root.join("state.json"), &receipt).unwrap();
+
+        let inject_foreign_attachment = Arc::new(AtomicBool::new(false));
+        let inject_foreign_e = Arc::clone(&inject_foreign_attachment);
+        let net_labels = expected_labels(&receipt, &net);
+        let net_name = net.name.clone();
+        let net_id_e = net_id.clone();
+        let container_id_e = container_id.clone();
+        let endpoint_id_e = endpoint_id.clone();
+        let mut base_container =
+            inspected_container(&receipt, &web, &container_id, "running", true, false, "");
+        base_container["State"]["StartedAt"] = json!("2026-09-17T00:00:00Z");
+        base_container["HostConfig"]["NetworkMode"] = json!(net.name);
+        base_container["NetworkSettings"] = json!({
+            "Networks": {
+                net.name.clone(): {
+                    "NetworkID": net_id,
+                    "EndpointID": endpoint_id,
+                    "IPAddress": "172.18.0.2",
+                }
+            }
+        });
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET && path == format!("/v1.53/networks/{net_id_e}") {
+                    return Ok(json!({
+                        "Id": net_id_e,
+                        "Name": net_name,
+                        "Driver": "bridge",
+                        "Internal": true,
+                        "Labels": net_labels,
+                        "Containers": {
+                            container_id_e.clone(): {
+                                "EndpointID": endpoint_id_e,
+                                "IPv4Address": "172.18.0.2/16",
+                            }
+                        }
+                    }));
+                }
+                if method == Method::GET
+                    && path == format!("/v1.53/containers/{container_id_e}/json")
+                {
+                    let mut container = base_container.clone();
+                    if inject_foreign_e.load(Ordering::SeqCst) {
+                        container["NetworkSettings"]["Networks"]["foreign"] = json!({
+                            "NetworkID": "f".repeat(64),
+                            "EndpointID": "e".repeat(64),
+                            "IPAddress": "172.19.0.2",
+                        });
+                    }
+                    return Ok(container);
+                }
+                panic!("unexpected {method} {path}");
+            },
+            |_, _, _| panic!("unexpected guest execute"),
+            || {
+                let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+
+                // 1. Valid recorded identities, labels, listener, and declared attachment pass.
+                let verified = verify_graph_using(&f.candidate, &engine, &f.run).unwrap();
+                assert_eq!(verified.receipt.run, f.run);
+
+                // 2. Adding an undeclared foreign network attachment fails closed with
+                //    `graph_endpoint_identity` even though all recorded resources and
+                //    listeners remain valid.
+                inject_foreign_attachment.store(true, Ordering::SeqCst);
+                let err = verify_graph_using(&f.candidate, &engine, &f.run)
+                    .err()
+                    .expect("undeclared network attachment must fail closed");
+                assert_eq!(err.code, "graph_endpoint_identity");
+            },
+        );
     }
 }

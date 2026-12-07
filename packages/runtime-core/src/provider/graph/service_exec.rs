@@ -98,36 +98,7 @@ fn validate(options: &ServiceExecOptions<'_>) -> Result<(), CandidateError> {
 
 /// Validate a non-zero RFC 3339 container `State.StartedAt` timestamp across all targets.
 fn valid_started_at(text: &str) -> bool {
-    if text == "0001-01-01T00:00:00Z" {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let date = if let Some(date) = text.strip_suffix('Z') {
-        date.as_bytes()
-    } else if bytes.len() >= 25 {
-        let offset = &bytes[bytes.len() - 6..];
-        if !matches!(offset[0], b'+' | b'-')
-            || offset[3] != b':'
-            || ![offset[1], offset[2], offset[4], offset[5]]
-                .iter()
-                .all(u8::is_ascii_digit)
-        {
-            return false;
-        }
-        &bytes[..bytes.len() - 6]
-    } else {
-        return false;
-    };
-    if !(date.len() == 19 || (21..=29).contains(&date.len())) {
-        return false;
-    }
-    date.iter().enumerate().all(|(i, ch)| match i {
-        4 | 7 => *ch == b'-',
-        10 => *ch == b'T',
-        13 | 16 => *ch == b':',
-        19 => *ch == b'.',
-        _ => ch.is_ascii_digit(),
-    })
+    text != "0001-01-01T00:00:00Z" && crate::provider::engine::valid_timestamp(text)
 }
 
 #[cfg(target_os = "macos")]
@@ -157,7 +128,7 @@ pub(super) fn interactive(
     let container = inspect_resource(&engine, &receipt, resource)?.ok_or_else(refused)?;
     let generation = container["State"]["StartedAt"]
         .as_str()
-        .filter(|s| crate::provider::engine::log_follow::valid_timestamp(s))
+        .filter(|s| crate::provider::engine::valid_timestamp(s))
         .ok_or_else(refused)?
         .to_owned();
     let mounted_slot = interactive_environment_slot(&container, managed.is_some())?;
@@ -437,7 +408,9 @@ fn service_exec_inner(
                 "--exec-environment-stdin-v1".into(),
             ];
             argv.extend_from_slice(options.argv);
-            // Final pre-effect liveness check before dispatching the command.
+            // Final pre-effect liveness check before dispatching the command; `live`
+            // is also passed through so a disconnect during create/start aborts
+            // before values are released.
             live()?;
             // The values' lifetime bounds their delivery; the exec's own timeout bounds the
             // command and its output (HACK-2357).
@@ -449,8 +422,7 @@ fn service_exec_inner(
                 deadline,
                 managed.deadline(),
                 values,
-                // The Compose-format exec has no owner selection to recheck.
-                &|| Ok(()),
+                live,
             )?
         }
         #[cfg(not(all(target_os = "macos", feature = "environment-launcher")))]
@@ -478,13 +450,16 @@ fn service_exec_inner(
             return Err(refused());
         }
         let argv = managed_exec_argv(&container, selected.as_deref(), options.argv)?;
-        // Final pre-effect liveness check before dispatching the command.
+        // Pass caller liveness through to `service_exec_until` so a disconnect
+        // before or during `POST /containers/{id}/exec` aborts before
+        // `POST /exec/{id}/start` is sent.
         live()?;
-        engine.service_exec(
+        engine.service_exec_until(
             options.expected_container,
             &argv,
             options.workdir,
-            options.timeout,
+            std::time::Instant::now() + options.timeout,
+            live,
         )?
     };
     // An external engine mutation or restart under the same container ID must not

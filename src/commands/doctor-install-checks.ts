@@ -11,14 +11,18 @@ import {
   requestDaemonJson,
 } from "../daemon/client.ts";
 import { resolveExecutingCliPath } from "../daemon/executing-cli.ts";
-import { resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  type DaemonPaths,
+  daemonRuntimeSocketDir,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import {
   isUnixSocketAccepting,
   removeDaemonFilesIfStale,
 } from "../daemon/process.ts";
 import { readProcessImage } from "../daemon/process-image.ts";
 import { DAEMON_RECONCILE_ONLY_ENV } from "../daemon/reconcile.ts";
-import { diagnoseDaemonDirectory } from "../daemon/socket-permissions.ts";
+import { diagnoseDaemonPaths } from "../daemon/socket-permissions.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import { currentCandidateLauncher } from "../lib/candidate-launcher.ts";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
@@ -317,6 +321,8 @@ export async function repairInstallLeftovers(apply: boolean) {
     pidPath: paths.pidPath,
     socketPath: paths.socketPath,
     observedPid: state.pid,
+    socketPathRecordPath: paths.socketPathRecordPath,
+    runtimeSocketDir: daemonRuntimeSocketDir(paths),
   });
   return finding(
     "install-leftovers",
@@ -327,8 +333,11 @@ export async function repairInstallLeftovers(apply: boolean) {
   );
 }
 
-export async function checkDaemonStatus() {
-  const paths = resolveDaemonPaths({});
+export async function checkDaemonStatus(opts?: {
+  readonly paths?: DaemonPaths;
+  readonly platform?: NodeJS.Platform;
+}) {
+  const paths = opts?.paths ?? resolveDaemonPaths({});
   const status = await readDaemonStatus({ paths });
   const probe = status.socketExists
     ? await probeDaemonApi({ socketPath: paths.socketPath, timeoutMs: 500 })
@@ -351,7 +360,7 @@ export async function checkDaemonStatus() {
     startRefusal:
       report.status === "running"
         ? null
-        : diagnoseDaemonDirectory({ root: paths.root }),
+        : diagnoseDaemonPaths({ paths, platform: opts?.platform }),
   });
 }
 

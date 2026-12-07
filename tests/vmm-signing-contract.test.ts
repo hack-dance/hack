@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const PLIST_BUDDY_PATH = "/usr/libexec/PlistBuddy";
@@ -151,7 +152,7 @@ function runSignScript(fixture: {
   readonly stubBin: string;
   readonly teamId: string;
 }) {
-  return Bun.spawnSync(
+  return spawnSyncBounded(
     ["bash", join(repoRoot, "scripts/sign-stable-native.sh"), fixture.release],
     {
       env: {
@@ -188,7 +189,7 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     expect(cliPlist).not.toContain("com.apple.security.hypervisor");
 
     if (existsSync("/usr/bin/plutil")) {
-      const lint = Bun.spawnSync(
+      const lint = spawnSyncBounded(
         [
           "/usr/bin/plutil",
           "-lint",
@@ -201,14 +202,14 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
   });
 
   test("signing and candidate build scripts pass shell syntax validation", () => {
-    const signSyntax = Bun.spawnSync(
+    const signSyntax = spawnSyncBounded(
       ["bash", "-n", join(repoRoot, "scripts/sign-stable-native.sh")],
       { stdout: "pipe", stderr: "pipe" }
     );
     expect(signSyntax.stderr.toString()).toBe("");
     expect(signSyntax.exitCode).toBe(0);
 
-    const buildSyntax = Bun.spawnSync(
+    const buildSyntax = spawnSyncBounded(
       ["sh", "-n", join(repoRoot, "scripts/build-native-candidate.sh")],
       { stdout: "pipe", stderr: "pipe" }
     );
@@ -288,7 +289,7 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
           expect(shaFile).not.toContain("hack-vmm");
         }
 
-        const verifySha = Bun.spawnSync(
+        const verifySha = spawnSyncBounded(
           ["shasum", "-a", "256", "--check", "notarized-binaries.sha256"],
           { cwd: fixture.release, stdout: "pipe", stderr: "pipe" }
         );

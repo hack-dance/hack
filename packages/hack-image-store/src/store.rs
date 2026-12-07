@@ -39,9 +39,9 @@ use crate::erofs::{
 };
 use crate::error::StoreError;
 use crate::index::{
-    LayerIndex, LayerRecord, OciImageRecord, blob_path_for_hex_and_block_size,
+    LayerIndex, LayerRecord, OciImageRecord, TXN_OWNER_PREFIX, blob_path_for_hex_and_block_size,
     format_sha256_digest, image_index_key, layer_index_key, parse_blob_filename, sync_dir,
-    validate_owner_ref, validate_sha256_digest,
+    validate_any_owner_ref, validate_owner_ref, validate_sha256_digest,
 };
 use flate2::read::MultiGzDecoder;
 use ruzstd::decoding::{
@@ -67,7 +67,6 @@ const HASH_READ_BUF_SIZE: usize = 256 * 1024;
 const MAX_TRAILING_DRAIN_BYTES: u64 = 16 * 1024 * 1024;
 const STORE_LOCK_FILENAME: &str = "store.lock";
 const TXNS_DIR_NAME: &str = "txns";
-const TXN_OWNER_PREFIX: &str = "txn:";
 
 /// Compression format of an incoming OCI layer stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -225,6 +224,22 @@ impl<'a> StoreTransaction<'a> {
         &self.txn_owner_ref
     }
 
+    /// Stage an OCI layer stream under this transaction's live-locked temporary `txn:...`
+    /// owner reference.
+    ///
+    /// Any `request.owner_ref` value supplied by the caller is ignored in favor of this
+    /// transaction's own live-locked token so temporary `txn:*` refs are only ever written
+    /// through an active [`StoreTransaction`].
+    pub fn ingest_layer_stream<R: Read>(
+        &self,
+        reader: R,
+        request: &IngestLayerRequest,
+    ) -> Result<IngestLayerResult, StoreError> {
+        let mut staged = request.clone();
+        staged.owner_ref = self.txn_owner_ref.clone();
+        self.store.ingest_layer_stream_internal(reader, &staged)
+    }
+
     /// Atomically promote staged layers from the temporary transaction token to
     /// `final_owner_ref` and record all `images` in a single locked `index.json` commit.
     pub fn commit(
@@ -249,7 +264,7 @@ impl<'a> StoreTransaction<'a> {
 impl Drop for StoreTransaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.store.release_owner_refs(&self.txn_owner_ref);
+            let _ = self.store.release_owner_refs_internal(&self.txn_owner_ref);
             let _ = fs::remove_file(&self.lock_path);
         }
         self.lock_file.take();
@@ -433,7 +448,7 @@ impl ErofsLayerStore {
         let seq = INGEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let txn_id = format!("{prefix}-{}-{seq}", std::process::id());
         let txn_owner_ref = format!("{TXN_OWNER_PREFIX}{txn_id}");
-        validate_owner_ref(&txn_owner_ref)?;
+        validate_any_owner_ref(&txn_owner_ref)?;
 
         let txns_dir = self.txns_dir();
         fs::create_dir_all(&txns_dir).map_err(|e| {
@@ -594,6 +609,15 @@ impl ErofsLayerStore {
         request: &IngestLayerRequest,
     ) -> Result<IngestLayerResult, StoreError> {
         validate_owner_ref(&request.owner_ref)?;
+        self.ingest_layer_stream_internal(reader, request)
+    }
+
+    pub(crate) fn ingest_layer_stream_internal<R: Read>(
+        &self,
+        reader: R,
+        request: &IngestLayerRequest,
+    ) -> Result<IngestLayerResult, StoreError> {
+        validate_any_owner_ref(&request.owner_ref)?;
         if let Some(expected) = &request.expected_diff_id {
             validate_sha256_digest(expected)?;
         }
@@ -1029,6 +1053,11 @@ impl ErofsLayerStore {
     /// Returns the number of layer records updated.
     pub fn release_owner_refs(&self, owner_ref: &str) -> Result<usize, StoreError> {
         validate_owner_ref(owner_ref)?;
+        self.release_owner_refs_internal(owner_ref)
+    }
+
+    pub(crate) fn release_owner_refs_internal(&self, owner_ref: &str) -> Result<usize, StoreError> {
+        validate_any_owner_ref(owner_ref)?;
 
         let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
@@ -1053,7 +1082,7 @@ impl ErofsLayerStore {
         layers: &[(String, ErofsBlockSize)],
         mut images: Vec<OciImageRecord>,
     ) -> Result<(), StoreError> {
-        validate_owner_ref(txn_owner_ref)?;
+        validate_any_owner_ref(txn_owner_ref)?;
         validate_owner_ref(final_owner_ref)?;
         for (diff_id, _) in layers {
             validate_sha256_digest(diff_id)?;

@@ -1036,17 +1036,21 @@ fn default_readonly_paths() -> Vec<String> {
     .collect()
 }
 
-/// Extract a deterministic, colon-free 64-char hex layer ID from a blob path.
+/// Extract a deterministic, colon-free layer ID from a blob path, preserving block size.
 ///
-/// If the filename is `<64hex>.<4k|16k>.erofs` or `<64hex>.erofs`, returns `<64hex>`.
-/// Otherwise hashes the path deterministically with SHA-256 so mountpoints never contain
-/// colons, commas, slashes, or traversal segments.
+/// If the filename is `<64hex>.<4k|16k>.erofs` or `<64hex>.erofs`, returns `<64hex>-<4k|16k>`
+/// so 4 KiB and 16 KiB EROFS artifacts of the same `diff_id` always receive distinct mountpoints
+/// and guest attachment identities. Otherwise hashes the path deterministically with SHA-256 so
+/// mountpoints never contain colons, commas, slashes, or traversal segments.
 fn derive_safe_layer_id(layer_path: &Path, idx: usize) -> String {
     if let Some(file_name) = layer_path.file_name().and_then(|n| n.to_str())
-        && let Some((diff_id, _)) = parse_blob_filename(file_name)
+        && let Some((diff_id, block_size)) = parse_blob_filename(file_name)
         && let Some(hex) = diff_id.strip_prefix("sha256:")
     {
-        return hex.to_owned();
+        return match block_size {
+            Some(bs) => format!("{hex}-{}", bs.label()),
+            None => format!("{hex}-legacy"),
+        };
     }
     let mut hasher = Sha256::new();
     hasher.update(b"hack-erofs-layer:");

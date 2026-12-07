@@ -570,7 +570,11 @@ pub fn verify_normalized_inputs(
     compiled: &ScopedExecutionInputs,
 ) -> Result<(), CandidateError> {
     let review = super::plan_normalized(candidate, options)?;
-    if review.plan_id != compiled.executable.review.plan_id {
+    if review.plan_id != compiled.executable.review.plan_id
+        || review.plan.source_limit_bytes != compiled.executable.review.plan.source_limit_bytes
+        || review.plan.hostname_change_sha256
+            != compiled.executable.review.plan.hostname_change_sha256
+    {
         return Err(error(
             "execution_plan_changed",
             "Executable inputs no longer match the reviewed plan.",

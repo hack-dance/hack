@@ -751,7 +751,7 @@ impl Flock {
     fn open_existing(path: &Path) -> Result<Option<File>, CandidateError> {
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
         {
             Ok(file) => file,

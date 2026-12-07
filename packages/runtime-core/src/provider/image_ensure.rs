@@ -2459,4 +2459,33 @@ mod tests {
             "warm image probe must not create run/image-builds or active.lock"
         );
     }
+    #[test]
+    fn warm_ensure_promptly_declines_fifo_image_build_lock() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        state::private_directory(&builds_dir).unwrap();
+        let fifo = builds_dir.join("active.lock");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path in our private test directory.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let started = std::time::Instant::now();
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "warm image probe must not block on a FIFO active.lock"
+        );
+    }
 }

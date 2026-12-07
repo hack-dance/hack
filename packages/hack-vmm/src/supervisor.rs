@@ -726,12 +726,10 @@ impl VmmSupervisor {
                             .unwrap_or(target_active_mib);
                         self.memory.commit_memory_resize(applied_active_mib);
                         control_memory_reply = Some(reply);
-                    } else {
-                        self.memory.commit_balloon_target(target_balloon_mib);
+                        let committed_balloon = self.memory.current_balloon_mib();
+                        self.last_balloon_target_mib = committed_balloon;
+                        balloon_target_mib = Some(committed_balloon);
                     }
-                    let committed_balloon = self.memory.current_balloon_mib();
-                    self.last_balloon_target_mib = committed_balloon;
-                    balloon_target_mib = Some(committed_balloon);
                 }
                 MemoryAction::ScaleVcpus {
                     target_online_vcpus,
@@ -744,12 +742,10 @@ impl VmmSupervisor {
                             .unwrap_or(target_online_vcpus);
                         self.memory.commit_vcpu_scale(applied_vcpus);
                         control_vcpu_reply = Some(reply);
-                    } else {
-                        self.memory.commit_vcpu_scale(target_online_vcpus);
+                        let committed_vcpus = self.memory.online_vcpus();
+                        self.last_online_vcpus = committed_vcpus;
+                        vcpu_target = Some(committed_vcpus);
                     }
-                    let committed_vcpus = self.memory.online_vcpus();
-                    self.last_online_vcpus = committed_vcpus;
-                    vcpu_target = Some(committed_vcpus);
                 }
             }
         }
@@ -796,9 +792,10 @@ impl VmmSupervisor {
     /// When the idle freeze threshold elapses and [`PowerAction::QuiesceGuest`]
     /// is emitted, flushes dirty guest buffers (via `MemoryReclaim { sync_first: true,
     /// drop_caches: 0, compact: false }` when `CAP_MEMORY` is negotiated),
-    /// dispatches `pause()` to any attached [`ControlTransport`], and
+    /// dispatches `pause()` to the attached [`ControlTransport`], and
     /// transitions cleanly to [`PowerState::Frozen`] only once `pause()`
-    /// succeeds.
+    /// succeeds. Fails closed without claiming [`PowerState::Frozen`] if no
+    /// [`ControlTransport`] is attached.
     pub fn tick_power(
         &mut self,
         session: &mut Session<'_>,
@@ -843,26 +840,38 @@ impl VmmSupervisor {
                     }
                     let freeze_actions = self.power.on_quiesce_complete();
                     if freeze_actions.contains(&PowerAction::FreezeVcpus) {
-                        if let Some(ctrl) = effective_control {
-                            let _ = ctrl.pause()?;
-                        }
+                        let ctrl = effective_control.ok_or_else(|| {
+                            VmmError::supervisor(
+                                "freezing vCPUs",
+                                "no VMM control transport is attached",
+                            )
+                        })?;
+                        let _ = ctrl.pause()?;
                         let _ = self.power.on_vcpus_frozen();
                         self.vcpus_frozen = true;
                         self.freeze_count = self.freeze_count.saturating_add(1);
                     }
                 }
                 PowerAction::FreezeVcpus => {
-                    if let Some(ctrl) = effective_control {
-                        let _ = ctrl.pause()?;
-                    }
+                    let ctrl = effective_control.ok_or_else(|| {
+                        VmmError::supervisor(
+                            "freezing vCPUs",
+                            "no VMM control transport is attached",
+                        )
+                    })?;
+                    let _ = ctrl.pause()?;
                     let _ = self.power.on_vcpus_frozen();
                     self.vcpus_frozen = true;
                     self.freeze_count = self.freeze_count.saturating_add(1);
                 }
                 PowerAction::ThawVcpus => {
-                    if let Some(ctrl) = effective_control {
-                        let _ = ctrl.resume()?;
-                    }
+                    let ctrl = effective_control.ok_or_else(|| {
+                        VmmError::supervisor(
+                            "thawing vCPUs",
+                            "no VMM control transport is attached",
+                        )
+                    })?;
+                    let _ = ctrl.resume()?;
                     self.vcpus_frozen = false;
                     self.thaw_count = self.thaw_count.saturating_add(1);
                     let _ = self.power.on_vcpus_thawed(queued_sync_ns);
@@ -885,7 +894,7 @@ impl VmmSupervisor {
     }
 
     /// Wake the microVM on incoming socket or workload activity, thawing vCPUs
-    /// (dispatching `resume()` to any attached [`ControlTransport`]) and
+    /// (dispatching `resume()` to the attached [`ControlTransport`]) and
     /// issuing a `CAP_POWER` `SyncClock` RPC when transitioning out of
     /// [`PowerState::Frozen`] or retrying a pending [`PowerState::Thawing`].
     ///
@@ -924,9 +933,13 @@ impl VmmSupervisor {
         for action in actions {
             match action {
                 PowerAction::ThawVcpus => {
-                    if let Some(ctrl) = effective_control {
-                        let _ = ctrl.resume()?;
-                    }
+                    let ctrl = effective_control.ok_or_else(|| {
+                        VmmError::supervisor(
+                            "thawing vCPUs",
+                            "no VMM control transport is attached",
+                        )
+                    })?;
+                    let _ = ctrl.resume()?;
                     self.vcpus_frozen = false;
                     self.thaw_count = self.thaw_count.saturating_add(1);
                     let _ = self.power.on_vcpus_thawed(Some(host_unix_ns));

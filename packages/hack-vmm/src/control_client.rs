@@ -687,6 +687,13 @@ fn connect_unix_stream_with_deadline(
 /// (including `EINPROGRESS` / `EAGAIN` / `EWOULDBLOCK` when the listener backlog
 /// is full), `Ok(false)` on `ECONNREFUSED` or `ENOENT`, and `Err(e)` on any
 /// other unexpected I/O error so callers fail closed.
+/// Probe whether a Unix domain stream socket at `path` currently responds as live.
+///
+/// NOTE: On macOS/XNU, `connect(2)` on a listening `AF_UNIX` socket whose accept
+/// backlog is full returns `ECONNREFUSED` immediately (indistinguishable from a
+/// dead socket). Callers MUST NOT unlink an existing socket pathname based solely
+/// on `Ok(false)` without positive ownership proof (such as an owned sibling
+/// lockfile marker proving the prior `hack-vmm` owner released its exclusive lock).
 pub(crate) fn probe_unix_socket_live(path: &Path) -> io::Result<bool> {
     let (addr, addr_len) = build_unix_sockaddr(path)?;
     let owned = create_nonblocking_unix_socket()?;

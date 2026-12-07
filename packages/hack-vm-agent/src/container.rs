@@ -238,8 +238,11 @@ pub trait ContainerOps: Send + Sync {
     /// Atomically close admission for new container runs/starts/execs during shutdown.
     fn close_admission(&self) {}
 
-    /// Best-effort cleanup of all persistent containers during agent shutdown.
-    fn stop_all_containers(&self) {}
+    /// Stop all persistent containers and cancel/reap admitted one-shot runs during shutdown.
+    /// Returns `true` only if all container work settled within the shutdown budget.
+    fn stop_all_containers(&self) -> bool {
+        true
+    }
 }
 
 /// Validate container identifier against `[a-zA-Z0-9_-]{1,64}`.
@@ -787,6 +790,27 @@ mod unix_helpers {
         }
         None
     }
+
+    /// Check whether `child_pid` has exited WITHOUT reaping it (`WNOWAIT`), keeping its PID and
+    /// process-group ID owned and unrecyclable until final group cleanup and explicit `waitpid`.
+    pub(super) fn child_exited_without_reap(child_pid: libc::pid_t) -> bool {
+        // SAFETY: Zeroed `siginfo_t` is valid for `waitid(2)`; POSIX guarantees `si_signo == 0`
+        // when `WNOHANG` returns 0 without an exit event.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child_pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            info.si_signo != 0
+        } else {
+            io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+        }
+    }
 }
 
 /// Production Linux container runtime executing directly on EROFS + OverlayFS + namespaces.
@@ -796,6 +820,8 @@ pub struct OsContainerRuntime {
     state: std::sync::Mutex<linux_runtime::ContainerRegistryState>,
     #[cfg(target_os = "linux")]
     changed: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    shutdown_flag: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -808,8 +834,8 @@ impl ContainerOps for OsContainerRuntime {
 #[cfg(target_os = "linux")]
 mod linux_runtime {
     use super::unix_helpers::{
-        PipeReadOutcome, drain_fd_bounded, ensure_pinned_subdir, open_dir_nofollow_cloexec,
-        parse_proc_ppid, read_fd_until_eof_outcome,
+        PipeReadOutcome, child_exited_without_reap, drain_fd_bounded, ensure_pinned_subdir,
+        open_dir_nofollow_cloexec, parse_proc_ppid, read_fd_until_eof_outcome,
     };
     use super::*;
     use std::{
@@ -821,7 +847,7 @@ mod linux_runtime {
         path::PathBuf,
         sync::{
             Condvar, Mutex,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread,
         time::{Duration, Instant},
@@ -1657,21 +1683,60 @@ mod linux_runtime {
         }
     }
 
+    /// RAII guard removing an exec-scoped cgroup leaf directory once the exec exits.
+    struct ExecCgroupGuard {
+        dir: Option<PathBuf>,
+    }
+
+    impl ExecCgroupGuard {
+        fn new(dir: Option<PathBuf>) -> Self {
+            Self { dir }
+        }
+
+        fn as_deref(&self) -> Option<&Path> {
+            self.dir.as_deref()
+        }
+    }
+
+    impl Drop for ExecCgroupGuard {
+        fn drop(&mut self) {
+            if let Some(cg) = self.dir.take() {
+                for _ in 0..20 {
+                    match fs::remove_dir(&cg) {
+                        Ok(()) => break,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            }
+        }
+    }
+
     struct ChildPipes {
         stdout_r: OwnedFd,
         stderr_r: OwnedFd,
         err_r: OwnedFd,
     }
 
-    fn collect_child_io_and_wait(
-        child_pid: libc::pid_t,
-        cgroup_dir: Option<&Path>,
-        pipes: ChildPipes,
+    struct ChildCollectOptions<'a> {
+        /// Cleanup cgroup exclusively owned by this single run or exec (NEVER a shared persistent
+        /// container cgroup).
+        cgroup_dir: Option<&'a Path>,
+        /// Optional shutdown cancellation flag; when set, the collector kills and reaps the child
+        /// tree immediately instead of waiting for `timeout_ms`.
+        cancel: Option<&'a AtomicBool>,
         exec_start: Instant,
         timeout_ms: u32,
         max_output_bytes: u32,
+    }
+
+    fn collect_child_io_and_wait(
+        child_pid: libc::pid_t,
+        pipes: ChildPipes,
+        opts: ChildCollectOptions<'_>,
     ) -> io::Result<(i32, Vec<u8>, Vec<u8>, u64)> {
-        let mut child_guard = ChildReapGuard::new(child_pid, cgroup_dir.map(Path::to_path_buf));
+        let mut child_guard =
+            ChildReapGuard::new(child_pid, opts.cgroup_dir.map(Path::to_path_buf));
         let ChildPipes {
             stdout_r,
             stderr_r,
@@ -1684,7 +1749,7 @@ mod linux_runtime {
         set_nonblocking(err_stream_r_fd)?;
         set_nonblocking(err_pipe_r_fd)?;
 
-        let stream_cap = (max_output_bytes as usize).min(MAX_COMBINED_OUTPUT_BYTES);
+        let stream_cap = (opts.max_output_bytes as usize).min(MAX_COMBINED_OUTPUT_BYTES);
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
         let mut err_buf = Vec::new();
@@ -1692,9 +1757,11 @@ mod linux_runtime {
         let mut err_stream_closed = false;
         let mut err_pipe_closed = false;
 
-        let deadline = exec_start + Duration::from_millis(u64::from(timeout_ms));
-        let mut child_status: Option<libc::c_int> = None;
+        let deadline = opts.exec_start + Duration::from_millis(u64::from(opts.timeout_ms));
+        let mut child_exited = false;
         let mut timed_out = false;
+        let mut cancelled_by_shutdown = false;
+        let mut force_kill_group = false;
 
         loop {
             drain_fd_bounded(
@@ -1713,77 +1780,28 @@ mod linux_runtime {
             );
             drain_fd_bounded(err_pipe_r_fd, &mut err_buf, 8, 64, &mut err_pipe_closed);
 
-            if child_status.is_none() {
-                let mut st: libc::c_int = 0;
-                // SAFETY: `child_pid` is our unreaped child process.
-                let rc = unsafe { libc::waitpid(child_pid, &mut st, libc::WNOHANG) };
-                if rc == child_pid {
-                    child_status = Some(st);
-                    child_guard.disarm();
-                } else if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::ECHILD) {
-                        child_status = Some(0);
-                        child_guard.disarm();
-                    }
-                }
+            // Detect child exit WITHOUT reaping (`WNOWAIT`) so `child_pid` and its process group
+            // `-child_pid` remain exclusively owned and cannot be recycled before final cleanup.
+            if !child_exited && child_exited_without_reap(child_pid) {
+                child_exited = true;
             }
 
-            if child_status.is_some() && out_closed && err_stream_closed && err_pipe_closed {
+            if child_exited && out_closed && err_stream_closed && err_pipe_closed {
+                break;
+            }
+
+            if opts.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                cancelled_by_shutdown = true;
+                force_kill_group = true;
                 break;
             }
 
             let now = Instant::now();
             if now >= deadline {
-                if child_status.is_none() {
+                if !child_exited {
                     timed_out = true;
-                    if let Some(cg) = cgroup_dir {
-                        let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
-                    }
-                    // Kill both the process group (-child_pid) and child A directly;
-                    // grandchild B also receives SIGKILL via PR_SET_PDEATHSIG.
-                    // SAFETY: `child_pid` is strictly positive and owned/unreaped by us.
-                    unsafe {
-                        let _ = libc::kill(-child_pid, libc::SIGKILL);
-                        let _ = libc::kill(child_pid, libc::SIGKILL);
-                    }
-                    let mut st: libc::c_int = 0;
-                    loop {
-                        // SAFETY: Reaping our killed child process.
-                        let rc = unsafe { libc::waitpid(child_pid, &mut st, 0) };
-                        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                        {
-                            continue;
-                        }
-                        child_status = Some(st);
-                        child_guard.disarm();
-                        break;
-                    }
-                } else {
-                    // Monitor exited but descendants still held output pipes open past deadline.
-                    if let Some(cg) = cgroup_dir {
-                        let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
-                    }
-                    // SAFETY: Kill any straggling members in our dedicated process group.
-                    unsafe {
-                        let _ = libc::kill(-child_pid, libc::SIGKILL);
-                    }
                 }
-                drain_fd_bounded(
-                    out_r_fd,
-                    &mut stdout_buf,
-                    stream_cap,
-                    MAX_DRAIN_BYTES_PER_PASS,
-                    &mut out_closed,
-                );
-                drain_fd_bounded(
-                    err_stream_r_fd,
-                    &mut stderr_buf,
-                    stream_cap,
-                    MAX_DRAIN_BYTES_PER_PASS,
-                    &mut err_stream_closed,
-                );
-                drain_fd_bounded(err_pipe_r_fd, &mut err_buf, 8, 64, &mut err_pipe_closed);
+                force_kill_group = true;
                 break;
             }
 
@@ -1791,7 +1809,7 @@ mod linux_runtime {
                 .saturating_duration_since(now)
                 .as_millis()
                 .clamp(1, 10) as libc::c_int;
-            let poll_ms: libc::c_int = if child_status.is_some() {
+            let poll_ms: libc::c_int = if child_exited {
                 remaining_ms.min(5)
             } else {
                 remaining_ms
@@ -1820,12 +1838,72 @@ mod linux_runtime {
             // SAFETY: `pfds` is a valid 3-element array with owned/negative fds.
             let ready =
                 unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
-            if ready == 0 && child_status.is_some() {
+            if ready == 0 && child_exited {
+                if !out_closed || !err_stream_closed || !err_pipe_closed {
+                    force_kill_group = true;
+                }
                 break;
             }
         }
 
-        let exec_us = exec_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        // Send all process-group and cgroup kills BEFORE reaping `child_pid`, guaranteeing that
+        // neither `child_pid` nor `-child_pid` can be recycled by the kernel beforehand.
+        if force_kill_group {
+            if let Some(cg) = opts.cgroup_dir {
+                let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
+            }
+            // SAFETY: `child_pid` is strictly positive and still unreaped/owned by us.
+            unsafe {
+                let _ = libc::kill(-child_pid, libc::SIGKILL);
+                let _ = libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+
+        let mut st: libc::c_int = 0;
+        let child_status = loop {
+            // SAFETY: Reaping our still-unreaped child after all group signaling is complete.
+            let rc = unsafe { libc::waitpid(child_pid, &mut st, 0) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break None;
+            }
+            break Some(st);
+        };
+        child_guard.disarm();
+
+        if cancelled_by_shutdown {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "container cancelled by agent shutdown",
+            ));
+        }
+
+        if force_kill_group {
+            drain_fd_bounded(
+                out_r_fd,
+                &mut stdout_buf,
+                stream_cap,
+                MAX_DRAIN_BYTES_PER_PASS,
+                &mut out_closed,
+            );
+            drain_fd_bounded(
+                err_stream_r_fd,
+                &mut stderr_buf,
+                stream_cap,
+                MAX_DRAIN_BYTES_PER_PASS,
+                &mut err_stream_closed,
+            );
+            drain_fd_bounded(err_pipe_r_fd, &mut err_buf, 8, 64, &mut err_pipe_closed);
+        }
+
+        let exec_us = opts
+            .exec_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
 
         let exit_code = if timed_out {
             if stderr_buf.is_empty() {
@@ -2297,15 +2375,18 @@ mod linux_runtime {
 
             let (exit_code, stdout_buf, stderr_buf, exec_us) = collect_child_io_and_wait(
                 child_pid,
-                guard.cgroup_dir.as_deref(),
                 ChildPipes {
                     stdout_r,
                     stderr_r,
                     err_r,
                 },
-                exec_start,
-                input.timeout_ms,
-                input.max_output_bytes,
+                ChildCollectOptions {
+                    cgroup_dir: guard.cgroup_dir.as_deref(),
+                    cancel: Some(&self.shutdown_flag),
+                    exec_start,
+                    timeout_ms: input.timeout_ms,
+                    max_output_bytes: input.max_output_bytes,
+                },
             )?;
 
             guard.cleanup();
@@ -2641,7 +2722,7 @@ mod linux_runtime {
         }
 
         fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
-            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir, cgroup_dir) = {
+            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir) = {
                 let mut state = self
                     .state
                     .lock()
@@ -2708,7 +2789,6 @@ mod linux_runtime {
                     mnt_fd,
                     root_fd,
                     ctr.merged_dir.clone(),
-                    ctr.cgroup_dir.clone(),
                 )
             };
             let _exec_guard = ExecAdmissionGuard {
@@ -2717,9 +2797,16 @@ mod linux_runtime {
                 id: input.id.clone(),
             };
 
-            let cgroup_procs_cstr = cgroup_dir
-                .as_ref()
-                .and_then(|cg| path_to_cstring(&cg.join("cgroup.procs")).ok());
+            // Give each exec its own isolated cgroup leaf so exec timeout/error `cgroup.kill`
+            // can NEVER kill the persistent container's PID 1 or sibling concurrent execs.
+            let exec_seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let (exec_cgroup_guard, cgroup_procs_cstr) =
+                match setup_cgroup_leaf("hack-exec", &input.id, exec_seq, None) {
+                    Some((leaf, procs_cstr)) => {
+                        (ExecCgroupGuard::new(Some(leaf)), Some(procs_cstr))
+                    }
+                    None => (ExecCgroupGuard::new(None), None),
+                };
 
             let resolved_exec =
                 resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
@@ -2876,15 +2963,18 @@ mod linux_runtime {
 
             let (exit_code, stdout, stderr, exec_us) = collect_child_io_and_wait(
                 child_pid,
-                cgroup_dir.as_deref(),
                 ChildPipes {
                     stdout_r,
                     stderr_r,
                     err_r,
                 },
-                exec_start,
-                input.timeout_ms,
-                input.max_output_bytes,
+                ChildCollectOptions {
+                    cgroup_dir: exec_cgroup_guard.as_deref(),
+                    cancel: Some(&self.shutdown_flag),
+                    exec_start,
+                    timeout_ms: input.timeout_ms,
+                    max_output_bytes: input.max_output_bytes,
+                },
             )?;
 
             Ok(ContainerExecOutcome {
@@ -2972,6 +3062,7 @@ mod linux_runtime {
         }
 
         fn close_admission(&self) {
+            self.shutdown_flag.store(true, Ordering::Release);
             let mut state = self
                 .state
                 .lock()
@@ -2980,7 +3071,7 @@ mod linux_runtime {
             self.changed.notify_all();
         }
 
-        fn stop_all_containers(&self) {
+        fn stop_all_containers(&self) -> bool {
             self.close_admission();
             let settle_deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -3034,11 +3125,11 @@ mod linux_runtime {
                     && state.in_flight_runs == 0
                     && state.slots.is_empty()
                 {
-                    break;
+                    return true;
                 }
                 let remaining = settle_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    break;
+                    return false;
                 }
                 let (next, _) = self
                     .changed
@@ -3513,5 +3604,37 @@ mod tests {
         let status = "Name:\tsh\nState:\tS (sleeping)\nPid:\t1234\nPPid:\t567\n";
         assert_eq!(unix_helpers::parse_proc_ppid(status), Some(567));
         assert_eq!(unix_helpers::parse_proc_ppid("Name:\tsh\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_exited_without_reap_keeps_zombie_pinned_until_waitpid() {
+        // Spawn a short-lived child, observe its exit via `WNOWAIT`, and verify the PID is still
+        // un-reaped (owned by us) until the final `waitpid`.
+        // SAFETY: Immediate `_exit(42)` in forked child performs no unsafe allocations or locks.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe { libc::_exit(42) };
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !unix_helpers::child_exited_without_reap(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child did not exit within deadline"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Calling a second time must STILL observe the un-reaped zombie (not ECHILD).
+        assert!(unix_helpers::child_exited_without_reap(pid));
+
+        // Now perform the single final reap and check exit status.
+        let mut status: libc::c_int = 0;
+        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(reaped, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 42);
     }
 }

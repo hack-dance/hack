@@ -457,8 +457,9 @@ describe("PR matrix policy", () => {
     expect(doctorTests).toContain("tests/native-ca-doctor-cli.test.ts");
     expect(doctorTests).toContain("tests/doctor-json.test.ts");
     const pools = await classifyTestPools({ repoRoot, files: doctorTests });
-    // A file missing here matches PLATFORM_SENSITIVE_SOURCE: check that it
-    // passes on Linux, then add it to DOCTOR_OUTPUT_TESTS.
+    // A file missing here is kept on macOS by the pool table
+    // (scripts/test-pools.json): check that it passes on Linux, then add it
+    // to DOCTOR_OUTPUT_TESTS.
     expect(doctorTests.filter((file) => !pools.linux.includes(file))).toEqual(
       []
     );

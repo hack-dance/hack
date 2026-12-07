@@ -3909,7 +3909,25 @@ mod tests {
         fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let worker_err = run_vmm_worker(&cfg_path, Path::new("/nonexistent/libkrun.dylib"), None)
             .expect_err("conflicting worker launch must fail");
-        assert!(matches!(worker_err, VmmError::LibraryLoad { .. }));
+        if cfg!(target_os = "linux") && crate::preflight::check_kvm(Path::new("/dev/kvm")).is_err()
+        {
+            assert!(
+                matches!(
+                    worker_err,
+                    VmmError::Io {
+                        context: "opening /dev/kvm read/write (KVM access is required)"
+                            | "querying KVM API version",
+                        ..
+                    } | VmmError::InvalidInput { field: "kvm", .. }
+                ),
+                "expected KVM preflight error on Linux without /dev/kvm, got: {worker_err:?}"
+            );
+        } else {
+            assert!(
+                matches!(worker_err, VmmError::LibraryLoad { .. }),
+                "expected LibraryLoad error, got: {worker_err:?}"
+            );
+        }
         assert!(sock_path.exists());
 
         // The live listener must still be bound and reachable by real clients.

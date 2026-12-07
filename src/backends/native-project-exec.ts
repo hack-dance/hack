@@ -27,6 +27,8 @@ import {
   type NativeProjectRunScope,
 } from "./native-project-run.ts";
 import {
+  extractWokenContainerIdentity,
+  isNativeWakeContainersChangedError,
   isSleepingReceiptPhase,
   wakeNativeProjectRun,
 } from "./native-project-sleep.ts";
@@ -218,12 +220,28 @@ async function nativeProjectExecAttempt(opts: {
     isSleepingReceiptPhase(readyPs.phase) &&
     readyPs.run
   ) {
-    await wakeNativeProjectRun({
-      runtime: opts.runtime,
-      projectRoot: opts.scope.projectRoot,
-      run: readyPs.run,
-      invoke: opts.invoke,
-    });
+    const expectedContainers = extractWokenContainerIdentity(readyPs.items);
+    if (!expectedContainers) {
+      throw new ClosedCliError(
+        "Native project containers could not be confirmed before wake (containers_changed); inspect with hack ps --json."
+      );
+    }
+    try {
+      await wakeNativeProjectRun({
+        runtime: opts.runtime,
+        projectRoot: opts.scope.projectRoot,
+        run: readyPs.run,
+        expectedContainers,
+        invoke: opts.invoke,
+      });
+    } catch (error) {
+      if (isNativeWakeContainersChangedError(error)) {
+        throw new ClosedCliError(
+          "Native project containers changed before wake; nothing was unpaused (containers_changed)."
+        );
+      }
+      throw error;
+    }
   }
   // Both requests that may wait for the lock (the refresh, then the exec) share
   // one progress line (HACK-2729).

@@ -886,10 +886,7 @@ impl HostRelayRuntime {
         // `stop_relay_listener` (`docker exec`) or guest cleanup effect.
         // Keep `before` untouched for `rebind::archive_after_cleanup`.
         let mut thawed = before.clone();
-        if crate::provider::graph::sleep::is_sleep_phase(&before.phase)
-            || !before.sleep_pending.is_empty()
-            || !before.wake_pending.is_empty()
-        {
+        if crate::provider::graph::sleep::needs_cleanup_thaw(&before) {
             crate::provider::graph::sleep::thaw_for_cleanup(
                 &engine,
                 &mut thawed,
@@ -3230,6 +3227,191 @@ mod sleep_cleanup_tests {
         assert_eq!(recovered["same_boot"], true);
         assert_eq!(recovered["publisher_retired"], true);
         assert_eq!(recovered["phase"], "stopped-data-retained");
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec!["unpause", "stop_relay_listener", "stop", "delete"]
+        );
+    }
+
+    #[test]
+    fn reconciled_cleanup_only_interrupted_after_clearing_last_pending_pause_still_thaws_and_recovers_with_peer_running()
+     {
+        let env = TestEnv::new("hack-relay-reconciled-clear-pending");
+        let run = "567890abcdef1234567890abcdef1234";
+        let peer_run = "fedcba0987654321fedcba0987654321";
+        let web_id = "4".repeat(64);
+        let peer_id = "5".repeat(64);
+        let root = env.candidate.state_root.join("run/graphs").join(run);
+        let peer_root = env.candidate.state_root.join("run/graphs").join(peer_run);
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        // The delayed pause has already landed before retry begins.
+        let paused = Arc::new(AtomicBool::new(true));
+        let present = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let peer_touched = Arc::new(AtomicBool::new(false));
+        let agent = spawn_mock_agent_server(
+            env.agent_sock.clone(),
+            Arc::clone(&events),
+            Arc::clone(&paused),
+            root.join("state.json"),
+            1,
+        );
+
+        let events_req = Arc::clone(&events);
+        let paused_req = Arc::clone(&paused);
+        let present_req = Arc::clone(&present);
+        let running_req = Arc::clone(&running);
+        let peer_touched_req = Arc::clone(&peer_touched);
+        let web_id_req = web_id.clone();
+        let peer_id_req = peer_id.clone();
+        let web_name_req = format!("hkg-{run}-container-0");
+        let root_req = root.clone();
+
+        let (recovered, _writes) = with_provider(
+            &env.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                if path.contains(&peer_id_req) || path.contains(peer_run) {
+                    peer_touched_req.store(true, Ordering::SeqCst);
+                    panic!("peer container/run must never be mutated: {method} {path}");
+                }
+                if method == Method::GET
+                    && (path == format!("/v1.53/containers/{web_id_req}/json")
+                        || path == format!("/v1.53/containers/{web_name_req}/json"))
+                {
+                    if !present_req.load(Ordering::SeqCst) {
+                        return Err(CandidateError::new("engine_not_found", "removed"));
+                    }
+                    let receipt_req: Receipt = state::read(&root_req.join("state.json")).unwrap();
+                    return Ok(container_json(
+                        &receipt_req,
+                        running_req.load(Ordering::SeqCst),
+                        paused_req.load(Ordering::SeqCst),
+                    ));
+                }
+                if method == Method::POST
+                    && path == format!("/v1.53/containers/{web_id_req}/unpause")
+                {
+                    events_req.lock().unwrap().push("unpause".into());
+                    paused_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::POST
+                    && path.starts_with(&format!("/v1.53/containers/{web_id_req}/stop"))
+                {
+                    assert!(
+                        !paused_req.load(Ordering::SeqCst),
+                        "stop must not run while container is paused"
+                    );
+                    events_req.lock().unwrap().push("stop".into());
+                    running_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::DELETE
+                    && path == format!("/v1.53/containers/{web_id_req}?v=true")
+                {
+                    events_req.lock().unwrap().push("delete".into());
+                    present_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected request {method} {path}");
+            },
+            |script, _, _| {
+                if script.contains("startup-absent-v1") {
+                    "startup-absent-v1\n".into()
+                } else if script.contains("startup-cleanup-v1") {
+                    "startup-cleanup-v1\n".into()
+                } else {
+                    super::super::super::STORAGE_BARRIER_DONE.into()
+                }
+            },
+            || {
+                // Keep a live peer run active on the exact same shared VM.
+                let (_peer_runtime, mut peer_receipt, _) =
+                    make_sleeping_relay_setup(&env, peer_run, &peer_id);
+                peer_receipt.phase = "ready-observed".into();
+                state::write(&peer_root.join("state.json"), &peer_receipt).unwrap();
+                let _peer_publication =
+                    crate::provider::graph::foreground::transport::Publication::bind(
+                        &env.candidate,
+                        peer_run,
+                    )
+                    .unwrap();
+
+                // Start from reconciled-cleanup-only with one pending pause whose
+                // container now reports Paused == true, and an exited owner.
+                let (runtime, mut receipt, _) = make_sleeping_relay_setup(&env, run, &web_id);
+                let control_root = runtime.endpoint().runtime_root().to_path_buf();
+                receipt.phase = "reconciled-cleanup-only".into();
+                receipt.sleep_pending.insert(web_id.clone());
+                attach_host_dependency_service(&mut receipt);
+                state::write(&root.join("state.json"), &receipt).unwrap();
+                kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
+
+                let selection =
+                    crate::provider::graph::foreground_owner(&env.candidate, run).unwrap();
+                assert_eq!(selection["phase"], "reconciled-cleanup-only");
+                let expected_sha = selection["receipt_sha256"].as_str().unwrap().to_owned();
+
+                // Step 1: interrupt recovery IMMEDIATELY after the last sleep_pending
+                // entry is cleared and written to disk, before collect/unpause runs.
+                let err = crate::provider::graph::sleep::with_sleep_fault(
+                    "thaw-after-clearing-pending",
+                    || {
+                        crate::provider::graph::recover_live_owner(
+                            &env.candidate,
+                            run,
+                            &expected_sha,
+                        )
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "graph_fault_injected");
+
+                // Durable state now has reconciled-cleanup-only with empty pending sets,
+                // while the container is still paused on the engine.
+                let after_clear: Receipt = state::read(&root.join("state.json")).unwrap();
+                assert_eq!(after_clear.phase, "reconciled-cleanup-only");
+                assert!(after_clear.sleep_pending.is_empty());
+                assert!(after_clear.wake_pending.is_empty());
+                assert!(paused.load(Ordering::SeqCst));
+                assert!(events.lock().unwrap().is_empty());
+
+                // Step 2: the next recovery/down attempt MUST resume the saved
+                // live-owner recovery selection, still inspect and thaw the paused
+                // container, retire the orphan relay, and finish cleanly while the
+                // peer stays running.
+                let retry_selection =
+                    crate::provider::graph::foreground_owner(&env.candidate, run).unwrap();
+                assert_eq!(retry_selection["live_owner_recovery"], expected_sha);
+                let retry_sha = retry_selection["live_owner_recovery"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                crate::provider::graph::recover_live_owner(&env.candidate, run, &retry_sha).unwrap()
+            },
+        );
+
+        agent.join().unwrap();
+        assert_eq!(recovered["recovered"], true);
+        assert_eq!(recovered["same_boot"], true);
+        assert_eq!(recovered["publisher_retired"], true);
+        assert_eq!(recovered["phase"], "stopped-data-retained");
+        assert!(
+            !peer_touched.load(Ordering::SeqCst),
+            "peer container must remain completely untouched"
+        );
+        let peer_after: Receipt = state::read(&peer_root.join("state.json")).unwrap();
+        assert_eq!(peer_after.phase, "ready-observed");
+        let final_receipt: Receipt = state::read(&root.join("state.json")).unwrap();
+        assert_eq!(final_receipt.phase, "stopped-data-retained");
+        assert!(final_receipt.sleep_pending.is_empty());
+        assert!(final_receipt.wake_pending.is_empty());
         let recorded = events.lock().unwrap();
         assert_eq!(
             *recorded,

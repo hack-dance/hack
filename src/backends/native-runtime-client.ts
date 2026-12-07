@@ -2340,6 +2340,78 @@ function selectGraphInspectServiceRequest(
   };
 }
 
+const WAKE_EXPECTED_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
+const WAKE_EXPECTED_CONTAINER = /^[a-f0-9]{64}$/;
+
+function parseWakeExpectedPair(
+  pair: string | undefined
+): readonly [string, string] | undefined {
+  if (pair === undefined) {
+    return undefined;
+  }
+  const sep = pair.indexOf("=");
+  if (sep <= 0) {
+    return undefined;
+  }
+  const service = pair.slice(0, sep);
+  const id = pair.slice(sep + 1);
+  return WAKE_EXPECTED_SERVICE.test(service) && WAKE_EXPECTED_CONTAINER.test(id)
+    ? [service, id]
+    : undefined;
+}
+
+function selectGraphWakeServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  if (reportLeaseWait) {
+    return undefined;
+  }
+  let runId: string | undefined;
+  let jsonFlag = false;
+  const expected: Record<string, string> = {};
+  let expectedCount = 0;
+  for (let idx = 2; idx < args.length; ) {
+    const token = args[idx];
+    if (token === "--run-id") {
+      const value = args[idx + 1];
+      if (runId !== undefined || !NATIVE_RUN.test(value ?? "")) {
+        return undefined;
+      }
+      runId = value;
+      idx += 2;
+    } else if (token === "--expect-container") {
+      const parsed = parseWakeExpectedPair(args[idx + 1]);
+      if (
+        !parsed ||
+        expectedCount >= 32 ||
+        Object.hasOwn(expected, parsed[0])
+      ) {
+        return undefined;
+      }
+      expected[parsed[0]] = parsed[1];
+      expectedCount += 1;
+      idx += 2;
+    } else if (token === "--json" && !jsonFlag) {
+      jsonFlag = true;
+      idx += 1;
+    } else {
+      return undefined;
+    }
+  }
+  if (!(runId && jsonFlag)) {
+    return undefined;
+  }
+  return {
+    op: "graph.wake",
+    args: {
+      run_id: runId,
+      ...(expectedCount > 0 ? { expected_containers: expected } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
 function selectGraphServiceRequest(
   args: readonly string[],
   reportLeaseWait: boolean
@@ -2355,6 +2427,9 @@ function selectGraphServiceRequest(
   }
   if (args[1] === "inspect") {
     return selectGraphInspectServiceRequest(args, reportLeaseWait);
+  }
+  if (args[1] === "wake") {
+    return selectGraphWakeServiceRequest(args, reportLeaseWait);
   }
   const runId = args[3];
   if (

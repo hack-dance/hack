@@ -260,6 +260,7 @@ import { selectNativeEnvFile } from "./native-project-selection.ts";
 import {
   classifyWokenServices,
   extractWokenContainerIdentity,
+  isNativeWakeContainersChangedError,
   isSleepingReceiptPhase,
   matchesWokenContainerIdentity,
   type WokenContainerIdentity,
@@ -3830,13 +3831,26 @@ async function startNativeProjectAttempt(
           "Native project woke from sleep, but readiness could not be confirmed (containers_changed).",
       });
     }
-    const woken = await wakeNativeProjectRun({
-      runtime: opts.runtime,
-      projectRoot: opts.scope.projectRoot,
-      run: wakeSleeping.run.run,
-      invoke: deps.invoke,
-      signal: opts.signal,
-    });
+    let woken: Awaited<ReturnType<typeof wakeNativeProjectRun>>;
+    try {
+      woken = await wakeNativeProjectRun({
+        runtime: opts.runtime,
+        projectRoot: opts.scope.projectRoot,
+        run: wakeSleeping.run.run,
+        expectedContainers,
+        invoke: deps.invoke,
+        signal: opts.signal,
+      });
+    } catch (error) {
+      if (isNativeWakeContainersChangedError(error)) {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message:
+            "Native project containers changed before wake; nothing was unpaused (containers_changed).",
+        });
+      }
+      throw error;
+    }
     if (woken.run !== wakeSleeping.run.run) {
       throw new HackCliError({
         code: "E_STARTUP_INCOMPLETE",

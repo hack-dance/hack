@@ -1657,6 +1657,18 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             ("graph.foreground_owner", json!({ "run_id": "invalid" })),
             ("graph.sleep", json!({ "run_id": "invalid" })),
             ("graph.wake", json!({ "run_id": "invalid" })),
+            (
+                "graph.wake",
+                json!({ "run_id": run_id, "expected_containers": {} }),
+            ),
+            (
+                "graph.wake",
+                json!({ "run_id": run_id, "expected_containers": { "web": "not-64-hex" } }),
+            ),
+            (
+                "graph.wake",
+                json!({ "run_id": run_id, "expected_containers": { "bad/service": "a".repeat(64) } }),
+            ),
             ("graph.cleanup", json!({ "run_id": "invalid" })),
             (
                 "graph.cleanup",

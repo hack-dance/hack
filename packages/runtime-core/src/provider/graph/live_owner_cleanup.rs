@@ -537,10 +537,7 @@ pub fn recover_live_owner(
         Ok(())
     };
     if !intent.listeners_retired {
-        if super::sleep::is_sleep_phase(&receipt.phase)
-            || !receipt.sleep_pending.is_empty()
-            || !receipt.wake_pending.is_empty()
-        {
+        if super::sleep::needs_cleanup_thaw(&receipt) {
             super::sleep::thaw_for_cleanup(&engine, &mut receipt, &root, false, &verify)?;
             verify()?;
         }

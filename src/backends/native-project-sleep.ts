@@ -2,6 +2,7 @@ import { ClosedCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
   invokeNativeRuntime,
+  NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
 
@@ -244,22 +245,63 @@ export async function sleepNativeProjectRun(opts: {
   return parseSleepResult(reply, opts.run);
 }
 
+export function isNativeWakeContainersChangedError(error: unknown): boolean {
+  return (
+    error instanceof NativeRuntimeRequestError &&
+    error.nativeCode === "graph_wake_containers_changed"
+  );
+}
+
 /**
  * Thaw all paused owned containers of a native graph run via `graph wake`.
+ *
+ * When `expectedContainers` is supplied, every expected `service=container_id`
+ * pair is forwarded via `--expect-container` so the runtime verifies the
+ * container generation under the provider lease before mutating `state.json`
+ * or dispatching any unpause request.
  */
 export async function wakeNativeProjectRun(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly projectRoot: string;
   readonly run: string;
+  readonly expectedContainers?: WokenContainerIdentity;
   readonly invoke?: typeof invokeNativeRuntime;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }): Promise<NativeProjectWakeResult> {
   const invoke = opts.invoke ?? invokeNativeRuntime;
+  const args = ["graph", "wake", "--run-id", opts.run];
+  if (opts.expectedContainers !== undefined) {
+    if (
+      opts.expectedContainers.size === 0 ||
+      opts.expectedContainers.size > WAKE_MAX_SERVICES
+    ) {
+      throw new ClosedCliError(
+        "Native project wake expected container set is invalid (containers_changed); inspect the run with hack ps --json."
+      );
+    }
+    const sortedServices = [...opts.expectedContainers.keys()].sort(
+      byCodePoint
+    );
+    for (const service of sortedServices) {
+      const containerId = opts.expectedContainers.get(service);
+      if (
+        !WAKE_SERVICE_NAME.test(service) ||
+        typeof containerId !== "string" ||
+        !WAKE_CONTAINER_ID.test(containerId)
+      ) {
+        throw new ClosedCliError(
+          "Native project wake expected container set is invalid (containers_changed); inspect the run with hack ps --json."
+        );
+      }
+      args.push("--expect-container", `${service}=${containerId}`);
+    }
+  }
+  args.push("--json");
   const reply = await invoke({
     runtime: opts.runtime,
     cwd: opts.projectRoot,
-    args: ["graph", "wake", "--run-id", opts.run, "--json"],
+    args,
     timeoutMs: opts.timeoutMs ?? 60_000,
     signal: opts.signal,
   });

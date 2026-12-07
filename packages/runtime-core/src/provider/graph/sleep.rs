@@ -57,6 +57,17 @@ pub(super) fn is_sleep_phase(phase: &str) -> bool {
     matches!(phase, SLEEP_INTENT | SLEEPING | WAKE_INTENT)
 }
 
+/// Whether cleanup must run [`thaw_for_cleanup`] before stopping relay listeners
+/// or containers. Covers every sleep phase, `reconciled-cleanup-only` (which may
+/// still hold paused containers even after its last pending entry clears), and
+/// any receipt carrying unsettled `sleep_pending` / `wake_pending` entries.
+pub(super) fn needs_cleanup_thaw(receipt: &Receipt) -> bool {
+    is_sleep_phase(&receipt.phase)
+        || receipt.phase == "reconciled-cleanup-only"
+        || !receipt.sleep_pending.is_empty()
+        || !receipt.wake_pending.is_empty()
+}
+
 /// Lock-free check used by the foreground owner's supervisor tick to avoid
 /// polling or re-arming probes while a run is in any sleep/wake phase.
 /// Authoritative checks still re-load `state.json` under the provider lease.
@@ -931,10 +942,65 @@ pub fn sleep(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> 
     }))
 }
 
+fn verify_expected_containers(
+    receipt: &Receipt,
+    expected: Option<&BTreeMap<String, String>>,
+) -> Result<(), CandidateError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if expected.is_empty() {
+        return Err(error(
+            "graph_wake_containers_changed",
+            "Expected container set for wake cannot be empty.",
+        ));
+    }
+    let mut actual = BTreeMap::new();
+    for resource in container_resources(receipt) {
+        let Some(id) = resource.id.as_deref() else {
+            return Err(error(
+                "graph_wake_containers_changed",
+                format!(
+                    "Owned container '{}' does not match the expected container generation.",
+                    resource.key
+                ),
+            ));
+        };
+        if actual.insert(resource.key.clone(), id.to_owned()).is_some() {
+            return Err(error(
+                "graph_wake_containers_changed",
+                format!(
+                    "Owned container set for '{}' is ambiguous; refusing wake.",
+                    resource.key
+                ),
+            ));
+        }
+    }
+    if actual != *expected {
+        return Err(error(
+            "graph_wake_containers_changed",
+            "Owned containers changed before wake; refusing to unpause replacement containers.",
+        ));
+    }
+    Ok(())
+}
+
 /// Thaw every paused owned container of `run` behind a durable `wake-intent`
 /// receipt with per-container `wake_pending` fencing, verify foreground
 /// owner/generation/boot and live running states, and commit `ready-observed`.
 pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
+    wake_with_expected(candidate, run, None)
+}
+
+/// Same as [`wake`], optionally verifying under the provider lease that the
+/// receipt's owned container set (`service -> container_id`) still matches
+/// `expected_containers` before settling pending state, mutating `state.json`,
+/// or sending any `POST /unpause`.
+pub fn wake_with_expected(
+    candidate: &Candidate,
+    run: &str,
+    expected_containers: Option<&BTreeMap<String, String>>,
+) -> Result<Value, CandidateError> {
     let started = Instant::now();
     let owner_proof = verify_live_owner_before_lease(candidate, run, "graph_wake_refused")?;
     let engine = Engine::connect(candidate)?;
@@ -947,6 +1013,7 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
         owner_proof.as_ref(),
         "graph_wake_refused",
     )?;
+    verify_expected_containers(&receipt, expected_containers)?;
     settle_pending_pauses(
         &engine,
         &mut receipt,
@@ -1205,14 +1272,13 @@ pub(super) fn thaw_for_cleanup(
     cross_boot: bool,
     fence: &impl Fn() -> Result<(), CandidateError>,
 ) -> Result<(), CandidateError> {
-    if !is_sleep_phase(&receipt.phase)
-        && receipt.sleep_pending.is_empty()
-        && receipt.wake_pending.is_empty()
-    {
+    if !needs_cleanup_thaw(receipt) {
         return Ok(());
     }
     fence()?;
-    if cross_boot {
+    let mut deferred_settled_sleep = Vec::new();
+    let mut deferred_settled_wake = Vec::new();
+    let has_ambiguous_pending = if cross_boot {
         let mut changed = false;
         if !receipt.sleep_pending.is_empty() {
             receipt.sleep_pending.clear();
@@ -1231,46 +1297,71 @@ pub(super) fn thaw_for_cleanup(
         }
         #[cfg(all(test, target_os = "macos"))]
         maybe_fault("thaw-after-cross-boot-clear")?;
+        false
     } else {
-        let mut changed = false;
-        if !receipt.sleep_pending.is_empty() {
-            let settled = inspect_settled_pending(
+        let settled_sleep = if !receipt.sleep_pending.is_empty() {
+            inspect_settled_pending(
                 engine,
                 receipt,
                 &receipt.sleep_pending,
                 "graph_wake_uncertain",
                 "Recorded pending pause container ID is not present in the receipt.",
                 |state| state.paused || (!state.running && !state.restarting),
-            )?;
-            for id in settled {
-                if receipt.sleep_pending.remove(&id) {
-                    changed = true;
-                }
-            }
-        }
-        if !receipt.wake_pending.is_empty() {
-            let settled = inspect_settled_pending(
+            )?
+        } else {
+            Vec::new()
+        };
+        let settled_wake = if !receipt.wake_pending.is_empty() {
+            inspect_settled_pending(
                 engine,
                 receipt,
                 &receipt.wake_pending,
                 "graph_wake_uncertain",
                 "Recorded pending unpause container ID is not present in the receipt.",
                 |state| !state.paused || (!state.running && !state.restarting),
-            )?;
-            for id in settled {
+            )?
+        } else {
+            Vec::new()
+        };
+        let remaining_sleep = receipt
+            .sleep_pending
+            .len()
+            .saturating_sub(settled_sleep.len());
+        let remaining_wake = receipt
+            .wake_pending
+            .len()
+            .saturating_sub(settled_wake.len());
+        let ambiguous = remaining_sleep > 0 || remaining_wake > 0;
+        let phase_retains_thaw_gate =
+            is_sleep_phase(&receipt.phase) || receipt.phase == "reconciled-cleanup-only";
+        if ambiguous || phase_retains_thaw_gate {
+            let mut changed = false;
+            for id in settled_sleep {
+                if receipt.sleep_pending.remove(&id) {
+                    changed = true;
+                }
+            }
+            for id in settled_wake {
                 if receipt.wake_pending.remove(&id) {
                     changed = true;
                 }
             }
+            if changed {
+                fence()?;
+                state::write(&root.join("state.json"), receipt)?;
+                #[cfg(all(test, target_os = "macos"))]
+                maybe_fault("thaw-after-clearing-pending")?;
+            }
+        } else {
+            // Non-sleep cleanup phases such as `cleanup-intent` only re-enter
+            // `thaw_for_cleanup` while pending sets remain non-empty; keep the
+            // settled IDs durable on disk until `verify_none_paused` succeeds.
+            deferred_settled_sleep = settled_sleep;
+            deferred_settled_wake = settled_wake;
         }
-        if changed {
-            fence()?;
-            state::write(&root.join("state.json"), receipt)?;
-        }
-    }
+        ambiguous
+    };
 
-    let has_ambiguous_pending =
-        !receipt.sleep_pending.is_empty() || !receipt.wake_pending.is_empty();
     let to_unpause = collect_paused_container_ids(engine, receipt)?;
 
     if has_ambiguous_pending {
@@ -1305,7 +1396,9 @@ pub(super) fn thaw_for_cleanup(
         return Ok(());
     }
 
-    if !is_sleep_phase(&receipt.phase) && to_unpause.is_empty() {
+    let has_deferred_clear =
+        !deferred_settled_sleep.is_empty() || !deferred_settled_wake.is_empty();
+    if !is_sleep_phase(&receipt.phase) && to_unpause.is_empty() && !has_deferred_clear {
         return Ok(());
     }
 
@@ -1368,6 +1461,18 @@ pub(super) fn thaw_for_cleanup(
     }
 
     let verified = verify_none_paused(engine, receipt);
+    if verified.is_ok() && has_deferred_clear {
+        for id in deferred_settled_sleep {
+            if receipt.sleep_pending.remove(&id) {
+                settled_in_memory = true;
+            }
+        }
+        for id in deferred_settled_wake {
+            if receipt.wake_pending.remove(&id) {
+                settled_in_memory = true;
+            }
+        }
+    }
     if settled_in_memory {
         fence()?;
         state::write(&root.join("state.json"), receipt)?;
@@ -3126,5 +3231,97 @@ mod tests {
         assert_eq!(snapshot.observations["container:web"]["state"], "paused");
         assert_eq!(snapshot.observations["container:db"]["state"], "running");
         assert!(snapshot.port_endpoints.is_empty());
+    }
+
+    #[test]
+    fn wake_with_expected_refuses_replaced_containers_without_unpausing_or_mutating_state() {
+        let provider = TestProvider::new("hack-sleep-wake-expect-containers");
+        let candidate = &provider.candidate;
+        let old_id = test_container_id('1');
+        let replacement_id = test_container_id('2');
+        let (receipt, root) = make_receipt(
+            &provider,
+            SLEEPING,
+            &[("web", &replacement_id, Condition::Started)],
+        );
+        let original_bytes = fs::read(root.join("state.json")).unwrap();
+        let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let unpause_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Step 1: stale expected container ID must fail under the provider lease BEFORE
+        // writing state.json or issuing any POST /unpause.
+        let paused_refuse = std::sync::Arc::clone(&paused);
+        let unpause_refuse = std::sync::Arc::clone(&unpause_calls);
+        let (err, writes) = with_provider(
+            candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                if method == Method::POST && path.ends_with("/unpause") {
+                    unpause_refuse.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    paused_refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                panic!("mismatched wake must not inspect or mutate engine: {method} {path}");
+            },
+            |_, _, _| String::new(),
+            || {
+                let mut expected_old = BTreeMap::new();
+                expected_old.insert("web".to_owned(), old_id.clone());
+                wake_with_expected(candidate, test_run_id(), Some(&expected_old)).unwrap_err()
+            },
+        );
+        assert_eq!(err.code, "graph_wake_containers_changed");
+        assert_eq!(unpause_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            paused.load(std::sync::atomic::Ordering::SeqCst),
+            "replacement container must remain paused after refused wake"
+        );
+        assert!(writes.is_empty(), "refused wake must not mutate state.json");
+        assert_eq!(fs::read(root.join("state.json")).unwrap(), original_bytes);
+
+        // Step 2: matching expected container ID succeeds and unpauses the replacement.
+        let receipt_ok = receipt.clone();
+        let replacement_req = replacement_id.clone();
+        let paused_ok = std::sync::Arc::clone(&paused);
+        let unpause_ok = std::sync::Arc::clone(&unpause_calls);
+        let (woke, _writes) = with_provider(
+            candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                if method == Method::GET
+                    && path == format!("/v1.53/containers/{replacement_req}/json")
+                {
+                    return Ok(container_json(
+                        &receipt_ok,
+                        "web",
+                        true,
+                        paused_ok.load(std::sync::atomic::Ordering::SeqCst),
+                    ));
+                }
+                if method == Method::POST
+                    && path == format!("/v1.53/containers/{replacement_req}/unpause")
+                {
+                    unpause_ok.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    paused_ok.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected wake request {method} {path}");
+            },
+            |_, _, _| String::new(),
+            || {
+                let mut expected_current = BTreeMap::new();
+                expected_current.insert("web".to_owned(), replacement_id.clone());
+                wake_with_expected(candidate, test_run_id(), Some(&expected_current)).unwrap()
+            },
+        );
+        assert_eq!(woke["phase"], "ready-observed");
+        assert_eq!(woke["containers_unpaused"], 1);
+        assert_eq!(unpause_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!paused.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

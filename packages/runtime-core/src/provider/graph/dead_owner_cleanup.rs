@@ -59,7 +59,7 @@ fn selected(receipt: &Receipt) -> Result<String, CandidateError> {
 /// A graph whose start completed: ready, sleeping (or mid sleep/wake intent), or
 /// (with `--report-started`) every service started. All are live runs a dead owner
 /// may leave behind across a boot.
-fn live(phase: &str) -> bool {
+pub(super) fn live(phase: &str) -> bool {
     matches!(
         phase,
         "ready-observed"

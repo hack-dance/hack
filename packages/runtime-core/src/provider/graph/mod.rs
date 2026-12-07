@@ -11,7 +11,7 @@ pub use service_exec::{
 };
 mod sleep;
 use sleep::{SLEEP_INTENT, SLEEPING, WAKE_INTENT};
-pub use sleep::{sleep, wake};
+pub use sleep::{sleep, wake, wake_with_expected};
 #[cfg(any(test, target_os = "macos"))]
 mod extend;
 mod hostname_change;
@@ -4785,10 +4785,7 @@ fn cleanup_owned_impl(
         ));
     }
     fence()?;
-    if sleep::is_sleep_phase(&receipt.phase)
-        || !receipt.sleep_pending.is_empty()
-        || !receipt.wake_pending.is_empty()
-    {
+    if sleep::needs_cleanup_thaw(&receipt) {
         sleep::thaw_for_cleanup(engine, &mut receipt, root, cross_boot, &fence)?;
         fence()?;
     }

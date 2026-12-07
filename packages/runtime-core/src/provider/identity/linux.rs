@@ -26,9 +26,8 @@ use std::{
 };
 
 pub(super) const PROC_SUPER_MAGIC: u64 = 0x9fa0;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(super) const PID_FS_MAGIC: u64 = 0x5049_4446;
-const LINUX_COMM_MAX_BYTES: usize = 15;
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(super) struct ProcfsView {
@@ -252,40 +251,26 @@ fn verify_fdinfo_pid(fdinfo_bytes: &[u8], expected_pid: i32) -> Result<(), Candi
     if pid_fields.next().is_some() || pid != expected_pid {
         return Err(unavailable());
     }
-    if let Ok(nspid_line) = unique_status_field(fdinfo_bytes, b"NSpid:") {
-        let nspids: Vec<i32> = nspid_line
-            .split_whitespace()
-            .map(|field| field.parse::<i32>().map_err(|_| unavailable()))
-            .collect::<Result<Vec<_>, _>>()?;
-        if nspids.as_slice() != [expected_pid] {
-            return Err(unavailable());
-        }
+    // Linux >= 5.3 pidfd fdinfo emits `NSpid:` when CONFIG_PID_NS is enabled
+    // (consistent with our `/proc/self/status` `NSpid:` requirement). Require
+    // a single unambiguous entry matching `expected_pid`; never swallow missing,
+    // duplicate, non-UTF-8, or malformed `NSpid:` values.
+    let nspid_line = unique_status_field(fdinfo_bytes, b"NSpid:")?;
+    let nspids: Vec<i32> = nspid_line
+        .split_whitespace()
+        .map(|field| field.parse::<i32>().map_err(|_| unavailable()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if nspids.as_slice() != [expected_pid] {
+        return Err(unavailable());
     }
     Ok(())
-}
-
-fn comm_matches_name(comm: &[u8], path: &Path) -> bool {
-    let Some(name) = path.file_name().map(OsStrExt::as_bytes) else {
-        return false;
-    };
-    if comm.is_empty() || name.is_empty() {
-        return false;
-    }
-    let truncated = &name[..name.len().min(LINUX_COMM_MAX_BYTES)];
-    comm == truncated
-}
-
-fn comm_could_match(comm: &[u8], binary: &Path, expected: &Path) -> bool {
-    comm_matches_name(comm, binary) || comm_matches_name(comm, expected)
 }
 
 fn classify_census_entry(
     uids: [u32; 4],
     zombie: bool,
-    comm: &[u8],
     exe: Option<&Path>,
     user_uid: u32,
-    binary: &Path,
     expected: &Path,
 ) -> CensusOutcome {
     if zombie || !uids.contains(&user_uid) {
@@ -301,16 +286,10 @@ fn classify_census_entry(
                 CensusOutcome::Other
             }
         }
-        None => {
-            // Nondumpable same-user processes expose root-owned `/proc/<pid>` and
-            // refuse `/proc/<pid>/exe` with EACCES. Preserve uncertainty whenever
-            // the kernel comm could match the target binary (or is empty).
-            if comm.is_empty() || comm_could_match(comm, binary, expected) {
-                CensusOutcome::Uncertain
-            } else {
-                CensusOutcome::Other
-            }
-        }
+        // Any live same-user task whose `/proc/<pid>/exe` cannot be read (e.g.
+        // EACCES/EPERM on a nondumpable process) MUST preserve uncertainty.
+        // Never use mutable `comm` (`prctl(PR_SET_NAME)`) to classify it as `Other`.
+        None => CensusOutcome::Uncertain,
     }
 }
 
@@ -329,7 +308,7 @@ pub(super) fn format_pidfd_error(
 }
 
 /// Pure orchestration for Linux signal authorization: verifies procfs/syscall
-/// view agreement, boot UUID, PID namespace inode, and immutable `pidfs`
+/// view agreement, boot UUID, PID namespace inode, and durable 64-bit `pidfs`
 /// incarnation proof before allowing `send_signal` to run.
 pub(super) fn terminate_with<F>(
     recorded: &ProcessIdentity,
@@ -340,6 +319,35 @@ pub(super) fn terminate_with<F>(
     observe_target: impl FnOnce(&F, i32) -> Result<ProcessIdentity, CandidateError>,
     send_signal: impl FnOnce(&F) -> Result<(), CandidateError>,
 ) -> Result<(), CandidateError> {
+    terminate_with_durability(
+        recorded,
+        binary,
+        uid,
+        cfg!(target_pointer_width = "64"),
+        view,
+        pin,
+        observe_target,
+        send_signal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn terminate_with_durability<F>(
+    recorded: &ProcessIdentity,
+    binary: &Path,
+    uid: u32,
+    pidfs_durable: bool,
+    view: impl FnOnce() -> Result<ProcfsView, CandidateError>,
+    pin: impl FnOnce(i32) -> Result<(F, Option<u64>), CandidateError>,
+    observe_target: impl FnOnce(&F, i32) -> Result<ProcessIdentity, CandidateError>,
+    send_signal: impl FnOnce(&F) -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    if !pidfs_durable {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "Durable 64-bit Linux pidfs incarnation proof is unavailable on 32-bit kernels; refusing to signal.",
+        ));
+    }
     let view = view().map_err(|_| {
         CandidateError::new(
             "stop_uncertain",
@@ -441,7 +449,10 @@ pub(super) fn open_pidfd(pid: i32) -> Result<OwnedFd, std::io::Error> {
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor as i32) })
 }
 
-#[cfg(target_os = "linux")]
+/// On 64-bit Linux 6.9+ (`fs/pidfs.c`), `pidfs` assigns a monotonic 64-bit inode
+/// number per `struct pid` that is never recycled after inode eviction, making
+/// `fstat(pidfd).st_ino` a durable incarnation discriminator across receipt-to-stop.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(super) fn pidfs_inode(fd: libc::c_int) -> Result<Option<u64>, CandidateError> {
     let mut fs_stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `fd` is a live open pidfd and `fs_stat` is valid writable storage.
@@ -468,6 +479,14 @@ pub(super) fn pidfs_inode(fd: libc::c_int) -> Result<Option<u64>, CandidateError
         return Err(unavailable());
     }
     Ok(Some(ino))
+}
+
+/// On 32-bit Linux kernels, `pidfs` allocates 32-bit inode numbers on demand via
+/// `idr` and returns them to the allocator on eviction, so `st_ino` is NOT
+/// durable across dropping and reopening a pidfd. Fail closed by returning `None`.
+#[cfg(all(target_os = "linux", not(target_pointer_width = "64")))]
+pub(super) fn pidfs_inode(_fd: libc::c_int) -> Result<Option<u64>, CandidateError> {
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -619,17 +638,74 @@ pub(super) fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(),
 }
 
 #[cfg(target_os = "linux")]
-pub fn executable_running(binary: &Path) -> Result<bool, CandidateError> {
-    let uncertain = |pid: i32| {
+fn inspect_census_pid(
+    pid: i32,
+    view: &ProcfsView,
+    uid: u32,
+    expected: &Path,
+) -> Result<CensusOutcome, CandidateError> {
+    let uncertain = || {
         CandidateError::new(
             "stop_uncertain",
             format!("Cannot establish provider process absence for Linux PID {pid}."),
         )
     };
+    // Do NOT filter by `/proc/<pid>` directory ownership: Linux exposes a
+    // nondumpable same-user process's directory as root-owned while its
+    // effective UID remains the invoking user in `/proc/<pid>/status`.
+    let first = match record_in_view(pid, view) {
+        Ok(first) => first,
+        Err(_) if !super::alive(pid)? => return Ok(CensusOutcome::Other),
+        Err(_) => return Err(uncertain()),
+    };
+    if first.zombie || !first.uids.contains(&uid) {
+        return Ok(CensusOutcome::Other);
+    }
+    let exe = match fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) => Some(path),
+        Err(_) if !super::alive(pid)? => return Ok(CensusOutcome::Other),
+        Err(_) => {
+            if record_in_view(pid, view).is_ok_and(|record| record.zombie) {
+                return Ok(CensusOutcome::Other);
+            }
+            None
+        }
+    };
+    match classify_census_entry(first.uids, first.zombie, exe.as_deref(), uid, expected) {
+        CensusOutcome::Running => {
+            let observed = match observe_in_view(pid, view) {
+                Ok(observed) => observed,
+                Err(_) if !super::alive(pid)? => return Ok(CensusOutcome::Other),
+                Err(_) => return Err(uncertain()),
+            };
+            verify(&observed, &observe_in_view(pid, view)?, expected, uid)?;
+            if first != record_in_view(pid, view)? {
+                return Err(uncertain());
+            }
+            Ok(CensusOutcome::Running)
+        }
+        CensusOutcome::Other => match record_in_view(pid, view) {
+            Ok(second) if second == first => Ok(CensusOutcome::Other),
+            Ok(_) => Err(uncertain()),
+            Err(_) if !super::alive(pid)? => Ok(CensusOutcome::Other),
+            Err(_) => Err(uncertain()),
+        },
+        CensusOutcome::Uncertain => {
+            if !super::alive(pid)? {
+                return Ok(CensusOutcome::Other);
+            }
+            Ok(CensusOutcome::Uncertain)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn executable_running(binary: &Path) -> Result<bool, CandidateError> {
     let view = current_procfs_view()?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let expected = binary.canonicalize().map_err(io)?;
+    let mut first_uncertain: Option<CandidateError> = None;
     for entry in fs::read_dir("/proc").map_err(io)? {
         let entry = entry.map_err(io)?;
         let Some(pid) = entry
@@ -642,61 +718,25 @@ pub fn executable_running(binary: &Path) -> Result<bool, CandidateError> {
         if pid <= 1 || pid == std::process::id() as i32 {
             continue;
         }
-        // Do NOT filter by `/proc/<pid>` directory ownership: Linux exposes a
-        // nondumpable same-user process's directory as root-owned while its
-        // effective UID remains the invoking user in `/proc/<pid>/status`.
-        let first = match record_in_view(pid, &view) {
-            Ok(first) => first,
-            Err(_) if !super::alive(pid)? => continue,
-            Err(_) => return Err(uncertain(pid)),
-        };
-        if first.zombie || !first.uids.contains(&uid) {
-            continue;
+        match inspect_census_pid(pid, &view, uid, &expected) {
+            Ok(CensusOutcome::Running) => return Ok(true),
+            Ok(CensusOutcome::Other) => continue,
+            Ok(CensusOutcome::Uncertain) => {
+                first_uncertain.get_or_insert_with(|| {
+                    CandidateError::new(
+                        "stop_uncertain",
+                        format!("Cannot establish provider process absence for Linux PID {pid}."),
+                    )
+                });
+            }
+            Err(err) if err.code == "stop_uncertain" => {
+                first_uncertain.get_or_insert(err);
+            }
+            Err(err) => return Err(err),
         }
-        let exe = match fs::read_link(format!("/proc/{pid}/exe")) {
-            Ok(path) => Some(path),
-            Err(_) if !super::alive(pid)? => continue,
-            Err(_) => {
-                if record_in_view(pid, &view).is_ok_and(|record| record.zombie) {
-                    continue;
-                }
-                None
-            }
-        };
-        match classify_census_entry(
-            first.uids,
-            first.zombie,
-            &first.comm,
-            exe.as_deref(),
-            uid,
-            binary,
-            &expected,
-        ) {
-            CensusOutcome::Running => {
-                let observed = match observe_in_view(pid, &view) {
-                    Ok(observed) => observed,
-                    Err(_) if !super::alive(pid)? => continue,
-                    Err(_) => return Err(uncertain(pid)),
-                };
-                verify(&observed, &observe_in_view(pid, &view)?, &expected, uid)?;
-                if first != record_in_view(pid, &view)? {
-                    return Err(uncertain(pid));
-                }
-                return Ok(true);
-            }
-            CensusOutcome::Other => match record_in_view(pid, &view) {
-                Ok(second) if second == first => continue,
-                Ok(_) => return Err(uncertain(pid)),
-                Err(_) if !super::alive(pid)? => continue,
-                Err(_) => return Err(uncertain(pid)),
-            },
-            CensusOutcome::Uncertain => {
-                if !super::alive(pid)? {
-                    continue;
-                }
-                return Err(uncertain(pid));
-            }
-        }
+    }
+    if let Some(err) = first_uncertain {
+        return Err(err);
     }
     Ok(false)
 }
@@ -841,53 +881,53 @@ mod tests {
             )
             .is_err()
         );
-        // fdinfo check enforces matching Pid and single-namespace NSpid.
+        // fdinfo check enforces matching Pid and a single unambiguous NSpid entry.
         assert!(verify_fdinfo_pid(b"Pid:\t42\nNSpid:\t42\n", 42).is_ok());
         assert!(verify_fdinfo_pid(b"Pid:\t99\nNSpid:\t99\n", 42).is_err());
         assert!(verify_fdinfo_pid(b"Pid:\t42\nNSpid:\t42\t42\n", 42).is_err());
+        // Missing, duplicate, malformed, empty, or non-UTF-8 NSpid must all fail closed.
+        for bad_fdinfo in [
+            &b"Pid:\t42\n"[..],
+            &b"Pid:\t42\nNSpid:\t42\nNSpid:\t42\n"[..],
+            &b"Pid:\t42\nNSpid:\tabc\n"[..],
+            &b"Pid:\t42\nNSpid:\t\n"[..],
+            &b"Pid:\t42\nNSpid:\t\xff\n"[..],
+        ] {
+            assert!(
+                verify_fdinfo_pid(bad_fdinfo, 42).is_err(),
+                "expected fdinfo error for {bad_fdinfo:?}"
+            );
+        }
     }
 
     #[test]
     fn census_preserves_uncertainty_for_nondumpable_same_user_task() {
-        let binary = Path::new("/opt/hack/bin/smolvm-provider-bin");
         let expected = Path::new("/opt/hack/bin/smolvm-provider-bin");
-        // Nondumpable same-user process: `/proc/<pid>/exe` is unreadable (None),
-        // credentials come from `/proc/<pid>/status` (`Uid:`), and `comm` is
-        // truncated to 15 bytes (`smolvm-provider`).
+        // Nondumpable same-user process: `/proc/<pid>/exe` is unreadable (`None`),
+        // credentials come from `/proc/<pid>/status` (`Uid:`). Even if the task
+        // renamed its mutable `comm` via `prctl(PR_SET_NAME)`, absence MUST stay
+        // uncertain rather than trusting `comm` to classify it as `Other`.
         assert_eq!(
-            classify_census_entry(
-                [1000, 1000, 1000, 1000],
-                false,
-                b"smolvm-provider",
-                None,
-                1000,
-                binary,
-                expected,
-            ),
+            classify_census_entry([1000, 1000, 1000, 1000], false, None, 1000, expected),
             CensusOutcome::Uncertain
         );
-        // Unrelated nondumpable same-user daemon (e.g., ssh-agent) does not block cleanup.
+        // Zombie same-user task is ruled out even when `/proc/<pid>/exe` is unreadable.
+        assert_eq!(
+            classify_census_entry([1000, 1000, 1000, 1000], true, None, 1000, expected),
+            CensusOutcome::Other
+        );
+        // Different user's task is ruled out even when `/proc/<pid>/exe` is unreadable.
+        assert_eq!(
+            classify_census_entry([0, 0, 0, 0], false, None, 1000, expected),
+            CensusOutcome::Other
+        );
+        // Readable different executable is ruled out.
         assert_eq!(
             classify_census_entry(
                 [1000, 1000, 1000, 1000],
                 false,
-                b"ssh-agent",
-                None,
+                Some(Path::new("/usr/bin/sleep")),
                 1000,
-                binary,
-                expected,
-            ),
-            CensusOutcome::Other
-        );
-        // Different user's task is ruled out even with matching comm.
-        assert_eq!(
-            classify_census_entry(
-                [0, 0, 0, 0],
-                false,
-                b"smolvm-provider",
-                None,
-                1000,
-                binary,
                 expected,
             ),
             CensusOutcome::Other
@@ -897,10 +937,8 @@ mod tests {
             classify_census_entry(
                 [1000, 1000, 1000, 1000],
                 false,
-                b"other",
                 Some(Path::new("/opt/hack/bin/smolvm-provider-bin (deleted)")),
                 1000,
-                binary,
                 expected,
             ),
             CensusOutcome::Uncertain
@@ -910,10 +948,8 @@ mod tests {
             classify_census_entry(
                 [1000, 1000, 1000, 1000],
                 false,
-                b"other",
                 Some(expected),
                 1000,
-                binary,
                 expected,
             ),
             CensusOutcome::Running
@@ -929,15 +965,35 @@ mod tests {
         };
         let binary = &recorded.executable;
 
+        // On 32-bit Linux kernels, pidfs inode numbers are allocated via `idr`
+        // and recycled on eviction, so signaling MUST fail closed before pinning.
+        let mut signaled = false;
+        let err = terminate_with_durability(
+            &recorded,
+            binary,
+            1000,
+            false,
+            || panic!("view must not run when 64-bit pidfs durability is absent"),
+            |_| panic!("pin must not run when 64-bit pidfs durability is absent"),
+            |_: &(), _| panic!("observe must not run when 64-bit pidfs durability is absent"),
+            |_| {
+                signaled = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stop_uncertain");
+        assert!(!signaled);
+
         // Same boot, PID, start tick, UID, PID namespace, and executable — differing ONLY
         // by pidfs incarnation inode (same-tick PID reuse) MUST refuse without signaling.
         let replacement = sample_linux_identity(Some(7002));
         assert!(verify(&recorded, &replacement, binary, 1000).is_err());
-        let mut signaled = false;
-        let err = terminate_with(
+        let err = terminate_with_durability(
             &recorded,
             binary,
             1000,
+            true,
             || Ok(view.clone()),
             |_| Ok(((), Some(7002))),
             |_, _| Ok(replacement.clone()),
@@ -952,10 +1008,11 @@ mod tests {
 
         // Receipt missing `linux_pidfs_ino` refuses to signal.
         let legacy_no_pidfs = sample_linux_identity(None);
-        let err = terminate_with(
+        let err = terminate_with_durability(
             &legacy_no_pidfs,
             binary,
             1000,
+            true,
             || Ok(view.clone()),
             |_| Ok(((), Some(7001))),
             |_, _| Ok(recorded.clone()),
@@ -969,10 +1026,11 @@ mod tests {
         assert!(!signaled);
 
         // Kernel without pidfs (`None` from fstatfs) refuses to signal.
-        let err = terminate_with(
+        let err = terminate_with_durability(
             &recorded,
             binary,
             1000,
+            true,
             || Ok(view.clone()),
             |_| Ok(((), None)),
             |_, _| Ok(recorded.clone()),
@@ -986,10 +1044,11 @@ mod tests {
         assert!(!signaled);
 
         // Mismatched procfs/syscall PID view refuses to signal.
-        let err = terminate_with(
+        let err = terminate_with_durability(
             &recorded,
             binary,
             1000,
+            true,
             || Err(unavailable()),
             |_| panic!("pin must not run when procfs view disagrees"),
             |_: &(), _| panic!("observe must not run when procfs view disagrees"),
@@ -1005,10 +1064,11 @@ mod tests {
         // Cross-namespace receipt refuses to signal.
         let mut other_ns = recorded.clone();
         other_ns.linux_pid_ns_ino = Some(view.pid_ns_ino + 1);
-        let err = terminate_with(
+        let err = terminate_with_durability(
             &other_ns,
             binary,
             1000,
+            true,
             || Ok(view.clone()),
             |_| panic!("pin must not run for cross-namespace receipt"),
             |_: &(), _| panic!("observe must not run for cross-namespace receipt"),
@@ -1021,8 +1081,8 @@ mod tests {
         assert_eq!(err.code, "stop_uncertain");
         assert!(!signaled);
 
-        // Exact matching identity signals the pinned target.
-        terminate_with(
+        // Exact matching identity signals the pinned target on 64-bit targets.
+        let result = terminate_with(
             &recorded,
             binary,
             1000,
@@ -1033,9 +1093,14 @@ mod tests {
                 signaled = true;
                 Ok(())
             },
-        )
-        .unwrap();
-        assert!(signaled);
+        );
+        if cfg!(target_pointer_width = "64") {
+            result.unwrap();
+            assert!(signaled);
+        } else {
+            assert_eq!(result.unwrap_err().code, "stop_uncertain");
+            assert!(!signaled);
+        }
 
         // pidfd errno diagnostics preserve exact OS errno (e.g., ESRCH vs ENOSYS).
         let esrch = format_pidfd_error(
@@ -1109,11 +1174,29 @@ mod tests {
     #[ignore = "subprocess fixture invoked by executable_running_does_not_report_false_absence_for_nondumpable_owned_child"]
     fn nondumpable_child_fixture() {
         use std::io::{Read, Write};
+        let ready = PathBuf::from(
+            std::env::var_os("HACK_NONDUMPABLE_READY_FILE")
+                .expect("HACK_NONDUMPABLE_READY_FILE must be set"),
+        );
+        // Rename both the calling thread (`PR_SET_NAME`) and the thread-group
+        // leader (`/proc/self/comm`, which `/proc/<pid>/stat` reports even if
+        // libtest runs on a worker thread) BEFORE setting `PR_SET_DUMPABLE=0`.
+        // SAFETY: PR_SET_NAME takes a NUL-terminated <= 15-byte thread name.
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_NAME, c"renamed-child".as_ptr(), 0, 0, 0) },
+            0
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/self/comm")
+            .unwrap()
+            .write_all(b"renamed-child")
+            .unwrap();
         // SAFETY: PR_SET_DUMPABLE with arg2=0 marks the current process nondumpable.
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(b"ready\n").unwrap();
-        stdout.flush().unwrap();
+        let temp = ready.with_extension("tmp");
+        fs::write(&temp, b"ready\n").unwrap();
+        fs::rename(&temp, &ready).unwrap();
         let mut buf = [0u8; 1];
         let _ = std::io::stdin().read(&mut buf);
     }
@@ -1121,9 +1204,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn executable_running_does_not_report_false_absence_for_nondumpable_owned_child() {
-        use std::io::{BufRead, BufReader};
         use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
 
         let scratch = crate::private_test_root(&std::env::temp_dir(), "hack-linux-nd");
         struct Cleanup {
@@ -1139,53 +1222,88 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.dir);
             }
         }
-        // Keep the basename <= 15 bytes so Linux `comm` matches the exact name
-        // and cannot collide with any parallel nextest process.
+        // Install cleanup guard immediately so scratch dir and child are always cleaned up on panic.
+        let mut guard = Cleanup {
+            dir: scratch.clone(),
+            child: None,
+        };
         let copy = scratch.join(format!("hnd{:x}", std::process::id()));
+        let ready = scratch.join("ready");
         fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
         fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let mut child = Command::new(&copy)
+        let baseline = executable_running(&copy);
+        let child = Command::new(&copy)
             .args([
                 "--ignored",
                 "--exact",
                 "provider::identity::linux::tests::nondumpable_child_fixture",
+                "--test-threads=1",
                 "--nocapture",
             ])
+            .env("HACK_NONDUMPABLE_READY_FILE", &ready)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert_eq!(line, "ready\n");
-        let mut guard = Cleanup {
-            dir: scratch,
-            child: Some(child),
-        };
+        // Attach child to the RAII guard immediately after spawn, before any fallible wait or assertion.
+        guard.child = Some(child);
 
-        let outcome = executable_running(&copy);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            if let Some(status) = guard.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!("nondumpable child fixture exited before signaling readiness: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for nondumpable child fixture readiness"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let child_pid = i32::try_from(guard.child.as_ref().unwrap().id()).unwrap();
+        // Confirm the child renamed its thread-group leader `comm` to an unrelated name.
+        assert_eq!(record(child_pid).unwrap().comm, b"renamed-child");
+
+        let view = current_procfs_view().unwrap();
         // SAFETY: geteuid takes no arguments and has no preconditions.
-        let is_root = unsafe { libc::geteuid() } == 0;
-        if is_root {
+        let uid = unsafe { libc::geteuid() };
+        let expected = copy.canonicalize().unwrap();
+        // Probe `/proc/<child>/exe` directly instead of assuming root implies ptrace capability.
+        let exe_readable = fs::read_link(format!("/proc/{child_pid}/exe")).is_ok();
+        let single_pid = inspect_census_pid(child_pid, &view, uid, &expected).unwrap();
+        let outcome = executable_running(&copy);
+
+        if exe_readable {
+            assert_eq!(
+                single_pid,
+                CensusOutcome::Running,
+                "readable nondumpable child exe must classify as Running"
+            );
             assert!(
                 matches!(outcome, Ok(true)),
-                "root can inspect the nondumpable child exe and must see it running: {outcome:?}"
+                "census with readable child exe must see it running: {outcome:?}"
             );
         } else {
-            assert!(
-                outcome.is_err(),
-                "non-root must preserve uncertainty for a live nondumpable same-user child, never Ok(false): {outcome:?}"
+            assert_eq!(
+                single_pid,
+                CensusOutcome::Uncertain,
+                "unreadable nondumpable same-user child must classify as Uncertain even after PR_SET_NAME"
             );
+            let err = outcome.expect_err(
+                "census must preserve uncertainty for a live nondumpable same-user child, never Ok(false)",
+            );
+            assert_eq!(err.code, "stop_uncertain");
         }
 
         if let Some(mut child) = guard.child.take() {
             drop(child.stdin.take());
             let _ = child.wait();
         }
-        assert!(!executable_running(&copy).unwrap());
+        assert!(!super::super::alive(child_pid).unwrap());
+        if baseline.is_ok() {
+            assert!(!executable_running(&copy).unwrap());
+        }
     }
 }

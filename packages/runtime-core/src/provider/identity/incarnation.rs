@@ -129,6 +129,23 @@ pub(crate) fn incarnation_gone(recorded: &ProcessIdentity) -> Result<bool, Candi
     )
 }
 
+/// On 64-bit Linux 6.9+ (`fs/pidfs.c`), `pidfs` assigns a monotonic 64-bit inode
+/// number per `struct pid` that is never recycled after inode eviction. On 32-bit
+/// Linux kernels, `pidfs` allocates 32-bit inodes via `idr` and returns them on
+/// eviction, so a differing `st_ino` after reopening a pidfd cannot prove reuse.
+#[cfg(any(target_os = "linux", test))]
+fn pidfs_mismatch_proves_gone(
+    pidfs_durable: bool,
+    recorded: Option<u64>,
+    observed: Option<u64>,
+) -> bool {
+    pidfs_durable
+        && matches!(
+            (recorded, observed),
+            (Some(recorded), Some(observed)) if recorded > 0 && observed > 0 && recorded != observed
+        )
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn linux_gone_with(
     recorded: &ProcessIdentity,
@@ -182,10 +199,11 @@ fn linux_gone_with(
     if recorded.start_micros != start {
         return Ok(true);
     }
-    if let (Some(recorded_pidfs), Some(observed_pidfs)) =
-        (recorded.linux_pidfs_ino, observed_pidfs_ino)
-        && recorded_pidfs != observed_pidfs
-    {
+    if pidfs_mismatch_proves_gone(
+        cfg!(target_pointer_width = "64"),
+        recorded.linux_pidfs_ino,
+        observed_pidfs_ino,
+    ) {
         return Ok(true);
     }
     Ok(false)
@@ -268,8 +286,14 @@ mod tests {
             .is_err()
         );
 
-        // Same boot, namespace, PID, and start tick with different pidfs inode proves reuse (gone).
-        assert!(
+        // Same boot, namespace, PID, and start tick with different pidfs inode proves reuse
+        // ONLY on 64-bit targets where pidfs inode numbers are monotonic and never recycled.
+        assert!(pidfs_mismatch_proves_gone(true, Some(7001), Some(7002)));
+        assert!(!pidfs_mismatch_proves_gone(false, Some(7001), Some(7002)));
+        assert!(!pidfs_mismatch_proves_gone(true, Some(7001), Some(7001)));
+        assert!(!pidfs_mismatch_proves_gone(true, Some(7001), None));
+        assert!(!pidfs_mismatch_proves_gone(true, Some(0), Some(7002)));
+        assert_eq!(
             linux_gone_with(
                 &recorded,
                 || Ok(view.clone()),
@@ -277,7 +301,8 @@ mod tests {
                 |_| Ok((recorded.start_micros, false, Some(7002))),
                 false,
             )
-            .unwrap()
+            .unwrap(),
+            cfg!(target_pointer_width = "64")
         );
 
         // Exact matching incarnation is NOT gone.

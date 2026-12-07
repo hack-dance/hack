@@ -452,14 +452,22 @@ pub(super) fn decode_settled_execution(response: Value) -> SettledExec {
             Err(_) => SettledExec::Uncertain,
         };
     }
-    // Normal POSIX exit codes (1..=127) prove the synchronous command exited on its own.
-    // Signal exits (>= 128, e.g. 137 after timeout SIGKILL) or negative values stay uncertain.
-    if (1..=127).contains(&exit_code) {
+    // Normal POSIX exit codes (1..=127) prove the synchronous command exited on its own, EXCEPT
+    // `GUEST_EXEC_TIMED_OUT` (124), which the pinned SmolVM guest agent emits with
+    // `status == "completed"` when `timeout_ms` expires while a kernel-blocked descendant (such
+    // as `sync`) may still be in flight. Signal exits (>= 128, e.g. 137 after SIGKILL) and
+    // negative values also stay uncertain.
+    if (1..=127).contains(&exit_code) && exit_code != GUEST_EXEC_TIMED_OUT {
         SettledExec::CompletedFailed(exit_code)
     } else {
         SettledExec::Uncertain
     }
 }
+
+/// Exit status emitted by the pinned SmolVM guest agent (`status == "completed", exit_code: 124`)
+/// when `timeout_ms` expires. A kernel-blocked descendant may still be in flight after the agent
+/// signals the process tree, so callers must treat this as uncertain.
+pub(super) const GUEST_EXEC_TIMED_OUT: i64 = 124;
 
 pub fn exec_input(
     path: &Path,

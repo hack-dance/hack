@@ -588,13 +588,13 @@ pub(super) fn execute_reclaim_if_idle(
             remove_request_file(&provider_root);
             ReclaimOutcome::SkippedStaleOwner
         }
-        agent::SettledExec::CompletedFailed(_) => {
+        agent::SettledExec::CompletedFailed(1 | 2 | 4) => {
             remove_request_file(&provider_root);
             ReclaimOutcome::SkippedFailed
         }
-        agent::SettledExec::CompletedOk(_) | agent::SettledExec::Uncertain => {
-            ReclaimOutcome::ReclaimUncertain
-        }
+        agent::SettledExec::CompletedFailed(_)
+        | agent::SettledExec::CompletedOk(_)
+        | agent::SettledExec::Uncertain => ReclaimOutcome::ReclaimUncertain,
     }
 }
 
@@ -1493,10 +1493,12 @@ mod tests {
         );
         clear_after_boot_ended(&provider_root);
 
-        // 8. Non-`"completed"` agent status and signal exit (>= 128, e.g. 137 after SIGKILL)
-        //    keep `phase = "dispatched"` and refuse same-boot admission.
+        // 8. Non-`"completed"` agent status, SmolVM guest-agent timeout (`exit_code: 124`), and
+        //    signal exit (>= 128, e.g. 137 after SIGKILL) keep `phase = "dispatched"` and refuse
+        //    same-boot admission.
         for reply in [
             serde_json::json!({"status": "error", "exit_code": 1}),
+            serde_json::json!({"status": "completed", "exit_code": agent::GUEST_EXEC_TIMED_OUT}),
             serde_json::json!({"status": "completed", "exit_code": 137}),
         ] {
             let server = run_mock_agent(&sock_path, ServerAction::Reply(reply));

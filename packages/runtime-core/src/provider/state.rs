@@ -26,6 +26,14 @@ fn replaced_alias() -> CandidateError {
     CandidateError::new("foreign_state", "Short provider HOME alias was replaced.")
 }
 
+/// Report a failed exclusive creation of a HOME alias.
+///
+/// The alias name is random, so an entry already at that path is the only real
+/// collision. Taking the sweep lease or creating the link can fail for other
+/// reasons, and the refusal keeps its code for them. `cause_code` says which
+/// error it was, so a failure names its cause without a path or a value
+/// (HACK-3039): `already_exists`, `os_error_<errno>`, or `io_<kind>` for an
+/// error that has no OS error number.
 fn alias_creation_error(error: std::io::Error, message: &'static str) -> CandidateError {
     if error.kind() == std::io::ErrorKind::TimedOut {
         CandidateError::new(
@@ -34,7 +42,25 @@ fn alias_creation_error(error: std::io::Error, message: &'static str) -> Candida
         )
     } else {
         CandidateError::new("socket_alias_collision", message)
+            .with_cause_code(alias_creation_cause(&error))
     }
+}
+
+fn alias_creation_cause(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return "already_exists".to_owned();
+    }
+    if let Some(errno) = error.raw_os_error() {
+        return format!("os_error_{errno}");
+    }
+    let mut cause = String::from("io");
+    for letter in format!("{:?}", error.kind()).chars() {
+        if letter.is_ascii_uppercase() {
+            cause.push('_');
+        }
+        cause.push(letter.to_ascii_lowercase());
+    }
+    cause
 }
 
 pub fn private_directory(path: &Path) -> Result<(), CandidateError> {
@@ -1425,6 +1451,40 @@ impl Owner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_alias_creation_names_its_cause() {
+        use std::io::{Error, ErrorKind};
+        let message = "Cannot exclusively create the fixture alias.";
+        let report = |error: Error| super::alias_creation_error(error, message);
+
+        let collision = report(Error::from_raw_os_error(libc::EEXIST));
+        assert_eq!(collision.code, "socket_alias_collision");
+        assert_eq!(collision.cause_code.as_deref(), Some("already_exists"));
+
+        // Any other error keeps the refusal and names itself.
+        let denied = report(Error::from_raw_os_error(libc::EACCES));
+        assert_eq!(denied.code, "socket_alias_collision");
+        assert_eq!(
+            denied.cause_code.as_deref(),
+            Some(format!("os_error_{}", libc::EACCES).as_str())
+        );
+        // What a failed `unwrap` of the refusal prints.
+        assert!(format!("{denied:?}").contains("os_error_"));
+
+        // The sweep lease's own check has no OS error number.
+        let lease = report(Error::new(
+            ErrorKind::PermissionDenied,
+            "invalid alias sweep lock",
+        ));
+        assert_eq!(lease.code, "socket_alias_collision");
+        assert_eq!(lease.cause_code.as_deref(), Some("io_permission_denied"));
+        assert_eq!(lease.message, message);
+
+        let busy = report(Error::new(ErrorKind::TimedOut, "lease held"));
+        assert_eq!(busy.code, "temp_alias_sweep_busy");
+        assert_eq!(busy.cause_code, None);
+    }
+
     #[test]
     fn omitted_pool_layout_round_trips_as_absent() {
         let owner: Owner = serde_json::from_value(serde_json::json!({

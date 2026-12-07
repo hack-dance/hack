@@ -143,11 +143,11 @@ service, it looks for each tag or digest in the VM and pulls the ones that are
 missing, as a Compose-format project on the native engine does. An image that
 is already in the VM is not pulled again. The first start in a new VM pulls
 every image, so allow time for it. `up` says "Resolving 2 image references."
-and then gives each image one line when it is in the VM, "Image
-busybox:1.37.0: ready, resolved to sha256:…", which shows the exact image a
-tag stood for; `up -d` prints the same lines. `up` does not say yet whether
-an image is being pulled, so the first start in a new VM can stay on this step
-for a while.
+When it starts to download an image it says "Image busybox:1.37.0: not in the
+native VM; pulling it.", and it gives each image one line when it is in the VM,
+"Image busybox:1.37.0: ready, resolved to sha256:…", which shows the exact
+image a tag stood for; `up -d` prints the same lines. A start that downloads
+nothing prints no "pulling it" line.
 
 A tag can move: the registry can point `app:1.2` at a new image. Hack asks the
 registry about a tag at most once in 24 hours. Inside that time `hack up` runs
@@ -327,6 +327,12 @@ this selection; nothing was changed." and exits 0. That is the answer for a
 project that was never started and for one that was already stopped, so a
 teardown step can run `hack down` in every project. It still fails when a stop
 could not be confirmed or the run's ownership changed.
+
+`hack down --json` and `hack down --recover --json` print one result on stdout,
+in the shape a Compose-file project's `down --json` has, with one more field:
+`data.outcome` is `stopped`, `recovered`, `start_retired`, `lease_released` or
+`nothing_retained`. The notes above go to stderr. See
+[Scripts and JSON output](../guides/machine-output.md#the-native-down-result).
 
 Older `hack-next` versions cannot read these run receipts. Run `hack down`
 before you roll back.

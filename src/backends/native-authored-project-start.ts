@@ -64,6 +64,7 @@ import {
 } from "./native-authored-host-processes.ts";
 import {
   admitNativeAuthoredImages,
+  nativeAuthoredPullingImageLine,
   nativeAuthoredResolvedImageLine,
   nativeAuthoredResolvingImagesLine,
   resolveNativeAuthoredImages,
@@ -1003,6 +1004,7 @@ async function resolveImagesForStart(ctx: {
     ...requests,
     canonical,
     onWait: seams?.onWait,
+    onPulling: (reference) => notice(nativeAuthoredPullingImageLine(reference)),
     onResolved: (image) => notice(nativeAuthoredResolvedImageLine(image)),
   });
   seams?.resolved?.();

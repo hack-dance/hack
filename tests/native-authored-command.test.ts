@@ -977,7 +977,6 @@ macTest(
       { profiles: [] },
       { profiles: ["dev"] },
       { services: [] },
-      { json: true },
       { detach: true },
       { unsupportedOptions: true },
     ]) {
@@ -2280,7 +2279,7 @@ if (process.platform !== "darwin") {
         env: { HACK_RUNTIME_BACKEND: "native" },
       })
     ).rejects.toThrow(
-      "requires whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS"
+      "hack up: a native-format project runs on the native engine on macOS only. This request ran no input or runtime operation."
     );
     expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
   });

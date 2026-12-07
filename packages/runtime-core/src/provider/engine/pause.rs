@@ -20,22 +20,30 @@ fn validate_container_id(id: &str) -> Result<(), CandidateError> {
     Ok(())
 }
 
-/// Settlement classification for `POST /v1.53/containers/{id}/pause`.
+/// Settlement classification for `POST /v1.53/containers/{id}/pause` and
+/// `POST /v1.53/containers/{id}/unpause`.
 ///
-/// Only a confirmed HTTP response (`SettledOk` or `SettledRejected` — an HTTP
-/// 4xx/5xx status returned by `dockerd`) proves that the pause handler
-/// completed and is no longer queued in flight. Transport/timeout/EOF errors
-/// are `Uncertain`: the engine may have accepted the POST and still apply
-/// `Paused = true` after this call returns.
+/// - `SettledOk`: HTTP 2xx reply returned by `dockerd`.
+/// - `SettledRejected`: HTTP 4xx/5xx reply returned by `dockerd`, proving the
+///   handler finished without applying the transition.
+/// - `PreSendRefused`: rejected before any request bytes were written to the
+///   engine socket (invalid ID, policy/ownership precheck, expired budget, or
+///   `reqwest::Error::is_connect()`), proving no handler was queued.
+/// - `Uncertain`: post-connect transport/timeout/EOF or post-dispatch ownership
+///   verification failure; the engine may have accepted the POST and still
+///   apply the transition after this call returns.
 pub(in crate::provider) enum PauseOutcome {
     SettledOk,
     SettledRejected(CandidateError),
+    PreSendRefused(CandidateError),
     Uncertain(CandidateError),
 }
 
-fn classify_pause_result(result: Result<Value, CandidateError>) -> PauseOutcome {
+#[cfg(test)]
+fn classify_fixture_result(result: Result<Value, CandidateError>) -> PauseOutcome {
     match result {
         Ok(_) => PauseOutcome::SettledOk,
+        Err(error) if error.code == "engine_connect_refused" => PauseOutcome::PreSendRefused(error),
         Err(error) if matches!(error.code, "engine_rejected" | "engine_not_found") => {
             PauseOutcome::SettledRejected(error)
         }
@@ -43,39 +51,61 @@ fn classify_pause_result(result: Result<Value, CandidateError>) -> PauseOutcome 
     }
 }
 
+fn classify_transport_result(result: SettledTransportResult) -> PauseOutcome {
+    match result {
+        SettledTransportResult::Ok => PauseOutcome::SettledOk,
+        SettledTransportResult::PreSendRefused(error) => PauseOutcome::PreSendRefused(error),
+        SettledTransportResult::HttpRejected(error) => PauseOutcome::SettledRejected(error),
+        SettledTransportResult::Uncertain(error) => PauseOutcome::Uncertain(error),
+    }
+}
+
 impl Engine<'_> {
     /// Freeze an owned container via `POST /v1.53/containers/{id}/pause` and
-    /// return whether the engine reply settled or remained uncertain.
+    /// return whether the engine reply settled, failed pre-send, or remained
+    /// uncertain.
     ///
     /// Requires an allocation-capable connection (refused on `cleanup_only`
     /// connections) and verifies guest ownership before and after dispatch.
     pub(in crate::provider) fn pause_container_settled(&self, id: &str) -> PauseOutcome {
         if let Err(error) = validate_container_id(id) {
-            return PauseOutcome::SettledRejected(error);
+            return PauseOutcome::PreSendRefused(error);
         }
         if let Err(error) = ConnectionMode::from_cleanup(self.cleanup_only).admit(&Method::POST) {
-            return PauseOutcome::SettledRejected(error);
+            return PauseOutcome::PreSendRefused(error);
         }
         if let Err(error) = self.guest.verify() {
-            return PauseOutcome::SettledRejected(error);
+            return PauseOutcome::PreSendRefused(error);
         }
         if let Err(error) = self.guest.before_effect() {
-            return PauseOutcome::SettledRejected(error);
+            return PauseOutcome::PreSendRefused(error);
         }
         let path = format!("/v1.53/containers/{id}/pause");
         #[cfg(test)]
         if fixture::active(self.guest.candidate()) {
-            let result = fixture::request(self.guest.candidate(), Method::POST, &path, None);
+            let outcome = classify_fixture_result(fixture::request(
+                self.guest.candidate(),
+                Method::POST,
+                &path,
+                None,
+            ));
+            if matches!(outcome, PauseOutcome::PreSendRefused(_)) {
+                return outcome;
+            }
             if let Err(error) = self.guest.verify() {
                 return PauseOutcome::Uncertain(error);
             }
-            return classify_pause_result(result);
+            return outcome;
         }
-        let result = self.transport.request(Method::POST, &path, None);
+        let outcome =
+            classify_transport_result(self.transport.request_settled(Method::POST, &path, None));
+        if matches!(outcome, PauseOutcome::PreSendRefused(_)) {
+            return outcome;
+        }
         if let Err(error) = self.guest.verify() {
             return PauseOutcome::Uncertain(error);
         }
-        classify_pause_result(result)
+        outcome
     }
 
     /// Freeze an owned container via `POST /v1.53/containers/{id}/pause`.
@@ -86,33 +116,70 @@ impl Engine<'_> {
     pub(in crate::provider) fn pause_container(&self, id: &str) -> Result<(), CandidateError> {
         match self.pause_container_settled(id) {
             PauseOutcome::SettledOk => Ok(()),
-            PauseOutcome::SettledRejected(error) | PauseOutcome::Uncertain(error) => Err(error),
+            PauseOutcome::SettledRejected(error)
+            | PauseOutcome::PreSendRefused(error)
+            | PauseOutcome::Uncertain(error) => Err(error),
         }
     }
 
-    /// Thaw a paused owned container via `POST /v1.53/containers/{id}/unpause`.
+    /// Thaw a paused owned container via `POST /v1.53/containers/{id}/unpause`
+    /// and return whether the engine reply settled, failed pre-send, or
+    /// remained uncertain.
     ///
     /// Permitted on cleanup connections (like [`Self::disarm_restart_policy`])
     /// because graph cleanup must thaw paused containers before stopping them
     /// even when allocation admission is blocked. Allocation connections still
     /// enforce [`OwnedGuest::before_effect`]. Guest ownership is verified before
     /// and after dispatch.
-    pub(in crate::provider) fn unpause_container(&self, id: &str) -> Result<(), CandidateError> {
-        validate_container_id(id)?;
-        self.guest.verify()?;
-        if !self.cleanup_only {
-            self.guest.before_effect()?;
+    pub(in crate::provider) fn unpause_container_settled(&self, id: &str) -> PauseOutcome {
+        if let Err(error) = validate_container_id(id) {
+            return PauseOutcome::PreSendRefused(error);
+        }
+        if let Err(error) = self.guest.verify() {
+            return PauseOutcome::PreSendRefused(error);
+        }
+        if !self.cleanup_only
+            && let Err(error) = self.guest.before_effect()
+        {
+            return PauseOutcome::PreSendRefused(error);
         }
         let path = format!("/v1.53/containers/{id}/unpause");
         #[cfg(test)]
         if fixture::active(self.guest.candidate()) {
-            let result = fixture::request(self.guest.candidate(), Method::POST, &path, None);
-            self.guest.verify()?;
-            return result.map(|_| ());
+            let outcome = classify_fixture_result(fixture::request(
+                self.guest.candidate(),
+                Method::POST,
+                &path,
+                None,
+            ));
+            if matches!(outcome, PauseOutcome::PreSendRefused(_)) {
+                return outcome;
+            }
+            if let Err(error) = self.guest.verify() {
+                return PauseOutcome::Uncertain(error);
+            }
+            return outcome;
         }
-        let result = self.transport.request(Method::POST, &path, None);
-        self.guest.verify()?;
-        result.map(|_| ())
+        let outcome =
+            classify_transport_result(self.transport.request_settled(Method::POST, &path, None));
+        if matches!(outcome, PauseOutcome::PreSendRefused(_)) {
+            return outcome;
+        }
+        if let Err(error) = self.guest.verify() {
+            return PauseOutcome::Uncertain(error);
+        }
+        outcome
+    }
+
+    /// Thaw a paused owned container via `POST /v1.53/containers/{id}/unpause`.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(in crate::provider) fn unpause_container(&self, id: &str) -> Result<(), CandidateError> {
+        match self.unpause_container_settled(id) {
+            PauseOutcome::SettledOk => Ok(()),
+            PauseOutcome::SettledRejected(error)
+            | PauseOutcome::PreSendRefused(error)
+            | PauseOutcome::Uncertain(error) => Err(error),
+        }
     }
 }
 
@@ -271,9 +338,34 @@ mod tests {
             reply(&mut s4, "204 No Content", "");
         });
 
+        let missing_path = socket_path("pause-missing");
+        let missing_transport = Transport::new(&missing_path, Duration::from_secs(5)).unwrap();
+        let missing_outcome = classify_transport_result(missing_transport.request_settled(
+            Method::POST,
+            &pause_path,
+            None,
+        ));
+        assert!(matches!(missing_outcome, PauseOutcome::PreSendRefused(_)));
+
+        let refused_path = socket_path("pause-refused");
+        {
+            let _bound = UnixListener::bind(&refused_path).unwrap();
+        }
+        let refused_transport = Transport::new(&refused_path, Duration::from_secs(5)).unwrap();
+        let refused_outcome = classify_transport_result(refused_transport.request_settled(
+            Method::POST,
+            &pause_path,
+            None,
+        ));
+        assert!(matches!(refused_outcome, PauseOutcome::PreSendRefused(_)));
+        std::fs::remove_file(&refused_path).unwrap();
+
         let short_transport = Transport::new(&path, Duration::from_millis(80)).unwrap();
-        let held_outcome =
-            classify_pause_result(short_transport.request(Method::POST, &pause_path, None));
+        let held_outcome = classify_transport_result(short_transport.request_settled(
+            Method::POST,
+            &pause_path,
+            None,
+        ));
         accepted_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("server must have accepted the POST /pause before client timeout");
@@ -281,14 +373,16 @@ mod tests {
         release_tx.send(()).unwrap();
 
         let transport = Transport::new(&path, Duration::from_secs(5)).unwrap();
-        let eof_outcome = classify_pause_result(transport.request(Method::POST, &pause_path, None));
+        let eof_outcome =
+            classify_transport_result(transport.request_settled(Method::POST, &pause_path, None));
         assert!(matches!(eof_outcome, PauseOutcome::Uncertain(_)));
 
         let rejected_outcome =
-            classify_pause_result(transport.request(Method::POST, &pause_path, None));
+            classify_transport_result(transport.request_settled(Method::POST, &pause_path, None));
         assert!(matches!(rejected_outcome, PauseOutcome::SettledRejected(_)));
 
-        let ok_outcome = classify_pause_result(transport.request(Method::POST, &pause_path, None));
+        let ok_outcome =
+            classify_transport_result(transport.request_settled(Method::POST, &pause_path, None));
         assert!(matches!(ok_outcome, PauseOutcome::SettledOk));
 
         server.join().unwrap();

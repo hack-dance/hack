@@ -431,10 +431,22 @@ pub struct Receipt {
     pub extending: BTreeSet<String>,
     /// Container IDs whose `POST /containers/{id}/pause` wave was durably
     /// armed in `sleep-intent` and has not yet been proven settled. While
-    /// non-empty, same-boot `sleep`, `wake`, and `thaw_for_cleanup` refuse to
-    /// treat `State.Paused == false` as proof that no pause is still in flight.
+    /// non-empty, same-boot `sleep` and `wake` refuse to treat
+    /// `State.Paused == false` as proof that no pause is still in flight;
+    /// cleanup settles crash-ambiguous entries by stopping and removing the
+    /// container IDs and proving absence before committing `stopped-data-retained`
+    /// or `removed`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sleep_pending: BTreeSet<String>,
+    /// Container IDs whose `POST /containers/{id}/unpause` wave was durably
+    /// armed in `wake-intent` and has not yet been proven settled. While
+    /// non-empty, same-boot `wake` and `sleep` refuse to resend unpause or
+    /// start an opposite pause until inspection proves the in-flight unpause
+    /// settled (absent, `State.Paused == false`, or stopped); cleanup commits
+    /// `cleanup-intent` before overriding any still-paused entry and clears it
+    /// once container absence is proven.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub wake_pending: BTreeSet<String>,
     /// Most recent observed startup failure; retained after cleanup and replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_failure: Option<startup_failure::Failure>,
@@ -3675,6 +3687,7 @@ fn run_inputs(
         started_from: None,
         extending: BTreeSet::new(),
         sleep_pending: BTreeSet::new(),
+        wake_pending: BTreeSet::new(),
         startup_failure: None,
         normalized_input,
         input_plan_id: None,
@@ -4772,7 +4785,10 @@ fn cleanup_owned_impl(
         ));
     }
     fence()?;
-    if sleep::is_sleep_phase(&receipt.phase) {
+    if sleep::is_sleep_phase(&receipt.phase)
+        || !receipt.sleep_pending.is_empty()
+        || !receipt.wake_pending.is_empty()
+    {
         sleep::thaw_for_cleanup(engine, &mut receipt, root, cross_boot, &fence)?;
         fence()?;
     }
@@ -4806,7 +4822,23 @@ fn cleanup_owned_impl(
         slots
     };
     fence()?;
-    let stopped_containers = shutdown::stop_owned(engine, &mut receipt, root, &fence)?;
+    if !receipt.sleep_pending.is_empty() {
+        sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?;
+        fence()?;
+    }
+    let stopped_containers = match shutdown::stop_owned(engine, &mut receipt, root, &fence) {
+        Ok(stopped) => stopped,
+        Err(err) => {
+            if !receipt.sleep_pending.is_empty()
+                && sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?
+            {
+                fence()?;
+                shutdown::stop_owned(engine, &mut receipt, root, &fence)?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
         if kind == Kind::Volume && !remove_data {
             // A lost append create reply leaves a volume at create-intent.
@@ -4971,6 +5003,12 @@ fn cleanup_owned_impl(
     // containers on a subsequent VM kill.
     storage_barrier(engine)?;
     fence()?;
+    // Every owned container ID has now been removed and independently verified
+    // absent (HTTP 404) and `/storage` has been flushed; any late in-flight
+    // `POST /pause` or `POST /unpause` targeting those immutable IDs is
+    // permanently rejected by the engine.
+    receipt.sleep_pending.clear();
+    receipt.wake_pending.clear();
     receipt.set_phase(if remove_data {
         "removed"
     } else {
@@ -7921,6 +7959,7 @@ mod parallel_wave_review_tests {
                 started_from: None,
                 extending: BTreeSet::new(),
                 sleep_pending: BTreeSet::new(),
+                wake_pending: BTreeSet::new(),
                 startup_failure: None,
                 normalized_input: None,
                 input_plan_id: None,
@@ -8280,6 +8319,7 @@ mod parallel_wave_review_tests {
             started_from: None,
             extending: BTreeSet::new(),
             sleep_pending: BTreeSet::new(),
+            wake_pending: BTreeSet::new(),
             startup_failure: None,
             normalized_input: None,
             input_plan_id: None,

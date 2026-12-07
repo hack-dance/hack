@@ -7,8 +7,10 @@ import { nativeProjectExec } from "../src/backends/native-project-exec.ts";
 import { beginNativeProjectFinalization } from "../src/backends/native-project-finalization.ts";
 import { nativeProjectPs } from "../src/backends/native-project-observe.ts";
 import {
+  loadNativeProjectRun,
   type NativeProjectRun,
   type NativeProjectRunScope,
+  removeNativeProjectRun,
   saveNativeProjectRun,
 } from "../src/backends/native-project-run.ts";
 import {
@@ -17,6 +19,7 @@ import {
   isSleepingReceiptPhase,
   isWakeableReceiptPhase,
   sleepNativeProjectRun,
+  waitForWokenReadiness,
   wakeNativeProjectRun,
 } from "../src/backends/native-project-sleep.ts";
 import { startNativeProject } from "../src/backends/native-project-start.ts";
@@ -1366,4 +1369,396 @@ test("answerNativeAlreadyRunning with wait: true qualifies warming healthchecks 
   } finally {
     process.stdout.write = originalWrite;
   }
+});
+
+test("waitForWokenReadiness fails closed with run_changed when observed run changes", async () => {
+  const replacementRun = "run-replacement-9999";
+  let observeCalls = 0;
+  const result = await waitForWokenReadiness({
+    expectedRun: run.run,
+    initial: {
+      kind: "running",
+      started: [],
+      completed: [],
+      warming: ["db"],
+      readiness: "warming",
+    },
+    timeoutMs: 2000,
+    pollIntervalMs: 5,
+    observe: async () => {
+      observeCalls += 1;
+      return {
+        status: "observed",
+        run: replacementRun,
+        phase: "ready-observed",
+        items: [
+          {
+            service: "db",
+            container: "9".repeat(64),
+            state: "running",
+            health: "healthy",
+            readiness: "healthy",
+            exitCode: null,
+          },
+        ],
+      };
+    },
+  });
+  expect(observeCalls).toBe(1);
+  expect(result).toEqual({ kind: "unconfirmed", reason: "run_changed" });
+});
+
+test("answerNativeAlreadyRunning fails closed when run changes during --wait polling or fallback ps", async () => {
+  const { runtime, scope } = await makeScope();
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  const configFile = join(scope.projectDir, "hack.config.json");
+  await writeFile(
+    composeFile,
+    "services:\n  db:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+  await writeFile(
+    configFile,
+    JSON.stringify({
+      name: "sleep-run-change",
+      dev_host: "sleep-run-change.hack",
+    }),
+    "utf8"
+  );
+  const project: ProjectContext = {
+    projectRoot: scope.projectRoot,
+    projectDirName: ".hack",
+    projectDir: scope.projectDir,
+    composeFile,
+    envFile: join(scope.projectDir, ".env"),
+    configFile,
+  };
+  const savedRun: NativeProjectRun = {
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+  };
+  const replacementRun = "run-replaced-by-up-2";
+
+  // Case 1: --wait poll observes a healthy replacement run -> must fail closed with run_changed.
+  let waitPsCalls = 0;
+  await expect(
+    answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      wait: true,
+      waitTimeoutMs: 2000,
+      waitPollIntervalMs: 5,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => {
+        waitPsCalls += 1;
+        if (waitPsCalls === 1) {
+          return {
+            backend: "native",
+            status: "observed",
+            run: run.run,
+            phase: "sleeping",
+            items: [
+              {
+                service: "db",
+                container: containerId,
+                phase: "started",
+                state: "paused",
+                health: "unhealthy",
+                exitCode: null,
+                readiness: "healthy",
+              },
+            ],
+          };
+        }
+        return {
+          backend: "native",
+          status: "observed",
+          run: replacementRun,
+          phase: "ready-observed",
+          items: [
+            {
+              service: "db",
+              container: "8".repeat(64),
+              phase: "started",
+              state: "running",
+              health: "healthy",
+              exitCode: null,
+              readiness: "healthy",
+            },
+          ],
+        };
+      },
+      wake: async () => ({
+        run: run.run,
+        phase: "ready-observed",
+        containersUnpaused: 1,
+        alreadyAwake: false,
+        elapsedMs: 12,
+        services: [
+          {
+            service: "db",
+            container: containerId,
+            state: "running",
+            health: "unhealthy",
+            readiness: "healthy",
+            exitCode: null,
+          },
+        ],
+      }),
+    })
+  ).rejects.toThrow("run_changed");
+  expect(waitPsCalls).toBe(2);
+
+  // Case 2: wake omits services and fallback observePs returns a healthy replacement run -> must fail closed.
+  let fallbackPsCalls = 0;
+  await expect(
+    answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      wait: false,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => {
+        fallbackPsCalls += 1;
+        if (fallbackPsCalls === 1) {
+          return {
+            backend: "native",
+            status: "observed",
+            run: run.run,
+            phase: "sleeping",
+            items: [
+              {
+                service: "db",
+                container: containerId,
+                phase: "started",
+                state: "paused",
+                health: "healthy",
+                exitCode: null,
+                readiness: "healthy",
+              },
+            ],
+          };
+        }
+        return {
+          backend: "native",
+          status: "observed",
+          run: replacementRun,
+          phase: "ready-observed",
+          items: [
+            {
+              service: "db",
+              container: "7".repeat(64),
+              phase: "started",
+              state: "running",
+              health: "healthy",
+              exitCode: null,
+              readiness: "healthy",
+            },
+          ],
+        };
+      },
+      wake: async () => ({
+        run: run.run,
+        phase: "ready-observed",
+        containersUnpaused: 1,
+        alreadyAwake: false,
+        elapsedMs: 12,
+      }),
+    })
+  ).rejects.toThrow("run_changed");
+  expect(fallbackPsCalls).toBe(2);
+});
+
+test("startNativeProject foreground wake fails closed when saved run changes during --wait or fallback ps", async () => {
+  const initialRun: NativeProjectRun = {
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+    aws: null,
+  };
+  const { runtime, scope } = await makeScope(initialRun);
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  await writeFile(
+    composeFile,
+    "services:\n  db:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+  const replacementRun: NativeProjectRun = {
+    ...initialRun,
+    run: "9".repeat(32),
+  };
+  const generation = "f".repeat(64);
+  const replacementContainer = "6".repeat(64);
+
+  const makeReplacementSnapshot = () => ({
+    receipt: {
+      ...replacementRun,
+      plan_id: replacementRun.planId,
+      phase: "ready-observed",
+      resources: {
+        "container:db": {
+          kind: "container",
+          key: "db",
+          id: replacementContainer,
+          phase: "started",
+          readiness: "healthy",
+        },
+      },
+    },
+    journal_incomplete: false,
+    observations: {
+      "container:db": {
+        state: "running",
+        health: "healthy",
+      },
+    },
+  });
+
+  const replaceSavedRun = async (next: NativeProjectRun) => {
+    const current = await loadNativeProjectRun(scope);
+    if (current) {
+      await removeNativeProjectRun({ ...scope, expected: current });
+    }
+    await saveNativeProjectRun({ ...scope, run: next });
+    const finalization = await beginNativeProjectFinalization({
+      scope,
+      run: next,
+    });
+    await finalization.complete();
+  };
+
+  // Case 1: wake returns warming db; before the first --wait poll, the project's
+  // saved run mapping switches to a healthy replacement run -> must reject with run_changed.
+  const progressPhases1: string[] = [];
+  let wakeReplacedMapping = false;
+  const invokeWaitChange = (async (opts: {
+    readonly args: readonly string[];
+  }) => {
+    if (opts.args[1] === "retained-preflight") {
+      throw new NativeRuntimeRequestError({
+        message: "owner running",
+        nativeCode: "graph_foreground_owner_running",
+      });
+    }
+    if (opts.args[1] === "inspect" || opts.args[1] === "status") {
+      if (wakeReplacedMapping) {
+        return makeReplacementSnapshot();
+      }
+      return makeSnapshot("sleeping", "paused");
+    }
+    if (opts.args[1] === "owner-status") {
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        phase: "sleeping",
+        generation,
+        foreground_alive: true,
+        runtime_verified: true,
+      };
+    }
+    if (opts.args[1] === "wake") {
+      wakeReplacedMapping = true;
+      await replaceSavedRun(replacementRun);
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 1,
+        already_awake: false,
+        elapsed_ms: 8,
+        services: [
+          {
+            service: "db",
+            container: containerId,
+            state: "running",
+            health: "unhealthy",
+            readiness: "healthy",
+            exit_code: null,
+          },
+        ],
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expect(
+    startNativeProject({
+      runtime,
+      scope,
+      composeFile,
+      sharedSource: true,
+      watchPool: false,
+      waitForReady: true,
+      before: async () => ({ cleanup: async () => {} }),
+      onProgress: (event) => {
+        progressPhases1.push(event.phase);
+      },
+      dependencies: { invoke: invokeWaitChange },
+    })
+  ).rejects.toThrow("run_changed");
+  expect(progressPhases1).toEqual([]);
+
+  // Reset saved mapping to the original sleeping run for Case 2.
+  await replaceSavedRun(initialRun);
+
+  // Case 2: wake omits services and fallback observeWoken reads a replacement run -> must reject with run_changed.
+  let fallbackReplaced = false;
+  const invokeFallbackChange = (async (opts: {
+    readonly args: readonly string[];
+  }) => {
+    if (opts.args[1] === "retained-preflight") {
+      throw new NativeRuntimeRequestError({
+        message: "owner running",
+        nativeCode: "graph_foreground_owner_running",
+      });
+    }
+    if (opts.args[1] === "inspect" || opts.args[1] === "status") {
+      if (fallbackReplaced) {
+        return makeReplacementSnapshot();
+      }
+      return makeSnapshot("sleeping", "paused");
+    }
+    if (opts.args[1] === "owner-status") {
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        phase: "sleeping",
+        generation,
+        foreground_alive: true,
+        runtime_verified: true,
+      };
+    }
+    if (opts.args[1] === "wake") {
+      fallbackReplaced = true;
+      await replaceSavedRun(replacementRun);
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 1,
+        already_awake: false,
+        elapsed_ms: 8,
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expect(
+    startNativeProject({
+      runtime,
+      scope,
+      composeFile,
+      sharedSource: true,
+      watchPool: false,
+      waitForReady: false,
+      before: async () => ({ cleanup: async () => {} }),
+      dependencies: { invoke: invokeFallbackChange },
+    })
+  ).rejects.toThrow("run_changed");
 });

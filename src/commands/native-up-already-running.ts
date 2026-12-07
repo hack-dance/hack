@@ -604,6 +604,13 @@ export async function answerNativeAlreadyRunning(opts: {
       projectRoot: observed.project.projectRoot,
       run: observed.saved.run,
     });
+    if (woken.run !== observed.saved.run) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (run_changed).",
+      });
+    }
     const afterWake: NativeProjectPsResult =
       woken.services && woken.services.length > 0
         ? {
@@ -628,6 +635,13 @@ export async function answerNativeAlreadyRunning(opts: {
             scope: observed.scope,
             includeReadiness: true,
           });
+    if (afterWake.status === "observed" && afterWake.run !== woken.run) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (run_changed).",
+      });
+    }
     let postState = classifyPostWake(afterWake);
     if (postState.kind === "partial") {
       if (postState.resumable) {
@@ -640,6 +654,7 @@ export async function answerNativeAlreadyRunning(opts: {
     }
     if (opts.wait === true && postState.readiness === "warming") {
       const waited = await waitForWokenReadiness({
+        expectedRun: woken.run,
         initial: postState,
         observe: () =>
           observePs({

@@ -964,9 +964,12 @@ In code, opt-in Compose sleep phases (`sleep-intent`, `sleeping`, `wake-intent`)
 likewise treated as live runs by plain `runtime down` refusal (`Stop`) and by cross-boot
 dead-owner recovery (`RecoverStopped`): same-boot `graph wake` refuses ended boots so
 ended-boot sleeping receipts route through recovery, and cross-boot cleanup clears
-prior-boot `sleep_pending` markers before thawing/removing containers (because the prior
-boot's Docker engine cannot deliver late pause requests after reboot). Those sleep
-phases are outside the 210-state model and covered by `provider::graph::sleep::tests`.
+prior-boot `sleep_pending`/`wake_pending` markers (admitted as monotonic cleanup progress
+by `cleanup_enrollment::matches_cleanup_progress` so interrupted cross-boot recovery can
+retry cleanly) before thawing/removing containers (because the prior boot's Docker engine
+cannot deliver late pause/unpause requests after reboot). Those sleep phases are outside
+the 210-state model and covered by `provider::graph::sleep::tests`,
+`provider::graph::cleanup_enrollment::tests`, and `provider::graph::dead_owner_cleanup::tests`.
 
 What this part of the model does and does not prove:
 
@@ -2286,12 +2289,14 @@ Atomic journal steps, identity and exit observations are assumptions here; real
 process tests, legacy journal and opt-in published-port VM fixtures, source
 compilation and Apple Silicon VM qualification remain separate evidence.
 For opt-in sleeping Compose runs (`sleep-intent`, `sleeping`, `wake-intent`, or
-unsettled `sleep_pending`), `HostRelayRuntime::cleanup` runs `sleep::thaw_for_cleanup`
-under the held provider lease before `StopPublisher` (`stop_relay_listener`) and
-`CleanupGuest` (`cleanup-intent`/container removal), while `private_child.rs` refuses
-`docker exec` stop against a paused container; those sleep transitions are outside this
-168-state model and covered by `startup::runtime::sleep_cleanup_tests`,
-`private_child::tests`, and `sleep::tests`. This
+unsettled `sleep_pending`/`wake_pending`), `HostRelayRuntime::cleanup` runs
+`sleep::thaw_for_cleanup` under the held provider lease before `StopPublisher`
+(`stop_relay_listener`) and `CleanupGuest` (`cleanup-intent`/container removal),
+committing `cleanup-intent` and settling crash-ambiguous `sleep_pending`/`wake_pending`
+once containers are confirmed removed, while `private_child.rs` refuses `docker exec`
+stop against a paused container; those sleep transitions are outside this 168-state
+model and covered by `startup::runtime::sleep_cleanup_tests`, `private_child::tests`,
+`cleanup_enrollment::tests`, `dead_owner_cleanup::tests`, and `sleep::tests`. This
 model abstracts the audited predecessor-boot proof and does not cover provider-loss
 detection, concrete boot identity, host frontend hooks or filesystem power-loss
 durability.

@@ -161,6 +161,7 @@ fn container_attachment_records_ownership_before_create_and_omits_values_from_me
             started_from: None,
             extending: BTreeSet::new(),
             sleep_pending: BTreeSet::new(),
+            wake_pending: BTreeSet::new(),
             normalized_input: None,
             input_plan_id: None,
             relay_startup: None,

@@ -3802,6 +3802,13 @@ async function startNativeProjectAttempt(
       invoke: deps.invoke,
       signal: opts.signal,
     });
+    if (woken.run !== wakeSleeping.run.run) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (run_changed).",
+      });
+    }
     const observeWoken = () =>
       nativeProjectPs({
         runtime: opts.runtime,
@@ -3814,6 +3821,13 @@ async function startNativeProjectAttempt(
     let initialPhase: string | null = woken.phase;
     if (!initialItems || initialItems.length === 0) {
       const observed = await observeWoken();
+      if (observed.status === "observed" && observed.run !== woken.run) {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message:
+            "Native project woke from sleep, but live service states could not be confirmed (run_changed). Inspect with hack ps.",
+        });
+      }
       if (
         observed.status !== "observed" ||
         !(
@@ -3841,6 +3855,7 @@ async function startNativeProjectAttempt(
     }
     if (opts.waitForReady === true && postState.readiness === "warming") {
       const waited = await waitForWokenReadiness({
+        expectedRun: woken.run,
         initial: postState,
         observe: observeWoken,
         signal: opts.signal,

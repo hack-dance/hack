@@ -377,9 +377,11 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
  * owner confirmation is lost, or the deadline expires.
  */
 export async function waitForWokenReadiness(opts: {
+  readonly expectedRun: string;
   readonly initial: Extract<WokenServicesState, { readonly kind: "running" }>;
   readonly observe: () => Promise<{
     readonly status: string;
+    readonly run: string | null;
     readonly phase: string | null;
     readonly items: readonly NativeProjectWakeService[];
   }>;
@@ -406,10 +408,16 @@ export async function waitForWokenReadiness(opts: {
     }
     const polled = await opts.observe();
     if (polled.status === "runtime_busy") {
+      if (polled.run !== null && polled.run !== opts.expectedRun) {
+        return { kind: "unconfirmed", reason: "run_changed" };
+      }
       continue;
     }
     if (polled.status !== "observed") {
       return { kind: "unconfirmed", reason: polled.status };
+    }
+    if (polled.run !== opts.expectedRun) {
+      return { kind: "unconfirmed", reason: "run_changed" };
     }
     if (
       !(

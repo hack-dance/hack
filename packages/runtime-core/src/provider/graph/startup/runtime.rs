@@ -885,10 +885,11 @@ impl HostRelayRuntime {
         // Thaw paused containers under this same held lease BEFORE any
         // `stop_relay_listener` (`docker exec`) or guest cleanup effect.
         // Keep `before` untouched for `rebind::archive_after_cleanup`.
+        let mut thawed = before.clone();
         if crate::provider::graph::sleep::is_sleep_phase(&before.phase)
             || !before.sleep_pending.is_empty()
+            || !before.wake_pending.is_empty()
         {
-            let mut thawed = before.clone();
             crate::provider::graph::sleep::thaw_for_cleanup(
                 &engine,
                 &mut thawed,
@@ -923,9 +924,24 @@ impl HostRelayRuntime {
         let boot = engine.guest().boot_id().to_owned();
         for name in self.children.keys().cloned().collect::<Vec<_>>() {
             let child = self.children.get_mut(&name).ok_or_else(refused)?;
-            engine
+            if let Err(err) = engine
                 .guest()
-                .stop_relay_listener(child, Duration::from_secs(10))?;
+                .stop_relay_listener(child, Duration::from_secs(10))
+            {
+                if !thawed.sleep_pending.is_empty()
+                    && crate::provider::graph::sleep::thaw_paused_for_cleanup_retry(
+                        &engine,
+                        &thawed,
+                        &|| self.managed.verify_alive(),
+                    )?
+                {
+                    engine
+                        .guest()
+                        .stop_relay_listener(child, Duration::from_secs(10))?;
+                } else {
+                    return Err(err);
+                }
+            }
             self.children.remove(&name);
         }
         let receipt = host_relay::cleanup_with_relay_captured_with_engine(
@@ -2506,6 +2522,7 @@ mod sleep_cleanup_tests {
             started_from: None,
             extending: BTreeSet::new(),
             sleep_pending: BTreeSet::new(),
+            wake_pending: BTreeSet::new(),
             startup_failure: None,
             normalized_input: None,
             input_plan_id: None,
@@ -2603,9 +2620,10 @@ mod sleep_cleanup_tests {
                     "stop_relay_listener must NEVER execute while container is still paused"
                 );
                 let on_disk: Receipt = state::read(&receipt_path).unwrap();
-                assert_eq!(
-                    on_disk.phase, "wake-intent",
-                    "wake-intent must already be durable before stop_relay_listener"
+                assert!(
+                    matches!(on_disk.phase.as_str(), "wake-intent" | "cleanup-intent"),
+                    "wake-intent or cleanup-intent must already be durable before stop_relay_listener (saw {})",
+                    on_disk.phase
                 );
                 events.lock().unwrap().push("stop_relay_listener".into());
                 let response = json!({

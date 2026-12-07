@@ -599,6 +599,7 @@ mod tests {
             started_from: None,
             extending: BTreeSet::new(),
             sleep_pending: BTreeSet::new(),
+            wake_pending: BTreeSet::new(),
             startup_failure: None,
             normalized_input: Some(identity.clone()),
             input_plan_id: None,

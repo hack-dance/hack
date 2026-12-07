@@ -254,6 +254,32 @@ impl Transport {
             .map_err(|_| failure("Malformed engine response; source values omitted."))
     }
 
+    fn request_settled(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> SettledTransportResult {
+        match self.request_bytes_until_classified(method, path, body, None) {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    return SettledTransportResult::Ok;
+                }
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(_) => SettledTransportResult::Ok,
+                    Err(_) => SettledTransportResult::Uncertain(failure(
+                        "Malformed engine response; source values omitted.",
+                    )),
+                }
+            }
+            Err((error, true)) => SettledTransportResult::PreSendRefused(error),
+            Err((error, false)) if matches!(error.code, "engine_rejected" | "engine_not_found") => {
+                SettledTransportResult::HttpRejected(error)
+            }
+            Err((error, false)) => SettledTransportResult::Uncertain(error),
+        }
+    }
+
     fn request_bytes(
         &self,
         method: Method,
@@ -270,23 +296,34 @@ impl Transport {
         body: Option<&Value>,
         deadline: Option<Instant>,
     ) -> Result<Vec<u8>, CandidateError> {
+        self.request_bytes_until_classified(method, path, body, deadline)
+            .map_err(|(error, _)| error)
+    }
+
+    fn request_bytes_until_classified(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, (CandidateError, bool)> {
         if !path.starts_with('/')
             || path.starts_with("//")
             || path.contains('#')
             || path.bytes().any(|b| b.is_ascii_control())
         {
-            return Err(failure("Invalid private engine request path."));
+            return Err((failure("Invalid private engine request path."), true));
         }
-        require_owned_network(&method, path, body)?;
+        require_owned_network(&method, path, body).map_err(|error| (error, true))?;
         let requires_admission = ![Method::GET, Method::HEAD, Method::DELETE].contains(&method);
         let mut request = self
             .client
             .request(method, format!("http://hack-local{path}"));
         if let Some(body) = body {
-            let encoded =
-                serde_json::to_vec(body).map_err(|_| failure("Cannot encode engine request."))?;
+            let encoded = serde_json::to_vec(body)
+                .map_err(|_| (failure("Cannot encode engine request."), true))?;
             if encoded.len() as u64 > MAX_BODY {
-                return Err(failure("Engine request exceeds 4 MiB."));
+                return Err((failure("Engine request exceeds 4 MiB."), true));
             }
             request = request
                 .header("Content-Type", "application/json")
@@ -296,7 +333,7 @@ impl Transport {
         // before dispatch. A connection wait cannot extend the original budget.
         // Cleanup observations and deletion remain possible after expiry; owned
         // stop has its separate cleanup-only batch transport and deadline.
-        request = request.timeout(request_timeout(
+        let timeout = request_timeout(
             self.timeout,
             requires_admission
                 .then_some(self.admission_deadline)
@@ -305,13 +342,26 @@ impl Transport {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             },
-        )?);
+        )
+        .map_err(|error| (error, true))?;
+        request = request.timeout(timeout);
         let response = match request.send() {
             Ok(response) => response,
-            Err(_) => {
+            Err(err) => {
                 evict_engine_cache(self.cache_key.as_ref());
-                return Err(failure(
-                    "Engine request failed or timed out; its effect may be uncertain. No request was replayed.",
+                if err.is_connect() {
+                    return Err((
+                        failure(
+                            "Engine connection failed before request dispatch; no request was sent.",
+                        ),
+                        true,
+                    ));
+                }
+                return Err((
+                    failure(
+                        "Engine request failed or timed out; its effect may be uncertain. No request was replayed.",
+                    ),
+                    false,
                 ));
             }
         };
@@ -321,8 +371,18 @@ impl Transport {
         {
             evict_engine_cache(self.cache_key.as_ref());
         }
-        bytes
+        bytes.map_err(|error| (error, false))
     }
+}
+
+enum SettledTransportResult {
+    Ok,
+    /// Proven not sent over the socket (pre-send validation/budget or `is_connect()`).
+    PreSendRefused(CandidateError),
+    /// Engine returned an HTTP 4xx/5xx reply, proving the handler finished.
+    HttpRejected(CandidateError),
+    /// Request may have reached the engine (post-connect timeout, EOF, read/write error).
+    Uncertain(CandidateError),
 }
 
 /// Every container Hack creates names its network explicitly: an owned network, `none`

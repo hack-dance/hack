@@ -839,6 +839,7 @@ function routeSource(
     nativeAuthoredRoute({
       plan: inputs.result.plan,
       resolution: inputs.result.routing_resolution,
+      instance: options.scope.branch,
     }) === undefined
   ) {
     return {};
@@ -1180,6 +1181,7 @@ function observedReady(
   const route = nativeAuthoredRoute({
     plan: result.plan,
     resolution: result.routing_resolution,
+    instance: opts.scope.branch,
   });
   const openHostname =
     route === undefined ? undefined : nativeAuthoredOpenHostname(route, "auto");
@@ -2291,6 +2293,7 @@ export async function serveNativeAuthoredProject(
             {
               https: opts.https !== undefined,
               hostProcesses: persistent,
+              instance: opts.scope.branch,
             }
           );
           // HACK-3007, HACK-3008: neither the VM's start nor an image pull

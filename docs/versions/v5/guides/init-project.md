@@ -104,10 +104,12 @@ HTTP route on the project hostname starts on the native engine and answers at
 `https://<project>.<domain>` through native HTTPS; `hack up` reports it ready once
 that address answers, and `hack down` stops it answering. With `oauth.enabled`
 the route also answers at the OAuth alias host the configuration derives (for
-example `https://<project>.hack.gy`), and `hack up` waits for both hosts. Native
-HTTPS must be configured, and the project must have no host processes, host
-bindings, authored alias (`routes.aliases`, `routes.oauth_alias`), `open`
-preference or branch instance. Lifecycle hooks work with a route:
+example `https://<project>.hack.gy`), and `hack up` waits for both hosts.
+`hack up --branch <name>` starts a branch instance beside it on its own hosts,
+`https://<name>.<project>.<domain>`. Native HTTPS must be configured, and the
+project must have no host processes, host bindings, authored alias
+(`routes.aliases`, `routes.oauth_alias`) or `open` preference; in a linked
+worktree, name the branch instance with `--branch`. Lifecycle hooks work with a route:
 `up.before` runs before anything is published, `up.after` runs once the address
 answers, and the down hooks run as in any other stop. A project that sets `open`,
 has routes of any other shape, or has a route on a machine where native HTTPS is

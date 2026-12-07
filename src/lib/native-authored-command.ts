@@ -1642,6 +1642,7 @@ async function authoredOpenHostname(
   const route = nativeAuthoredRoute({
     plan: result.plan,
     resolution: result.routing_resolution,
+    instance: input.scope.branch,
   });
   return route === undefined
     ? undefined

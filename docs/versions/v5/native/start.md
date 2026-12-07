@@ -264,10 +264,22 @@ one HTTP route on the project hostname, to a plain-HTTP port of one of its
 services, and with `oauth.enabled` also on the OAuth alias host the
 configuration derives (for example `https://<project>.hack.gy` beside
 `https://<project>.hack.local`). Both hosts share one bridge slot and one
-HTTPS lease, and `hack down` retires both. Not
-served on the native engine yet: more than one route, another hostname, an
+HTTPS lease, and `hack down` retires both.
+
+A branch instance (`hack up --branch <name>`) of that project starts on the
+native engine too, on its own hosts: the configuration qualifies the project
+host and the OAuth alias with the branch, so `--branch feature-one` answers at
+`https://feature-one.<project>.<domain>` (and
+`https://feature-one.<project>.hack.gy` with `oauth.enabled`). A pinned
+`routes.origin` stays pinned. The branch instance runs beside the base instance
+with its own run, bridge slot and HTTPS lease; `hack down --branch <name>` stops
+only that instance, and `hack open --branch <name>` gives its address. A linked
+worktree whose branch instance comes from the worktree itself, without
+`--branch`, is not served with a route yet.
+
+Not served on the native engine yet: more than one route, another hostname, an
 HTTPS service port, an authored alias (`routes.aliases`, `routes.oauth_alias`),
-an `open` preference and a branch instance (`hack up --branch`). `hack config
+an `open` preference and a linked worktree's own branch instance. `hack config
 validate` names each of these under `native_start`, with one reason per cause.
 
 A native-format project can have lifecycle hooks and its one route together.

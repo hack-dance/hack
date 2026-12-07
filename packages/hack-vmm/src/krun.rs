@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{CStr, CString},
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     ptr::{self, NonNull},
     sync::Mutex,
@@ -444,11 +445,16 @@ pub trait KrunApi: Send + Sync {
 
     /// Attach a default serial console backed by host file descriptors
     /// (`krun_add_serial_console_default`).
+    ///
+    /// Implementations duplicate any supplied [`BorrowedFd`] into an owned
+    /// descriptor retained for the lifetime of `ctx_id` (until `krun_free_ctx`
+    /// or drop) so callers may safely close their original descriptors. Passing
+    /// `None` forwards `-1` to `libkrun`.
     fn add_serial_console_default(
         &self,
         _ctx_id: u32,
-        _input_fd: i32,
-        _output_fd: i32,
+        _input_fd: Option<BorrowedFd<'_>>,
+        _output_fd: Option<BorrowedFd<'_>>,
     ) -> Result<(), VmmError> {
         Err(VmmError::UnsupportedSymbol {
             symbol: "krun_add_serial_console_default",
@@ -457,12 +463,17 @@ pub trait KrunApi: Send + Sync {
 
     /// Attach a default virtio-console backed by host file descriptors
     /// (`krun_add_virtio_console_default`).
+    ///
+    /// Implementations duplicate any supplied [`BorrowedFd`] into an owned
+    /// descriptor retained for the lifetime of `ctx_id` (until `krun_free_ctx`
+    /// or drop) so callers may safely close their original descriptors. Passing
+    /// `None` forwards `-1` to `libkrun`.
     fn add_virtio_console_default(
         &self,
         _ctx_id: u32,
-        _input_fd: i32,
-        _output_fd: i32,
-        _err_fd: i32,
+        _input_fd: Option<BorrowedFd<'_>>,
+        _output_fd: Option<BorrowedFd<'_>>,
+        _err_fd: Option<BorrowedFd<'_>>,
     ) -> Result<(), VmmError> {
         Err(VmmError::UnsupportedSymbol {
             symbol: "krun_add_virtio_console_default",
@@ -479,6 +490,19 @@ pub trait KrunApi: Send + Sync {
 /// Convert a Rust string slice into a NUL-free [`CString`] with contextual error.
 pub(crate) fn to_c_string(field: &'static str, value: &str) -> Result<CString, VmmError> {
     CString::new(value).map_err(|_| VmmError::InteriorNul { field })
+}
+
+fn dup_optional_fd(
+    context: &'static str,
+    fd: Option<BorrowedFd<'_>>,
+) -> Result<Option<OwnedFd>, VmmError> {
+    let Some(borrowed) = fd else {
+        return Ok(None);
+    };
+    borrowed
+        .try_clone_to_owned()
+        .map(Some)
+        .map_err(|source| VmmError::Io { context, source })
 }
 
 /// Owned array of NUL-terminated strings paired with a `NULL`-terminated pointer table.
@@ -754,6 +778,9 @@ pub struct DlopenKrunApi {
     f_add_serial_console_default: Option<KrunAddSerialConsoleDefaultFn>,
     f_add_virtio_console_default: Option<KrunAddVirtioConsoleDefaultFn>,
     f_get_last_error: Option<KrunGetLastErrorFn>,
+    /// Duplicated console descriptors owned for the lifetime of each live
+    /// `ctx_id` until `krun_free_ctx` (or drop of `DlopenKrunApi`).
+    retained_console_fds: Mutex<BTreeMap<u32, Vec<OwnedFd>>>,
 }
 
 impl DlopenKrunApi {
@@ -876,6 +903,7 @@ impl DlopenKrunApi {
             f_add_serial_console_default,
             f_add_virtio_console_default,
             f_get_last_error,
+            retained_console_fds: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -930,7 +958,15 @@ impl KrunApi for DlopenKrunApi {
         // SAFETY: `f_free_ctx` is a valid `krun_free_ctx` pointer; `libkrun`
         // validates `ctx_id` internally and returns `-errno` if invalid.
         let rc = unsafe { (self.f_free_ctx)(ctx_id) };
-        check_krun_rc("krun_free_ctx", rc)
+        let res = check_krun_rc("krun_free_ctx", rc);
+        if res.is_ok() {
+            let mut retained = self
+                .retained_console_fds
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            retained.remove(&ctx_id);
+        }
+        res
     }
 
     fn krun_set_vm_config(&self, ctx_id: u32, num_vcpus: u8, ram_mib: u32) -> Result<(), VmmError> {
@@ -1302,36 +1338,75 @@ impl KrunApi for DlopenKrunApi {
     fn add_serial_console_default(
         &self,
         ctx_id: u32,
-        input_fd: i32,
-        output_fd: i32,
+        input_fd: Option<BorrowedFd<'_>>,
+        output_fd: Option<BorrowedFd<'_>>,
     ) -> Result<(), VmmError> {
         let f = self
             .f_add_serial_console_default
             .ok_or(VmmError::UnsupportedSymbol {
                 symbol: "krun_add_serial_console_default",
             })?;
+        let owned_in = dup_optional_fd("duplicating serial console input fd", input_fd)?;
+        let owned_out = dup_optional_fd("duplicating serial console output fd", output_fd)?;
+        let raw_in = owned_in.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let raw_out = owned_out.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         // SAFETY: `f` matches `int32_t krun_add_serial_console_default(uint32_t, int, int)`.
-        // Caller is responsible for passing valid open file descriptors (or -1).
-        let rc = unsafe { f(ctx_id, input_fd, output_fd) };
-        check_krun_rc("krun_add_serial_console_default", rc)
+        // Non-negative descriptors are freshly duplicated `OwnedFd`s whose ownership
+        // is retained in `self.retained_console_fds[ctx_id]` until `krun_free_ctx`.
+        let rc = unsafe { f(ctx_id, raw_in, raw_out) };
+        check_krun_rc("krun_add_serial_console_default", rc)?;
+        let mut retained = self
+            .retained_console_fds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = retained.entry(ctx_id).or_default();
+        if let Some(fd) = owned_in {
+            entry.push(fd);
+        }
+        if let Some(fd) = owned_out {
+            entry.push(fd);
+        }
+        Ok(())
     }
 
     fn add_virtio_console_default(
         &self,
         ctx_id: u32,
-        input_fd: i32,
-        output_fd: i32,
-        err_fd: i32,
+        input_fd: Option<BorrowedFd<'_>>,
+        output_fd: Option<BorrowedFd<'_>>,
+        err_fd: Option<BorrowedFd<'_>>,
     ) -> Result<(), VmmError> {
         let f = self
             .f_add_virtio_console_default
             .ok_or(VmmError::UnsupportedSymbol {
                 symbol: "krun_add_virtio_console_default",
             })?;
+        let owned_in = dup_optional_fd("duplicating virtio console input fd", input_fd)?;
+        let owned_out = dup_optional_fd("duplicating virtio console output fd", output_fd)?;
+        let owned_err = dup_optional_fd("duplicating virtio console error fd", err_fd)?;
+        let raw_in = owned_in.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let raw_out = owned_out.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let raw_err = owned_err.as_ref().map_or(-1, AsRawFd::as_raw_fd);
         // SAFETY: `f` matches `int32_t krun_add_virtio_console_default(uint32_t, int, int, int)`.
-        // Caller is responsible for passing valid open file descriptors (or -1).
-        let rc = unsafe { f(ctx_id, input_fd, output_fd, err_fd) };
-        check_krun_rc("krun_add_virtio_console_default", rc)
+        // Non-negative descriptors are freshly duplicated `OwnedFd`s whose ownership
+        // is retained in `self.retained_console_fds[ctx_id]` until `krun_free_ctx`.
+        let rc = unsafe { f(ctx_id, raw_in, raw_out, raw_err) };
+        check_krun_rc("krun_add_virtio_console_default", rc)?;
+        let mut retained = self
+            .retained_console_fds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = retained.entry(ctx_id).or_default();
+        if let Some(fd) = owned_in {
+            entry.push(fd);
+        }
+        if let Some(fd) = owned_out {
+            entry.push(fd);
+        }
+        if let Some(fd) = owned_err {
+            entry.push(fd);
+        }
+        Ok(())
     }
 
     fn supports_add_vsock(&self) -> bool {
@@ -1482,14 +1557,14 @@ pub enum KrunCallRecord {
     },
     AddSerialConsoleDefault {
         ctx_id: u32,
-        input_fd: i32,
-        output_fd: i32,
+        input_fd: Option<i32>,
+        output_fd: Option<i32>,
     },
     AddVirtioConsoleDefault {
         ctx_id: u32,
-        input_fd: i32,
-        output_fd: i32,
-        err_fd: i32,
+        input_fd: Option<i32>,
+        output_fd: Option<i32>,
+        err_fd: Option<i32>,
     },
 }
 
@@ -1502,6 +1577,7 @@ struct MockState {
     unsupported_symbols: BTreeSet<&'static str>,
     configured_ram_mib: BTreeMap<u32, u32>,
     guest_ram_mib: BTreeMap<u32, u64>,
+    retained_console_fds: BTreeMap<u32, Vec<OwnedFd>>,
     last_error: Option<String>,
 }
 
@@ -1603,6 +1679,16 @@ impl MockKrunApi {
         state.live_contexts.iter().copied().collect()
     }
 
+    /// Return the number of duplicated console descriptors currently retained
+    /// for `ctx_id`.
+    pub fn retained_console_fd_count(&self, ctx_id: u32) -> usize {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.retained_console_fds.get(&ctx_id).map_or(0, Vec::len)
+    }
+
     fn is_symbol_supported(&self, symbol: &'static str) -> bool {
         let state = self
             .state
@@ -1664,6 +1750,7 @@ impl KrunApi for MockKrunApi {
         state.live_contexts.remove(&ctx_id);
         state.configured_ram_mib.remove(&ctx_id);
         state.guest_ram_mib.remove(&ctx_id);
+        state.retained_console_fds.remove(&ctx_id);
         state.calls.push(KrunCallRecord::FreeCtx { ctx_id });
         Ok(())
     }
@@ -2107,8 +2194,8 @@ impl KrunApi for MockKrunApi {
     fn add_serial_console_default(
         &self,
         ctx_id: u32,
-        input_fd: i32,
-        output_fd: i32,
+        input_fd: Option<BorrowedFd<'_>>,
+        output_fd: Option<BorrowedFd<'_>>,
     ) -> Result<(), VmmError> {
         let mut state = self
             .state
@@ -2117,10 +2204,21 @@ impl KrunApi for MockKrunApi {
         Self::check_supported(&state, "krun_add_serial_console_default")?;
         Self::check_injected(&state, "krun_add_serial_console_default")?;
         Self::require_live_ctx(&state, "krun_add_serial_console_default", ctx_id)?;
+        let owned_in = dup_optional_fd("duplicating serial console input fd", input_fd)?;
+        let owned_out = dup_optional_fd("duplicating serial console output fd", output_fd)?;
+        let raw_in = owned_in.as_ref().map(AsRawFd::as_raw_fd);
+        let raw_out = owned_out.as_ref().map(AsRawFd::as_raw_fd);
+        let entry = state.retained_console_fds.entry(ctx_id).or_default();
+        if let Some(fd) = owned_in {
+            entry.push(fd);
+        }
+        if let Some(fd) = owned_out {
+            entry.push(fd);
+        }
         state.calls.push(KrunCallRecord::AddSerialConsoleDefault {
             ctx_id,
-            input_fd,
-            output_fd,
+            input_fd: raw_in,
+            output_fd: raw_out,
         });
         Ok(())
     }
@@ -2128,9 +2226,9 @@ impl KrunApi for MockKrunApi {
     fn add_virtio_console_default(
         &self,
         ctx_id: u32,
-        input_fd: i32,
-        output_fd: i32,
-        err_fd: i32,
+        input_fd: Option<BorrowedFd<'_>>,
+        output_fd: Option<BorrowedFd<'_>>,
+        err_fd: Option<BorrowedFd<'_>>,
     ) -> Result<(), VmmError> {
         let mut state = self
             .state
@@ -2139,11 +2237,27 @@ impl KrunApi for MockKrunApi {
         Self::check_supported(&state, "krun_add_virtio_console_default")?;
         Self::check_injected(&state, "krun_add_virtio_console_default")?;
         Self::require_live_ctx(&state, "krun_add_virtio_console_default", ctx_id)?;
+        let owned_in = dup_optional_fd("duplicating virtio console input fd", input_fd)?;
+        let owned_out = dup_optional_fd("duplicating virtio console output fd", output_fd)?;
+        let owned_err = dup_optional_fd("duplicating virtio console error fd", err_fd)?;
+        let raw_in = owned_in.as_ref().map(AsRawFd::as_raw_fd);
+        let raw_out = owned_out.as_ref().map(AsRawFd::as_raw_fd);
+        let raw_err = owned_err.as_ref().map(AsRawFd::as_raw_fd);
+        let entry = state.retained_console_fds.entry(ctx_id).or_default();
+        if let Some(fd) = owned_in {
+            entry.push(fd);
+        }
+        if let Some(fd) = owned_out {
+            entry.push(fd);
+        }
+        if let Some(fd) = owned_err {
+            entry.push(fd);
+        }
         state.calls.push(KrunCallRecord::AddVirtioConsoleDefault {
             ctx_id,
-            input_fd,
-            output_fd,
-            err_fd,
+            input_fd: raw_in,
+            output_fd: raw_out,
+            err_fd: raw_err,
         });
         Ok(())
     }
@@ -2366,6 +2480,8 @@ mod tests {
 
     #[test]
     fn mock_krun_optional_disk2_init_console_and_last_error() {
+        use std::os::fd::AsFd;
+
         let mock = MockKrunApi::new();
         assert!(mock.supports_set_root());
         assert!(mock.supports_add_disk2());
@@ -2376,14 +2492,25 @@ mod tests {
         assert!(mock.supports_virtio_console_default());
 
         let ctx = mock.krun_create_ctx().unwrap();
+        let devnull_in = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let devnull_out = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let devnull_err = std::fs::File::open("/dev/null").expect("open /dev/null");
         mock.add_disk2(ctx, "erofs0", "/tmp/layer.erofs", DiskFormat::Raw, true)
             .unwrap();
         mock.set_root_disk_remount(ctx, "/dev/vda", Some("erofs"), Some("ro"))
             .unwrap();
         mock.disable_implicit_init(ctx).unwrap();
         mock.set_kernel_console(ctx, "hvc0").unwrap();
-        mock.add_serial_console_default(ctx, 0, 1).unwrap();
-        mock.add_virtio_console_default(ctx, 0, 1, 2).unwrap();
+        mock.add_serial_console_default(ctx, Some(devnull_in.as_fd()), Some(devnull_out.as_fd()))
+            .unwrap();
+        mock.add_virtio_console_default(
+            ctx,
+            Some(devnull_in.as_fd()),
+            Some(devnull_out.as_fd()),
+            Some(devnull_err.as_fd()),
+        )
+        .unwrap();
+        assert_eq!(mock.retained_console_fd_count(ctx), 5);
 
         mock.set_mock_last_error(Some("hvf entitlement missing".to_owned()));
         assert_eq!(
@@ -2422,13 +2549,96 @@ mod tests {
             read_only: true,
         }));
         assert!(calls.contains(&KrunCallRecord::DisableImplicitInit { ctx_id: ctx }));
-        assert!(calls.contains(&KrunCallRecord::AddVirtioConsoleDefault {
-            ctx_id: ctx,
-            input_fd: 0,
-            output_fd: 1,
-            err_fd: 2,
-        }));
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            KrunCallRecord::AddVirtioConsoleDefault {
+                ctx_id: c_id,
+                input_fd: Some(_),
+                output_fd: Some(_),
+                err_fd: Some(_),
+            } if *c_id == ctx
+        )));
 
         mock.krun_free_ctx(ctx).unwrap();
+        assert_eq!(mock.retained_console_fd_count(ctx), 0);
+    }
+
+    #[test]
+    fn console_registration_retains_duplicated_fds_until_context_freed() {
+        use std::os::fd::AsFd;
+
+        let mock = MockKrunApi::new();
+        let ctx = mock.krun_create_ctx().unwrap();
+
+        // Open caller-owned files, register console, then immediately drop caller files.
+        let caller_in_raw: i32;
+        let caller_out_raw: i32;
+        {
+            let in_file = std::fs::File::open("/dev/null").expect("open /dev/null");
+            let out_file = std::fs::File::open("/dev/null").expect("open /dev/null");
+            caller_in_raw = in_file.as_raw_fd();
+            caller_out_raw = out_file.as_raw_fd();
+            mock.add_virtio_console_default(
+                ctx,
+                Some(in_file.as_fd()),
+                Some(out_file.as_fd()),
+                None,
+            )
+            .unwrap();
+        }
+        // Caller files are now dropped and closed; verify retained duplicates stay open.
+        assert_eq!(mock.retained_console_fd_count(ctx), 2);
+        let (dup_in, dup_out) = mock
+            .calls()
+            .into_iter()
+            .find_map(|c| match c {
+                KrunCallRecord::AddVirtioConsoleDefault {
+                    ctx_id,
+                    input_fd: Some(in_fd),
+                    output_fd: Some(out_fd),
+                    err_fd: None,
+                } if ctx_id == ctx => Some((in_fd, out_fd)),
+                _ => None,
+            })
+            .expect("recorded virtio console registration");
+        assert_ne!(dup_in, caller_in_raw);
+        assert_ne!(dup_out, caller_out_raw);
+
+        // SAFETY: `fcntl(F_GETFD)` queries descriptor validity without mutating state.
+        assert!(
+            unsafe { libc::fcntl(dup_in, libc::F_GETFD) } >= 0,
+            "retained duplicated input fd must remain open after caller drops File"
+        );
+        // SAFETY: `fcntl(F_GETFD)` queries descriptor validity without mutating state.
+        assert!(
+            unsafe { libc::fcntl(dup_out, libc::F_GETFD) } >= 0,
+            "retained duplicated output fd must remain open after caller drops File"
+        );
+
+        // Failed console registration must not retain any additional fds.
+        mock.inject_error("krun_add_serial_console_default", -libc::EINVAL);
+        let extra = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(
+            mock.add_serial_console_default(ctx, Some(extra.as_fd()), None)
+                .is_err()
+        );
+        assert_eq!(mock.retained_console_fd_count(ctx), 2);
+        mock.clear_error("krun_add_serial_console_default");
+
+        // Freeing the context closes all retained duplicated fds.
+        mock.krun_free_ctx(ctx).unwrap();
+        assert_eq!(mock.retained_console_fd_count(ctx), 0);
+        // SAFETY: `fcntl(F_GETFD)` safely returns -1/EBADF on a closed descriptor.
+        assert_eq!(unsafe { libc::fcntl(dup_in, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        // SAFETY: `fcntl(F_GETFD)` safely returns -1/EBADF on a closed descriptor.
+        assert_eq!(unsafe { libc::fcntl(dup_out, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
     }
 }

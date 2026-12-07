@@ -232,7 +232,7 @@ test(
       defined_services: ["acme-web"],
     });
     expect(listed[0]).not.toHaveProperty("input_diagnostic");
-    expect(["stopped", "unknown"]).toContain(listed[0]?.status);
+    expect(["stopped", "unknown"]).toContain(String(listed[0]?.status));
     expect(listed[0]?.runtime_status).toBe(listed[0]?.status);
   },
   SPAWN_TIMEOUT_MS

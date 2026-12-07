@@ -954,6 +954,14 @@ function listedRunningCount(opts: {
       : observation.services.filter((service) => service.state === "running")
           .length;
   }
+  // An unverified native-format instance has no runtime to count, which is
+  // not the same as no running services.
+  if (
+    opts.project.projectFormat === "native" &&
+    opts.project.runtimeStatus === "unknown"
+  ) {
+    return null;
+  }
   return opts.runtimeOk ? countRunningServices(opts.project.runtime) : null;
 }
 
@@ -1978,6 +1986,7 @@ export const __testOnlyProjectsCommand = {
   collectPruneWorktreeCandidates,
   parseDaemonRuntimeRecoveryMeta,
   applyPrune,
+  listedRunningCount,
 };
 
 /**

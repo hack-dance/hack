@@ -1,11 +1,15 @@
 //! Strict native process and disk identities; no PID-only or argv-substring adoption.
 mod incarnation;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 use super::state::io;
 use crate::CandidateError;
 #[cfg(target_os = "macos")]
 pub(crate) use incarnation::birth;
 pub(crate) use incarnation::incarnation_gone;
 pub(crate) use incarnation::provider_gone;
+#[cfg(target_os = "linux")]
+pub use linux::{executable_running, memory_usage, observe};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,9 +20,28 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
     pub pid: i32,
+    /// macOS wall-clock birth, or Linux monotonic start ticks converted to microseconds.
+    /// Linux values are meaningful only together with `linux_boot_id`, `linux_pid_ns_ino`,
+    /// and (for signaling) `linux_pidfs_ino`.
     pub start_micros: u64,
     pub uid: u32,
     pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_pid_ns_ino: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_pidfs_ino: Option<u64>,
+}
+
+impl ProcessIdentity {
+    /// Whether this record carries any Linux host-identity binding fields.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn has_linux_identity(&self) -> bool {
+        self.linux_boot_id.is_some()
+            || self.linux_pid_ns_ino.is_some()
+            || self.linux_pidfs_ino.is_some()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -72,13 +95,16 @@ pub fn observe(pid: i32) -> Result<ProcessIdentity, CandidateError> {
             CandidateError::new("process_identity_unavailable", "Invalid executable path.")
         })?;
     Ok(ProcessIdentity {
+        linux_boot_id: None,
+        linux_pid_ns_ino: None,
+        linux_pidfs_ino: None,
         pid,
         start_micros: start,
         uid: info.pbi_uid,
         executable: PathBuf::from(path),
     })
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn observe(_pid: i32) -> Result<ProcessIdentity, CandidateError> {
     Err(CandidateError::new(
         "unsupported_host",
@@ -226,7 +252,16 @@ pub fn verify(
     binary: &Path,
     uid: u32,
 ) -> Result<(), CandidateError> {
+    #[cfg(target_os = "linux")]
+    let linux_incomplete = !recorded
+        .linux_boot_id
+        .as_deref()
+        .is_some_and(linux::valid_boot_id)
+        || !recorded.linux_pid_ns_ino.is_some_and(|ino| ino > 0);
+    #[cfg(not(target_os = "linux"))]
+    let linux_incomplete = false;
     if recorded != observed
+        || linux_incomplete
         || recorded.start_micros == 0
         || recorded.pid <= 1
         || recorded.uid != uid
@@ -584,7 +619,7 @@ fn settle(
         "Cannot establish provider process absence.",
     ))
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn executable_running(_binary: &Path) -> Result<bool, CandidateError> {
     Err(CandidateError::new(
         "unsupported_host",
@@ -828,7 +863,7 @@ pub fn memory_usage(pid: i32) -> Result<MemoryUsage, CandidateError> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn memory_usage(_pid: i32) -> Result<MemoryUsage, CandidateError> {
     Err(CandidateError::new(
         "unsupported_host",
@@ -886,6 +921,7 @@ pub fn disk(path: &Path) -> Result<DiskIdentity, CandidateError> {
 }
 
 /// Signal only a process whose current native identity matches the retained receipt.
+#[cfg(not(target_os = "linux"))]
 pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), CandidateError> {
     verify(recorded, &observe(recorded.pid)?, binary, unsafe {
         libc::geteuid()
@@ -899,6 +935,14 @@ pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), Candid
         ));
     }
     Ok(())
+}
+
+/// Linux verifies procfs/syscall PID-view agreement, pins the target with a
+/// pidfd, checks its immutable pidfs incarnation inode and retained identity,
+/// and signals only that pinned process.
+#[cfg(target_os = "linux")]
+pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), CandidateError> {
+    linux::terminate(recorded, binary)
 }
 
 #[cfg(test)]
@@ -1094,6 +1138,18 @@ mod tests {
     #[test]
     fn reused_pid_wrong_binary_uid_and_missing_start_are_rejected() {
         let good = ProcessIdentity {
+            #[cfg(target_os = "linux")]
+            linux_boot_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            #[cfg(not(target_os = "linux"))]
+            linux_boot_id: None,
+            #[cfg(target_os = "linux")]
+            linux_pid_ns_ino: Some(4_026_531_836),
+            #[cfg(not(target_os = "linux"))]
+            linux_pid_ns_ino: None,
+            #[cfg(target_os = "linux")]
+            linux_pidfs_ino: Some(7001),
+            #[cfg(not(target_os = "linux"))]
+            linux_pidfs_ino: None,
             pid: 42000,
             start_micros: 123456,
             uid: 502,
@@ -1115,6 +1171,14 @@ mod tests {
             },
             ProcessIdentity {
                 start_micros: 0,
+                ..good.clone()
+            },
+            ProcessIdentity {
+                linux_pidfs_ino: Some(7002),
+                ..good.clone()
+            },
+            ProcessIdentity {
+                linux_pid_ns_ino: Some(4_026_531_837),
                 ..good.clone()
             },
         ] {
@@ -1384,24 +1448,90 @@ mod tests {
             assert!(!scan.unwrap());
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn stale_identity_refuses_a_real_signal_and_the_sentinel_survives() {
-        let mut sentinel = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let recorded = observe(sentinel.id() as i32).unwrap();
+        struct Sentinel(std::process::Child);
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut sentinel = Sentinel(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let recorded = observe(sentinel.0.id() as i32).unwrap();
         let stale = ProcessIdentity {
             start_micros: recorded.start_micros + 1,
             ..recorded.clone()
         };
-        assert_eq!(
-            terminate(&stale, &recorded.executable).unwrap_err().code,
-            "process_identity_mismatch"
-        );
-        assert!(sentinel.try_wait().unwrap().is_none());
-        terminate(&recorded, &recorded.executable).unwrap();
-        assert!(!sentinel.wait().unwrap().success());
+        #[cfg(target_os = "linux")]
+        {
+            let mut missing_pidfs = recorded.clone();
+            missing_pidfs.linux_pidfs_ino = None;
+            assert_eq!(
+                terminate(&missing_pidfs, &recorded.executable)
+                    .unwrap_err()
+                    .code,
+                "stop_uncertain"
+            );
+            assert!(sentinel.0.try_wait().unwrap().is_none());
+
+            let mut foreign_ns = recorded.clone();
+            foreign_ns.linux_pid_ns_ino = recorded.linux_pid_ns_ino.map(|ino| ino + 1);
+            assert_eq!(
+                terminate(&foreign_ns, &recorded.executable)
+                    .unwrap_err()
+                    .code,
+                "stop_uncertain"
+            );
+            assert!(sentinel.0.try_wait().unwrap().is_none());
+
+            if let Some(pidfs_ino) = recorded.linux_pidfs_ino {
+                // Identical boot, PID, start tick, UID, namespace, and executable with a
+                // different pidfs incarnation discriminator (same-tick PID reuse) refuses.
+                let same_tick_other_incarnation = ProcessIdentity {
+                    linux_pidfs_ino: Some(pidfs_ino + 1),
+                    ..recorded.clone()
+                };
+                assert_eq!(
+                    terminate(&same_tick_other_incarnation, &recorded.executable)
+                        .unwrap_err()
+                        .code,
+                    "process_identity_mismatch"
+                );
+                assert!(sentinel.0.try_wait().unwrap().is_none());
+
+                assert_eq!(
+                    terminate(&stale, &recorded.executable).unwrap_err().code,
+                    "process_identity_mismatch"
+                );
+                assert!(sentinel.0.try_wait().unwrap().is_none());
+
+                terminate(&recorded, &recorded.executable).unwrap();
+                assert!(!sentinel.0.wait().unwrap().success());
+            } else {
+                // Pre-6.9 kernels without pidfs refuse to signal rather than risk same-tick reuse.
+                assert_eq!(
+                    terminate(&recorded, &recorded.executable).unwrap_err().code,
+                    "stop_uncertain"
+                );
+                assert!(sentinel.0.try_wait().unwrap().is_none());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                terminate(&stale, &recorded.executable).unwrap_err().code,
+                "process_identity_mismatch"
+            );
+            assert!(sentinel.0.try_wait().unwrap().is_none());
+            terminate(&recorded, &recorded.executable).unwrap();
+            assert!(!sentinel.0.wait().unwrap().success());
+        }
     }
 }

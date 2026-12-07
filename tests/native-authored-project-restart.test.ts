@@ -17,7 +17,10 @@ import { hasLogRestart } from "../src/backends/native-log-restart.ts";
 type Stop = Parameters<typeof stopNativeAuthoredProject>[0];
 type Startup = Parameters<typeof serveNativeAuthoredProject>[0];
 const PRIVATE = "synthetic-private-restart-detail";
-const macTest = process.platform === "darwin" ? test : test.skip;
+const macTest =
+  process.platform === "darwin" || process.platform === "linux"
+    ? test
+    : test.skip;
 
 function selection(
   extra: Partial<NativeAuthoredProjectRestartOptions> = {}
@@ -418,7 +421,7 @@ test("restart diagnostics stay fixed across phases", () => {
   ).toContain("startup evidence is retained");
 });
 
-if (process.platform !== "darwin") {
+if (process.platform !== "darwin" && process.platform !== "linux") {
   test("unsupported host refuses native restart before the stop owner", async () => {
     const seams = recorder();
     const error = await restartNativeAuthoredProject(

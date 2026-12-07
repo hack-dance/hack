@@ -1,11 +1,15 @@
 //! Strict native process and disk identities; no PID-only or argv-substring adoption.
 mod incarnation;
+#[cfg(target_os = "linux")]
+mod linux;
 use super::state::io;
 use crate::CandidateError;
 #[cfg(target_os = "macos")]
 pub(crate) use incarnation::birth;
 pub(crate) use incarnation::incarnation_gone;
 pub(crate) use incarnation::provider_gone;
+#[cfg(target_os = "linux")]
+pub use linux::{executable_running, memory_usage, observe};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,9 +20,13 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
     pub pid: i32,
+    /// macOS wall-clock birth, or Linux monotonic start ticks converted to microseconds.
+    /// Linux values are meaningful only together with `linux_boot_id`.
     pub start_micros: u64,
     pub uid: u32,
     pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_boot_id: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -72,13 +80,14 @@ pub fn observe(pid: i32) -> Result<ProcessIdentity, CandidateError> {
             CandidateError::new("process_identity_unavailable", "Invalid executable path.")
         })?;
     Ok(ProcessIdentity {
+        linux_boot_id: None,
         pid,
         start_micros: start,
         uid: info.pbi_uid,
         executable: PathBuf::from(path),
     })
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn observe(_pid: i32) -> Result<ProcessIdentity, CandidateError> {
     Err(CandidateError::new(
         "unsupported_host",
@@ -584,7 +593,7 @@ fn settle(
         "Cannot establish provider process absence.",
     ))
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn executable_running(_binary: &Path) -> Result<bool, CandidateError> {
     Err(CandidateError::new(
         "unsupported_host",
@@ -828,7 +837,7 @@ pub fn memory_usage(pid: i32) -> Result<MemoryUsage, CandidateError> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn memory_usage(_pid: i32) -> Result<MemoryUsage, CandidateError> {
     Err(CandidateError::new(
         "unsupported_host",
@@ -886,6 +895,7 @@ pub fn disk(path: &Path) -> Result<DiskIdentity, CandidateError> {
 }
 
 /// Signal only a process whose current native identity matches the retained receipt.
+#[cfg(not(target_os = "linux"))]
 pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), CandidateError> {
     verify(recorded, &observe(recorded.pid)?, binary, unsafe {
         libc::geteuid()
@@ -896,6 +906,43 @@ pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), Candid
         return Err(CandidateError::new(
             "stop_uncertain",
             "Could not signal the verified provider.",
+        ));
+    }
+    Ok(())
+}
+
+/// Linux pins the signal target with a pidfd before revalidating its retained identity.
+#[cfg(target_os = "linux")]
+pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), CandidateError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: SYS_pidfd_open takes a pid and flags (0) and returns a new owned fd or -1.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, recorded.pid, 0_u32) };
+    if descriptor < 0 {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "Cannot pin the provider signal target.",
+        ));
+    }
+    // SAFETY: descriptor >= 0 is a freshly created, uniquely owned pidfd returned above.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    verify(recorded, &observe(recorded.pid)?, binary, unsafe {
+        libc::geteuid()
+    })?;
+    // SAFETY: descriptor is a valid OwnedFd pinning the verified process; siginfo is null and flags is 0.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            descriptor.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    } != 0
+    {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "Could not signal the pinned provider.",
         ));
     }
     Ok(())
@@ -1094,6 +1141,7 @@ mod tests {
     #[test]
     fn reused_pid_wrong_binary_uid_and_missing_start_are_rejected() {
         let good = ProcessIdentity {
+            linux_boot_id: None,
             pid: 42000,
             start_micros: 123456,
             uid: 502,
@@ -1384,14 +1432,23 @@ mod tests {
             assert!(!scan.unwrap());
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn stale_identity_refuses_a_real_signal_and_the_sentinel_survives() {
-        let mut sentinel = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let recorded = observe(sentinel.id() as i32).unwrap();
+        struct Sentinel(std::process::Child);
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut sentinel = Sentinel(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let recorded = observe(sentinel.0.id() as i32).unwrap();
         let stale = ProcessIdentity {
             start_micros: recorded.start_micros + 1,
             ..recorded.clone()
@@ -1400,8 +1457,8 @@ mod tests {
             terminate(&stale, &recorded.executable).unwrap_err().code,
             "process_identity_mismatch"
         );
-        assert!(sentinel.try_wait().unwrap().is_none());
+        assert!(sentinel.0.try_wait().unwrap().is_none());
         terminate(&recorded, &recorded.executable).unwrap();
-        assert!(!sentinel.wait().unwrap().success());
+        assert!(!sentinel.0.wait().unwrap().success());
     }
 }

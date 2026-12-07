@@ -954,6 +954,7 @@ mod tests {
         let pool = Pool::new("recorded-failed-boot");
         let mut owner = pool.owner("failed-boot-stopped", true, false);
         owner.process = Some(identity::ProcessIdentity {
+            linux_boot_id: None,
             pid: 99_999,
             start_micros: 1,
             uid: unsafe { libc::geteuid() },

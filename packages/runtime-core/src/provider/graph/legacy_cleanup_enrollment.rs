@@ -239,6 +239,7 @@ mod tests {
         }))
         .unwrap();
         let process = ProcessIdentity {
+            linux_boot_id: None,
             pid: 42,
             start_micros: 123,
             uid: 1000,

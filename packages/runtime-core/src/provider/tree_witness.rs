@@ -788,6 +788,7 @@ mod tests {
 
     fn process(pid: i32) -> ProcessIdentity {
         ProcessIdentity {
+            linux_boot_id: None,
             pid,
             start_micros: 1_700_000_000_000_000,
             uid: unsafe { libc::geteuid() },

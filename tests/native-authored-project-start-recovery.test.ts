@@ -336,7 +336,7 @@ macTest(
   }
 );
 
-if (process.platform !== "darwin") {
+if (process.platform !== "darwin" && process.platform !== "linux") {
   test("unsupported native frontend platform refuses before compiler inputs or provider work", async () => {
     const selected = await fixture();
     await failure(

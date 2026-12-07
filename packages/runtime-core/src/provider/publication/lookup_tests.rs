@@ -63,6 +63,7 @@ impl Fixture {
             hostnames: vec!["live.example.test".into()],
             token: "d".repeat(32),
             process: identity::ProcessIdentity {
+                linux_boot_id: None,
                 pid: 4242,
                 start_micros: 1,
                 // SAFETY: geteuid has no preconditions.
@@ -427,6 +428,7 @@ fn live_owner_alias_removed_during_observation_refuses_with_missing_home() {
         hostnames: vec!["live-alias.example.test".into()],
         token: "d".repeat(32),
         process: identity::ProcessIdentity {
+            linux_boot_id: None,
             pid: 4242,
             start_micros: 1,
             // SAFETY: geteuid has no preconditions.

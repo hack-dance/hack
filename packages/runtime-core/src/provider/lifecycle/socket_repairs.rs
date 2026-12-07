@@ -142,6 +142,7 @@ mod tests {
 
     fn process(pid: i32, start_micros: u64) -> ProcessIdentity {
         ProcessIdentity {
+            linux_boot_id: None,
             pid,
             start_micros,
             uid: 0,

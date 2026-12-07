@@ -1,5 +1,7 @@
 use super::Profile;
-use super::process::{Clock, clean_command, run};
+use super::process::Clock;
+#[cfg(any(target_os = "macos", test))]
+use super::process::{clean_command, run};
 use crate::{AdmissionDiagnostic, AdmissionReason, CandidateError};
 use serde::Serialize;
 use std::path::Path;
@@ -67,6 +69,7 @@ impl MemoryPressure {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn thermal_normal(text: &str) -> bool {
     text.contains("No thermal warning level has been recorded")
         && text.contains("No performance warning level has been recorded")
@@ -173,8 +176,10 @@ pub fn parse_cache_headroom(text: &str) -> Result<u64, CandidateError> {
         })
 }
 
+#[cfg(target_os = "macos")]
 const ADMISSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_swapouts(text: &str) -> Result<u64, CandidateError> {
     text.lines()
         .find_map(|line| line.strip_prefix("Swapouts:"))
@@ -189,6 +194,7 @@ struct VmSnapshot {
     swapouts: u64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl VmSnapshot {
     fn parse_vm_stat(text: &str, include_cache_headroom: bool) -> Result<Self, CandidateError> {
         let free_memory_bytes = parse_free_memory(text)?;
@@ -206,12 +212,14 @@ impl VmSnapshot {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 struct HostProbeCommands {
     vm_stat: std::process::Command,
     pressure: std::process::Command,
     thermal: std::process::Command,
 }
 
+#[cfg(target_os = "macos")]
 impl HostProbeCommands {
     fn apple_platform() -> Self {
         let vm_stat = clean_command(Path::new("/usr/bin/vm_stat"));
@@ -233,8 +241,10 @@ struct HostProbeObservation {
     thermal_normal: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 type ProbeTask<'a> = Box<dyn FnOnce() -> Result<String, CandidateError> + Send + 'a>;
 
+#[cfg(any(target_os = "macos", test))]
 fn run_three_probes_with<F1, F2, F3, S>(
     vm: F1,
     pressure: F2,
@@ -300,6 +310,7 @@ where
 /// subprocesses (~15 ms steady state on Apple Silicon) while guaranteeing every
 /// overdue child is killed and reaped and every started worker joins before
 /// returning.
+#[cfg(any(target_os = "macos", test))]
 fn observe_host_probes_with(
     mut commands: HostProbeCommands,
     timeout: Duration,
@@ -325,6 +336,7 @@ fn observe_host_probes_with(
     })
 }
 
+#[cfg(target_os = "macos")]
 fn observe_host_probes(
     include_cache_headroom: bool,
 ) -> Result<HostProbeObservation, CandidateError> {
@@ -333,6 +345,156 @@ fn observe_host_probes(
         ADMISSION_PROBE_TIMEOUT,
         include_cache_headroom,
     )
+}
+
+#[cfg(target_os = "linux")]
+fn observe_vm_snapshot() -> Result<VmSnapshot, CandidateError> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(super::state::io)?;
+    let vmstat = std::fs::read_to_string("/proc/vmstat").map_err(super::state::io)?;
+    linux_vm_snapshot(&meminfo, &vmstat)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_vm_snapshot(meminfo: &str, vmstat: &str) -> Result<VmSnapshot, CandidateError> {
+    fn bytes(input: &str, key: &str) -> Option<u64> {
+        let mut fields = input
+            .lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_whitespace();
+        let value = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "kB" || fields.next().is_some() {
+            return None;
+        }
+        value.checked_mul(1024)
+    }
+    let invalid = || {
+        CandidateError::new(
+            "admission_unavailable",
+            "Cannot parse Linux host memory statistics; refusing admission.",
+        )
+    };
+    let free = bytes(meminfo, "MemFree:").ok_or_else(invalid)?;
+    let available = bytes(meminfo, "MemAvailable:").ok_or_else(invalid)?;
+    let total = bytes(meminfo, "MemTotal:").ok_or_else(invalid)?;
+    if total == 0 || available > total || free > total {
+        return Err(invalid());
+    }
+    let swapouts = vmstat
+        .lines()
+        .find_map(|line| line.strip_prefix("pswpout "))
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(invalid)?;
+    Ok(VmSnapshot {
+        free_memory_bytes: free,
+        free_plus_file_cache_estimate_bytes: Some(available),
+        swapouts,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn observe_memory_pressure() -> MemoryPressure {
+    let Ok(pressure) = std::fs::read_to_string("/proc/pressure/memory") else {
+        return MemoryPressure::from_level(None);
+    };
+    linux_memory_pressure(&pressure)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_memory_pressure(pressure: &str) -> MemoryPressure {
+    let average = |prefix| {
+        let line = pressure
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))?;
+        let value = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("avg10="))?
+            .parse::<f64>()
+            .ok()?;
+        (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
+    };
+    let level = match (average("some "), average("full ")) {
+        (Some(_), Some(full)) if full >= 5.0 => Some(4),
+        (Some(some), Some(_)) if some >= 10.0 => Some(2),
+        (Some(_), Some(_)) => Some(1),
+        _ => None,
+    };
+    MemoryPressure::from_level(level)
+}
+
+#[cfg(target_os = "linux")]
+fn observe_host_probes(
+    include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    let mut vm = observe_vm_snapshot()?;
+    if !include_cache_headroom {
+        vm.free_plus_file_cache_estimate_bytes = None;
+    }
+    Ok(HostProbeObservation {
+        vm,
+        memory_pressure: observe_memory_pressure(),
+        thermal_normal: false,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn observe_host_probes(
+    _include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    Err(CandidateError::new(
+        "admission_unavailable",
+        "Host VM statistics are only available on macOS and Linux.",
+    ))
+}
+
+#[cfg(test)]
+mod linux_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn linux_memavailable_is_not_double_counted_as_file_cache() {
+        let vm = linux_vm_snapshot(
+            "MemTotal: 10000 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\nCached: 5000 kB",
+            "pswpout 42\n",
+        )
+        .unwrap();
+        assert_eq!(vm.free_memory_bytes, 2000 * 1024);
+        assert_eq!(vm.free_plus_file_cache_estimate_bytes, Some(6000 * 1024));
+        assert_eq!(vm.swapouts, 42);
+        assert!(
+            linux_vm_snapshot(
+                "MemTotal: 0 kB\nMemFree: 1 kB\nMemAvailable: 2 kB",
+                "pswpout 0"
+            )
+            .is_err()
+        );
+        assert!(linux_vm_snapshot("MemTotal: 10000 kB\nMemFree: 1 kB", "pswpout 0").is_err());
+    }
+
+    #[test]
+    fn linux_psi_distinguishes_normal_warning_critical_and_unknown() {
+        for (some, full, expected) in [
+            (0.0, 0.0, Some(1)),
+            (10.0, 0.0, Some(2)),
+            (10.0, 5.0, Some(4)),
+        ] {
+            assert_eq!(
+                linux_memory_pressure(&format!("some avg10={some}\nfull avg10={full}"))
+                    .memory_pressure_level,
+                expected
+            );
+        }
+        for input in [
+            "",
+            "some avg10=NaN\nfull avg10=0",
+            "some avg10=0",
+            "some avg10=0\nfull avg10=101",
+        ] {
+            assert_eq!(
+                linux_memory_pressure(input).memory_pressure_state,
+                MemoryPressureState::Unknown
+            );
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -345,6 +507,7 @@ pub struct OperatingSample {
     pub swapouts: u64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn operating_sample_with(
     commands: HostProbeCommands,
     timeout: Duration,
@@ -369,7 +532,30 @@ fn operating_sample_with(
 }
 
 pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
-    operating_sample_with(HostProbeCommands::apple_platform(), ADMISSION_PROBE_TIMEOUT)
+    #[cfg(target_os = "macos")]
+    {
+        operating_sample_with(HostProbeCommands::apple_platform(), ADMISSION_PROBE_TIMEOUT)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let observed = observe_host_probes(true)?;
+        let free_plus_file_cache_estimate_bytes = observed
+            .vm
+            .free_plus_file_cache_estimate_bytes
+            .ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
+        Ok(OperatingSample {
+            free_memory_bytes: observed.vm.free_memory_bytes,
+            free_plus_file_cache_estimate_bytes,
+            memory_pressure: observed.memory_pressure,
+            thermal_normal: observed.thermal_normal,
+            swapouts: observed.vm.swapouts,
+        })
+    }
 }
 
 pub fn validate_operating(

@@ -1251,7 +1251,7 @@ for (const proof of [
 
 // HACK-1458 item 4: a failed case must not leave the stand-in groups running.
 // Bun runs this body outside `cases.test`, because the guarded case fails here.
-bunTest.skipIf(process.platform !== "darwin")(
+bunTest.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
   "HACK-1458: a failed case ends the stand-in mux groups it left running",
   async () => {
     let group: number | undefined;

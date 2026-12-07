@@ -38,7 +38,7 @@ pub(crate) fn birth(pid: i32) -> Result<(u64, u32), CandidateError> {
         })?;
     Ok((start, info.pbi_uid))
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn birth(_pid: i32) -> Result<(u64, u32), CandidateError> {
     Err(CandidateError::new(
         "unsupported_host",
@@ -65,7 +65,11 @@ fn zombie(pid: i32) -> bool {
     count as usize == std::mem::size_of::<libc::proc_bsdinfo>()
         && unsafe { info.assume_init() }.pbi_status == libc::SZOMB
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn zombie(pid: i32) -> bool {
+    super::linux::record(pid).is_ok_and(|record| record.zombie)
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn zombie(_pid: i32) -> bool {
     false
 }
@@ -74,6 +78,7 @@ fn zombie(_pid: i32) -> bool {
 /// zombie (killed but not reaped by a parent that is still alive), or the pid now
 /// belongs to another process (a different birth). An incarnation that cannot be
 /// read is not gone; the caller's own identity checks then decide, as before.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn provider_gone(recorded: &ProcessIdentity) -> Result<bool, CandidateError> {
     match alive(recorded.pid) {
         Ok(false) => return Ok(true),
@@ -95,9 +100,11 @@ pub(crate) fn provider_gone(recorded: &ProcessIdentity) -> Result<bool, Candidat
     Ok(birth(recorded.pid).is_ok_and(|(start, _)| start != recorded.start_micros))
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn incarnation_gone(recorded: &ProcessIdentity) -> Result<bool, CandidateError> {
     gone_with(recorded, || alive(recorded.pid), || birth(recorded.pid))
 }
+#[cfg(any(test, not(target_os = "linux")))]
 fn gone_with(
     recorded: &ProcessIdentity,
     alive: impl FnOnce() -> Result<bool, CandidateError>,
@@ -111,14 +118,76 @@ fn gone_with(
     Ok(birth()?.0 != recorded.start_micros)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn incarnation_gone(recorded: &ProcessIdentity) -> Result<bool, CandidateError> {
+    linux_gone_with(
+        recorded,
+        || alive(recorded.pid),
+        || super::linux::record(recorded.pid).map(|record| (record.boot_id, record.start_micros)),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_gone_with(
+    recorded: &ProcessIdentity,
+    mut alive: impl FnMut() -> Result<bool, CandidateError>,
+    observe: impl FnOnce() -> Result<(String, u64), CandidateError>,
+) -> Result<bool, CandidateError> {
+    if matches!(alive(), Ok(false)) {
+        return Ok(true);
+    }
+    let boot = recorded
+        .linux_boot_id
+        .as_deref()
+        .filter(|boot| super::linux::valid_boot_id(boot))
+        .ok_or_else(|| {
+            CandidateError::new(
+                "process_identity_unavailable",
+                "The retained Linux identity has no boot UUID; preserve unknown resources.",
+            )
+        })?;
+    let (observed_boot, start) = match observe() {
+        Ok(observed) => observed,
+        Err(_) if matches!(alive(), Ok(false)) => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    Ok(boot != observed_boot || recorded.start_micros != start)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn provider_gone(recorded: &ProcessIdentity) -> Result<bool, CandidateError> {
+    if zombie(recorded.pid) {
+        return Ok(true);
+    }
+    incarnation_gone(recorded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exited_and_reaped_during_observation_is_gone_but_unreadable_live_is_not() {
+        let recorded = super::super::observe(std::process::id() as i32).unwrap();
+        let mut existence = [Ok(true), Ok(false)].into_iter();
+        let unavailable =
+            || CandidateError::new("process_identity_unavailable", "proc entry vanished");
+        assert!(
+            linux_gone_with(
+                &recorded,
+                || existence.next().unwrap(),
+                || Err(unavailable())
+            )
+            .unwrap()
+        );
+        assert!(linux_gone_with(&recorded, || Ok(true), || Err(unavailable())).is_err());
+    }
+
     /// HACK-2579 (macOS): a provider killed while its parent is still alive stays a
     /// zombie until reaped. `kill 0` still succeeds on it, but it is gone; a live
     /// process is not, and neither is anything once reaped and its pid unused.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn provider_gone_sees_a_killed_unreaped_child_as_gone() {
         let mut child = std::process::Command::new("/bin/sleep")
@@ -159,6 +228,7 @@ mod tests {
     #[test]
     fn replacement_birth_is_absent_but_unreadable_identity_is_not() {
         let recorded = ProcessIdentity {
+            linux_boot_id: None,
             pid: 123,
             start_micros: 10,
             uid: 1,

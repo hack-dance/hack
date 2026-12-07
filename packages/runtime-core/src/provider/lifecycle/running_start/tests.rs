@@ -44,6 +44,7 @@ fn record(candidate: &Candidate, name: &str, version: &str, archive: &str, tree:
 
 fn process(pid: i32) -> identity::ProcessIdentity {
     identity::ProcessIdentity {
+        linux_boot_id: None,
         pid,
         start_micros: 1_700_000_000_000_000,
         uid: unsafe { libc::geteuid() },

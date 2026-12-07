@@ -403,3 +403,21 @@ launcher killing the old cgroup and observing that it is empty. Each violates it
 corresponding invariant. The positive run explores 6,860 distinct states. Weak fairness for child completion assumes the command eventually
 terminates. Kernel scheduling, pipe throughput, multi-job capacity and
 provider socket isolation require implementation and VM tests.
+
+### Linux native process identity boundary
+
+The Linux implementation in `provider/identity/linux.rs` binds a retained PID to
+its boot UUID and monotonic start ticks. `identity/incarnation.rs` distinguishes
+proven absence from unreadable or legacy identity; a failed procfs read is
+followed by a second existence check. `identity::terminate` opens a pidfd before
+revalidating ownership and signals only that pinned process. These implement the
+trustworthy native identity assumption in the lifecycle models above; they do
+not add finite-model coverage of Linux kernel behavior.
+
+The implementation regressions cover boot-ID serialization, legacy and malformed
+records, changed births, the procfs exit race, a live publisher retirement
+refusal, and a stale-identity signal refusal with a surviving sentinel.
+Uncovered: arbitrary PID-namespace changes, subreaper
+adoption as original-parent authority, hostile procfs replacement and pidfd
+availability under every seccomp policy. Foreground discovery and graph rebind
+remain macOS-gated; current-parent snapshots alone do not authorize opening them.

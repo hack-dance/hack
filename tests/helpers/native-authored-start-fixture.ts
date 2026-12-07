@@ -812,7 +812,10 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
     return error;
   }
 
-  const macTest = process.platform === "darwin" ? test : bunTest.skip;
+  const macTest =
+    process.platform === "darwin" || process.platform === "linux"
+      ? test
+      : bunTest.skip;
 
   function confirmTestGroupAbsent(
     group: number | undefined,

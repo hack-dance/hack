@@ -2511,6 +2511,7 @@ mod release_tests {
             hostnames: vec![format!("r{reservation}.example.test")],
             token: "c".repeat(32),
             process: identity::ProcessIdentity {
+                linux_boot_id: None,
                 pid: 4242,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },

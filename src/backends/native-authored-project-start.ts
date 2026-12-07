@@ -2034,7 +2034,7 @@ export async function serveNativeAuthoredProject(
     profiles: input.profiles === undefined ? undefined : [...input.profiles],
   };
   if (
-    process.platform !== "darwin" ||
+    (process.platform !== "darwin" && process.platform !== "linux") ||
     !isAbsolute(opts.runtime.binary) ||
     opts.runtime.home !== opts.scope.nativeHome ||
     !RUN.test(opts.run) ||

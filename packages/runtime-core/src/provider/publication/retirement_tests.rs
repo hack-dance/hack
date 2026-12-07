@@ -47,6 +47,7 @@ impl Fixture {
         // native birth lookup. Synthetic immutable fields keep this portable;
         // macOS publisher-stop and VM tests qualify native identity proofs.
         let process = identity::ProcessIdentity {
+            linux_boot_id: None,
             pid,
             start_micros: 1,
             // SAFETY: geteuid takes no arguments and has no preconditions.
@@ -152,18 +153,23 @@ fn retirement_reconciliation_refuses_live_process_changed_entry_and_malformed_pe
         let mut fixture = Fixture::new();
         if variant == "live" {
             fixture.entry.process.pid = std::process::id() as i32;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 // A readable different birth now proves the old publisher gone.
                 // This refusal control must represent the live incarnation.
-                let (birth, uid) = identity::birth(fixture.entry.process.pid).unwrap();
-                fixture.entry.process.start_micros = birth;
-                fixture.entry.process.uid = uid;
+                let observed = identity::observe(fixture.entry.process.pid).unwrap();
+                fixture.entry.process.start_micros = observed.start_micros;
+                fixture.entry.process.uid = observed.uid;
+                fixture.entry.process.linux_boot_id = observed.linux_boot_id;
             }
         }
         let entry = &fixture.entry;
         let before = BTreeMap::from([(entry.reservation.clone(), entry.clone())]);
         let mut after = BTreeMap::new();
+        if variant == "live" {
+            validate(&before, &entry.owner).unwrap();
+            assert!(!entry_gone(entry).unwrap());
+        }
         if variant == "changed" {
             let mut changed = entry.clone();
             changed.token = "e".repeat(32);
@@ -176,7 +182,12 @@ fn retirement_reconciliation_refuses_live_process_changed_entry_and_malformed_pe
         }
         let committed = fs::read(registry.join("state.json")).unwrap();
         let pending = fs::read(registry.join("state.pending")).unwrap();
-        assert!(retirement_entries(&fixture.candidate, &entry.owner, &|| Ok(())).is_err());
+        let Err(failure) = retirement_entries(&fixture.candidate, &entry.owner, &|| Ok(())) else {
+            panic!("uncertain retirement must refuse");
+        };
+        if variant == "live" {
+            assert_eq!(failure.code, "publisher_intent");
+        }
         assert_eq!(fs::read(registry.join("state.json")).unwrap(), committed);
         assert_eq!(fs::read(registry.join("state.pending")).unwrap(), pending);
     }

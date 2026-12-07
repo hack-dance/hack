@@ -140,6 +140,9 @@ storage_tool=.hack-local/native-storage-tool-target/aarch64-unknown-linux-musl/r
 python3 scripts/verify-native-relay.py "$storage_tool" --storage-witness
 # Exclusive mkdir refuses races; an interrupted bundle is retained for inspection.
 mkdir -m 700 "$out"
+if [ "$with_vmm" = true ]; then
+  mkdir -m 700 "$vmm_root"
+fi
 cp .hack-local/native-candidate-target/release/hack-native "$out/hack-native"
 cp "$guest" "$out/hack-relay-guest"
 cp "$storage_tool" "$out/hack-storage-root-witness"
@@ -173,8 +176,8 @@ if [ "$with_vmm" = true ]; then
     --target aarch64-unknown-linux-musl \
     --target-dir .hack-local/native-vm-agent-target
   vmm_stage="$vmm_root/assets/native"
-  mkdir -p "$vmm_stage"
-  chmod 700 "$vmm_root" "$vmm_root/assets" "$vmm_stage"
+  mkdir -m 700 "$vmm_root/assets"
+  mkdir -m 700 "$vmm_stage"
   cp .hack-local/native-vmm-target/release/hack-vmm "$vmm_stage/hack-vmm"
   cp .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent "$vmm_stage/hack-vm-agent"
   chmod 755 "$vmm_stage/hack-vmm" "$vmm_stage/hack-vm-agent"

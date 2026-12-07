@@ -439,33 +439,9 @@ impl VmBackend for SmolVmBackend {
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         identity::verify(recorded, &observed, &self.binary, uid)?;
-        if request.machine.trim().is_empty() {
-            return Err(CandidateError::new(
-                "invalid_machine_name",
-                "VM machine name must not be empty.",
-            ));
-        }
-        let spec = VmCommandSpec {
-            program: self.binary.clone(),
-            args: vec![
-                "machine".to_owned(),
-                "stop".to_owned(),
-                "--name".to_owned(),
-                request.machine.clone(),
-            ],
-            env: self.base_env(),
-        };
-        let output = process::capture(&mut spec.into_clean_command(), request.timeout)?;
-        if output.status.success() {
-            return Ok(());
-        }
         Err(CandidateError::new(
-            "provider_command_failed",
-            format!(
-                "SmolVM stop exited {}; {}",
-                output.status,
-                bounded_stderr(&output.stderr)
-            ),
+            "smolvm_stage1_stop_unsupported",
+            "Refusing to stop a live SmolVM instance by machine name through the Stage 1 adapter; use the existing SmolVM lifecycle owner/lease instead.",
         ))
     }
 }
@@ -1106,6 +1082,15 @@ fn resolve_hack_vmm_binary(
     if let Some(exe_dir) = candidate.executable.parent() {
         candidates.push(exe_dir.join("hack-vmm"));
         candidates.push(exe_dir.join("assets/native/hack-vmm"));
+        if let Some(dir_name) = exe_dir.file_name() {
+            let mut sibling_name = dir_name.to_os_string();
+            sibling_name.push(".vmm");
+            candidates.push(
+                exe_dir
+                    .with_file_name(sibling_name)
+                    .join("assets/native/hack-vmm"),
+            );
+        }
     }
     candidates.push(candidate.checkout.join("assets/native/hack-vmm"));
 
@@ -1132,7 +1117,7 @@ fn resolve_hack_vmm_binary(
 
     Err(CandidateError::new(
         "hack_vmm_unavailable",
-        "hack-vmm binary was not found in assets/native/hack-vmm or beside hack-native. Build with `scripts/build-native-candidate.sh ... --with-vmm` or set HACK_VMM_BINARY.",
+        "hack-vmm binary was not found in <bundle>.vmm/assets/native/hack-vmm, assets/native/hack-vmm, or beside hack-native. Build with `scripts/build-native-candidate.sh ... --with-vmm` or set HACK_VMM_BINARY.",
     ))
 }
 
@@ -1348,41 +1333,55 @@ fn connect_unix_with_deadline(
     let addr_len =
         (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
 
-    // SAFETY: `addr` is properly initialized and `addr_len` bounds the path.
-    let rc = unsafe { libc::connect(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
-    if rc != 0 {
+    loop {
+        let remaining_ms = remaining_poll_ms(deadline, "connecting to")?;
+        // SAFETY: `addr` is properly initialized and `addr_len` bounds the path.
+        let rc = unsafe { libc::connect(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+        if rc == 0 {
+            break;
+        }
         let err = io::Error::last_os_error();
-        let in_progress = err.raw_os_error().is_some_and(|code| {
-            code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
-        });
-        if !in_progress {
-            return Err(CandidateError::new(
-                "hack_vmm_control_unreachable",
-                format!("Cannot connect to hack-vmm control socket: {err}"),
-            ));
-        }
-        poll_fd_until(fd, libc::POLLOUT, deadline, "connecting to")?;
-        let mut so_error: libc::c_int = 0;
-        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: `so_error` is a valid writable `c_int` matching `opt_len`.
-        let gso = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                (&raw mut so_error).cast::<libc::c_void>(),
-                &raw mut opt_len,
-            )
-        };
-        if gso != 0 {
-            return Err(state::io(io::Error::last_os_error()));
-        }
-        if so_error != 0 {
-            let connect_err = io::Error::from_raw_os_error(so_error);
-            return Err(CandidateError::new(
-                "hack_vmm_control_unreachable",
-                format!("Cannot connect to hack-vmm control socket: {connect_err}"),
-            ));
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            // On Linux AF_UNIX sockets, EAGAIN/EWOULDBLOCK means the listen
+            // backlog is full and no async connect was initiated; retry under
+            // the shared deadline instead of polling an unconnected socket.
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                std::thread::sleep(Duration::from_millis((remaining_ms as u64).min(5)));
+                continue;
+            }
+            Some(code) if code == libc::EINPROGRESS => {
+                poll_fd_until(fd, libc::POLLOUT, deadline, "connecting to")?;
+                let mut so_error: libc::c_int = 0;
+                let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `so_error` is a valid writable `c_int` matching `opt_len`.
+                let gso = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&raw mut so_error).cast::<libc::c_void>(),
+                        &raw mut opt_len,
+                    )
+                };
+                if gso != 0 {
+                    return Err(state::io(io::Error::last_os_error()));
+                }
+                if so_error != 0 {
+                    let connect_err = io::Error::from_raw_os_error(so_error);
+                    return Err(CandidateError::new(
+                        "hack_vmm_control_unreachable",
+                        format!("Cannot connect to hack-vmm control socket: {connect_err}"),
+                    ));
+                }
+                break;
+            }
+            _ => {
+                return Err(CandidateError::new(
+                    "hack_vmm_control_unreachable",
+                    format!("Cannot connect to hack-vmm control socket: {err}"),
+                ));
+            }
         }
     }
 
@@ -1402,6 +1401,7 @@ fn send_control_command(
     let payload_bytes = payload.as_bytes();
     let mut written = 0;
     while written < payload_bytes.len() {
+        remaining_poll_ms(deadline, "writing to")?;
         match stream.write(&payload_bytes[written..]) {
             Ok(0) => {
                 return Err(CandidateError::new(
@@ -1426,6 +1426,7 @@ fn send_control_command(
     let mut response = Vec::new();
     let mut chunk = [0_u8; 1024];
     loop {
+        remaining_poll_ms(deadline, "reading from")?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(read) => {
@@ -1585,7 +1586,15 @@ mod tests {
         let resolved = HackVmmBackend::resolve_with_overrides(&candidate, None, None).unwrap();
         assert_eq!(resolved.binary(), checkout_vmm.as_path());
 
-        // Sibling next to hack-native takes precedence over checkout path.
+        // Sibling <bundle>.vmm/assets/native/hack-vmm (from build-native-candidate.sh --with-vmm)
+        // takes precedence over checkout path.
+        let sibling_bundle_vmm = root.path().join("bin.vmm/assets/native/hack-vmm");
+        write_executable(&sibling_bundle_vmm, "#!/bin/sh\nexit 0\n");
+        let resolved_bundle =
+            HackVmmBackend::resolve_with_overrides(&candidate, None, None).unwrap();
+        assert_eq!(resolved_bundle.binary(), sibling_bundle_vmm.as_path());
+
+        // Sibling next to hack-native takes precedence over sibling .vmm bundle and checkout path.
         let sibling_vmm = root.path().join("bin/hack-vmm");
         write_executable(&sibling_vmm, "#!/bin/sh\nexit 0\n");
         let resolved_sibling =
@@ -1996,7 +2005,7 @@ esac
         let stage1_err = self_backend
             .stop(&VmStopRequest {
                 machine: "pool-1".to_owned(),
-                process: Some(real_self),
+                process: Some(real_self.clone()),
                 control_socket: Some(sock_path.clone()),
                 timeout: Duration::from_secs(1),
             })
@@ -2006,6 +2015,67 @@ esac
             guard_listener.accept(),
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
         ));
+
+        // 4. Even a verified live process identity on Stage 1 SmolVmBackend
+        // refuses name-based `smolvm machine stop --name` instead of executing
+        // `self.binary`.
+        let smol_self = SmolVmBackend {
+            binary: real_self.executable.clone(),
+            ..smol
+        };
+        let smol_stage1_err = smol_self
+            .stop(&VmStopRequest {
+                machine: "different-machine".to_owned(),
+                process: Some(real_self),
+                control_socket: None,
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap_err();
+        assert_eq!(smol_stage1_err.code, "smolvm_stage1_stop_unsupported");
         let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn hack_vmm_control_socket_times_out_trickling_peer_under_single_deadline() {
+        let sock_parent = crate::socket_test_parent();
+        let sock_path = sock_parent.join(format!(
+            "vmm-trickle-{}-{}.sock",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_server = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0_u8; 256];
+            let _ = stream.read(&mut req_buf);
+            let limit = Instant::now() + Duration::from_secs(3);
+            while !done_server.load(Ordering::SeqCst) && Instant::now() < limit {
+                if stream.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let started = Instant::now();
+        let err = send_control_command(
+            &sock_path,
+            r#"{"op":"query_memory"}"#,
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        done.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+
+        assert_eq!(err.code, "hack_vmm_control_timeout");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "trickling control exchange took too long: {elapsed:?}"
+        );
     }
 }

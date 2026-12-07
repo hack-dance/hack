@@ -13,15 +13,23 @@ export async function resolveHackInvocation(opts?: {
   /** Injected for tests; default `Bun.main` and `process.execPath`. */
   readonly main?: string;
   readonly execPath?: string;
+  /**
+   * Re-run this same CLI, never another `hack` on PATH or an MCP override.
+   * A command that re-executes itself (`hack env apply`) must not hand the
+   * rest of its work to a different install (HACK-2927).
+   */
+  readonly self?: boolean;
 }): Promise<HackInvocation> {
   const env = opts?.env ?? process.env;
   const main = opts?.main ?? Bun.main;
   const override = (env.HACK_MCP_COMMAND ?? "").trim();
-  if (override.length > 0) {
+  if (override.length > 0 && !opts?.self) {
     return { bin: override, args: [] };
   }
 
-  const fromPath = Bun.which("hack", { PATH: env.PATH ?? "", cwd: opts?.cwd });
+  const fromPath = opts?.self
+    ? null
+    : Bun.which("hack", { PATH: env.PATH ?? "", cwd: opts?.cwd });
   if (fromPath) {
     return { bin: fromPath, args: [] };
   }

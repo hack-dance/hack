@@ -833,7 +833,7 @@ output and arbitrary owner diagnostics remain suppressed.
 A private IPC readiness/acceptance exchange transfers only launcher responsibility;
 it creates no new runtime authority. Launcher loss before acceptance requests
 ordinary graceful stop. After acceptance, terminal exit does not stop the owner.
-An unconfirmed startup keeps the original recovery evidence: inspect `hack ps`
+An unconfirmed startup removes nothing: run `hack ps` to see what it left
 before retrying. Owner death uses the existing explicit recovery path, with its
 same incarnation checks and retained-uncertainty limits. No daemon adoption,
 automatic replay, or separate graph supervision tick is introduced.
@@ -1024,6 +1024,14 @@ pool records a fresh random `/private/tmp/hkl-*` alias in its receipt and create
 that one instead. A pool with dependency sockets refuses a fresh alias with
 `socket_alias_collision`, because its provider record pins those socket paths under the
 original alias; remove the entry at that path and retry.
+
+The first creation of an alias, and a restore that cannot take the alias lease or
+create the link, also refuse with `socket_alias_collision`. That refusal carries a
+`cause_code` naming the error, never a path: `already_exists` (an entry holds the
+path), `os_error_<errno>` (the operating system's error number) or `io_<kind>` (an
+error without a number, such as `io_permission_denied` when the lease file in
+`/private/tmp` is not a private regular file of this user). `hack` prints it after
+the code, as in `(socket_alias_collision: os_error_13)`.
 
 For any other receipt with an absent alias, normal commands report
 `provider_home_missing`; they do not initialize another pool or recreate the alias
@@ -1277,7 +1285,12 @@ stateDiagram-v2
     state "native orphaned" as norphaned
     state "native removed" as nremoved
     state "native refused" as nrefused
-    [*] --> nstarting : native-authored hack up
+    state "native VM not running" as nvm
+    [*] --> nvmcheck : native-authored hack up
+    state nvmcheck <<choice>>
+    nvmcheck --> nstarting : [VM running]
+    nvmcheck --> nvm : [VM not running]
+    nvm --> nstarting : hack up starts the VM
     nstarting --> nready : start completes
     nstarting --> norphaned : forced down, starting
     nready --> norphaned : forced down, owner exits
@@ -1285,7 +1298,7 @@ stateDiagram-v2
     state nrecover <<choice>>
     nrecover --> nremoved : [graph2, no env]
     nrecover --> nrefused : [data, source or env]
-    nremoved --> nstarting : hack up
+    nremoved --> nvmcheck : hack up
 
     note right of ready
         runtime down refuses a live
@@ -1345,6 +1358,16 @@ stateDiagram-v2
         DownConfirms,
         NoOwnerLeftByForce.
     end note
+    note right of nvm
+        No VM yet, VM stopped, or its
+        provider died. hack up creates
+        or starts it (runtime up, after
+        runtime recover), then starts
+        as on a running VM. A VM that
+        cannot start refuses the start
+        with nothing of the project
+        started. INV NativeUpActs.
+    end note
     note right of nrefused
         Data, source, custom network
         or managed env: no pool start.
@@ -1360,6 +1383,7 @@ stateDiagram-v2
     class orphaned wait
     class norphaned wait
     class crashed wait
+    class nvm wait
     class finalizing wait
     class stranded fail
     class nrefused fail
@@ -2041,6 +2065,14 @@ It reports host load without refusing solely because unrelated jobs raise the
 one-minute average. The research profile keeps its normal-only pressure policy,
 16 GiB raw-free-memory floor, 100 GiB disk floor and host-load qualification
 envelope.
+
+A refused start fails with `admission_rejected` and a closed `admission`
+diagnostic: one entry for each failed predicate (`host`, `memory`,
+`memory_pressure`, `load`, `disk`, `thermal` or `swap`) with the observed and
+required byte counts for memory and disk. `runtime probe --profile development
+--json` prints the same list under `refusal`. The CLI writes its message from
+these entries ("Free disk is 55.7 GiB; the first native start needs 58 GiB free
+..."), and `hack doctor` reports them as `native start capacity`.
 
 For live Development effects, the host headroom floor is 2 GiB under normal
 pressure and 4 GiB under warning, plus measured provider footprint above the
@@ -2763,6 +2795,17 @@ index publishes it and otherwise the exact `linux/amd64` image; `amd64` selects 
 configuration must confirm. An amd64 archive is cached under its own address, never
 reused for arm64, and imports only into a pool booted with translation; see
 [amd64 emulation with Rosetta 2](#amd64-emulation-with-rosetta-2).
+
+`ensure-image` alone also takes `--report-download`, as the first argument after
+`--json` and before the image policy flags. With it the runtime writes
+`hack.image-wait:working <pinned reference>` to stderr just before it downloads an
+image archive from the registry, and `hack.image-wait:finished <pinned reference>`
+when that download ends, whatever its result. An image that is loaded in the guest,
+and one whose archive the host already holds, is not downloaded and writes neither
+line. Without the argument nothing is written. A native-format `hack up` passes it
+to say "Image <reference>: not in the native VM; pulling it." On every other request
+that takes image policy flags, and in any other position, the argument is refused
+(`image_policy`).
 
 A completed load receipt bound to the requested registry pin lets
 `ensure-image` check the running guest by exact image ID and platform without

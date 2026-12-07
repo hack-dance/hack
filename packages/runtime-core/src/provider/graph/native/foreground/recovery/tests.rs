@@ -82,6 +82,8 @@ impl Fixture {
                 explicit_overlay: None,
                 metadata,
                 deadline: Instant::now() + Duration::from_secs(60),
+                publish_route: false,
+                global_domain: None,
             },
         )
         .unwrap()

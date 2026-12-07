@@ -32,7 +32,7 @@ const spec = defineCommand({
   summary: "Explicitly adopt a stopped, verified existing Compose instance",
   group: "Project",
   description:
-    "Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Local inheritance, generated overrides and container recreation remain unsupported.",
+    "Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Containers started by 'hack up' keep the generated overrides they record: Hack's internal override in its home and the runtime and env overrides in .hack/.internal, each bound as preparation found it. Any other override file, local inheritance and container recreation remain unsupported.",
   options: [
     defineOption({
       name: "stop",
@@ -341,13 +341,14 @@ async function apply(opts: {
     signal: opts.signal,
   });
   try {
+    let archivedEdit: string | null = null;
     if (opts.recover && !opts.stop) {
       await store.recoverInterruptedLock();
-      await store.repairPublication({
+      ({ archivedEdit } = await store.repairPublication({
         action: opts.rollback ? "rollback" : "complete",
-      });
+      }));
     } else if (opts.rollback) {
-      await store.rollback();
+      ({ archivedEdit } = await store.rollback());
     } else {
       const code = await adoptPrepared(opts, store);
       if (code !== 0) {
@@ -360,11 +361,18 @@ async function apply(opts: {
       owner: "legacy-compose",
       status,
       original_data: "retained",
+      // HACK-2905: rollback kept a changed .hack/hack.project.json; the path
+      // is private state, never its contents.
+      ...(archivedEdit ? { edited_candidate_archive: archivedEdit } : {}),
     };
     process.stdout.write(
       opts.json
         ? `${JSON.stringify(report)}\n`
-        : `Legacy adoption ${status}; original resource identities and data retained.\n`
+        : `Legacy adoption ${status}; original resource identities and data retained.\n${
+            archivedEdit
+              ? `Your edited .hack/hack.project.json was kept at ${archivedEdit}\n`
+              : ""
+          }`
     );
     return 0;
   } finally {

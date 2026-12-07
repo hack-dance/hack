@@ -1774,6 +1774,8 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
     "build",
     "desktop",
     "publish",
+    "publish-images",
+    "publish-devcontainer-feature",
   ]);
   const linux = workflow.jobs["build-linux"] as Job;
   expect(linux.needs).toBe("plan");

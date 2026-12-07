@@ -49,8 +49,47 @@ export function createComposeEnvFingerprintSalt(): string {
 }
 
 /**
+ * Domain of a digest whose env set holds at least one external secret
+ * reference. Separate from {@link FINGERPRINT_DOMAIN}, so a digest of one
+ * kind never equals a digest of the other.
+ */
+const TAGGED_FINGERPRINT_DOMAIN = "hack.compose-service-env.v2-tagged";
+
+/**
+ * The external secret references of an env set: variable name to reference
+ * text. Kept beside the env object instead of inside it, so every existing
+ * caller that passes an env set around keeps working unchanged and the
+ * fingerprint still knows which entries are references.
+ */
+const referencesOfEnv = new WeakMap<object, Readonly<Record<string, string>>>();
+
+/**
+ * Say which variables of `env` are external secret references. Returns `env`
+ * itself. `env` may hold the resolved values of those variables or leave them
+ * out; the fingerprint never reads them either way.
+ */
+export function withComposeEnvReferences<
+  T extends Readonly<Record<string, string>>,
+>(env: T, references: Readonly<Record<string, string>> | undefined): T {
+  if (references && Object.keys(references).length > 0) {
+    referencesOfEnv.set(env, references);
+  }
+  return env;
+}
+
+/**
  * Keyed digest of one resolved env set. Key order does not matter; any key,
  * value, addition, or removal changes the digest.
+ *
+ * An env set with external secret references (see
+ * {@link withComposeEnvReferences}) is hashed in a second format: each entry
+ * is a tagged pair, `value` with the value or `reference` with the reference
+ * text. A resolved external value is never hashed, so no digest of one is
+ * ever stored, and comparing needs no provider. The format is chosen from
+ * the env set itself: one with no reference is hashed exactly as before,
+ * whatever other services hold. Adding a service's first reference or
+ * removing its last changes its digest once, as any env change does. A value
+ * that changes inside the provider is not detected.
  */
 export function computeComposeEnvFingerprint(opts: {
   readonly salt: string;
@@ -59,13 +98,31 @@ export function computeComposeEnvFingerprint(opts: {
   if (!SALT_PATTERN.test(opts.salt)) {
     throw new Error("Invalid compose env fingerprint salt.");
   }
-  const entries = Object.entries(opts.env).sort(([left], [right]) =>
-    compareCodeUnits(left, right)
-  );
+  const references = referencesOfEnv.get(opts.env);
+  if (references === undefined) {
+    const entries = Object.entries(opts.env).sort(([left], [right]) =>
+      compareCodeUnits(left, right)
+    );
+    return createHmac("sha256", Buffer.from(opts.salt, "hex"))
+      .update(FINGERPRINT_DOMAIN)
+      .update("\0")
+      .update(JSON.stringify(entries))
+      .digest("hex");
+  }
+  const tagged: [string, "value" | "reference", string][] = [];
+  for (const [name, value] of Object.entries(opts.env)) {
+    if (!Object.hasOwn(references, name)) {
+      tagged.push([name, "value", value]);
+    }
+  }
+  for (const [name, reference] of Object.entries(references)) {
+    tagged.push([name, "reference", reference]);
+  }
+  tagged.sort(([left], [right]) => compareCodeUnits(left, right));
   return createHmac("sha256", Buffer.from(opts.salt, "hex"))
-    .update(FINGERPRINT_DOMAIN)
+    .update(TAGGED_FINGERPRINT_DOMAIN)
     .update("\0")
-    .update(JSON.stringify(entries))
+    .update(JSON.stringify(tagged))
     .digest("hex");
 }
 

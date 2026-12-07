@@ -52,7 +52,12 @@ project_origin_source?: ProjectOriginSource,
 /**
  * Set when `dev_host` is set but `routes.origin` wins over it.
  */
-overridden_dev_host?: string, aliases: { [key in string]: string }, oauth_alias: string | null, open_preference: OpenPreference, open_preference_origin: OpenPreferenceOrigin, open_origin: string, branch?: string, routes: { [key in string]: ResolvedHttpRoute }, };
+overridden_dev_host?: string, 
+/**
+ * The OAuth alias origin derived from `oauth` as v4 does (alias name
+ * `oauth`). Absent unless derived, so other resolutions keep their shape.
+ */
+derived_oauth_alias?: string, aliases: { [key in string]: string }, oauth_alias: string | null, open_preference: OpenPreference, open_preference_origin: OpenPreferenceOrigin, open_origin: string, branch?: string, routes: { [key in string]: ResolvedHttpRoute }, };
 export type WorktreePolicy = { auto_branch?: boolean, inherit_local?: boolean, };
 export type SourceMode = "host-mounted";
 export type Source = { root?: string, mode?: SourceMode, };
@@ -130,7 +135,12 @@ export type Plan = { plan_version: 1, name: string, source: Source, environment:
  * `routes.origin` is not set (HACK-2854). Absent when unset, so plans
  * without it keep their shape and semantic hash.
  */
-dev_host?: string, host_bindings?: { [key in string]: HostBindingTarget }, selected_profiles: Array<string>, storage: { [key in string]: Storage }, networks?: { [key in string]: Network }, configs?: { [key in string]: FileConfig }, secrets?: { [key in string]: FileSecret }, services: { [key in string]: Workload }, jobs: { [key in string]: Workload }, };
+dev_host?: string, 
+/**
+ * The project's `oauth` setting: derives the v4 OAuth alias host
+ * (HACK-2854). Absent when unset, so other plans keep their shape and hash.
+ */
+oauth?: OauthSettings, host_bindings?: { [key in string]: HostBindingTarget }, selected_profiles: Array<string>, storage: { [key in string]: Storage }, networks?: { [key in string]: Network }, configs?: { [key in string]: FileConfig }, secrets?: { [key in string]: FileSecret }, services: { [key in string]: Workload }, jobs: { [key in string]: Workload }, };
 export type Diagnostic = { code: string, message: string, pointer: string, line: number, column: number, };
 export type WorkloadKind = "service" | "job";
 export type CompileResult = { transport_version: 1, ok: true, plan: Plan, declared_workloads: { [key in string]: WorkloadKind }, host_env_targets?: HostEnvTargets, semantic_hash: string, } | { transport_version: 1, ok: false, diagnostics: Array<Diagnostic>, };

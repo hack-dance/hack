@@ -52,7 +52,8 @@ async function owned(body: () => Promise<void>) {
 async function fixture(
   saved = true,
   branch: string | null = null,
-  nativeCode?: string
+  nativeCode?: string,
+  routing?: { readonly hostnames: readonly string[]; readonly port: number }
 ) {
   const projectRoot = await realpath(
     await mkdtemp(join(tmpdir(), "native-authored-ps-"))
@@ -113,6 +114,7 @@ async function fixture(
         image: `sha256:${"3".repeat(64)}`,
         phase: "started",
         networks: ["default"],
+        ...(routing ? { routing } : {}),
       },
     },
   });
@@ -164,6 +166,69 @@ test.each([
     );
     expect(result.items).toHaveLength(nativeCode === undefined ? 1 : 0);
     expect(await Bun.file(f.attempts).text()).toBe("status\n");
+  }));
+
+test("HACK-3013: a routed service's item carries the route address; others carry none", () =>
+  owned(async () => {
+    const routed = await fixture(true, null, undefined, {
+      hostnames: ["fixture.hack.local"],
+      port: 3000,
+    });
+    expect(
+      (await nativeAuthoredProjectPs({ ...routed, httpsPort: 8443 })).items
+    ).toEqual([
+      {
+        service: "web",
+        address: "https://fixture.hack.local:8443",
+        container: "2".repeat(64),
+        state: "running",
+        health: "healthy",
+        exitCode: null,
+      },
+    ]);
+    expect(
+      (await nativeAuthoredProjectPs({ ...routed, httpsPort: 443 })).items[0]
+        ?.address
+    ).toBe("https://fixture.hack.local");
+    // No port on this machine: the services are reported, no address is made up.
+    for (const httpsPort of [undefined, null]) {
+      expect(
+        (await nativeAuthoredProjectPs({ ...routed, httpsPort })).items[0]
+      ).not.toHaveProperty("address");
+    }
+    const plain = await fixture();
+    expect(
+      (await nativeAuthoredProjectPs({ ...plain, httpsPort: 8443 })).items[0]
+    ).not.toHaveProperty("address");
+  }));
+
+test("HACK-3048: a route with two hosts shows the host hack open gives when the run serves it, and its first host otherwise", () =>
+  owned(async () => {
+    // A project on its own domain: the OAuth alias sorts after the project host.
+    const routed = await fixture(true, null, undefined, {
+      hostnames: ["fixture.acme.test", "fixture.hack.gy"],
+      port: 3000,
+    });
+    const address = async (preferredHostname?: string) =>
+      (
+        await nativeAuthoredProjectPs({
+          ...routed,
+          httpsPort: 8443,
+          ...(preferredHostname === undefined ? {} : { preferredHostname }),
+        })
+      ).items[0]?.address;
+    expect(await address("fixture.hack.gy")).toBe(
+      "https://fixture.hack.gy:8443"
+    );
+    expect(await address("fixture.acme.test")).toBe(
+      "https://fixture.acme.test:8443"
+    );
+    // The configuration changed since the run started, or was not read: the
+    // address is a host the run serves, never one it does not.
+    expect(await address("other.hack.gy")).toBe(
+      "https://fixture.acme.test:8443"
+    );
+    expect(await address()).toBe("https://fixture.acme.test:8443");
   }));
 
 test("clean absence and retained start are distinct, readonly and invoke nothing", () =>

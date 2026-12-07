@@ -17,7 +17,7 @@ pub(in crate::provider) mod changes;
 pub(in crate::provider) mod command_lease_tests;
 #[cfg(any(target_os = "macos", test))]
 mod exec_io;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(super) mod fixture;
 pub(in crate::provider) mod inspection;
 #[cfg(any(target_os = "macos", test))]
@@ -323,7 +323,7 @@ pub(super) struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(super) fn receipt_only_fixture(candidate: &'a Candidate) -> Result<Self, CandidateError> {
         Ok(Self {
             guest: OwnedGuest::receipt_only_fixture(candidate)?,
@@ -688,7 +688,7 @@ impl<'a> Engine<'a> {
     /// round 2). Other platforms, and the receipt-only test engine, connect at once.
     #[cfg(feature = "native-config-plan")]
     pub(super) fn connect_owned_cleanup(candidate: &'a Candidate) -> Result<Self, CandidateError> {
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if fixture::active(candidate) {
             return Self::connect_mode(candidate, true);
         }
@@ -699,7 +699,7 @@ impl<'a> Engine<'a> {
     }
 
     fn connect_mode(candidate: &'a Candidate, cleanup_only: bool) -> Result<Self, CandidateError> {
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if fixture::active(candidate) {
             let mut engine = Self::receipt_only_fixture(candidate)?;
             engine.guest.enable_fixture_allocation();
@@ -756,9 +756,9 @@ impl<'a> Engine<'a> {
         if method != Method::GET && method != Method::HEAD && method != Method::DELETE {
             self.guest.before_effect()?;
         }
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if fixture::active(self.guest.candidate()) {
-            return fixture::request(method, path, body);
+            return fixture::request(self.guest.candidate(), method, path, body);
         }
         let value = self.transport.request(method, path, body)?;
         self.guest.verify()?;
@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     fn exchange(response: &'static [u8]) -> Result<Value, CandidateError> {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::socket_test_parent().join(format!(
             "hc-{}-{}.sock",
             std::process::id(),
             crate::node::now()

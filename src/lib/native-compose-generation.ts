@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, readdir, rename, rm, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { isRecord } from "./guards.ts";
 import {
@@ -58,6 +58,20 @@ import { resolveVerifiedPrimaryWorktreeRoot } from "./worktree-local-config.ts";
 
 // Preserve the generation error's public import and constructor identity.
 export { NativeComposeGenerationError } from "./native-compose-private-state.ts";
+
+/**
+ * A saved-mode open found no store folder for this checkout or instance: no
+ * start was ever prepared there, so nothing runs and nothing is retained
+ * (HACK-3020). It keeps the `E_NATIVE_COMPOSE_STATE` code and text, so
+ * callers that do not know it refuse exactly as before; the lifecycle
+ * commands report it as a project that was never started.
+ */
+export class NativeComposeNotStartedError extends NativeComposeGenerationError {
+  constructor() {
+    super("E_NATIVE_COMPOSE_STATE");
+    this.name = "NativeComposeNotStartedError";
+  }
+}
 
 const RECEIPT_LIMIT = 64 * 1024;
 function refuse(): never {
@@ -266,6 +280,7 @@ function materialEffectAllowed(
     return (
       state.pending.generationId === generationId &&
       (startup ||
+        operation === "seed" ||
         (operation === "run" &&
           state.current === null &&
           coldStoragePending !== null &&
@@ -417,7 +432,12 @@ type PendingReceipt = NativeComposePending &
     readonly projection?: ProjectionAnchor;
   };
 
-export type NativeComposeOperation = "up" | "restart" | "run" | "down";
+/**
+ * `seed` (HACK-2905) creates, enrolls and fills a first generation's storage
+ * and commits it current and stopped. It never holds workload ("effect")
+ * authority, so no workload can mount a target before the seed commits.
+ */
+export type NativeComposeOperation = "up" | "restart" | "run" | "down" | "seed";
 export type NativeComposePending = {
   readonly token: string;
   readonly operation: NativeComposeOperation;
@@ -666,7 +686,9 @@ function pendingValid(value: unknown): value is PendingReceipt {
     anchorValid(value) &&
     typeof value.token === "string" &&
     TOKEN.test(value.token) &&
-    ["up", "restart", "run", "down"].includes(String(value.operation)) &&
+    ["up", "restart", "run", "down", "seed"].includes(
+      String(value.operation)
+    ) &&
     (!Object.hasOwn(value, "recoveryToken") ||
       (typeof value.recoveryToken === "string" &&
         TOKEN.test(value.recoveryToken))) &&
@@ -753,6 +775,23 @@ function requireBeforeHooksAdmission(
   ) {
     throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
   }
+}
+/**
+ * `state` without the retained fact and witness of one removed volume. A
+ * version 3 receipt needs at least one witness, so removing the last witness
+ * steps the receipt down to version 2.
+ */
+function receiptWithoutVolume(state: Receipt, name: string): Receipt {
+  const { storageWitnesses: _witnesses, ...rest } = state;
+  const witnesses = (state.storageWitnesses ?? []).filter(
+    (entry) => entry.name !== name
+  );
+  const storage = (state.storage ?? []).filter(
+    (volume) => volume.name !== name
+  );
+  return witnesses.length === 0
+    ? { ...rest, version: 2, storage }
+    : { ...rest, version: 3, storage, storageWitnesses: witnesses };
 }
 function parseReceipt(
   value: unknown,
@@ -1169,15 +1208,103 @@ function hookComplete<T>(result: {
 }): boolean {
   return result.outcome === "complete" && result.ready;
 }
+/**
+ * A seed runs only on an instance that has never had a current generation, a
+ * retained birth or a witness, or resumes its own interrupted seed. A pending
+ * seed is never started, run, stopped or recovered by another operation: only
+ * a seed resume or the abandon transition may end it, so an enrolled target
+ * that may hold a partial copy is never adopted as current by `down --recover`.
+ */
+function admitSeed<T>(
+  input: NativeComposeEffectOptions<T>,
+  state: Receipt
+): void {
+  if (input.operation !== "seed") {
+    if (state.pending?.operation === "seed") {
+      throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+    }
+    return;
+  }
+  if (
+    input.afterHooks !== undefined ||
+    input.downHooks !== undefined ||
+    input.projection !== undefined ||
+    input.beforeComplete !== undefined ||
+    input.captureStorage !== undefined ||
+    input.storageWitnesses?.kind !== "directory-xattr"
+  ) {
+    refuse();
+  }
+  if (state.current !== null || state.beforeHooks !== null) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+  if (input.recoverPending === true) {
+    if (
+      state.pending?.operation !== "seed" ||
+      state.pending.generationId !== input.generation.generationId
+    ) {
+      throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+    }
+    return;
+  }
+  if (
+    state.pending !== null ||
+    (state.storage?.length ?? 0) !== 0 ||
+    (state.storageWitnesses?.length ?? 0) !== 0
+  ) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+}
+/** An uncommitted seed and only the witness entries it armed itself. */
+function unusedSeedTargets(state: Receipt): {
+  readonly pending: PendingReceipt;
+  readonly targets: readonly NativeComposeStorageWitnessState[];
+} {
+  const pending = state.pending;
+  if (
+    state.current !== null ||
+    state.beforeHooks !== null ||
+    pending === null ||
+    pending.operation !== "seed"
+  ) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+  const targets = state.storageWitnesses ?? [];
+  const names = new Set(targets.map((entry) => entry.name));
+  const bound = targets.every(
+    (entry) =>
+      entry.generationId === pending.generationId &&
+      entry.pendingToken === pending.token &&
+      entry.admission === "initial-create" &&
+      entry.originalVolume === null
+  );
+  if (!(bound && (state.storage ?? []).every((v) => names.has(v.name)))) {
+    return refuse();
+  }
+  return { pending, targets };
+}
+function requireSeedTargetsDeclared(
+  document: Readonly<Record<string, unknown>>,
+  targets: readonly NativeComposeStorageWitnessState[]
+): void {
+  const declared = isRecord(document.volumes) ? document.volumes : {};
+  for (const entry of targets) {
+    const volume = declared[entry.storage];
+    if (!(isRecord(volume) && volume.name === entry.name)) {
+      refuse();
+    }
+  }
+}
 function admitEffect<T>(
   input: NativeComposeEffectOptions<T>,
   state: Receipt,
   mode: "prepare" | "saved" | undefined,
   admission: { readonly carrierRecovery: boolean }
 ): void {
-  if (!["up", "restart", "run", "down"].includes(input.operation)) {
+  if (!["up", "restart", "run", "down", "seed"].includes(input.operation)) {
     refuse();
   }
+  admitSeed(input, state);
   admitDownHooks(input, state);
   admitWitnessEffect(input.operation, input.recoverPending, state);
   if (
@@ -1209,7 +1336,7 @@ function admitEffect<T>(
   if (
     state.pending !== null &&
     !(
-      input.operation === "down" &&
+      (input.operation === "down" || input.operation === "seed") &&
       input.recoverPending === true &&
       input.generation.generationId === state.pending.generationId
     )
@@ -1231,6 +1358,10 @@ function completedReceipt(
 ): Receipt {
   if (operation === "up" || operation === "restart") {
     return { ...state, current: anchor, stopped: false, pending: null };
+  }
+  if (operation === "seed") {
+    // Filled and re-proved storage becomes current with nothing running.
+    return { ...state, current: anchor, stopped: true, pending: null };
   }
   if (operation === "run") {
     return {
@@ -1277,6 +1408,63 @@ export type NativeComposeMutation = {
     readonly outcome: "complete" | "uncertain";
     readonly value: T;
   }>;
+  /**
+   * Abandon an uncommitted seed (HACK-2905). Only a receipt whose current
+   * generation was never set and whose pending operation is `seed` qualifies:
+   * every other operation refuses while a seed is pending, so no workload can
+   * have mounted its targets. Every witness entry must be bound to that exact
+   * pending seed with `initial-create` admission. `remove` receives exactly
+   * those targets and must leave each one absent; it proves on the engine that
+   * each present volume is the one this seed provisioned and that no container
+   * references it. The store then removes their private witness slots and
+   * resets the receipt to a fresh instance. A crash at any point leaves the
+   * pending seed in place, so the transition can be run again.
+   */
+  abandonUnusedSeed(opts: {
+    readonly assertFresh: () => Promise<void>;
+    readonly remove: (input: {
+      readonly generation: NativeComposeGeneration;
+      readonly targets: readonly NativeComposeStorageWitnessState[];
+    }) => Promise<void>;
+  }): Promise<void>;
+  /**
+   * Remove a stopped instance's retained data (HACK-3019). Only a receipt whose
+   * stop completed and was saved qualifies: stopped, nothing pending, no host
+   * hook intent and no storage witness work. The targets are the receipt's own
+   * retained storage facts (name, storage key and engine birth), never a name
+   * match. `verify` receives every target before any removal and refuses by
+   * throwing; nothing is removed then. `remove` then receives one target at a
+   * time and must leave it absent; after each one the store saves the receipt
+   * without that fact and witness, and only then retires its witness slot
+   * (a recorded witness with no slot would never settle). Slots an earlier,
+   * interrupted run left unrecorded are retired first. Once every target is gone the
+   * receipt is reset to a fresh instance, so the next `up` creates new volumes.
+   * A failure part-way keeps the facts of the targets not yet removed. A
+   * receipt that never recorded storage is unchanged; one with an empty list
+   * (every fact forgotten) is reset like a full removal. Returns the number of
+   * targets.
+   */
+  removeRetainedData(opts: {
+    readonly verify: (
+      targets: readonly NativeComposeRetainedVolume[]
+    ) => Promise<void>;
+    readonly remove: (target: NativeComposeRetainedVolume) => Promise<void>;
+  }): Promise<number>;
+  /**
+   * `hack down --remove-data` retry (HACK-3019): drop the retained facts of
+   * volumes the engine no longer lists, so the stop's ownership check, which
+   * requires every retained volume, can run again after a removal whose
+   * outcome was lost (a cancelled probe, or a crash before the receipt save).
+   * Dropping a fact removes no data; the witness slots are retired after the
+   * receipt is saved. Runs only on a settled, stopped receipt;
+   * otherwise it changes nothing. `absent` returns the names of the given
+   * targets that no volume has. Returns the names dropped.
+   */
+  forgetAbsentRetainedData(opts: {
+    readonly absent: (
+      targets: readonly NativeComposeRetainedVolume[]
+    ) => Promise<readonly string[]>;
+  }): Promise<readonly string[]>;
 };
 export type NativeComposeGenerationStore = {
   readonly identity: NativeComposeIdentity;
@@ -1316,14 +1504,163 @@ export type NativeComposeGenerationStore = {
  * identity without reading authored contents or managed env. It cannot publish/start.
  * Held directories and effect-time checks detect rebinding, but cannot freeze arbitrary
  * outside edits. Locks are never stolen; interrupted locks require explicit recovery.
- * No API removes generations or persistent engine data.
+ * No API removes generations or persistent engine data; only `abandonUnusedSeed`
+ * hands an uncommitted seed's own targets to its caller's removal callback.
  */
 export async function openNativeComposeGenerationStore(opts: {
   readonly projectRoot: string;
   readonly instance: string | null;
   readonly mode?: "prepare" | "saved";
 }): Promise<NativeComposeGenerationStore> {
+  return await openStore({ ...opts, absentWhenMissing: false });
+}
+
+/**
+ * Saved mode, for a caller that treats "never started here" as an answer
+ * rather than a refusal: `null` when this instance's private state path stops
+ * at a missing entry (`.hack/.internal`, the store root, the instance
+ * directory or its receipt). Anything present but unsafe still refuses. A
+ * concurrent first `up` can create the state just after this answer; the
+ * caller must only use `null` to report that nothing was done.
+ */
+export async function openSavedNativeComposeGenerationStoreIfPresent(opts: {
+  readonly projectRoot: string;
+  readonly instance: string | null;
+}): Promise<NativeComposeGenerationStore | null> {
+  try {
+    return await openStore({ ...opts, mode: "saved", absentWhenMissing: true });
+  } catch (error) {
+    if (error instanceof NativeComposeStoreAbsent) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/** Missing saved state: a refusal everywhere except the open that asked. */
+class NativeComposeStoreAbsent extends NativeComposeGenerationError {
+  constructor() {
+    super("E_NATIVE_COMPOSE_STATE");
+  }
+}
+
+/** With `enabled`, a missing `path` ends the open as absent state. */
+async function requireStatePresent(
+  path: string,
+  enabled: boolean
+): Promise<void> {
+  if (!enabled) {
+    return;
+  }
+  const missing = await lstat(path).then(
+    () => false,
+    (error: unknown) => hasCode(error, "ENOENT")
+  );
+  if (missing) {
+    throw new NativeComposeStoreAbsent();
+  }
+}
+
+/** A stopped receipt with no pending operation, hook or witness work. */
+async function isSettledStop(state: Receipt): Promise<boolean> {
+  return (
+    state.stopped &&
+    state.pending === null &&
+    state.beforeHooks === null &&
+    !(await witnessWorkPending(state))
+  );
+}
+
+/** Removal of retained data starts only from a settled, stopped receipt. */
+async function requireSettledStop(state: Receipt): Promise<void> {
+  if (!(await isSettledStop(state))) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+}
+
+/** `state` without the facts and witnesses of `names`. */
+function receiptWithoutVolumes(
+  state: Receipt,
+  names: readonly string[]
+): Receipt {
+  let next = state;
+  for (const name of names) {
+    next = receiptWithoutVolume(next, name);
+  }
+  return next;
+}
+
+const SLOT_NAME = /^[0-9a-f]{64}$/;
+
+/**
+ * Retire the witness slots of `names`. Call only after a saved receipt no
+ * longer records them: a recorded v3 witness whose slot is gone reads as
+ * pending carrier work, so the stop never settles again and the next retry
+ * cannot forget or remove the volume. A slot left behind by an interruption
+ * here is retired by `retireUnrecordedSlots` on the next removal.
+ */
+async function retireSlots(opts: {
+  readonly slots: string;
+  readonly names: readonly string[];
+}): Promise<void> {
+  for (const name of opts.names) {
+    await rm(join(opts.slots, hash(name)), { recursive: true, force: true });
+  }
+}
+
+/**
+ * Retire every slot of this instance that `state` does not record. Call only
+ * under the mutation lock from a settled stop: no seed is in progress, so an
+ * unrecorded slot names no engine object, and left behind it would refuse
+ * the next seed's exclusive slot creation for the same fixed name.
+ */
+async function retireUnrecordedSlots(opts: {
+  readonly slots: string;
+  readonly state: Receipt;
+}): Promise<void> {
+  const recorded = new Set(
+    [...(opts.state.storage ?? []), ...(opts.state.storageWitnesses ?? [])].map(
+      (entry) => hash(entry.name)
+    )
+  );
+  const entries = await readdir(opts.slots, { withFileTypes: true }).catch(
+    (error: unknown) => {
+      if (hasCode(error, "ENOENT")) {
+        return [];
+      }
+      throw error;
+    }
+  );
+  for (const entry of entries) {
+    if (
+      entry.isDirectory() &&
+      SLOT_NAME.test(entry.name) &&
+      !recorded.has(entry.name)
+    ) {
+      await rm(join(opts.slots, entry.name), { recursive: true, force: true });
+    }
+  }
+}
+
+/** The retained names among `targets` that `absent` reports gone. */
+function absentRetainedNames(
+  targets: readonly NativeComposeRetainedVolume[],
+  absent: readonly string[]
+): string[] {
+  const gone = new Set(absent);
+  return targets.map((target) => target.name).filter((name) => gone.has(name));
+}
+
+async function openStore(opts: {
+  readonly projectRoot: string;
+  readonly instance: string | null;
+  readonly mode?: "prepare" | "saved";
+  /** Only with `mode: "saved"`: see `openSavedNativeComposeGenerationStoreIfPresent`. */
+  readonly absentWhenMissing: boolean;
+}): Promise<NativeComposeGenerationStore> {
   const directories: HeldDirectory[] = [];
+  const requirePresent = (path: string) =>
+    requireStatePresent(path, opts.absentWhenMissing);
   try {
     const checkoutRoot = resolve(opts.projectRoot);
     if (
@@ -1381,6 +1718,24 @@ export async function openNativeComposeGenerationStore(opts: {
           : { dev: gitIdentity.dev, ino: gitIdentity.ino },
     };
     const internal = join(checkoutRoot, ".hack", ".internal");
+    // HACK-3020: in saved mode an absent store folder means no start was
+    // ever prepared for this checkout or instance. That is not unsafe state,
+    // so it gets its own error; anything else still refuses as before. An
+    // open that asked for absent state as an answer gets it from
+    // `requirePresent` instead.
+    const requireSaved = async (path: string) => {
+      if (opts.mode !== "saved" || opts.absentWhenMissing) {
+        return;
+      }
+      const absent = await lstat(path).then(
+        () => false,
+        (error: unknown) => hasCode(error, "ENOENT")
+      );
+      if (absent) {
+        throw new NativeComposeNotStartedError();
+      }
+    };
+    await requireSaved(internal);
     if (opts.mode !== "saved") {
       try {
         await mkdir(internal, { mode: 0o700 });
@@ -1390,12 +1745,15 @@ export async function openNativeComposeGenerationStore(opts: {
         }
       }
     }
+    await requirePresent(internal);
     directories.push(await holdDirectory(internal, false));
     const root = join(internal, "native-compose");
+    await requireSaved(root);
     const ownedDirectory = async (path: string) =>
       opts.mode === "saved"
         ? await holdDirectory(path, true)
         : await privateDirectory(path);
+    await requirePresent(root);
     directories.push(await ownedDirectory(root));
     const ignorePath = join(root, ".gitignore");
     const ignore = await privateIgnore(ignorePath, opts.mode !== "saved");
@@ -1406,6 +1764,8 @@ export async function openNativeComposeGenerationStore(opts: {
       instance: opts.instance,
     });
     const instanceRoot = join(root, instanceId);
+    await requireSaved(instanceRoot);
+    await requirePresent(instanceRoot);
     directories.push(await ownedDirectory(instanceRoot));
     const generationsRoot = join(instanceRoot, "generations");
     const leasesRoot = join(instanceRoot, "leases");
@@ -1461,6 +1821,7 @@ export async function openNativeComposeGenerationStore(opts: {
           throw error;
         }
         if (opts.mode === "saved") {
+          await requirePresent(receiptPath);
           refuse();
         }
         const initialIdentity = {
@@ -2107,6 +2468,10 @@ export async function openNativeComposeGenerationStore(opts: {
               !(
                 (effectOperation === "up" ||
                   effectOperation === "restart" ||
+                  (effectOperation === "seed" &&
+                    (!intent ||
+                      (intent.admission === "initial-create" &&
+                        intent.carrier === "directory-xattr"))) ||
                   (effectOperation === "run" &&
                     coldStoragePending !== null &&
                     JSON.stringify(activePending) ===
@@ -2824,6 +3189,133 @@ export async function openNativeComposeGenerationStore(opts: {
                 });
                 throw error;
               }
+            },
+            async abandonUnusedSeed(options) {
+              const captured = Object.freeze({ ...options });
+              await runAction(async () => {
+                requireActive();
+                if (opts.mode === "saved") {
+                  refuse();
+                }
+                const state = await receipt();
+                const { pending, targets } = unusedSeedTargets(state);
+                const generation = await load(pending.generationId, {
+                  generationId: pending.generationId,
+                  manifestHash: pending.manifestHash,
+                  manifest: pending.manifest,
+                });
+                const document = await readGenerationDocument(generation);
+                requireSeedTargetsDeclared(document, targets);
+                await assertFresh(captured.assertFresh);
+                await captured.remove({
+                  generation,
+                  targets: structuredClone(targets),
+                });
+                await assertFresh(captured.assertFresh);
+                requireActive();
+                const latest = await receipt();
+                if (JSON.stringify(latest) !== JSON.stringify(state)) {
+                  return refuse();
+                }
+                // The volumes are proven absent, so their slots no longer name
+                // any engine object. A slot left behind would refuse the next
+                // seed's exclusive slot creation for the same fixed name.
+                const slots = join(instanceRoot, "storage-witnesses");
+                for (const entry of targets) {
+                  await rm(join(slots, hash(entry.name)), {
+                    recursive: true,
+                    force: true,
+                  });
+                }
+                await check();
+                await save({
+                  version: 1,
+                  identity: ownedIdentity,
+                  checkout: checkoutAnchor,
+                  current: null,
+                  stopped: true,
+                  pending: null,
+                  beforeHooks: null,
+                });
+              });
+            },
+            async removeRetainedData(options) {
+              const captured = Object.freeze({ ...options });
+              return await runAction(async () => {
+                requireActive();
+                const state = await receipt();
+                await requireSettledStop(state);
+                // A receipt that never recorded storage is left as it is. One
+                // whose facts were all forgotten still starts over below.
+                if (state.storage === undefined) {
+                  return 0;
+                }
+                const targets = state.storage;
+                const slots = join(instanceRoot, "storage-witnesses");
+                // An earlier run may have saved a receipt and stopped before
+                // retiring the slot it no longer records.
+                await retireUnrecordedSlots({ slots, state });
+                await captured.verify(structuredClone(targets));
+                let latest = state;
+                for (const target of targets) {
+                  requireActive();
+                  if (
+                    JSON.stringify(await receipt()) !== JSON.stringify(latest)
+                  ) {
+                    return refuse();
+                  }
+                  await captured.remove(structuredClone(target));
+                  // The volume is gone: its fact and witness slot no longer
+                  // name an engine object. A kept fact would refuse every
+                  // later command, whose ownership check requires it. The
+                  // receipt is saved first; see `retireSlots`.
+                  await check();
+                  await save(receiptWithoutVolume(latest, target.name));
+                  latest = await receipt();
+                  await retireSlots({ slots, names: [target.name] });
+                }
+                requireActive();
+                await check();
+                await save({
+                  version: 1,
+                  identity: ownedIdentity,
+                  checkout: checkoutAnchor,
+                  current: null,
+                  stopped: true,
+                  pending: null,
+                  beforeHooks: null,
+                });
+                return targets.length;
+              });
+            },
+            async forgetAbsentRetainedData(options) {
+              const captured = Object.freeze({ ...options });
+              return await runAction(async () => {
+                requireActive();
+                const state = await receipt();
+                const targets = state.storage ?? [];
+                if (targets.length === 0 || !(await isSettledStop(state))) {
+                  return [];
+                }
+                const gone = absentRetainedNames(
+                  targets,
+                  await captured.absent(structuredClone(targets))
+                );
+                if (gone.length === 0) {
+                  return [];
+                }
+                requireActive();
+                if (JSON.stringify(await receipt()) !== JSON.stringify(state)) {
+                  return refuse();
+                }
+                await check();
+                await save(receiptWithoutVolumes(state, gone));
+                await retireSlots({
+                  slots: join(instanceRoot, "storage-witnesses"),
+                  names: gone,
+                });
+                return gone;
+              });
             },
           };
           Object.defineProperty(mutation, "materialAuthority", {

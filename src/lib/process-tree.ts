@@ -12,6 +12,9 @@ export type ProcessIdentityRow = {
    */
   readonly zombie: boolean;
 };
+/** The default {@link readProcessIdentities} hang guard. */
+export const PROCESS_CENSUS_DEFAULT_TIMEOUT_MS = 2000;
+
 const IDENTITY_ROW = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/;
 
 /**
@@ -25,8 +28,13 @@ const IDENTITY_ROW = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/;
  *
  * Zombie rows are kept and flagged, not dropped: each caller decides whether
  * an exited, unreaped process still counts for its purpose.
+ *
+ * `timeoutMs` is a hang guard: `ps` is killed after it and the read returns
+ * `[]`. Callers whose budgets are documented in terms of the default keep it.
  */
-export async function readProcessIdentities(): Promise<ProcessIdentityRow[]> {
+export async function readProcessIdentities(
+  opts: { readonly timeoutMs?: number } = {}
+): Promise<ProcessIdentityRow[]> {
   try {
     const proc = Bun.spawn(
       ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="],
@@ -35,7 +43,7 @@ export async function readProcessIdentities(): Promise<ProcessIdentityRow[]> {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
-        timeout: 2000,
+        timeout: opts.timeoutMs ?? PROCESS_CENSUS_DEFAULT_TIMEOUT_MS,
       }
     );
     const output = await new Response(proc.stdout).text();
@@ -85,16 +93,22 @@ export function selectProcessTree(
   return tree;
 }
 
-/** Revalidate start times before signalling a captured tree, including reparented descendants. */
+/**
+ * Revalidate start times before signalling a captured tree, including
+ * reparented descendants. A failed census signals nothing.
+ */
 export async function signalVerifiedProcessTree(
   tree: readonly ProcessIdentityRow[],
-  signal: NodeJS.Signals
+  signal: NodeJS.Signals,
+  opts: { readonly censusTimeoutMs?: number } = {}
 ): Promise<void> {
   if (!tree.length) {
     return;
   }
   const live = new Map(
-    (await readProcessIdentities()).map((row) => [row.pid, row.birth])
+    (await readProcessIdentities({ timeoutMs: opts.censusTimeoutMs })).map(
+      (row) => [row.pid, row.birth]
+    )
   );
   for (const row of [...tree].reverse()) {
     if (live.get(row.pid) !== row.birth) {

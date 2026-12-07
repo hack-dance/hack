@@ -512,3 +512,107 @@ fn managed_values_never_enter_public_create_configuration() {
     let (_, pending) = prepared.into_parts().unwrap();
     assert_eq!(pending.len(), 1);
 }
+
+/// HACK-2908: a routed project prepared for a publishing owner.
+fn prepare_routed(project: Value) -> native_input::Prepared {
+    let request = request(project, json!({"web":{}, "api":{}}));
+    let namespace = "a".repeat(64);
+    let run = "b".repeat(32);
+    let scope = native_input::Scope {
+        namespace: &namespace,
+        run: &run,
+    };
+    let permit = crate::project::native::RoutePermit::publishing_owner();
+    let values = ManagedValues::new();
+    let review = native_input::Review::new(
+        scope,
+        crate::project::native::review_routed(&request, &[], &permit)
+            .unwrap()
+            .review_identity(),
+    )
+    .unwrap();
+    native_input::prepare_routed(
+        native_input::PrepareOptions {
+            compile: CompileOptions {
+                request: &request,
+                profiles: &[],
+                managed_values: &values,
+            },
+            scope,
+            expected_review: &review,
+            deadline: Instant::now() + Duration::from_secs(60),
+        },
+        &permit,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_publishing_owners_route_reaches_its_resource_and_a_valid_receipt() {
+    let routed = json!({"schema_version":1,"name":"fixture",
+        "services":{"web":{"image":image()},"api":{"image":image()}},
+        "routes":{"http":{"web":{"service":"web","port":80,"hostname":"project"}}}});
+    let prepared = prepare_routed(routed);
+    let config = configuration(&prepared, OWNER).unwrap();
+    let expected = crate::project::RoutingPlan {
+        hostnames: vec!["fixture.hack.local".into()],
+        port: 80,
+    };
+    assert_eq!(
+        config.resources()["container:web"].routing.as_ref(),
+        Some(&expected)
+    );
+    assert!(config.resources()["container:api"].routing.is_none());
+    assert!(config.resources()["network:default"].routing.is_none());
+    let boot = "12345678-abcd-abcd-abcd-123456789abc";
+    let receipt = Receipt::preparing(&config, OWNER, boot).unwrap();
+    let run = "b".repeat(32);
+    receipt.validate(&run, OWNER).unwrap();
+    // The journal accepts one reviewed route, never a second or a malformed one.
+    let mut second = receipt.clone();
+    second.resources.get_mut("container:api").unwrap().routing = Some(expected.clone());
+    assert!(second.validate(&run, OWNER).is_err());
+    for broken in [
+        crate::project::RoutingPlan {
+            hostnames: vec![],
+            port: 80,
+        },
+        crate::project::RoutingPlan {
+            hostnames: vec!["Fixture.hack.local".into()],
+            port: 80,
+        },
+        crate::project::RoutingPlan {
+            hostnames: vec!["fixture.hack.local".into()],
+            port: 0,
+        },
+    ] {
+        let mut changed = receipt.clone();
+        changed.resources.get_mut("container:web").unwrap().routing = Some(broken);
+        assert!(changed.validate(&run, OWNER).is_err());
+    }
+    let mut network = receipt.clone();
+    network
+        .resources
+        .get_mut("network:default")
+        .unwrap()
+        .routing = Some(expected);
+    assert!(network.validate(&run, OWNER).is_err());
+}
+
+#[test]
+fn an_ordinary_owner_still_refuses_the_same_routed_project() {
+    let routed = json!({"schema_version":1,"name":"fixture",
+        "services":{"web":{"image":image()}},
+        "routes":{"http":{"web":{"service":"web","port":80,"hostname":"project"}}}});
+    let request = request(routed, json!({"web":{}}));
+    let namespace = "a".repeat(64);
+    let run = "b".repeat(32);
+    let scope = native_input::Scope {
+        namespace: &namespace,
+        run: &run,
+    };
+    assert_eq!(
+        native_input::review(&request, &[], scope).unwrap_err().code,
+        "native_graph_subset"
+    );
+}

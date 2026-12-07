@@ -185,8 +185,22 @@ export function captureLoggedProblems(): {
   };
 }
 
+/**
+ * Debug lines are for diagnosing Hack itself: they print only with
+ * `HACK_DEBUG=1`, the same switch that shows stacks for closed errors
+ * (HACK-2938). Without it the console backend printed `DEBUG: ...` into
+ * ordinary command output.
+ */
+function debugEnabled(): boolean {
+  const value = (process.env.HACK_DEBUG ?? "").trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes" || value === "on";
+}
+
 export const logger: Logger = (() => {
   const emit = (level: LogLevel, input: LogInput) => {
+    if (level === "debug" && !debugEnabled()) {
+      return;
+    }
     if (problemSink && (level === "warn" || level === "error")) {
       problemSink(input.message);
     }

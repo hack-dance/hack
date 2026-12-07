@@ -798,6 +798,8 @@ impl UmaskGuard {
 
     /// Return the previous umask that will be restored when this guard drops.
     pub fn previous_mask(&self) -> u32 {
+        // `libc::mode_t` is `u16` on macOS and `u32` on Linux.
+        #[allow(clippy::useless_conversion)]
         u32::from(self.previous)
     }
 }

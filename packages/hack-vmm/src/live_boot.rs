@@ -145,7 +145,9 @@ pub fn stage_minimal_rootfs(
     if agent_len == 0 || agent_len > MAX_STAGE_AGENT_BYTES {
         return Err(VmmError::invalid_input(
             "agent",
-            format!("agent binary size {agent_len} must be between 1 and {MAX_STAGE_AGENT_BYTES} bytes"),
+            format!(
+                "agent binary size {agent_len} must be between 1 and {MAX_STAGE_AGENT_BYTES} bytes"
+            ),
         ));
     }
 
@@ -517,7 +519,10 @@ pub struct LiveBootOptions {
 
 impl LiveBootOptions {
     /// Construct default probe-and-exit options for a config and `libkrun` path.
-    pub fn probe_and_exit(config_path: impl Into<PathBuf>, libkrun_path: impl Into<PathBuf>) -> Self {
+    pub fn probe_and_exit(
+        config_path: impl Into<PathBuf>,
+        libkrun_path: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             config_path: config_path.into(),
             libkrun_path: libkrun_path.into(),
@@ -718,7 +723,10 @@ fn library_path_env_var() -> &'static str {
 
 /// Prepend `libkrun_path`'s parent directory to the platform dynamic loader search
 /// path so sibling `libkrunfw.5.dylib` is resolved automatically.
-pub fn build_library_search_path(libkrun_path: &Path, existing: Option<&OsString>) -> Option<OsString> {
+pub fn build_library_search_path(
+    libkrun_path: &Path,
+    existing: Option<&OsString>,
+) -> Option<OsString> {
     let parent = libkrun_path.parent()?;
     if parent.as_os_str().is_empty() {
         return existing.cloned();
@@ -759,10 +767,12 @@ pub fn probe_session(
 ) -> Result<SessionProbeOutcome, VmmError> {
     let (memory_stats, memory_stats_ms) = if session.has_capability(CAP_MEMORY) {
         let t0 = Instant::now();
-        let stats = session.memory_stats().map_err(|source| VmmError::Protocol {
-            context: "querying guest MemoryStats",
-            source,
-        })?;
+        let stats = session
+            .memory_stats()
+            .map_err(|source| VmmError::Protocol {
+                context: "querying guest MemoryStats",
+                source,
+            })?;
         let elapsed = duration_ms(t0.elapsed());
         (
             Some(MemoryStatsSummary {
@@ -837,10 +847,12 @@ pub fn probe_session(
     };
 
     let shutdown_requested = if request_shutdown && session.has_capability(CAP_POWER) {
-        session.shutdown(true).map_err(|source| VmmError::Protocol {
-            context: "requesting graceful guest shutdown",
-            source,
-        })?;
+        session
+            .shutdown(true)
+            .map_err(|source| VmmError::Protocol {
+                context: "requesting graceful guest shutdown",
+                source,
+            })?;
         true
     } else {
         false
@@ -1512,7 +1524,8 @@ impl LiveBootRunner {
                     cold_done_ms = Some(duration_ms(spawn_started.elapsed()));
                 }),
             )?;
-            let cold_total_ms = cold_done_ms.unwrap_or_else(|| duration_ms(spawn_started.elapsed()));
+            let cold_total_ms =
+                cold_done_ms.unwrap_or_else(|| duration_ms(spawn_started.elapsed()));
 
             let proto_ver = session.version;
             let proto_caps = session.capabilities;
@@ -1785,14 +1798,7 @@ impl LiveBootRunner {
             let proto_ver = session.version;
             let proto_caps = session.capabilities;
             drop(stream);
-            break (
-                proto_ver,
-                proto_caps,
-                hello_ms,
-                ready_ms,
-                facts,
-                outcome,
-            );
+            break (proto_ver, proto_caps, hello_ms, ready_ms, facts, outcome);
         };
 
         let shutdown_t0 = Instant::now();
@@ -1896,7 +1902,8 @@ pub fn sample_process_footprint(pid: u32) -> Option<HostFootprintSample> {
         pid,
         rss_kib: info.ri_resident_size / 1024,
         phys_footprint_kib,
-        max_phys_footprint_kib: (info.ri_lifetime_max_phys_footprint / 1024).max(phys_footprint_kib),
+        max_phys_footprint_kib: (info.ri_lifetime_max_phys_footprint / 1024)
+            .max(phys_footprint_kib),
     })
 }
 
@@ -2064,10 +2071,7 @@ impl LiveContainerOptions {
                 "container id must match [a-zA-Z0-9_-]{1,64}",
             ));
         }
-        let timeout_ms = self
-            .timeout
-            .as_millis()
-            .clamp(1, 600_000) as u32;
+        let timeout_ms = self.timeout.as_millis().clamp(1, 600_000) as u32;
         Ok(ContainerRunSpec {
             id,
             erofs_devices: self.erofs_devices.clone(),
@@ -2169,14 +2173,18 @@ pub struct LiveContainerReport {
     pub host_footprint_after_trim: Option<HostFootprintSample>,
 }
 
-fn query_memory_stats_opt(session: &mut Session<'_>) -> Result<Option<MemoryStatsSummary>, VmmError> {
+fn query_memory_stats_opt(
+    session: &mut Session<'_>,
+) -> Result<Option<MemoryStatsSummary>, VmmError> {
     if !session.has_capability(CAP_MEMORY) {
         return Ok(None);
     }
-    let stats = session.memory_stats().map_err(|source| VmmError::Protocol {
-        context: "querying guest MemoryStats",
-        source,
-    })?;
+    let stats = session
+        .memory_stats()
+        .map_err(|source| VmmError::Protocol {
+            context: "querying guest MemoryStats",
+            source,
+        })?;
     Ok(Some(MemoryStatsSummary {
         total_kib: stats.total_kib,
         available_kib: stats.available_kib,
@@ -2326,10 +2334,12 @@ fn run_container_session_inner(
     };
 
     let shutdown_requested = if request_shutdown && session.has_capability(CAP_POWER) {
-        session.shutdown(true).map_err(|source| VmmError::Protocol {
-            context: "requesting graceful guest shutdown",
-            source,
-        })?;
+        session
+            .shutdown(true)
+            .map_err(|source| VmmError::Protocol {
+                context: "requesting graceful guest shutdown",
+                source,
+            })?;
         true
     } else {
         false
@@ -2371,10 +2381,12 @@ impl HostTcpVsockProxy {
             context: "reading host TCP proxy local address",
             source,
         })?;
-        listener.set_nonblocking(true).map_err(|source| VmmError::Io {
-            context: "configuring host TCP proxy nonblocking",
-            source,
-        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| VmmError::Io {
+                context: "configuring host TCP proxy nonblocking",
+                source,
+            })?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_loop = Arc::clone(&stop);
@@ -2933,7 +2945,10 @@ pub fn bench_stack_session(
         if code != 200 || body.is_empty() {
             return Err(VmmError::supervisor(
                 "bench_stack",
-                format!("HTTP request #{idx} returned status {code} (body len={})", body.len()),
+                format!(
+                    "HTTP request #{idx} returned status {code} (body len={})",
+                    body.len()
+                ),
             ));
         }
         http_samples_ms.push(elapsed_ms);
@@ -3090,10 +3105,12 @@ pub fn bench_stack_session(
     };
 
     let shutdown_requested = if request_shutdown && session.has_capability(CAP_POWER) {
-        session.shutdown(true).map_err(|source| VmmError::Protocol {
-            context: "requesting graceful guest shutdown",
-            source,
-        })?;
+        session
+            .shutdown(true)
+            .map_err(|source| VmmError::Protocol {
+                context: "requesting graceful guest shutdown",
+                source,
+            })?;
         true
     } else {
         false
@@ -3212,7 +3229,12 @@ mod tests {
     }
 
     impl BootstrapOps for MockDiskBootstrap {
-        fn mount_virtiofs(&self, _tag: &str, _guest_path: &Path, _readonly: bool) -> io::Result<()> {
+        fn mount_virtiofs(
+            &self,
+            _tag: &str,
+            _guest_path: &Path,
+            _readonly: bool,
+        ) -> io::Result<()> {
             Ok(())
         }
 
@@ -3300,7 +3322,9 @@ mod tests {
             fs::read(&report.init_path).unwrap(),
             b"\x7fELF-static-arm64-agent-payload"
         );
-        for sub in ["proc", "sys", "dev", "run", "tmp", "mnt", "etc", "storage", "sbin"] {
+        for sub in [
+            "proc", "sys", "dev", "run", "tmp", "mnt", "etc", "storage", "sbin",
+        ] {
             assert!(out_dir.join(sub).is_dir(), "missing staged /{sub}");
         }
         assert_eq!(
@@ -3363,10 +3387,7 @@ mod tests {
     #[test]
     fn erofs_verify_spec_validates_paths() {
         let spec = ErofsVerifySpec::new("/mnt/erofs", "/etc/os-release");
-        assert_eq!(
-            spec.full_guest_path().unwrap(),
-            "/mnt/erofs/etc/os-release"
-        );
+        assert_eq!(spec.full_guest_path().unwrap(), "/mnt/erofs/etc/os-release");
 
         let bad_mount = ErofsVerifySpec::new("/", "file.txt");
         assert!(bad_mount.full_guest_path().is_err());

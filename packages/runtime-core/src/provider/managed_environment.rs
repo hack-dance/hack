@@ -489,6 +489,23 @@ fn receive_forwarded_scoped(
     )
 }
 
+/// Decode a version-1 envelope in a test without a private descriptor or the
+/// launcher feature; the same closed codec and scope checks apply.
+#[cfg(test)]
+pub(crate) fn decode_for_test(
+    bytes: &[u8],
+    expected_plan: &str,
+    run: &str,
+) -> Result<Managed, CandidateError> {
+    parse_scoped(
+        bytes,
+        expected_plan,
+        run,
+        Instant::now(),
+        Scope::Application,
+    )
+}
+
 pub fn receive(fd: OwnedFd, expected_plan: &str, run: &str) -> Result<Managed, CandidateError> {
     receive_scoped(fd, expected_plan, run, Scope::Application)
 }

@@ -1,14 +1,20 @@
 {
   "name": "hack",
+  "displayName": "Hack",
   "version": "4.3.1",
   "description": "Operate and onboard Hack-managed local development environments.",
   "author": {
     "name": "Hack Dance LLC",
     "url": "https://github.com/hack-dance"
   },
-  "homepage": "https://github.com/hack-dance/hack",
+  "homepage": "https://hack.foo",
+  "documentationUrl": "https://hack.foo/docs/v5",
   "repository": "https://github.com/hack-dance/hack",
   "license": "MIT",
   "keywords": ["local-development", "docker", "developer-tools", "agents"],
+  "icon": "./assets/icon.png",
+  "engines": {
+    "claude-code": ">=2.1.275"
+  },
   "skills": "./skills/"
 }

@@ -49,7 +49,8 @@ Notes:
 bun run build:release
 ```
 
-Each host writes its archive and the standard and slim download installers:
+Each host writes its archive and the standard and slim download installers. A local
+build's installers carry the digest of that host's archive only:
 - `dist/release/hack-<version>-<platform>-<arch>.tar.gz`
 - `dist/release/hack-install.sh` and `hack-<version>-install.sh`
 - `dist/release/hack-codex-install.sh` and `hack-<version>-codex-install.sh`
@@ -133,7 +134,22 @@ Environment overrides:
 - `HACK_INSTALL_NONINTERACTIVE=1`: skip prompts. Homebrew packages are reported as manual commands.
 - `HACK_INSTALL_TAG`: override release tag (top-level installer)
 - `HACK_INSTALL_VERSION`: override version (top-level installer)
-- `HACK_RELEASE_BASE_URL`: override download base URL (top-level installer)
+- `HACK_RELEASE_BASE_URL`: override the archive download base URL (top-level installer).
+  The digest never comes from this URL.
+- `TMPDIR`: where the top-level installer keeps its download and extraction scratch
+  (`/tmp` when unset), on Linux and macOS alike. The scratch is removed on exit.
+- `HACK_INSTALL_SHA256`: the expected archive SHA-256 (top-level installer); overrides
+  the digest written into the installer.
+
+Archive verification (top-level installer, `scripts/installer/stable-download.ts`):
+the archive is checked before it is unpacked, against `HACK_INSTALL_SHA256`, else the
+digest rendered into the installer, else `hack-<version>-SHA256SUMS` from the official
+release. The release workflow renders the installers and that checksum file once, in
+its publish job, from all four final archives, and then checks the folder it is about
+to publish (`scripts/installer/check-stable-release-assets.ts`). A `stable-dry-run` runs
+the same download, render and check steps on the dry-run archives and publishes nothing. A local `bun run build:release` pins
+only the archive it built. The `SHA256SUMS` inside the archive lists the payload files
+and cannot vouch for the archive itself.
 
 Dependency checks (macOS, inside the inner installer):
 - `chafa` (used by `hack the planet`)
@@ -156,7 +172,7 @@ The inner script can optionally run `hack global install` after setup.
   - `hack-<version>-darwin-x86_64.tar.gz`
 - Publish the install script as an asset:
   - `hack-install.sh` (latest-friendly)
-- Include `SHA256SUMS`.
+- Publish `hack-<version>-SHA256SUMS` (one line per archive) beside the archives.
 - Provide a one-line install snippet that downloads + runs the installer:
 
 ```bash

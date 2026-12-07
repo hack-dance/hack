@@ -394,7 +394,15 @@ test("HACK-3024: open resolves the configuration and the machine's HTTPS selecti
   ]);
 
   // --branch reaches the compiler as a start passes it; the resolution then
-  // carries the branch, and a branch instance has no served route.
+  // carries the branch and the branch-qualified origins (HACK-3048), and the
+  // address is the branch instance's own host.
+  const branchOrigin = "https://feature.example.hack.local";
+  const branchResolution = resolution({
+    branch: "feature",
+    project_origin: branchOrigin,
+    open_origin: branchOrigin,
+    routes: { web: { ...resolution().routes.web, origin: branchOrigin } },
+  });
   const branches: unknown[] = [];
   const branched = await nativeAuthoredOpen({
     projectRoot: "/fixture/project",
@@ -405,16 +413,31 @@ test("HACK-3024: open resolves the configuration and the machine's HTTPS selecti
       return Promise.resolve({
         ...RESOLVED,
         plan: plan({ routes: ROUTES }),
-        routing_resolution: resolution({ branch: "feature" }),
+        routing_resolution: branchResolution,
       } as never);
     },
     https: () => Promise.resolve(HTTPS),
-  }).catch((error: unknown) => error);
+  });
   expect(branches).toEqual([
     { startDir: "/fixture/project", compilerBranch: "feature" },
   ]);
-  expect(branched).toBeInstanceOf(HackCliError);
-  expect(branched).toHaveProperty(
+  expect(branched).toBe("https://feature.example.hack.local:18443");
+
+  // A resolution made for a branch the open did not name (a linked worktree's
+  // own branch) is refused: its hosts are not this instance's.
+  const worktree = await nativeAuthoredOpen({
+    projectRoot: "/fixture/project",
+    env: {},
+    resolve: () =>
+      Promise.resolve({
+        ...RESOLVED,
+        plan: plan({ routes: ROUTES }),
+        routing_resolution: branchResolution,
+      } as never),
+    https: () => Promise.resolve(HTTPS),
+  }).catch((error: unknown) => error);
+  expect(worktree).toBeInstanceOf(HackCliError);
+  expect(worktree).toHaveProperty(
     "message",
     `This project has no address on the native engine yet: ${R.branch}.`
   );
@@ -642,6 +665,45 @@ test(
 );
 
 test(
+  "HACK-3048: hack open --branch gives the branch instance's own host, and its alias with oauth.enabled",
+  async () => {
+    const cases: readonly [Shape, readonly string[], string][] = [
+      [
+        "served",
+        ["--branch", "feature"],
+        "https://feature.routed-example.hack.local:18443",
+      ],
+      [
+        "oauth",
+        ["--branch", "feature"],
+        "https://feature.routed-example.hack.gy:18443",
+      ],
+      [
+        "oauth",
+        ["--branch", "feature", "--prefer", "dev"],
+        "https://feature.routed-example.hack.local:18443",
+      ],
+      // The base instance keeps its own host beside the branch instance.
+      ["served", [], "https://routed-example.hack.local:18443"],
+    ];
+    for (const [shape, args, url] of cases) {
+      const opened = await runOpen({
+        backend: "native",
+        shape,
+        https: true,
+        args: [...args],
+      });
+      expect(opened.exit).toBe(0);
+      expect(JSON.parse(opened.stdout)).toEqual({ url });
+    }
+    expect(await Bun.file(join(directory, ".hack", ".internal")).exists()).toBe(
+      false
+    );
+  },
+  CLI_TIMEOUT_MS * 2
+);
+
+test(
   "HACK-3024: hack open names why a native-format project has no address, and never says to switch to the Compose backend",
   async () => {
     const cases: readonly [Parameters<typeof runOpen>[0], string, string][] = [
@@ -664,16 +726,6 @@ test(
         { backend: "native", shape: "served", https: true, args: ["api"] },
         "E_NATIVE_PROJECT_UNSUPPORTED",
         NATIVE_AUTHORED_OPEN_TARGET,
-      ],
-      [
-        {
-          backend: "native",
-          shape: "served",
-          https: true,
-          args: ["--branch", "feature"],
-        },
-        "E_NATIVE_PROJECT_UNSUPPORTED",
-        `This project has no address on the native engine yet: ${R.branch}.`,
       ],
     ];
     for (const [input, code, message] of cases) {

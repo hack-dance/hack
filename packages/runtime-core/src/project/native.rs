@@ -331,11 +331,18 @@ fn origin_hostname(origin: &str) -> Result<&str, CandidateError> {
 /// compiler derives (HACK-3048), so its hostnames are the project host and
 /// the alias host, sorted; see [`derived_alias_origin`].
 ///
+/// A branch instance (HACK-3048) has the same shape on its own hosts: the
+/// compiler qualifies the project origin and the derived alias with the
+/// branch (`<branch>.<project>.<domain>`, `<branch>.<dev_host>`), and a
+/// pinned `routes.origin` stays pinned. The request's branch is the run's
+/// own (the selection writes `branch` from the instance it plans), so the
+/// hosts never name another instance of the project.
+///
 /// `Ok(None)` means the project declares no routing at all. Every other shape
 /// refuses with `native_graph_subset`: more than one route, another hostname,
 /// an authored alias (`routes.aliases`, `routes.oauth_alias`), an `open`
-/// preference (authored or worktree-local), a branch instance, an HTTPS
-/// upstream, an inactive or job target, or a missing resolution.
+/// preference (authored or worktree-local), an HTTPS upstream, an inactive or
+/// job target, or a missing resolution.
 ///
 /// `plan` and `resolution` must come from the same compiler call, as
 /// [`review_route`] supplies them. The checks catch a pair that disagrees on
@@ -366,7 +373,6 @@ pub fn route_intent(
         || name != resolved_name
         || !routes.aliases.is_empty()
         || routes.oauth_alias.is_some()
-        || resolution.branch.is_some()
         // A worktree-local `open` preference never reaches `plan.open`.
         || !matches!(
             resolution.open_preference_origin,

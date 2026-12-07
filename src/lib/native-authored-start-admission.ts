@@ -75,7 +75,7 @@ export const NATIVE_ROUTE_SHAPE_REASONS: Readonly<
   "local-open":
     "this checkout has a local open preference, which is not supported yet",
   branch:
-    "it is a branch instance, and a branch instance with a route is not served yet",
+    "its branch instance comes from this linked worktree, not from hack up --branch, and only an instance named with --branch is served with a route yet",
   other:
     "its route is not a shape the native engine serves yet (one HTTP route on the project hostname, on an HTTPS origin with the default port, to a port of one of the project's services)",
 };
@@ -160,11 +160,16 @@ function derivedAlias(
     : undefined;
 }
 
-/** What the plan and the resolution say besides the one route itself. */
+/**
+ * What the plan and the resolution say besides the one route itself.
+ * `instance` is the branch instance the command selected (`--branch`), or
+ * null for the base instance.
+ */
 function settingProblems(
   plan: Record<string, unknown>,
   routes: Record<string, unknown>,
-  resolution: Record<string, unknown>
+  resolution: Record<string, unknown>,
+  instance: string | null
 ): NativeRouteShapeProblem[] {
   const found: NativeRouteShapeProblem[] = [];
   if (
@@ -182,7 +187,12 @@ function settingProblems(
     // A worktree-local `open` preference never reaches `plan.open`.
     found.push("local-open");
   }
-  if (resolution.branch !== undefined) {
+  // A branch instance is served on its own hosts (HACK-3048) when its
+  // routing branch is the instance the command runs: the runtime plans the
+  // run's hosts from that instance. A linked worktree's automatic branch
+  // names hosts while the run is the checkout's base instance, so the two
+  // would disagree; it stays refused.
+  if ((resolution.branch ?? null) !== instance) {
     found.push("branch");
   }
   return found;
@@ -267,19 +277,23 @@ function oneRouteShape(opts: {
  * exactly one `routes.http` entry, on the project hostname, to a plain-HTTP
  * port of a selected service, on an HTTPS origin with the default port;
  * alone, or with the alias the compiler derives from `oauth.enabled`
- * (HACK-3048). Not served yet: an authored alias (`routes.aliases`,
- * `routes.oauth_alias`), an `open` preference (authored or worktree-local)
- * and a branch instance. Pure: no runtime or state access.
+ * (HACK-3048). A branch instance selected with `--branch` is served on the
+ * branch-qualified hosts the compiler resolves for it (HACK-3048). Not served
+ * yet: an authored alias (`routes.aliases`, `routes.oauth_alias`), an `open`
+ * preference (authored or worktree-local) and a linked worktree's automatic
+ * branch instance. Pure: no runtime or state access.
  */
-function routeShape(opts: {
-  readonly plan: unknown;
-  readonly resolution: unknown;
-}): RouteShape {
+function routeShape(opts: RouteSelection): RouteShape {
   const { plan, resolution } = opts;
   if (!(isRecord(plan) && isRecord(plan.routes) && isRecord(resolution))) {
     return { problems: ["other"] };
   }
-  const settings = settingProblems(plan, plan.routes, resolution);
+  const settings = settingProblems(
+    plan,
+    plan.routes,
+    resolution,
+    opts.instance ?? null
+  );
   const authored = records(plan.routes.http);
   const resolved = records(resolution.routes);
   if (isRecord(plan.routes.http) && Object.keys(plan.routes.http).length > 1) {
@@ -299,14 +313,24 @@ function routeShape(opts: {
   });
 }
 
+/** A plan, its routing resolution and the instance they were resolved for. */
+type RouteSelection = {
+  readonly plan: unknown;
+  readonly resolution: unknown;
+  /**
+   * The branch instance the command runs (`--branch`), or null for the base
+   * instance. The resolution must be for this instance.
+   */
+  readonly instance?: string | null;
+};
+
 /**
  * The route the native engine serves for a native-format project, or
  * undefined for every shape it does not serve yet; see {@link routeShape}.
  */
-export function nativeAuthoredRoute(opts: {
-  readonly plan: unknown;
-  readonly resolution: unknown;
-}): NativeAuthoredRouteIntent | undefined {
+export function nativeAuthoredRoute(
+  opts: RouteSelection
+): NativeAuthoredRouteIntent | undefined {
   return routeShape(opts).intent;
 }
 
@@ -342,6 +366,11 @@ export type NativeStartContext = {
    * (HACK-2947).
    */
   readonly hostProcesses?: boolean;
+  /**
+   * The branch instance the command runs (`--branch`); absent or null for
+   * the base instance (HACK-3048). `config validate` checks the base.
+   */
+  readonly instance?: string | null;
 };
 
 /**
@@ -380,7 +409,11 @@ export function nativeStartRefusals(
     plan[key] !== undefined && plan[key] !== null;
   const found: NativeStartRefusal[] = [];
   if (present("routes") && resolution !== undefined) {
-    const shape = routeShape({ plan, resolution });
+    const shape = routeShape({
+      plan,
+      resolution,
+      instance: context.instance,
+    });
     for (const problem of shape.problems) {
       // An `open` setting is reported once, under its own setting, below.
       if (problem !== "open") {

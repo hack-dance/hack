@@ -224,23 +224,45 @@ test("authored logs refuses --since with --no-follow by name before input or run
 // refused on macOS too, not only by the off-macOS platform gate. `restart
 // --json` is supported on macOS (HACK-2927);
 // tests/native-authored-refusal-codes-cli.test.ts pins it.
+// HACK-3003: the refusal names the flag or form on macOS, and the platform
+// off macOS.
+const RUN_NEEDS =
+  "hack run: it needs one service and a command, as in hack run <service> -- <command>, and --workdir must be an absolute path.";
 test.each(
   [
-    ["run", "web"],
-    ["run", "--profile", "dev", "web", "--", "true"],
-    ["run", "--env", "base", "web", "--", "true"],
-    ["run", "--workdir", "relative", "web", "--", "true"],
-  ].flatMap((args) => PLATFORMS.map((platform) => ({ args, platform })))
+    { args: ["run", "web"], onMacos: RUN_NEEDS },
+    {
+      args: ["run", "--profile", "dev", "web", "--", "true"],
+      onMacos:
+        "hack run: --profile is not supported for a native-format project on the native engine yet.",
+    },
+    {
+      args: ["run", "--env", "base", "web", "--", "true"],
+      onMacos:
+        "hack run: --env is not supported for a native-format project on the native engine yet.",
+    },
+    {
+      args: ["run", "--workdir", "relative", "web", "--", "true"],
+      onMacos: RUN_NEEDS,
+    },
+  ].flatMap((row) => PLATFORMS.map((platform) => ({ ...row, platform })))
 )("source CLI native $args on $platform refuses before compiler or runtime work", async ({
   args,
+  onMacos,
   platform,
 }) => {
   const selected = await fixture();
   const value = await invoke({ selected, args, backend: "native", platform });
   expect(value.code).toBe(1);
   expect(value.stdout + value.stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
+  const onDarwin = platform === "darwin" || process.platform === "darwin";
   expect(value.stdout + value.stderr).toContain(
-    "whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS"
+    onDarwin
+      ? onMacos
+      : "hack run: a native-format project runs on the native engine on macOS only."
+  );
+  expect(value.stdout + value.stderr).toContain(
+    "This request ran no input or runtime operation."
   );
   expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
     false
@@ -400,7 +422,7 @@ test.each([
   expect(refusal[1]).toStartWith(
     process.platform === "darwin"
       ? "E_STARTUP_INCOMPLETE: Native authored startup failed"
-      : "E_NATIVE_PROJECT_UNSUPPORTED: Native authored execution requires"
+      : "E_NATIVE_PROJECT_UNSUPPORTED: hack up: a native-format project runs on the native engine on macOS only."
   );
   const [code, ...sentence] = refusal[1].split(": ");
   expect(value.stdout + value.stderr).toContain(code ?? "missing");

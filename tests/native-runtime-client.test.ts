@@ -1539,6 +1539,49 @@ test("owner cleanup failures preserve a bounded cause without replay or raw diag
   expect(String(unsafe)).not.toContain("synthetic-secret-diagnostic");
 });
 
+// HACK-3039: the cause the runtime gives for a HOME alias it could not create.
+// A code-shaped cause it does not send for this refusal is dropped.
+for (const [sent, kept] of [
+  ["already_exists", "already_exists"],
+  ["os_error_13", "os_error_13"],
+  ["io_permission_denied", "io_permission_denied"],
+  ["engine_protocol", undefined],
+  ["os_error_", undefined],
+] as const) {
+  test(`HACK-3039: a HOME alias the runtime could not create names its cause (${sent})`, async () => {
+    const runtime = await fixture();
+    await Bun.write(
+      runtime.binary,
+      `#!${process.execPath}
+console.error(await Bun.file("diagnostic.json").text());
+process.exit(23);
+`
+    );
+    await Bun.write(
+      join(runtime.home, "diagnostic.json"),
+      JSON.stringify({
+        code: "socket_alias_collision",
+        cause_code: sent,
+        message: "synthetic-secret-diagnostic",
+      })
+    );
+    const error = await invokeNativeRuntime({
+      runtime,
+      cwd: runtime.home,
+      args: ["runtime", "up"],
+    }).catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(NativeRuntimeRequestError);
+    expect(error).toMatchObject({
+      nativeCode: "socket_alias_collision",
+      nativeCauseCode: kept,
+    });
+    expect(String(error)).toContain(
+      kept ? `(socket_alias_collision: ${kept})` : "(socket_alias_collision)"
+    );
+    expect(String(error)).not.toContain("synthetic-secret-diagnostic");
+  });
+}
+
 test("stop diagnostics identify admitted services and fixed stages without replaying requests", async () => {
   const runtime = await fixture();
   await Bun.write(
@@ -3458,6 +3501,82 @@ bunTest(
         args: {
           jobs: [["alpine:3.20", "prefer-native"]],
           policy_flags: [],
+          single: true,
+        },
+      });
+
+      // 4b. Single ensure-image with --report-download (HACK-3032) strips only
+      // a single leading --report-download for image.ensure_warm (warm hits do
+      // not download), while preserving any trailing or duplicate flag so
+      // image_policy refuses it identically to CLI.
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "runtime",
+            "ensure-image",
+            "--reference",
+            "alpine:3.20",
+            "--json",
+            "--report-download",
+          ],
+          onImageWait: noopImageWait,
+        })
+      ).toEqual({
+        op: "image.ensure_warm",
+        args: {
+          jobs: [["alpine:3.20", "native"]],
+          policy_flags: [],
+          single: true,
+        },
+      });
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "runtime",
+            "ensure-image",
+            "--reference",
+            "alpine:3.20",
+            "--emulation",
+            "prefer-native",
+            "--json",
+            "--report-download",
+            "--image-tag-mode",
+            "offline",
+          ],
+          onImageWait: noopImageWait,
+        })
+      ).toEqual({
+        op: "image.ensure_warm",
+        args: {
+          jobs: [["alpine:3.20", "prefer-native"]],
+          policy_flags: ["--image-tag-mode", "offline"],
+          single: true,
+        },
+      });
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "runtime",
+            "ensure-image",
+            "--reference",
+            "alpine:3.20",
+            "--json",
+            "--report-download",
+            "--report-download",
+          ],
+          onImageWait: noopImageWait,
+        })
+      ).toEqual({
+        op: "image.ensure_warm",
+        args: {
+          jobs: [["alpine:3.20", "native"]],
+          policy_flags: ["--report-download"],
           single: true,
         },
       });

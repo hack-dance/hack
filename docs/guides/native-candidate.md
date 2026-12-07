@@ -1025,6 +1025,14 @@ that one instead. A pool with dependency sockets refuses a fresh alias with
 `socket_alias_collision`, because its provider record pins those socket paths under the
 original alias; remove the entry at that path and retry.
 
+The first creation of an alias, and a restore that cannot take the alias lease or
+create the link, also refuse with `socket_alias_collision`. That refusal carries a
+`cause_code` naming the error, never a path: `already_exists` (an entry holds the
+path), `os_error_<errno>` (the operating system's error number) or `io_<kind>` (an
+error without a number, such as `io_permission_denied` when the lease file in
+`/private/tmp` is not a private regular file of this user). `hack` prints it after
+the code, as in `(socket_alias_collision: os_error_13)`.
+
 For any other receipt with an absent alias, normal commands report
 `provider_home_missing`; they do not initialize another pool or recreate the alias
 during observation. Explicit `runtime recover --json` can restore only that
@@ -2787,6 +2795,17 @@ index publishes it and otherwise the exact `linux/amd64` image; `amd64` selects 
 configuration must confirm. An amd64 archive is cached under its own address, never
 reused for arm64, and imports only into a pool booted with translation; see
 [amd64 emulation with Rosetta 2](#amd64-emulation-with-rosetta-2).
+
+`ensure-image` alone also takes `--report-download`, as the first argument after
+`--json` and before the image policy flags. With it the runtime writes
+`hack.image-wait:working <pinned reference>` to stderr just before it downloads an
+image archive from the registry, and `hack.image-wait:finished <pinned reference>`
+when that download ends, whatever its result. An image that is loaded in the guest,
+and one whose archive the host already holds, is not downloaded and writes neither
+line. Without the argument nothing is written. A native-format `hack up` passes it
+to say "Image <reference>: not in the native VM; pulling it." On every other request
+that takes image policy flags, and in any other position, the argument is refused
+(`image_policy`).
 
 A completed load receipt bound to the requested registry pin lets
 `ensure-image` check the running guest by exact image ID and platform without

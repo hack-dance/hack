@@ -21,6 +21,7 @@ import {
   nativeAuthoredImageValidationMessage,
 } from "../lib/native-authored-image-references.ts";
 import { nativeStartPreview } from "../lib/native-authored-start-admission.ts";
+import { nativeComposeStartPreview } from "../lib/native-compose-render-refusal.ts";
 import {
   compileNativeConfig,
   type NativeConfigCompileResult,
@@ -28,6 +29,7 @@ import {
   type NativeConfigResolveResult,
   readNativeConfigInput,
 } from "../lib/native-config-compiler.ts";
+import { formatNativeConfigDiagnostic } from "../lib/native-config-diagnostics.ts";
 import { validateNativeProject } from "../lib/native-project-validation.ts";
 import {
   projectOriginSourceLine,
@@ -43,7 +45,7 @@ const spec = defineCommand({
   summary: "Validate project configuration without starting workloads",
   group: "Project",
   description:
-    "With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.",
+    "With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). With the Compose backend selected, a native-format project with an http or tcp readiness check is reported as not starting there yet, naming the service (compose_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.",
   options: [
     defineOption({
       name: "file",
@@ -411,13 +413,23 @@ function reportValidation(opts: {
           opts.https === undefined ? {} : { https: opts.https }
         )
       : undefined;
+  // HACK-3015: on the Compose backend, what `hack up` refuses there.
+  const composeStart =
+    opts.result.ok && opts.engine !== "native"
+      ? nativeComposeStartPreview(opts.result.plan)
+      : undefined;
   renderValidationResult({
     result: opts.result,
     json: opts.json,
-    jsonExtra: nativeStart && { native_start: nativeStart },
+    jsonExtra: {
+      ...(nativeStart ? { native_start: nativeStart } : {}),
+      ...(composeStart ? { compose_start: composeStart } : {}),
+    },
   });
-  if (nativeStart && !opts.json) {
-    process.stdout.write(`${nativeStart.message}\n`);
+  for (const preview of [nativeStart, composeStart]) {
+    if (preview && !opts.json) {
+      process.stdout.write(`${preview.message}\n`);
+    }
   }
 }
 
@@ -459,9 +471,7 @@ function renderValidationResult(opts: {
     }
   } else {
     for (const diagnostic of result.diagnostics) {
-      process.stderr.write(
-        `${diagnostic.document ? `${diagnostic.document} ` : ""}${diagnostic.code} ${JSON.stringify(diagnostic.pointer || "/")} (${diagnostic.line}:${diagnostic.column}): ${diagnostic.message}\n`
-      );
+      process.stderr.write(`${formatNativeConfigDiagnostic(diagnostic)}\n`);
     }
   }
 }

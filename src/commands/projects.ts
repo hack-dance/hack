@@ -881,11 +881,15 @@ async function runProjects(opts: {
     ],
     rows: views.map((p) => {
       const definedCount = p.definedServices ? p.definedServices.length : null;
-      const runningCount = runtime.ok ? countRunningServices(p.runtime) : null;
+      const runningCount = listedRunningCount({
+        project: p,
+        runtimeOk: runtime.ok,
+      });
       const servicesCell = formatServicesCell({
         definedCount,
         runningCount,
-        runtimeOk: runtime.ok,
+        // A native observation can answer without the Compose runtime.
+        runtimeOk: runningCount !== null,
       });
       const autostartState = serializeProjectAutostart(p.autostart, {
         globallyPaused: global.paused,
@@ -929,6 +933,36 @@ async function runProjects(opts: {
   );
 
   return 0;
+}
+
+/**
+ * Running services for the Services column. A native-format project on the
+ * native engine has no Compose runtime; its count comes from the native
+ * observation (HACK-3022), and is unknown when that read had no answer.
+ */
+function listedRunningCount(opts: {
+  readonly project: ProjectView;
+  readonly runtimeOk: boolean;
+}): number | null {
+  const { observation } = opts.project;
+  if (
+    opts.project.projectFormat === "native" &&
+    observation?.backend === "native"
+  ) {
+    return observation.state === "unknown"
+      ? null
+      : observation.services.filter((service) => service.state === "running")
+          .length;
+  }
+  // An unverified native-format instance has no runtime to count, which is
+  // not the same as no running services.
+  if (
+    opts.project.projectFormat === "native" &&
+    opts.project.runtimeStatus === "unknown"
+  ) {
+    return null;
+  }
+  return opts.runtimeOk ? countRunningServices(opts.project.runtime) : null;
 }
 
 /** Socket contact can activate a stopped engine; default observation must not dial it. */
@@ -1472,7 +1506,9 @@ async function buildMetaByProjectName(opts: {
         p.kind === "registered" &&
         p.repoRoot &&
         p.projectDir &&
-        !p.inputDiagnostic
+        !p.inputDiagnostic &&
+        // Metadata reads the Compose-format files a native-format project lacks.
+        p.projectFormat !== "native"
     )
     .map(async (p) => {
       if (!(p.repoRoot && p.projectDir)) {
@@ -1950,6 +1986,7 @@ export const __testOnlyProjectsCommand = {
   collectPruneWorktreeCandidates,
   parseDaemonRuntimeRecoveryMeta,
   applyPrune,
+  listedRunningCount,
 };
 
 /**

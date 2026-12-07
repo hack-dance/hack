@@ -103,6 +103,8 @@ Usage:
   hack-local graph unpublish-bridge --run-id <32-hex> --expect-reservation <32-hex> [--json]
   hack-local graph release-bridge --run-id <32-hex> --slot <index> --expect-reservation <32-hex> [--json]
   hack-local graph bridges|reconcile-bridges --run-id <32-hex> [--json]
+  hack-local graph sleep --run-id <32-hex> [--json]
+  hack-local graph wake --run-id <32-hex> [--expect-container <service>=<64-hex>]... [--json]
   hack-local runtime probe|up --profile research|development [--json]
   hack-local runtime up --profile research|development [--bridge-sockets <1..32> | --minimum-bridge-sockets <1..32>] [--dependency-sockets <1..32> | --minimum-dependency-sockets <1..32>] [--json]
   hack-local runtime up --profile development --project-share <exact-project-root> --unfiltered-source [--json]
@@ -122,6 +124,7 @@ Usage:
   hack-local runtime prepared-base status --profile research|development [--store <absolute-private-store>] [--json]
   hack-local runtime prepared-base remove --base-id <id> [--store <absolute-private-store>] [--json]
   hack-local runtime admit-image --reference <[registry/]repository[:tag][@sha256:digest]|sha256:image-id> --json [IMAGE-POLICY]
+  hack-local runtime admit-images --json [IMAGE-POLICY]
   hack-local runtime build-image --request <private-0600-request.json> --json
   hack-local runtime reclaim-build-images [--best-effort] --json
   hack-local runtime retain-build-bases --json [IMAGE-POLICY]
@@ -167,6 +170,21 @@ fn main() {
                 1
             },
         );
+    }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-memory-return-worker"))
+    {
+        let code = match std::env::args_os().nth(2) {
+            Some(root) => resolve_candidate_root(Path::new(&root))
+                .and_then(|resolved| discover_candidate(&resolved))
+                .map(|candidate| {
+                    hack_runtime_core::provider::run_memory_return_worker(&candidate);
+                    0
+                })
+                .unwrap_or(1),
+            None => 1,
+        };
+        hack_runtime_core::timings::exit(code);
     }
     if let Some(argument) = std::env::args_os()
         .nth(1)
@@ -509,8 +527,8 @@ fn run() -> Result<(), CandidateError> {
                 .take()
                 .expect("service serve arguments are parsed before dispatch");
             let notify = early_notify().take();
-            let served = hack_runtime_core::service::serve(
-                &candidate.state_root,
+            let served = hack_runtime_core::service::serve_candidate(
+                candidate,
                 hack_runtime_core::service::Options {
                     idle,
                     drain,
@@ -1468,6 +1486,39 @@ fn run() -> Result<(), CandidateError> {
                     &discover_candidate(&requested)?,
                 )?,
             )?;
+        }
+        ["runtime", "admit-images", "--json", policy @ ..] => {
+            use std::io::Read;
+            // Pure: no candidate discovery, network, credentials or runtime effects.
+            let mut input = Vec::new();
+            std::io::stdin()
+                .take(65_537)
+                .read_to_end(&mut input)
+                .map_err(|_| {
+                    CandidateError::new(
+                        "invalid_arguments",
+                        "Cannot read the image admission batch.",
+                    )
+                })?;
+            if input.len() > 65_536 {
+                return Err(CandidateError::new(
+                    "invalid_arguments",
+                    "Image admission batch exceeds its input bound.",
+                ));
+            }
+            let references: Vec<String> = serde_json::from_slice(&input).map_err(|_| {
+                CandidateError::new("invalid_arguments", "Invalid image admission batch.")
+            })?;
+            if references.len() > 64 {
+                return Err(CandidateError::new(
+                    "invalid_arguments",
+                    "Image admission batch exceeds its input bound.",
+                ));
+            }
+            print_json(&hack_runtime_core::provider::registry_image::admit_batch(
+                &references,
+                &image_policy(policy)?,
+            )?)?;
         }
         [
             "runtime",

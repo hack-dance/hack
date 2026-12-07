@@ -1969,6 +1969,9 @@ esac
             start_micros: 1,
             uid: unsafe { libc::geteuid() },
             executable: stub.clone(),
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
         };
         let err = backend
             .stop(&VmStopRequest {

@@ -183,7 +183,6 @@ impl Lock {
     }
 
     /// Retry acquisition without creating the lock file.
-    #[cfg(target_os = "macos")]
     pub fn acquire_existing_waiting(root: &Path, wait: Duration) -> Result<Self, CandidateError> {
         wait_for_acquisition(
             Instant::now() + wait,
@@ -241,7 +240,30 @@ pub(super) fn wait_for_acquisition<T>(
     acquire: impl FnMut() -> Result<T, CandidateError>,
     expired: impl FnOnce() -> CandidateError,
 ) -> Result<T, CandidateError> {
-    if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
+    if let Some(fallback_after) = LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get) {
+        let mut acquire = acquire;
+        let mut contended: Option<Instant> = None;
+        wait_quietly(
+            deadline,
+            before_attempt,
+            || {
+                let result = acquire();
+                if let Err(error) = &result
+                    && error.code == "provider_busy"
+                {
+                    let since = *contended.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= fallback_after {
+                        return Err(CandidateError::new(
+                            SERVICE_LEASE_WAIT_FALLBACK_CODE,
+                            "Provider lease contention requires direct client wait reporting.",
+                        ));
+                    }
+                }
+                result
+            },
+            expired,
+        )
+    } else if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
         wait_reporting(
             deadline,
             before_attempt,
@@ -262,6 +284,28 @@ pub(super) fn wait_for_acquisition<T>(
     } else {
         wait_quietly(deadline, before_attempt, acquire, expired)
     }
+}
+
+thread_local! {
+    static LEASE_WAIT_FALLBACK_AFTER: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) const SERVICE_LEASE_WAIT_FALLBACK_CODE: &str = "service_lease_wait_fallback";
+
+/// Run `f` with a thread-local cap on silent provider-lease contention so a
+/// runtime-service read whose caller wants lease-wait progress can fall back
+/// to the direct CLI path before `LEASE_WAIT_REPORT_AFTER` elapses.
+pub(crate) fn with_lease_wait_fallback<T>(after: Duration, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<Duration>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LEASE_WAIT_FALLBACK_AFTER.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = LEASE_WAIT_FALLBACK_AFTER.with(|cell| cell.replace(Some(after)));
+    let _guard = Guard(previous);
+    f()
 }
 
 type LeaseWaitSink = Box<dyn Fn(&str) + Send + Sync>;
@@ -947,8 +991,14 @@ impl Drop for LinuxTestAliasDir {
     }
 }
 
+pub(crate) const SHORT_HOME_PARENT: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
 fn valid_short_home_parent(parent: Option<&Path>) -> bool {
-    if parent == Some(Path::new("/private/tmp")) {
+    if parent == Some(Path::new(SHORT_HOME_PARENT)) {
         return true;
     }
     #[cfg(all(test, not(target_os = "macos")))]
@@ -961,7 +1011,7 @@ fn valid_short_home_parent(parent: Option<&Path>) -> bool {
     false
 }
 
-/// The only accepted alias shape: `/private/tmp/hkl-` and 12 lowercase hex digits. Pool
+/// The only accepted alias shape: the host temporary root plus `hkl-` and 12 lowercase hex digits. Pool
 /// creation derives the name from the token; a squatted name is replaced by a fresh one.
 fn valid_short_home(path: &Path) -> bool {
     valid_short_home_parent(path.parent())
@@ -985,7 +1035,7 @@ fn fresh_short_home() -> Result<PathBuf, CandidateError> {
         .read_exact(&mut bytes)
         .map_err(io)?;
     let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Path::new("/private/tmp").join(format!("hkl-{suffix}")))
+    Ok(Path::new(SHORT_HOME_PARENT).join(format!("hkl-{suffix}")))
 }
 
 /// Attempts at a fresh alias name before a squatted restore gives up.
@@ -1285,7 +1335,7 @@ impl Owner {
             network,
             dependency_sockets,
             project_share,
-            Path::new("/private/tmp"),
+            Path::new(SHORT_HOME_PARENT),
         )
     }
 
@@ -2204,6 +2254,39 @@ mod tests {
         assert_eq!(Owner::load(&candidate).unwrap_err().code, "foreign_state");
         fs::remove_file(&owner.short_home).unwrap();
         drop(_lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_wait_fallback_refuses_contended_acquire_and_restores_on_exit() {
+        let root = fixture();
+        let dir = root.join("pool");
+        private_directory(&dir).unwrap();
+        // Uncontended acquisition succeeds under the fallback cap.
+        let acquired = with_lease_wait_fallback(Duration::from_millis(20), || {
+            Lock::acquire_until(&dir, Instant::now() + Duration::from_secs(2))
+        })
+        .unwrap();
+
+        // While the lock is held, a waiter with the fallback cap refuses with
+        // SERVICE_LEASE_WAIT_FALLBACK_CODE well before the full wait deadline.
+        let err = with_lease_wait_fallback(Duration::from_millis(25), || {
+            Lock::acquire_until(&dir, Instant::now() + Duration::from_secs(5))
+        })
+        .err()
+        .expect("contended acquire must refuse");
+        assert_eq!(err.code, SERVICE_LEASE_WAIT_FALLBACK_CODE);
+
+        // Even after a panic inside the closure, the thread-local cap is cleared.
+        let panicked = std::panic::catch_unwind(|| {
+            with_lease_wait_fallback(Duration::from_millis(10), || -> () {
+                panic!("simulated panic");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get), None);
+
+        drop(acquired);
         fs::remove_dir_all(root).unwrap();
     }
 }

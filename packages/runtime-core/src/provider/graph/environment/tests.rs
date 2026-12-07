@@ -78,7 +78,8 @@ fn compaction_triggers_stay_wired_at_their_lease_points() {
         "fn retain_restore_failure(",
     );
     let retired = restore
-        .find("environment_recovery::retire(")
+        .find("environment_recovery::retire_slots_parallel(")
+        .or_else(|| restore.find("environment_recovery::retire("))
         .expect("prior slots re-retired");
     let captured = restore
         .find("environment::bound_containers(&receipt)")
@@ -159,6 +160,8 @@ fn container_attachment_records_ownership_before_create_and_omits_values_from_me
         let mut receipt = Receipt {
             started_from: None,
             extending: BTreeSet::new(),
+            sleep_pending: BTreeSet::new(),
+            wake_pending: BTreeSet::new(),
             normalized_input: None,
             input_plan_id: None,
             relay_startup: None,

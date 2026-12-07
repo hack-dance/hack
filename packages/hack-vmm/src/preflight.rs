@@ -80,11 +80,16 @@ pub fn check_kvm(path: &Path) -> Result<(), VmmError> {
             std::ptr::null_mut::<libc::c_void>(),
         )
     };
+    let ioctl_err = if version < 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
     drop(device);
-    if version < 0 {
+    if let Some(source) = ioctl_err {
         return Err(VmmError::Io {
             context: "querying KVM API version",
-            source: std::io::Error::last_os_error(),
+            source,
         });
     }
     if version != 12 {

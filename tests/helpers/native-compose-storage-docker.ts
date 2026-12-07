@@ -37,6 +37,8 @@ if(storageArgs[0]==="volume"&&storageArgs[1]==="create"){
  }
  console.log(name);process.exit(0);
 }
+// Fault (HACK-3019): the engine cannot list volumes while \`fault-volume-ls-broken\` exists.
+if(storageArgs[0]==="volume"&&storageArgs[1]==="ls"&&await Bun.file(storageRoot+"/fault-volume-ls-broken").exists())process.exit(1);
 if(storageArgs[0]==="volume"&&storageArgs[1]==="ls"&&argument("--format")==="{{json .Name}}"){
  for(const row of await readRows(storageVolumes))emit(row.name);
  // The verify carrier's closing observation lists twice; then the target changes.
@@ -124,6 +126,10 @@ if(storageArgs[0]==="volume"&&storageArgs[1]==="rm"){
   await Bun.write(limit,String(left-1));
  }
  await writeRows(storageVolumes,rows.filter(row=>row.name!==name));
+ // Fault: the volume is removed but the response is lost (\`fault-volume-rm-lost\`).
+ if(await Bun.file(storageRoot+"/fault-volume-rm-lost").exists())process.exit(1);
+ // Fault: removed, response lost, and the engine then cannot list volumes.
+ if(await Bun.file(storageRoot+"/fault-volume-rm-unread").exists()){await Bun.write(storageRoot+"/fault-volume-ls-broken","");process.exit(1);}
  console.log(name);process.exit(0);
 }
 if(storageArgs[0]==="container"&&storageArgs[1]==="ls"&&argument("--filter")?.startsWith("volume=")){

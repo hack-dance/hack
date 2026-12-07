@@ -152,6 +152,7 @@ import {
   reportNativeComposeReadRetry,
 } from "./native-compose-read-timeout.ts";
 import {
+  forgetNativeComposeAbsentData,
   NativeComposeDataRemovalError,
   removeNativeComposeStoppedData,
 } from "./native-compose-remove-data.ts";
@@ -1016,9 +1017,12 @@ function reportNativeComposeDataRemoved(opts: {
   readonly composeProject: string | null;
   readonly status: "stopped" | "not_started";
   readonly removed: readonly string[];
+  /** Retained volumes already gone before this run; their records dropped. */
+  readonly absent?: readonly string[];
   readonly unchanged: boolean;
   readonly durationMs: number;
 }): void {
+  const absent = opts.absent ?? [];
   if (opts.options.json) {
     emitCliResult({
       result: okResult({
@@ -1027,6 +1031,7 @@ function reportNativeComposeDataRemoved(opts: {
           composeProject: opts.composeProject,
           dataRetained: false,
           removedVolumes: [...opts.removed],
+          absentVolumes: [...absent],
         },
       }),
     });
@@ -1039,8 +1044,32 @@ function reportNativeComposeDataRemoved(opts: {
     return;
   }
   writeLifecycleStopped(opts.durationMs, { unchanged: opts.unchanged });
-  const count = opts.removed.length;
-  writeLifecycleDataRemoved(count);
+  writeLifecycleDataRemoved(opts.removed.length);
+  if (absent.length > 0) {
+    process.stderr.write(
+      `${absent.length} data ${absent.length === 1 ? "volume was" : "volumes were"} already gone; Hack dropped ${absent.length === 1 ? "its record" : "their records"}.\n`
+    );
+  }
+}
+
+/**
+ * `down --remove-data` with no saved generation: nothing is pending and no
+ * data is retained, so there is nothing to stop or remove.
+ */
+function hasNoDataToRemove(
+  options: NativeComposeCommandOptions,
+  noPending: boolean,
+  state: {
+    readonly beforeHooksPending: boolean;
+    readonly retainedStorage: readonly unknown[] | null;
+  }
+): boolean {
+  return (
+    removesData(options) &&
+    noPending &&
+    !state.beforeHooksPending &&
+    (state.retainedStorage?.length ?? 0) === 0
+  );
 }
 
 async function savedCommand(opts: {
@@ -1065,12 +1094,7 @@ async function savedCommand(opts: {
           ? pending
           : null));
   if (!generation) {
-    if (
-      removesData(options) &&
-      pending === null &&
-      !state.beforeHooksPending &&
-      (state.retainedStorage?.length ?? 0) === 0
-    ) {
+    if (hasNoDataToRemove(options, pending === null, state)) {
       // Never started (or its data was already removed): nothing to stop or remove.
       reportNativeComposeDataRemoved({
         options,
@@ -1138,13 +1162,30 @@ async function savedCommand(opts: {
       return 0;
     }
     return await store.withMutation(async (mutation) => {
+      // A retry after a removal whose outcome was lost: a volume already gone
+      // would otherwise refuse the stop's ownership check.
+      const absent = removesData(options)
+        ? await forgetNativeComposeAbsentData({ mutation, signal })
+        : [];
+      // The selection above still requires the forgotten volumes.
+      const stopSelection =
+        absent.length === 0
+          ? selection
+          : await ownershipSelection({
+              store,
+              generation,
+              document,
+              signal,
+              operation: options.operation,
+              recover: options.recover,
+            });
       const recoveryState = await store.loadCurrent();
       const saved = await savedRouteDocuments(store);
       const prepared = await prepareSavedStop({
         store,
         generation,
         document,
-        selection,
+        selection: stopSelection,
         saved,
         options,
         signal,
@@ -1176,7 +1217,7 @@ async function savedCommand(opts: {
                 mutation,
                 store,
                 saved,
-                selection,
+                selection: stopSelection,
                 signal,
               });
               await finalizeNativeComposeStop({
@@ -1238,7 +1279,7 @@ async function savedCommand(opts: {
                 },
                 hooks: () => stopping.files?.hooks ?? {},
               });
-              const observed = await assertNativeComposeOwned(selection);
+              const observed = await assertNativeComposeOwned(stopSelection);
               prepared.setStopped(
                 code === 0 &&
                   (stopping.files === null || stopping.files.known()) &&
@@ -1295,7 +1336,12 @@ async function savedCommand(opts: {
           composeProject: generation.identity.composeProject,
           status: "stopped",
           removed,
-          unchanged: state.stopped && pending === null && removed.length === 0,
+          absent,
+          unchanged:
+            state.stopped &&
+            pending === null &&
+            removed.length === 0 &&
+            absent.length === 0,
           durationMs: performance.now() - startedAt,
         });
         return result.value;
@@ -3252,16 +3298,7 @@ async function dispatchNativeComposeCommand(
         signal: controller.signal,
       });
     }
-    const store = removesData(options)
-      ? await openSavedNativeComposeGenerationStoreIfPresent({
-          projectRoot: selected.projectRoot,
-          instance: options.instance ?? null,
-        })
-      : await openNativeComposeGenerationStore({
-          projectRoot: selected.projectRoot,
-          instance: options.instance ?? null,
-          mode: "saved",
-        });
+    const store = await openSavedStore(options, selected.projectRoot);
     if (store === null) {
       // No private state for this instance: it was never started here, so
       // it has no owned data. Nothing is stopped or removed.
@@ -3297,6 +3334,27 @@ async function dispatchNativeComposeCommand(
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
   }
+}
+
+/**
+ * The saved store. `down --remove-data` answers `null` for an instance with
+ * no private state at all instead of refusing.
+ */
+async function openSavedStore(
+  options: NativeComposeCommandOptions,
+  projectRoot: string
+): Promise<NativeComposeGenerationStore | null> {
+  const instance = options.instance ?? null;
+  return removesData(options)
+    ? await openSavedNativeComposeGenerationStoreIfPresent({
+        projectRoot,
+        instance,
+      })
+    : await openNativeComposeGenerationStore({
+        projectRoot,
+        instance,
+        mode: "saved",
+      });
 }
 
 function nativeComposeCommandFailureCode(

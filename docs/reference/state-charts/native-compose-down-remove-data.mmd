@@ -22,6 +22,10 @@ stateDiagram-v2
       --json needs --yes
       No prompt: refuses
     end note
+    note left of Stopping
+      First drops records of
+      volumes already gone
+    end note
     note right of Checking
       Owner labels, storage key
       and birth time must match
@@ -29,10 +33,11 @@ stateDiagram-v2
     end note
     note right of Removing
       Rechecks each volume first
+      Reads back a failed removal
       Drops its record after
     end note
     note right of Partial
-      Names removed and kept
+      Names removed, kept, unknown
       A rerun finishes
     end note
     note right of Removed

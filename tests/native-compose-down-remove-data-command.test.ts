@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "../src/lib/guards.ts";
 import { openNativeComposeGenerationStore } from "../src/lib/native-compose-generation.ts";
@@ -149,6 +150,7 @@ test(
         composeProject: before.composeProject,
         dataRetained: false,
         removedVolumes: [volume.name],
+        absentVolumes: [],
       },
     });
     expect(await composeStops(root)).toHaveLength(1);
@@ -369,6 +371,7 @@ test(
     expect(envelope.error.detail).toEqual({
       removedVolumes: removed,
       keptVolumes: kept,
+      uncertainVolumes: [],
     });
     expect((await volumes(root)).map((row) => row.name)).toEqual(kept);
     expect(
@@ -379,6 +382,94 @@ test(
     expect(retry.code, retry.stdout + retry.stderr).toBe(0);
     expect(JSON.parse(retry.stdout).data.removedVolumes).toEqual(kept);
     expect(await volumes(root)).toEqual([]);
+    expect(await savedState(root)).toMatchObject({
+      generation: null,
+      retainedStorage: null,
+    });
+  },
+  WORKFLOW_BUDGET_MS
+);
+
+test(
+  "a removal whose response is lost is read back: the volume is gone, so it counts as removed",
+  async () => {
+    const { root, owned } = await started();
+    await Bun.write(join(root, "fault-volume-rm-lost"), "");
+    const result = await removeData(root);
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).data).toMatchObject({
+      status: "stopped",
+      removedVolumes: owned.map((row) => row.name),
+      absentVolumes: [],
+    });
+    expect(await volumes(root)).toEqual([]);
+    expect(await savedState(root)).toMatchObject({
+      generation: null,
+      retainedStorage: null,
+    });
+  },
+  WORKFLOW_BUDGET_MS
+);
+
+test(
+  "a volume removed before its record was dropped (a crash) is forgotten on retry; plain down still refuses it",
+  async () => {
+    const { root, owned } = await started(["cache", "data"]);
+    const stopped = await command(root, ["down", "--json"]);
+    expect(stopped.code, stopped.stdout + stopped.stderr).toBe(0);
+    const [gone, other] = owned;
+    if (!(gone && other)) {
+      throw new Error("Expected two owned volumes");
+    }
+    // As if a removal ran and the command died before saving the receipt.
+    await Bun.write(join(root, "volumes"), JSON.stringify([other]));
+    // The ordinary stop requires every retained volume.
+    const plain = await command(root, ["down", "--json"]);
+    expect(plain.code).not.toBe(0);
+    const result = await removeData(root);
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).data).toMatchObject({
+      status: "stopped",
+      removedVolumes: [other.name],
+      absentVolumes: [gone.name],
+    });
+    expect(await volumeRemovals(root)).toEqual([["volume", "rm", other.name]]);
+    expect(await volumes(root)).toEqual([]);
+    expect(await savedState(root)).toMatchObject({
+      generation: null,
+      retainedStorage: null,
+    });
+  },
+  WORKFLOW_BUDGET_MS
+);
+
+test(
+  "a removal that cannot be read back is reported as uncertain, not kept; a retry forgets the gone volume",
+  async () => {
+    const { root, owned } = await started();
+    const names = owned.map((row) => row.name);
+    await Bun.write(join(root, "fault-volume-rm-unread"), "");
+    const result = await removeData(root);
+    expect(result.code).toBe(1);
+    const envelope = JSON.parse(result.stdout);
+    expect(envelope.error.code).toBe("E_COMPOSE_FAILED");
+    expect(envelope.error.message).toContain("is unknown");
+    expect(envelope.error.detail).toEqual({
+      removedVolumes: [],
+      keptVolumes: [],
+      uncertainVolumes: names,
+    });
+    expect(await volumes(root)).toEqual([]);
+    // The engine answers again; the retry drops the record and finishes.
+    await rm(join(root, "fault-volume-rm-unread"));
+    await rm(join(root, "fault-volume-ls-broken"));
+    const retry = await removeData(root);
+    expect(retry.code, retry.stdout + retry.stderr).toBe(0);
+    expect(JSON.parse(retry.stdout).data).toMatchObject({
+      status: "stopped",
+      removedVolumes: [],
+      absentVolumes: names,
+    });
     expect(await savedState(root)).toMatchObject({
       generation: null,
       retainedStorage: null,

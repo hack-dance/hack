@@ -475,20 +475,29 @@ hack down --remove-data --yes --json
 ```
 
 On success the JSON `data` is `{status: "stopped", composeProject,
-dataRetained: false, removedVolumes: [...]}`. An instance that was never
-started here returns `status: "not_started"`, `composeProject: null` and an
-empty list, and changes nothing. If the stop cannot be confirmed (a failed down
-hook, an engine error), the command fails with the stop's own error and says
-that `--remove-data` removed nothing. If a removal fails part-way, the error is
-`E_COMPOSE_FAILED` and its `detail` lists `removedVolumes` and `keptVolumes`;
-run `hack down --remove-data` again to finish. A check that refuses keeps every
-volume and saved record, so `hack up` still works.
+dataRetained: false, removedVolumes: [...], absentVolumes: [...]}`. An instance
+that was never started here returns `status: "not_started"`, `composeProject:
+null` and empty lists, and changes nothing. If the stop cannot be confirmed (a
+failed down hook, an engine error), the command fails with the stop's own error
+and says that `--remove-data` removed nothing. If a removal fails part-way, the
+error is `E_COMPOSE_FAILED` and its `detail` lists `removedVolumes`,
+`keptVolumes` and `uncertainVolumes`; run `hack down --remove-data` again to
+finish. A check that refuses keeps every volume and saved record, so `hack up`
+still works.
+
+When `docker volume rm` fails or is cancelled, Hack checks the volume again
+with a fresh, bounded request: a volume that is gone counts as removed, and one
+that cannot be read back is listed under `uncertainVolumes`. Before its stop, a
+`down --remove-data` retry drops the saved record of any recorded volume the
+engine no longer lists (`absentVolumes`), because the ordinary stop refuses
+when a recorded volume is missing. This also recovers a run that died after
+Docker removed a volume but before Hack saved the updated record. Dropping a
+record removes no data, and it happens only on a stopped instance with no
+pending operation.
 
 ![down --remove-data: asking, stopping, checking, removing](state-charts/native-compose-down-remove-data.svg)
 
-Not covered: a crash after Docker removes a volume but before Hack saves the
-updated record leaves a record for a missing volume, and later commands refuse
-until the state is inspected. The TLA+ model
+The TLA+ model
 [native-compose-remove-data](../../tests/models/tla/README.md#removing-a-native-format-projects-data-on-compose)
 checks the ordering above.
 

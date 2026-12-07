@@ -1423,8 +1423,10 @@ export type NativeComposeMutation = {
    * time and must leave it absent; after each one the store drops that fact,
    * and its witness slot, from the receipt. Once every target is gone the
    * receipt is reset to a fresh instance, so the next `up` creates new volumes.
-   * A failure part-way keeps the facts of the targets not yet removed. With no
-   * targets the receipt is unchanged. Returns the number of targets.
+   * A failure part-way keeps the facts of the targets not yet removed. A
+   * receipt that never recorded storage is unchanged; one with an empty list
+   * (every fact forgotten) is reset like a full removal. Returns the number of
+   * targets.
    */
   removeRetainedData(opts: {
     readonly verify: (
@@ -1432,6 +1434,20 @@ export type NativeComposeMutation = {
     ) => Promise<void>;
     readonly remove: (target: NativeComposeRetainedVolume) => Promise<void>;
   }): Promise<number>;
+  /**
+   * `hack down --remove-data` retry (HACK-3019): drop the retained facts of
+   * volumes the engine no longer lists, so the stop's ownership check, which
+   * requires every retained volume, can run again after a removal whose
+   * outcome was lost (a cancelled probe, or a crash before the receipt save).
+   * Dropping a fact removes no data. Runs only on a settled, stopped receipt;
+   * otherwise it changes nothing. `absent` returns the names of the given
+   * targets that no volume has. Returns the names dropped.
+   */
+  forgetAbsentRetainedData(opts: {
+    readonly absent: (
+      targets: readonly NativeComposeRetainedVolume[]
+    ) => Promise<readonly string[]>;
+  }): Promise<readonly string[]>;
 };
 export type NativeComposeGenerationStore = {
   readonly identity: NativeComposeIdentity;
@@ -1528,16 +1544,47 @@ async function requireStatePresent(
   }
 }
 
+/** A stopped receipt with no pending operation, hook or witness work. */
+async function isSettledStop(state: Receipt): Promise<boolean> {
+  return (
+    state.stopped &&
+    state.pending === null &&
+    state.beforeHooks === null &&
+    !(await witnessWorkPending(state))
+  );
+}
+
 /** Removal of retained data starts only from a settled, stopped receipt. */
 async function requireSettledStop(state: Receipt): Promise<void> {
-  if (
-    !state.stopped ||
-    state.pending !== null ||
-    state.beforeHooks !== null ||
-    (await witnessWorkPending(state))
-  ) {
+  if (!(await isSettledStop(state))) {
     throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
   }
+}
+
+/**
+ * `state` without the facts of `names`, after removing their witness slots
+ * (each slot names a volume that no longer exists).
+ */
+async function dropRetainedVolumes(opts: {
+  readonly state: Receipt;
+  readonly names: readonly string[];
+  readonly slots: string;
+}): Promise<Receipt> {
+  let next = opts.state;
+  for (const name of opts.names) {
+    next = receiptWithoutVolume(next, name);
+    await rm(join(opts.slots, hash(name)), { recursive: true, force: true });
+  }
+  return next;
+}
+
+/** The retained names among `targets` that `absent` reports gone. */
+function absentRetainedNames(
+  targets: readonly NativeComposeRetainedVolume[],
+  absent: readonly string[]
+): string[] {
+  const gone = new Set(absent);
+  return targets.map((target) => target.name).filter((name) => gone.has(name));
 }
 
 async function openStore(opts: {
@@ -3114,10 +3161,12 @@ async function openStore(opts: {
                 requireActive();
                 const state = await receipt();
                 await requireSettledStop(state);
-                const targets = state.storage ?? [];
-                if (targets.length === 0) {
+                // A receipt that never recorded storage is left as it is. One
+                // whose facts were all forgotten still starts over below.
+                if (state.storage === undefined) {
                   return 0;
                 }
+                const targets = state.storage;
                 await captured.verify(structuredClone(targets));
                 const slots = join(instanceRoot, "storage-witnesses");
                 let latest = state;
@@ -3153,6 +3202,36 @@ async function openStore(opts: {
                   beforeHooks: null,
                 });
                 return targets.length;
+              });
+            },
+            async forgetAbsentRetainedData(options) {
+              const captured = Object.freeze({ ...options });
+              return await runAction(async () => {
+                requireActive();
+                const state = await receipt();
+                const targets = state.storage ?? [];
+                if (targets.length === 0 || !(await isSettledStop(state))) {
+                  return [];
+                }
+                const gone = absentRetainedNames(
+                  targets,
+                  await captured.absent(structuredClone(targets))
+                );
+                if (gone.length === 0) {
+                  return [];
+                }
+                requireActive();
+                if (JSON.stringify(await receipt()) !== JSON.stringify(state)) {
+                  return refuse();
+                }
+                const next = await dropRetainedVolumes({
+                  state,
+                  names: gone,
+                  slots: join(instanceRoot, "storage-witnesses"),
+                });
+                await check();
+                await save(next);
+                return gone;
               });
             },
           };

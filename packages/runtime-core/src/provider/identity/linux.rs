@@ -12,8 +12,6 @@ use super::MemoryUsage;
 #[cfg(target_os = "linux")]
 use super::io;
 use super::{CandidateError, ProcessIdentity, verify};
-#[cfg(not(target_os = "linux"))]
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::{
@@ -35,6 +33,16 @@ pub(super) struct ProcfsView {
     pub pid_ns_ino: u64,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) struct ObservedIncarnation {
+    pub start_micros: u64,
+    /// `true` ONLY when a pinned, fdinfo-verified process pidfd reports `POLLIN`
+    /// (whole thread-group exit), never from `/proc/<pid>/stat` leader state `'Z'`
+    /// alone (which can occur after `pthread_exit` while worker threads live).
+    pub linux_thread_group_exited: bool,
+    pub pidfs_ino: Option<u64>,
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Record {
@@ -45,7 +53,9 @@ pub(super) struct Record {
     pub uid: u32,
     pub uids: [u32; 4],
     parent: i32,
-    pub zombie: bool,
+    /// Thread-group leader state in `/proc/<pid>/stat` is `'Z'`. This does NOT
+    /// by itself prove whole-process exit when worker threads are still running.
+    pub leader_zombie: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -266,19 +276,27 @@ fn verify_fdinfo_pid(fdinfo_bytes: &[u8], expected_pid: i32) -> Result<(), Candi
     Ok(())
 }
 
+/// Whole-process exit on Linux requires BOTH leader state `'Z'` AND a pinned,
+/// verified process pidfd reporting `POLLIN`. Leader state `'Z'` alone can occur
+/// after `pthread_exit` while worker threads are still running, so any non-ready
+/// or failed pidfd poll MUST return `false`.
+fn thread_group_exited_proven(leader_zombie: bool, pidfd_exited: Option<bool>) -> bool {
+    leader_zombie && matches!(pidfd_exited, Some(true))
+}
+
 fn classify_census_entry(
     uids: [u32; 4],
-    zombie: bool,
+    thread_group_exited: bool,
     exe: Option<&Path>,
     user_uid: u32,
     expected: &Path,
 ) -> CensusOutcome {
-    if zombie || !uids.contains(&user_uid) {
+    if thread_group_exited || !uids.contains(&user_uid) {
         return CensusOutcome::Other;
     }
     match exe {
         Some(path) => {
-            if !path.is_absolute() || path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            if !path.is_absolute() || path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
                 CensusOutcome::Uncertain
             } else if path == expected {
                 CensusOutcome::Running
@@ -495,6 +513,33 @@ fn verify_pidfd_target(fd: libc::c_int, pid: i32) -> Result<(), CandidateError> 
     verify_fdinfo_pid(&fdinfo, pid)
 }
 
+/// Returns `Ok(true)` iff the Linux process `pidfd` is `POLLIN`-ready, which the
+/// kernel sets only once the entire thread group has exited (not when a thread-
+/// group leader alone called `pthread_exit` while worker threads remain alive).
+#[cfg(target_os = "linux")]
+pub(super) fn process_pidfd_exited(fd: libc::c_int) -> std::io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` is a valid single-element pollfd pointing to a live open pidfd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+        }
+        return Ok(rc > 0 && (pfd.revents & libc::POLLIN) != 0);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn record_in_view(pid: i32, view: &ProcfsView) -> Result<Record, CandidateError> {
     if pid <= 1 {
@@ -503,7 +548,7 @@ pub(super) fn record_in_view(pid: i32, view: &ProcfsView) -> Result<Record, Cand
     let directory = PathBuf::from(format!("/proc/{pid}"));
     let before = fs::metadata(&directory).map_err(io)?;
     let stat_bytes = fs::read(directory.join("stat")).map_err(io)?;
-    let (comm, parent, ticks, zombie) = stat_fields(&stat_bytes)?;
+    let (comm, parent, ticks, leader_zombie) = stat_fields(&stat_bytes)?;
     let status_bytes = fs::read(directory.join("status")).map_err(io)?;
     let uids = parse_status_uids(&status_bytes)?;
     // SAFETY: sysconf(_SC_CLK_TCK) queries a static kernel clock tick constant with no pointer arguments.
@@ -529,7 +574,7 @@ pub(super) fn record_in_view(pid: i32, view: &ProcfsView) -> Result<Record, Cand
         uid: uids[1],
         uids,
         parent,
-        zombie,
+        leader_zombie,
     })
 }
 
@@ -543,7 +588,7 @@ pub(super) fn record(pid: i32) -> Result<Record, CandidateError> {
 pub(super) fn observe_incarnation(
     pid: i32,
     view: &ProcfsView,
-) -> Result<(u64, bool, Option<u64>), CandidateError> {
+) -> Result<ObservedIncarnation, CandidateError> {
     let pidfd = open_pidfd(pid).map_err(|_| unavailable())?;
     verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
     let pidfs_ino = pidfs_inode(pidfd.as_raw_fd())?;
@@ -553,7 +598,17 @@ pub(super) fn observe_incarnation(
         return Err(unavailable());
     }
     verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
-    Ok((first.start_micros, first.zombie, pidfs_ino))
+    let pidfd_exited = if first.leader_zombie {
+        process_pidfd_exited(pidfd.as_raw_fd()).ok()
+    } else {
+        Some(false)
+    };
+    let linux_thread_group_exited = thread_group_exited_proven(first.leader_zombie, pidfd_exited);
+    Ok(ObservedIncarnation {
+        start_micros: first.start_micros,
+        linux_thread_group_exited,
+        pidfs_ino,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -561,14 +616,15 @@ fn observe_in_view(pid: i32, view: &ProcfsView) -> Result<ProcessIdentity, Candi
     let pidfd = open_pidfd(pid).map_err(|_| unavailable())?;
     verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
     let pidfs_ino = pidfs_inode(pidfd.as_raw_fd())?;
-    let first = record_in_view(pid, view)?;
-    if first.zombie {
+    if process_pidfd_exited(pidfd.as_raw_fd()).map_err(io)? {
         return Err(unavailable());
     }
+    let first = record_in_view(pid, view)?;
     let executable = fs::read_link(format!("/proc/{pid}/exe")).map_err(io)?;
     if !executable.is_absolute()
         || executable.as_os_str().as_bytes().ends_with(b" (deleted)")
         || first != record_in_view(pid, view)?
+        || process_pidfd_exited(pidfd.as_raw_fd()).map_err(io)?
     {
         return Err(unavailable());
     }
@@ -637,6 +693,37 @@ pub(super) fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(),
     )
 }
 
+/// Returns `Ok(true)` ONLY if a pinned, fdinfo-verified process pidfd proves the
+/// entire thread group has exited (or `pidfd_open` reports `ESRCH` / `alive` is
+/// false after exit). Never treats `leader_zombie` alone as whole-process exit.
+#[cfg(target_os = "linux")]
+fn thread_group_exited_in_view(
+    pid: i32,
+    view: &ProcfsView,
+    expected_record: &Record,
+) -> Result<bool, CandidateError> {
+    if !expected_record.leader_zombie {
+        return Ok(false);
+    }
+    let pidfd = match open_pidfd(pid) {
+        Ok(fd) => fd,
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    if verify_pidfd_target(pidfd.as_raw_fd(), pid).is_err() {
+        return Ok(!super::alive(pid)?);
+    }
+    let pidfd_exited = process_pidfd_exited(pidfd.as_raw_fd()).ok();
+    if !thread_group_exited_proven(expected_record.leader_zombie, pidfd_exited) {
+        return Ok(false);
+    }
+    match record_in_view(pid, view) {
+        Ok(current) if current == *expected_record => Ok(true),
+        Ok(_) => Ok(false),
+        Err(_) => Ok(!super::alive(pid)?),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn inspect_census_pid(
     pid: i32,
@@ -658,20 +745,35 @@ fn inspect_census_pid(
         Err(_) if !super::alive(pid)? => return Ok(CensusOutcome::Other),
         Err(_) => return Err(uncertain()),
     };
-    if first.zombie || !first.uids.contains(&uid) {
+    if !first.uids.contains(&uid) {
+        return Ok(CensusOutcome::Other);
+    }
+    // Do NOT skip `first.leader_zombie` alone: a thread-group leader that called
+    // `pthread_exit` while worker threads remain alive reports stat state `Z`
+    // even though the process is still running.
+    let thread_group_exited = thread_group_exited_in_view(pid, view, &first)?;
+    if thread_group_exited {
         return Ok(CensusOutcome::Other);
     }
     let exe = match fs::read_link(format!("/proc/{pid}/exe")) {
         Ok(path) => Some(path),
         Err(_) if !super::alive(pid)? => return Ok(CensusOutcome::Other),
         Err(_) => {
-            if record_in_view(pid, view).is_ok_and(|record| record.zombie) {
+            if let Ok(current) = record_in_view(pid, view)
+                && thread_group_exited_in_view(pid, view, &current)?
+            {
                 return Ok(CensusOutcome::Other);
             }
             None
         }
     };
-    match classify_census_entry(first.uids, first.zombie, exe.as_deref(), uid, expected) {
+    match classify_census_entry(
+        first.uids,
+        thread_group_exited,
+        exe.as_deref(),
+        uid,
+        expected,
+    ) {
         CensusOutcome::Running => {
             let observed = match observe_in_view(pid, view) {
                 Ok(observed) => observed,
@@ -903,6 +1005,15 @@ mod tests {
     #[test]
     fn census_preserves_uncertainty_for_nondumpable_same_user_task() {
         let expected = Path::new("/opt/hack/bin/smolvm-provider-bin");
+        // Whole-process exit requires BOTH stat state 'Z' AND pidfd POLLIN.
+        // Leader state 'Z' alone (e.g. pthread_exit with live worker threads) or
+        // failed/unavailable pidfd polling MUST NOT prove whole-process exit.
+        assert!(thread_group_exited_proven(true, Some(true)));
+        assert!(!thread_group_exited_proven(true, Some(false)));
+        assert!(!thread_group_exited_proven(true, None));
+        assert!(!thread_group_exited_proven(false, Some(true)));
+        assert!(!thread_group_exited_proven(false, Some(false)));
+
         // Nondumpable same-user process: `/proc/<pid>/exe` is unreadable (`None`),
         // credentials come from `/proc/<pid>/status` (`Uid:`). Even if the task
         // renamed its mutable `comm` via `prctl(PR_SET_NAME)`, absence MUST stay
@@ -911,9 +1022,39 @@ mod tests {
             classify_census_entry([1000, 1000, 1000, 1000], false, None, 1000, expected),
             CensusOutcome::Uncertain
         );
-        // Zombie same-user task is ruled out even when `/proc/<pid>/exe` is unreadable.
+        // Zombie thread-group leader whose thread group has NOT exited
+        // (`thread_group_exited = false`): must still inspect `exe` (Running if
+        // matching, Uncertain if unreadable) and never skip as `Other`.
         assert_eq!(
-            classify_census_entry([1000, 1000, 1000, 1000], true, None, 1000, expected),
+            classify_census_entry(
+                [1000, 1000, 1000, 1000],
+                thread_group_exited_proven(true, Some(false)),
+                Some(expected),
+                1000,
+                expected
+            ),
+            CensusOutcome::Running
+        );
+        assert_eq!(
+            classify_census_entry(
+                [1000, 1000, 1000, 1000],
+                thread_group_exited_proven(true, Some(false)),
+                None,
+                1000,
+                expected
+            ),
+            CensusOutcome::Uncertain
+        );
+        // Confirmed whole-process exit (`thread_group_exited = true`) is ruled out
+        // even when `/proc/<pid>/exe` is unreadable.
+        assert_eq!(
+            classify_census_entry(
+                [1000, 1000, 1000, 1000],
+                thread_group_exited_proven(true, Some(true)),
+                None,
+                1000,
+                expected
+            ),
             CensusOutcome::Other
         );
         // Different user's task is ruled out even when `/proc/<pid>/exe` is unreadable.
@@ -1302,6 +1443,195 @@ mod tests {
             let _ = child.wait();
         }
         assert!(!super::super::alive(child_pid).unwrap());
+        if baseline.is_ok() {
+            assert!(!executable_running(&copy).unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "subprocess fixture invoked by zombie_leader_with_live_worker_is_not_gone_or_skipped"]
+    fn zombie_leader_child_fixture() {
+        use std::io::Read;
+        let ready = PathBuf::from(
+            std::env::var_os("HACK_ZOMBIE_LEADER_READY_FILE")
+                .expect("HACK_ZOMBIE_LEADER_READY_FILE must be set"),
+        );
+        let pid = i32::try_from(std::process::id()).unwrap();
+        // SAFETY: SYS_gettid takes no arguments and returns the calling thread's kernel TID.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+        if tid == pid {
+            let ready_for_worker = ready.clone();
+            std::thread::spawn(move || {
+                let temp = ready_for_worker.with_extension("tmp");
+                fs::write(&temp, b"ready\n").unwrap();
+                fs::rename(&temp, &ready_for_worker).unwrap();
+                let mut buf = [0u8; 1];
+                let _ = std::io::stdin().read(&mut buf);
+                // SAFETY: terminates the entire thread group cleanly with status 0.
+                unsafe { libc::_exit(0) };
+            });
+            // SAFETY: exits only the main thread while the worker keeps the thread group alive.
+            unsafe { libc::pthread_exit(std::ptr::null_mut()) };
+        }
+
+        // libtest executes tests on a worker thread (tid != pid): direct an
+        // async-signal-safe SYS_exit(0) to the thread-group leader so `/proc/<pid>/stat`
+        // enters state `Z` while this worker thread keeps the process alive.
+        extern "C" fn exit_calling_thread(_sig: libc::c_int) {
+            // SAFETY: SYS_exit terminates ONLY the calling kernel thread (not the
+            // thread group) and is async-signal-safe.
+            unsafe {
+                libc::syscall(libc::SYS_exit, 0_i32);
+            }
+        }
+        // SAFETY: zero-initializing a C POD struct, setting SIGUSR1 handler, and
+        // delivering SIGUSR1 to our own thread-group leader (`tgkill(pid, pid, SIGUSR1)`).
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = exit_calling_thread as *const () as libc::sighandler_t;
+            assert_eq!(libc::sigemptyset(&mut sa.sa_mask), 0);
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut()), 0);
+            assert_eq!(libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1), 0);
+        }
+        let temp = ready.with_extension("tmp");
+        fs::write(&temp, b"ready\n").unwrap();
+        fs::rename(&temp, &ready).unwrap();
+        let mut buf = [0u8; 1];
+        let _ = std::io::stdin().read(&mut buf);
+        // SAFETY: terminates the entire thread group cleanly with status 0.
+        unsafe { libc::_exit(0) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zombie_leader_with_live_worker_is_not_gone_or_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let scratch = crate::private_test_root(&std::env::temp_dir(), "hack-linux-zl");
+        struct Cleanup {
+            dir: PathBuf,
+            child: Option<std::process::Child>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+        // Install cleanup guard immediately so scratch dir and child are always cleaned up on panic.
+        let mut guard = Cleanup {
+            dir: scratch.clone(),
+            child: None,
+        };
+        let copy = scratch.join(format!("hzl{:x}", std::process::id()));
+        let ready = scratch.join("ready");
+        fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let baseline = executable_running(&copy);
+        let child = Command::new(&copy)
+            .args([
+                "--ignored",
+                "--exact",
+                "provider::identity::linux::tests::zombie_leader_child_fixture",
+                "--nocapture",
+            ])
+            .env("HACK_ZOMBIE_LEADER_READY_FILE", &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        // Attach child to the RAII guard immediately after spawn, before any fallible wait or assertion.
+        guard.child = Some(child);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            if let Some(status) = guard.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!("zombie-leader child fixture exited before signaling readiness: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for zombie-leader child fixture readiness"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let child_pid = i32::try_from(guard.child.as_ref().unwrap().id()).unwrap();
+        let leader_deadline = Instant::now() + Duration::from_secs(5);
+        while !record(child_pid).is_ok_and(|rec| rec.leader_zombie) {
+            if let Some(status) = guard.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!("zombie-leader child fixture exited before leader entered Z: {status}");
+            }
+            assert!(
+                Instant::now() < leader_deadline,
+                "timed out waiting for thread-group leader to enter state Z"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Leader is `Z` while the worker thread is still alive: pidfd MUST NOT be POLLIN-ready.
+        let pidfd = open_pidfd(child_pid).unwrap();
+        assert!(record(child_pid).unwrap().leader_zombie);
+        assert!(!process_pidfd_exited(pidfd.as_raw_fd()).unwrap());
+
+        let recorded = super::super::observe(child_pid).unwrap();
+        assert!(
+            !super::super::provider_gone(&recorded).unwrap(),
+            "zombie thread-group leader with a live worker thread must NOT be reported gone"
+        );
+        assert!(
+            !super::super::incarnation_gone(&recorded).unwrap(),
+            "zombie thread-group leader with a live worker thread must NOT have incarnation gone"
+        );
+
+        let view = current_procfs_view().unwrap();
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let expected = copy.canonicalize().unwrap();
+        assert_eq!(
+            inspect_census_pid(child_pid, &view, uid, &expected).unwrap(),
+            CensusOutcome::Running,
+            "zombie thread-group leader with live worker must still classify as Running"
+        );
+        assert!(
+            executable_running(&copy).unwrap(),
+            "executable_running must report Ok(true) while worker thread is alive"
+        );
+
+        // Close stdin so the worker calls `_exit(0)`, leaving a true unreaped whole-process zombie.
+        drop(guard.child.as_mut().unwrap().stdin.take());
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while !process_pidfd_exited(pidfd.as_raw_fd()).unwrap() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "timed out waiting for whole thread group to exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(super::super::alive(child_pid).unwrap());
+        assert!(
+            super::super::provider_gone(&recorded).unwrap(),
+            "true unreaped whole-process zombie must be reported gone"
+        );
+        assert_eq!(
+            inspect_census_pid(child_pid, &view, uid, &expected).unwrap(),
+            CensusOutcome::Other,
+            "true unreaped whole-process zombie must be ruled out in census"
+        );
+
+        if let Some(mut child) = guard.child.take() {
+            let status = child.wait().unwrap();
+            assert!(status.success(), "zombie-leader child failed: {status}");
+        }
+        assert!(!super::super::alive(child_pid).unwrap());
+        assert!(super::super::provider_gone(&recorded).unwrap());
         if baseline.is_ok() {
             assert!(!executable_running(&copy).unwrap());
         }

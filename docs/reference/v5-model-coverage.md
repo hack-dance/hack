@@ -425,26 +425,33 @@ fails closed (`stop_uncertain`) without sending a signal and preserves the
 underlying errno on syscall failure. `identity/incarnation.rs` validates the
 boot UUID, PID namespace binding, and procfs/syscall view before checking
 existence, detects same-tick PID reuse via `linux_pidfs_ino` only on 64-bit
-targets where `pidfs` inodes are durable, and distinguishes proven absence from
+targets where `pidfs` inodes are durable, requires a pinned, `fdinfo`-verified
+process pidfd reporting `POLLIN` (not `/proc/<pid>/stat` leader state `'Z'`
+alone, which can occur after `pthread_exit` while worker threads remain alive)
+before proving whole-process exit, and distinguishes proven absence from
 unreadable or legacy identity (a failed procfs read is followed by a second
 existence check). The executable census derives task UID from
-`/proc/<pid>/status` `Uid:` with raw-byte parsing and preserves uncertainty for
-any live same-user task whose `/proc/<pid>/exe` cannot be read, without relying
-on mutable `comm` names (`prctl(PR_SET_NAME)`). These implement the trustworthy
-native identity assumption in the lifecycle models above; they do not add
-finite-model coverage of Linux kernel behavior.
+`/proc/<pid>/status` `Uid:` with raw-byte parsing, refuses to skip a zombie
+thread-group leader unless `poll(pidfd, POLLIN, 0)` proves the entire thread
+group exited, and preserves uncertainty for any live same-user task whose
+`/proc/<pid>/exe` cannot be read, without relying on mutable `comm` names
+(`prctl(PR_SET_NAME)`). These implement the trustworthy native identity
+assumption in the lifecycle models above; they do not add finite-model coverage
+of Linux kernel behavior.
 
 The implementation regressions cover boot-ID and namespace serialization, legacy
 and malformed records, changed births, same-tick PID reuse with distinct `pidfs`
 incarnation inodes (and 32-bit non-durability refusal), mismatched
 procfs/syscall PID views, malformed/missing/duplicate `fdinfo` `NSpid`,
-cross-namespace receipts for both signaling and absence decisions, nondumpable
-same-user child census uncertainty even after `prctl(PR_SET_NAME)` renames
-`comm`, non-UTF-8 procfs `comm`/`Name` records, an injected observation failure
-simulating the procfs exit race, pidfd errno diagnostics, a live publisher
-retirement refusal, and a stale-identity signal refusal with a surviving
-sentinel. Uncovered: 32-bit or pre-6.9 Linux signaling without durable `pidfs`,
-subreaper adoption as original-parent authority, hostile kernel or privileged
-procfs tampering beyond view checks, and pidfd availability under every seccomp
-policy. Foreground discovery and graph rebind remain macOS-gated; current-parent
-snapshots alone do not authorize opening them.
+cross-namespace receipts for both signaling and absence decisions, zombie
+thread-group leaders with live worker threads remaining live in both
+`provider_gone` and census until whole-process exit, nondumpable same-user child
+census uncertainty even after `prctl(PR_SET_NAME)` renames `comm`, non-UTF-8
+procfs `comm`/`Name` records, an injected observation failure simulating the
+procfs exit race, pidfd errno diagnostics, a live publisher retirement refusal,
+and a stale-identity signal refusal with a surviving sentinel. Uncovered: 32-bit
+or pre-6.9 Linux signaling without durable `pidfs`, subreaper adoption as
+original-parent authority, hostile kernel or privileged procfs tampering beyond
+view checks, and pidfd availability under every seccomp policy. Foreground
+discovery and graph rebind remain macOS-gated; current-parent snapshots alone do
+not authorize opening them.

@@ -67,7 +67,9 @@ fn zombie(pid: i32) -> bool {
 }
 #[cfg(all(test, target_os = "linux"))]
 fn zombie(pid: i32) -> bool {
-    super::linux::record(pid).is_ok_and(|record| record.zombie)
+    super::linux::current_procfs_view()
+        .and_then(|view| super::linux::observe_incarnation(pid, &view))
+        .is_ok_and(|observed| observed.linux_thread_group_exited)
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn zombie(_pid: i32) -> bool {
@@ -151,8 +153,10 @@ fn linux_gone_with(
     recorded: &ProcessIdentity,
     view: impl FnOnce() -> Result<super::linux::ProcfsView, CandidateError>,
     mut alive: impl FnMut() -> Result<bool, CandidateError>,
-    observe: impl FnOnce(&super::linux::ProcfsView) -> Result<(u64, bool, Option<u64>), CandidateError>,
-    allow_zombie: bool,
+    observe: impl FnOnce(
+        &super::linux::ProcfsView,
+    ) -> Result<super::linux::ObservedIncarnation, CandidateError>,
+    allow_thread_group_exited: bool,
 ) -> Result<bool, CandidateError> {
     let boot = recorded
         .linux_boot_id
@@ -174,7 +178,7 @@ fn linux_gone_with(
             )
         })?;
     // Prove procfs and syscall PID views agree BEFORE checking `alive()` or
-    // zombies so a mismatched view or cross-namespace ESRCH never grants absence.
+    // thread-group exit so a mismatched view or cross-namespace ESRCH never grants absence.
     let current = view()?;
     if boot != current.boot_id {
         return Ok(true);
@@ -188,21 +192,21 @@ fn linux_gone_with(
     if matches!(alive(), Ok(false)) {
         return Ok(true);
     }
-    let (start, is_zombie, observed_pidfs_ino) = match observe(&current) {
+    let observed = match observe(&current) {
         Ok(observed) => observed,
         Err(_) if matches!(alive(), Ok(false)) => return Ok(true),
         Err(error) => return Err(error),
     };
-    if allow_zombie && is_zombie {
+    if allow_thread_group_exited && observed.linux_thread_group_exited {
         return Ok(true);
     }
-    if recorded.start_micros != start {
+    if recorded.start_micros != observed.start_micros {
         return Ok(true);
     }
     if pidfs_mismatch_proves_gone(
         cfg!(target_pointer_width = "64"),
         recorded.linux_pidfs_ino,
-        observed_pidfs_ino,
+        observed.pidfs_ino,
     ) {
         return Ok(true);
     }
@@ -239,34 +243,41 @@ mod tests {
             linux_pid_ns_ino: Some(view.pid_ns_ino),
             linux_pidfs_ino: Some(7001),
         };
+        let obs = |start_micros, linux_thread_group_exited, pidfs_ino| {
+            super::super::linux::ObservedIncarnation {
+                start_micros,
+                linux_thread_group_exited,
+                pidfs_ino,
+            }
+        };
         let unavailable =
             || CandidateError::new("process_identity_unavailable", "procfs view mismatch");
 
         // Mismatched procfs/syscall PID view refuses even if local `kill(pid, 0)` reports ESRCH.
-        for allow_zombie in [false, true] {
+        for allow_thread_group_exited in [false, true] {
             assert!(
                 linux_gone_with(
                     &recorded,
                     || Err(unavailable()),
                     || Ok(false),
-                    |_| Ok((recorded.start_micros, true, Some(7001))),
-                    allow_zombie,
+                    |_| Ok(obs(recorded.start_micros, true, Some(7001))),
+                    allow_thread_group_exited,
                 )
                 .is_err()
             );
         }
 
-        // Cross-namespace receipt refuses even if local `kill(pid, 0)` reports ESRCH or zombie.
+        // Cross-namespace receipt refuses even if local `kill(pid, 0)` reports ESRCH or exited.
         let mut cross_ns = recorded.clone();
         cross_ns.linux_pid_ns_ino = Some(view.pid_ns_ino + 1);
-        for allow_zombie in [false, true] {
+        for allow_thread_group_exited in [false, true] {
             assert!(
                 linux_gone_with(
                     &cross_ns,
                     || Ok(view.clone()),
                     || Ok(false),
-                    |_| Ok((recorded.start_micros, true, Some(7001))),
-                    allow_zombie,
+                    |_| Ok(obs(recorded.start_micros, true, Some(7001))),
+                    allow_thread_group_exited,
                 )
                 .is_err()
             );
@@ -280,7 +291,7 @@ mod tests {
                 &missing_ns,
                 || Ok(view.clone()),
                 || Ok(false),
-                |_| Ok((recorded.start_micros, false, Some(7001))),
+                |_| Ok(obs(recorded.start_micros, false, Some(7001))),
                 false,
             )
             .is_err()
@@ -298,20 +309,46 @@ mod tests {
                 &recorded,
                 || Ok(view.clone()),
                 || Ok(true),
-                |_| Ok((recorded.start_micros, false, Some(7002))),
+                |_| Ok(obs(recorded.start_micros, false, Some(7002))),
                 false,
             )
             .unwrap(),
             cfg!(target_pointer_width = "64")
         );
 
-        // Exact matching incarnation is NOT gone.
+        // Exact matching incarnation is NOT gone, including when only the thread-group
+        // leader called `pthread_exit` (`linux_thread_group_exited = false`).
+        for allow_thread_group_exited in [false, true] {
+            assert!(
+                !linux_gone_with(
+                    &recorded,
+                    || Ok(view.clone()),
+                    || Ok(true),
+                    |_| Ok(obs(recorded.start_micros, false, Some(7001))),
+                    allow_thread_group_exited,
+                )
+                .unwrap()
+            );
+        }
+
+        // Confirmed whole-process exit (`linux_thread_group_exited = true`) proves
+        // `provider_gone` (`allow_thread_group_exited = true`) but not `incarnation_gone`.
+        assert!(
+            linux_gone_with(
+                &recorded,
+                || Ok(view.clone()),
+                || Ok(true),
+                |_| Ok(obs(recorded.start_micros, true, Some(7001))),
+                true,
+            )
+            .unwrap()
+        );
         assert!(
             !linux_gone_with(
                 &recorded,
                 || Ok(view.clone()),
                 || Ok(true),
-                |_| Ok((recorded.start_micros, false, Some(7001))),
+                |_| Ok(obs(recorded.start_micros, true, Some(7001))),
                 false,
             )
             .unwrap()

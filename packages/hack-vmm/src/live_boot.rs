@@ -1053,8 +1053,9 @@ fn select_control_bridge(cfg: &VmConfig) -> Result<&VsockBridge, VmmError> {
 }
 
 /// Bind a Linux worker's lifetime to the launcher even if the launcher is killed.
-/// The post-fork hook uses only async-signal-safe scalar syscalls, retains no
-/// borrowed data, and checks the parent after prctl to close the pre-exec race.
+/// The post-fork hook uses only async-signal-safe scalar syscalls, performs no
+/// heap allocation on either success or error paths, retains no borrowed data,
+/// and checks the parent after prctl to close the pre-exec race.
 #[cfg(target_os = "linux")]
 fn bind_worker_to_parent(command: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -1062,8 +1063,9 @@ fn bind_worker_to_parent(command: &mut Command) {
     let parent = unsafe { libc::getpid() };
     // SAFETY: The `pre_exec` closure captures only the scalar `parent` PID and
     // invokes only async-signal-safe syscalls (`prctl(PR_SET_PDEATHSIG)` and
-    // `getppid`) with scalar arguments, performing no heap allocation or locking
-    // on the success path.
+    // `getppid`) with scalar arguments, returning only allocation-free raw OS
+    // errors (`last_os_error` / `from_raw_os_error`) so it never allocates or
+    // takes allocator locks after `fork`.
     unsafe {
         command.pre_exec(move || {
             if libc::prctl(
@@ -1077,7 +1079,7 @@ fn bind_worker_to_parent(command: &mut Command) {
                 return Err(io::Error::last_os_error());
             }
             if libc::getppid() != parent {
-                return Err(io::Error::other("VMM launcher exited before worker exec"));
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
             }
             Ok(())
         });
@@ -1086,6 +1088,20 @@ fn bind_worker_to_parent(command: &mut Command) {
 
 #[cfg(not(target_os = "linux"))]
 fn bind_worker_to_parent(_command: &mut Command) {}
+
+fn map_worker_spawn_error(source: io::Error) -> VmmError {
+    #[cfg(target_os = "linux")]
+    if source.raw_os_error() == Some(libc::ESRCH) {
+        return VmmError::Io {
+            context: "spawning --internal-vmm-worker subprocess (VMM launcher exited before worker exec)",
+            source,
+        };
+    }
+    VmmError::Io {
+        context: "spawning --internal-vmm-worker subprocess",
+        source,
+    }
+}
 
 impl LiveBootRunner {
     /// Construct a new [`LiveBootRunner`].
@@ -1130,10 +1146,7 @@ impl LiveBootRunner {
         }
 
         let spawn_started = Instant::now();
-        let mut raw_child = cmd.spawn().map_err(|source| VmmError::Io {
-            context: "spawning --internal-vmm-worker subprocess",
-            source,
-        })?;
+        let mut raw_child = cmd.spawn().map_err(map_worker_spawn_error)?;
         let (stderr_buf, stderr_thread) = spawn_bounded_stderr_drain(raw_child.stderr.take());
         let mut child = ChildGuard::new(raw_child);
 
@@ -1397,10 +1410,7 @@ impl LiveBootRunner {
         }
 
         let spawn_started = Instant::now();
-        let mut raw_child = cmd.spawn().map_err(|source| VmmError::Io {
-            context: "spawning --internal-vmm-worker subprocess",
-            source,
-        })?;
+        let mut raw_child = cmd.spawn().map_err(map_worker_spawn_error)?;
         let (stderr_buf, stderr_thread) = spawn_bounded_stderr_drain(raw_child.stderr.take());
         let mut child = ChildGuard::new(raw_child);
         let worker_pid = child.pid();
@@ -1674,10 +1684,7 @@ impl LiveBootRunner {
         }
 
         let spawn_started = Instant::now();
-        let mut raw_child = cmd.spawn().map_err(|source| VmmError::Io {
-            context: "spawning --internal-vmm-worker subprocess",
-            source,
-        })?;
+        let mut raw_child = cmd.spawn().map_err(map_worker_spawn_error)?;
         let (stderr_buf, stderr_thread) = spawn_bounded_stderr_drain(raw_child.stderr.take());
         let mut child = ChildGuard::new(raw_child);
         let worker_pid = child.pid();

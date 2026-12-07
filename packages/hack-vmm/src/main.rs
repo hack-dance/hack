@@ -734,14 +734,16 @@ fn load_and_validate_config(config_path: &Path) -> Result<VmConfig, VmmError> {
 fn usage() -> &'static str {
     "Usage:\n\
      \x20 hack-vmm version [--json]\n\
-     \x20 hack-vmm inspect-abi --libkrun <path>\n\
+     \x20 hack-vmm inspect-abi [--libkrun <path>]\n\
      \x20 hack-vmm validate-config --config <path>\n\
      \x20 hack-vmm build-initramfs --agent <path> --out <path> [--gzip] [--owner-token <tok>] [--json]\n\
      \x20 hack-vmm stage-rootfs --agent <path> --out-dir <dir> [--owner-token <tok>] [--json]\n\
-     \x20 hack-vmm boot --config <path> --libkrun <path> [--dry-run] [--probe-and-exit] [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
-     \x20 hack-vmm probe-boot --config <path> --libkrun <path> [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
-     \x20 hack-vmm run-container --config <path> --libkrun <path> --erofs-device <dev>... [--workdir <path>] [--env <K=V>...] [--memory-max-mib <N>] [--warm-repeat <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--max-output-bytes <N>] [--json] -- <cmd...>\n\
-     \x20 hack-vmm bench-stack --config <path> --libkrun <path> --erofs-device <dev>... [--vsock-port <port>] [--guest-port <port>] [--http-requests <N>] [--exec-probes <N>] [--memory-max-mib <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--json]\n"
+     \x20 hack-vmm boot --config <path> [--libkrun <path>] [--dry-run] [--probe-and-exit] [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
+     \x20 hack-vmm probe-boot --config <path> [--libkrun <path>] [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
+     \x20 hack-vmm run-container --config <path> [--libkrun <path>] --erofs-device <dev>... [--workdir <path>] [--env <K=V>...] [--memory-max-mib <N>] [--warm-repeat <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--max-output-bytes <N>] [--json] -- <cmd...>\n\
+     \x20 hack-vmm bench-stack --config <path> [--libkrun <path>] --erofs-device <dev>... [--vsock-port <port>] [--guest-port <port>] [--http-requests <N>] [--exec-probes <N>] [--memory-max-mib <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
+     \n\
+     When --libkrun is omitted, hack-vmm resolves HACK_LIBKRUN_PATH, loader library paths, then standard directories.\n"
 }
 
 fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {

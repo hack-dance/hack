@@ -68,10 +68,19 @@ pub fn check_kvm(path: &Path) -> Result<(), VmmError> {
             context: "opening /dev/kvm read/write (KVM access is required)",
             source,
         })?;
-    // SAFETY: `KVM_GET_API_VERSION` (0xae00) takes no pointer arguments and reads
-    // only the kernel KVM API version from the open `/dev/kvm` file descriptor
-    // owned by `device` for the duration of this call.
-    let version = unsafe { libc::ioctl(device.as_raw_fd(), 0xae00) };
+    const KVM_GET_API_VERSION: libc::Ioctl = 0xae00;
+    // SAFETY: `KVM_GET_API_VERSION` (0xae00) ignores its third argument in the
+    // kernel, while Linux libc variadic `ioctl` wrappers (including musl) may
+    // still read it via `va_arg`. Passing an explicit typed null pointer
+    // satisfies the variadic ABI, and `device` remains alive across the call.
+    let version = unsafe {
+        libc::ioctl(
+            device.as_raw_fd(),
+            KVM_GET_API_VERSION,
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    };
+    drop(device);
     if version < 0 {
         return Err(VmmError::Io {
             context: "querying KVM API version",

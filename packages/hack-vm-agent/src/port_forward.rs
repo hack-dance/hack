@@ -51,10 +51,16 @@ struct ManagedForward {
     handle: Box<dyn PortForwardHandle>,
 }
 
+#[derive(Default)]
+struct PortForwardRegistry {
+    closed: bool,
+    forwards: HashMap<u32, ManagedForward>,
+}
+
 /// Thread-safe registry of active guest `AF_VSOCK` -> loopback TCP forwarders.
 pub struct PortForwardManager {
     ops: Arc<dyn PortForwardOps>,
-    forwards: Mutex<HashMap<u32, ManagedForward>>,
+    registry: Mutex<PortForwardRegistry>,
 }
 
 impl PortForwardManager {
@@ -62,8 +68,17 @@ impl PortForwardManager {
     pub fn new(ops: Arc<dyn PortForwardOps>) -> Self {
         Self {
             ops,
-            forwards: Mutex::default(),
+            registry: Mutex::default(),
         }
+    }
+
+    /// Close TCP forwarder admission immediately so no new forwarders can be registered.
+    pub fn close_admission(&self) {
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reg.closed = true;
     }
 
     /// Handle `Request::TcpForwardStart`.
@@ -71,19 +86,19 @@ impl PortForwardManager {
         if !is_valid_forward_vsock_port(vsock_port) || !is_valid_guest_port(guest_port) {
             return Response::Invalid {};
         }
-        let mut forwards = self
-            .forwards
+        let mut reg = self
+            .registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if forwards.contains_key(&vsock_port) {
+        if reg.closed || reg.forwards.contains_key(&vsock_port) {
             return Response::Conflict {};
         }
-        if forwards.len() >= MAX_PORT_FORWARDS {
+        if reg.forwards.len() >= MAX_PORT_FORWARDS {
             return Response::Full {};
         }
         match self.ops.start_forward(vsock_port, guest_port) {
             Ok(handle) => {
-                forwards.insert(vsock_port, ManagedForward { handle });
+                reg.forwards.insert(vsock_port, ManagedForward { handle });
                 Response::TcpForwardStarted {
                     vsock_port,
                     guest_port,
@@ -109,9 +124,10 @@ impl PortForwardManager {
             return Response::Invalid {};
         }
         let removed = self
-            .forwards
+            .registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .forwards
             .remove(&vsock_port);
         if let Some(mut managed) = removed {
             managed.handle.stop();
@@ -129,12 +145,14 @@ impl PortForwardManager {
 
     /// Stop all active TCP forwarders on agent shutdown.
     pub fn stop_all(&self) {
-        let mut drained: Vec<(u32, ManagedForward)> = self
-            .forwards
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain()
-            .collect();
+        let mut drained: Vec<(u32, ManagedForward)> = {
+            let mut reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reg.closed = true;
+            reg.forwards.drain().collect()
+        };
         for (_, mut managed) in drained.drain(..) {
             managed.handle.stop();
         }

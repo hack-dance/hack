@@ -737,17 +737,21 @@ impl VmmBuilder {
     }
 }
 
-/// RAII guard for a `libkrun` context ID during multi-step configuration.
+/// RAII guard owning a live `libkrun` context ID.
 ///
-/// Frees the context via `krun_free_ctx` if dropped before [`Self::disarm`].
-struct CtxGuard<'a> {
+/// Automatically invokes [`KrunApi::krun_free_ctx`] on drop (which also releases
+/// any duplicated console descriptors retained for the context) unless
+/// explicitly transferred via [`Self::into_raw_ctx_id`] or freed via
+/// [`Self::free`].
+pub struct KrunContext<'a> {
     api: &'a dyn KrunApi,
     ctx_id: u32,
     armed: bool,
 }
 
-impl<'a> CtxGuard<'a> {
-    fn new(api: &'a dyn KrunApi, ctx_id: u32) -> Self {
+impl<'a> KrunContext<'a> {
+    /// Wrap a newly allocated `libkrun` context ID in an RAII cleanup guard.
+    pub fn new(api: &'a dyn KrunApi, ctx_id: u32) -> Self {
         Self {
             api,
             ctx_id,
@@ -755,17 +759,25 @@ impl<'a> CtxGuard<'a> {
         }
     }
 
-    fn ctx_id(&self) -> u32 {
+    /// Return the underlying `libkrun` context ID.
+    pub const fn ctx_id(&self) -> u32 {
         self.ctx_id
     }
 
-    fn disarm(mut self) -> u32 {
+    /// Explicitly free the owned `libkrun` context and surface any error.
+    pub fn free(mut self) -> Result<(), VmmError> {
+        self.armed = false;
+        self.api.krun_free_ctx(self.ctx_id)
+    }
+
+    /// Disarm RAII cleanup and return the raw `libkrun` context ID.
+    pub fn into_raw_ctx_id(mut self) -> u32 {
         self.armed = false;
         self.ctx_id
     }
 }
 
-impl Drop for CtxGuard<'_> {
+impl Drop for KrunContext<'_> {
     fn drop(&mut self) {
         if self.armed {
             let _ = self.api.krun_free_ctx(self.ctx_id);
@@ -824,14 +836,17 @@ impl VmmLauncher {
     }
 
     /// Validate `cfg`, create a `libkrun` context, and apply all configuration
-    /// calls in deterministic order.
-    ///
-    /// On any error after `krun_create_ctx`, the newly created context is
-    /// automatically freed via RAII before the error is returned.
+    /// calls in deterministic order, returning an RAII [`KrunContext`] guard
+    /// that keeps cleanup armed across subsequent setup (such as console
+    /// registration) and `krun_start_enter` failure paths.
     ///
     /// Note: VirtioFS shares are registered directly with `krun_add_virtiofs`
     /// without traversing or touching host directories before boot.
-    pub fn configure(&self, api: &dyn KrunApi, cfg: &VmConfig) -> Result<u32, VmmError> {
+    pub fn configure_context<'a>(
+        &self,
+        api: &'a dyn KrunApi,
+        cfg: &VmConfig,
+    ) -> Result<KrunContext<'a>, VmmError> {
         cfg.validate()?;
 
         if let Some(level) = cfg.log_level {
@@ -839,7 +854,7 @@ impl VmmLauncher {
         }
 
         let ctx_id = api.krun_create_ctx()?;
-        let guard = CtxGuard::new(api, ctx_id);
+        let guard = KrunContext::new(api, ctx_id);
 
         api.krun_set_vm_config(guard.ctx_id(), cfg.initial_vcpus, cfg.initial_memory_mib)?;
 
@@ -940,7 +955,17 @@ impl VmmLauncher {
             &cfg.agent_launch.env,
         )?;
 
-        Ok(guard.disarm())
+        Ok(guard)
+    }
+
+    /// Validate `cfg`, create a `libkrun` context, and apply all configuration
+    /// calls in deterministic order, returning the raw context ID.
+    ///
+    /// Prefer [`Self::configure_context`] when additional fallible steps (such
+    /// as console attachment or `krun_start_enter`) follow configuration.
+    pub fn configure(&self, api: &dyn KrunApi, cfg: &VmConfig) -> Result<u32, VmmError> {
+        self.configure_context(api, cfg)
+            .map(KrunContext::into_raw_ctx_id)
     }
 }
 

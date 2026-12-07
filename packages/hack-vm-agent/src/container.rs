@@ -25,13 +25,65 @@ const MAX_COMBINED_OUTPUT_BYTES: usize = MAX_CONTAINER_OUTPUT_BYTES - 1024;
 pub const MAX_PERSISTENT_CONTAINERS: usize = 32;
 /// Maximum graceful stop wait budget in milliseconds (`0..=60_000`).
 pub const MAX_CONTAINER_GRACE_MS: u32 = 60_000;
+/// Default unprivileged workload UID (`nobody`) applied before container `execve`.
+pub const DEFAULT_WORKLOAD_UID: u32 = 65_534;
+/// Default unprivileged workload GID (`nogroup`) applied before container `execve`.
+pub const DEFAULT_WORKLOAD_GID: u32 = 65_534;
+/// Maximum bytes drained from one pipe descriptor per poll pass so continuously readable pipes
+/// cannot starve deadline enforcement.
+pub const MAX_DRAIN_BYTES_PER_PASS: usize = 64 * 1024;
+
+/// Explicit credential and Linux capability policy applied to every container workload
+/// (`ContainerRun`, `ContainerStart`, and `ContainerExec`) immediately before `execve`.
+///
+/// Because direct containers share the guest loopback network namespace while setup runs as guest
+/// root, every workload drops to an unprivileged UID/GID with all supplementary groups cleared,
+/// all Linux capabilities cleared (bounding, ambient, effective, permitted, inheritable), and
+/// `PR_SET_NO_NEW_PRIVS` enabled so privileges cannot be regained across `execve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkloadPrivilegePolicy {
+    /// Real, effective, and saved user ID for the container workload.
+    pub uid: u32,
+    /// Real, effective, and saved group ID for the container workload.
+    pub gid: u32,
+    /// Drop all Linux capability sets (bounding, ambient, effective, permitted, inheritable).
+    pub drop_all_capabilities: bool,
+    /// Set `PR_SET_NO_NEW_PRIVS` to prevent setuid/setgid/file-cap privilege regain.
+    pub no_new_privs: bool,
+    /// Clear supplementary groups via `setgroups(0, NULL)`.
+    pub clear_supplementary_groups: bool,
+}
+
+impl WorkloadPrivilegePolicy {
+    /// Default hardened policy enforced for all direct container workloads.
+    pub const fn default_unprivileged() -> Self {
+        Self {
+            uid: DEFAULT_WORKLOAD_UID,
+            gid: DEFAULT_WORKLOAD_GID,
+            drop_all_capabilities: true,
+            no_new_privs: true,
+            clear_supplementary_groups: true,
+        }
+    }
+
+    /// Returns `true` if this policy drops guest-root credentials, clears all capabilities and
+    /// supplementary groups, and blocks privilege regain.
+    pub const fn is_fully_unprivileged(self) -> bool {
+        self.uid != 0
+            && self.gid != 0
+            && self.drop_all_capabilities
+            && self.no_new_privs
+            && self.clear_supplementary_groups
+    }
+}
 
 /// Validated inputs for a single `ContainerRun` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerRunInput {
     /// Strict container identifier (`[a-zA-Z0-9_-]{1,64}`).
     pub id: String,
-    /// Ordered EROFS block devices (`/dev/vd[a-z]`).
+    /// Topmost-first ordered EROFS block devices (`/dev/vd[a-z]`); index 0 is the highest
+    /// OverlayFS `lowerdir` layer and the final entry is the base image layer.
     pub erofs_devices: Vec<String>,
     /// Program and arguments (`argv[0]` non-empty).
     pub argv: Vec<String>,
@@ -71,7 +123,8 @@ pub struct ContainerRunOutcome {
 pub struct ContainerStartInput {
     /// Strict container identifier (`[a-zA-Z0-9_-]{1,64}`).
     pub id: String,
-    /// Ordered EROFS block devices (`/dev/vd[a-z]`).
+    /// Topmost-first ordered EROFS block devices (`/dev/vd[a-z]`); index 0 is the highest
+    /// OverlayFS `lowerdir` layer and the final entry is the base image layer.
     pub erofs_devices: Vec<String>,
     /// Program and arguments (`argv[0]` non-empty).
     pub argv: Vec<String>,
@@ -181,6 +234,9 @@ pub trait ContainerOps: Send + Sync {
     fn stop_container(&self, _id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+
+    /// Atomically close admission for new container runs/starts/execs during shutdown.
+    fn close_admission(&self) {}
 
     /// Best-effort cleanup of all persistent containers during agent shutdown.
     fn stop_all_containers(&self) {}
@@ -551,11 +607,195 @@ pub fn handle_container_stop(ops: &dyn ContainerOps, id: String, grace_ms: u32) 
     }
 }
 
+#[cfg(all(unix, any(target_os = "linux", test)))]
+mod unix_helpers {
+    use super::*;
+    use std::{
+        ffi::{CStr, CString},
+        os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        time::{Duration, Instant},
+    };
+
+    /// Distinct result of reading a startup status/error pipe until EOF or timeout.
+    #[derive(Debug)]
+    pub(super) enum PipeReadOutcome {
+        /// Pipe reached clean EOF (all write ends closed, e.g. `O_CLOEXEC` closed on `execve`).
+        Eof(Vec<u8>),
+        /// Timeout elapsed before EOF was observed.
+        TimedOut,
+        /// Underlying `poll`/`read` failed with an OS error.
+        IoError(io::Error),
+    }
+
+    /// Open a directory without following a trailing symlink.
+    pub(super) fn open_dir_nofollow_cloexec(path: &Path) -> io::Result<OwnedFd> {
+        let cpath = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `cpath` is a valid NUL-terminated C string.
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened valid file descriptor owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        verify_is_dir(&owned)?;
+        Ok(owned)
+    }
+
+    fn verify_is_dir(fd: &OwnedFd) -> io::Result<()> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a live open descriptor and `st` is writable.
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory));
+        }
+        Ok(())
+    }
+
+    /// Ensure direct child `name` under `root_fd` exists as a real non-symlink directory and
+    /// return a pinned directory descriptor to it.
+    pub(super) fn ensure_pinned_subdir(root_fd: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: `root_fd` is a live directory descriptor and `name` is a NUL-terminated single component.
+        let mk_rc = unsafe { libc::mkdirat(root_fd, name.as_ptr(), 0o755) };
+        if mk_rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `root_fd` is a live directory descriptor and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(root_fd, name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is newly opened and owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        verify_is_dir(&owned)?;
+        Ok(owned)
+    }
+
+    /// Drain at most `pass_budget` bytes from a non-blocking pipe descriptor in one pass so a
+    /// continuously readable pipe cannot starve outer timeout enforcement.
+    pub(super) fn drain_fd_bounded(
+        fd: libc::c_int,
+        dst: &mut Vec<u8>,
+        cap: usize,
+        pass_budget: usize,
+        closed: &mut bool,
+    ) -> usize {
+        if *closed || pass_budget == 0 {
+            return 0;
+        }
+        let mut buf = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < pass_budget {
+            let want = buf.len().min(pass_budget - drained);
+            // SAFETY: `fd` is a valid non-blocking pipe read descriptor and `buf[..want]` is writable.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), want) };
+            if n > 0 {
+                let n = n as usize;
+                drained += n;
+                if dst.len() < cap {
+                    let take = n.min(cap - dst.len());
+                    dst.extend_from_slice(&buf[..take]);
+                }
+            } else if n == 0 {
+                *closed = true;
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                *closed = true;
+                break;
+            }
+        }
+        drained
+    }
+
+    /// Read from `fd` until clean EOF, timeout, or OS error, distinguishing all three outcomes.
+    pub(super) fn read_fd_until_eof_outcome(
+        fd: libc::c_int,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> PipeReadOutcome {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 64];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return PipeReadOutcome::TimedOut;
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = remaining.as_millis().clamp(1, 50) as libc::c_int;
+            // SAFETY: `fd` is a live owned pipe read descriptor and `pfd` is valid.
+            let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return PipeReadOutcome::IoError(err);
+            }
+            if ready == 0 {
+                continue;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                return PipeReadOutcome::IoError(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "pipe descriptor error while reading child status",
+                ));
+            }
+            // SAFETY: `fd` is live and `buf` is writable.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let take = (n as usize).min(max_bytes.saturating_sub(out.len()));
+                out.extend_from_slice(&buf[..take]);
+            } else if n == 0 {
+                return PipeReadOutcome::Eof(out);
+            } else {
+                let err = io::Error::last_os_error();
+                if !matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) {
+                    return PipeReadOutcome::IoError(err);
+                }
+            }
+        }
+    }
+
+    /// Parse `PPid:` from Linux `/proc/<pid>/status`.
+    pub(super) fn parse_proc_ppid(status: &str) -> Option<libc::pid_t> {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("PPid:") {
+                return rest.trim().parse::<libc::pid_t>().ok();
+            }
+        }
+        None
+    }
+}
+
 /// Production Linux container runtime executing directly on EROFS + OverlayFS + namespaces.
 #[derive(Debug, Default)]
 pub struct OsContainerRuntime {
     #[cfg(target_os = "linux")]
-    slots: std::sync::Mutex<std::collections::BTreeMap<String, linux_runtime::ContainerSlot>>,
+    state: std::sync::Mutex<linux_runtime::ContainerRegistryState>,
+    #[cfg(target_os = "linux")]
+    changed: std::sync::Condvar,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -567,15 +807,20 @@ impl ContainerOps for OsContainerRuntime {
 
 #[cfg(target_os = "linux")]
 mod linux_runtime {
+    use super::unix_helpers::{
+        PipeReadOutcome, drain_fd_bounded, ensure_pinned_subdir, open_dir_nofollow_cloexec,
+        parse_proc_ppid, read_fd_until_eof_outcome,
+    };
     use super::*;
     use std::{
         collections::BTreeMap,
-        ffi::CString,
+        ffi::{CStr, CString},
         fs,
-        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        io::Read,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         path::PathBuf,
         sync::{
-            Mutex,
+            Condvar, Mutex,
             atomic::{AtomicU64, Ordering},
         },
         thread,
@@ -594,23 +839,51 @@ mod linux_runtime {
     const STAGE_WORKDIR: u8 = 8;
     const STAGE_EXEC: u8 = 9;
     const STAGE_SETNS: u8 = 10;
+    const STAGE_PRIVILEGES: u8 = 11;
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+
+    #[repr(C)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    #[derive(Debug, Default)]
+    pub(super) struct ContainerRegistryState {
+        pub(super) slots: BTreeMap<String, ContainerSlot>,
+        pub(super) admission_closed: bool,
+        pub(super) in_flight_starts: usize,
+        pub(super) in_flight_runs: usize,
+    }
 
     #[derive(Debug)]
     pub(super) enum ContainerSlot {
         Starting,
         Active(PersistentContainer),
+        Stopping { active_execs: usize },
     }
 
     #[derive(Debug)]
     pub(super) struct PersistentContainer {
         monitor_pid: libc::pid_t,
         container_pid: libc::pid_t,
+        container_pidfd: OwnedFd,
+        proc_dir_fd: OwnedFd,
         merged_dir: PathBuf,
         base_dir: PathBuf,
         mounts: Vec<CString>,
         cgroup_dir: Option<PathBuf>,
         frozen: bool,
         exit_code: Option<i32>,
+        active_execs: usize,
     }
 
     impl PersistentContainer {
@@ -737,17 +1010,20 @@ mod linux_runtime {
         }
     }
 
-    /// RAII guard that removes a `ContainerSlot::Starting` reservation if startup fails early.
+    /// RAII guard that tracks an in-flight persistent start and cleans up its `Starting` slot
+    /// on early exit, notifying shutdown waiters via `changed`.
     struct SlotReservationGuard<'a> {
-        slots: &'a Mutex<BTreeMap<String, ContainerSlot>>,
+        state: &'a Mutex<ContainerRegistryState>,
+        changed: &'a Condvar,
         id: String,
         disarmed: bool,
     }
 
     impl<'a> SlotReservationGuard<'a> {
-        fn new(slots: &'a Mutex<BTreeMap<String, ContainerSlot>>, id: String) -> Self {
+        fn new(state: &'a Mutex<ContainerRegistryState>, changed: &'a Condvar, id: String) -> Self {
             Self {
-                slots,
+                state,
+                changed,
                 id,
                 disarmed: false,
             }
@@ -760,16 +1036,188 @@ mod linux_runtime {
 
     impl Drop for SlotReservationGuard<'_> {
         fn drop(&mut self) {
-            if !self.disarmed {
-                let mut map = self
-                    .slots
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if matches!(map.get(&self.id), Some(ContainerSlot::Starting)) {
-                    map.remove(&self.id);
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.disarmed && matches!(guard.slots.get(&self.id), Some(ContainerSlot::Starting))
+            {
+                guard.slots.remove(&self.id);
+            }
+            guard.in_flight_starts = guard.in_flight_starts.saturating_sub(1);
+            self.changed.notify_all();
+        }
+    }
+
+    /// RAII guard tracking an in-flight one-shot `ContainerRun` for shutdown settling.
+    struct RunAdmissionGuard<'a> {
+        state: &'a Mutex<ContainerRegistryState>,
+        changed: &'a Condvar,
+    }
+
+    impl Drop for RunAdmissionGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.in_flight_runs = guard.in_flight_runs.saturating_sub(1);
+            self.changed.notify_all();
+        }
+    }
+
+    /// RAII guard tracking an active `ContainerExec` against a persistent container so stop and
+    /// mount cleanup wait for exec admission/completion before unmounting `merged_dir`.
+    struct ExecAdmissionGuard<'a> {
+        state: &'a Mutex<ContainerRegistryState>,
+        changed: &'a Condvar,
+        id: String,
+    }
+
+    impl Drop for ExecAdmissionGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.slots.get_mut(&self.id) {
+                Some(ContainerSlot::Active(ctr)) => {
+                    ctr.active_execs = ctr.active_execs.saturating_sub(1);
                 }
+                Some(ContainerSlot::Stopping { active_execs }) => {
+                    *active_execs = active_execs.saturating_sub(1);
+                }
+                _ => {}
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    /// RAII guard guaranteeing a forked monitor/child process is killed and reaped on early error.
+    struct ChildReapGuard {
+        pid: libc::pid_t,
+        cgroup_dir: Option<PathBuf>,
+        disarmed: bool,
+    }
+
+    impl ChildReapGuard {
+        fn new(pid: libc::pid_t, cgroup_dir: Option<PathBuf>) -> Self {
+            Self {
+                pid,
+                cgroup_dir,
+                disarmed: false,
             }
         }
+
+        fn disarm(&mut self) {
+            self.disarmed = true;
+        }
+    }
+
+    impl Drop for ChildReapGuard {
+        fn drop(&mut self) {
+            if self.disarmed || self.pid <= 0 {
+                return;
+            }
+            kill_and_reap_process_tree(self.pid, self.cgroup_dir.as_deref());
+        }
+    }
+
+    fn kill_and_reap_process_tree(pid: libc::pid_t, cgroup_dir: Option<&Path>) {
+        if let Some(cg) = cgroup_dir {
+            let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
+        }
+        // SAFETY: `pid` is our unreaped child process (with its own process group `-pid`).
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
+        let mut st: libc::c_int = 0;
+        loop {
+            // SAFETY: Reaping our killed child process.
+            let rc = unsafe { libc::waitpid(pid, &mut st, 0) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn pidfd_open_cloexec(pid: libc::pid_t) -> io::Result<OwnedFd> {
+        // SAFETY: `SYS_pidfd_open` opens a CLOEXEC process descriptor for `pid` on Linux >= 5.3.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly created valid pidfd owned exclusively by this scope.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    }
+
+    fn pidfd_send_signal(pidfd: &OwnedFd, sig: libc::c_int) -> io::Result<()> {
+        // SAFETY: `pidfd` is a live process descriptor; null `siginfo` and zero flags are valid.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn openat_readonly_cloexec(dir_fd: RawFd, rel: &CStr, directory: bool) -> io::Result<OwnedFd> {
+        let flags =
+            libc::O_RDONLY | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 };
+        // SAFETY: `dir_fd` is a live directory descriptor and `rel` is a valid NUL-terminated string.
+        let fd = unsafe { libc::openat(dir_fd, rel.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is newly opened and owned exclusively here.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn read_proc_file_at(proc_dir_fd: RawFd, rel: &CStr) -> io::Result<String> {
+        let owned = openat_readonly_cloexec(proc_dir_fd, rel, false)?;
+        let mut file = fs::File::from(owned);
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content)
+    }
+
+    /// Capture a race-free process identity (`pidfd` + pinned `/proc/<pid>` directory fd) for
+    /// container PID 1 while verifying it is still a live child of `monitor_pid`.
+    fn capture_verified_container_identity(
+        monitor_pid: libc::pid_t,
+        container_pid: libc::pid_t,
+    ) -> io::Result<(OwnedFd, OwnedFd)> {
+        let pidfd = pidfd_open_cloexec(container_pid)?;
+        let proc_dir_fd =
+            open_dir_nofollow_cloexec(&PathBuf::from(format!("/proc/{container_pid}")))?;
+        let status = read_proc_file_at(proc_dir_fd.as_raw_fd(), c"status")?;
+        if parse_proc_ppid(&status) != Some(monitor_pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "container pid parent mismatch before publication",
+            ));
+        }
+        pidfd_send_signal(&pidfd, 0)?;
+        let mut st: libc::c_int = 0;
+        // SAFETY: `monitor_pid` is our unreaped child; `WNOHANG == 0` proves it is still alive
+        // and has not reaped `container_pid`.
+        let waited = unsafe { libc::waitpid(monitor_pid, &mut st, libc::WNOHANG) };
+        if waited != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "container monitor exited before identity verification completed",
+            ));
+        }
+        Ok((pidfd, proc_dir_fd))
     }
 
     fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -795,19 +1243,6 @@ mod linux_runtime {
         Ok(())
     }
 
-    fn open_readonly_cloexec(path: &Path, directory: bool) -> io::Result<OwnedFd> {
-        let cpath = path_to_cstring(path)?;
-        let flags =
-            libc::O_RDONLY | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 };
-        // SAFETY: `cpath` is a valid NUL-terminated C string.
-        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is a newly opened valid file descriptor owned exclusively here.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
-
     fn setup_cgroup_leaf(
         prefix: &str,
         id: &str,
@@ -831,13 +1266,24 @@ mod linux_runtime {
         Some((leaf, procs))
     }
 
-    /// Mount EROFS lower layers, tmpfs writable layer, and OverlayFS merged rootfs under `base_dir`.
+    /// Pinned non-symlink rootfs mount targets opened relative to `merged_dir`.
+    struct PinnedMergedRoot {
+        merged_dir: PathBuf,
+        merged_fd: OwnedFd,
+        _dev_fd: OwnedFd,
+        _proc_fd: OwnedFd,
+        dev_fd_target: CString,
+    }
+
+    /// Mount EROFS lower layers, tmpfs writable layer, and OverlayFS merged rootfs under `base_dir`,
+    /// enforcing `MS_NOSUID | MS_NODEV` on all rootfs mounts and pinning `merged`, `merged/dev`,
+    /// and `merged/proc` without following image-controlled symlinks.
     fn mount_erofs_and_overlay(
         base_dir: &Path,
         erofs_devices: &[String],
         guard: &mut ContainerCleanupGuard,
-    ) -> io::Result<(PathBuf, CString, u64, u64)> {
-        // 1. Mount each EROFS layer read-only.
+    ) -> io::Result<(PinnedMergedRoot, u64, u64)> {
+        // 1. Mount each EROFS layer read-only with MS_NOSUID | MS_NODEV.
         let erofs_start = Instant::now();
         let mut lower_dirs = Vec::with_capacity(erofs_devices.len());
         for (idx, dev) in erofs_devices.iter().enumerate() {
@@ -852,7 +1298,7 @@ mod linux_runtime {
                     dev_cstr.as_ptr(),
                     target_cstr.as_ptr(),
                     c"erofs".as_ptr(),
-                    libc::MS_RDONLY,
+                    libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
                     std::ptr::null(),
                 )
             };
@@ -864,7 +1310,7 @@ mod linux_runtime {
         }
         let erofs_mount_us = erofs_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
-        // 2. Mount in-memory tmpfs writable layer and OverlayFS merged rootfs.
+        // 2. Mount in-memory tmpfs writable layer and OverlayFS merged rootfs with MS_NOSUID | MS_NODEV.
         let overlay_start = Instant::now();
         let rw_dir = base_dir.join("rw");
         fs::create_dir_all(&rw_dir)?;
@@ -875,7 +1321,7 @@ mod linux_runtime {
                 c"tmpfs".as_ptr(),
                 rw_cstr.as_ptr(),
                 c"tmpfs".as_ptr(),
-                libc::MS_NOSUID,
+                libc::MS_NOSUID | libc::MS_NODEV,
                 c"mode=0755".as_ptr().cast(),
             )
         };
@@ -906,31 +1352,260 @@ mod linux_runtime {
                 c"overlay".as_ptr(),
                 merged_cstr.as_ptr(),
                 c"overlay".as_ptr(),
-                0,
+                libc::MS_NOSUID | libc::MS_NODEV,
                 overlay_opts_cstr.as_ptr().cast(),
             )
         };
         if ov_rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        guard.push_mount(merged_cstr.clone());
+        guard.push_mount(merged_cstr);
 
-        // Ensure /proc and /dev mount points exist inside the merged rootfs before fork().
-        let _ = fs::create_dir_all(merged_dir.join("dev"));
-        let _ = fs::create_dir_all(merged_dir.join("proc"));
+        // Pin `merged`, `merged/dev`, and `merged/proc` relative to the trusted root descriptor
+        // with `O_NOFOLLOW | O_DIRECTORY` so image symlinks cannot redirect privileged mounts.
+        let merged_fd = open_dir_nofollow_cloexec(&merged_dir)?;
+        let dev_fd = ensure_pinned_subdir(merged_fd.as_raw_fd(), c"dev")?;
+        let proc_fd = ensure_pinned_subdir(merged_fd.as_raw_fd(), c"proc")?;
+        let dev_fd_target = CString::new(format!("/proc/self/fd/{}", dev_fd.as_raw_fd()))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let overlay_mount_us = overlay_start
             .elapsed()
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
 
-        Ok((merged_dir, merged_cstr, erofs_mount_us, overlay_mount_us))
+        Ok((
+            PinnedMergedRoot {
+                merged_dir,
+                merged_fd,
+                _dev_fd: dev_fd,
+                _proc_fd: proc_fd,
+                dev_fd_target,
+            },
+            erofs_mount_us,
+            overlay_mount_us,
+        ))
+    }
+
+    /// Mount the narrow `/dev` tmpfs onto the pinned `dev_fd_target` and populate standard device
+    /// nodes strictly via `*at` syscalls relative to the mounted directory descriptor.
+    ///
+    /// # Safety
+    /// Must be called only in a single-threaded post-fork child after unsharing the mount namespace.
+    unsafe fn mount_and_populate_pinned_dev(
+        merged_fd: RawFd,
+        dev_fd_target: &CStr,
+        err_w: libc::c_int,
+    ) {
+        // SAFETY: Caller guarantees post-fork single-threaded child context and valid descriptors.
+        unsafe {
+            if libc::mount(
+                c"tmpfs".as_ptr(),
+                dev_fd_target.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NOEXEC,
+                c"mode=0755,size=65536".as_ptr().cast(),
+            ) != 0
+            {
+                report_err_and_exit(err_w, STAGE_DEV_MOUNT);
+            }
+
+            let mounted_dev_fd = libc::openat(
+                merged_fd,
+                c"dev".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            if mounted_dev_fd < 0 {
+                report_err_and_exit(err_w, STAGE_DEV_MOUNT);
+            }
+
+            let prev_umask = libc::umask(0);
+            let char_mode = (libc::S_IFCHR | 0o666) as libc::mode_t;
+            let ok = libc::mknodat(
+                mounted_dev_fd,
+                c"null".as_ptr(),
+                char_mode,
+                linux_makedev(1, 3),
+            ) == 0
+                && libc::mknodat(
+                    mounted_dev_fd,
+                    c"zero".as_ptr(),
+                    char_mode,
+                    linux_makedev(1, 5),
+                ) == 0
+                && libc::mknodat(
+                    mounted_dev_fd,
+                    c"full".as_ptr(),
+                    char_mode,
+                    linux_makedev(1, 7),
+                ) == 0
+                && libc::mknodat(
+                    mounted_dev_fd,
+                    c"random".as_ptr(),
+                    char_mode,
+                    linux_makedev(1, 8),
+                ) == 0
+                && libc::mknodat(
+                    mounted_dev_fd,
+                    c"urandom".as_ptr(),
+                    char_mode,
+                    linux_makedev(1, 9),
+                ) == 0
+                && libc::symlinkat(c"/proc/self/fd".as_ptr(), mounted_dev_fd, c"fd".as_ptr()) == 0
+                && libc::symlinkat(
+                    c"/proc/self/fd/0".as_ptr(),
+                    mounted_dev_fd,
+                    c"stdin".as_ptr(),
+                ) == 0
+                && libc::symlinkat(
+                    c"/proc/self/fd/1".as_ptr(),
+                    mounted_dev_fd,
+                    c"stdout".as_ptr(),
+                ) == 0
+                && libc::symlinkat(
+                    c"/proc/self/fd/2".as_ptr(),
+                    mounted_dev_fd,
+                    c"stderr".as_ptr(),
+                ) == 0;
+            let saved_errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            let _ = libc::umask(prev_umask);
+            let _ = libc::close(mounted_dev_fd);
+            if !ok {
+                report_raw_errno_and_exit(err_w, STAGE_DEV_MOUNT, saved_errno);
+            }
+        }
+    }
+
+    /// Mount `/proc` inside the chroot strictly onto a pinned non-symlink directory descriptor.
+    ///
+    /// # Safety
+    /// Must be called only in a single-threaded post-fork child immediately after `chroot(".")`.
+    unsafe fn mount_pinned_proc_in_chroot(err_w: libc::c_int) {
+        // SAFETY: Caller guarantees post-fork single-threaded child context at chroot `/`.
+        unsafe {
+            let proc_fd = libc::openat(
+                libc::AT_FDCWD,
+                c"proc".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            if proc_fd < 0 {
+                report_err_and_exit(err_w, STAGE_MOUNT_PROC);
+            }
+            if libc::fchdir(proc_fd) != 0 {
+                let saved = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                let _ = libc::close(proc_fd);
+                report_raw_errno_and_exit(err_w, STAGE_MOUNT_PROC, saved);
+            }
+            let rc = libc::mount(
+                c"proc".as_ptr(),
+                c".".as_ptr(),
+                c"proc".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                std::ptr::null(),
+            );
+            let saved = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            let _ = libc::close(proc_fd);
+            if rc != 0 {
+                report_raw_errno_and_exit(err_w, STAGE_MOUNT_PROC, saved);
+            }
+            if libc::chdir(c"/".as_ptr()) != 0 {
+                report_err_and_exit(err_w, STAGE_CHDIR_ROOT);
+            }
+        }
+    }
+
+    /// Enforce [`WorkloadPrivilegePolicy`] immediately before `execve`: drop all bounding,
+    /// ambient, effective, permitted, and inheritable capabilities, clear supplementary groups,
+    /// transition real/effective/saved GID+UID to unprivileged IDs, and set `PR_SET_NO_NEW_PRIVS`.
+    ///
+    /// # Safety
+    /// Must be called only in a single-threaded post-fork child immediately before `execve`.
+    unsafe fn apply_workload_privileges(policy: WorkloadPrivilegePolicy, err_w: libc::c_int) {
+        if !policy.is_fully_unprivileged() {
+            // SAFETY: Valid error pipe fd in post-fork child.
+            unsafe { report_raw_errno_and_exit(err_w, STAGE_PRIVILEGES, libc::EINVAL) };
+        }
+        // SAFETY: Async-signal-safe Linux syscalls only in post-fork child.
+        unsafe {
+            // 1. Drop every bounding capability while we still hold CAP_SETPCAP.
+            for cap in 0..=63 as libc::c_ulong {
+                if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
+                    let errno = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EINVAL);
+                    if errno == libc::EINVAL {
+                        break;
+                    }
+                    report_raw_errno_and_exit(err_w, STAGE_PRIVILEGES, errno);
+                }
+            }
+
+            // 2. Ensure capabilities are not kept across UID transition.
+            if libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) != 0 {
+                report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+
+            // 3. Clear supplementary groups and drop GID then UID.
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+            if libc::setresgid(policy.gid, policy.gid, policy.gid) != 0 {
+                report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+            if libc::setresuid(policy.uid, policy.uid, policy.uid) != 0 {
+                report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+
+            // 4. Clear ambient, effective, permitted, and inheritable capabilities explicitly.
+            let amb_rc = libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+                0,
+                0,
+                0,
+            );
+            if amb_rc != 0 {
+                let errno = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL);
+                if errno != libc::EINVAL {
+                    report_raw_errno_and_exit(err_w, STAGE_PRIVILEGES, errno);
+                }
+            }
+            let hdr = CapUserHeader {
+                version: LINUX_CAPABILITY_VERSION_3,
+                pid: 0,
+            };
+            let data = [
+                CapUserData {
+                    effective: 0,
+                    permitted: 0,
+                    inheritable: 0,
+                },
+                CapUserData {
+                    effective: 0,
+                    permitted: 0,
+                    inheritable: 0,
+                },
+            ];
+            if libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) != 0 {
+                report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+
+            // 5. Block privilege regain across execve (setuid/setgid/file capabilities).
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+        }
     }
 
     /// Async-signal-safe helper invoked only inside a post-fork child before exit.
-    unsafe fn report_err_and_exit(err_w: libc::c_int, stage: u8) -> ! {
-        let errno = io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
+    unsafe fn report_raw_errno_and_exit(err_w: libc::c_int, stage: u8, errno: i32) -> ! {
         let errno_bytes = errno.to_be_bytes();
         let payload = [
             stage,
@@ -946,6 +1621,15 @@ mod linux_runtime {
         }
     }
 
+    /// Async-signal-safe helper invoked only inside a post-fork child before exit.
+    unsafe fn report_err_and_exit(err_w: libc::c_int, stage: u8) -> ! {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        // SAFETY: Delegates to `report_raw_errno_and_exit` in post-fork child.
+        unsafe { report_raw_errno_and_exit(err_w, stage, errno) }
+    }
+
     fn stage_name(stage: u8) -> &'static str {
         match stage {
             STAGE_UNSHARE => "unshare",
@@ -958,82 +1642,9 @@ mod linux_runtime {
             STAGE_WORKDIR => "chdir(workdir)",
             STAGE_EXEC => "execve",
             STAGE_SETNS => "setns",
+            STAGE_PRIVILEGES => "privileges",
             _ => "setup",
         }
-    }
-
-    fn drain_fd(fd: libc::c_int, dst: &mut Vec<u8>, cap: usize, closed: &mut bool) {
-        if *closed {
-            return;
-        }
-        let mut buf = [0u8; 4096];
-        loop {
-            // SAFETY: `fd` is a valid non-blocking pipe read descriptor and `buf` is writable.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                let n = n as usize;
-                if dst.len() < cap {
-                    let take = n.min(cap - dst.len());
-                    dst.extend_from_slice(&buf[..take]);
-                }
-            } else if n == 0 {
-                *closed = true;
-                return;
-            } else {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    return;
-                }
-                *closed = true;
-                return;
-            }
-        }
-    }
-
-    fn read_fd_until_eof_bounded(fd: libc::c_int, max_bytes: usize, timeout: Duration) -> Vec<u8> {
-        let mut out = Vec::new();
-        let deadline = Instant::now() + timeout;
-        let mut buf = [0u8; 64];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ms = remaining.as_millis().clamp(1, 50) as libc::c_int;
-            // SAFETY: `fd` is a live owned pipe read descriptor and `pfd` is valid.
-            let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
-            if ready < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if ready == 0 {
-                continue;
-            }
-            // SAFETY: `fd` is live and `buf` is writable.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                let take = (n as usize).min(max_bytes.saturating_sub(out.len()));
-                out.extend_from_slice(&buf[..take]);
-            } else if n == 0 {
-                break;
-            } else {
-                let kind = io::Error::last_os_error().kind();
-                if !matches!(kind, io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
-                    break;
-                }
-            }
-        }
-        out
     }
 
     fn clear_cloexec(fd: libc::c_int) {
@@ -1046,15 +1657,26 @@ mod linux_runtime {
         }
     }
 
-    fn collect_child_io_and_wait(
-        child_pid: libc::pid_t,
+    struct ChildPipes {
         stdout_r: OwnedFd,
         stderr_r: OwnedFd,
         err_r: OwnedFd,
+    }
+
+    fn collect_child_io_and_wait(
+        child_pid: libc::pid_t,
+        cgroup_dir: Option<&Path>,
+        pipes: ChildPipes,
         exec_start: Instant,
         timeout_ms: u32,
         max_output_bytes: u32,
     ) -> io::Result<(i32, Vec<u8>, Vec<u8>, u64)> {
+        let mut child_guard = ChildReapGuard::new(child_pid, cgroup_dir.map(Path::to_path_buf));
+        let ChildPipes {
+            stdout_r,
+            stderr_r,
+            err_r,
+        } = pipes;
         let out_r_fd = stdout_r.as_raw_fd();
         let err_stream_r_fd = stderr_r.as_raw_fd();
         let err_pipe_r_fd = err_r.as_raw_fd();
@@ -1075,14 +1697,21 @@ mod linux_runtime {
         let mut timed_out = false;
 
         loop {
-            drain_fd(out_r_fd, &mut stdout_buf, stream_cap, &mut out_closed);
-            drain_fd(
+            drain_fd_bounded(
+                out_r_fd,
+                &mut stdout_buf,
+                stream_cap,
+                MAX_DRAIN_BYTES_PER_PASS,
+                &mut out_closed,
+            );
+            drain_fd_bounded(
                 err_stream_r_fd,
                 &mut stderr_buf,
                 stream_cap,
+                MAX_DRAIN_BYTES_PER_PASS,
                 &mut err_stream_closed,
             );
-            drain_fd(err_pipe_r_fd, &mut err_buf, 8, &mut err_pipe_closed);
+            drain_fd_bounded(err_pipe_r_fd, &mut err_buf, 8, 64, &mut err_pipe_closed);
 
             if child_status.is_none() {
                 let mut st: libc::c_int = 0;
@@ -1090,10 +1719,12 @@ mod linux_runtime {
                 let rc = unsafe { libc::waitpid(child_pid, &mut st, libc::WNOHANG) };
                 if rc == child_pid {
                     child_status = Some(st);
+                    child_guard.disarm();
                 } else if rc < 0 {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() == Some(libc::ECHILD) {
                         child_status = Some(0);
+                        child_guard.disarm();
                     }
                 }
             }
@@ -1103,43 +1734,67 @@ mod linux_runtime {
             }
 
             let now = Instant::now();
-            if child_status.is_none() && now >= deadline {
-                timed_out = true;
-                // Kill both the process group (-child_pid) and child A directly;
-                // grandchild B also receives SIGKILL via PR_SET_PDEATHSIG.
-                // SAFETY: `child_pid` is strictly positive and owned/unreaped by us.
-                unsafe {
-                    let _ = libc::kill(-child_pid, libc::SIGKILL);
-                    let _ = libc::kill(child_pid, libc::SIGKILL);
-                }
-                let mut st: libc::c_int = 0;
-                loop {
-                    // SAFETY: Reaping our killed child process.
-                    let rc = unsafe { libc::waitpid(child_pid, &mut st, 0) };
-                    if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
+            if now >= deadline {
+                if child_status.is_none() {
+                    timed_out = true;
+                    if let Some(cg) = cgroup_dir {
+                        let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
                     }
-                    child_status = Some(st);
-                    break;
+                    // Kill both the process group (-child_pid) and child A directly;
+                    // grandchild B also receives SIGKILL via PR_SET_PDEATHSIG.
+                    // SAFETY: `child_pid` is strictly positive and owned/unreaped by us.
+                    unsafe {
+                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                        let _ = libc::kill(child_pid, libc::SIGKILL);
+                    }
+                    let mut st: libc::c_int = 0;
+                    loop {
+                        // SAFETY: Reaping our killed child process.
+                        let rc = unsafe { libc::waitpid(child_pid, &mut st, 0) };
+                        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        child_status = Some(st);
+                        child_guard.disarm();
+                        break;
+                    }
+                } else {
+                    // Monitor exited but descendants still held output pipes open past deadline.
+                    if let Some(cg) = cgroup_dir {
+                        let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
+                    }
+                    // SAFETY: Kill any straggling members in our dedicated process group.
+                    unsafe {
+                        let _ = libc::kill(-child_pid, libc::SIGKILL);
+                    }
                 }
-                drain_fd(out_r_fd, &mut stdout_buf, stream_cap, &mut out_closed);
-                drain_fd(
+                drain_fd_bounded(
+                    out_r_fd,
+                    &mut stdout_buf,
+                    stream_cap,
+                    MAX_DRAIN_BYTES_PER_PASS,
+                    &mut out_closed,
+                );
+                drain_fd_bounded(
                     err_stream_r_fd,
                     &mut stderr_buf,
                     stream_cap,
+                    MAX_DRAIN_BYTES_PER_PASS,
                     &mut err_stream_closed,
                 );
-                drain_fd(err_pipe_r_fd, &mut err_buf, 8, &mut err_pipe_closed);
+                drain_fd_bounded(err_pipe_r_fd, &mut err_buf, 8, 64, &mut err_pipe_closed);
                 break;
             }
 
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 10) as libc::c_int;
             let poll_ms: libc::c_int = if child_status.is_some() {
-                5
+                remaining_ms.min(5)
             } else {
-                deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .clamp(1, 10) as libc::c_int
+                remaining_ms
             };
             let mut pfds = [
                 libc::pollfd {
@@ -1228,11 +1883,27 @@ mod linux_runtime {
         }
     }
 
-    fn stop_persistent_container(
-        mut ctr: PersistentContainer,
-        grace_ms: u32,
-    ) -> ContainerStopOutcome {
-        let stop_start = Instant::now();
+    fn signal_cgroup_member_verified(pid: libc::pid_t, cgroup_leaf_name: &str, sig: libc::c_int) {
+        let Ok(pidfd) = pidfd_open_cloexec(pid) else {
+            return;
+        };
+        let Ok(proc_dir) = open_dir_nofollow_cloexec(&PathBuf::from(format!("/proc/{pid}"))) else {
+            return;
+        };
+        let Ok(cg_text) = read_proc_file_at(proc_dir.as_raw_fd(), c"cgroup") else {
+            return;
+        };
+        if cg_text
+            .lines()
+            .any(|line| line.ends_with(&format!("/{cgroup_leaf_name}")))
+        {
+            let _ = pidfd_send_signal(&pidfd, sig);
+        }
+    }
+
+    /// Terminate and reap a persistent container's processes using its pinned `pidfd` and cgroup.
+    /// Does not unmount filesystems yet so caller can wait for in-flight execs to settle first.
+    fn terminate_persistent_container(ctr: &mut PersistentContainer, grace_ms: u32) {
         ctr.refresh_exit_status();
 
         if ctr.exit_code.is_none() {
@@ -1246,24 +1917,18 @@ mod linux_runtime {
             }
 
             if grace_ms > 0 {
-                // Deliver SIGTERM to container PID 1 and any other PIDs in its cgroup.
-                // SAFETY: `ctr.container_pid` is positive and belongs to our unreaped container.
-                if ctr.container_pid > 0 {
-                    unsafe {
-                        let _ = libc::kill(ctr.container_pid, libc::SIGTERM);
-                    }
-                }
+                // Deliver SIGTERM to container PID 1 strictly via its pinned pidfd.
+                let _ = pidfd_send_signal(&ctr.container_pidfd, libc::SIGTERM);
                 if let Some(ref cg) = ctr.cgroup_dir
+                    && let Some(leaf_name) = cg.file_name().and_then(|s| s.to_str())
                     && let Ok(procs) = fs::read_to_string(cg.join("cgroup.procs"))
                 {
                     for line in procs.lines() {
                         if let Ok(pid) = line.trim().parse::<libc::pid_t>()
                             && pid > 0
+                            && pid != ctr.container_pid
                         {
-                            // SAFETY: `pid` is read from this container's own cgroup.procs.
-                            unsafe {
-                                let _ = libc::kill(pid, libc::SIGTERM);
-                            }
+                            signal_cgroup_member_verified(pid, leaf_name, libc::SIGTERM);
                         }
                     }
                 }
@@ -1282,12 +1947,10 @@ mod linux_runtime {
                 if let Some(ref cg) = ctr.cgroup_dir {
                     let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
                 }
+                let _ = pidfd_send_signal(&ctr.container_pidfd, libc::SIGKILL);
                 // SAFETY: `ctr.monitor_pid` is our unreaped child; killing it also kills
                 // container PID 1 via PR_SET_PDEATHSIG and tears down its PID namespace.
                 unsafe {
-                    if ctr.container_pid > 0 {
-                        let _ = libc::kill(ctr.container_pid, libc::SIGKILL);
-                    }
                     let _ = libc::kill(-ctr.monitor_pid, libc::SIGKILL);
                     let _ = libc::kill(ctr.monitor_pid, libc::SIGKILL);
                 }
@@ -1308,16 +1971,57 @@ mod linux_runtime {
                 }
             }
         }
-
-        cleanup_mounts_and_dirs(&mut ctr.mounts, &ctr.base_dir, ctr.cgroup_dir.as_deref());
-        let stop_us = stop_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-        ContainerStopOutcome {
-            exit_code: ctr.exit_code.unwrap_or(0),
-            stop_us,
-        }
     }
 
     impl OsContainerRuntime {
+        fn finish_stop_container(
+            &self,
+            id: &str,
+            mut ctr: PersistentContainer,
+            had_stopping_slot: bool,
+            grace_ms: u32,
+        ) -> ContainerStopOutcome {
+            let stop_start = Instant::now();
+            terminate_persistent_container(&mut ctr, grace_ms);
+
+            // Drop pinned /proc and pidfd handles before mount cleanup.
+            drop(ctr.proc_dir_fd);
+            drop(ctr.container_pidfd);
+
+            if had_stopping_slot {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while let Some(ContainerSlot::Stopping { active_execs }) = state.slots.get(id) {
+                    if *active_execs == 0 {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next, _) = self
+                        .changed
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = next;
+                }
+                if matches!(state.slots.get(id), Some(ContainerSlot::Stopping { .. })) {
+                    state.slots.remove(id);
+                }
+                self.changed.notify_all();
+            }
+
+            cleanup_mounts_and_dirs(&mut ctr.mounts, &ctr.base_dir, ctr.cgroup_dir.as_deref());
+            let stop_us = stop_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            ContainerStopOutcome {
+                exit_code: ctr.exit_code.unwrap_or(0),
+                stop_us,
+            }
+        }
+
         fn set_cgroup_frozen(
             &self,
             id: &str,
@@ -1325,11 +2029,11 @@ mod linux_runtime {
         ) -> io::Result<ContainerFreezeOutcome> {
             let start = Instant::now();
             let cgroup_dir = {
-                let mut slots = self
-                    .slots
+                let mut state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(slot) = slots.get_mut(id) else {
+                let Some(slot) = state.slots.get_mut(id) else {
                     return Err(io::Error::from(io::ErrorKind::NotFound));
                 };
                 let ContainerSlot::Active(ctr) = slot else {
@@ -1353,11 +2057,11 @@ mod linux_runtime {
                 wait_cgroup_frozen_state(&cgroup_dir, target_frozen, Duration::from_secs(2))?;
 
             {
-                let mut slots = self
-                    .slots
+                let mut state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(ContainerSlot::Active(ctr)) = slots.get_mut(id) {
+                if let Some(ContainerSlot::Active(ctr)) = state.slots.get_mut(id) {
                     ctr.frozen = actual;
                 }
             }
@@ -1373,12 +2077,30 @@ mod linux_runtime {
     impl ContainerOps for OsContainerRuntime {
         fn run_container(&self, input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
             let total_start = Instant::now();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.admission_closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                state.in_flight_runs += 1;
+            }
+            let _run_guard = RunAdmissionGuard {
+                state: &self.state,
+                changed: &self.changed,
+            };
+
             let seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
             let base_dir = PathBuf::from(format!("/run/hack-containers/{}-{seq}", input.id));
             fs::create_dir_all(&base_dir)?;
             let mut guard = ContainerCleanupGuard::new(base_dir.clone());
 
-            let (merged_dir, merged_cstr, erofs_mount_us, overlay_mount_us) =
+            let (pinned_root, erofs_mount_us, overlay_mount_us) =
                 mount_erofs_and_overlay(&base_dir, &input.erofs_devices, &mut guard)?;
 
             // Optional cgroup v2 memory.max leaf.
@@ -1398,7 +2120,7 @@ mod linux_runtime {
             // Prepare all C strings and pointer arrays BEFORE fork() so post-fork code
             // calls strictly async-signal-safe syscalls with zero heap allocations.
             let resolved_exec =
-                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
+                resolve_container_exec_path(&pinned_root.merged_dir, &input.argv[0], &input.env);
             let exec_cstr = CString::new(resolved_exec)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             let argv_cstrings: Vec<CString> = input
@@ -1426,17 +2148,8 @@ mod linux_runtime {
             let id_len = input.id.len();
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let merged_dev = merged_dir.join("dev");
-            let merged_dev_cstr = path_to_cstring(&merged_dev)?;
-            let dev_null_cstr = path_to_cstring(&merged_dev.join("null"))?;
-            let dev_zero_cstr = path_to_cstring(&merged_dev.join("zero"))?;
-            let dev_full_cstr = path_to_cstring(&merged_dev.join("full"))?;
-            let dev_random_cstr = path_to_cstring(&merged_dev.join("random"))?;
-            let dev_urandom_cstr = path_to_cstring(&merged_dev.join("urandom"))?;
-            let dev_fd_cstr = path_to_cstring(&merged_dev.join("fd"))?;
-            let dev_stdin_cstr = path_to_cstring(&merged_dev.join("stdin"))?;
-            let dev_stdout_cstr = path_to_cstring(&merged_dev.join("stdout"))?;
-            let dev_stderr_cstr = path_to_cstring(&merged_dev.join("stderr"))?;
+            let merged_fd_raw = pinned_root.merged_fd.as_raw_fd();
+            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (stdout_r, stdout_w) = create_cloexec_pipe()?;
             let (stderr_r, stderr_w) = create_cloexec_pipe()?;
@@ -1493,29 +2206,11 @@ mod linux_runtime {
 
                     let _ = libc::sethostname(id_cstr.as_ptr(), id_len);
 
-                    if libc::mount(
-                        c"tmpfs".as_ptr(),
-                        merged_dev_cstr.as_ptr(),
-                        c"tmpfs".as_ptr(),
-                        libc::MS_NOSUID,
-                        c"mode=0755,size=65536".as_ptr().cast(),
-                    ) != 0
-                    {
-                        report_err_and_exit(err_pipe_w_fd, STAGE_DEV_MOUNT);
-                    }
-
-                    let prev_umask = libc::umask(0);
-                    let char_mode = (libc::S_IFCHR | 0o666) as libc::mode_t;
-                    let _ = libc::mknod(dev_null_cstr.as_ptr(), char_mode, linux_makedev(1, 3));
-                    let _ = libc::mknod(dev_zero_cstr.as_ptr(), char_mode, linux_makedev(1, 5));
-                    let _ = libc::mknod(dev_full_cstr.as_ptr(), char_mode, linux_makedev(1, 7));
-                    let _ = libc::mknod(dev_random_cstr.as_ptr(), char_mode, linux_makedev(1, 8));
-                    let _ = libc::mknod(dev_urandom_cstr.as_ptr(), char_mode, linux_makedev(1, 9));
-                    let _ = libc::symlink(c"/proc/self/fd".as_ptr(), dev_fd_cstr.as_ptr());
-                    let _ = libc::symlink(c"/proc/self/fd/0".as_ptr(), dev_stdin_cstr.as_ptr());
-                    let _ = libc::symlink(c"/proc/self/fd/1".as_ptr(), dev_stdout_cstr.as_ptr());
-                    let _ = libc::symlink(c"/proc/self/fd/2".as_ptr(), dev_stderr_cstr.as_ptr());
-                    let _ = libc::umask(prev_umask);
+                    mount_and_populate_pinned_dev(
+                        merged_fd_raw,
+                        &pinned_root.dev_fd_target,
+                        err_pipe_w_fd,
+                    );
 
                     let gpid = libc::fork();
                     if gpid < 0 {
@@ -1530,7 +2225,7 @@ mod linux_runtime {
                             0,
                         );
 
-                        if libc::chdir(merged_cstr.as_ptr()) != 0 {
+                        if libc::fchdir(merged_fd_raw) != 0 {
                             report_err_and_exit(err_pipe_w_fd, STAGE_CHDIR_ROOT);
                         }
                         if libc::chroot(c".".as_ptr()) != 0 {
@@ -1540,16 +2235,7 @@ mod linux_runtime {
                             report_err_and_exit(err_pipe_w_fd, STAGE_CHDIR_ROOT);
                         }
 
-                        if libc::mount(
-                            c"proc".as_ptr(),
-                            c"/proc".as_ptr(),
-                            c"proc".as_ptr(),
-                            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                            std::ptr::null(),
-                        ) != 0
-                        {
-                            report_err_and_exit(err_pipe_w_fd, STAGE_MOUNT_PROC);
-                        }
+                        mount_pinned_proc_in_chroot(err_pipe_w_fd);
 
                         if libc::chdir(workdir_cstr.as_ptr()) != 0 {
                             report_err_and_exit(err_pipe_w_fd, STAGE_WORKDIR);
@@ -1578,6 +2264,8 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
+                        apply_workload_privileges(privilege_policy, err_pipe_w_fd);
+
                         libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                         report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
                     }
@@ -1605,12 +2293,16 @@ mod linux_runtime {
             drop(stdout_w);
             drop(stderr_w);
             drop(err_w);
+            drop(pinned_root);
 
             let (exit_code, stdout_buf, stderr_buf, exec_us) = collect_child_io_and_wait(
                 child_pid,
-                stdout_r,
-                stderr_r,
-                err_r,
+                guard.cgroup_dir.as_deref(),
+                ChildPipes {
+                    stdout_r,
+                    stderr_r,
+                    err_r,
+                },
                 exec_start,
                 input.timeout_ms,
                 input.max_output_bytes,
@@ -1636,26 +2328,36 @@ mod linux_runtime {
         ) -> io::Result<ContainerStartOutcome> {
             let start_time = Instant::now();
             {
-                let mut slots = self
-                    .slots
+                let mut state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if slots.contains_key(&input.id) {
+                if state.admission_closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                if state.slots.contains_key(&input.id) {
                     return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
-                if slots.len() >= MAX_PERSISTENT_CONTAINERS {
+                if state.slots.len() >= MAX_PERSISTENT_CONTAINERS {
                     return Err(io::Error::from(io::ErrorKind::OutOfMemory));
                 }
-                slots.insert(input.id.clone(), ContainerSlot::Starting);
+                state
+                    .slots
+                    .insert(input.id.clone(), ContainerSlot::Starting);
+                state.in_flight_starts += 1;
             }
-            let mut reservation = SlotReservationGuard::new(&self.slots, input.id.clone());
+            let mut reservation =
+                SlotReservationGuard::new(&self.state, &self.changed, input.id.clone());
 
             let seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
             let base_dir = PathBuf::from(format!("/run/hack-containers/ctr-{}-{seq}", input.id));
             fs::create_dir_all(&base_dir)?;
             let mut guard = ContainerCleanupGuard::new(base_dir.clone());
 
-            let (merged_dir, merged_cstr, erofs_mount_us, overlay_mount_us) =
+            let (pinned_root, erofs_mount_us, overlay_mount_us) =
                 mount_erofs_and_overlay(&base_dir, &input.erofs_devices, &mut guard)?;
 
             // Always create a cgroup v2 leaf for persistent containers so freeze/thaw and
@@ -1672,7 +2374,7 @@ mod linux_runtime {
             };
 
             let resolved_exec =
-                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
+                resolve_container_exec_path(&pinned_root.merged_dir, &input.argv[0], &input.env);
             let exec_cstr = CString::new(resolved_exec)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             let argv_cstrings: Vec<CString> = input
@@ -1700,17 +2402,8 @@ mod linux_runtime {
             let id_len = input.id.len();
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let merged_dev = merged_dir.join("dev");
-            let merged_dev_cstr = path_to_cstring(&merged_dev)?;
-            let dev_null_cstr = path_to_cstring(&merged_dev.join("null"))?;
-            let dev_zero_cstr = path_to_cstring(&merged_dev.join("zero"))?;
-            let dev_full_cstr = path_to_cstring(&merged_dev.join("full"))?;
-            let dev_random_cstr = path_to_cstring(&merged_dev.join("random"))?;
-            let dev_urandom_cstr = path_to_cstring(&merged_dev.join("urandom"))?;
-            let dev_fd_cstr = path_to_cstring(&merged_dev.join("fd"))?;
-            let dev_stdin_cstr = path_to_cstring(&merged_dev.join("stdin"))?;
-            let dev_stdout_cstr = path_to_cstring(&merged_dev.join("stdout"))?;
-            let dev_stderr_cstr = path_to_cstring(&merged_dev.join("stderr"))?;
+            let merged_fd_raw = pinned_root.merged_fd.as_raw_fd();
+            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (pid_r, pid_w) = create_cloexec_pipe()?;
             let (err_r, err_w) = create_cloexec_pipe()?;
@@ -1755,29 +2448,11 @@ mod linux_runtime {
 
                     let _ = libc::sethostname(id_cstr.as_ptr(), id_len);
 
-                    if libc::mount(
-                        c"tmpfs".as_ptr(),
-                        merged_dev_cstr.as_ptr(),
-                        c"tmpfs".as_ptr(),
-                        libc::MS_NOSUID,
-                        c"mode=0755,size=65536".as_ptr().cast(),
-                    ) != 0
-                    {
-                        report_err_and_exit(err_w_fd, STAGE_DEV_MOUNT);
-                    }
-
-                    let prev_umask = libc::umask(0);
-                    let char_mode = (libc::S_IFCHR | 0o666) as libc::mode_t;
-                    let _ = libc::mknod(dev_null_cstr.as_ptr(), char_mode, linux_makedev(1, 3));
-                    let _ = libc::mknod(dev_zero_cstr.as_ptr(), char_mode, linux_makedev(1, 5));
-                    let _ = libc::mknod(dev_full_cstr.as_ptr(), char_mode, linux_makedev(1, 7));
-                    let _ = libc::mknod(dev_random_cstr.as_ptr(), char_mode, linux_makedev(1, 8));
-                    let _ = libc::mknod(dev_urandom_cstr.as_ptr(), char_mode, linux_makedev(1, 9));
-                    let _ = libc::symlink(c"/proc/self/fd".as_ptr(), dev_fd_cstr.as_ptr());
-                    let _ = libc::symlink(c"/proc/self/fd/0".as_ptr(), dev_stdin_cstr.as_ptr());
-                    let _ = libc::symlink(c"/proc/self/fd/1".as_ptr(), dev_stdout_cstr.as_ptr());
-                    let _ = libc::symlink(c"/proc/self/fd/2".as_ptr(), dev_stderr_cstr.as_ptr());
-                    let _ = libc::umask(prev_umask);
+                    mount_and_populate_pinned_dev(
+                        merged_fd_raw,
+                        &pinned_root.dev_fd_target,
+                        err_w_fd,
+                    );
 
                     let gpid = libc::fork();
                     if gpid < 0 {
@@ -1804,7 +2479,7 @@ mod linux_runtime {
                             }
                         }
 
-                        if libc::chdir(merged_cstr.as_ptr()) != 0 {
+                        if libc::fchdir(merged_fd_raw) != 0 {
                             report_err_and_exit(err_w_fd, STAGE_CHDIR_ROOT);
                         }
                         if libc::chroot(c".".as_ptr()) != 0 {
@@ -1814,16 +2489,7 @@ mod linux_runtime {
                             report_err_and_exit(err_w_fd, STAGE_CHDIR_ROOT);
                         }
 
-                        if libc::mount(
-                            c"proc".as_ptr(),
-                            c"/proc".as_ptr(),
-                            c"proc".as_ptr(),
-                            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                            std::ptr::null(),
-                        ) != 0
-                        {
-                            report_err_and_exit(err_w_fd, STAGE_MOUNT_PROC);
-                        }
+                        mount_pinned_proc_in_chroot(err_w_fd);
 
                         if libc::chdir(workdir_cstr.as_ptr()) != 0 {
                             report_err_and_exit(err_w_fd, STAGE_WORKDIR);
@@ -1843,6 +2509,8 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+
+                        apply_workload_privileges(privilege_policy, err_w_fd);
 
                         libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                         report_err_and_exit(err_w_fd, STAGE_EXEC);
@@ -1870,32 +2538,53 @@ mod linux_runtime {
                 }
             }
 
+            let merged_dir = pinned_root.merged_dir.clone();
+            drop(pinned_root);
             drop(pid_w);
             drop(err_w);
 
-            let pid_bytes =
-                read_fd_until_eof_bounded(pid_r.as_raw_fd(), 4, Duration::from_secs(10));
-            let err_bytes =
-                read_fd_until_eof_bounded(err_r.as_raw_fd(), 8, Duration::from_secs(10));
+            // Declared after `reservation` and `guard`, so on any failure path the monitor process
+            // tree is killed and reaped BEFORE mounts unmount and BEFORE the slot reservation clears.
+            let mut monitor_guard = ChildReapGuard::new(monitor_pid, guard.cgroup_dir.clone());
 
-            if pid_bytes.len() != 4 || !err_bytes.is_empty() {
-                // SAFETY: Reap failed monitor child before returning error.
-                unsafe {
-                    let _ = libc::kill(-monitor_pid, libc::SIGKILL);
-                    let _ = libc::kill(monitor_pid, libc::SIGKILL);
-                    let mut st: libc::c_int = 0;
-                    let _ = libc::waitpid(monitor_pid, &mut st, 0);
+            let pid_bytes =
+                match read_fd_until_eof_outcome(pid_r.as_raw_fd(), 4, Duration::from_secs(10)) {
+                    PipeReadOutcome::Eof(bytes) if bytes.len() == 4 => bytes,
+                    PipeReadOutcome::TimedOut => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for container pid report",
+                        ));
+                    }
+                    PipeReadOutcome::IoError(err) => return Err(err),
+                    PipeReadOutcome::Eof(_) => {
+                        return Err(io::Error::other(
+                            "persistent container monitor closed pid pipe early",
+                        ));
+                    }
+                };
+
+            match read_fd_until_eof_outcome(err_r.as_raw_fd(), 8, Duration::from_secs(10)) {
+                PipeReadOutcome::Eof(err_bytes) if err_bytes.is_empty() => {}
+                PipeReadOutcome::Eof(err_bytes) => {
+                    if err_bytes.len() >= 5 {
+                        let errno = i32::from_be_bytes([
+                            err_bytes[1],
+                            err_bytes[2],
+                            err_bytes[3],
+                            err_bytes[4],
+                        ]);
+                        return Err(io::Error::from_raw_os_error(errno));
+                    }
+                    return Err(io::Error::other("persistent container startup failed"));
                 }
-                if err_bytes.len() >= 5 {
-                    let errno = i32::from_be_bytes([
-                        err_bytes[1],
-                        err_bytes[2],
-                        err_bytes[3],
-                        err_bytes[4],
-                    ]);
-                    return Err(io::Error::from_raw_os_error(errno));
+                PipeReadOutcome::TimedOut => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for container exec confirmation",
+                    ));
                 }
-                return Err(io::Error::other("persistent container startup failed"));
+                PipeReadOutcome::IoError(err) => return Err(err),
             }
 
             let container_pid =
@@ -1905,24 +2594,40 @@ mod linux_runtime {
                 return Err(io::Error::other("invalid container pid reported"));
             }
 
-            let (mounts, disarmed_base, cgroup_dir) = guard.disarm();
-            let slot = PersistentContainer {
-                monitor_pid,
-                container_pid,
-                merged_dir,
-                base_dir: disarmed_base,
-                mounts,
-                cgroup_dir,
-                frozen: false,
-                exit_code: None,
-            };
+            let (container_pidfd, proc_dir_fd) =
+                capture_verified_container_identity(monitor_pid, container_pid)?;
 
             {
-                let mut slots = self
-                    .slots
+                let mut state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                slots.insert(input.id.clone(), ContainerSlot::Active(slot));
+                if state.admission_closed {
+                    // Shutdown raced while starting: drop `monitor_guard` to kill+reap,
+                    // `guard` to unmount, and `reservation` to clear the slot without publishing.
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                monitor_guard.disarm();
+                let (mounts, disarmed_base, cgroup_dir) = guard.disarm();
+                let slot = PersistentContainer {
+                    monitor_pid,
+                    container_pid,
+                    container_pidfd,
+                    proc_dir_fd,
+                    merged_dir,
+                    base_dir: disarmed_base,
+                    mounts,
+                    cgroup_dir,
+                    frozen: false,
+                    exit_code: None,
+                    active_execs: 0,
+                };
+                state
+                    .slots
+                    .insert(input.id.clone(), ContainerSlot::Active(slot));
                 reservation.disarm();
             }
 
@@ -1936,12 +2641,18 @@ mod linux_runtime {
         }
 
         fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
-            let (container_pid, merged_dir, cgroup_dir) = {
-                let mut slots = self
-                    .slots
+            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir, cgroup_dir) = {
+                let mut state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(slot) = slots.get_mut(&input.id) else {
+                if state.admission_closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                let Some(slot) = state.slots.get_mut(&input.id) else {
                     return Err(io::Error::from(io::ErrorKind::NotFound));
                 };
                 let ContainerSlot::Active(ctr) = slot else {
@@ -1960,29 +2671,51 @@ mod linux_runtime {
                         "container is frozen",
                     ));
                 }
+                if let Err(err) = pidfd_send_signal(&ctr.container_pidfd, 0) {
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "container has already exited",
+                        ));
+                    }
+                    return Err(err);
+                }
+
+                let proc_fd = ctr.proc_dir_fd.as_raw_fd();
+                let open_ns = |rel: &CStr, is_dir: bool| -> io::Result<OwnedFd> {
+                    openat_readonly_cloexec(proc_fd, rel, is_dir).map_err(|err| {
+                        if err.kind() == io::ErrorKind::NotFound {
+                            io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "container exited before setns",
+                            )
+                        } else {
+                            err
+                        }
+                    })
+                };
+                let ipc_fd = open_ns(c"ns/ipc", false)?;
+                let uts_fd = open_ns(c"ns/uts", false)?;
+                let pid_fd = open_ns(c"ns/pid", false)?;
+                let mnt_fd = open_ns(c"ns/mnt", false)?;
+                let root_fd = open_ns(c"root", true)?;
+
+                ctr.active_execs += 1;
                 (
-                    ctr.container_pid,
+                    ipc_fd,
+                    uts_fd,
+                    pid_fd,
+                    mnt_fd,
+                    root_fd,
                     ctr.merged_dir.clone(),
                     ctr.cgroup_dir.clone(),
                 )
             };
-
-            let proc_base = PathBuf::from(format!("/proc/{container_pid}"));
-            let open_ns = |rel: &str, is_dir: bool| -> io::Result<OwnedFd> {
-                open_readonly_cloexec(&proc_base.join(rel), is_dir).map_err(|err| {
-                    if err.kind() == io::ErrorKind::NotFound {
-                        io::Error::new(io::ErrorKind::BrokenPipe, "container exited before setns")
-                    } else {
-                        err
-                    }
-                })
+            let _exec_guard = ExecAdmissionGuard {
+                state: &self.state,
+                changed: &self.changed,
+                id: input.id.clone(),
             };
-
-            let ipc_fd = open_ns("ns/ipc", false)?;
-            let uts_fd = open_ns("ns/uts", false)?;
-            let pid_fd = open_ns("ns/pid", false)?;
-            let mnt_fd = open_ns("ns/mnt", false)?;
-            let root_fd = open_ns("root", true)?;
 
             let cgroup_procs_cstr = cgroup_dir
                 .as_ref()
@@ -2014,6 +2747,7 @@ mod linux_runtime {
 
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (stdout_r, stdout_w) = create_cloexec_pipe()?;
             let (stderr_r, stderr_w) = create_cloexec_pipe()?;
@@ -2106,6 +2840,8 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
+                        apply_workload_privileges(privilege_policy, err_pipe_w_fd);
+
                         libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                         report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
                     }
@@ -2140,9 +2876,12 @@ mod linux_runtime {
 
             let (exit_code, stdout, stderr, exec_us) = collect_child_io_and_wait(
                 child_pid,
-                stdout_r,
-                stderr_r,
-                err_r,
+                cgroup_dir.as_deref(),
+                ChildPipes {
+                    stdout_r,
+                    stderr_r,
+                    err_r,
+                },
                 exec_start,
                 input.timeout_ms,
                 input.max_output_bytes,
@@ -2157,17 +2896,17 @@ mod linux_runtime {
         }
 
         fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
-            let mut slots = self
-                .slots
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut out = Vec::with_capacity(slots.len());
-            for (id, slot) in slots.iter_mut() {
+            let mut out = Vec::with_capacity(state.slots.len());
+            for (id, slot) in state.slots.iter_mut() {
                 let ContainerSlot::Active(ctr) = slot else {
                     continue;
                 };
                 ctr.refresh_exit_status();
-                let state = if ctr.exit_code.is_some() {
+                let state_str = if ctr.exit_code.is_some() {
                     "exited"
                 } else if ctr.frozen {
                     "frozen"
@@ -2183,7 +2922,7 @@ mod linux_runtime {
                 out.push(ContainerSummary {
                     id: id.clone(),
                     pid: ctr.container_pid as u32,
-                    state: state.to_owned(),
+                    state: state_str.to_owned(),
                     exit_code: ctr.exit_code.unwrap_or(0),
                     memory_current_bytes,
                 });
@@ -2200,42 +2939,112 @@ mod linux_runtime {
         }
 
         fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
-            let removed = {
-                let mut slots = self
-                    .slots
+            let (ctr, had_stopping_slot) = {
+                let mut state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match slots.get(id) {
+                match state.slots.get(id) {
                     None => return Err(io::Error::from(io::ErrorKind::NotFound)),
-                    Some(ContainerSlot::Starting) => {
+                    Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
                         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                     }
-                    Some(ContainerSlot::Active(_)) => slots.remove(id),
+                    Some(ContainerSlot::Active(_)) => {
+                        let Some(ContainerSlot::Active(ctr)) = state.slots.remove(id) else {
+                            return Err(io::Error::from(io::ErrorKind::NotFound));
+                        };
+                        let had_stopping = if ctr.active_execs > 0 {
+                            state.slots.insert(
+                                id.to_owned(),
+                                ContainerSlot::Stopping {
+                                    active_execs: ctr.active_execs,
+                                },
+                            );
+                            true
+                        } else {
+                            false
+                        };
+                        (ctr, had_stopping)
+                    }
                 }
             };
-            let Some(ContainerSlot::Active(ctr)) = removed else {
-                return Err(io::Error::from(io::ErrorKind::NotFound));
-            };
-            Ok(stop_persistent_container(ctr, grace_ms))
+            Ok(self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms))
+        }
+
+        fn close_admission(&self) {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.admission_closed = true;
+            self.changed.notify_all();
         }
 
         fn stop_all_containers(&self) {
-            let drained: Vec<PersistentContainer> = {
-                let mut slots = self
-                    .slots
+            self.close_admission();
+            let settle_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let drained: Vec<(String, PersistentContainer, bool)> = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let active_keys: Vec<String> = state
+                        .slots
+                        .iter()
+                        .filter(|(_, v)| matches!(v, ContainerSlot::Active(_)))
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let mut out = Vec::with_capacity(active_keys.len());
+                    for key in active_keys {
+                        if let Some(ContainerSlot::Active(ctr)) = state.slots.remove(&key) {
+                            let had_stopping = if ctr.active_execs > 0 {
+                                state.slots.insert(
+                                    key.clone(),
+                                    ContainerSlot::Stopping {
+                                        active_execs: ctr.active_execs,
+                                    },
+                                );
+                                true
+                            } else {
+                                false
+                            };
+                            out.push((key, ctr, had_stopping));
+                        }
+                    }
+                    out
+                };
+
+                for (id, ctr, had_stopping) in drained {
+                    let _ = self.finish_stop_container(&id, ctr, had_stopping, 500);
+                }
+
+                let state = self
+                    .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let keys: Vec<String> = slots.keys().cloned().collect();
-                let mut active = Vec::new();
-                for key in keys {
-                    if let Some(ContainerSlot::Active(ctr)) = slots.remove(&key) {
-                        active.push(ctr);
-                    }
+                let has_active = state
+                    .slots
+                    .values()
+                    .any(|slot| matches!(slot, ContainerSlot::Active(_)));
+                if has_active {
+                    continue;
                 }
-                active
-            };
-            for ctr in drained {
-                let _ = stop_persistent_container(ctr, 500);
+                if state.in_flight_starts == 0
+                    && state.in_flight_runs == 0
+                    && state.slots.is_empty()
+                {
+                    break;
+                }
+                let remaining = settle_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = self
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                drop(next);
             }
         }
     }
@@ -2593,5 +3402,116 @@ mod tests {
             handle_container_stop(&rt, "missing".into(), 0),
             Response::Absent {}
         );
+    }
+
+    #[test]
+    fn workload_privilege_policy_defaults_to_fully_unprivileged() {
+        let policy = WorkloadPrivilegePolicy::default_unprivileged();
+        assert!(policy.is_fully_unprivileged());
+        assert_ne!(policy.uid, 0);
+        assert_ne!(policy.gid, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_subdir_rejects_symlinks_and_non_directories() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hack-vm-agent-pinned-subdir-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let root = dir.join("rootfs");
+        fs::create_dir_all(&root).unwrap();
+        symlink(&outside, root.join("dev")).unwrap();
+        fs::write(root.join("proc"), b"not-a-dir").unwrap();
+
+        let root_fd = unix_helpers::open_dir_nofollow_cloexec(&root).unwrap();
+        assert!(unix_helpers::ensure_pinned_subdir(root_fd.as_raw_fd(), c"dev").is_err());
+        assert!(unix_helpers::ensure_pinned_subdir(root_fd.as_raw_fd(), c"proc").is_err());
+        let ok_fd = unix_helpers::ensure_pinned_subdir(root_fd.as_raw_fd(), c"safe").unwrap();
+        drop(ok_fd);
+        assert!(root.join("safe").is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_drain_caps_work_per_pass_and_preserves_cap() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        assert!(unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+
+        let payload = vec![b'x'; 20_000];
+        let written = unsafe { libc::write(fds[1], payload.as_ptr().cast(), payload.len()) };
+        assert_eq!(written as usize, payload.len());
+        drop(w);
+
+        let mut dst = Vec::new();
+        let mut closed = false;
+        let first_pass =
+            unix_helpers::drain_fd_bounded(fds[0], &mut dst, 1_024, 4_096, &mut closed);
+        assert_eq!(first_pass, 4_096);
+        assert_eq!(dst.len(), 1_024);
+        assert!(!closed);
+
+        while !closed {
+            let _ = unix_helpers::drain_fd_bounded(fds[0], &mut dst, 1_024, 4_096, &mut closed);
+        }
+        assert_eq!(dst.len(), 1_024);
+        drop(r);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_fd_until_eof_distinguishes_eof_from_timeout() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::time::Duration;
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // Write end still open -> must report TimedOut, never clean Eof.
+        let outcome =
+            unix_helpers::read_fd_until_eof_outcome(fds[0], 16, Duration::from_millis(25));
+        assert!(matches!(outcome, unix_helpers::PipeReadOutcome::TimedOut));
+
+        // Close write end -> must report clean Eof.
+        drop(w);
+        let outcome =
+            unix_helpers::read_fd_until_eof_outcome(fds[0], 16, Duration::from_millis(250));
+        assert!(matches!(outcome, unix_helpers::PipeReadOutcome::Eof(v) if v.is_empty()));
+        let bad_fd = fds[0];
+        drop(r);
+
+        // Closed descriptor -> must report IoError (distinct from Eof/TimedOut).
+        let outcome =
+            unix_helpers::read_fd_until_eof_outcome(bad_fd, 16, Duration::from_millis(250));
+        assert!(matches!(
+            outcome,
+            unix_helpers::PipeReadOutcome::IoError(err) if err.kind() == io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parses_proc_status_ppid() {
+        let status = "Name:\tsh\nState:\tS (sleeping)\nPid:\t1234\nPPid:\t567\n";
+        assert_eq!(unix_helpers::parse_proc_ppid(status), Some(567));
+        assert_eq!(unix_helpers::parse_proc_ppid("Name:\tsh\n"), None);
     }
 }

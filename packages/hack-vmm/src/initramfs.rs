@@ -39,12 +39,24 @@ pub const S_IFREG: u32 = 0o100_000;
 pub const MAX_AGENT_BINARY_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum decompressed initramfs size inspected by [`verify_newc_cpio`] (`256 MiB`).
 pub const MAX_DECOMPRESSED_INITRAMFS_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum total uncompressed archive size produced by [`InitramfsBuilder`] (`256 MiB`).
+pub const MAX_INITRAMFS_BYTES: usize = MAX_DECOMPRESSED_INITRAMFS_BYTES;
 /// Maximum path length for a single CPIO entry (`4096` bytes).
 pub const MAX_CPIO_PATH_BYTES: usize = 4096;
 /// Maximum accepted owner token byte length (`4096` bytes).
 pub const MAX_OWNER_TOKEN_BYTES: usize = 4096;
 /// Maximum entries permitted in a single initramfs archive.
 pub const MAX_INITRAMFS_ENTRIES: usize = 4096;
+
+/// Canonical guest owner token path read by `hack-vm-agent` (`CAP_BOOTSTRAP`
+/// `VerifyOwner`, matching `hack_vm_agent::bootstrap::DEFAULT_OWNER_TOKEN_PATH`).
+///
+/// Embedded at [`INITRAMFS_OWNER_TOKEN_ENTRY`] (`0o100600`) inside initramfs
+/// archives so initramfs-only guests verify the token directly; guests that
+/// mount a persistent `/storage` volume override it naturally via mount precedence.
+pub const GUEST_OWNER_TOKEN_PATH: &str = "/storage/.hack-local-owner";
+/// Archive-relative CPIO entry path for [`GUEST_OWNER_TOKEN_PATH`].
+pub const INITRAMFS_OWNER_TOKEN_ENTRY: &str = "storage/.hack-local-owner";
 
 /// Essential root directories created in every Hack microVM initramfs with
 /// strict non-world-writable modes (`run` and `storage` are `0o700`).
@@ -65,7 +77,7 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct AgentInitramfsSpec {
     /// Host path to the static Linux `hack-vm-agent` binary packaged as `/init`.
     pub agent_binary_path: PathBuf,
-    /// Optional owner token written to `/etc/hack-owner` (`0o100600`).
+    /// Optional owner token written to `/storage/.hack-local-owner` (`0o100600`).
     #[serde(default)]
     pub owner_token: Option<String>,
     /// Compress the final archive with deterministic gzip (`.cpio.gz`).
@@ -100,7 +112,7 @@ impl AgentInitramfsSpec {
         }
     }
 
-    /// Embed an owner token at `/etc/hack-owner` with mode `0o100600`.
+    /// Embed an owner token at `/storage/.hack-local-owner` with mode `0o100600`.
     pub fn with_owner_token(mut self, token: impl Into<String>) -> Self {
         self.owner_token = Some(token.into());
         self
@@ -128,7 +140,7 @@ impl AgentInitramfsSpec {
 /// Verified metadata for a single non-trailer entry inside an SVR4 `newc` CPIO archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpioEntryInfo {
-    /// Archive-relative entry path (e.g. `"init"`, `"etc/hack-owner"`).
+    /// Archive-relative entry path (e.g. `"init"`, `"storage/.hack-local-owner"`).
     pub path: String,
     /// Full POSIX mode bits including file type (e.g. `0o100755`, `0o040755`).
     pub mode: u32,
@@ -159,7 +171,7 @@ pub struct InitramfsReport {
     pub raw_sha256_hex: String,
     /// Number of non-trailer entries packaged in the archive.
     pub entry_count: usize,
-    /// True when `/etc/hack-owner` was packaged.
+    /// True when `/storage/.hack-local-owner` was packaged.
     pub has_owner_token: bool,
     /// Verified entry table in archive order.
     pub entries: Vec<CpioEntryInfo>,
@@ -172,6 +184,7 @@ pub struct InitramfsBuilder {
     next_ino: u32,
     seen_paths: BTreeSet<String>,
     block_pad_512: bool,
+    max_archive_bytes: usize,
 }
 
 impl Default for InitramfsBuilder {
@@ -182,13 +195,15 @@ impl Default for InitramfsBuilder {
 
 impl InitramfsBuilder {
     /// Create an empty [`InitramfsBuilder`] with deterministic inode allocation
-    /// starting at `1` and 512-byte trailing block padding enabled.
+    /// starting at `1`, 512-byte trailing block padding enabled, and an
+    /// archive-wide size ceiling of [`MAX_INITRAMFS_BYTES`].
     pub fn new() -> Self {
         Self {
             buf: Vec::new(),
             next_ino: 1,
             seen_paths: BTreeSet::new(),
             block_pad_512: true,
+            max_archive_bytes: MAX_INITRAMFS_BYTES,
         }
     }
 
@@ -197,6 +212,28 @@ impl InitramfsBuilder {
     pub const fn with_block_pad_512(mut self, enabled: bool) -> Self {
         self.block_pad_512 = enabled;
         self
+    }
+
+    /// Override the archive-wide uncompressed byte ceiling (including entry
+    /// headers, payloads, 4-byte alignment, `TRAILER!!!`, and optional 512-byte
+    /// trailing block padding). Must be in `1..=MAX_INITRAMFS_BYTES`.
+    pub fn with_max_archive_bytes(mut self, max_bytes: usize) -> Result<Self, VmmError> {
+        if max_bytes == 0 || max_bytes > MAX_INITRAMFS_BYTES {
+            return Err(VmmError::invalid_input(
+                "max_archive_bytes",
+                format!("must be between 1 and {MAX_INITRAMFS_BYTES} bytes"),
+            ));
+        }
+        let current_final = finalized_archive_len(self.buf.len(), self.block_pad_512)
+            .ok_or_else(|| VmmError::initramfs("sizing CPIO archive", "archive size overflowed"))?;
+        if current_final > max_bytes {
+            return Err(VmmError::initramfs(
+                "configuring archive byte limit",
+                format!("current archive size {current_final} already exceeds limit {max_bytes}"),
+            ));
+        }
+        self.max_archive_bytes = max_bytes;
+        Ok(self)
     }
 
     /// Append a directory entry to the archive with POSIX mode `mode`.
@@ -268,23 +305,71 @@ impl InitramfsBuilder {
                 format!("archive exceeds maximum of {MAX_INITRAMFS_ENTRIES} entries"),
             ));
         }
-        if !self.seen_paths.insert(normalized_path.to_owned()) {
+        if self.seen_paths.contains(normalized_path) {
             return Err(VmmError::invalid_input(
                 "cpio_path",
                 format!("duplicate archive entry '{normalized_path}'"),
             ));
         }
-        let ino = self.next_ino;
-        self.next_ino = self.next_ino.checked_add(1).ok_or_else(|| {
+
+        // Enforce the archive-wide byte budget (including header, name, 4-byte
+        // alignment, payload, TRAILER!!!, and optional 512-byte block padding)
+        // BEFORE mutating `seen_paths`, `next_ino`, or `buf`.
+        let entry_bytes =
+            newc_record_len(normalized_path.len(), content.len()).ok_or_else(|| {
+                VmmError::initramfs(
+                    "adding CPIO entry",
+                    format!("entry '{normalized_path}' length overflowed"),
+                )
+            })?;
+        let projected_entries_len = self.buf.len().checked_add(entry_bytes).ok_or_else(|| {
+            VmmError::initramfs("adding CPIO entry", "archive byte length overflowed")
+        })?;
+        let projected_final_len = finalized_archive_len(projected_entries_len, self.block_pad_512)
+            .ok_or_else(|| {
+                VmmError::initramfs(
+                    "adding CPIO entry",
+                    "finalized archive byte length overflowed",
+                )
+            })?;
+        if projected_final_len > self.max_archive_bytes {
+            return Err(VmmError::initramfs(
+                "adding CPIO entry",
+                format!(
+                    "entry '{normalized_path}' would grow finalized archive to {projected_final_len} bytes, exceeding maximum of {} bytes",
+                    self.max_archive_bytes
+                ),
+            ));
+        }
+
+        let next_ino = self.next_ino.checked_add(1).ok_or_else(|| {
             VmmError::initramfs("allocating inode", "CPIO inode counter overflowed")
         })?;
-        write_newc_record(&mut self.buf, ino, mode, nlink, normalized_path, content)
+        let ino = self.next_ino;
+        write_newc_record(&mut self.buf, ino, mode, nlink, normalized_path, content)?;
+        self.seen_paths.insert(normalized_path.to_owned());
+        self.next_ino = next_ino;
+        Ok(())
     }
 
     /// Finalize the uncompressed SVR4 `newc` CPIO archive by appending
     /// `TRAILER!!!` (padded to a 4-byte boundary and optionally to a 512-byte
     /// CPIO block boundary).
     pub fn finish(mut self) -> Result<Vec<u8>, VmmError> {
+        let final_len =
+            finalized_archive_len(self.buf.len(), self.block_pad_512).ok_or_else(|| {
+                VmmError::initramfs("finalizing CPIO archive", "archive byte length overflowed")
+            })?;
+        if final_len > self.max_archive_bytes {
+            return Err(VmmError::initramfs(
+                "finalizing CPIO archive",
+                format!(
+                    "finalized archive size {final_len} bytes exceeds maximum of {} bytes",
+                    self.max_archive_bytes
+                ),
+            ));
+        }
+
         write_newc_record(&mut self.buf, 0, 0, 1, CPIO_TRAILER_NAME, &[])?;
         if self.block_pad_512 {
             let rem = self.buf.len() % CPIO_BLOCK_SIZE;
@@ -293,6 +378,7 @@ impl InitramfsBuilder {
                     .resize(self.buf.len() + (CPIO_BLOCK_SIZE - rem), 0u8);
             }
         }
+        debug_assert_eq!(self.buf.len(), final_len);
         Ok(self.buf)
     }
 
@@ -306,7 +392,7 @@ impl InitramfsBuilder {
     /// Build, verify, and atomically publish a Hack microVM agent initramfs
     /// packaging `spec.agent_binary_path` as `/init` (`0o100755`), essential
     /// root directories (`dev`, `proc`, `sys`, `run`, `mnt`, `storage`, `etc`),
-    /// and optional `/etc/hack-owner` (`0o100600`).
+    /// and optional `/storage/.hack-local-owner` (`0o100600`).
     pub fn build_agent_initramfs(
         spec: &AgentInitramfsSpec,
         out_path: &Path,
@@ -331,7 +417,7 @@ impl InitramfsBuilder {
         }
         builder.add_file("init", S_IFREG | 0o755, &agent_bytes)?;
         if let Some(ref token_payload) = owner_bytes {
-            builder.add_file("etc/hack-owner", S_IFREG | 0o600, token_payload)?;
+            builder.add_file(INITRAMFS_OWNER_TOKEN_ENTRY, S_IFREG | 0o600, token_payload)?;
         }
 
         let raw_cpio = builder.finish()?;
@@ -642,6 +728,29 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 fn align4_padding(len: usize) -> usize {
     (4 - (len % 4)) % 4
+}
+
+fn newc_record_len(name_len: usize, content_len: usize) -> Option<usize> {
+    let namesize = name_len.checked_add(1)?;
+    let header_and_name = NEWC_HEADER_LEN.checked_add(namesize)?;
+    let name_padded = header_and_name.checked_add(align4_padding(header_and_name))?;
+    let data_padded = content_len.checked_add(align4_padding(content_len))?;
+    name_padded.checked_add(data_padded)
+}
+
+fn finalized_archive_len(raw_entries_len: usize, block_pad_512: bool) -> Option<usize> {
+    let trailer_len = newc_record_len(CPIO_TRAILER_NAME.len(), 0)?;
+    let with_trailer = raw_entries_len.checked_add(trailer_len)?;
+    if block_pad_512 {
+        let rem = with_trailer % CPIO_BLOCK_SIZE;
+        if rem != 0 {
+            with_trailer.checked_add(CPIO_BLOCK_SIZE - rem)
+        } else {
+            Some(with_trailer)
+        }
+    } else {
+        Some(with_trailer)
+    }
 }
 
 fn normalize_cpio_path(raw: &str) -> Result<String, VmmError> {
@@ -1184,10 +1293,14 @@ mod tests {
 
         let owner_entry = verified
             .iter()
-            .find(|e| e.path == "etc/hack-owner")
+            .find(|e| e.path == INITRAMFS_OWNER_TOKEN_ENTRY)
             .unwrap();
         assert_eq!(owner_entry.mode, S_IFREG | 0o600);
         assert_eq!(owner_entry.size as usize, "owner-token-123\n".len());
+        assert!(
+            verified.iter().all(|e| e.path != "etc/hack-owner"),
+            "legacy /etc/hack-owner path must not be emitted"
+        );
 
         for &(expected_dir, expected_mode) in ESSENTIAL_ROOT_DIRS {
             let entry = verified
@@ -1293,5 +1406,75 @@ mod tests {
         let mut truncated = valid.finish().unwrap();
         truncated.truncate(truncated.len() - 20);
         assert!(verify_newc_cpio(&truncated).is_err());
+    }
+
+    #[test]
+    fn enforces_archive_wide_byte_limit_including_trailer_and_512_byte_padding() {
+        // Invalid limits are rejected cleanly.
+        assert!(InitramfsBuilder::new().with_max_archive_bytes(0).is_err());
+        assert!(
+            InitramfsBuilder::new()
+                .with_max_archive_bytes(MAX_INITRAMFS_BYTES + 1)
+                .is_err()
+        );
+
+        // Exact-boundary test with 512-byte block padding enabled:
+        // "init" record: header(110) + "init\0"(5) + align4(1) = 116 bytes + payload_aligned.
+        // "TRAILER!!!" record: header(110) + 11 + align4(3) = 124 bytes.
+        // With payload = 272 bytes: 116 + 272 + 124 = 512 bytes exact!
+        let mut exact = InitramfsBuilder::new()
+            .with_block_pad_512(true)
+            .with_max_archive_bytes(512)
+            .unwrap();
+        exact.add_file("init", 0o755, &[b'A'; 272]).unwrap();
+        let bytes = exact.finish().unwrap();
+        assert_eq!(bytes.len(), 512);
+        verify_newc_cpio(&bytes).expect("exact 512-byte archive must verify");
+
+        // Adding 1 more byte pushes raw+trailer to 516 -> 512-byte padding rounds
+        // up to 1024 > 512, so add_file must fail BEFORE mutating the builder.
+        let mut padded_over = InitramfsBuilder::new()
+            .with_block_pad_512(true)
+            .with_max_archive_bytes(512)
+            .unwrap();
+        padded_over.add_file("init", 0o755, b"ELF").unwrap();
+        let err = padded_over
+            .add_file("second", 0o644, &[b'B'; 260])
+            .expect_err("512-byte block padding overflow must be rejected before append");
+        assert!(matches!(
+            err,
+            VmmError::Initramfs {
+                context: "adding CPIO entry",
+                ..
+            }
+        ));
+        // Because rejection occurred prior to mutating state, the builder still
+        // produces a valid archive containing only `/init` and accepts a smaller
+        // file under the same name `"second"`.
+        padded_over.add_file("second", 0o644, b"ok").unwrap();
+        let finalized = padded_over.finish().unwrap();
+        assert_eq!(finalized.len(), 512);
+        let entries = verify_newc_cpio(&finalized).expect("recovered archive verifies");
+        assert_eq!(entries.len(), 2);
+
+        // Default 256 MiB archive-wide limit rejects multiple <128 MiB files
+        // whose combined archive size would exceed MAX_INITRAMFS_BYTES.
+        let chunk = vec![0x55u8; 90 * 1024 * 1024];
+        let mut large = InitramfsBuilder::new();
+        large.add_file("init", 0o755, &chunk).unwrap();
+        large.add_file("blob1", 0o644, &chunk).unwrap();
+        let err = large
+            .add_file("blob2", 0o644, &chunk)
+            .expect_err("3x90 MiB must exceed default 256 MiB archive limit");
+        assert!(matches!(
+            err,
+            VmmError::Initramfs {
+                context: "adding CPIO entry",
+                ..
+            }
+        ));
+        // Builder remains consistent and finishes cleanly within the 256 MiB cap.
+        let archive = large.finish().unwrap();
+        assert!(archive.len() <= MAX_INITRAMFS_BYTES);
     }
 }

@@ -6,7 +6,14 @@ import {
   expect,
   test,
 } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -108,7 +115,8 @@ beforeEach(async () => {
   nativePeak = 0;
   blockedReadRoot = null;
   blockedReadPaths.length = 0;
-  tempDir = await mkdtemp(join(tmpdir(), "hack-views-"));
+  // The saved store refuses a path that is not its own realpath (macOS /var).
+  tempDir = await realpath(await mkdtemp(join(tmpdir(), "hack-views-")));
   originalGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
   process.env.HACK_GLOBAL_CONFIG_PATH = join(tempDir, "global.config.json");
 });

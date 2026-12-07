@@ -307,7 +307,7 @@ fn write_atomic_secret_file(target: &Path, content: &str) -> Result<(), VmmError
 /// `flock` unlink race where a concurrent process locks a newly created inode.
 #[derive(Debug)]
 pub struct UnixSocketClaim {
-    _lock_file: File,
+    lock_file: File,
     socket_path: PathBuf,
     lock_path: PathBuf,
 }
@@ -321,6 +321,35 @@ impl UnixSocketClaim {
     /// Return the sibling advisory lockfile pathname.
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
+    }
+
+    /// Bind this ownership lockfile to the exact Unix socket instance currently
+    /// present at [`Self::socket_path`] (`dev`, `ino`, `uid`, `ctime`, `ctime_nsec`).
+    ///
+    /// Returns `Ok(true)` once the bound socket identity has been persisted, or
+    /// `Ok(false)` if the socket pathname has not been created yet.
+    pub fn record_bound_socket(&mut self) -> Result<bool, VmmError> {
+        match fs::symlink_metadata(&self.socket_path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(VmmError::invalid_input(
+                        "socket_path",
+                        format!(
+                            "cannot record ownership for non-socket path '{}'",
+                            self.socket_path.display()
+                        ),
+                    ));
+                }
+                let record = SocketOwnershipRecord::from_metadata(&meta);
+                write_lock_ownership_record(&mut self.lock_file, record)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(VmmError::Io {
+                context: "inspecting bound Unix socket for ownership recording",
+                source,
+            }),
+        }
     }
 }
 
@@ -373,23 +402,102 @@ fn acquire_nonblocking_flock(file: &File, socket_path: &Path) -> Result<(), VmmE
     }
 }
 
-const SOCKET_LOCK_OWNERSHIP_MARKER: &[u8] = b"hack-vmm-socket-lock-v1\n";
+const SOCKET_LOCK_OWNERSHIP_PREFIX: &str = "hack-vmm-socket-lock-v2";
 
-fn lock_file_has_ownership_marker(file: &mut File) -> Result<bool, VmmError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketOwnershipRecord {
+    dev: u64,
+    ino: u64,
+    uid: u32,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl SocketOwnershipRecord {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            uid: meta.uid(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    fn encode(self) -> String {
+        format!(
+            "{SOCKET_LOCK_OWNERSHIP_PREFIX} dev={} ino={} uid={} ctime={} ctime_nsec={}\n",
+            self.dev, self.ino, self.uid, self.ctime, self.ctime_nsec
+        )
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let line = text.lines().next()?.trim();
+        let mut parts = line.split_ascii_whitespace();
+        if parts.next()? != SOCKET_LOCK_OWNERSHIP_PREFIX {
+            return None;
+        }
+        let dev = parts.next()?.strip_prefix("dev=")?.parse::<u64>().ok()?;
+        let ino = parts.next()?.strip_prefix("ino=")?.parse::<u64>().ok()?;
+        let uid = parts.next()?.strip_prefix("uid=")?.parse::<u32>().ok()?;
+        let ctime = parts.next()?.strip_prefix("ctime=")?.parse::<i64>().ok()?;
+        let ctime_nsec = parts
+            .next()?
+            .strip_prefix("ctime_nsec=")?
+            .parse::<i64>()
+            .ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            dev,
+            ino,
+            uid,
+            ctime,
+            ctime_nsec,
+        })
+    }
+}
+
+fn read_lock_ownership_record(file: &mut File) -> Result<Option<SocketOwnershipRecord>, VmmError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|source| VmmError::Io {
             context: "seeking Unix socket ownership lockfile",
             source,
         })?;
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 256];
     let n = file.read(&mut buf).map_err(|source| VmmError::Io {
         context: "reading Unix socket ownership lockfile",
         source,
     })?;
-    Ok(buf[..n].starts_with(SOCKET_LOCK_OWNERSHIP_MARKER))
+    let Ok(text) = std::str::from_utf8(&buf[..n]) else {
+        return Ok(None);
+    };
+    Ok(SocketOwnershipRecord::parse(text))
 }
 
-fn write_lock_ownership_marker(file: &mut File) -> Result<(), VmmError> {
+fn clear_lock_ownership_record(file: &mut File) -> Result<(), VmmError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| VmmError::Io {
+            context: "seeking Unix socket ownership lockfile for clear",
+            source,
+        })?;
+    file.set_len(0).map_err(|source| VmmError::Io {
+        context: "truncating Unix socket ownership lockfile",
+        source,
+    })?;
+    file.flush().map_err(|source| VmmError::Io {
+        context: "flushing cleared Unix socket ownership lockfile",
+        source,
+    })?;
+    Ok(())
+}
+
+fn write_lock_ownership_record(
+    file: &mut File,
+    record: SocketOwnershipRecord,
+) -> Result<(), VmmError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|source| VmmError::Io {
             context: "seeking Unix socket ownership lockfile for write",
@@ -399,27 +507,28 @@ fn write_lock_ownership_marker(file: &mut File) -> Result<(), VmmError> {
         context: "truncating Unix socket ownership lockfile",
         source,
     })?;
-    file.write_all(SOCKET_LOCK_OWNERSHIP_MARKER)
+    file.write_all(record.encode().as_bytes())
         .map_err(|source| VmmError::Io {
-            context: "writing Unix socket ownership marker",
+            context: "writing Unix socket ownership record",
             source,
         })?;
     file.flush().map_err(|source| VmmError::Io {
-        context: "flushing Unix socket ownership marker",
+        context: "flushing Unix socket ownership record",
         source,
     })?;
     Ok(())
 }
 
 /// Exclusively claim ownership of `path`'s Unix socket namespace, verify that
-/// any existing socket at `path` was previously owned by `hack-vmm` (via its
-/// sibling lockfile ownership marker) and has no live listener, and unlink
-/// only a confirmed-stale `hack-vmm`-owned socket while holding the lock.
+/// any existing socket at `path` matches the exact socket instance identity
+/// (`dev`, `ino`, `uid`, `ctime`, `ctime_nsec`) previously recorded by `hack-vmm`
+/// in its sibling lockfile and has no live listener, and unlink only that
+/// confirmed-stale instance while holding the lock.
 ///
 /// Refuses to touch non-socket paths, paths already claimed by another live
-/// worker, sockets with an active listener, or pre-existing unowned sockets
-/// (which on macOS/XNU may return `ECONNREFUSED` even when live with a full
-/// accept queue).
+/// worker, sockets with an active listener, or any pre-existing/replacement
+/// socket whose instance identity was not recorded by `hack-vmm` (which on
+/// macOS/XNU may return `ECONNREFUSED` even when live with a full accept queue).
 pub fn claim_unix_socket(path: &Path) -> Result<UnixSocketClaim, VmmError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -444,7 +553,7 @@ pub fn claim_unix_socket(path: &Path) -> Result<UnixSocketClaim, VmmError> {
         })?;
 
     acquire_nonblocking_flock(&lock_file, path)?;
-    let had_ownership_marker = lock_file_has_ownership_marker(&mut lock_file)?;
+    let recorded_identity = read_lock_ownership_record(&mut lock_file)?;
 
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -457,11 +566,12 @@ pub fn claim_unix_socket(path: &Path) -> Result<UnixSocketClaim, VmmError> {
                     ),
                 ));
             }
-            if !had_ownership_marker {
+            let current_identity = SocketOwnershipRecord::from_metadata(&meta);
+            if recorded_identity != Some(current_identity) {
                 return Err(VmmError::invalid_input(
                     "socket_path",
                     format!(
-                        "refusing to remove existing Unix socket '{}' without prior hack-vmm ownership lock proof",
+                        "refusing to remove existing Unix socket '{}' without matching hack-vmm socket instance ownership proof",
                         path.display()
                     ),
                 ));
@@ -485,6 +595,7 @@ pub fn claim_unix_socket(path: &Path) -> Result<UnixSocketClaim, VmmError> {
                             source,
                         });
                     }
+                    clear_lock_ownership_record(&mut lock_file)?;
                 }
                 Err(source) => {
                     return Err(VmmError::Io {
@@ -494,7 +605,13 @@ pub fn claim_unix_socket(path: &Path) -> Result<UnixSocketClaim, VmmError> {
                 }
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Clear any stale ownership record from a previous socket instance before
+            // a new socket is bound so an aborted launch never leaves a dangling proof.
+            if recorded_identity.is_some() {
+                clear_lock_ownership_record(&mut lock_file)?;
+            }
+        }
         Err(source) => {
             return Err(VmmError::Io {
                 context: "inspecting Unix socket path",
@@ -503,12 +620,8 @@ pub fn claim_unix_socket(path: &Path) -> Result<UnixSocketClaim, VmmError> {
         }
     }
 
-    if !had_ownership_marker {
-        write_lock_ownership_marker(&mut lock_file)?;
-    }
-
     Ok(UnixSocketClaim {
-        _lock_file: lock_file,
+        lock_file,
         socket_path: path.to_path_buf(),
         lock_path,
     })
@@ -683,11 +796,54 @@ pub fn run_vmm_worker(
     }
 
     // Hold exclusive socket ownership claims across context setup and
-    // `krun_start_enter` for the entire lifetime of the worker.
-    let _socket_claims = claim_worker_sockets(&cfg)?;
-    let _umask = UmaskGuard::apply(cfg.share_umask);
+    // `krun_start_enter` for the entire lifetime of the worker, and record
+    // each socket's exact instance identity (`dev`, `ino`, `uid`, `ctime`,
+    // `ctime_nsec`) into its sibling lockfile once `libkrun` binds it.
+    let socket_claims = Arc::new(Mutex::new(claim_worker_sockets(&cfg)?));
+    let stop_recorder = Arc::new(AtomicBool::new(false));
+    let recorder_claims = Arc::clone(&socket_claims);
+    let recorder_stop = Arc::clone(&stop_recorder);
+    let recorder_handle = thread::Builder::new()
+        .name("hack-vmm-socket-recorder".to_owned())
+        .spawn(move || {
+            let mut recorded = Vec::new();
+            while !recorder_stop.load(Ordering::Acquire) {
+                let mut all_recorded = true;
+                if let Ok(mut guard) = recorder_claims.lock() {
+                    if recorded.len() != guard.len() {
+                        recorded.resize(guard.len(), false);
+                    }
+                    for (idx, claim) in guard.iter_mut().enumerate() {
+                        if !recorded[idx] {
+                            if let Ok(true) = claim.record_bound_socket() {
+                                recorded[idx] = true;
+                            } else {
+                                all_recorded = false;
+                            }
+                        }
+                    }
+                }
+                if all_recorded {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .ok();
 
-    run_configured_worker(&api, &cfg, console_log_override)
+    let _umask = UmaskGuard::apply(cfg.share_umask);
+    let result = run_configured_worker(&api, &cfg, console_log_override);
+
+    stop_recorder.store(true, Ordering::Release);
+    if let Some(handle) = recorder_handle {
+        let _ = handle.join();
+    }
+    if let Ok(mut guard) = socket_claims.lock() {
+        for claim in guard.iter_mut() {
+            let _ = claim.record_bound_socket();
+        }
+    }
+    result
 }
 
 /// Specification for mounting and reading a file from an attached EROFS virtio-blk disk.
@@ -3621,13 +3777,31 @@ mod tests {
         ));
         assert!(unowned_sock.exists());
 
-        // A socket created under a prior `claim_unix_socket` (so its sibling lockfile
-        // carries the hack-vmm ownership marker and its prior owner released the flock)
-        // is confirmed-stale and cleanly removed.
+        // A socket created under a prior `claim_unix_socket` without recording a bound
+        // socket instance must NOT authorize deleting a later unowned socket.
+        let unrecorded_sock = dir.join("unrecorded.sock");
+        {
+            let _prior_claim = claim_unix_socket(&unrecorded_sock).expect("initial empty claim");
+        }
+        let unrecorded_listener = UnixListener::bind(&unrecorded_sock).unwrap();
+        drop(unrecorded_listener);
+        assert!(
+            remove_stale_unix_socket(&unrecorded_sock).is_err(),
+            "prior claim without bound socket identity must not authorize deletion"
+        );
+        assert!(unrecorded_sock.exists());
+
+        // A socket created under a prior `claim_unix_socket` whose exact instance identity
+        // was recorded via `record_bound_socket` is confirmed-stale and cleanly removed.
         let sock_path = dir.join("vsock.sock");
         {
-            let _prior_claim = claim_unix_socket(&sock_path).expect("initial claim");
+            let mut prior_claim = claim_unix_socket(&sock_path).expect("initial claim");
             let listener = UnixListener::bind(&sock_path).unwrap();
+            assert!(
+                prior_claim
+                    .record_bound_socket()
+                    .expect("record bound socket")
+            );
             drop(listener);
         }
         assert!(sock_path.exists());
@@ -3646,73 +3820,76 @@ mod tests {
         let dir = temp_test_dir("hack-vmm-saturated-sock");
         let sock_path = dir.join("saturated.sock");
 
-        // Bind a raw AF_UNIX listener with listen backlog = 1 and NO hack-vmm sibling lockfile.
-        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-        assert!(raw_fd >= 0, "socket() failed");
-        let listener_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        let path_bytes = sock_path.as_os_str().as_encoded_bytes();
-        assert!(path_bytes.len() < addr.sun_path.len());
-        for (idx, &b) in path_bytes.iter().enumerate() {
-            addr.sun_path[idx] = b as libc::c_char;
-        }
-        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
-            as libc::socklen_t;
-        assert_eq!(
-            unsafe {
-                libc::bind(
-                    listener_fd.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-                    addr_len,
-                )
-            },
-            0,
-            "bind() failed"
-        );
-        assert_eq!(
-            unsafe { libc::listen(listener_fd.as_raw_fd(), 1) },
-            0,
-            "listen() failed"
-        );
-
-        // Saturate the accept queue until connect returns ECONNREFUSED (macOS) or
-        // EAGAIN/EINPROGRESS (Linux).
-        let mut fillers = Vec::new();
-        for _ in 0..32 {
-            let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-            assert!(cfd >= 0);
-            let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
-            assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
-            let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
-            let rc = unsafe {
-                libc::connect(
-                    sock.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-                    addr_len,
-                )
-            };
-            if rc == 0 {
-                fillers.push(sock);
-                continue;
+        // Helper that binds a raw AF_UNIX listener with backlog = 1 and saturates
+        // its accept queue so connect() hits ECONNREFUSED (macOS) or EAGAIN (Linux).
+        let bind_and_saturate = |path: &Path| -> (OwnedFd, Vec<OwnedFd>) {
+            let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(raw_fd >= 0, "socket() failed");
+            let listener_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let path_bytes = path.as_os_str().as_encoded_bytes();
+            assert!(path_bytes.len() < addr.sun_path.len());
+            for (idx, &b) in path_bytes.iter().enumerate() {
+                addr.sun_path[idx] = b as libc::c_char;
             }
-            let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(code)
-                    if code == libc::EINPROGRESS
-                        || code == libc::EAGAIN
-                        || code == libc::EWOULDBLOCK
-                        || code == libc::ECONNREFUSED
-            ) {
-                fillers.push(sock);
-                break;
-            }
-            panic!("unexpected connect error while saturating backlog: {err}");
-        }
+            let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path)
+                + path_bytes.len()
+                + 1) as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        listener_fd.as_raw_fd(),
+                        (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                        addr_len,
+                    )
+                },
+                0,
+                "bind() failed"
+            );
+            assert_eq!(
+                unsafe { libc::listen(listener_fd.as_raw_fd(), 1) },
+                0,
+                "listen() failed"
+            );
 
-        // Calling `claim_unix_socket` directly on the saturated listener MUST refuse
-        // and MUST NOT unlink the live socket pathname on disk.
+            let mut fillers = Vec::new();
+            for _ in 0..32 {
+                let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+                assert!(cfd >= 0);
+                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
+                assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+                let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let rc = unsafe {
+                    libc::connect(
+                        sock.as_raw_fd(),
+                        (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                        addr_len,
+                    )
+                };
+                if rc == 0 {
+                    fillers.push(sock);
+                    continue;
+                }
+                let err = io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(code)
+                        if code == libc::EINPROGRESS
+                            || code == libc::EAGAIN
+                            || code == libc::EWOULDBLOCK
+                            || code == libc::ECONNREFUSED
+                ) {
+                    fillers.push(sock);
+                    break;
+                }
+                panic!("unexpected connect error while saturating backlog: {err}");
+            }
+            (listener_fd, fillers)
+        };
+
+        // Case 1: Saturated unowned listener with NO prior lockfile.
+        let (listener_fd, fillers) = bind_and_saturate(&sock_path);
         let err = claim_unix_socket(&sock_path)
             .expect_err("saturated unowned listener must not be unlinked");
         assert!(matches!(
@@ -3726,9 +3903,46 @@ mod tests {
             sock_path.exists(),
             "saturated listener pathname must survive claim_unix_socket"
         );
-
         drop(fillers);
         drop(listener_fd);
+        let _ = fs::remove_file(&sock_path);
+
+        // Case 2: Pathname HAS a preexisting hack-vmm ownership record from an earlier
+        // worker, then an unrelated replacement listener removes and rebinds that pathname
+        // without taking the sibling lock and has a saturated accept queue.
+        let replacement_path = dir.join("replaced.sock");
+        {
+            let mut prior_claim =
+                claim_unix_socket(&replacement_path).expect("prior hack-vmm claim");
+            let prior_listener = UnixListener::bind(&replacement_path).unwrap();
+            assert!(
+                prior_claim
+                    .record_bound_socket()
+                    .expect("record prior socket instance")
+            );
+            drop(prior_listener);
+        }
+        // Unrelated replacement listener takes over the pathname without acquiring `.lock`.
+        fs::remove_file(&replacement_path).unwrap();
+        let (repl_listener, repl_fillers) = bind_and_saturate(&replacement_path);
+
+        let repl_err = claim_unix_socket(&replacement_path).expect_err(
+            "preexisting lock record must NOT authorize unlinking replacement listener",
+        );
+        assert!(matches!(
+            repl_err,
+            VmmError::InvalidInput {
+                field: "socket_path",
+                ..
+            }
+        ));
+        assert!(
+            replacement_path.exists(),
+            "replacement saturated listener pathname must survive claim_unix_socket"
+        );
+
+        drop(repl_fillers);
+        drop(repl_listener);
         let _ = fs::remove_dir_all(&dir);
     }
 

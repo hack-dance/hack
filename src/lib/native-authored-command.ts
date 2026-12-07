@@ -33,6 +33,7 @@ import {
 import {
   loadNativeAuthoredProjectRun,
   type NativeAuthoredProjectRunScope,
+  nativeAuthoredHomeAbsentNothingRetained,
   nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover,
   nativeAuthoredSelectedRun,
@@ -925,10 +926,13 @@ function commandFailure(options: {
     if (lost) {
       throw lost;
     }
-    if (options.error instanceof NativeAuthoredLeaseReleaseRefusedError) {
+    if (
+      options.error instanceof NativeAuthoredLeaseReleaseRefusedError ||
+      options.error instanceof NativeAuthoredTakeoverDownAfterFailedError
+    ) {
       throw new HackCliError({
         code: "E_LIFECYCLE_FAILED",
-        message: NATIVE_AUTHORED_LEASE_RELEASE_REFUSED,
+        message: options.error.message,
       });
     }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
@@ -981,6 +985,8 @@ type Seams = {
   readonly retireUnreserved?: typeof retireNativeAuthoredUnreservedStart;
   /** Read-only empty-selection seam for repeated recovery (HACK-1312). */
   readonly nothingToRecover?: typeof nativeAuthoredProjectNothingToRecover;
+  /** Read-only check for a native home that does not exist yet (HACK-3034). */
+  readonly homeAbsent?: typeof nativeAuthoredHomeAbsentNothingRetained;
   /** Leftover HTTPS lease seams for `hack down` (HACK-2959). */
   readonly leaseRecordsPending?: typeof nativeAuthoredLeaseRecordsPending;
   readonly releaseLeaseRecords?: (input: LifecycleInput) => Promise<void>;
@@ -1266,7 +1272,25 @@ async function reportDown(
 
 async function runRecovery(input: LifecycleInput): Promise<number> {
   const context = await downContext(input);
+  if (await homeAbsentNothingRetained(input)) {
+    return await reportDown(input, context, "nothing_retained");
+  }
   return await reportDown(input, context, await recoveryOutcome(input));
+}
+
+/**
+ * HACK-3034: on a machine whose native home does not exist yet (no `hack
+ * native setup` for it), a project with no native run state has nothing to
+ * stop or recover. `hack down` and `hack down --recover` then report nothing
+ * retained, as for an existing empty home (HACK-2997), without asking the
+ * runtime anything and without creating the home.
+ */
+async function homeAbsentNothingRetained(
+  input: LifecycleInput
+): Promise<boolean> {
+  return await (
+    input.seams.homeAbsent ?? nativeAuthoredHomeAbsentNothingRetained
+  )(input.scope);
 }
 
 /** Run a recovery and say what it did; the caller reports it. */
@@ -1397,8 +1421,31 @@ class NativeAuthoredLeaseReleaseRefusedError extends Error {
   }
 }
 
+/**
+ * What `hack down` says when it took over a lost frontend's stop and the
+ * run's `down.after` hook failed (HACK-2780, HACK-3035). The project is
+ * stopped, so it sends the user to no recovery command.
+ */
+export function nativeAuthoredTakeoverDownAfterFailed(): string {
+  return `The project is stopped and its data is kept, but its down.after hook failed. Nothing else is pending, so ${currentLauncherCommand(["down", "--recover"])} is not needed. Fix the down.after hook in the project file before the next stop; ${currentLauncherCommand(["up"])} starts the project again.`;
+}
+
+/**
+ * A takeover stop whose `down.after` hook failed (HACK-3035). A class of its
+ * own so the stop catch-all, which replaces every other error with the
+ * "stop is unconfirmed" text, reports this one as it is.
+ */
+class NativeAuthoredTakeoverDownAfterFailedError extends Error {
+  constructor() {
+    super(nativeAuthoredTakeoverDownAfterFailed());
+  }
+}
+
 async function runStop(input: LifecycleInput): Promise<number> {
   const context = await downContext(input);
+  if (await homeAbsentNothingRetained(input)) {
+    return await reportDown(input, context, "nothing_retained");
+  }
   // HACK-2715 review round 2: after the pool stopped under the run, its
   // detached owner may still run (seen on a real VM). On a stopped pool its stop
   // is sent first, and the pool stays stopped: the stop needs no pool, the
@@ -1456,11 +1503,7 @@ async function runStop(input: LifecycleInput): Promise<number> {
       );
       if (downAfterFailed) {
         logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
-        throw new HackCliError({
-          code: "E_LIFECYCLE_FAILED",
-          message:
-            "Native project stopped with data retained, but its down.after hook failed. The stopped generation was retired; nothing else is pending.",
-        });
+        throw new NativeAuthoredTakeoverDownAfterFailedError();
       }
       return await reportDown(input, context, outcome);
     }
@@ -1618,6 +1661,7 @@ async function authoredOpenHostname(
   const route = nativeAuthoredRoute({
     plan: result.plan,
     resolution: result.routing_resolution,
+    instance: input.scope.branch,
   });
   return route === undefined
     ? undefined

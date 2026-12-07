@@ -5,7 +5,10 @@ import { basename, join } from "node:path";
 import type { loadNativeAuthoredProjectRun } from "../src/backends/native-authored-project-run.ts";
 import { NativeAuthoredStopUnavailableError } from "../src/backends/native-authored-stop-errors.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
-import { tryNativeAuthoredCommand } from "../src/lib/native-authored-command.ts";
+import {
+  nativeAuthoredTakeoverDownAfterFailed,
+  tryNativeAuthoredCommand,
+} from "../src/lib/native-authored-command.ts";
 import {
   NATIVE_AUTHORED_DOWN_NOTES,
   nativeAuthoredDownData,
@@ -409,8 +412,39 @@ test("a takeover whose down.after hook failed prints no ok result", async () => 
   });
   expect(run.result).toBeInstanceOf(HackCliError);
   expect(run.result).toHaveProperty("code", "E_LIFECYCLE_FAILED");
+  // HACK-3035: the error is the sentence written for this case, not the
+  // generic "stop is unconfirmed" refusal that sends the user to recovery.
+  expect(run.result).toHaveProperty(
+    "message",
+    nativeAuthoredTakeoverDownAfterFailed()
+  );
+  expect(String(run.result)).toContain(
+    "The project is stopped and its data is kept, but its down.after hook failed."
+  );
+  expect(String(run.result)).not.toContain("unconfirmed");
   expect(run.stdout).toBe("");
   // As before, the recovery's own line is logged first.
+  expect(run.notes).toEqual([NATIVE_AUTHORED_DOWN_NOTES.recovered]);
+});
+
+test("a text takeover whose down.after hook failed throws the same sentence", async () => {
+  const run = await down({
+    json: false,
+    seams: {
+      ...ownerGone,
+      nothingToRecover: () => Promise.resolve(false),
+      recover: (input) => {
+        input.takeover?.onDownAfterFailed?.();
+        return Promise.resolve({}) as never;
+      },
+    },
+  });
+  expect(run.result).toBeInstanceOf(HackCliError);
+  expect(run.result).toHaveProperty("code", "E_LIFECYCLE_FAILED");
+  expect(run.result).toHaveProperty(
+    "message",
+    nativeAuthoredTakeoverDownAfterFailed()
+  );
   expect(run.notes).toEqual([NATIVE_AUTHORED_DOWN_NOTES.recovered]);
 });
 

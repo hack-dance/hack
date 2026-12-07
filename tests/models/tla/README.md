@@ -2560,26 +2560,43 @@ dropped.
 `StopContainers` is `cleanup_using_guarded`. `Reap` is `Published::reap`, after
 the cleanup returned; the owner never signals the publisher.
 
-The positive configuration explores 105 states (83 with one host, as before
-HACK-3048) and checks `TypeOK`,
+Another instance of the same project runs beside this one (HACK-3048 slice 2):
+the base instance, or a branch instance started with `hack up --branch`. Its
+hosts are `OtherHosts`; `OtherClaim` and `OtherRelease` are its own launch and
+cleanup, under its own reservation and slot. The compiler qualifies a branch
+instance's hosts with its branch (`<branch>.<project>.<domain>`), so the
+positive configuration checks two disjoint host sets. `ClaimGuard` is the
+registry's claim check at launch (`check_hostname_change`, the
+`hostname_claim_conflict` refusal): neither instance launches a host the other
+graph owns.
+
+The positive configuration explores 210 states (105 for the run alone, 83 with
+one host, as before HACK-3048) and checks `TypeOK`,
 `NoReadyWithoutRoute` (the ready line follows an observed publication of every
 host), `NoStopBeforeRelease` (no container stops while the run holds a slot or
-any host publication) and `NoUnboundExit` (a live owner's cleanup never passes a
-publisher that exited on its own without its bound exit). `negative.cfg` drops
+any host publication), `NoUnboundExit` (a live owner's cleanup never passes a
+publisher that exited on its own without its bound exit) and `NoSharedHost` (no
+host is published for both instances). `negative.cfg` drops
 the publish-before-ready guard and must violate `NoReadyWithoutRoute` at
 `Report`. `one-host-ready.cfg` lets the ready line follow the publication of
 one host only and must violate `NoReadyWithoutRoute` at `Report`, with the
 other host still launched. `stop-before-release.cfg` lets containers stop first and must violate
 `NoStopBeforeRelease` at `StopContainers`. `unbound-exit.cfg` drops the bind and
 must violate `NoUnboundExit` at `Release`. `retirement-reachable.cfg` must reach
-a complete retirement, so the guards do not block it.
+a complete retirement, so the guards do not block it. `shared-host.cfg` gives
+the other instance this run's own hosts and drops the claim check, and must
+violate `NoSharedHost`. `unqualified-alone.cfg` keeps the check with the shared
+hosts and passes in 155 states, `NeverSideBySide` included: a branch instance
+whose hosts were not qualified would never be ready beside the base.
+`side-by-side-reachable.cfg` must reach both instances ready together with
+qualified hosts.
 
 Outside the model: the bridge slot store shared with other runs (see
 `bridge-slots`), the publisher's own journal and exit proofs (see
 `publication` and `native-publisher-stop`), the HTTPS lease the frontend takes
-after ready, a pool boot ending under the run, more than one route, a branch
-instance (a second run of the project, HACK-3048 slice 2), and every
-interleaving inside `Release`, which the model treats as one step. `Launch`
+after ready, a pool boot ending under the run, more than one route, more than
+two instances, the other instance's own ready and cleanup ordering (it is this
+model with the roles swapped), and every interleaving inside `Release`, which the model treats as one step. `Launch`
 makes the child and its claim appear together, so the window in which a spawned
 publisher has not yet written its entry is not modelled; there the implementation
 relies on the publisher's own fence, which refuses once the slot is released. A dead
@@ -2599,17 +2616,22 @@ is modelled too: the frontend keeps only the lease record (`KeepLease`), and
 (`StartRelease`) releases by that record; a refused `hack down` (`DownRefused`)
 keeps the record so the step can be tried again. With `oauth.enabled` the
 route has two hosts (HACK-3048): one lease serves both, and `Answer(h)` for
-each host is a guard of `Announce`.
+each host is a guard of `Announce`. Another instance of the project (the base,
+or a `hack up --branch` instance) holds its own lease beside this one
+(`OtherTake`, `OtherDone`). Lease records are keyed by the instance's branch
+(`httpsLeasePath`), so the sweeps of `hack down`, the next start and the
+dead-frontend recovery select only this instance's records.
 
 ![Route lease state chart](../../../docs/diagrams/native-route-lease.png)
 [SVG](../../../docs/diagrams/native-route-lease.svg) ·
 [Source](../../../docs/diagrams/native-route-lease.mmd)
 
-The positive configuration explores 235 states and checks `TypeOK`,
-`NoReadyWithoutLease`, `NoReleaseBeforeRemoval`, `NoStrandedLease`,
-`NoRetireOverLease` and `LeftoverOnlyAfterRefusal`. Six negative controls each
-break one guard, and two reachability controls reach a complete settlement and
-a `hack down` that settles the lease after an earlier refused one.
+The positive configuration explores 470 states (235 for the run alone) and
+checks `TypeOK`, `NoReadyWithoutLease`, `NoReleaseBeforeRemoval`,
+`NoStrandedLease`, `NoRetireOverLease`, `LeftoverOnlyAfterRefusal` and
+`NoForeignRelease`. Seven negative controls each break one guard, and three
+reachability controls reach a complete settlement, a `hack down` that settles
+the lease after an earlier refused one, and both instances ready together.
 [native-route-lease/COVERAGE.md](native-route-lease/COVERAGE.md) has the source
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
@@ -2693,3 +2715,31 @@ takeover and a settled recovery.
 [native-route-hooks/COVERAGE.md](native-route-hooks/COVERAGE.md) has the source
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
+
+## Removing a native-format project's data on Compose
+
+`native-compose-remove-data/RemoveData.tla` checks HACK-3019: `hack down --remove-data` for a native-format project on the Compose backend. The model covers the user's answer (confirmed or declined), the owned stop (confirmed or not), each retained volume (present, removed, or replaced by another owner at the same name), a foreign volume with a similar name, the receipt's retained facts, each volume's private witness slot, an interruption between a target's two writes, and what the command reports.
+
+`OnlyOwned` says the command never removes a volume the project does not own. `NoRemovalWithoutStop` says nothing is removed unless the stop was confirmed. `KeptWhenNotConfirmed` says a declined prompt, an unconfirmed stop or a refused check removes nothing. `ReportExact` says the report names exactly what was removed. `ReceiptMatches` says the receipt keeps the fact of every volume not removed and none of a removed one. `WitnessHasSlot` says every witness the receipt records keeps its slot, even when interrupted: a recorded v3 witness with no slot reads as pending carrier work, so the stop would never settle and a retry could neither forget nor remove the volume. `DoneIsEmpty` says a finished removal leaves no fact and no slot behind. `Safe` is all of them with `TypeOK`.
+
+| Control | Switches | Result |
+| --- | --- | --- |
+| `positive` | the change: targets are the receipt's facts, each is checked before any removal and again at its own removal, removal starts only after a confirmed stop, and the receipt is saved before the slot is retired | 69 states; `Safe` holds |
+| `negative` | no label or birth check | `OnlyOwned` fails: a replaced volume is removed |
+| `by-name` | targets also selected by name prefix | `OnlyOwned` fails: the similar foreign volume is removed |
+| `no-stop` | removal after an unconfirmed stop | `NoRemovalWithoutStop` fails |
+| `slot-first` | the slot retired before the receipt save (the order before the fix) | `WitnessHasSlot` fails: the receipt still records a witness whose slot is gone |
+| `done-reachable` | positive switches, `NeverDone` | fails: a full removal is reachable |
+| `partial-reachable` | positive switches, `NeverPartial` | fails: a partial removal with something removed is reachable |
+
+| Model action | Implementation boundary |
+| --- | --- |
+| `Confirm`, `Decline` | `confirmRemoveData` and `validateNativeOptions` in `src/lib/native-compose-command.ts` (`--yes`, the prompt, `--json` without `--yes` refused) |
+| `StopComplete`, `StopUncertain` | the saved `down` branch of `savedCommand`: removal runs only when the owned stop's outcome is `complete` |
+| `Verify` | `removeNativeComposeStoppedData` in `src/lib/native-compose-remove-data.ts`: every target checked by `dockerNativeComposeDataVolumes.check` before the first removal |
+| `RemoveOne`, `RemoveFails` | `removeRetainedData` in `src/lib/native-compose-generation.ts`: the receipt is rechecked, the volume checked again and removed without force, then the receipt saved without its fact and witness |
+| `RetireSlot`, `SaveRecord`, `Interrupt` | `retireSlots` after the save (`SaveRecord` is the broken order's late save); `Interrupt` is a crash or a failed store write between them. `forgetAbsentRetainedData` uses the same order |
+| `Finish` | `removeRetainedData` saves a fresh receipt, so the next `up` seeds new volumes |
+| `Replace` | another Docker client replacing a volume at an owned name; the mutation lock serializes Hack commands only |
+
+Regressions: `tests/native-compose-down-remove-data-command.test.ts` (running, stopped, never started, a branch instance, a similar foreign volume, a container still using a volume, an unconfirmed stop, a partial removal and its retry, a lost removal response, a volume removed before its record was dropped, a receipt save that fails after a removal, a slot left after its record was saved) and `tests/native-compose-option-refusal.test.ts`, on the fake Docker engine. Bounds: two owned volumes and one similar foreign volume. A removal whose outcome is lost (a failed or cancelled `volume rm`, or a crash before the receipt save) is not modelled; the source reads the volume back after a failed removal, and a retry drops the facts of recorded volumes the engine no longer lists before its stop (`forgetAbsentRetainedData`). The retry is not modelled either: it retires every slot the receipt no longer records (`retireUnrecordedSlots`) before removing, so a slot left by an interruption after the save cannot refuse the next seed. Regressions cover all three. **Uncovered:** a container created between the check and `volume rm` (Docker itself refuses to remove a volume in use); fsync ordering; a real Docker engine. Nothing here ran against real Docker.

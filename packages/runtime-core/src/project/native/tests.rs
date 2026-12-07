@@ -1286,17 +1286,119 @@ fn every_other_route_shape_refuses_as_the_native_subset() {
     assert_eq!(route(&open).unwrap_err().code, "native_graph_subset");
 }
 
+fn branch_route(project: &Value, branch: &str) -> Result<Option<RouteIntent>, CandidateError> {
+    let mut bytes: Value = serde_json::from_slice(&request(project, json!({"web":{}}))).unwrap();
+    bytes["branch"] = json!(branch);
+    review_route(&serde_json::to_vec(&bytes).unwrap(), &[])
+}
+
 #[test]
-fn a_branch_instance_and_a_disagreeing_resolution_refuse() {
-    let mut bytes: Value =
-        serde_json::from_slice(&request(&routed(json!({})), json!({"web":{}}))).unwrap();
-    bytes["branch"] = json!("feature-one");
+fn a_branch_instance_routes_on_its_own_branch_qualified_hosts() {
+    // HACK-3048: the compiler qualifies the generated project host with the
+    // branch, as the Compose backend names a branch instance's hosts.
+    let hosts = |project: &Value| {
+        branch_route(project, "feature-one")
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames
+    };
     assert_eq!(
-        review_route(&serde_json::to_vec(&bytes).unwrap(), &[])
-            .unwrap_err()
-            .code,
-        "native_graph_subset"
+        branch_route(&routed(json!({})), "feature-one").unwrap(),
+        Some(RouteIntent {
+            service: "web".into(),
+            routing: crate::project::RoutingPlan {
+                hostnames: vec!["feature-one.fixture.hack.local".into()],
+                port: 80,
+            },
+        })
     );
+    // An authored domain and a dev_host are qualified the same way.
+    assert_eq!(
+        hosts(&routed(json!({"routes":{"domain":"dev.test"}}))),
+        vec!["feature-one.fixture.dev.test".to_owned()]
+    );
+    assert_eq!(
+        hosts(&routed(json!({"dev_host":"web.example.test"}))),
+        vec!["feature-one.web.example.test".to_owned()]
+    );
+    // The derived OAuth alias is qualified too: two hosts, neither the base's.
+    assert_eq!(
+        hosts(&routed(json!({"oauth":{"enabled":true}}))),
+        vec![
+            "feature-one.fixture.hack.gy".to_owned(),
+            "feature-one.fixture.hack.local".to_owned()
+        ]
+    );
+    // A pinned routes.origin stays pinned for every instance, as on Compose.
+    assert_eq!(
+        hosts(&routed(
+            json!({"routes":{"origin":"https://pinned.example.test"}})
+        )),
+        vec!["pinned.example.test".to_owned()]
+    );
+    // Shapes refused for the base instance stay refused for a branch instance.
+    for extra in [
+        json!({"open":{"prefer":"dev"}}),
+        json!({"routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
+        json!({"routes":{"http":{"web":{"hostname":"web"}}}}),
+    ] {
+        assert_eq!(
+            branch_route(&routed(extra.clone()), "feature-one")
+                .unwrap_err()
+                .code,
+            "native_graph_subset",
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn a_branch_resolution_never_admits_another_instance_hosts() {
+    let compiled = |branch: Option<&str>| {
+        let mut bytes: Value =
+            serde_json::from_slice(&request(&routed(json!({})), json!({"web":{}}))).unwrap();
+        if let Some(branch) = branch {
+            bytes["branch"] = json!(branch);
+        }
+        let PlanResult::Success {
+            plan,
+            routing_resolution,
+            ..
+        } = hack_config_compiler::environment::plan(&serde_json::to_vec(&bytes).unwrap(), &[])
+        else {
+            panic!("expected a plan");
+        };
+        (plan, routing_resolution)
+    };
+    let (base, base_resolution) = compiled(None);
+    let (branched, branch_resolution) = compiled(Some("feature-one"));
+    // Each instance's plan with its own resolution names only its own host.
+    let host = |plan: &Plan, resolution: &Option<Box<RoutingResolution>>| {
+        route_intent(plan, resolution.as_deref())
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames
+    };
+    assert_eq!(
+        host(&base, &base_resolution),
+        vec!["fixture.hack.local".to_owned()]
+    );
+    assert_eq!(
+        host(&branched, &branch_resolution),
+        vec!["feature-one.fixture.hack.local".to_owned()]
+    );
+    // Each resolution names its own instance.
+    assert_eq!(base_resolution.as_deref().unwrap().branch, None);
+    assert_eq!(
+        branch_resolution.as_deref().unwrap().branch.as_deref(),
+        Some("feature-one")
+    );
+}
+
+#[test]
+fn a_disagreeing_resolution_refuses() {
     // A worktree-local open preference is absent from `plan.open` but resolved.
     for local in ["primary_local", "checkout_local"] {
         let mut bytes: Value =

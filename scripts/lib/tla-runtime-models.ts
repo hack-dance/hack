@@ -3569,11 +3569,13 @@ const contracts: readonly ModelContract[] = [
     // One native-format run with one HTTP route on two hosts, the project
     // host and the OAuth alias host (HACK-2908, HACK-3048): the owner
     // publishes every host before it reports ready, and the run's cleanup
-    // releases the publications, relay and slot before any container stops;
-    // see tests/models/tla/README.md.
+    // releases the publications, relay and slot before any container stops.
+    // Another instance of the project (the base, or a branch instance,
+    // HACK-3048) publishes its own hosts beside it, and the registry never
+    // lets two graphs own one host; see tests/models/tla/README.md.
     name: "native-route-publication",
     module: "RoutePublication",
-    states: 105,
+    states: 210,
     invariant: "NoReadyWithoutRoute",
     fields: ["unsafeReady = TRUE", "reported = TRUE"],
     additionalControls: [
@@ -3625,6 +3627,28 @@ const contracts: readonly ModelContract[] = [
           'child = "reaped"',
         ],
       },
+      {
+        // Without the registry's claim check, a branch instance on the base
+        // instance's own hosts publishes them for both graphs.
+        name: "shared-host",
+        negative: true,
+        invariant: "NoSharedHost",
+        fields: ['other = "claimed"', 'child = "live"'],
+      },
+      {
+        // A branch instance whose hosts are not qualified with its branch is
+        // refused while the base holds them: never ready side by side.
+        name: "unqualified-alone",
+        negative: false,
+        states: 155,
+      },
+      {
+        // With branch-qualified hosts both instances are ready together.
+        name: "side-by-side-reachable",
+        negative: true,
+        invariant: "NeverSideBySide",
+        fields: ["reported = TRUE", 'other = "claimed"', 'cleanup = "idle"'],
+      },
     ],
   },
   {
@@ -3633,10 +3657,12 @@ const contracts: readonly ModelContract[] = [
     // only after removal, records retired only after the release or a refused
     // one that keeps the record, which `hack down` then releases (HACK-2959);
     // see tests/models/tla/native-route-lease/COVERAGE.md. One lease serves
-    // both hosts of the route, and ready waits for each (HACK-3048).
+    // both hosts of the route, and ready waits for each (HACK-3048). Another
+    // instance of the project holds its own lease beside it; records keyed by
+    // instance keep every sweep to this instance's leases.
     name: "native-route-lease",
     module: "RouteLease",
-    states: 235,
+    states: 470,
     invariant: "NoStrandedLease",
     fields: ['front = "dead"', "record = FALSE"],
     additionalControls: [
@@ -3698,6 +3724,21 @@ const contracts: readonly ModelContract[] = [
         alternativeWitnesses: [
           ['via = "down"', "record = FALSE", "downRefused = 2"],
         ],
+      },
+      {
+        // Lease records keyed by project, not by instance: a sweep of this
+        // instance releases the other instance's lease while its run is up.
+        name: "project-keyed-record",
+        negative: true,
+        invariant: "NoForeignRelease",
+        fields: ["otherLost = TRUE", 'other = "none"'],
+      },
+      {
+        // Both instances are ready together, each through its own lease.
+        name: "side-by-side-reachable",
+        negative: true,
+        invariant: "NeverSideBySide",
+        fields: ["announced = TRUE", 'lease = "held"', 'other = "held"'],
       },
     ],
   },
@@ -4786,6 +4827,74 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverReleaseLive",
         fields: ['mapping = "released"', "procs = TRUE", "unsafe = TRUE"],
+      },
+    ],
+  },
+  {
+    // HACK-3019: `hack down --remove-data` for a native-format project on the
+    // Compose backend. `negative` removes without the identity check, so a
+    // volume another owner replaced is removed; `by-name` also selects by name
+    // prefix; `no-stop` removes after an unconfirmed stop. The two reachability
+    // controls show a full removal and a reported partial one.
+    name: "native-compose-remove-data",
+    module: "RemoveData",
+    states: 69,
+    invariant: "OnlyOwned",
+    fields: ['pc = "removing"', "removedForeign = TRUE", "similar = TRUE"],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "by-name",
+        negative: true,
+        invariant: "OnlyOwned",
+        fields: ["similar = FALSE", "removedForeign = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "no-stop",
+        negative: true,
+        invariant: "NoRemovalWithoutStop",
+        fields: [
+          'pc = "removing"',
+          "stopConfirmed = FALSE",
+          "removedForeign = FALSE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "slot-first",
+        negative: true,
+        invariant: "WitnessHasSlot",
+        fields: [
+          'pc = "removing"',
+          "retained = {a, b}",
+          "removed = {a}",
+          "slots = {b}",
+        ],
+        workers: 1,
+      },
+      {
+        name: "done-reachable",
+        negative: true,
+        invariant: "NeverDone",
+        fields: [
+          'pc = "done"',
+          "retained = {}",
+          "removed = {a, b}",
+          "reported = {a, b}",
+        ],
+        workers: 1,
+      },
+      {
+        name: "partial-reachable",
+        negative: true,
+        invariant: "NeverPartial",
+        fields: [
+          'pc = "partial"',
+          "stopConfirmed = TRUE",
+          "removedForeign = FALSE",
+        ],
+        workers: 1,
       },
     ],
   },

@@ -15,6 +15,7 @@
   "tests/compose-instance-stop.test.ts",
   "tests/compose-service-readiness.test.ts",
   "tests/compose.test.ts",
+  "tests/config-editor-cli.test.ts",
   "tests/daemon-autostart-fixture-guard.test.ts",
   "tests/daemon-login-autostart.test.ts",
   "tests/daemon-status.test.ts",

@@ -264,11 +264,31 @@ one HTTP route on the project hostname, to a plain-HTTP port of one of its
 services, and with `oauth.enabled` also on the OAuth alias host the
 configuration derives (for example `https://<project>.hack.gy` beside
 `https://<project>.hack.local`). Both hosts share one bridge slot and one
-HTTPS lease, and `hack down` retires both. Not
-served on the native engine yet: more than one route, another hostname, an
+HTTPS lease, and `hack down` retires both.
+
+A branch instance (`hack up --branch <name>`) of that project starts on the
+native engine too, on its own hosts: the configuration qualifies the project
+host and the OAuth alias with the branch, so `--branch feature-one` answers at
+`https://feature-one.<project>.<domain>` (and
+`https://feature-one.<project>.hack.gy` with `oauth.enabled`). A pinned
+`routes.origin` stays pinned. The branch instance runs beside the base instance
+with its own run, bridge slot and HTTPS lease; `hack down --branch <name>` stops
+only that instance, and `hack open --branch <name>` gives its address. A linked
+worktree whose branch instance comes from the worktree itself, without
+`--branch`, is not served with a route yet.
+
+Not served on the native engine yet: more than one route, another hostname, an
 HTTPS service port, an authored alias (`routes.aliases`, `routes.oauth_alias`),
-an `open` preference and a branch instance (`hack up --branch`). `hack config
+an `open` preference and a linked worktree's own branch instance. `hack config
 validate` names each of these under `native_start`, with one reason per cause.
+
+Which readiness checks run on Compose: only `"kind": "exec"`, a command run
+inside the container that exits 0 once the service is ready. The format also
+accepts `http` and `tcp` checks; the Compose backend does not run them, and
+`hack up` refuses the project with `E_NATIVE_PROJECT_UNSUPPORTED`, naming the
+service and `readiness.kind`. On the Compose backend `hack config validate`
+names them first, under `compose_start` in `--json`. `hack init` writes no
+readiness check.
 
 A native-format project can have lifecycle hooks and its one route together.
 `up.before` runs first, and a failed `up.before` publishes nothing. `up.after`
@@ -325,8 +345,11 @@ refused with the reason `hack up` gives.
 retained prints "Nothing to recover: no native project state is retained for
 this selection; nothing was changed." and exits 0. That is the answer for a
 project that was never started and for one that was already stopped, so a
-teardown step can run `hack down` in every project. It still fails when a stop
-could not be confirmed or the run's ownership changed.
+teardown step can run `hack down` in every project. It is also the answer on a
+machine that selected the native engine but has no native home yet (`hack native
+setup` never ran), for a project with no native run state; `hack down` does not
+create the home. It still fails when a stop could not be confirmed or the run's
+ownership changed.
 
 `hack down --json` and `hack down --recover --json` print one result on stdout,
 in the shape a Compose-file project's `down --json` has, with one more field:
@@ -412,6 +435,14 @@ waits for one that is finishing its own stop (within the command's budget,
 owner already made, or recovers an owner that died before or after its stop, and
 it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.
+
+
+A plain `hack down` takes over such a stop too, in the lost frontend's order:
+`down.before`, the stop with data retained, then `down.after`. If `down.after`
+fails there, `hack down` exits 1 with `E_LIFECYCLE_FAILED` and "The project is
+stopped and its data is kept, but its down.after hook failed". The project is
+stopped and nothing is pending, so no `hack down --recover` is needed: fix the
+hook before the next stop, and run `hack up` to start the project again.
 
 If a native-authored project's recovery was interrupted and its pool stopped,
 `hack ps` reports the stopped pool and pending recovery. In JSON,

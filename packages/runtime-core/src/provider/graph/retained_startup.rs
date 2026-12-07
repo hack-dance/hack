@@ -63,7 +63,7 @@ fn exited_ready(candidate: &Candidate, run: &str) -> bool {
         .ok()
         .and_then(|owner| load_at(directory(candidate, run).ok()?, run, &owner.token).ok())
         .is_some_and(|(receipt, root)| {
-            ["ready-observed", super::STARTED_OBSERVED].contains(&receipt.phase.as_str())
+            super::dead_owner_cleanup::live(&receipt.phase)
                 || super::live_owner_cleanup::resumable_selection(candidate, &root, &receipt, true)
                     .is_ok_and(|selected| selected.is_some())
         })
@@ -476,6 +476,9 @@ pub(in crate::provider::graph) mod tests {
             owner.phase = "stopped".into();
             owner.guest_boot_id = Some("11111111-1111-1111-1111-111111111111".into());
             owner.process = Some(identity::ProcessIdentity {
+                linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: 2_000_000,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },
@@ -1024,6 +1027,27 @@ pub(in crate::provider::graph) mod tests {
         let error = preflight(&fixture.candidate, &fixture.run).unwrap_err();
         assert_eq!(error.code, "graph_foreground_owner_exited_unadmitted");
         assert!(!error.message.contains("hack down --recover"));
+        // An owner that exited while its graph was sleeping, mid sleep/wake intent,
+        // or reconciled-cleanup-only is recoverable by `hack down --recover` (and
+        // by `hack up`'s stopped-pool recovery), so preflight classifies it as
+        // `graph_foreground_owner_exited`.
+        for phase in [
+            super::super::SLEEPING,
+            super::super::SLEEP_INTENT,
+            super::super::WAKE_INTENT,
+            "reconciled-cleanup-only",
+        ] {
+            let fixture = Fixture::new();
+            let mut receipt = fixture.receipt();
+            receipt.phase = phase.into();
+            state::write(&fixture.graph().join("state.json"), &receipt).unwrap();
+            foreground::transport::fixture_exited_publication(&fixture.candidate, &fixture.run);
+            let before = state(&fixture);
+            let error = preflight(&fixture.candidate, &fixture.run).unwrap_err();
+            assert_eq!(error.code, "graph_foreground_owner_exited", "{phase}");
+            assert!(error.message.contains("hack down --recover"), "{phase}");
+            assert_eq!(state(&fixture), before, "{phase}");
+        }
     }
 
     #[test]

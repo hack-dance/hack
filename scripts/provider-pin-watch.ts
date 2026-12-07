@@ -56,7 +56,6 @@ export const SMOLVM_INTERFACES: readonly string[] = [
   "machine stop",
   "machine update",
   "machine delete",
-  "machine exec",
   "--name",
   "--label",
   "--cpus",

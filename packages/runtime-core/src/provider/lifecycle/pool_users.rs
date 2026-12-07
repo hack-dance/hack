@@ -150,6 +150,9 @@ const LIVE_PHASES: [(&str, &[&str]); 2] = [
             "restarting",
             "started-observed",
             "ready-observed",
+            "sleep-intent",
+            "sleeping",
+            "wake-intent",
             "failed-retained",
             "cleanup-intent",
         ],
@@ -348,7 +351,9 @@ pub fn after_forced_stop(state_root: &Path, run: &str) -> AfterForcedStop {
             return AfterForcedStop::StopFirst;
         };
         return match receipt["phase"].as_str() {
-            Some("ready-observed" | "started-observed") => AfterForcedStop::HackUp,
+            Some(
+                "ready-observed" | "started-observed" | "sleep-intent" | "sleeping" | "wake-intent",
+            ) => AfterForcedStop::HackUp,
             Some("failed-retained" | "preparing" | "cleanup-intent") => {
                 AfterForcedStop::ExplicitCleanup
             }

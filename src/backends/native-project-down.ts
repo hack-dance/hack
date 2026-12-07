@@ -66,6 +66,11 @@ import {
 } from "./native-project-run.ts";
 import { nativeProjectRuntimeUpArgs } from "./native-project-runtime-up.ts";
 import {
+  isNativeSleepOptInEnabled,
+  isSleepableReceiptPhase,
+  sleepNativeProjectRun,
+} from "./native-project-sleep.ts";
+import {
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
   NativeRuntimeRequestError,
@@ -1035,6 +1040,12 @@ async function nativeProjectDownOnce(opts: {
    * the owner of a retained restore that died before admission.
    */
   readonly recover?: boolean;
+  /**
+   * Opt-in cgroup freeze (`graph sleep`) instead of stopping and removing
+   * containers. Ordinary `hack down` keeps its default stop/remove behavior
+   * unless `sleep: true` or `HACK_NATIVE_SLEEP=1` is explicitly set.
+   */
+  readonly sleep?: boolean;
   /** Only the restart coordinator may defer to its already captured exact wait/recovery. */
   readonly deferFinalization?: boolean;
   readonly finalizationTimeoutMs?: number;
@@ -1120,6 +1131,58 @@ async function nativeProjectDownOnce(opts: {
       return await leased();
     }
   };
+  // Opt-in sleep (`HACK_NATIVE_SLEEP=1` or `opts.sleep === true`) freezes live
+  // containers via cgroups and returns BEFORE `down` lifecycle hooks and
+  // frontend finalization, intentionally retaining the foreground owner,
+  // host routes/publishers, and VM slot capacity for fast in-place wake.
+  // Ordinary `hack down` (flag off) or `hack down --recover` skips this path,
+  // thaws any paused containers first, and runs full teardown and hooks.
+  const sleepOptIn =
+    opts.sleep === true ||
+    (opts.sleep !== false && isNativeSleepOptInEnabled());
+  if (
+    sleepOptIn &&
+    opts.recover !== true &&
+    opts.deferFinalization !== true &&
+    opts.bootEnded !== true
+  ) {
+    const preFinalization = await captureFinalization({
+      scope: opts.scope,
+      run,
+    });
+    const preFrontendGone =
+      preFinalization.version !== 1 &&
+      (await nativeFrontendGone(preFinalization));
+    if (!preFrontendGone) {
+      try {
+        const slept = await sleepNativeProjectRun({
+          runtime: opts.runtime,
+          projectRoot: opts.scope.projectRoot,
+          run: run.run,
+          invoke,
+        });
+        return {
+          backend: "native",
+          status: "stopped (sleeping)",
+          run: run.run,
+          dataPreserved: true,
+          sleeping: true,
+          containersPaused: slept.containersPaused,
+          elapsedMs: slept.elapsedMs,
+        } as const;
+      } catch (error) {
+        const fallBackToInspect =
+          isNativeRuntimeNotRunning(error) ||
+          (error instanceof NativeRuntimeRequestError &&
+            (error.nativeCode === "graph_sleep_refused" ||
+              error.nativeCode === "graph_not_found" ||
+              error.nativeCode === "provider_not_running"));
+        if (!fallBackToInspect) {
+          throw error;
+        }
+      }
+    }
+  }
   let initial = await inspectOrStartStoppedPool({
     inspect,
     startStoppedPool: opts.startStoppedPool === true,
@@ -1393,6 +1456,34 @@ async function nativeProjectDownOnce(opts: {
       dataPreserved: true,
     } as const;
   }
+  const initialPhase =
+    isRecord(initial) && isRecord(initial.receipt)
+      ? initial.receipt.phase
+      : undefined;
+  if (
+    sleepOptIn &&
+    opts.recover !== true &&
+    opts.deferFinalization !== true &&
+    !bootEnded &&
+    selection === undefined &&
+    isSleepableReceiptPhase(initialPhase)
+  ) {
+    const slept = await sleepNativeProjectRun({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      run: run.run,
+      invoke,
+    });
+    return {
+      backend: "native",
+      status: "stopped (sleeping)",
+      run: run.run,
+      dataPreserved: true,
+      sleeping: true,
+      containersPaused: slept.containersPaused,
+      elapsedMs: slept.elapsedMs,
+    } as const;
+  }
   const session = hooks
     ? await openLiveDownHookSession({
         scope: opts.scope,
@@ -1410,14 +1501,21 @@ async function nativeProjectDownOnce(opts: {
           }),
       })
     : undefined;
-  await opts.before?.(run);
-  if (hooks && session) {
-    await session.before(() =>
-      hooks.run({ phase: "before", run, graphStopped: false })
-    );
+  let ranBeforeHook = false;
+  if (opts.before) {
+    ranBeforeHook = true;
+    await opts.before(run);
   }
-  // Recheck after hooks, which may run arbitrary user-authorized commands.
-  verify(await inspect(), run, false, opts.recover === true);
+  if (hooks && session) {
+    await session.before(async () => {
+      ranBeforeHook = true;
+      await hooks.run({ phase: "before", run, graphStopped: false });
+    });
+  }
+  if (ranBeforeHook) {
+    // Recheck after hooks, which may run arbitrary user-authorized commands.
+    verify(await inspect(), run, false, opts.recover === true);
+  }
   if (finalization !== undefined) {
     const current = await captureFinalization({ scope: opts.scope, run });
     if (nativeFinalizationLeaseAdded(finalization, current)) {

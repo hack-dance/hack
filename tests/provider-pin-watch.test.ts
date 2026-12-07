@@ -243,9 +243,13 @@ describe("provider pin watch", () => {
     expect(
       classify(
         smolvm,
-        "Fix --docker-socket forwarding; SMOLVM_IDLE_RECLAIM now 2; machine exec"
+        "Fix --docker-socket forwarding; SMOLVM_IDLE_RECLAIM now 2; machine start"
       )
-    ).toEqual(["`machine exec`", "`--docker-socket`", "`SMOLVM_IDLE_RECLAIM`"]);
+    ).toEqual([
+      "`machine start`",
+      "`--docker-socket`",
+      "`SMOLVM_IDLE_RECLAIM`",
+    ]);
     expect(classify(smolvm, "Add --volumes-from and --labels")).toEqual([]);
     // Docker CLI notes mention volumes, labels and disks constantly: not watched there.
     expect(

@@ -1036,7 +1036,7 @@ pub(in crate::provider::graph) fn fixture_next_publication(candidate: &Candidate
     super::super::acknowledged_publisher::require_no_pending_missing_lock(candidate, run).unwrap();
     publication.finish().unwrap();
 }
-pub(super) struct Publication {
+pub(in crate::provider::graph) struct Publication {
     listener: UnixListener,
     pin: Pin,
     _lock: state::Lock,

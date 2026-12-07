@@ -157,6 +157,18 @@ pub fn run_normalized_with_host_dependencies_until(
     run_until(candidate, options, managed, files, deadline, Some(runtime))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn run_normalized_with_host_dependencies_compiled(
+    candidate: &Candidate,
+    options: NormalizedRunOptions<'_>,
+    compiled: ScopedExecutionInputs,
+    runtime: &mut HostRelayRuntime,
+    files: &ManagedFiles,
+    deadline: Instant,
+) -> Result<Receipt, CandidateError> {
+    run_compiled(candidate, options, compiled, files, deadline, Some(runtime))
+}
+
 fn run_until(
     candidate: &Candidate,
     options: NormalizedRunOptions<'_>,
@@ -170,6 +182,22 @@ fn run_until(
     }
     check_environment_deadline(deadline)?;
     let compiled = compile_normalized_inputs(candidate, &options, managed)?;
+    run_compiled(candidate, options, compiled, files, deadline, startup)
+}
+
+fn run_compiled(
+    candidate: &Candidate,
+    options: NormalizedRunOptions<'_>,
+    compiled: ScopedExecutionInputs,
+    files: &ManagedFiles,
+    deadline: Instant,
+    startup: Option<&mut dyn startup::Driver>,
+) -> Result<Receipt, CandidateError> {
+    if let Some(driver) = startup.as_ref() {
+        driver.check_cancelled()?;
+    }
+    check_environment_deadline(deadline)?;
+    project::inputs::verify_normalized_inputs(candidate, options.compose, &compiled)?;
     if (!compiled.managed_environment.is_empty() || !files.is_empty())
         && !cfg!(feature = "environment-launcher")
     {
@@ -514,6 +542,270 @@ mod tests {
                 );
                 assert!(!candidate.state_root.exists());
             }
+        });
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn compiled_start_rejects_original_compose_mutation_after_pre_publication_compile() {
+        let root = crate::unique_test_root(&std::env::temp_dir(), "hkg-norm-recheck");
+        let result = std::panic::catch_unwind(|| {
+            let project = root.join("project");
+            let checkout = root.join("candidate");
+            fs::create_dir(&project).unwrap();
+            fs::create_dir(&checkout).unwrap();
+            let original = "services:\n  web:\n    image: alpine:3.21\n";
+            fs::write(project.join("compose.yml"), original).unwrap();
+            let candidate = Candidate::discover(&checkout).unwrap();
+            let namespace = candidate.plan(&project).unwrap().namespace;
+            let hash = format!("{:x}", crate::Hex(Sha256::digest(original)));
+            let normalized =
+                b"services:\n  web:\n    image: alpine:3.21\n    command: [echo, normalized]\n";
+            let compose = NormalizedComposeOptions {
+                branch: None,
+                project: &project,
+                expected_namespace: &namespace,
+                compose_file: Path::new("compose.yml"),
+                expected_compose_sha256: &hash,
+                compose_bytes: normalized,
+                profiles: &[],
+            };
+            let review = project::plan_normalized(&candidate, compose).unwrap();
+            let values = BTreeMap::new();
+            let readiness = BTreeMap::new();
+            let options = NormalizedRunOptions {
+                compose,
+                run: RunOptions {
+                    live_source: false,
+                    shared_source: false,
+                    release_initializer_cache: BTreeSet::new(),
+                    routing_enrolled: false,
+                    loopback_ports: false,
+                    project: PlanOptions {
+                        branch: None,
+                        project: &project,
+                        compose_file: Path::new("compose.yml"),
+                        profiles: &[],
+                    },
+                    expected_plan: &review.plan_id,
+                    source_revision: None,
+                    non_secret_values: &values,
+                    readiness: &readiness,
+                    run_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    timeout: Duration::from_secs(1),
+                },
+            };
+            let compiled =
+                compile_normalized_inputs(&candidate, &options, &BTreeMap::new()).unwrap();
+            // Simulate the original Compose file changing on disk between pre-publication
+            // compile and post-publication admission.
+            fs::write(
+                project.join("compose.yml"),
+                "services:\n  web:\n    image: alpine:3.20\n",
+            )
+            .unwrap();
+            let err = run_compiled(
+                &candidate,
+                options,
+                compiled,
+                &ManagedFiles::new(),
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "normalized_compose_input");
+            // Zero provider/guest state was touched or allocated.
+            assert!(!candidate.state_root.exists());
+        });
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn compiled_start_rejects_registry_template_mutation_after_pre_publication_compile() {
+        let root = crate::unique_test_root(&std::env::temp_dir(), "hkg-norm-registry-recheck");
+        let result = std::panic::catch_unwind(|| {
+            let project = root.join("project");
+            let checkout = root.join("candidate");
+            fs::create_dir(&project).unwrap();
+            fs::create_dir(&checkout).unwrap();
+            let original = concat!(
+                "services:\n",
+                "  web:\n",
+                "    image: alpine:3.21\n",
+                "    volumes: [deps:/app/node_modules]\n",
+                "    labels:\n",
+                "      hack.dependencies.cache-volume: deps\n",
+                "volumes:\n",
+                "  deps: {}\n",
+            );
+            fs::write(project.join("compose.yml"), original).unwrap();
+            fs::write(
+                project.join(".npmrc"),
+                "registry=https://registry.npmjs.org\n",
+            )
+            .unwrap();
+            let candidate = Candidate::discover(&checkout).unwrap();
+            let namespace = candidate.plan(&project).unwrap().namespace;
+            let hash = format!("{:x}", crate::Hex(Sha256::digest(original)));
+            let normalized = concat!(
+                "services:\n",
+                "  web:\n",
+                "    image: alpine:3.21\n",
+                "    command: [echo, normalized]\n",
+                "    volumes: [deps:/app/node_modules]\n",
+                "    labels:\n",
+                "      hack.dependencies.cache-volume: deps\n",
+                "volumes:\n",
+                "  deps: {}\n",
+            )
+            .as_bytes();
+            let compose = NormalizedComposeOptions {
+                branch: None,
+                project: &project,
+                expected_namespace: &namespace,
+                compose_file: Path::new("compose.yml"),
+                expected_compose_sha256: &hash,
+                compose_bytes: normalized,
+                profiles: &[],
+            };
+            let review = project::plan_normalized(&candidate, compose).unwrap();
+            assert!(
+                review.plan.registry.is_some(),
+                "test must bind a project registry template into the plan"
+            );
+            let values = BTreeMap::new();
+            let readiness = BTreeMap::new();
+            let options = NormalizedRunOptions {
+                compose,
+                run: RunOptions {
+                    live_source: false,
+                    shared_source: false,
+                    release_initializer_cache: BTreeSet::new(),
+                    routing_enrolled: false,
+                    loopback_ports: false,
+                    project: PlanOptions {
+                        branch: None,
+                        project: &project,
+                        compose_file: Path::new("compose.yml"),
+                        profiles: &[],
+                    },
+                    expected_plan: &review.plan_id,
+                    source_revision: None,
+                    non_secret_values: &values,
+                    readiness: &readiness,
+                    run_id: "cccccccccccccccccccccccccccccccc",
+                    timeout: Duration::from_secs(1),
+                },
+            };
+            let compiled =
+                compile_normalized_inputs(&candidate, &options, &BTreeMap::new()).unwrap();
+            // Mutate only the project registry template (.npmrc) between pre-publication compile
+            // and post-publication admission; Compose bytes stay untouched.
+            fs::write(
+                project.join(".npmrc"),
+                "registry=https://registry.yarnpkg.com\n",
+            )
+            .unwrap();
+            let err = run_compiled(
+                &candidate,
+                options,
+                compiled,
+                &ManagedFiles::new(),
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "execution_plan_changed");
+            // Zero provider/guest state was touched or allocated.
+            assert!(!candidate.state_root.exists());
+        });
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn compiled_start_rejects_source_limit_mutation_after_pre_publication_compile() {
+        let root = crate::unique_test_root(&std::env::temp_dir(), "hkg-norm-limit-recheck");
+        let result = std::panic::catch_unwind(|| {
+            let project = root.join("project");
+            let checkout = root.join("candidate");
+            fs::create_dir(&project).unwrap();
+            fs::create_dir(&checkout).unwrap();
+            fs::create_dir(project.join(".hack")).unwrap();
+            fs::write(project.join(".gitignore"), ".hack/\n").unwrap();
+            fs::write(
+                project.join(".hack/hack.config.json"),
+                r#"{"native":{"sourceLimitMiB":4}}"#,
+            )
+            .unwrap();
+            let original = "services:\n  web:\n    image: alpine:3.21\n";
+            fs::write(project.join("compose.yml"), original).unwrap();
+            let candidate = Candidate::discover(&checkout).unwrap();
+            let namespace = candidate.plan(&project).unwrap().namespace;
+            let hash = format!("{:x}", crate::Hex(Sha256::digest(original)));
+            let normalized =
+                b"services:\n  web:\n    image: alpine:3.21\n    command: [echo, normalized]\n";
+            let compose = NormalizedComposeOptions {
+                branch: None,
+                project: &project,
+                expected_namespace: &namespace,
+                compose_file: Path::new("compose.yml"),
+                expected_compose_sha256: &hash,
+                compose_bytes: normalized,
+                profiles: &[],
+            };
+            let review_before = project::plan_normalized(&candidate, compose).unwrap();
+            assert_eq!(review_before.plan.source_limit_bytes, Some(4 * 1024 * 1024));
+            let values = BTreeMap::new();
+            let readiness = BTreeMap::new();
+            let options = NormalizedRunOptions {
+                compose,
+                run: RunOptions {
+                    live_source: false,
+                    shared_source: false,
+                    release_initializer_cache: BTreeSet::new(),
+                    routing_enrolled: false,
+                    loopback_ports: false,
+                    project: PlanOptions {
+                        branch: None,
+                        project: &project,
+                        compose_file: Path::new("compose.yml"),
+                        profiles: &[],
+                    },
+                    expected_plan: &review_before.plan_id,
+                    source_revision: None,
+                    non_secret_values: &values,
+                    readiness: &readiness,
+                    run_id: "dddddddddddddddddddddddddddddddd",
+                    timeout: Duration::from_secs(1),
+                },
+            };
+            let compiled =
+                compile_normalized_inputs(&candidate, &options, &BTreeMap::new()).unwrap();
+            // Lower native.sourceLimitMiB from 4 MiB to 1 MiB after pre-publication compile;
+            // plan_id intentionally excludes source_limit_bytes so plan_id stays identical.
+            fs::write(
+                project.join(".hack/hack.config.json"),
+                r#"{"native":{"sourceLimitMiB":1}}"#,
+            )
+            .unwrap();
+            let review_after = project::plan_normalized(&candidate, compose).unwrap();
+            assert_eq!(review_after.plan_id, review_before.plan_id);
+            assert_eq!(review_after.plan.source_limit_bytes, Some(1024 * 1024));
+
+            let err = run_compiled(
+                &candidate,
+                options,
+                compiled,
+                &ManagedFiles::new(),
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "execution_plan_changed");
+            assert!(!candidate.state_root.exists());
         });
         fs::remove_dir_all(&root).unwrap();
         result.unwrap();

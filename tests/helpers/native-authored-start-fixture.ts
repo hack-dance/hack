@@ -844,7 +844,10 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
     return error;
   }
 
-  const macTest = process.platform === "darwin" ? test : bunTest.skip;
+  const nativeHostTest =
+    process.platform === "darwin" || process.platform === "linux"
+      ? test
+      : bunTest.skip;
 
   function confirmTestGroupAbsent(
     group: number | undefined,
@@ -1003,7 +1006,7 @@ process.exit(await child.exited);
     fixture,
     artifacts,
     failure,
-    macTest,
+    nativeHostTest,
     confirmTestGroupAbsent,
     SLOW_COMPILE_MS,
     slowCompilerOnce,

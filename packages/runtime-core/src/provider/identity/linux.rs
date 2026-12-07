@@ -1,20 +1,59 @@
-//! Linux process identity from procfs. Birth identity uses boot UUID plus
-//! monotonic start ticks, never wall time, PID or argv alone. Every executable read is bracketed by
-//! matching kernel birth records; recovery never adopts a replacement process.
-use super::{CandidateError, MemoryUsage, ProcessIdentity, io, verify};
+//! Linux process identity from procfs and pidfd.
+//!
+//! Birth identity binds a PID to the host boot UUID, the caller's PID namespace
+//! inode, monotonic start ticks, and (on Linux 6.9+ with `pidfs`) the immutable
+//! `pidfs` inode that distinguishes same-tick PID reuse. Every operation verifies
+//! that `/proc` is real procfs mounted in the caller's own PID namespace before
+//! signaling or deciding absence, parses procfs records as raw bytes so non-UTF-8
+//! `comm` values never fail decoding, and derives credentials from
+//! `/proc/<pid>/status` rather than `/proc/<pid>` directory ownership.
+#[cfg(target_os = "linux")]
+use super::MemoryUsage;
+#[cfg(target_os = "linux")]
+use super::io;
+use super::{CandidateError, ProcessIdentity, verify};
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::{
     fs,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::PathBuf,
 };
 
+pub(super) const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+#[cfg(target_os = "linux")]
+pub(super) const PID_FS_MAGIC: u64 = 0x5049_4446;
+const LINUX_COMM_MAX_BYTES: usize = 15;
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(super) struct ProcfsView {
+    pub boot_id: String,
+    pub pid_ns_ino: u64,
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Record {
+    pub comm: Vec<u8>,
     pub start_micros: u64,
     pub boot_id: String,
+    pub pid_ns_ino: u64,
     pub uid: u32,
+    pub uids: [u32; 4],
     parent: i32,
     pub zombie: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CensusOutcome {
+    Running,
+    Other,
+    Uncertain,
 }
 
 fn unavailable() -> CandidateError {
@@ -35,9 +74,40 @@ pub(super) fn valid_boot_id(value: &str) -> bool {
         })
 }
 
-fn stat_fields(input: &str) -> Result<(i32, u64, bool), CandidateError> {
-    let (_, tail) = input.rsplit_once(") ").ok_or_else(unavailable)?;
+pub(super) fn parse_pid_namespace_link(target: &[u8]) -> Option<u64> {
+    let inner = target.strip_prefix(b"pid:[")?.strip_suffix(b"]")?;
+    let text = std::str::from_utf8(inner).ok()?;
+    text.parse::<u64>().ok().filter(|&ino| ino > 0)
+}
+
+fn valid_stat_state(state: &str) -> bool {
+    matches!(
+        state,
+        "R" | "S" | "D" | "Z" | "T" | "t" | "X" | "x" | "K" | "W" | "P" | "I"
+    )
+}
+
+/// Parse `/proc/<pid>/stat` from raw bytes so arbitrary non-UTF-8 `comm` bytes,
+/// spaces, and closing parentheses never break decoding.
+fn stat_fields(input: &[u8]) -> Result<(Vec<u8>, i32, u64, bool), CandidateError> {
+    let open = input
+        .iter()
+        .position(|&byte| byte == b'(')
+        .ok_or_else(unavailable)?;
+    let close = input
+        .windows(2)
+        .rposition(|window| window == b") ")
+        .ok_or_else(unavailable)?;
+    if close <= open {
+        return Err(unavailable());
+    }
+    let comm = input[open + 1..close].to_vec();
+    let tail = std::str::from_utf8(&input[close + 2..]).map_err(|_| unavailable())?;
     let fields: Vec<&str> = tail.split_whitespace().collect();
+    let state = fields.first().copied().ok_or_else(unavailable)?;
+    if !valid_stat_state(state) {
+        return Err(unavailable());
+    }
     let parent = fields
         .get(1)
         .ok_or_else(unavailable)?
@@ -48,22 +118,375 @@ fn stat_fields(input: &str) -> Result<(i32, u64, bool), CandidateError> {
         .ok_or_else(unavailable)?
         .parse()
         .map_err(|_| unavailable())?;
-    Ok((parent, start, fields.first() == Some(&"Z")))
+    Ok((comm, parent, start, state == "Z"))
 }
 
-pub(super) fn record(pid: i32) -> Result<Record, CandidateError> {
+/// Extract a single ASCII field from `/proc/<pid>/status` or `fdinfo` bytes,
+/// ignoring non-UTF-8 values on unrelated lines (such as `Name:`) and rejecting
+/// duplicate keys.
+fn unique_status_field<'a>(status: &'a [u8], key: &[u8]) -> Result<&'a str, CandidateError> {
+    let mut matches = status.split(|&byte| byte == b'\n').filter_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line.strip_prefix(key)
+    });
+    let value = matches.next().ok_or_else(unavailable)?;
+    if matches.next().is_some() {
+        return Err(unavailable());
+    }
+    std::str::from_utf8(value).map_err(|_| unavailable())
+}
+
+fn parse_status_uids(status: &[u8]) -> Result<[u32; 4], CandidateError> {
+    let line = unique_status_field(status, b"Uid:")?;
+    let mut fields = line.split_whitespace();
+    let real = fields
+        .next()
+        .ok_or_else(unavailable)?
+        .parse()
+        .map_err(|_| unavailable())?;
+    let effective = fields
+        .next()
+        .ok_or_else(unavailable)?
+        .parse()
+        .map_err(|_| unavailable())?;
+    let saved = fields
+        .next()
+        .ok_or_else(unavailable)?
+        .parse()
+        .map_err(|_| unavailable())?;
+    let fs_uid = fields
+        .next()
+        .ok_or_else(unavailable)?
+        .parse()
+        .map_err(|_| unavailable())?;
+    if fields.next().is_some() {
+        return Err(unavailable());
+    }
+    Ok([real, effective, saved, fs_uid])
+}
+
+fn parse_status_vm_rss_kib(status: &[u8]) -> Result<u64, CandidateError> {
+    let line = unique_status_field(status, b"VmRSS:")?;
+    let mut fields = line.split_whitespace();
+    let kib = fields
+        .next()
+        .ok_or_else(unavailable)?
+        .parse::<u64>()
+        .map_err(|_| unavailable())?;
+    if fields.next() != Some("kB") || fields.next().is_some() {
+        return Err(unavailable());
+    }
+    Ok(kib)
+}
+
+fn parse_status_pid_and_nspid(status: &[u8]) -> Result<(i32, Vec<i32>), CandidateError> {
+    let pid_line = unique_status_field(status, b"Pid:")?;
+    let mut pid_fields = pid_line.split_whitespace();
+    let pid = pid_fields
+        .next()
+        .ok_or_else(unavailable)?
+        .parse::<i32>()
+        .map_err(|_| unavailable())?;
+    if pid_fields.next().is_some() || pid <= 0 {
+        return Err(unavailable());
+    }
+    let nspid_line = unique_status_field(status, b"NSpid:")?;
+    let nspids: Vec<i32> = nspid_line
+        .split_whitespace()
+        .map(|field| field.parse::<i32>().map_err(|_| unavailable()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if nspids.is_empty() || nspids.iter().any(|&value| value <= 0) {
+        return Err(unavailable());
+    }
+    Ok((pid, nspids))
+}
+
+fn verify_procfs_view_parts(
+    proc_fs_magic: u64,
+    self_pid: i32,
+    proc_self_link: &[u8],
+    status_bytes: &[u8],
+    pid_ns_link: &[u8],
+    pid_ns_stat_ino: u64,
+    boot_id_bytes: &[u8],
+) -> Result<ProcfsView, CandidateError> {
+    if proc_fs_magic != PROC_SUPER_MAGIC || self_pid <= 0 {
+        return Err(unavailable());
+    }
+    if proc_self_link != self_pid.to_string().as_bytes() {
+        return Err(unavailable());
+    }
+    let (status_pid, nspids) = parse_status_pid_and_nspid(status_bytes)?;
+    // `NSpid:` lists the task's PID from the procfs mount's PID namespace down to
+    // the task's own namespace. Exactly one entry matching `getpid()` proves the
+    // `/proc` mount shares the caller's PID namespace even if PID numbers collide.
+    if status_pid != self_pid || nspids.as_slice() != [self_pid] {
+        return Err(unavailable());
+    }
+    let pid_ns_ino = parse_pid_namespace_link(pid_ns_link)
+        .filter(|&ino| ino == pid_ns_stat_ino)
+        .ok_or_else(unavailable)?;
+    let boot_id = std::str::from_utf8(boot_id_bytes)
+        .map_err(|_| unavailable())?
+        .trim();
+    if !valid_boot_id(boot_id) {
+        return Err(unavailable());
+    }
+    Ok(ProcfsView {
+        boot_id: boot_id.to_owned(),
+        pid_ns_ino,
+    })
+}
+
+fn verify_fdinfo_pid(fdinfo_bytes: &[u8], expected_pid: i32) -> Result<(), CandidateError> {
+    if expected_pid <= 1 {
+        return Err(unavailable());
+    }
+    let pid_line = unique_status_field(fdinfo_bytes, b"Pid:")?;
+    let mut pid_fields = pid_line.split_whitespace();
+    let pid = pid_fields
+        .next()
+        .ok_or_else(unavailable)?
+        .parse::<i32>()
+        .map_err(|_| unavailable())?;
+    if pid_fields.next().is_some() || pid != expected_pid {
+        return Err(unavailable());
+    }
+    if let Ok(nspid_line) = unique_status_field(fdinfo_bytes, b"NSpid:") {
+        let nspids: Vec<i32> = nspid_line
+            .split_whitespace()
+            .map(|field| field.parse::<i32>().map_err(|_| unavailable()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if nspids.as_slice() != [expected_pid] {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+
+fn comm_matches_name(comm: &[u8], path: &Path) -> bool {
+    let Some(name) = path.file_name().map(OsStrExt::as_bytes) else {
+        return false;
+    };
+    if comm.is_empty() || name.is_empty() {
+        return false;
+    }
+    let truncated = &name[..name.len().min(LINUX_COMM_MAX_BYTES)];
+    comm == truncated
+}
+
+fn comm_could_match(comm: &[u8], binary: &Path, expected: &Path) -> bool {
+    comm_matches_name(comm, binary) || comm_matches_name(comm, expected)
+}
+
+fn classify_census_entry(
+    uids: [u32; 4],
+    zombie: bool,
+    comm: &[u8],
+    exe: Option<&Path>,
+    user_uid: u32,
+    binary: &Path,
+    expected: &Path,
+) -> CensusOutcome {
+    if zombie || !uids.contains(&user_uid) {
+        return CensusOutcome::Other;
+    }
+    match exe {
+        Some(path) => {
+            if !path.is_absolute() || path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+                CensusOutcome::Uncertain
+            } else if path == expected {
+                CensusOutcome::Running
+            } else {
+                CensusOutcome::Other
+            }
+        }
+        None => {
+            // Nondumpable same-user processes expose root-owned `/proc/<pid>` and
+            // refuse `/proc/<pid>/exe` with EACCES. Preserve uncertainty whenever
+            // the kernel comm could match the target binary (or is empty).
+            if comm.is_empty() || comm_could_match(comm, binary, expected) {
+                CensusOutcome::Uncertain
+            } else {
+                CensusOutcome::Other
+            }
+        }
+    }
+}
+
+pub(super) fn format_pidfd_error(
+    action: &str,
+    syscall: &str,
+    error: &std::io::Error,
+) -> CandidateError {
+    match error.raw_os_error() {
+        Some(errno) => CandidateError::new(
+            "stop_uncertain",
+            format!("{action} ({syscall} errno {errno}: {error})."),
+        ),
+        None => CandidateError::new("stop_uncertain", format!("{action} ({syscall}: {error}).")),
+    }
+}
+
+/// Pure orchestration for Linux signal authorization: verifies procfs/syscall
+/// view agreement, boot UUID, PID namespace inode, and immutable `pidfs`
+/// incarnation proof before allowing `send_signal` to run.
+pub(super) fn terminate_with<F>(
+    recorded: &ProcessIdentity,
+    binary: &Path,
+    uid: u32,
+    view: impl FnOnce() -> Result<ProcfsView, CandidateError>,
+    pin: impl FnOnce(i32) -> Result<(F, Option<u64>), CandidateError>,
+    observe_target: impl FnOnce(&F, i32) -> Result<ProcessIdentity, CandidateError>,
+    send_signal: impl FnOnce(&F) -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    let view = view().map_err(|_| {
+        CandidateError::new(
+            "stop_uncertain",
+            "Cannot confirm Linux procfs and syscall PID views agree; refusing to signal.",
+        )
+    })?;
+    let Some(recorded_boot) = recorded
+        .linux_boot_id
+        .as_deref()
+        .filter(|boot| valid_boot_id(boot))
+    else {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "The retained Linux identity has no valid boot UUID; refusing to signal.",
+        ));
+    };
+    let Some(recorded_ns) = recorded.linux_pid_ns_ino.filter(|&ino| ino > 0) else {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "The retained Linux identity has no PID namespace binding; refusing to signal.",
+        ));
+    };
+    if recorded_ns != view.pid_ns_ino {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "The retained Linux identity belongs to a different PID namespace; refusing to signal.",
+        ));
+    }
+    let Some(expected_pidfs_ino) = recorded.linux_pidfs_ino.filter(|&ino| ino > 0) else {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "The retained Linux identity lacks a pidfs incarnation discriminator; refusing to signal.",
+        ));
+    };
+    if recorded_boot != view.boot_id {
+        return Err(CandidateError::new(
+            "process_identity_mismatch",
+            "Provider PID, native start time, UID and exact executable must all match. No signal sent.",
+        ));
+    }
+    let (pinned, pinned_pidfs_ino) = pin(recorded.pid)?;
+    let Some(actual_pidfs_ino) = pinned_pidfs_ino.filter(|&ino| ino > 0) else {
+        return Err(CandidateError::new(
+            "stop_uncertain",
+            "Kernel pidfs incarnation proof is unavailable for the pinned target; refusing to signal.",
+        ));
+    };
+    if actual_pidfs_ino != expected_pidfs_ino {
+        return Err(CandidateError::new(
+            "process_identity_mismatch",
+            "Pinned pidfs incarnation does not match retained receipt; refusing to signal.",
+        ));
+    }
+    let observed = observe_target(&pinned, recorded.pid)?;
+    verify(recorded, &observed, binary, uid)?;
+    send_signal(&pinned)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn current_procfs_view() -> Result<ProcfsView, CandidateError> {
+    let proc_c = std::ffi::CString::new("/proc").map_err(|_| unavailable())?;
+    let mut fs_stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `proc_c` is a valid NUL-terminated path and `fs_stat` is valid writable storage.
+    if unsafe { libc::statfs(proc_c.as_ptr(), fs_stat.as_mut_ptr()) } != 0 {
+        return Err(unavailable());
+    }
+    // SAFETY: `statfs` succeeded and initialized `fs_stat`.
+    let fs_stat = unsafe { fs_stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let proc_magic = fs_stat.f_type as u64;
+    let self_pid = i32::try_from(std::process::id()).map_err(|_| unavailable())?;
+    let proc_self_link = fs::read_link("/proc/self").map_err(io)?;
+    let status_bytes = fs::read("/proc/self/status").map_err(io)?;
+    let pid_ns_link = fs::read_link("/proc/self/ns/pid").map_err(io)?;
+    let pid_ns_meta = fs::metadata("/proc/self/ns/pid").map_err(io)?;
+    let boot_id_bytes = fs::read("/proc/sys/kernel/random/boot_id").map_err(io)?;
+    verify_procfs_view_parts(
+        proc_magic,
+        self_pid,
+        proc_self_link.as_os_str().as_bytes(),
+        &status_bytes,
+        pid_ns_link.as_os_str().as_bytes(),
+        pid_ns_meta.ino(),
+        &boot_id_bytes,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_pidfd(pid: i32) -> Result<OwnedFd, std::io::Error> {
+    if pid <= 1 {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: SYS_pidfd_open takes a pid and flags (0) and returns a new owned fd or -1.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: descriptor >= 0 is a freshly created, uniquely owned pidfd returned above.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor as i32) })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pidfs_inode(fd: libc::c_int) -> Result<Option<u64>, CandidateError> {
+    let mut fs_stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `fd` is a live open pidfd and `fs_stat` is valid writable storage.
+    if unsafe { libc::fstatfs(fd, fs_stat.as_mut_ptr()) } != 0 {
+        return Err(unavailable());
+    }
+    // SAFETY: `fstatfs` succeeded and initialized `fs_stat`.
+    let fs_stat = unsafe { fs_stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let fs_type = fs_stat.f_type as u64;
+    if fs_type != PID_FS_MAGIC {
+        return Ok(None);
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` is a live open pidfd and `stat` is valid writable storage.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(unavailable());
+    }
+    // SAFETY: `fstat` succeeded and initialized `stat`.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let ino = stat.st_ino as u64;
+    if ino == 0 {
+        return Err(unavailable());
+    }
+    Ok(Some(ino))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_pidfd_target(fd: libc::c_int, pid: i32) -> Result<(), CandidateError> {
+    let fdinfo = fs::read(format!("/proc/self/fdinfo/{fd}")).map_err(io)?;
+    verify_fdinfo_pid(&fdinfo, pid)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn record_in_view(pid: i32, view: &ProcfsView) -> Result<Record, CandidateError> {
     if pid <= 1 {
         return Err(unavailable());
     }
     let directory = PathBuf::from(format!("/proc/{pid}"));
     let before = fs::metadata(&directory).map_err(io)?;
-    let (parent, ticks, zombie) =
-        stat_fields(&fs::read_to_string(directory.join("stat")).map_err(io)?)?;
-    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(io)?;
-    let boot_id = boot_id.trim();
-    if !valid_boot_id(boot_id) {
-        return Err(unavailable());
-    }
+    let stat_bytes = fs::read(directory.join("stat")).map_err(io)?;
+    let (comm, parent, ticks, zombie) = stat_fields(&stat_bytes)?;
+    let status_bytes = fs::read(directory.join("status")).map_err(io)?;
+    let uids = parse_status_uids(&status_bytes)?;
     // SAFETY: sysconf(_SC_CLK_TCK) queries a static kernel clock tick constant with no pointer arguments.
     let frequency = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let frequency = u64::try_from(frequency)
@@ -76,40 +499,134 @@ pub(super) fn record(pid: i32) -> Result<Record, CandidateError> {
         .filter(|value| *value > 0)
         .ok_or_else(unavailable)?;
     let after = fs::metadata(directory).map_err(io)?;
-    if before.uid() != after.uid() || before.ino() != after.ino() {
+    if before.dev() != after.dev() || before.ino() != after.ino() {
         return Err(unavailable());
     }
     Ok(Record {
+        comm,
         start_micros,
-        boot_id: boot_id.to_owned(),
-        uid: before.uid(),
+        boot_id: view.boot_id.clone(),
+        pid_ns_ino: view.pid_ns_ino,
+        uid: uids[1],
+        uids,
         parent,
         zombie,
     })
 }
 
-pub fn observe(pid: i32) -> Result<ProcessIdentity, CandidateError> {
-    let first = record(pid)?;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn record(pid: i32) -> Result<Record, CandidateError> {
+    let view = current_procfs_view()?;
+    record_in_view(pid, &view)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn observe_incarnation(
+    pid: i32,
+    view: &ProcfsView,
+) -> Result<(u64, bool, Option<u64>), CandidateError> {
+    let pidfd = open_pidfd(pid).map_err(|_| unavailable())?;
+    verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
+    let pidfs_ino = pidfs_inode(pidfd.as_raw_fd())?;
+    let first = record_in_view(pid, view)?;
+    let second = record_in_view(pid, view)?;
+    if first != second {
+        return Err(unavailable());
+    }
+    verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
+    Ok((first.start_micros, first.zombie, pidfs_ino))
+}
+
+#[cfg(target_os = "linux")]
+fn observe_in_view(pid: i32, view: &ProcfsView) -> Result<ProcessIdentity, CandidateError> {
+    let pidfd = open_pidfd(pid).map_err(|_| unavailable())?;
+    verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
+    let pidfs_ino = pidfs_inode(pidfd.as_raw_fd())?;
+    let first = record_in_view(pid, view)?;
     if first.zombie {
         return Err(unavailable());
     }
     let executable = fs::read_link(format!("/proc/{pid}/exe")).map_err(io)?;
     if !executable.is_absolute()
         || executable.as_os_str().as_bytes().ends_with(b" (deleted)")
-        || first != record(pid)?
+        || first != record_in_view(pid, view)?
     {
         return Err(unavailable());
     }
+    verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
     Ok(ProcessIdentity {
         pid,
         start_micros: first.start_micros,
         uid: first.uid,
         executable,
         linux_boot_id: Some(first.boot_id),
+        linux_pid_ns_ino: Some(first.pid_ns_ino),
+        linux_pidfs_ino: pidfs_ino,
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn observe(pid: i32) -> Result<ProcessIdentity, CandidateError> {
+    let view = current_procfs_view()?;
+    observe_in_view(pid, &view)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), CandidateError> {
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let view = current_procfs_view()?;
+    let view_for_observe = view.clone();
+    terminate_with(
+        recorded,
+        binary,
+        uid,
+        || Ok(view),
+        |pid| {
+            let descriptor = open_pidfd(pid).map_err(|err| {
+                format_pidfd_error("Cannot pin the provider signal target", "pidfd_open", &err)
+            })?;
+            verify_pidfd_target(descriptor.as_raw_fd(), pid)?;
+            let pidfs_ino = pidfs_inode(descriptor.as_raw_fd())?;
+            Ok((descriptor, pidfs_ino))
+        },
+        |descriptor, pid| {
+            verify_pidfd_target(descriptor.as_raw_fd(), pid)?;
+            observe_in_view(pid, &view_for_observe)
+        },
+        |descriptor| {
+            // SAFETY: descriptor is a valid OwnedFd pinning the verified process; siginfo is null and flags is 0.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    descriptor.as_raw_fd(),
+                    libc::SIGTERM,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0_u32,
+                )
+            } != 0
+            {
+                let err = std::io::Error::last_os_error();
+                return Err(format_pidfd_error(
+                    "Could not signal the pinned provider",
+                    "pidfd_send_signal",
+                    &err,
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
 pub fn executable_running(binary: &Path) -> Result<bool, CandidateError> {
+    let uncertain = |pid: i32| {
+        CandidateError::new(
+            "stop_uncertain",
+            format!("Cannot establish provider process absence for Linux PID {pid}."),
+        )
+    };
+    let view = current_procfs_view()?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let expected = binary.canonicalize().map_err(io)?;
@@ -125,51 +642,74 @@ pub fn executable_running(binary: &Path) -> Result<bool, CandidateError> {
         if pid <= 1 || pid == std::process::id() as i32 {
             continue;
         }
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(io(error)),
-        };
-        if metadata.uid() != uid {
-            continue;
-        }
-        let first = match record(pid) {
+        // Do NOT filter by `/proc/<pid>` directory ownership: Linux exposes a
+        // nondumpable same-user process's directory as root-owned while its
+        // effective UID remains the invoking user in `/proc/<pid>/status`.
+        let first = match record_in_view(pid, &view) {
             Ok(first) => first,
             Err(_) if !super::alive(pid)? => continue,
-            Err(error) => return Err(error),
+            Err(_) => return Err(uncertain(pid)),
         };
-        if first.zombie {
+        if first.zombie || !first.uids.contains(&uid) {
             continue;
         }
-        let observed = match observe(pid) {
-            Ok(observed) => observed,
+        let exe = match fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(path) => Some(path),
             Err(_) if !super::alive(pid)? => continue,
-            Err(error) => return Err(error),
+            Err(_) => {
+                if record_in_view(pid, &view).is_ok_and(|record| record.zombie) {
+                    continue;
+                }
+                None
+            }
         };
-        if observed.executable != expected {
-            continue;
+        match classify_census_entry(
+            first.uids,
+            first.zombie,
+            &first.comm,
+            exe.as_deref(),
+            uid,
+            binary,
+            &expected,
+        ) {
+            CensusOutcome::Running => {
+                let observed = match observe_in_view(pid, &view) {
+                    Ok(observed) => observed,
+                    Err(_) if !super::alive(pid)? => continue,
+                    Err(_) => return Err(uncertain(pid)),
+                };
+                verify(&observed, &observe_in_view(pid, &view)?, &expected, uid)?;
+                if first != record_in_view(pid, &view)? {
+                    return Err(uncertain(pid));
+                }
+                return Ok(true);
+            }
+            CensusOutcome::Other => match record_in_view(pid, &view) {
+                Ok(second) if second == first => continue,
+                Ok(_) => return Err(uncertain(pid)),
+                Err(_) if !super::alive(pid)? => continue,
+                Err(_) => return Err(uncertain(pid)),
+            },
+            CensusOutcome::Uncertain => {
+                if !super::alive(pid)? {
+                    continue;
+                }
+                return Err(uncertain(pid));
+            }
         }
-        verify(&observed, &observe(pid)?, &expected, uid)?;
-        if first != record(pid)? {
-            return Err(unavailable());
-        }
-        return Ok(true);
     }
     Ok(false)
 }
 
 /// Linux reports RSS, not Mach physical footprint. The legacy footprint field
 /// aliases RSS here and must not be compared as the same metric across hosts.
+#[cfg(target_os = "linux")]
 pub fn memory_usage(pid: i32) -> Result<MemoryUsage, CandidateError> {
-    let first = record(pid)?;
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).map_err(io)?;
-    let kib = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(unavailable)?;
-    if first != record(pid)? {
+    let view = current_procfs_view()?;
+    let first = record_in_view(pid, &view)?;
+    let status = fs::read(format!("/proc/{pid}/status")).map_err(io)?;
+    let kib = parse_status_vm_rss_kib(&status)?;
+    if first != record_in_view(pid, &view)? {
         return Err(unavailable());
     }
     let bytes = kib.checked_mul(1024).ok_or_else(unavailable)?;
@@ -182,19 +722,339 @@ pub fn memory_usage(pid: i32) -> Result<MemoryUsage, CandidateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn sample_linux_identity(pidfs_ino: Option<u64>) -> ProcessIdentity {
+        ProcessIdentity {
+            pid: 4242,
+            start_micros: 123_456,
+            uid: 1000,
+            executable: PathBuf::from("/usr/bin/smolvm"),
+            linux_boot_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            linux_pid_ns_ino: Some(4_026_531_836),
+            linux_pidfs_ino: pidfs_ino,
+        }
+    }
 
     #[test]
-    fn stat_comm_may_contain_spaces_and_closing_parentheses() {
+    fn stat_comm_may_contain_spaces_parentheses_and_non_utf8_bytes() {
         let mut fields = vec!["S", "123"];
         fields.extend(std::iter::repeat_n("0", 17));
         fields.push("456");
-        assert_eq!(
-            stat_fields(&format!("99 (a ) tricky name) {}", fields.join(" "))).unwrap(),
-            (123, 456, false)
+        let mut raw = b"99 (a ) \xff tricky name) ".to_vec();
+        raw.extend_from_slice(fields.join(" ").as_bytes());
+        let (comm, parent, start, zombie) = stat_fields(&raw).unwrap();
+        assert_eq!(comm, b"a ) \xff tricky name");
+        assert_eq!((parent, start, zombie), (123, 456, false));
+
+        // Reject unknown state tokens and malformed stat records.
+        let mut bad_state = b"99 (ok) ? 123 ".to_vec();
+        bad_state.extend_from_slice(
+            std::iter::repeat_n("0", 17)
+                .chain(std::iter::once("456"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_bytes(),
         );
-        assert!(stat_fields("bad stat").is_err());
+        assert!(stat_fields(&bad_state).is_err());
+        assert!(stat_fields(b"bad stat").is_err());
     }
 
+    #[test]
+    fn status_parsers_tolerate_non_utf8_name_and_reject_duplicates() {
+        let status = b"Name:\tbad\xffname\nPid:\t42\nNSpid:\t42\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t 2048 kB\n";
+        assert_eq!(parse_status_uids(status).unwrap(), [1000, 1000, 1000, 1000]);
+        assert_eq!(parse_status_vm_rss_kib(status).unwrap(), 2048);
+        assert_eq!(parse_status_pid_and_nspid(status).unwrap(), (42, vec![42]));
+
+        assert!(parse_status_uids(b"Uid:\t1000\t1000\t1000\t1000\nUid:\t0\t0\t0\t0\n").is_err());
+        assert!(parse_status_vm_rss_kib(b"VmRSS:\t 100 kB\nVmRSS:\t 200 kB\n").is_err());
+        assert!(parse_status_vm_rss_kib(b"VmRSS:\t 100 MB\n").is_err());
+    }
+
+    #[test]
+    fn procfs_view_validation_rejects_mismatched_pid_namespace_and_non_procfs() {
+        let valid_status = b"Name:\tbad\xffname\nPid:\t42\nNSpid:\t42\n";
+        let boot = b"11111111-2222-3333-4444-555555555555\n";
+        let view = verify_procfs_view_parts(
+            PROC_SUPER_MAGIC,
+            42,
+            b"42",
+            valid_status,
+            b"pid:[4026531836]",
+            4_026_531_836,
+            boot,
+        )
+        .unwrap();
+        assert_eq!(view.pid_ns_ino, 4_026_531_836);
+
+        // Non-procfs filesystem magic is rejected.
+        assert!(
+            verify_procfs_view_parts(
+                0x0102_1994,
+                42,
+                b"42",
+                valid_status,
+                b"pid:[4026531836]",
+                4_026_531_836,
+                boot,
+            )
+            .is_err()
+        );
+        // `/proc/self` showing a parent namespace's PID numbering is rejected.
+        assert!(
+            verify_procfs_view_parts(
+                PROC_SUPER_MAGIC,
+                42,
+                b"9999",
+                valid_status,
+                b"pid:[4026531836]",
+                4_026_531_836,
+                boot,
+            )
+            .is_err()
+        );
+        // Nested namespace where PID numbers coincidentally match still shows 2 NSpid entries.
+        let nested_status = b"Name:\ttest\nPid:\t42\nNSpid:\t42\t42\n";
+        assert!(
+            verify_procfs_view_parts(
+                PROC_SUPER_MAGIC,
+                42,
+                b"42",
+                nested_status,
+                b"pid:[4026531836]",
+                4_026_531_836,
+                boot,
+            )
+            .is_err()
+        );
+        // Mismatched `ns/pid` symlink vs stat inode is rejected.
+        assert!(
+            verify_procfs_view_parts(
+                PROC_SUPER_MAGIC,
+                42,
+                b"42",
+                valid_status,
+                b"pid:[4026531836]",
+                4_026_531_837,
+                boot,
+            )
+            .is_err()
+        );
+        // fdinfo check enforces matching Pid and single-namespace NSpid.
+        assert!(verify_fdinfo_pid(b"Pid:\t42\nNSpid:\t42\n", 42).is_ok());
+        assert!(verify_fdinfo_pid(b"Pid:\t99\nNSpid:\t99\n", 42).is_err());
+        assert!(verify_fdinfo_pid(b"Pid:\t42\nNSpid:\t42\t42\n", 42).is_err());
+    }
+
+    #[test]
+    fn census_preserves_uncertainty_for_nondumpable_same_user_task() {
+        let binary = Path::new("/opt/hack/bin/smolvm-provider-bin");
+        let expected = Path::new("/opt/hack/bin/smolvm-provider-bin");
+        // Nondumpable same-user process: `/proc/<pid>/exe` is unreadable (None),
+        // credentials come from `/proc/<pid>/status` (`Uid:`), and `comm` is
+        // truncated to 15 bytes (`smolvm-provider`).
+        assert_eq!(
+            classify_census_entry(
+                [1000, 1000, 1000, 1000],
+                false,
+                b"smolvm-provider",
+                None,
+                1000,
+                binary,
+                expected,
+            ),
+            CensusOutcome::Uncertain
+        );
+        // Unrelated nondumpable same-user daemon (e.g., ssh-agent) does not block cleanup.
+        assert_eq!(
+            classify_census_entry(
+                [1000, 1000, 1000, 1000],
+                false,
+                b"ssh-agent",
+                None,
+                1000,
+                binary,
+                expected,
+            ),
+            CensusOutcome::Other
+        );
+        // Different user's task is ruled out even with matching comm.
+        assert_eq!(
+            classify_census_entry(
+                [0, 0, 0, 0],
+                false,
+                b"smolvm-provider",
+                None,
+                1000,
+                binary,
+                expected,
+            ),
+            CensusOutcome::Other
+        );
+        // Deleted same-user executable preserves uncertainty.
+        assert_eq!(
+            classify_census_entry(
+                [1000, 1000, 1000, 1000],
+                false,
+                b"other",
+                Some(Path::new("/opt/hack/bin/smolvm-provider-bin (deleted)")),
+                1000,
+                binary,
+                expected,
+            ),
+            CensusOutcome::Uncertain
+        );
+        // Exact executable match reports running.
+        assert_eq!(
+            classify_census_entry(
+                [1000, 1000, 1000, 1000],
+                false,
+                b"other",
+                Some(expected),
+                1000,
+                binary,
+                expected,
+            ),
+            CensusOutcome::Running
+        );
+    }
+
+    #[test]
+    fn terminate_rejects_same_tick_pid_reuse_missing_pidfs_and_mismatched_views() {
+        let recorded = sample_linux_identity(Some(7001));
+        let view = ProcfsView {
+            boot_id: recorded.linux_boot_id.clone().unwrap(),
+            pid_ns_ino: recorded.linux_pid_ns_ino.unwrap(),
+        };
+        let binary = &recorded.executable;
+
+        // Same boot, PID, start tick, UID, PID namespace, and executable — differing ONLY
+        // by pidfs incarnation inode (same-tick PID reuse) MUST refuse without signaling.
+        let replacement = sample_linux_identity(Some(7002));
+        assert!(verify(&recorded, &replacement, binary, 1000).is_err());
+        let mut signaled = false;
+        let err = terminate_with(
+            &recorded,
+            binary,
+            1000,
+            || Ok(view.clone()),
+            |_| Ok(((), Some(7002))),
+            |_, _| Ok(replacement.clone()),
+            |_| {
+                signaled = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "process_identity_mismatch");
+        assert!(!signaled);
+
+        // Receipt missing `linux_pidfs_ino` refuses to signal.
+        let legacy_no_pidfs = sample_linux_identity(None);
+        let err = terminate_with(
+            &legacy_no_pidfs,
+            binary,
+            1000,
+            || Ok(view.clone()),
+            |_| Ok(((), Some(7001))),
+            |_, _| Ok(recorded.clone()),
+            |_| {
+                signaled = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stop_uncertain");
+        assert!(!signaled);
+
+        // Kernel without pidfs (`None` from fstatfs) refuses to signal.
+        let err = terminate_with(
+            &recorded,
+            binary,
+            1000,
+            || Ok(view.clone()),
+            |_| Ok(((), None)),
+            |_, _| Ok(recorded.clone()),
+            |_| {
+                signaled = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stop_uncertain");
+        assert!(!signaled);
+
+        // Mismatched procfs/syscall PID view refuses to signal.
+        let err = terminate_with(
+            &recorded,
+            binary,
+            1000,
+            || Err(unavailable()),
+            |_| panic!("pin must not run when procfs view disagrees"),
+            |_: &(), _| panic!("observe must not run when procfs view disagrees"),
+            |_| {
+                signaled = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stop_uncertain");
+        assert!(!signaled);
+
+        // Cross-namespace receipt refuses to signal.
+        let mut other_ns = recorded.clone();
+        other_ns.linux_pid_ns_ino = Some(view.pid_ns_ino + 1);
+        let err = terminate_with(
+            &other_ns,
+            binary,
+            1000,
+            || Ok(view.clone()),
+            |_| panic!("pin must not run for cross-namespace receipt"),
+            |_: &(), _| panic!("observe must not run for cross-namespace receipt"),
+            |_| {
+                signaled = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stop_uncertain");
+        assert!(!signaled);
+
+        // Exact matching identity signals the pinned target.
+        terminate_with(
+            &recorded,
+            binary,
+            1000,
+            || Ok(view.clone()),
+            |_| Ok(((), Some(7001))),
+            |_, _| Ok(recorded.clone()),
+            |_| {
+                signaled = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(signaled);
+
+        // pidfd errno diagnostics preserve exact OS errno (e.g., ESRCH vs ENOSYS).
+        let esrch = format_pidfd_error(
+            "Cannot pin the provider signal target",
+            "pidfd_open",
+            &std::io::Error::from_raw_os_error(libc::ESRCH),
+        );
+        assert_eq!(esrch.code, "stop_uncertain");
+        assert!(esrch.message.contains(&format!("errno {}", libc::ESRCH)));
+        let enosys = format_pidfd_error(
+            "Could not signal the pinned provider",
+            "pidfd_send_signal",
+            &std::io::Error::from_raw_os_error(libc::ENOSYS),
+        );
+        assert_eq!(enosys.code, "stop_uncertain");
+        assert!(enosys.message.contains(&format!("errno {}", libc::ENOSYS)));
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn observes_current_process_and_refuses_changed_birth() {
         let observed = observe(std::process::id() as i32).unwrap();
@@ -203,6 +1063,7 @@ mod tests {
             std::env::current_exe().unwrap().canonicalize().unwrap()
         );
         assert!(observed.start_micros > 0);
+        assert!(observed.linux_pid_ns_ino.is_some_and(|ino| ino > 0));
         let mut changed = observed.clone();
         changed.start_micros += 1;
         assert!(verify(&changed, &observed, &observed.executable, observed.uid).is_err());
@@ -210,17 +1071,30 @@ mod tests {
         assert!(observe(1).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn boot_binding_survives_serialization_and_legacy_records_stay_uncertain() {
+    fn boot_and_namespace_binding_survives_serialization_and_legacy_records_stay_uncertain() {
         let observed = observe(std::process::id() as i32).unwrap();
         let encoded = serde_json::to_vec(&observed).unwrap();
         let retained: ProcessIdentity = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(observed, retained);
         assert!(!super::super::incarnation_gone(&retained).unwrap());
+
         let mut legacy = retained.clone();
         legacy.linux_boot_id = None;
         assert!(super::super::incarnation_gone(&legacy).is_err());
         assert!(verify(&legacy, &observed, &observed.executable, observed.uid).is_err());
+
+        let mut missing_ns = retained.clone();
+        missing_ns.linux_pid_ns_ino = None;
+        assert!(super::super::incarnation_gone(&missing_ns).is_err());
+        assert!(verify(&missing_ns, &observed, &observed.executable, observed.uid).is_err());
+
+        let mut foreign_ns = retained.clone();
+        foreign_ns.linux_pid_ns_ino = Some(retained.linux_pid_ns_ino.unwrap() + 1);
+        assert!(super::super::incarnation_gone(&foreign_ns).is_err());
+        assert!(verify(&foreign_ns, &observed, &observed.executable, observed.uid).is_err());
+
         let mut previous_boot = retained;
         previous_boot.linux_boot_id = Some("00000000-0000-0000-0000-000000000000".into());
         assert!(super::super::incarnation_gone(&previous_boot).unwrap());
@@ -228,5 +1102,90 @@ mod tests {
             previous_boot.linux_boot_id = Some(invalid.into());
             assert!(super::super::incarnation_gone(&previous_boot).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "subprocess fixture invoked by executable_running_does_not_report_false_absence_for_nondumpable_owned_child"]
+    fn nondumpable_child_fixture() {
+        use std::io::{Read, Write};
+        // SAFETY: PR_SET_DUMPABLE with arg2=0 marks the current process nondumpable.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(b"ready\n").unwrap();
+        stdout.flush().unwrap();
+        let mut buf = [0u8; 1];
+        let _ = std::io::stdin().read(&mut buf);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_running_does_not_report_false_absence_for_nondumpable_owned_child() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let scratch = crate::private_test_root(&std::env::temp_dir(), "hack-linux-nd");
+        struct Cleanup {
+            dir: PathBuf,
+            child: Option<std::process::Child>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+        // Keep the basename <= 15 bytes so Linux `comm` matches the exact name
+        // and cannot collide with any parallel nextest process.
+        let copy = scratch.join(format!("hnd{:x}", std::process::id()));
+        fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut child = Command::new(&copy)
+            .args([
+                "--ignored",
+                "--exact",
+                "provider::identity::linux::tests::nondumpable_child_fixture",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        let mut guard = Cleanup {
+            dir: scratch,
+            child: Some(child),
+        };
+
+        let outcome = executable_running(&copy);
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if is_root {
+            assert!(
+                matches!(outcome, Ok(true)),
+                "root can inspect the nondumpable child exe and must see it running: {outcome:?}"
+            );
+        } else {
+            assert!(
+                outcome.is_err(),
+                "non-root must preserve uncertainty for a live nondumpable same-user child, never Ok(false): {outcome:?}"
+            );
+        }
+
+        if let Some(mut child) = guard.child.take() {
+            drop(child.stdin.take());
+            let _ = child.wait();
+        }
+        assert!(!executable_running(&copy).unwrap());
     }
 }

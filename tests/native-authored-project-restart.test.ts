@@ -17,7 +17,7 @@ import { hasLogRestart } from "../src/backends/native-log-restart.ts";
 type Stop = Parameters<typeof stopNativeAuthoredProject>[0];
 type Startup = Parameters<typeof serveNativeAuthoredProject>[0];
 const PRIVATE = "synthetic-private-restart-detail";
-const macTest =
+const nativeHostTest =
   process.platform === "darwin" || process.platform === "linux"
     ? test
     : test.skip;
@@ -62,39 +62,42 @@ function recorder() {
   };
 }
 
-macTest("restart admission refusal leaves the native home empty", async () => {
-  const home = await realpath(
-    await mkdtemp(join(tmpdir(), "restart-refusal-"))
-  );
-  try {
-    let starts = 0;
-    const input = selection();
-    await expect(
-      restartNativeAuthoredProject({
-        ...input,
-        runtime: { ...input.runtime, home },
-        scope: {
-          ...input.scope,
-          projectRoot: home,
-          projectDir: join(home, ".hack"),
-          nativeHome: home,
-        },
-        dependencies: {
-          serve: async () => {
-            starts++;
-            return 0;
+nativeHostTest(
+  "restart admission refusal leaves the native home empty",
+  async () => {
+    const home = await realpath(
+      await mkdtemp(join(tmpdir(), "restart-refusal-"))
+    );
+    try {
+      let starts = 0;
+      const input = selection();
+      await expect(
+        restartNativeAuthoredProject({
+          ...input,
+          runtime: { ...input.runtime, home },
+          scope: {
+            ...input.scope,
+            projectRoot: home,
+            projectDir: join(home, ".hack"),
+            nativeHome: home,
           },
-        },
-      })
-    ).rejects.toMatchObject({ phase: "stop" });
-    expect(starts).toBe(0);
-    expect(await readdir(home)).toEqual([]);
-  } finally {
-    await rm(home, { recursive: true, force: true });
+          dependencies: {
+            serve: async () => {
+              starts++;
+              return 0;
+            },
+          },
+        })
+      ).rejects.toMatchObject({ phase: "stop" });
+      expect(starts).toBe(0);
+      expect(await readdir(home)).toEqual([]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   }
-});
+);
 
-macTest.each(["ready", "stop-failed", "start-failed"] as const)(
+nativeHostTest.each(["ready", "stop-failed", "start-failed"] as const)(
   "restart notice starts at stop admission and retires on %s",
   async (outcome) => {
     const home = await realpath(
@@ -141,7 +144,7 @@ macTest.each(["ready", "stop-failed", "start-failed"] as const)(
   }
 );
 
-macTest(
+nativeHostTest(
   "proven stop precedes a fresh foreground start with the captured selection",
   async () => {
     const seams = recorder();
@@ -181,7 +184,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "the start half receives the HTTPS selection of a routed project",
   async () => {
     // HACK-2908: without it the replacement run omits its route publication and
@@ -223,28 +226,31 @@ macTest(
   }
 );
 
-macTest("the fresh start waits for the stop owner to settle", async () => {
-  const seams = recorder();
-  const settled = Promise.withResolvers<void>();
-  const pending = restartNativeAuthoredProject(
-    selection({
-      dependencies: {
-        stop: () => {
-          seams.events.push("stop");
-          return settled.promise;
+nativeHostTest(
+  "the fresh start waits for the stop owner to settle",
+  async () => {
+    const seams = recorder();
+    const settled = Promise.withResolvers<void>();
+    const pending = restartNativeAuthoredProject(
+      selection({
+        dependencies: {
+          stop: () => {
+            seams.events.push("stop");
+            return settled.promise;
+          },
+          serve: seams.serve,
         },
-        serve: seams.serve,
-      },
-    })
-  );
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(seams.events).toEqual(["stop"]);
-  settled.resolve();
-  expect(await pending).toBe(19);
-  expect(seams.events).toEqual(["stop", "serve"]);
-});
+      })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(seams.events).toEqual(["stop"]);
+    settled.resolve();
+    expect(await pending).toBe(19);
+    expect(seams.events).toEqual(["stop", "serve"]);
+  }
+);
 
-macTest(
+nativeHostTest(
   "an unproven stop retains the generation and never starts",
   async () => {
     const seams = recorder();
@@ -272,7 +278,7 @@ macTest(
   }
 );
 
-macTest.each(["signal", "forceSignal"] as const)(
+nativeHostTest.each(["signal", "forceSignal"] as const)(
   "%s cancellation between the proven stop and the fresh start starts nothing",
   async (kind) => {
     const seams = recorder();
@@ -305,7 +311,7 @@ macTest.each(["signal", "forceSignal"] as const)(
   }
 );
 
-macTest(
+nativeHostTest(
   "a startup refusal after the proven stop keeps only the closed startup diagnostic",
   async () => {
     const seams = recorder();
@@ -340,7 +346,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "a canceled startup after the proven stop reports the owner's cancellation",
   async () => {
     const seams = recorder();
@@ -365,34 +371,37 @@ macTest(
   }
 );
 
-macTest("an invalid selection refuses before the stop owner", async () => {
-  const aborted = new AbortController();
-  aborted.abort();
-  for (const extra of [
-    { run: "not-a-run" },
-    { run: "A".repeat(32) },
-    { startupTimeoutMs: 0 },
-    { startupTimeoutMs: 300_001 },
-    { startupTimeoutMs: Number.NaN },
-    { startupTimeoutMs: 1.5 },
-    { runtime: { binary: "relative", home: "/absolute/home" } },
-    { runtime: { binary: "/absolute/native", home: "/absolute/other" } },
-    { signal: aborted.signal },
-    { forceSignal: aborted.signal },
-  ] satisfies readonly Partial<NativeAuthoredProjectRestartOptions>[]) {
-    const seams = recorder();
-    const error = await restartNativeAuthoredProject(
-      selection({ ...extra, dependencies: seams })
-    ).catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(NativeAuthoredProjectRestartError);
-    expect(error).toHaveProperty("phase", "stop");
-    expect(error).toHaveProperty(
-      "canceled",
-      "signal" in extra && extra.signal === aborted.signal
-    );
-    expect(seams.events).toEqual([]);
+nativeHostTest(
+  "an invalid selection refuses before the stop owner",
+  async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    for (const extra of [
+      { run: "not-a-run" },
+      { run: "A".repeat(32) },
+      { startupTimeoutMs: 0 },
+      { startupTimeoutMs: 300_001 },
+      { startupTimeoutMs: Number.NaN },
+      { startupTimeoutMs: 1.5 },
+      { runtime: { binary: "relative", home: "/absolute/home" } },
+      { runtime: { binary: "/absolute/native", home: "/absolute/other" } },
+      { signal: aborted.signal },
+      { forceSignal: aborted.signal },
+    ] satisfies readonly Partial<NativeAuthoredProjectRestartOptions>[]) {
+      const seams = recorder();
+      const error = await restartNativeAuthoredProject(
+        selection({ ...extra, dependencies: seams })
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(NativeAuthoredProjectRestartError);
+      expect(error).toHaveProperty("phase", "stop");
+      expect(error).toHaveProperty(
+        "canceled",
+        "signal" in extra && extra.signal === aborted.signal
+      );
+      expect(seams.events).toEqual([]);
+    }
   }
-});
+);
 
 test("restart diagnostics stay fixed across phases", () => {
   const startup = new NativeAuthoredProjectStartError({
@@ -433,7 +442,7 @@ if (process.platform !== "darwin" && process.platform !== "linux") {
   });
 }
 
-macTest(
+nativeHostTest(
   "HACK-2854: the stop half keeps the host budget while the fresh start takes the project deadline",
   async () => {
     const seams = recorder();

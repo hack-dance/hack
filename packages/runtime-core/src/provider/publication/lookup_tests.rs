@@ -29,7 +29,7 @@ impl Fixture {
             "checkout": candidate.checkout,
             "token": owner_token,
             "machine": format!("hack-{}", &owner_token[..12]),
-            "short_home": format!("/private/tmp/hkl-{}", &owner_token[..12]),
+            "short_home": format!("{}/hkl-{}", state::SHORT_HOME_PARENT, &owner_token[..12]),
             "created": false,
             "phase": "stopped",
             "process": null,
@@ -64,6 +64,8 @@ impl Fixture {
             token: "d".repeat(32),
             process: identity::ProcessIdentity {
                 linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: 4242,
                 start_micros: 1,
                 // SAFETY: geteuid has no preconditions.
@@ -362,7 +364,7 @@ fn live_owner_alias_removed_during_observation_refuses_with_missing_home() {
             .read_exact(&mut bytes)
             .unwrap();
         let unique: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let candidate_path = PathBuf::from(format!("/private/tmp/hkl-{unique}"));
+        let candidate_path = Path::new(state::SHORT_HOME_PARENT).join(format!("hkl-{unique}"));
         match symlink(&home_dir, &candidate_path) {
             Ok(()) => {
                 let meta = fs::symlink_metadata(&candidate_path).unwrap();
@@ -429,6 +431,8 @@ fn live_owner_alias_removed_during_observation_refuses_with_missing_home() {
         token: "d".repeat(32),
         process: identity::ProcessIdentity {
             linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 4242,
             start_micros: 1,
             // SAFETY: geteuid has no preconditions.

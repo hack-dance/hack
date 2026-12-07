@@ -2512,6 +2512,8 @@ mod release_tests {
             token: "c".repeat(32),
             process: identity::ProcessIdentity {
                 linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: 4242,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },
@@ -3346,7 +3348,8 @@ mod cache_tests {
                 .read_exact(&mut owner_bytes)
                 .unwrap();
             let owner_token = format!("{:x}", crate::Hex(owner_bytes));
-            let short_home = PathBuf::from(format!("/private/tmp/hkl-{}", &owner_token[..12]));
+            let short_home =
+                Path::new(state::SHORT_HOME_PARENT).join(format!("hkl-{}", &owner_token[..12]));
             let smolvm_dir = candidate.state_root.join("run/smolvm");
             let home_dir = smolvm_dir.join("home");
             state::private_directory(&smolvm_dir).unwrap();

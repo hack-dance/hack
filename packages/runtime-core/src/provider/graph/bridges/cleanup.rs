@@ -2484,6 +2484,8 @@ mod tests {
             control_root: "/private/owned".into(),
             process: crate::provider::identity::ProcessIdentity {
                 linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: 2_000_000,
                 start_micros: 1,
                 uid: 501,

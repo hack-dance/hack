@@ -462,6 +462,8 @@ mod tests {
                 boot: "boot-1".into(),
                 process: ProcessIdentity {
                     linux_boot_id: None,
+                    linux_pid_ns_ino: None,
+                    linux_pidfs_ino: None,
                     pid: 42,
                     start_micros: 1,
                     uid: unsafe { libc::geteuid() },
@@ -601,6 +603,8 @@ mod tests {
                 Some(crate::provider::identity::disk(&data.join("storage.raw")).unwrap());
             owner.process = Some(ProcessIdentity {
                 linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: i32::MAX,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },

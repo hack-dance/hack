@@ -240,6 +240,8 @@ mod tests {
         .unwrap();
         let process = ProcessIdentity {
             linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 42,
             start_micros: 123,
             uid: 1000,

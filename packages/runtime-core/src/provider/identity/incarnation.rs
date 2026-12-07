@@ -65,7 +65,7 @@ fn zombie(pid: i32) -> bool {
     count as usize == std::mem::size_of::<libc::proc_bsdinfo>()
         && unsafe { info.assume_init() }.pbi_status == libc::SZOMB
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn zombie(pid: i32) -> bool {
     super::linux::record(pid).is_ok_and(|record| record.zombie)
 }
@@ -122,20 +122,21 @@ fn gone_with(
 pub(crate) fn incarnation_gone(recorded: &ProcessIdentity) -> Result<bool, CandidateError> {
     linux_gone_with(
         recorded,
+        super::linux::current_procfs_view,
         || alive(recorded.pid),
-        || super::linux::record(recorded.pid).map(|record| (record.boot_id, record.start_micros)),
+        |view| super::linux::observe_incarnation(recorded.pid, view),
+        false,
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn linux_gone_with(
     recorded: &ProcessIdentity,
+    view: impl FnOnce() -> Result<super::linux::ProcfsView, CandidateError>,
     mut alive: impl FnMut() -> Result<bool, CandidateError>,
-    observe: impl FnOnce() -> Result<(String, u64), CandidateError>,
+    observe: impl FnOnce(&super::linux::ProcfsView) -> Result<(u64, bool, Option<u64>), CandidateError>,
+    allow_zombie: bool,
 ) -> Result<bool, CandidateError> {
-    if matches!(alive(), Ok(false)) {
-        return Ok(true);
-    }
     let boot = recorded
         .linux_boot_id
         .as_deref()
@@ -146,42 +147,173 @@ fn linux_gone_with(
                 "The retained Linux identity has no boot UUID; preserve unknown resources.",
             )
         })?;
-    let (observed_boot, start) = match observe() {
+    let recorded_ns = recorded
+        .linux_pid_ns_ino
+        .filter(|&ino| ino > 0)
+        .ok_or_else(|| {
+            CandidateError::new(
+                "process_identity_unavailable",
+                "The retained Linux identity has no PID namespace binding; preserve unknown resources.",
+            )
+        })?;
+    // Prove procfs and syscall PID views agree BEFORE checking `alive()` or
+    // zombies so a mismatched view or cross-namespace ESRCH never grants absence.
+    let current = view()?;
+    if boot != current.boot_id {
+        return Ok(true);
+    }
+    if recorded_ns != current.pid_ns_ino {
+        return Err(CandidateError::new(
+            "process_identity_unavailable",
+            "The retained Linux identity belongs to a different PID namespace; preserve unknown resources.",
+        ));
+    }
+    if matches!(alive(), Ok(false)) {
+        return Ok(true);
+    }
+    let (start, is_zombie, observed_pidfs_ino) = match observe(&current) {
         Ok(observed) => observed,
         Err(_) if matches!(alive(), Ok(false)) => return Ok(true),
         Err(error) => return Err(error),
     };
-    Ok(boot != observed_boot || recorded.start_micros != start)
+    if allow_zombie && is_zombie {
+        return Ok(true);
+    }
+    if recorded.start_micros != start {
+        return Ok(true);
+    }
+    if let (Some(recorded_pidfs), Some(observed_pidfs)) =
+        (recorded.linux_pidfs_ino, observed_pidfs_ino)
+        && recorded_pidfs != observed_pidfs
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn provider_gone(recorded: &ProcessIdentity) -> Result<bool, CandidateError> {
-    if zombie(recorded.pid) {
-        return Ok(true);
-    }
-    incarnation_gone(recorded)
+    linux_gone_with(
+        recorded,
+        super::linux::current_procfs_view,
+        || alive(recorded.pid),
+        |view| super::linux::observe_incarnation(recorded.pid, view),
+        true,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn exited_and_reaped_during_observation_is_gone_but_unreadable_live_is_not() {
-        let recorded = super::super::observe(std::process::id() as i32).unwrap();
-        let mut existence = [Ok(true), Ok(false)].into_iter();
+    fn linux_absence_rejects_mismatched_views_and_cross_namespace_and_detects_same_tick_reuse() {
+        let view = super::super::linux::ProcfsView {
+            boot_id: "11111111-2222-3333-4444-555555555555".into(),
+            pid_ns_ino: 4_026_531_836,
+        };
+        let recorded = ProcessIdentity {
+            pid: 4242,
+            start_micros: 123_456,
+            uid: 1000,
+            executable: "/usr/bin/smolvm".into(),
+            linux_boot_id: Some(view.boot_id.clone()),
+            linux_pid_ns_ino: Some(view.pid_ns_ino),
+            linux_pidfs_ino: Some(7001),
+        };
         let unavailable =
-            || CandidateError::new("process_identity_unavailable", "proc entry vanished");
+            || CandidateError::new("process_identity_unavailable", "procfs view mismatch");
+
+        // Mismatched procfs/syscall PID view refuses even if local `kill(pid, 0)` reports ESRCH.
+        for allow_zombie in [false, true] {
+            assert!(
+                linux_gone_with(
+                    &recorded,
+                    || Err(unavailable()),
+                    || Ok(false),
+                    |_| Ok((recorded.start_micros, true, Some(7001))),
+                    allow_zombie,
+                )
+                .is_err()
+            );
+        }
+
+        // Cross-namespace receipt refuses even if local `kill(pid, 0)` reports ESRCH or zombie.
+        let mut cross_ns = recorded.clone();
+        cross_ns.linux_pid_ns_ino = Some(view.pid_ns_ino + 1);
+        for allow_zombie in [false, true] {
+            assert!(
+                linux_gone_with(
+                    &cross_ns,
+                    || Ok(view.clone()),
+                    || Ok(false),
+                    |_| Ok((recorded.start_micros, true, Some(7001))),
+                    allow_zombie,
+                )
+                .is_err()
+            );
+        }
+
+        // Missing namespace binding refuses even when local PID is absent.
+        let mut missing_ns = recorded.clone();
+        missing_ns.linux_pid_ns_ino = None;
+        assert!(
+            linux_gone_with(
+                &missing_ns,
+                || Ok(view.clone()),
+                || Ok(false),
+                |_| Ok((recorded.start_micros, false, Some(7001))),
+                false,
+            )
+            .is_err()
+        );
+
+        // Same boot, namespace, PID, and start tick with different pidfs inode proves reuse (gone).
         assert!(
             linux_gone_with(
                 &recorded,
-                || existence.next().unwrap(),
-                || Err(unavailable())
+                || Ok(view.clone()),
+                || Ok(true),
+                |_| Ok((recorded.start_micros, false, Some(7002))),
+                false,
             )
             .unwrap()
         );
-        assert!(linux_gone_with(&recorded, || Ok(true), || Err(unavailable())).is_err());
+
+        // Exact matching incarnation is NOT gone.
+        assert!(
+            !linux_gone_with(
+                &recorded,
+                || Ok(view.clone()),
+                || Ok(true),
+                |_| Ok((recorded.start_micros, false, Some(7001))),
+                false,
+            )
+            .unwrap()
+        );
+
+        // Injected observation failure: reaped during observation -> gone; live unreadable -> error.
+        let mut existence = [Ok(true), Ok(false)].into_iter();
+        assert!(
+            linux_gone_with(
+                &recorded,
+                || Ok(view.clone()),
+                || existence.next().unwrap(),
+                |_| Err(unavailable()),
+                false,
+            )
+            .unwrap()
+        );
+        assert!(
+            linux_gone_with(
+                &recorded,
+                || Ok(view.clone()),
+                || Ok(true),
+                |_| Err(unavailable()),
+                false,
+            )
+            .is_err()
+        );
     }
 
     /// HACK-2579 (macOS): a provider killed while its parent is still alive stays a
@@ -229,6 +361,8 @@ mod tests {
     fn replacement_birth_is_absent_but_unreadable_identity_is_not() {
         let recorded = ProcessIdentity {
             linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 123,
             start_micros: 10,
             uid: 1,

@@ -41,13 +41,22 @@ impl Fixture {
         let candidate = Candidate::discover(&base).unwrap();
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let pid = child.id() as i32;
+        #[cfg(target_os = "linux")]
+        let process = {
+            let mut observed = identity::observe(pid).unwrap();
+            observed.executable = PathBuf::new();
+            observed
+        };
         child.kill().unwrap();
         child.wait().unwrap();
         // Registry reconciliation requires observed PID absence, not a live
-        // native birth lookup. Synthetic immutable fields keep this portable;
-        // macOS publisher-stop and VM tests qualify native identity proofs.
+        // native birth lookup. On Linux, absence validation also requires the
+        // boot UUID and PID namespace binding captured before the child exited.
+        #[cfg(not(target_os = "linux"))]
         let process = identity::ProcessIdentity {
             linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid,
             start_micros: 1,
             // SAFETY: geteuid takes no arguments and has no preconditions.
@@ -161,6 +170,8 @@ fn retirement_reconciliation_refuses_live_process_changed_entry_and_malformed_pe
                 fixture.entry.process.start_micros = observed.start_micros;
                 fixture.entry.process.uid = observed.uid;
                 fixture.entry.process.linux_boot_id = observed.linux_boot_id;
+                fixture.entry.process.linux_pid_ns_ino = observed.linux_pid_ns_ino;
+                fixture.entry.process.linux_pidfs_ino = observed.linux_pidfs_ino;
             }
         }
         let entry = &fixture.entry;

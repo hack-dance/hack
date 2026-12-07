@@ -103,7 +103,7 @@ fn dead_provider(candidate: &Candidate, owner: &Owner, boot: u64) -> Result<(), 
         libc::geteuid()
     })?;
     if !owner.created
-        || process.linux_boot_id.is_some()
+        || process.has_linux_identity()
         || process.start_micros >= boot
         || identity::alive(process.pid)?
         || identity::executable_running(&binary(candidate))?

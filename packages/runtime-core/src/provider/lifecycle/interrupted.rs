@@ -955,6 +955,8 @@ mod tests {
         let mut owner = pool.owner("failed-boot-stopped", true, false);
         owner.process = Some(identity::ProcessIdentity {
             linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 99_999,
             start_micros: 1,
             uid: unsafe { libc::geteuid() },

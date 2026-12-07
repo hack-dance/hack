@@ -26,6 +26,8 @@ fn helper_failure_reports_fixed_stage_and_cause_without_guest_output() {
 fn process(pid: i32, executable: &str) -> identity::ProcessIdentity {
     identity::ProcessIdentity {
         linux_boot_id: None,
+        linux_pid_ns_ino: None,
+        linux_pidfs_ino: None,
         pid,
         start_micros: 10,
         uid: 501,

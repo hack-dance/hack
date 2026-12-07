@@ -407,17 +407,35 @@ provider socket isolation require implementation and VM tests.
 ### Linux native process identity boundary
 
 The Linux implementation in `provider/identity/linux.rs` binds a retained PID to
-its boot UUID and monotonic start ticks. `identity/incarnation.rs` distinguishes
-proven absence from unreadable or legacy identity; a failed procfs read is
-followed by a second existence check. `identity::terminate` opens a pidfd before
-revalidating ownership and signals only that pinned process. These implement the
-trustworthy native identity assumption in the lifecycle models above; they do
-not add finite-model coverage of Linux kernel behavior.
+its boot UUID, PID namespace inode (`/proc/self/ns/pid`), monotonic start ticks,
+and—on Linux 6.9+ kernels with `pidfs` (`PID_FS_MAGIC`)—the immutable `pidfs`
+inode from `fstat(pidfd)`. Before either signaling or deciding absence,
+`provider/identity/linux.rs` verifies that `/proc` is procfs (`PROC_SUPER_MAGIC`)
+and that its view agrees with the caller's syscall PID namespace (`/proc/self`,
+single-entry `NSpid`, and `ns/pid`). `identity::terminate` opens a pidfd,
+validates its `/proc/self/fdinfo/<fd>` `Pid`/`NSpid` and `pidfs` inode against
+the recorded receipt, revalidates ownership while the pidfd pins the task, and
+signals only that pinned process via `pidfd_send_signal`; if `pidfs` proof is
+unavailable or mismatched, signaling fails closed without sending a signal and
+preserves the underlying errno on syscall failure. `identity/incarnation.rs`
+validates the boot UUID, PID namespace binding, and procfs/syscall view before
+checking existence, detects same-tick PID reuse via `linux_pidfs_ino`, and
+distinguishes proven absence from unreadable or legacy identity (a failed procfs
+read is followed by a second existence check). The executable census derives task
+UID from `/proc/<pid>/status` `Uid:` with raw-byte parsing and preserves
+uncertainty when a potentially matching nondumpable same-user task cannot be
+inspected. These implement the trustworthy native identity assumption in the
+lifecycle models above; they do not add finite-model coverage of Linux kernel
+behavior.
 
-The implementation regressions cover boot-ID serialization, legacy and malformed
-records, changed births, the procfs exit race, a live publisher retirement
-refusal, and a stale-identity signal refusal with a surviving sentinel.
-Uncovered: arbitrary PID-namespace changes, subreaper
-adoption as original-parent authority, hostile procfs replacement and pidfd
+The implementation regressions cover boot-ID and namespace serialization, legacy
+and malformed records, changed births, same-tick PID reuse with distinct `pidfs`
+incarnation inodes, mismatched procfs/syscall PID views and cross-namespace
+receipts for both signaling and absence decisions, nondumpable same-user child
+census uncertainty, non-UTF-8 procfs `comm`/`Name` records, an injected
+observation failure simulating the procfs exit race, pidfd errno diagnostics, a
+live publisher retirement refusal, and a stale-identity signal refusal with a
+surviving sentinel. Uncovered: subreaper adoption as original-parent authority,
+hostile kernel or privileged procfs tampering beyond view checks, and pidfd
 availability under every seccomp policy. Foreground discovery and graph rebind
 remain macOS-gated; current-parent snapshots alone do not authorize opening them.

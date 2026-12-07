@@ -39,13 +39,13 @@ const {
   fixture,
   artifacts,
   failure,
-  macTest,
+  nativeHostTest,
   test,
   confirmTestGroupAbsent,
   slowCompilerOnce,
 } = createNativeAuthoredStartHarness();
 
-macTest(
+nativeHostTest(
   "a runtime that stops during serve keeps the wrapped stopped-runtime cause",
   async () => {
     const selected = await fixture({ stoppedDuringServe: true });
@@ -63,7 +63,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "a wrapped stopped-runtime refusal from a runtime request keeps its cause code",
   async () => {
     const selected = await fixture({ runtimeStatusWrappedStop: true });
@@ -89,7 +89,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "cancel during the first runtime status check refuses before any hook or startup intent",
   async () => {
     const selected = await fixture({ runtimeStatusHangs: true });
@@ -130,7 +130,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "native frontend holds admission through exact ready publication and Removed retirement",
   async () => {
     const selected = await fixture({ branch: "feature" });
@@ -167,7 +167,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "a selection without managed keys digests an empty set and a throwing observer never fails startup",
   async () => {
     const selected = await fixture({ noManaged: true });
@@ -194,7 +194,7 @@ macTest(
 );
 
 for (const option of ["failedStatus", "changeDuringStatus"] as const) {
-  macTest(
+  nativeHostTest(
     `native frontend ${option} refuses ready publication and authenticates cleanup`,
     async () => {
       const selected = await fixture({ [option]: true });
@@ -222,7 +222,7 @@ for (const option of ["failedStatus", "changeDuringStatus"] as const) {
 
 for (const option of ["failedStatus", "changeDuringStatus"] as const) {
   for (const cleanup of ["foreign-id", "foreign-owner"] as const) {
-    macTest(
+    nativeHostTest(
       `pre-publication ${option} cannot retire from ${cleanup} cleanup`,
       async () => {
         const selected = await fixture({ [option]: true, cleanup });
@@ -272,7 +272,7 @@ for (const option of ["failedStatus", "changeDuringStatus"] as const) {
   }
 }
 
-macTest(
+nativeHostTest(
   "untyped asynchronous ready observation refuses and consumes private rejection",
   async () => {
     const selected = await fixture();
@@ -297,7 +297,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "missing storage bundle refuses before hooks, native planning, reservation or private delivery",
   async () => {
     const selected = await fixture({
@@ -324,7 +324,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "failed down.before retains the supervised runtime and cannot replay before explicit hard cancellation",
   async () => {
     const selected = await fixture({ finiteHooks: true, failDownBefore: true });
@@ -376,7 +376,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "known failed down.after retires the hook owner and bindings while preserving failure and permits a fresh run",
   async () => {
     const selected = await fixture({ finiteHooks: true, failDownAfter: true });
@@ -424,7 +424,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "unknown down.after completion keeps frontend bindings and hook intent together without replay",
   async () => {
     const selected = await fixture({
@@ -467,7 +467,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "no-host Removed with unconfirmed original group retains all frontend bindings",
   async () => {
     const selected = await fixture({ liveStop: true });
@@ -527,7 +527,7 @@ for (const [httpsPort, branch, url] of [
   [undefined, "main", "https://main.fixture.hack.local"],
   [8443, null, "https://fixture.hack.local:8443"],
 ] as const) {
-  macTest(
+  nativeHostTest(
     `authored native source carries public runtime host metadata (port ${httpsPort ?? "none"}, branch ${branch ?? "none"})`,
     async () => {
       const selected = await fixture({ branch });
@@ -564,7 +564,7 @@ for (const [httpsPort, branch, url] of [
 // cancel's down.before acquisition kept the compiler's fixed 10 s default, so
 // a slow compiler failed the graceful stop, and the start then retained the
 // live owner and host processes until a hard cancellation that never came.
-macTest(
+nativeHostTest(
   "HACK-1458: Source5 cancellation after readiness settles when its down acquisition compiler is slow",
   async () => {
     const selected = await fixture({ finiteHooks: true, hostProcesses: true });
@@ -825,7 +825,7 @@ test("HACK-2947: the routed hook fixture compiles to the one served route, its h
   ]);
 });
 
-macTest(
+nativeHostTest(
   "HACK-2947: a hook project with the served route publishes it; the lease is taken before up.after and released after down.after",
   async () => {
     const selected = await fixture({ finiteHooks: true, route: true });
@@ -872,7 +872,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-2947: a failed up.before of a routed hook project publishes nothing: no owner starts and no lease is asked for",
   async () => {
     const selected = await fixture({
@@ -909,7 +909,7 @@ macTest(
 // them, with the run still up. It now ends as a crash would, like a live-stop
 // owner (HACK-2908), so the dead-owner recovery stops the run and releases the
 // lease. `tests/native-authored-project-recovery.test.ts` covers that recovery.
-macTest(
+nativeHostTest(
   "HACK-2947: a ready routed hook owner whose graph owner was killed exits as a crash would, keeping its hook journal, lease record and admission lock",
   async () => {
     const selected = await fixture({

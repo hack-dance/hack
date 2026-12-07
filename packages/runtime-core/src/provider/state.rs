@@ -924,7 +924,7 @@ impl Drop for LinuxTestAliasDir {
     }
 }
 
-const SHORT_HOME_PARENT: &str = if cfg!(target_os = "macos") {
+pub(crate) const SHORT_HOME_PARENT: &str = if cfg!(target_os = "macos") {
     "/private/tmp"
 } else {
     "/tmp"

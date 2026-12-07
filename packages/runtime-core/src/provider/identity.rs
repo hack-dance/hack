@@ -1,6 +1,6 @@
 //! Strict native process and disk identities; no PID-only or argv-substring adoption.
 mod incarnation;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod linux;
 use super::state::io;
 use crate::CandidateError;
@@ -21,12 +21,27 @@ use std::path::{Path, PathBuf};
 pub struct ProcessIdentity {
     pub pid: i32,
     /// macOS wall-clock birth, or Linux monotonic start ticks converted to microseconds.
-    /// Linux values are meaningful only together with `linux_boot_id`.
+    /// Linux values are meaningful only together with `linux_boot_id`, `linux_pid_ns_ino`,
+    /// and (for signaling) `linux_pidfs_ino`.
     pub start_micros: u64,
     pub uid: u32,
     pub executable: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_pid_ns_ino: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_pidfs_ino: Option<u64>,
+}
+
+impl ProcessIdentity {
+    /// Whether this record carries any Linux host-identity binding fields.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn has_linux_identity(&self) -> bool {
+        self.linux_boot_id.is_some()
+            || self.linux_pid_ns_ino.is_some()
+            || self.linux_pidfs_ino.is_some()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -81,6 +96,8 @@ pub fn observe(pid: i32) -> Result<ProcessIdentity, CandidateError> {
         })?;
     Ok(ProcessIdentity {
         linux_boot_id: None,
+        linux_pid_ns_ino: None,
+        linux_pidfs_ino: None,
         pid,
         start_micros: start,
         uid: info.pbi_uid,
@@ -235,7 +252,16 @@ pub fn verify(
     binary: &Path,
     uid: u32,
 ) -> Result<(), CandidateError> {
+    #[cfg(target_os = "linux")]
+    let linux_incomplete = !recorded
+        .linux_boot_id
+        .as_deref()
+        .is_some_and(linux::valid_boot_id)
+        || !recorded.linux_pid_ns_ino.is_some_and(|ino| ino > 0);
+    #[cfg(not(target_os = "linux"))]
+    let linux_incomplete = false;
     if recorded != observed
+        || linux_incomplete
         || recorded.start_micros == 0
         || recorded.pid <= 1
         || recorded.uid != uid
@@ -911,41 +937,12 @@ pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), Candid
     Ok(())
 }
 
-/// Linux pins the signal target with a pidfd before revalidating its retained identity.
+/// Linux verifies procfs/syscall PID-view agreement, pins the target with a
+/// pidfd, checks its immutable pidfs incarnation inode and retained identity,
+/// and signals only that pinned process.
 #[cfg(target_os = "linux")]
 pub fn terminate(recorded: &ProcessIdentity, binary: &Path) -> Result<(), CandidateError> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // SAFETY: SYS_pidfd_open takes a pid and flags (0) and returns a new owned fd or -1.
-    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, recorded.pid, 0_u32) };
-    if descriptor < 0 {
-        return Err(CandidateError::new(
-            "stop_uncertain",
-            "Cannot pin the provider signal target.",
-        ));
-    }
-    // SAFETY: descriptor >= 0 is a freshly created, uniquely owned pidfd returned above.
-    let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    verify(recorded, &observe(recorded.pid)?, binary, unsafe {
-        libc::geteuid()
-    })?;
-    // SAFETY: descriptor is a valid OwnedFd pinning the verified process; siginfo is null and flags is 0.
-    if unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            descriptor.as_raw_fd(),
-            libc::SIGTERM,
-            std::ptr::null::<libc::siginfo_t>(),
-            0_u32,
-        )
-    } != 0
-    {
-        return Err(CandidateError::new(
-            "stop_uncertain",
-            "Could not signal the pinned provider.",
-        ));
-    }
-    Ok(())
+    linux::terminate(recorded, binary)
 }
 
 #[cfg(test)]
@@ -1141,7 +1138,18 @@ mod tests {
     #[test]
     fn reused_pid_wrong_binary_uid_and_missing_start_are_rejected() {
         let good = ProcessIdentity {
+            #[cfg(target_os = "linux")]
+            linux_boot_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            #[cfg(not(target_os = "linux"))]
             linux_boot_id: None,
+            #[cfg(target_os = "linux")]
+            linux_pid_ns_ino: Some(4_026_531_836),
+            #[cfg(not(target_os = "linux"))]
+            linux_pid_ns_ino: None,
+            #[cfg(target_os = "linux")]
+            linux_pidfs_ino: Some(7001),
+            #[cfg(not(target_os = "linux"))]
+            linux_pidfs_ino: None,
             pid: 42000,
             start_micros: 123456,
             uid: 502,
@@ -1163,6 +1171,14 @@ mod tests {
             },
             ProcessIdentity {
                 start_micros: 0,
+                ..good.clone()
+            },
+            ProcessIdentity {
+                linux_pidfs_ino: Some(7002),
+                ..good.clone()
+            },
+            ProcessIdentity {
+                linux_pid_ns_ino: Some(4_026_531_837),
                 ..good.clone()
             },
         ] {
@@ -1453,12 +1469,69 @@ mod tests {
             start_micros: recorded.start_micros + 1,
             ..recorded.clone()
         };
-        assert_eq!(
-            terminate(&stale, &recorded.executable).unwrap_err().code,
-            "process_identity_mismatch"
-        );
-        assert!(sentinel.0.try_wait().unwrap().is_none());
-        terminate(&recorded, &recorded.executable).unwrap();
-        assert!(!sentinel.0.wait().unwrap().success());
+        #[cfg(target_os = "linux")]
+        {
+            let mut missing_pidfs = recorded.clone();
+            missing_pidfs.linux_pidfs_ino = None;
+            assert_eq!(
+                terminate(&missing_pidfs, &recorded.executable)
+                    .unwrap_err()
+                    .code,
+                "stop_uncertain"
+            );
+            assert!(sentinel.0.try_wait().unwrap().is_none());
+
+            let mut foreign_ns = recorded.clone();
+            foreign_ns.linux_pid_ns_ino = recorded.linux_pid_ns_ino.map(|ino| ino + 1);
+            assert_eq!(
+                terminate(&foreign_ns, &recorded.executable)
+                    .unwrap_err()
+                    .code,
+                "stop_uncertain"
+            );
+            assert!(sentinel.0.try_wait().unwrap().is_none());
+
+            if let Some(pidfs_ino) = recorded.linux_pidfs_ino {
+                // Identical boot, PID, start tick, UID, namespace, and executable with a
+                // different pidfs incarnation discriminator (same-tick PID reuse) refuses.
+                let same_tick_other_incarnation = ProcessIdentity {
+                    linux_pidfs_ino: Some(pidfs_ino + 1),
+                    ..recorded.clone()
+                };
+                assert_eq!(
+                    terminate(&same_tick_other_incarnation, &recorded.executable)
+                        .unwrap_err()
+                        .code,
+                    "process_identity_mismatch"
+                );
+                assert!(sentinel.0.try_wait().unwrap().is_none());
+
+                assert_eq!(
+                    terminate(&stale, &recorded.executable).unwrap_err().code,
+                    "process_identity_mismatch"
+                );
+                assert!(sentinel.0.try_wait().unwrap().is_none());
+
+                terminate(&recorded, &recorded.executable).unwrap();
+                assert!(!sentinel.0.wait().unwrap().success());
+            } else {
+                // Pre-6.9 kernels without pidfs refuse to signal rather than risk same-tick reuse.
+                assert_eq!(
+                    terminate(&recorded, &recorded.executable).unwrap_err().code,
+                    "stop_uncertain"
+                );
+                assert!(sentinel.0.try_wait().unwrap().is_none());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                terminate(&stale, &recorded.executable).unwrap_err().code,
+                "process_identity_mismatch"
+            );
+            assert!(sentinel.0.try_wait().unwrap().is_none());
+            terminate(&recorded, &recorded.executable).unwrap();
+            assert!(!sentinel.0.wait().unwrap().success());
+        }
     }
 }

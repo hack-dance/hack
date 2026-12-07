@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { nativeAuthoredExecOptions } from "../backends/native-authored-exec-options.ts";
 import {
   type NativeAuthoredReceipt,
@@ -101,12 +101,19 @@ import {
 import { CliUsageError } from "../cli/command.ts";
 import { display } from "../ui/display.ts";
 import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
-import { logger } from "../ui/logger.ts";
+import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import {
+  NATIVE_AUTHORED_DOWN_NOTES,
+  type NativeAuthoredDownOutcome,
+  nativeAuthoredDownData,
+  nativeAuthoredRunningServices,
+} from "./native-authored-down-result.ts";
+import { nativeAuthoredFormRefusalMessage } from "./native-authored-form-refusal.ts";
 import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
 import { nativeStartRefusalDetail } from "./native-authored-start-admission.ts";
 import {
@@ -152,6 +159,21 @@ function unsupported(): never {
   throw nativeAuthoredUnsupportedError();
 }
 
+/**
+ * The refusal of a form the checks below do not pass (HACK-3003): it names
+ * the flag or form that is not supported. Raised before any input, runtime or
+ * project-root work.
+ */
+function refuseForm(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): never {
+  throw new HackCliError({
+    code: "E_NATIVE_PROJECT_UNSUPPORTED",
+    message: nativeAuthoredFormRefusalMessage(options, platform),
+  });
+}
+
 /** The closed refusal for a command form authored projects do not support yet. */
 export function nativeAuthoredUnsupportedError(): HackCliError {
   return new HackCliError({
@@ -184,7 +206,7 @@ function assertLogsOptions(
     (options.logFormat !== undefined &&
       options.logFormat !== (options.json ? "json" : "plain"))
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
@@ -295,7 +317,7 @@ function assertStatusOptions(
     options.profiles !== undefined ||
     options.overlay !== undefined
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
@@ -308,7 +330,6 @@ function assertRecoveryOptions(
     options.operation !== "down" ||
     !options.recover ||
     options.detach ||
-    options.json ||
     options.unsupportedOptions ||
     options.services !== undefined ||
     options.service !== undefined ||
@@ -320,7 +341,7 @@ function assertRecoveryOptions(
     options.profiles !== undefined ||
     options.overlay !== undefined
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
@@ -343,8 +364,10 @@ function assertForegroundOptions(
     platform !== "darwin" ||
     !["up", "down", "restart"].includes(options.operation) ||
     options.detach ||
-    // `restart --json` is a detached restart through the launcher (HACK-2927).
-    (options.json && options.operation !== "restart") ||
+    // `restart --json` is a detached restart through the launcher (HACK-2927)
+    // and `down --json` prints its result as one value (HACK-3003). `up --json`
+    // reaches the owner through the launcher, without the flag.
+    (options.json && options.operation === "up") ||
     options.recover ||
     options.unsupportedOptions ||
     options.services?.length ||
@@ -359,7 +382,7 @@ function assertForegroundOptions(
         options.overlay !== undefined ||
         options.services !== undefined))
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
@@ -971,6 +994,8 @@ type Seams = {
   readonly frontendLost?: typeof nativeAuthoredFrontendLost;
   readonly logs?: typeof nativeAuthoredProjectLogs;
   readonly stop?: typeof stopNativeAuthoredProject;
+  /** The saved ready run `down --json` names its stopped services from (HACK-3003). */
+  readonly savedRun?: typeof loadNativeAuthoredProjectRun;
   readonly exec?: typeof nativeAuthoredProjectExec;
   readonly run?: typeof nativeAuthoredProjectRun;
   /** Advisory stale-env seam; the CLI always uses the real resolver. */
@@ -1146,11 +1171,80 @@ export const NATIVE_AUTHORED_TAKEOVER_NOTES = {
 export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT =
   "The foreground hack up of this project is gone; its graph owner is stopping the project with data retained. Waiting for it to exit.";
 
-async function runRecovery(
+/** What `down --json` reports besides the outcome; read before anything is stopped. */
+type DownContext = {
+  readonly startedAt: number;
+  /** The services of the saved ready run; empty for a text `down`. */
+  readonly running: readonly string[];
+};
+
+async function downContext(input: LifecycleInput): Promise<DownContext> {
+  const startedAt = performance.now();
+  if (!input.options.json) {
+    return { startedAt, running: [] };
+  }
+  // A saved run that cannot be read names no services; the stop or recovery
+  // then reports that run itself.
+  const saved = await (input.seams.savedRun ?? loadNativeAuthoredProjectRun)(
+    input.scope
+  ).catch(() => null);
+  return {
+    startedAt,
+    running: saved
+      ? nativeAuthoredRunningServices(saved.record.receipt.readiness)
+      : [],
+  };
+}
+
+/**
+ * Close a finished stop or recovery. Text: the outcome's line, as before.
+ * `--json` (HACK-3003): that line goes to stderr with the other notes, and
+ * stdout carries one result in the shape the Compose engine prints for a stop.
+ * The project's name is read from its configuration; a stop does not need
+ * it, so a configuration that cannot be read gives the folder's name.
+ */
+async function reportDown(
+  input: LifecycleInput,
+  context: DownContext,
+  outcome: NativeAuthoredDownOutcome
+): Promise<number> {
+  if (outcome !== "stopped") {
+    logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
+  }
+  const durationMs = performance.now() - context.startedAt;
+  if (!input.options.json) {
+    if (outcome === "stopped") {
+      writeLifecycleStopped(durationMs, { retained: true });
+    }
+    return 0;
+  }
+  emitCliResult({
+    result: okResult({
+      data: nativeAuthoredDownData({
+        projectName:
+          (await authoredProjectName(input)) ??
+          basename(input.scope.projectRoot),
+        branch: input.scope.branch,
+        outcome,
+        running: context.running,
+        durationMs,
+      }),
+    }),
+  });
+  return 0;
+}
+
+async function runRecovery(input: LifecycleInput): Promise<number> {
+  const context = await downContext(input);
+  return await reportDown(input, context, await recoveryOutcome(input));
+}
+
+/** Run a recovery and say what it did; the caller reports it. */
+async function recoveryOutcome(
   input: LifecycleInput,
   checked?: PoolChecked,
   takeover?: NativeAuthoredStopTakeover
-): Promise<number> {
+): Promise<Exclude<NativeAuthoredDownOutcome, "stopped">> {
   if (
     await (
       input.seams.unreservedSelected ?? nativeAuthoredUnreservedStartSelected
@@ -1165,11 +1259,7 @@ async function runRecovery(
         timeoutMs: input.startupTimeoutMs,
         signal: input.signal,
       });
-      logger.info({
-        message:
-          "Retired an incomplete native startup that never reserved runtime state; nothing else was changed.",
-      });
-      return 0;
+      return "start_retired";
     } catch (error) {
       if (
         input.signal.aborted ||
@@ -1190,19 +1280,11 @@ async function runRecovery(
     // unreleased (the release was refused then). Only its lease record is
     // left; settle it here instead of leaving it for the next `hack up`.
     if (await releaseLeftoverLeases(input)) {
-      logger.info({
-        message:
-          "Released the native HTTPS lease an earlier run of this project left recorded; nothing else was retained.",
-      });
-      return 0;
+      return "lease_released";
     }
     // A repeat after a completed recovery or retirement is a no-op, not a
     // refusal: no saved generation, intent or owner evidence remains.
-    logger.info({
-      message:
-        "Nothing to recover: no native project state is retained for this selection; nothing was changed.",
-    });
-    return 0;
+    return "nothing_retained";
   }
   // HACK-2715: a run whose pool stopped under it (runtime down --force, a crash
   // or a host reboot) is recovered in a new boot, so a stopped pool starts
@@ -1223,10 +1305,7 @@ async function runRecovery(
       ...(takeover ? { takeover } : {}),
     })
   );
-  logger.info({
-    message: "Selected native project recovered; persistent data is retained.",
-  });
-  return 0;
+  return "recovered";
 }
 
 /**
@@ -1289,7 +1368,7 @@ class NativeAuthoredLeaseReleaseRefusedError extends Error {
 }
 
 async function runStop(input: LifecycleInput): Promise<number> {
-  const startedAt = performance.now();
+  const context = await downContext(input);
   // HACK-2715 review round 2: after the pool stopped under the run, its
   // detached owner may still run (seen on a real VM). On a stopped pool its stop
   // is sent first, and the pool stays stopped: the stop needs no pool, the
@@ -1331,7 +1410,7 @@ async function runStop(input: LifecycleInput): Promise<number> {
       // HACK-2780: with its frontend lost and its owner still running, plain
       // `hack down` takes over the stop in the frontend's order.
       let downAfterFailed = false;
-      const code = await runRecovery(
+      const outcome = await recoveryOutcome(
         input,
         { found },
         nativeAuthoredStopTakeover({
@@ -1346,13 +1425,14 @@ async function runStop(input: LifecycleInput): Promise<number> {
         })
       );
       if (downAfterFailed) {
+        logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
         throw new HackCliError({
           code: "E_LIFECYCLE_FAILED",
           message:
             "Native project stopped with data retained, but its down.after hook failed. The stopped generation was retired; nothing else is pending.",
         });
       }
-      return code;
+      return await reportDown(input, context, outcome);
     }
     if (found === "none") {
       // A running pool sent the stop as well: name a boot-bound run there too.
@@ -1360,8 +1440,7 @@ async function runStop(input: LifecycleInput): Promise<number> {
     }
     throw error;
   }
-  writeLifecycleStopped(performance.now() - startedAt, { retained: true });
-  return 0;
+  return await reportDown(input, context, "stopped");
 }
 
 /**
@@ -1964,6 +2043,10 @@ export async function tryNativeAuthoredCommand(
     nativeDetachedUpPrestart(true);
   }
   const mode = commandMode(options, process.platform);
+  if (options.json && (mode === "stop" || mode === "recovery")) {
+    // Stdout carries one JSON value: the notes of a stop go to stderr.
+    setLoggerBackendOverride({ backend: "console" });
+  }
   if (mode === "start" || mode === "restart") {
     // Refuse a partial HTTPS selection before any input or runtime work.
     nativeHttpsPort(env);
@@ -2049,7 +2132,7 @@ function assertCommandOptions(
     options.profiles !== undefined ||
     options.overlay !== undefined
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 type CommandContract = {

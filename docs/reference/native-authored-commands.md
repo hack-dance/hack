@@ -86,8 +86,8 @@ path or project detail. The two refusal columns are separate, stable contracts:
 | Command | Supported form | `E_NATIVE_PROJECT_UNSUPPORTED` | `E_USAGE` |
 | --- | --- | --- | --- |
 | `up` | Whole-project foreground or detached (`-d`, `--detach`, or `--json`); `--branch`, `--profile` and `--env` (including `--env base`) keep their compiler contracts. A second detached `up` of a running project exits 0 and reports it as already running, in the same JSON shape as a Compose-file project. With `--env` or `--profile`, that answer needs the selection the run started with, compared as given (an explicit `--env` naming the default overlay does not match a run started without `--env`); a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE` and names the `down` to run first. A detached start that fails reports the same code, sentences and detail as the foreground `up`, for every outcome: a refusal before anything was started (for example `E_NATIVE_PROJECT_UNSUPPORTED`) and [a failure after the VM is up](#a-failure-after-the-vm-is-up); `Native detached startup was not confirmed` is kept for an owner that ended without reporting anything. An `Owner stderr:` path is printed only when the owner wrote something. `--refresh-images` looks every image tag up again and `--offline` makes no registry request ([image references](#image-references)) | Service subsets (`up SERVICE...`, which Compose-file projects accept) | `--recover`; single-service selection; `--target` and `--progress`; command, workdir, follow, tail and format options |
-| `down` | Whole-project owner-mediated stop of a ready generation through its live foreground owner or private no-host endpoint | `--json`; `--profile` and `--env` overrides; `--remove-data`, `--prune-caches`, `--yes` and `--target` | `--detach`; `--timeout`; service subsets, including an empty selection; single-service, command, workdir, follow, tail and format options |
-| `down --recover` | Explicit retirement of a complete stored generation whose owners are dead, or of a pending startup intent that never reserved runtime state; omit `--profile` | `--json`; explicit empty or named `--profile`; `--env` overrides | `--detach`; `--timeout`; service subsets; single-service, command, workdir, follow, tail and format options |
+| `down` | Whole-project owner-mediated stop of a ready generation through its live foreground owner or private no-host endpoint; plain or `--json` ([JSON forms](#json-forms)) | `--profile` and `--env` overrides; `--remove-data`, `--prune-caches`, `--yes` and `--target` | `--detach`; `--timeout`; service subsets, including an empty selection; single-service, command, workdir, follow, tail and format options |
+| `down --recover` | Explicit retirement of a complete stored generation whose owners are dead, or of a pending startup intent that never reserved runtime state; plain or `--json`; omit `--profile` | Explicit empty or named `--profile`; `--env` overrides | `--detach`; `--timeout`; service subsets; single-service, command, workdir, follow, tail and format options |
 | `ps` | `ps` and `ps --json` for the exact saved project and explicit `--branch`. A project with no saved attempt, including one whose only remaining record is authenticated completed recovery history, reports `not_started` and exits 0 | `--profile` | `--env`; service subsets or a single service; `--recover`, `--detach`, command, workdir, follow, tail and format options |
 | `logs` | `logs SERVICE --follow` (the default), or `--no-follow`; `--tail` from 0 through 1000 with follow, 1 through 1000 with no-follow (default 200), plain or `--json`; `--since` and `--timestamps` with follow | Omitted or malformed service selection; out-of-range `--tail`; TTY-configured services in follow mode | More than one service; non-integer `--tail`; pretty format, `--until`, query filters and `--profile` (native logs refuse them for every project); `--env`, `--recover`, `--detach`, command and workdir options |
 | `exec` | `exec SERVICE -- COMMAND ARG...`; terminal input/output selects a TTY session, otherwise finite exec with closed stdin; optional absolute `--workdir` | Empty command or empty first argument, NUL bytes, more than 256 arguments, an argument over 16 KiB or 64 KiB in total, relative `--workdir`, `--profile`, `--env` | `--detach` (background commands do not run authored projects yet); `--json` (it requires `--detach`); service subsets, follow, tail and format options, `--recover` |
@@ -97,6 +97,72 @@ path or project detail. The two refusal columns are separate, stable contracts:
 Both backends remain experimental. This table records the refusal boundary of the
 current slices; it is not a parity claim against the Compose owner and does not
 report installed live acceptance.
+
+On macOS an `E_NATIVE_PROJECT_UNSUPPORTED` refusal of a command form names the
+flag or the form that is not supported, and then says that nothing ran:
+
+```text
+hack down: --env is not supported for a native-format project on the native engine yet. This request ran no input or runtime operation.
+hack up: chosen services are not supported for a native-format project on the native engine yet. Run hack up for the whole project. This request ran no input or runtime operation.
+hack logs: it needs one service, as in hack logs <service>. This request ran no input or runtime operation.
+```
+
+On any other host the sentence is "hack <command>: a native-format project runs on
+the native engine on macOS only." with the same closing sentence.
+
+## JSON forms
+
+A native-format project on the native engine takes `--json` on these commands.
+With `--json`, stdout carries only the result; notes and progress go to stderr.
+
+| Command | `--json` | Result on stdout |
+| --- | --- | --- |
+| `up` | Yes; starts detached, as `up -d` does | The lifecycle result of a start (`action: "up"`) |
+| `restart` | Yes; restarts detached | The lifecycle result of a start (`action: "restart"`) |
+| `down` | Yes | The lifecycle result of a stop, with `outcome` (below) |
+| `down --recover` | Yes | The same result as `down` |
+| `ps` | Yes | The saved run and its services |
+| `open` | Yes | `{ "url": "<address>" }`; no runtime request (see [`open`](#open)) |
+| `logs SERVICE` | Yes, with `--follow` or `--no-follow` | Log lines, or separate stdout and stderr strings with `--no-follow` |
+| `exec`, `run` | No | The command's own output. A `--json` after the service name belongs to the command |
+
+`hack down --json` prints the fields a Compose-file project's `down --json` prints,
+and one more, `outcome`:
+
+```json
+{
+  "ok": true,
+  "data": {
+    "action": "down",
+    "project": "example",
+    "branch": null,
+    "composeProject": "example",
+    "services": {
+      "started": [],
+      "completed": [],
+      "stopped": ["db", "web"],
+      "failed": []
+    },
+    "outcome": "stopped",
+    "durationMs": 812
+  }
+}
+```
+
+| `outcome` | Meaning | `services.stopped` |
+| --- | --- | --- |
+| `stopped` | The run's owner stopped the project; data is retained | The services of the run that were not finished jobs |
+| `recovered` | A run whose owner was lost was ended by this command; data is retained | The same |
+| `start_retired` | A start that never reserved runtime state was retired | Empty |
+| `lease_released` | Only a recorded HTTPS lease of an earlier run was left, and it was released | Empty |
+| `nothing_retained` | The project was never started or is already stopped; nothing was changed | Empty |
+
+Every outcome exits 0 with `ok: true`, so a teardown step can run
+`hack down --json` in every project and parse the result. `services.stopped` is
+read from the saved run before the stop; a run without a readable saved record
+reports an empty list and the same `outcome`. A stop that fails, or that cannot
+be confirmed, prints `{"ok": false, "error": {"code", "message"}}` and exits
+non-zero, as every `--json` command does.
 
 ## Native run journal
 
@@ -527,8 +593,9 @@ boot. New version 4 native publications use the kernel boot-session UUID, which
 remains independent of calendar clock correction. Ready recovery requires the exact stored Ready,
 startup intent and private source envelope, and the original guest incarnation.
 The absent-Ready case below has a separate selection. Live owners, older version 2 dead publications, unsettled startup effects, pending writes,
-changed files and rebooted guests refuse. Env/profile changes, service subsets and
-`--json` are unsupported for this operation. It neither recompiles authored input
+changed files and rebooted guests refuse. Env/profile changes and service subsets
+are unsupported for this operation; `--json` prints the result described under
+[JSON forms](#json-forms). It neither recompiles authored input
 nor acquires managed values or starts a provider.
 Omit `--profile` to recover the stored generation; explicit empty or named profile
 overrides both refuse.

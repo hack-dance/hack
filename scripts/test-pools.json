@@ -314,6 +314,7 @@
     "tests/native-compose-before-command.test.ts",
     "tests/native-compose-build-command.test.ts",
     "tests/native-compose-down-command.test.ts",
+    "tests/native-compose-down-remove-data-command.test.ts",
     "tests/native-compose-file-command.test.ts",
     "tests/native-compose-network-command.test.ts",
     "tests/native-compose-retained-storage-command.test.ts",

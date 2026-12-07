@@ -211,6 +211,7 @@ fn resume_leased_inner(
     } else {
         audit_with(candidate, &owner, Repair::Observe, &mut Vec::new())?;
     }
+    memory_return::require_settled_for_admission(&root(candidate), &owner, allow_writes)?;
     status(candidate)
 }
 

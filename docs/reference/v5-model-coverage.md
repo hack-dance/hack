@@ -208,7 +208,7 @@ liveness/reachability controls have their own documented assumptions.
 | [native-down-lost-frontend](../../tests/models/tla/native-down-lost-frontend/DownLostFrontend.tla) | 57 | 4 |
 | [native-authored-lost-frontend](../../tests/models/tla/native-authored-lost-frontend/AuthoredLostFrontend.tla) | 112 (`positive`); 115 (`positive-no-hooks`); 61 (`old-owner`) | 13 |
 | [native-warmup-window](../../tests/models/tla/native-warmup-window/COVERAGE.md) | 272 (`WarmupWindow`); 9 (`ServingExit`, `serving-exit`) | 17 |
-| [native-pool-stop](../../tests/models/tla/native-pool-stop/PoolStop.tla) | 210 | 30 |
+| [native-pool-stop](../../tests/models/tla/native-pool-stop/PoolStop.tla) | 210 | 31 |
 | [detached-pool-watch](../../tests/models/tla/detached-pool-watch/DetachedPoolWatch.tla) | 53 | 3 |
 | [foreground-pool-watch](../../tests/models/tla/foreground-pool-watch/ForegroundPoolWatch.tla) | 117 | 3 |
 | [foreground-loss-recovery](../../tests/models/tla/foreground-loss-recovery/ForegroundLossRecovery.tla) | 20 | 6 |

@@ -4530,17 +4530,30 @@ const contracts: readonly ModelContract[] = [
       },
       // PR #1378: after `hack down` leaves the pool idle, a detached worker waits
       // 15 s before reclaiming guest memory (`sync`, `drop_caches=1`,
-      // `compact_memory=1`). Rechecking idleness and boot identity under the host
-      // provider lease at the effect boundary keeps a newly started run or later
-      // boot from being reclaimed underneath it; without that recheck, reclaim
-      // fires over a live run.
-      { name: "delayed-reclaim", negative: false, states: 351 },
+      // `compact_memory=1`). Dispatch and guest completion are modeled as separate
+      // steps: rechecking idleness and boot identity under the host provider lease
+      // before dispatch, plus persisting a boot-bound `dispatched` fence that
+      // blocks same-boot admission until confirmed settlement or boot end, keeps
+      // reclaim from executing underneath a live run.
+      { name: "delayed-reclaim", negative: false, states: 471 },
       {
         name: "delayed-reclaim-no-recheck",
         negative: true,
         invariant: "NoReclaimOverLiveRun",
         workers: 1,
         fields: ["reclaimedLive = TRUE", 'pool = "running"', 'run = "ready"'],
+      },
+      {
+        name: "delayed-reclaim-no-fence",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: [
+          "reclaimedLive = TRUE",
+          'reclaim = "dispatched"',
+          'pool = "running"',
+          'run = "ready"',
+        ],
       },
       // HACK-2477: a plain `runtime down` refuses while a run is live; only
       // `--force` stops the pool under it. Without the refusal the plain down

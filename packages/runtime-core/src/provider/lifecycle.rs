@@ -853,9 +853,11 @@ impl<'a> OwnedGuest<'a> {
             None
         };
         lock.verify_path(&root(candidate))?;
-        // Any active connection under the provider lease cancels a pending post-down
-        // memory-return debounce so a newly starting workload never races with reclaim.
-        memory_return::cancel(&root(candidate));
+        // Work-admitting connections (`enforce_budget == true`) enforce the boot-bound
+        // dispatch fence and cancel any pending `scheduled` debounce; read-only/cleanup
+        // connections (`enforce_budget == false`, including `hack down`'s final
+        // `graph inspect`) intentionally preserve a scheduled timer.
+        memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
         let lease_root = fs::symlink_metadata(root(candidate)).map_err(io)?;
         let had_live_runs_at_connect = !enforce_budget
             && pool_users::live_graph_runs(&candidate.state_root)
@@ -2196,6 +2198,7 @@ fn start_pool_observed(
             }
             verify_live(candidate, &owner)?;
             audit_boot(candidate, &owner)?;
+            memory_return::require_settled_for_admission(&root(candidate), &owner, true)?;
             status(candidate)
         });
     }
@@ -2224,6 +2227,7 @@ fn start_pool_observed(
         }
         verify_disks(candidate, &owner)?;
     }
+    memory_return::clear_after_boot_ended(&root(candidate));
     // The provider mounts every share at boot: each must still be its exact approved root.
     super::project_share::check_boot(&owner.project_shares())?;
     enable_amd64_emulation(
@@ -3377,7 +3381,7 @@ fn down_observed(
     if refuses_live_runs(on_live, &owner.phase, || provider_running(&owner))? {
         pool_users::refuse_live_runs(&candidate.state_root)?;
     }
-    memory_return::cancel(&root(candidate));
+    memory_return::cancel_scheduled(&root(candidate));
     // When there is a pool to stop, one host sample is taken beside the stop, on its own
     // thread, so a start that follows soon need not wait out its admission window
     // (`admission::opening`). It is taken on the unowned basis, which claims nothing about
@@ -3405,6 +3409,7 @@ fn down_observed(
     };
     if stopped {
         release(&owner)?;
+        memory_return::clear_after_boot_ended(&root(candidate));
         return status(candidate);
     }
     if idle.is_none() {
@@ -3914,7 +3919,9 @@ fn finish_stopped(
             "Provider process absence is not established.",
         ));
     }
-    finish_absent(candidate, owner, value, true)
+    finish_absent(candidate, owner, value, true)?;
+    memory_return::clear_after_boot_ended(&root(candidate));
+    Ok(())
 }
 
 /// Record `value` once the provider's VM lock is free, the disk-holder scan names no process

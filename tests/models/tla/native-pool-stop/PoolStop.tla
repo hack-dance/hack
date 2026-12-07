@@ -183,15 +183,21 @@
 \* forcedOwner  - a forced stop left a native owner running.
 \* PR #1378: after `hack down` transitions a running pool to idle, a detached host
 \* worker waits 15 s and then reclaims guest memory (`sync`, `drop_caches=1`,
-\* `compact_memory=1`).
-\* reclaim       - "none" or "pending": a debounced reclaim was scheduled while the
-\*                 pool was idle and has not yet executed or been cancelled.
-\* reclaimBoot   - the pool boot the pending reclaim was scheduled for.
-\* reclaimedLive - a delayed reclaim ran while a run was live or on a different boot.
+\* `compact_memory=1`). Dispatch and guest completion are separate steps so the
+\* model covers a worker timeout or crash while kernel-blocked reclaim is still
+\* active in the guest.
+\* reclaim         - "none", "scheduled" (timer armed before dispatch), or
+\*                   "dispatched" (durable boot-bound fence written before RPC).
+\* reclaimBoot     - the pool boot the reclaim was scheduled/dispatched for.
+\* reclaimInFlight - TRUE between host dispatch and guest kernel completion.
+\* reclaimedLive   - a delayed reclaim ran over a live run or on a different boot.
 \*   DelayedReclaim - delayed post-down reclaim exists (FALSE in every older control).
 \*   ReclaimRecheck - the worker rechecks idleness and boot identity under the host
 \*                    provider lease at the effect boundary (`execute_reclaim_if_idle`);
 \*                    FALSE is the broken control `delayed-reclaim-no-recheck`.
+\*   ReclaimFence   - same-boot admission refuses while `reclaim = "dispatched"` on
+\*                    the current boot (`require_settled_for_admission`); FALSE is
+\*                    the broken control `delayed-reclaim-no-fence`.
 EXTENDS Naturals
 CONSTANTS Fixed, Strict, ByHand, OtherBoots, RecoveryFaults, MaxBoot, MaxFaults,
           Https, OwnerRetires, ArchiveWorks, FinalizeStopped, FinishAnyBoot,
@@ -199,15 +205,17 @@ CONSTANTS Fixed, Strict, ByHand, OtherBoots, RecoveryFaults, MaxBoot, MaxFaults,
           TwoProjects, AdmitEndedBoot, NativeCrossBoot, NativeStartsPool,
           NativeMidStart, OwnerStopsEndedBoot, NativeChecksFirst, NativeBoundState,
           OwnerStopFirst, OwnerWatchesPool, CrashSeen, ExitsAsCrash,
-          HookExitsAsCrash, NativeUpStartsPool, DelayedReclaim, ReclaimRecheck
+          HookExitsAsCrash, NativeUpStartsPool, DelayedReclaim, ReclaimRecheck,
+          ReclaimFence
 
 VARIABLES pool, boot, run, runBoot, owner, pub, faults, recovering, https,
           httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive,
-          downOverLive, reclaim, reclaimBoot, reclaimedLive, nrun, nrunBoot,
-          nowner, nbound, nwasted, nstartedFor, nunconfirmed, forcedOwner, nhooks
+          downOverLive, reclaim, reclaimBoot, reclaimInFlight, reclaimedLive,
+          nrun, nrunBoot, nowner, nbound, nwasted, nstartedFor, nunconfirmed,
+          forcedOwner, nhooks
 X == <<nstartedFor, nunconfirmed, forcedOwner, nhooks>>
 N == <<nrun, nrunBoot, nowner, nbound, nwasted, X>>
-M == <<reclaim, reclaimBoot, reclaimedLive>>
+M == <<reclaim, reclaimBoot, reclaimInFlight, reclaimedLive>>
 vars == <<pool, boot, run, runBoot, owner, pub, faults, recovering, https,
           httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive,
           downOverLive, M, N>>
@@ -226,7 +234,9 @@ TypeOK ==
     /\ port \in {"free", "timewait", "listener"} /\ overListener \in BOOLEAN
     /\ restart \in {"none", "checked"} /\ stoppedLive \in BOOLEAN
     /\ downOverLive \in BOOLEAN
-    /\ reclaim \in {"none", "pending"} /\ reclaimBoot \in 0..MaxBoot /\ reclaimedLive \in BOOLEAN
+    /\ reclaim \in {"none", "scheduled", "dispatched"}
+    /\ reclaimBoot \in 0..MaxBoot
+    /\ reclaimInFlight \in BOOLEAN /\ reclaimedLive \in BOOLEAN
     /\ nrun \in {"none", "preparing", "ready", "removed"} /\ nrunBoot \in 0..MaxBoot
     /\ nowner \in {"none", "live", "dead", "gone"} /\ nbound \in BOOLEAN /\ nwasted \in BOOLEAN
     /\ nstartedFor \in BOOLEAN /\ nunconfirmed \in BOOLEAN /\ forcedOwner \in BOOLEAN
@@ -238,7 +248,7 @@ Init ==
     /\ https = "none" /\ httpsBoot = 0 /\ fin = FALSE /\ finBoot = 0
     /\ port = "free" /\ overListener = FALSE
     /\ restart = "none" /\ stoppedLive = FALSE /\ downOverLive = FALSE
-    /\ reclaim = "none" /\ reclaimBoot = 0 /\ reclaimedLive = FALSE
+    /\ reclaim = "none" /\ reclaimBoot = 0 /\ reclaimInFlight = FALSE /\ reclaimedLive = FALSE
     /\ nrun = "none" /\ nrunBoot = 0 /\ nowner = "none"
     /\ nbound = FALSE /\ nwasted = FALSE
     /\ nstartedFor = FALSE /\ nunconfirmed = FALSE /\ forcedOwner = FALSE
@@ -362,10 +372,16 @@ PoolRecover ==
 \* HACK-2715 admission refused it, `native_graph_receipt`). A start in progress
 \* refuses in its own boot (its effects may still land); from an ended boot it
 \* counts only with NativeMidStart.
+\* PR #1378: an unsettled dispatched reclaim fences same-boot admission until the boot ends
+\* or the reclaim confirms settlement (`require_settled_for_admission`).
+ReclaimAllows(b) ==
+    (~DelayedReclaim) \/ (~ReclaimFence) \/ ~(reclaim = "dispatched" /\ reclaimBoot = b)
+
 Admits(b) ==
-    \/ nrun \in {"none", "removed"}
-    \/ nrun = "ready" /\ (nrunBoot = b \/ AdmitEndedBoot)
-    \/ nrun = "preparing" /\ nrunBoot /= b /\ AdmitEndedBoot /\ NativeMidStart
+    /\ ReclaimAllows(b)
+    /\ (\/ nrun \in {"none", "removed"}
+        \/ nrun = "ready" /\ (nrunBoot = b \/ AdmitEndedBoot)
+        \/ nrun = "preparing" /\ nrunBoot /= b /\ AdmitEndedBoot /\ NativeMidStart)
 \* A fresh or retained start: boots a stopped pool first. A pending finalization
 \* refuses it (`E_RECOVERY_REQUIRED`, naming `hack down --recover`); with HTTPS
 \* routes it starts a new owner, bound to this boot, once the old one is archived.
@@ -472,31 +488,53 @@ RestartRefused ==
 Restart == RestartCheck \/ RestartStop \/ RestartRefused
 
 \* PR #1378: delayed post-down memory return. Scheduled while the running pool is
-\* idle (`OwnedGuest::drop`), then executed after the 15 s debounce by the detached
-\* worker under the host provider lease (`execute_reclaim_if_idle`). The model lets
-\* a new start or reboot occur while `reclaim = "pending"`, as if no connect-time
-\* cancellation ran, so it checks what the effect-boundary recheck guards on its own.
+\* idle (`OwnedGuest::drop`), then dispatched after the 15 s debounce by the
+\* detached worker under the host provider lease (`execute_reclaim_if_idle`).
+\* Dispatch (`ReclaimDispatch`) writes the boot-bound `dispatched` fence before
+\* sending the guest RPC and is intentionally separate from guest kernel completion
+\* (`ReclaimEffectFinish`) and host acknowledgement (`ReclaimAck`), so a worker
+\* timeout or crash leaves the guest work in flight after the host lease drops.
 ReclaimSchedule ==
-    /\ DelayedReclaim /\ Fault /\ reclaim = "none" /\ pool = "running" /\ Idle
-    /\ reclaim' = "pending" /\ reclaimBoot' = boot /\ faults' = faults + 1
+    /\ DelayedReclaim /\ Fault /\ reclaim = "none" /\ ~reclaimInFlight /\ pool = "running" /\ Idle
+    /\ reclaim' = "scheduled" /\ reclaimBoot' = boot /\ faults' = faults + 1
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
-                   restart, stoppedLive, downOverLive, reclaimedLive, N>>
-ReclaimRun ==
-    /\ reclaim = "pending" /\ pool = "running"
+                   restart, stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N>>
+ReclaimDispatch ==
+    /\ reclaim = "scheduled" /\ ~reclaimInFlight /\ pool = "running"
     /\ ReclaimRecheck => (Idle /\ reclaimBoot = boot)
-    /\ reclaim' = "none" /\ reclaimBoot' = 0
+    /\ reclaim' = "dispatched" /\ reclaimInFlight' = TRUE
     /\ reclaimedLive' = (reclaimedLive \/ AnyLive \/ reclaimBoot /= boot)
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
-                   restart, stoppedLive, downOverLive, N>>
-ReclaimCancel ==
-    /\ reclaim = "pending" /\ (~Idle \/ pool /= "running" \/ reclaimBoot /= boot)
+                   restart, stoppedLive, downOverLive, reclaimBoot, N>>
+ReclaimEffectFinish ==
+    /\ reclaimInFlight
+    /\ reclaimInFlight' = FALSE
+    /\ reclaimedLive' = (reclaimedLive \/ (pool = "running" /\ boot = reclaimBoot /\ AnyLive))
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
+                   https, httpsBoot, fin, finBoot, port, overListener,
+                   restart, stoppedLive, downOverLive, reclaim, reclaimBoot, N>>
+ReclaimAck ==
+    /\ reclaim = "dispatched" /\ ~reclaimInFlight /\ pool = "running" /\ reclaimBoot = boot
     /\ reclaim' = "none" /\ reclaimBoot' = 0
     /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
                    https, httpsBoot, fin, finBoot, port, overListener,
-                   restart, stoppedLive, downOverLive, reclaimedLive, N>>
-Reclaim == ReclaimSchedule \/ ReclaimRun \/ ReclaimCancel
+                   restart, stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N>>
+ReclaimCancel ==
+    /\ reclaim = "scheduled" /\ (~Idle \/ pool /= "running" \/ reclaimBoot /= boot)
+    /\ reclaim' = "none" /\ reclaimBoot' = 0
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
+                   https, httpsBoot, fin, finBoot, port, overListener,
+                   restart, stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N>>
+ReclaimClearEnded ==
+    /\ reclaim = "dispatched" /\ ~reclaimInFlight /\ (pool /= "running" \/ reclaimBoot /= boot)
+    /\ reclaim' = "none" /\ reclaimBoot' = 0
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
+                   https, httpsBoot, fin, finBoot, port, overListener,
+                   restart, stoppedLive, downOverLive, reclaimInFlight, reclaimedLive, N>>
+Reclaim == ReclaimSchedule \/ ReclaimDispatch \/ ReclaimEffectFinish
+           \/ ReclaimAck \/ ReclaimCancel \/ ReclaimClearEnded
 
 \* --- The native-authored project (TwoProjects, HACK-2715) ------------------
 NU == <<pool, boot, run, runBoot, owner, pub, faults, recovering>>
@@ -506,7 +544,8 @@ NH == <<https, httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive
 \* Compose admission counts an ended boot's containers. Its receipt is written
 \* `preparing` first; the run may keep boot-bound state.
 NativeStart ==
-    /\ TwoProjects /\ pool = "running" /\ nrun \in {"none", "removed"}
+    /\ TwoProjects /\ pool = "running" /\ ReclaimAllows(boot)
+    /\ nrun \in {"none", "removed"}
     /\ nowner = "none"
     /\ nrun' = "preparing" /\ nrunBoot' = boot /\ nowner' = "live"
     /\ nbound' \in (IF NativeBoundState THEN BOOLEAN ELSE {FALSE})

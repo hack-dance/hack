@@ -372,6 +372,47 @@ pub(crate) fn flock(file: &File, operation: libc::c_int) -> std::io::Result<()> 
     }
 }
 
+/// A lock file whose `flock` is released when this value is dropped (HACK-3002).
+///
+/// Closing a descriptor releases a `flock` only once every copy of its open file
+/// description is closed. A child that another thread of this process has just
+/// forked holds such a copy until it execs: close-on-exec takes effect at exec,
+/// not at fork. For that moment a lock whose descriptor was only closed still
+/// looks held, and the next non-blocking attempt gets `EWOULDBLOCK`. Unlocking
+/// the description releases the lock at once, whoever still holds a copy.
+///
+/// Dropping a value that never took the lock unlocks nothing: an unlock applies
+/// to this open file description only, never to another holder's.
+pub(crate) struct LockFile(File);
+
+impl LockFile {
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl std::ops::Deref for LockFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // SAFETY: the owned descriptor stays open until this value's field drops.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         if self.1 {

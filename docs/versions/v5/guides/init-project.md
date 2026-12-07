@@ -71,8 +71,13 @@ the file has no `routes` and no `open` preference, and the steps end with
 `hack ps` in place of `hack open`.
 [Native configuration with Compose](../../reference/native-compose-commands.md)
 lists the commands this format supports. `hack status` and `hack projects` list
-the project by name but show it as `unavailable` and do not report its state
-yet; run `hack ps` in the project for that.
+the project with the services its file declares and its state: on the Compose
+backend from the containers `hack up` started for it (the same ones `hack ps`
+shows), on the native backend from the native runtime. A native-format
+`.hack/hack.config.json` project started with `hack up` but not made by
+`hack init` is registered the first time `hack projects` or `hack status` sees
+it running. Branch instances of a native-format project are not counted in
+that state; run `hack ps` in the checkout for them.
 
 ## Check the result
 

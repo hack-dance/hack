@@ -34,6 +34,10 @@ pub enum Observation {
         code: i64,
     },
     Dead,
+    /// Container processes are frozen via cgroup freezer (`State.Paused == true`).
+    /// Reported distinctly from `Running` so `ps` and wake verification never
+    /// conflate a paused or partially paused project with running services.
+    Paused,
     /// The engine will start a new incarnation under an admitted restart policy.
     /// It satisfies no readiness goal and is not a failure: an exhausted policy
     /// is observed later as an ordinary exit.

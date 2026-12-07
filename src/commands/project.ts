@@ -8946,6 +8946,7 @@ async function handleUpUnlocked({
     const alreadyRunning = await answerNativeAlreadyRunning({
       native,
       json: args.options.json === true,
+      wait: args.options.wait === true,
       resolveAuthored: async () => {
         const authored = await selectNativeAuthoredUp({
           cwd: ctx.cwd,

@@ -270,7 +270,7 @@ impl Terminal {
         } {
             return Err(refused());
         }
-        let mut name = [0i8; 1024];
+        let mut name = [0 as libc::c_char; 1024];
         // SAFETY: ttyname_r writes at most the provided buffer length.
         if unsafe { libc::ttyname_r(0, name.as_mut_ptr(), name.len()) } != 0 {
             return Err(refused());

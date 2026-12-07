@@ -1,5 +1,7 @@
 use super::Profile;
-use super::process::{Clock, clean_command, run};
+use super::process::Clock;
+#[cfg(any(target_os = "macos", test))]
+use super::process::{clean_command, run};
 use crate::{AdmissionDiagnostic, AdmissionReason, CandidateError};
 use serde::Serialize;
 use std::path::Path;
@@ -67,6 +69,7 @@ impl MemoryPressure {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn thermal_normal(text: &str) -> bool {
     text.contains("No thermal warning level has been recorded")
         && text.contains("No performance warning level has been recorded")
@@ -173,8 +176,10 @@ pub fn parse_cache_headroom(text: &str) -> Result<u64, CandidateError> {
         })
 }
 
+#[cfg(target_os = "macos")]
 const ADMISSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(any(target_os = "macos", test))]
 fn parse_swapouts(text: &str) -> Result<u64, CandidateError> {
     text.lines()
         .find_map(|line| line.strip_prefix("Swapouts:"))
@@ -189,6 +194,7 @@ struct VmSnapshot {
     swapouts: u64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl VmSnapshot {
     fn parse_vm_stat(text: &str, include_cache_headroom: bool) -> Result<Self, CandidateError> {
         let free_memory_bytes = parse_free_memory(text)?;
@@ -206,12 +212,14 @@ impl VmSnapshot {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 struct HostProbeCommands {
     vm_stat: std::process::Command,
     pressure: std::process::Command,
     thermal: std::process::Command,
 }
 
+#[cfg(target_os = "macos")]
 impl HostProbeCommands {
     fn apple_platform() -> Self {
         let vm_stat = clean_command(Path::new("/usr/bin/vm_stat"));
@@ -233,8 +241,10 @@ struct HostProbeObservation {
     thermal_normal: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 type ProbeTask<'a> = Box<dyn FnOnce() -> Result<String, CandidateError> + Send + 'a>;
 
+#[cfg(any(target_os = "macos", test))]
 fn run_three_probes_with<F1, F2, F3, S>(
     vm: F1,
     pressure: F2,
@@ -300,6 +310,7 @@ where
 /// subprocesses (~15 ms steady state on Apple Silicon) while guaranteeing every
 /// overdue child is killed and reaped and every started worker joins before
 /// returning.
+#[cfg(any(target_os = "macos", test))]
 fn observe_host_probes_with(
     mut commands: HostProbeCommands,
     timeout: Duration,
@@ -325,6 +336,7 @@ fn observe_host_probes_with(
     })
 }
 
+#[cfg(target_os = "macos")]
 fn observe_host_probes(
     include_cache_headroom: bool,
 ) -> Result<HostProbeObservation, CandidateError> {
@@ -333,6 +345,293 @@ fn observe_host_probes(
         ADMISSION_PROBE_TIMEOUT,
         include_cache_headroom,
     )
+}
+
+/// Groundwork telemetry reader for a future Linux VM provider.
+///
+/// Startup admission (`probe_with_disk_budget`) still refuses non-Apple-Silicon
+/// hosts before reading Linux telemetry, and Linux `observe_host_probes` always
+/// leaves `thermal_normal = false` so `validate_operating` refuses Linux samples
+/// until a Linux thermal/performance contract is defined.
+#[cfg(target_os = "linux")]
+fn observe_vm_snapshot() -> Result<VmSnapshot, CandidateError> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(super::state::io)?;
+    let vmstat = std::fs::read_to_string("/proc/vmstat").map_err(super::state::io)?;
+    linux_vm_snapshot(&meminfo, &vmstat)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_vm_snapshot(meminfo: &str, vmstat: &str) -> Result<VmSnapshot, CandidateError> {
+    fn unique_prefixed<'a>(input: &'a str, key: &str) -> Option<&'a str> {
+        let mut matches = input.lines().filter_map(|line| line.strip_prefix(key));
+        let value = matches.next()?;
+        matches.next().is_none().then_some(value)
+    }
+    fn bytes(input: &str, key: &str) -> Option<u64> {
+        let mut fields = unique_prefixed(input, key)?.split_whitespace();
+        let value = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "kB" || fields.next().is_some() {
+            return None;
+        }
+        value.checked_mul(1024)
+    }
+    let invalid = || {
+        CandidateError::new(
+            "admission_unavailable",
+            "Cannot parse Linux host memory statistics; refusing admission.",
+        )
+    };
+    let free = bytes(meminfo, "MemFree:").ok_or_else(invalid)?;
+    let available = bytes(meminfo, "MemAvailable:").ok_or_else(invalid)?;
+    let total = bytes(meminfo, "MemTotal:").ok_or_else(invalid)?;
+    if total == 0 || available > total || free > total {
+        return Err(invalid());
+    }
+    let swapouts = unique_prefixed(vmstat, "pswpout ")
+        .and_then(|value| {
+            let mut fields = value.split_whitespace();
+            let count = fields.next()?.parse::<u64>().ok()?;
+            fields.next().is_none().then_some(count)
+        })
+        .ok_or_else(invalid)?;
+    Ok(VmSnapshot {
+        free_memory_bytes: free,
+        free_plus_file_cache_estimate_bytes: Some(available),
+        swapouts,
+    })
+}
+
+/// Groundwork PSI reader for a future Linux VM provider. Returns `Unknown` when
+/// `/proc/pressure/memory` is unavailable, malformed, or ambiguous.
+#[cfg(target_os = "linux")]
+fn observe_memory_pressure() -> MemoryPressure {
+    let Ok(pressure) = std::fs::read_to_string("/proc/pressure/memory") else {
+        return MemoryPressure::from_level(None);
+    };
+    linux_memory_pressure(&pressure)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_memory_pressure(pressure: &str) -> MemoryPressure {
+    let average = |prefix| {
+        let mut lines = pressure
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix));
+        let line = lines.next()?;
+        if lines.next().is_some() {
+            return None;
+        }
+        let mut avg10s = line
+            .split_whitespace()
+            .filter_map(|field| field.strip_prefix("avg10="));
+        let raw = avg10s.next()?;
+        if avg10s.next().is_some() {
+            return None;
+        }
+        let value = raw.parse::<f64>().ok()?;
+        (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
+    };
+    let level = match (average("some "), average("full ")) {
+        (Some(_), Some(full)) if full >= 5.0 => Some(4),
+        (Some(some), Some(_)) if some >= 10.0 => Some(2),
+        (Some(_), Some(_)) => Some(1),
+        _ => None,
+    };
+    MemoryPressure::from_level(level)
+}
+
+/// Groundwork host probe collector for a future Linux VM provider.
+///
+/// Linux does not yet define an admitted thermal/performance guard, so
+/// `thermal_normal` is unconditionally `false`. Startup admission still refuses
+/// Linux hosts before calling this helper, and `validate_operating` refuses any
+/// Linux operating sample with `runtime_pressure` (`thermal_failed=true`).
+#[cfg(target_os = "linux")]
+fn observe_host_probes(
+    include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    let mut vm = observe_vm_snapshot()?;
+    if !include_cache_headroom {
+        vm.free_plus_file_cache_estimate_bytes = None;
+    }
+    Ok(HostProbeObservation {
+        vm,
+        memory_pressure: observe_memory_pressure(),
+        thermal_normal: false,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn observe_host_probes(
+    _include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    Err(CandidateError::new(
+        "admission_unavailable",
+        "Host VM statistics are only available on macOS and Linux.",
+    ))
+}
+
+#[cfg(test)]
+mod linux_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn linux_memavailable_is_not_double_counted_as_file_cache() {
+        let vm = linux_vm_snapshot(
+            "MemTotal: 10000 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\nCached: 5000 kB",
+            "pswpout 42\n",
+        )
+        .unwrap();
+        assert_eq!(vm.free_memory_bytes, 2000 * 1024);
+        assert_eq!(vm.free_plus_file_cache_estimate_bytes, Some(6000 * 1024));
+        assert_eq!(vm.swapouts, 42);
+        assert!(
+            linux_vm_snapshot(
+                "MemTotal: 0 kB\nMemFree: 1 kB\nMemAvailable: 2 kB",
+                "pswpout 0"
+            )
+            .is_err()
+        );
+        assert!(linux_vm_snapshot("MemTotal: 10000 kB\nMemFree: 1 kB", "pswpout 0").is_err());
+    }
+
+    #[test]
+    fn linux_vm_snapshot_rejects_duplicates_wrong_units_and_overflow() {
+        let valid_mem = "MemTotal: 10000 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\n";
+        let valid_vmstat = "pswpout 7\n";
+        for (mem, vmstat) in [
+            // Duplicate meminfo counters.
+            (
+                "MemTotal: 10000 kB\nMemTotal: 20000 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+            (
+                "MemTotal: 10000 kB\nMemFree: 2000 kB\nMemFree: 1000 kB\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+            (
+                "MemTotal: 10000 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\nMemAvailable: 5000 kB\n",
+                valid_vmstat,
+            ),
+            // Duplicate or trailing-token pswpout counters.
+            (valid_mem, "pswpout 7\npswpout 8\n"),
+            (valid_mem, "pswpout 7 extra\n"),
+            // Wrong units, missing unit, or trailing tokens.
+            (
+                "MemTotal: 10000 MB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+            (
+                "MemTotal: 10000 kB\nMemFree: 2000 B\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+            (
+                "MemTotal: 10000 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kb\n",
+                valid_vmstat,
+            ),
+            (
+                "MemTotal: 10000 kB\nMemFree: 2000\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+            (
+                "MemTotal: 10000 kB extra\nMemFree: 2000 kB\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+            // KiB -> bytes multiplication overflow (u64::MAX / 1024 + 1 = 18014398509481984).
+            (
+                "MemTotal: 18014398509481984 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+            (
+                "MemTotal: 18446744073709551615 kB\nMemFree: 2000 kB\nMemAvailable: 6000 kB\n",
+                valid_vmstat,
+            ),
+        ] {
+            let err = linux_vm_snapshot(mem, vmstat).unwrap_err();
+            assert_eq!(
+                err.code, "admission_unavailable",
+                "mem={mem:?} vmstat={vmstat:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_psi_distinguishes_normal_warning_critical_and_unknown() {
+        for (some, full, expected) in [
+            (0.0, 0.0, Some(1)),
+            (10.0, 0.0, Some(2)),
+            (10.0, 5.0, Some(4)),
+        ] {
+            assert_eq!(
+                linux_memory_pressure(&format!("some avg10={some}\nfull avg10={full}"))
+                    .memory_pressure_level,
+                expected
+            );
+        }
+        for input in [
+            "",
+            "some avg10=NaN\nfull avg10=0",
+            "some avg10=0",
+            "some avg10=0\nfull avg10=101",
+            "some avg10=-0.1\nfull avg10=0",
+            // Duplicate rows or duplicate avg10 fields must refuse as Unknown.
+            "some avg10=0\nsome avg10=25\nfull avg10=0",
+            "some avg10=0\nfull avg10=0\nfull avg10=50",
+            "some avg10=0 avg10=25\nfull avg10=0",
+            "some avg10=0\nfull avg10=0 avg10=50",
+        ] {
+            assert_eq!(
+                linux_memory_pressure(input).memory_pressure_state,
+                MemoryPressureState::Unknown,
+                "input={input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_operating_sample_boundary_refuses_unverified_thermal_status() {
+        let vm = linux_vm_snapshot(
+            "MemTotal: 67108864 kB\nMemFree: 33554432 kB\nMemAvailable: 50331648 kB\n",
+            "pswpout 0\n",
+        )
+        .unwrap();
+        let sample = OperatingSample {
+            free_memory_bytes: vm.free_memory_bytes,
+            free_plus_file_cache_estimate_bytes: vm.free_plus_file_cache_estimate_bytes.unwrap(),
+            memory_pressure: linux_memory_pressure("some avg10=0.00\nfull avg10=0.00\n"),
+            thermal_normal: false,
+            swapouts: vm.swapouts,
+        };
+        for profile in [Profile::Research, Profile::Development] {
+            let err = validate_operating(&sample, 0, 0, profile).unwrap_err();
+            assert_eq!(err.code, "runtime_pressure");
+            assert!(
+                err.message.contains("thermal_failed=true"),
+                "unexpected error: {}",
+                err.message
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_admission_boundary_refuses_startup_and_operating_guards() {
+        let startup = probe(Path::new("/tmp")).unwrap();
+        assert!(!startup.host_supported);
+        assert!(!startup.admitted);
+        assert_eq!(refusal(&startup), vec![AdmissionReason::Host]);
+        assert_eq!(rejected(&startup).code, "admission_rejected");
+
+        let op = operating_sample().unwrap();
+        assert!(!op.thermal_normal);
+        let err = validate_operating(&op, op.swapouts, 0, Profile::Development).unwrap_err();
+        assert_eq!(err.code, "runtime_pressure");
+        assert!(
+            err.message.contains("thermal_failed=true"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -345,6 +644,7 @@ pub struct OperatingSample {
     pub swapouts: u64,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn operating_sample_with(
     commands: HostProbeCommands,
     timeout: Duration,
@@ -369,7 +669,30 @@ fn operating_sample_with(
 }
 
 pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
-    operating_sample_with(HostProbeCommands::apple_platform(), ADMISSION_PROBE_TIMEOUT)
+    #[cfg(target_os = "macos")]
+    {
+        operating_sample_with(HostProbeCommands::apple_platform(), ADMISSION_PROBE_TIMEOUT)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let observed = observe_host_probes(true)?;
+        let free_plus_file_cache_estimate_bytes = observed
+            .vm
+            .free_plus_file_cache_estimate_bytes
+            .ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
+        Ok(OperatingSample {
+            free_memory_bytes: observed.vm.free_memory_bytes,
+            free_plus_file_cache_estimate_bytes,
+            memory_pressure: observed.memory_pressure,
+            thermal_normal: observed.thermal_normal,
+            swapouts: observed.vm.swapouts,
+        })
+    }
 }
 
 pub fn validate_operating(

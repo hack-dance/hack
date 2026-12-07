@@ -1137,32 +1137,71 @@ fn oci_ingest_transaction_preserves_preexisting_owner_refs_and_recovers_abandone
     );
     let _ = gc_after_rollback;
 
-    // 3. Abandoned txn recovery on GC:
-    //    - Create a LIVE transaction holding a new layer (must NOT be reclaimed by GC).
-    //    - Simulate a crashed/abandoned txn (`txn:orphan-crash-1` with an unlocked lock file)
-    //      holding both a pre-owned layer and an orphan-only layer.
+    // 3. Reserved `txn:*` namespace enforcement & abandoned txn recovery on GC:
+    //    - Public `ErofsLayerStore` APIs MUST reject caller-supplied `txn:*` owner refs.
+    //    - Create a LIVE transaction staging a new layer via `StoreTransaction::ingest_layer_stream`
+    //      (must NOT be reclaimed by GC).
+    //    - Simulate a crashed/abandoned txn (`txn:orphan-crash-1` persisted in `index.json`
+    //      with an unlocked lock file) holding both a pre-owned layer and an orphan-only layer.
     let live_txn = store.begin_transaction("live").unwrap();
     let live_layer = make_layer(&[("live.txt", b"live-txn-data")], TestCodec::Plain);
-    let mut live_req = IngestLayerRequest::new(live_txn.owner_ref());
+
+    // Public store APIs reject reserved `txn:*` owner refs.
+    let mut forbidden_req = IngestLayerRequest::new("txn:caller-spoof");
+    forbidden_req.compression = LayerCompression::Plain;
+    assert!(matches!(
+        store.ingest_layer_stream(&live_layer.compressed_bytes[..], &forbidden_req),
+        Err(StoreError::InvalidOwnerRef { .. })
+    ));
+    assert!(matches!(
+        store.add_ref(&layers[0].diff_id, "txn:caller-spoof"),
+        Err(StoreError::InvalidOwnerRef { .. })
+    ));
+    let (rec0_meta, _) = store.get_layer(&layers[0].diff_id).unwrap().unwrap();
+    assert!(matches!(
+        store.pin_verified_layer(
+            &layers[0].diff_id,
+            ErofsBlockSize::Kib16,
+            &rec0_meta.erofs_sha256,
+            rec0_meta.erofs_bytes,
+            "txn:caller-spoof"
+        ),
+        Err(StoreError::InvalidOwnerRef { .. })
+    ));
+
+    // Live transaction stages cleanly through `StoreTransaction::ingest_layer_stream`.
+    let mut live_req = IngestLayerRequest::new("ignored-for-txn");
     live_req.compression = LayerCompression::Plain;
-    store
+    live_txn
         .ingest_layer_stream(&live_layer.compressed_bytes[..], &live_req)
         .expect("ingest under live txn");
 
+    // Ingest an orphan layer under a temporary regular owner, then patch `index.json`
+    // to simulate an unclean crash mid-transaction (`txn:orphan-crash-1`) with an unlocked
+    // lock file in `<store>/txns/`.
     let orphan_layer = make_layer(&[("orphan.txt", b"crashed-txn-data")], TestCodec::Plain);
+    let mut orphan_req = IngestLayerRequest::new("temp:seed");
+    orphan_req.compression = LayerCompression::Plain;
+    store
+        .ingest_layer_stream(&orphan_layer.compressed_bytes[..], &orphan_req)
+        .expect("seed orphan layer blob");
+
     let orphan_txn_ref = "txn:orphan-crash-1";
     let orphan_lock = store_dir.join("txns").join("orphan-crash-1.lock");
     fs::create_dir_all(orphan_lock.parent().unwrap()).unwrap();
     fs::write(&orphan_lock, b"abandoned").unwrap();
 
-    let mut orphan_req = IngestLayerRequest::new(orphan_txn_ref);
-    orphan_req.compression = LayerCompression::Plain;
-    store
-        .ingest_layer_stream(&orphan_layer.compressed_bytes[..], &orphan_req)
-        .expect("ingest under simulated crashed txn");
-    store
-        .add_ref(&layers[0].diff_id, orphan_txn_ref)
-        .expect("attach simulated crashed txn ref to pre-owned layer");
+    let index_path = store_dir.join("index.json");
+    let mut index_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    let orphan_key = layer_index_key(&orphan_layer.diff_id, ErofsBlockSize::Kib16);
+    let layer0_key = layer_index_key(&layers[0].diff_id, ErofsBlockSize::Kib16);
+    index_json["layers"][&orphan_key]["refs"] = json!([orphan_txn_ref]);
+    let layer0_refs = index_json["layers"][&layer0_key]["refs"]
+        .as_array_mut()
+        .unwrap();
+    layer0_refs.push(json!(orphan_txn_ref));
+    fs::write(&index_path, serde_json::to_vec_pretty(&index_json).unwrap()).unwrap();
 
     // Run GC from another handle while `live_txn` is still active.
     let gc_store = ErofsLayerStore::open(&store_dir).unwrap();
@@ -1557,6 +1596,635 @@ fn prepare_image_verifies_canonical_store_blob_and_rejects_tampered_hash_or_spoo
     assert_eq!(plan.virtio_blk_attachments.len(), 1);
     assert_eq!(plan.virtio_blk_attachments[0].path, canonical_blob_path);
     assert_ne!(plan.virtio_blk_attachments[0].path, external_copy);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn containerd_runtime_allocates_distinct_blk_slots_and_separates_4k_and_16k_mountpoints() {
+    let root = temp_dir("b3-r2-slots-and-blocksize");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layer = make_layer(&[("etc/dual.txt", b"dual-block-size\n")], TestCodec::Gzip);
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/dual:1",
+        std::slice::from_ref(&layer),
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [layer.diff_id] }
+        }),
+    );
+
+    let store = Arc::new(ErofsLayerStore::open(&store_dir).unwrap());
+    let ingested_4k = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("ingest:dual-4k", ErofsBlockSize::Kib4),
+    )
+    .unwrap();
+    let ingested_16k = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("ingest:dual-16k", ErofsBlockSize::Kib16),
+    )
+    .unwrap();
+
+    // Give the two prepared images distinct digests so both can be prepared concurrently
+    // on a 16 KiB guest runtime (where both 4 KiB and 16 KiB layers are valid `<= PAGE_SIZE`).
+    let mut spec_4k = ingested_4k.image_layer_spec.clone();
+    spec_4k.image_digest =
+        hack_image_store::ImageDigest::parse(sha256_digest(b"image-4k")).unwrap();
+    let mut spec_16k = ingested_16k.image_layer_spec.clone();
+    spec_16k.image_digest =
+        hack_image_store::ImageDigest::parse(sha256_digest(b"image-16k")).unwrap();
+
+    let runtime = ContainerdErofsRuntime::new(
+        Arc::clone(&store),
+        InMemoryGuestTransport::new(),
+        ContainerdPlanOptions::guest_16k(),
+    );
+    let prep_4k = runtime.prepare_image(&spec_4k).unwrap();
+    let prep_16k = runtime.prepare_image(&spec_16k).unwrap();
+
+    let c_4k = runtime
+        .create_container(&ContainerSpec {
+            name: "ctr-4k".to_owned(),
+            image_digest: prep_4k.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect("create 4k container");
+
+    let c_16k = runtime
+        .create_container(&ContainerSpec {
+            name: "ctr-16k".to_owned(),
+            image_digest: prep_16k.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect("create 16k container concurrently without colliding");
+
+    let plan_4k = runtime.container_plan(&c_4k).unwrap();
+    let plan_16k = runtime.container_plan(&c_16k).unwrap();
+
+    assert!(plan_4k.guest_erofs_mounts[0].layer_id.ends_with("-4k"));
+    assert!(plan_16k.guest_erofs_mounts[0].layer_id.ends_with("-16k"));
+    assert_ne!(
+        plan_4k.guest_erofs_mounts[0].mount_point, plan_16k.guest_erofs_mounts[0].mount_point,
+        "4k and 16k variants of the same diff_id must have distinct guest mountpoints"
+    );
+    assert_ne!(
+        plan_4k.virtio_blk_attachments[0].guest_device,
+        plan_16k.virtio_blk_attachments[0].guest_device,
+        "concurrent containers with distinct layers must receive distinct guest virtio-blk devices"
+    );
+    assert_ne!(
+        plan_4k.virtio_blk_attachments[0].id,
+        plan_16k.virtio_blk_attachments[0].id,
+    );
+    assert_eq!(runtime.transport().mounted_erofs_mounts().unwrap().len(), 2);
+    assert_eq!(runtime.transport().attached_virtio_blk().unwrap().len(), 2);
+
+    // Removing the 4k container must unmount only the 4k mountpoint and keep the 16k mount intact.
+    runtime.remove_container(&c_4k, true).unwrap();
+    let remaining_mounts = runtime.transport().mounted_erofs_mounts().unwrap();
+    assert_eq!(remaining_mounts.len(), 1);
+    assert_eq!(
+        remaining_mounts[0].mount_point,
+        plan_16k.guest_erofs_mounts[0].mount_point
+    );
+
+    // Creating a new 4k container reuses the freed device slot cleanly.
+    let c_4k_reused = runtime
+        .create_container(&ContainerSpec {
+            name: "ctr-4k-reused".to_owned(),
+            image_digest: prep_4k.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect("recreate 4k container reusing freed slot");
+    let plan_reused = runtime.container_plan(&c_4k_reused).unwrap();
+    assert_eq!(
+        plan_reused.virtio_blk_attachments[0].guest_device,
+        plan_4k.virtio_blk_attachments[0].guest_device
+    );
+
+    runtime.remove_container(&c_4k_reused, true).unwrap();
+    runtime.remove_container(&c_16k, true).unwrap();
+    assert!(
+        runtime
+            .transport()
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .attached_virtio_blk()
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn containerd_runtime_release_image_retries_after_store_failure_and_blocks_during_inflight_create()
+{
+    use hack_image_store::{
+        ContainerId, ContainerStats, ContainerdErofsPlan, GuestContainerStatus, GuestErofsMount,
+        ImageDigest, OverlayfsMountSpec, VirtioBlkAttachment,
+    };
+    use std::sync::Barrier;
+
+    struct BarrierTransport {
+        inner: InMemoryGuestTransport,
+        enter_mount: Arc<Barrier>,
+        resume_mount: Arc<Barrier>,
+        block_once: std::sync::atomic::AtomicBool,
+    }
+
+    impl GuestRuntimeTransport for BarrierTransport {
+        fn mount_erofs_layers(
+            &self,
+            attachments: &[VirtioBlkAttachment],
+            mounts: &[GuestErofsMount],
+        ) -> Result<(), RuntimeError> {
+            if self
+                .block_once
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.enter_mount.wait();
+                self.resume_mount.wait();
+            }
+            self.inner.mount_erofs_layers(attachments, mounts)
+        }
+        fn unmount_erofs_layers(
+            &self,
+            attachments: &[VirtioBlkAttachment],
+            mounts: &[GuestErofsMount],
+        ) -> Result<(), RuntimeError> {
+            self.inner.unmount_erofs_layers(attachments, mounts)
+        }
+        fn setup_overlay(
+            &self,
+            container_id: &ContainerId,
+            overlay: &OverlayfsMountSpec,
+        ) -> Result<(), RuntimeError> {
+            self.inner.setup_overlay(container_id, overlay)
+        }
+        fn create_crun_container(&self, plan: &ContainerdErofsPlan) -> Result<(), RuntimeError> {
+            self.inner.create_crun_container(plan)
+        }
+        fn start_crun_container(&self, container_id: &ContainerId) -> Result<u32, RuntimeError> {
+            self.inner.start_crun_container(container_id)
+        }
+        fn stop_crun_container(
+            &self,
+            container_id: &ContainerId,
+            timeout_secs: u32,
+        ) -> Result<i32, RuntimeError> {
+            self.inner.stop_crun_container(container_id, timeout_secs)
+        }
+        fn remove_crun_container(
+            &self,
+            container_id: &ContainerId,
+            force: bool,
+        ) -> Result<(), RuntimeError> {
+            self.inner.remove_crun_container(container_id, force)
+        }
+        fn inspect_crun_container(
+            &self,
+            container_id: &ContainerId,
+        ) -> Result<GuestContainerStatus, RuntimeError> {
+            self.inner.inspect_crun_container(container_id)
+        }
+        fn exec_crun_container(
+            &self,
+            container_id: &ContainerId,
+            spec: &ExecSpec,
+        ) -> Result<ExecResult, RuntimeError> {
+            self.inner.exec_crun_container(container_id, spec)
+        }
+        fn stats_crun_container(
+            &self,
+            container_id: &ContainerId,
+        ) -> Result<ContainerStats, RuntimeError> {
+            self.inner.stats_crun_container(container_id)
+        }
+        fn teardown_overlay(
+            &self,
+            container_id: &ContainerId,
+            overlay: &OverlayfsMountSpec,
+        ) -> Result<(), RuntimeError> {
+            self.inner.teardown_overlay(container_id, overlay)
+        }
+        fn run_buildkit(&self, spec: &BuildSpec) -> Result<ImageDigest, RuntimeError> {
+            self.inner.run_buildkit(spec)
+        }
+    }
+
+    let root = temp_dir("b3-r2-release-retry-inflight");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layer = make_layer(&[("etc/release.txt", b"release-test\n")], TestCodec::Gzip);
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/release-retry:1",
+        std::slice::from_ref(&layer),
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [layer.diff_id] }
+        }),
+    );
+
+    let store = Arc::new(ErofsLayerStore::open(&store_dir).unwrap());
+    let ingested = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("ingest:release", ErofsBlockSize::Kib16),
+    )
+    .unwrap();
+
+    let enter_mount = Arc::new(Barrier::new(2));
+    let resume_mount = Arc::new(Barrier::new(2));
+    let transport = BarrierTransport {
+        inner: InMemoryGuestTransport::new(),
+        enter_mount: Arc::clone(&enter_mount),
+        resume_mount: Arc::clone(&resume_mount),
+        block_once: std::sync::atomic::AtomicBool::new(true),
+    };
+    let runtime = Arc::new(ContainerdErofsRuntime::new(
+        Arc::clone(&store),
+        transport,
+        ContainerdPlanOptions::guest_16k(),
+    ));
+
+    let prepared = runtime.prepare_image(&ingested.image_layer_spec).unwrap();
+    // Release the ingest owner so only the runtime's generation-scoped image ref pins the layer.
+    store.release_owner_refs("ingest:release").unwrap();
+
+    // 1. While `create_container` is in flight, `release_image` MUST fail closed.
+    let rt_clone = Arc::clone(&runtime);
+    let digest_clone = prepared.image_digest.clone();
+    let create_handle = std::thread::spawn(move || {
+        rt_clone.create_container(&ContainerSpec {
+            name: "inflight-ctr".to_owned(),
+            image_digest: digest_clone,
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+    });
+
+    enter_mount.wait();
+    let err = runtime
+        .release_image(&prepared.image_digest)
+        .expect_err("release_image must refuse while create_container is in flight");
+    assert!(matches!(err, RuntimeError::InvalidState { .. }));
+    resume_mount.wait();
+
+    let cid = create_handle.join().unwrap().unwrap();
+    runtime.remove_container(&cid, true).unwrap();
+
+    // 2. If store ref release fails during `release_image`, the image stays registered in a
+    //    releasing state (rejecting new creates) and retrying `release_image` succeeds cleanly.
+    let index_path = store_dir.join("index.json");
+    let backup_path = store_dir.join("index.json.bak");
+    fs::rename(&index_path, &backup_path).unwrap();
+    fs::create_dir(&index_path).unwrap();
+
+    let err = runtime
+        .release_image(&prepared.image_digest)
+        .expect_err("release_image must surface store error when index.json is unreadable");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend {
+            operation: "release_image",
+            ..
+        }
+    ));
+
+    // New creates are refused while image is releasing.
+    let create_err = runtime
+        .create_container(&ContainerSpec {
+            name: "blocked-during-release".to_owned(),
+            image_digest: prepared.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect_err("create_container must reject an image that is releasing");
+    assert!(matches!(create_err, RuntimeError::InvalidState { .. }));
+
+    // Restore index.json and retry release_image -> succeeds and GC reclaims the blob.
+    fs::remove_dir(&index_path).unwrap();
+    fs::rename(&backup_path, &index_path).unwrap();
+
+    runtime
+        .release_image(&prepared.image_digest)
+        .expect("retried release_image must succeed");
+    let gc = store.gc_unreferenced().unwrap();
+    assert_eq!(gc.removed_layers, vec![layer.diff_id]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn containerd_runtime_rolls_back_partial_mount_failure_and_retains_retryable_cleanup_when_unmount_fails()
+ {
+    use hack_image_store::{
+        ContainerId, ContainerStats, ContainerdErofsPlan, GuestContainerStatus, GuestErofsMount,
+        ImageDigest, OverlayfsMountSpec, VirtioBlkAttachment,
+    };
+
+    struct PartialMountTransport {
+        inner: InMemoryGuestTransport,
+        fail_after_first_layer: std::sync::atomic::AtomicBool,
+    }
+
+    impl GuestRuntimeTransport for PartialMountTransport {
+        fn mount_erofs_layers(
+            &self,
+            attachments: &[VirtioBlkAttachment],
+            mounts: &[GuestErofsMount],
+        ) -> Result<(), RuntimeError> {
+            if self
+                .fail_after_first_layer
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                && !mounts.is_empty()
+            {
+                // Partially mount the first layer before failing on the remaining layers.
+                self.inner
+                    .mount_erofs_layers(&attachments[..1], &mounts[..1])?;
+                return Err(RuntimeError::Backend {
+                    operation: "mount_erofs_layers",
+                    detail: "injected mid-batch mount failure".to_owned(),
+                });
+            }
+            self.inner.mount_erofs_layers(attachments, mounts)
+        }
+        fn unmount_erofs_layers(
+            &self,
+            attachments: &[VirtioBlkAttachment],
+            mounts: &[GuestErofsMount],
+        ) -> Result<(), RuntimeError> {
+            self.inner.unmount_erofs_layers(attachments, mounts)
+        }
+        fn setup_overlay(
+            &self,
+            container_id: &ContainerId,
+            overlay: &OverlayfsMountSpec,
+        ) -> Result<(), RuntimeError> {
+            self.inner.setup_overlay(container_id, overlay)
+        }
+        fn create_crun_container(&self, plan: &ContainerdErofsPlan) -> Result<(), RuntimeError> {
+            self.inner.create_crun_container(plan)
+        }
+        fn start_crun_container(&self, container_id: &ContainerId) -> Result<u32, RuntimeError> {
+            self.inner.start_crun_container(container_id)
+        }
+        fn stop_crun_container(
+            &self,
+            container_id: &ContainerId,
+            timeout_secs: u32,
+        ) -> Result<i32, RuntimeError> {
+            self.inner.stop_crun_container(container_id, timeout_secs)
+        }
+        fn remove_crun_container(
+            &self,
+            container_id: &ContainerId,
+            force: bool,
+        ) -> Result<(), RuntimeError> {
+            self.inner.remove_crun_container(container_id, force)
+        }
+        fn inspect_crun_container(
+            &self,
+            container_id: &ContainerId,
+        ) -> Result<GuestContainerStatus, RuntimeError> {
+            self.inner.inspect_crun_container(container_id)
+        }
+        fn exec_crun_container(
+            &self,
+            container_id: &ContainerId,
+            spec: &ExecSpec,
+        ) -> Result<ExecResult, RuntimeError> {
+            self.inner.exec_crun_container(container_id, spec)
+        }
+        fn stats_crun_container(
+            &self,
+            container_id: &ContainerId,
+        ) -> Result<ContainerStats, RuntimeError> {
+            self.inner.stats_crun_container(container_id)
+        }
+        fn teardown_overlay(
+            &self,
+            container_id: &ContainerId,
+            overlay: &OverlayfsMountSpec,
+        ) -> Result<(), RuntimeError> {
+            self.inner.teardown_overlay(container_id, overlay)
+        }
+        fn run_buildkit(&self, spec: &BuildSpec) -> Result<ImageDigest, RuntimeError> {
+            self.inner.run_buildkit(spec)
+        }
+    }
+
+    let root = temp_dir("b3-r2-partial-mount-rollback");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layer0 = make_layer(&[("base.txt", b"layer0\n")], TestCodec::Gzip);
+    let layer1 = make_layer(&[("top.txt", b"layer1\n")], TestCodec::Zstd);
+    let layers = vec![layer0, layer1];
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/partial-mount:1",
+        &layers,
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [layers[0].diff_id, layers[1].diff_id] }
+        }),
+    );
+
+    let store = Arc::new(ErofsLayerStore::open(&store_dir).unwrap());
+    let ingested = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("ingest:partial", ErofsBlockSize::Kib16),
+    )
+    .unwrap();
+    store.release_owner_refs("ingest:partial").unwrap();
+
+    let transport = PartialMountTransport {
+        inner: InMemoryGuestTransport::new(),
+        fail_after_first_layer: std::sync::atomic::AtomicBool::new(true),
+    };
+    let runtime = ContainerdErofsRuntime::new(
+        Arc::clone(&store),
+        transport,
+        ContainerdPlanOptions::guest_16k(),
+    );
+    let prepared = runtime.prepare_image(&ingested.image_layer_spec).unwrap();
+
+    // Part A: partial mount fails, rollback unmount succeeds -> guest mounts cleaned up and no pins leaked.
+    let err = runtime
+        .create_container(&ContainerSpec {
+            name: "partial-ok-rollback".to_owned(),
+            image_digest: prepared.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect_err("mid-batch mount failure must fail create_container");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend {
+            operation: "mount_erofs_layers",
+            ..
+        }
+    ));
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty(),
+        "partial mount must be rolled back immediately on failure"
+    );
+    assert!(runtime.pending_cleanup_containers().unwrap().is_empty());
+    let (rec0, _) = store.get_layer(&layers[0].diff_id).unwrap().unwrap();
+    assert!(
+        !rec0
+            .refs
+            .iter()
+            .any(|r| r.starts_with("runtime:container:"))
+    );
+
+    // Part B: partial mount fails AND rollback unmount ALSO fails -> runtime must retain
+    // store pins, mount claims, and a retryable cleanup record until removal succeeds.
+    runtime
+        .transport()
+        .fail_after_first_layer
+        .store(true, std::sync::atomic::Ordering::Release);
+    runtime
+        .transport()
+        .inner
+        .fail_next_operation("unmount_erofs_layers", "transient guest unmount EBUSY")
+        .unwrap();
+
+    let err = runtime
+        .create_container(&ContainerSpec {
+            name: "partial-failed-rollback".to_owned(),
+            image_digest: prepared.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect_err("mid-batch mount failure with failed rollback must return error");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend {
+            operation: "mount_erofs_layers",
+            ..
+        }
+    ));
+
+    // Layer 0 is still mounted in guest; store pin and pending cleanup record MUST be retained!
+    assert_eq!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (rec0, _) = store.get_layer(&layers[0].diff_id).unwrap().unwrap();
+    assert!(
+        rec0.refs
+            .iter()
+            .any(|r| r.starts_with("runtime:container:")),
+        "store pin must remain held while failed rollback leaves guest mounts active"
+    );
+    assert!(
+        matches!(
+            runtime.release_image(&prepared.image_digest),
+            Err(RuntimeError::InvalidState { .. })
+        ),
+        "release_image must fail closed while pending cleanup holds mounted layers"
+    );
+
+    let pending = runtime.pending_cleanup_containers().unwrap();
+    assert_eq!(pending.len(), 1);
+
+    // Retry cleanup via `remove_container` once guest transport recovers -> cleans everything up.
+    runtime.remove_container(&pending[0], true).unwrap();
+    assert!(runtime.pending_cleanup_containers().unwrap().is_empty());
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .attached_virtio_blk()
+            .unwrap()
+            .is_empty()
+    );
+    runtime.release_image(&prepared.image_digest).unwrap();
+    let gc = store.gc_unreferenced().unwrap();
+    assert_eq!(gc.removed_layers.len(), 2);
 
     let _ = fs::remove_dir_all(&root);
 }

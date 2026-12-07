@@ -724,7 +724,10 @@ fn end_to_end_vmm_supervisor_full_v2_lifecycle() {
     //   - CAP_DAEMON: DaemonStart(Containerd) + DaemonStatus -> Running
     // -----------------------------------------------------------------------
     let mut supervisor =
-        VmmSupervisor::from_vm_config(&vm_config, PowerControllerConfig::default());
+        VmmSupervisor::from_vm_config(&vm_config, PowerControllerConfig::default())
+            .with_control_transport(Arc::new(hack_vmm::control_client::MockControlClient::new(
+                2048, 2,
+            )));
 
     let plan = BootstrapPlan::new()
         .with_owner_token("owner-token-e2e-v51")
@@ -1713,4 +1716,69 @@ fn initramfs_embedded_owner_token_verifies_via_agent_production_path() {
         .expect("embedded initramfs owner token must verify via agent production path");
     assert!(boot_report.owner_detail.is_some());
     assert!(supervisor.is_bootstrapped());
+}
+
+#[test]
+fn supervisor_without_control_transport_never_fabricates_resize_or_freeze_state() {
+    use hack_vmm::control_client::MockControlClient;
+
+    let harness = TestAgentHarness::start("owner-token-no-ctrl");
+    let mut session =
+        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
+
+    let vm_cfg = VmConfig::builder()
+        .initial_vcpus(2)
+        .max_vcpus(4)
+        .initial_memory_mib(2048)
+        .max_memory_mib(6144)
+        .build()
+        .unwrap();
+    let power_cfg = PowerControllerConfig {
+        idle_freeze_delay_ms: 5_000,
+        quiesce_timeout_ms: 1_000,
+    };
+    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, power_cfg);
+    assert!(!supervisor.has_control_transport());
+
+    // 1. Trigger scale-up pressure with NO control transport attached:
+    //    must not commit fictional balloon or vCPU targets.
+    {
+        let mut mem = harness.system.mem.lock().unwrap();
+        mem.available_kib = 64 * 1024;
+    }
+    harness.system.flush_meminfo();
+    let initial_balloon = supervisor.memory_controller().current_balloon_mib();
+    let initial_vcpus = supervisor.memory_controller().online_vcpus();
+    let mem_tick = supervisor
+        .tick_memory(&mut session, HostMemoryPressure::Normal, 1, 1_000)
+        .expect("memory tick without control transport succeeds without faking host actions");
+    assert!(mem_tick.balloon_target_mib.is_none());
+    assert!(mem_tick.vcpu_target.is_none());
+    assert!(mem_tick.control_memory_reply.is_none());
+    assert!(mem_tick.control_vcpu_reply.is_none());
+    assert_eq!(mem_tick.current_balloon_mib, initial_balloon);
+    assert_eq!(mem_tick.online_vcpus, initial_vcpus);
+
+    // 2. Trigger idle freeze with NO control transport attached:
+    //    must fail closed rather than falsely claiming Frozen/vcpus_frozen.
+    assert_eq!(
+        supervisor.tick_power(&mut session, 0, 10_000).unwrap(),
+        PowerState::Running
+    );
+    let freeze_err = supervisor
+        .tick_power(&mut session, 0, 15_000)
+        .expect_err("freeze without control transport must fail closed");
+    assert!(matches!(freeze_err, VmmError::Supervisor { .. }));
+    assert!(!supervisor.is_vcpus_frozen());
+    assert_eq!(supervisor.freeze_count(), 0);
+    assert_ne!(supervisor.power_state(), PowerState::Frozen);
+
+    // 3. Once a control transport IS supplied, pending freeze completes cleanly.
+    let ctrl = MockControlClient::new(2048, 2);
+    let frozen = supervisor
+        .tick_power_with_control(&mut session, Some(&ctrl), 0, 16_000)
+        .expect("pending freeze succeeds once control transport is supplied");
+    assert_eq!(frozen, PowerState::Frozen);
+    assert!(supervisor.is_vcpus_frozen());
+    assert_eq!(supervisor.freeze_count(), 1);
 }

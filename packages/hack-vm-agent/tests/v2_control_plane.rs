@@ -851,9 +851,10 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
             })
         }
 
-        fn stop_all_containers(&self) {
+        fn stop_all_containers(&self) -> bool {
             self.stop_all_calls.fetch_add(1, Ordering::SeqCst);
             self.slots.lock().unwrap().clear();
+            true
         }
     }
 

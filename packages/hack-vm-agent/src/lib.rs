@@ -232,7 +232,7 @@ impl Agent {
         self.daemons.close_admission();
     }
 
-    fn close_admission_and_settle(&self) {
+    fn close_admission_and_settle(&self) -> bool {
         {
             let mut state = self
                 .admission
@@ -251,10 +251,10 @@ impl Agent {
         let settle_deadline = Instant::now() + Duration::from_millis(500);
         while state.in_flight > 0 {
             let Some(remaining) = settle_deadline.checked_duration_since(Instant::now()) else {
-                break;
+                return false;
             };
             if remaining.is_zero() {
-                break;
+                return false;
             }
             let (guard, wait_res) = self
                 .admission_cv
@@ -262,9 +262,10 @@ impl Agent {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = guard;
             if wait_res.timed_out() {
-                break;
+                return state.in_flight == 0;
             }
         }
+        true
     }
 
     fn stop_all_jobs(&self, grace: Duration) {
@@ -340,29 +341,35 @@ impl Agent {
         }
     }
 
-    fn run_shutdown_cleanup_once(&self) {
+    fn run_shutdown_cleanup_once(&self, notify_system_shutdown: bool) -> bool {
         let mut done = self
             .cleanup_done
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *done {
-            return;
+            return true;
         }
-        self.close_admission_and_settle();
+        let admission_settled = self.close_admission_and_settle();
         self.stop_all_jobs(Duration::from_millis(500));
         self.port_forwards.stop_all();
-        self.containers.stop_all_containers();
+        let containers_settled = self.containers.stop_all_containers();
         self.sockets.stop_all();
         self.daemons.stop_all();
-        self.system.on_shutdown();
-        *done = true;
+        if notify_system_shutdown {
+            self.system.on_shutdown();
+        }
+        let settled = admission_settled && containers_settled;
+        if settled {
+            *done = true;
+        }
+        settled
     }
 
     /// Close request admission atomically, settle in-flight starts, terminate and reap all owned
     /// jobs, port forwarders, persistent containers, socket bridges, and managed daemons, invoke
     /// `SystemOps::on_shutdown`, and signal the accept loop and job supervisor to exit.
     pub fn trigger_shutdown(&self) {
-        self.run_shutdown_cleanup_once();
+        let _ = self.run_shutdown_cleanup_once(true);
         {
             let _guard = self
                 .jobs
@@ -393,11 +400,15 @@ impl Agent {
             if !first_shutdown {
                 return Response::Conflict {};
             }
-            // Close sub-registry admission immediately before syncing and sweeping so no other
-            // peer can admit new work while shutdown is running.
+            // Close sub-registry admission immediately and settle all in-flight workloads
+            // before syncing and reporting `ShuttingDown`. If cleanup cannot settle within
+            // budget, fail closed with `Unknown` rather than claiming a clean shutdown.
             self.close_subregistry_admission();
+            if !self.run_shutdown_cleanup_once(false) {
+                return Response::Unknown {};
+            }
             let reply = power::prepare_shutdown(self.system.as_ref(), sync_first);
-            self.run_shutdown_cleanup_once();
+            self.system.on_shutdown();
             return reply;
         }
 
@@ -1028,7 +1039,7 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
             peers.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    agent.run_shutdown_cleanup_once();
+    let _ = agent.run_shutdown_cleanup_once(true);
     agent.work.notify_all();
     let _ = supervisor_handle.join();
     wait_for_peers_drain(&peers, Duration::from_millis(250));
@@ -1139,7 +1150,7 @@ pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
             peers.fetch_sub(1, Ordering::AcqRel);
         }
     }
-    agent.run_shutdown_cleanup_once();
+    let _ = agent.run_shutdown_cleanup_once(true);
     agent.work.notify_all();
     let _ = supervisor_handle.join();
     wait_for_peers_drain(&peers, Duration::from_millis(250));
@@ -1557,5 +1568,64 @@ mod tests {
         assert!(read_bounded_guest_file(Path::new("/tmp/../etc/passwd")).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct TestSystemOps {
+        proc_root: PathBuf,
+    }
+
+    impl SystemOps for TestSystemOps {
+        fn proc_root(&self) -> &Path {
+            &self.proc_root
+        }
+
+        fn sync(&self) {}
+
+        fn set_realtime_clock(&self, host_unix_ns: u64) -> io::Result<u64> {
+            Ok(host_unix_ns)
+        }
+    }
+
+    struct SettlingContainerOps {
+        settles: bool,
+    }
+
+    impl ContainerOps for SettlingContainerOps {
+        fn run_container(
+            &self,
+            _input: &ContainerRunInput,
+        ) -> io::Result<container::ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+
+        fn stop_all_containers(&self) -> bool {
+            self.settles
+        }
+    }
+
+    #[test]
+    fn shutdown_returns_unknown_when_container_cleanup_does_not_settle() {
+        let system = Arc::new(TestSystemOps {
+            proc_root: PathBuf::from("/proc"),
+        });
+
+        let stuck_agent = Agent::new(
+            "boot-1".into(),
+            "inc-1".into(),
+            "6.12.0".into(),
+            system.clone(),
+        )
+        .with_containers(Arc::new(SettlingContainerOps { settles: false }));
+        assert_eq!(
+            stuck_agent.dispatch(Request::Shutdown { sync_first: false }),
+            Response::Unknown {}
+        );
+
+        let clean_agent = Agent::new("boot-1".into(), "inc-2".into(), "6.12.0".into(), system)
+            .with_containers(Arc::new(SettlingContainerOps { settles: true }));
+        assert_eq!(
+            clean_agent.dispatch(Request::Shutdown { sync_first: false }),
+            Response::ShuttingDown {}
+        );
     }
 }

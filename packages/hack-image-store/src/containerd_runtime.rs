@@ -21,8 +21,8 @@
 //!   reclaim unreferenced EROFS blobs cleanly.
 
 use crate::containerd::{
-    ContainerdErofsPlan, ContainerdPlanOptions, GuestErofsMount, MAX_PLAN_LAYERS,
-    OverlayfsMountSpec, VirtioBlkAttachment,
+    ContainerdErofsPlan, ContainerdPlanOptions, ErofsMountSource, GuestErofsMount, MAX_PLAN_LAYERS,
+    OverlayfsMountSpec, VirtioBlkAttachment, virtio_blk_device_path,
 };
 use crate::erofs::ErofsBlockSize;
 use crate::error::{RuntimeError, StoreError};
@@ -133,30 +133,54 @@ pub trait GuestRuntimeTransport: Send + Sync {
 ///
 /// Enforces Linux `erofs` page-size compatibility (`block_size <= guest_page_size`),
 /// resolves and cryptographically verifies canonical layer blobs directly from
-/// [`ErofsLayerStore`], tracks guest lower-layer mount ownership, serializes per-container
-/// lifecycle transitions, and delegates guest operations to `T`.
+/// [`ErofsLayerStore`], tracks guest lower-layer mount ownership and unique `virtio-blk`
+/// device slots, serializes image prepare/release and per-container lifecycle transitions,
+/// and delegates guest operations to `T`.
 pub struct ContainerdErofsRuntime<T: GuestRuntimeTransport> {
     store: Arc<ErofsLayerStore>,
     transport: T,
     plan_options: ContainerdPlanOptions,
-    /// Serializes guest lower-layer mount/unmount operations against `layer_mount_claims`.
-    /// Lock ordering: `per-container lifecycle_lock` -> `layer_ops_lock` -> `state`.
+    /// Serializes `prepare_image` and `release_image` operations.
+    /// Lock ordering: `image_ops_lock` -> `per-container lifecycle_lock` -> `layer_ops_lock` -> `state`.
+    image_ops_lock: Mutex<()>,
+    /// Serializes guest lower-layer mount/unmount operations against `active_layer_mounts`.
     layer_ops_lock: Mutex<()>,
     state: Mutex<RuntimeRegistry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LayerMountKey {
+    mount_point: String,
+    erofs_sha256: String,
+    block_size: ErofsBlockSize,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveLayerMount {
+    slot_index: Option<usize>,
+    attachment: Option<VirtioBlkAttachment>,
+    mount: GuestErofsMount,
+    holders: BTreeSet<ContainerId>,
 }
 
 #[derive(Debug, Default)]
 struct RuntimeRegistry {
     next_container_seq: u64,
+    next_image_gen: u64,
     images: BTreeMap<ImageDigest, PreparedImageRecord>,
+    /// Count of in-flight `create_container` calls referencing each image digest
+    /// before their container record is committed into `containers`.
+    in_flight_image_creates: BTreeMap<ImageDigest, usize>,
     containers: BTreeMap<ContainerId, ManagedContainer>,
     names: BTreeMap<String, ContainerId>,
     reserved_names: BTreeSet<String>,
-    /// Active guest EROFS lowerdir mount point -> set of containers claiming it.
-    layer_mount_claims: BTreeMap<String, BTreeSet<ContainerId>>,
+    /// Active guest EROFS lowerdir mounts keyed by exact `(mount_point, erofs_sha256, block_size)`.
+    active_layer_mounts: BTreeMap<LayerMountKey, ActiveLayerMount>,
+    /// Guest `virtio-blk` slot indices currently assigned to mounted EROFS lower layers.
+    used_blk_slots: BTreeSet<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PreparedImageLayer {
     diff_id: String,
     block_size: ErofsBlockSize,
@@ -169,6 +193,7 @@ struct PreparedImageRecord {
     prepared: PreparedImage,
     layers: Vec<PreparedImageLayer>,
     image_owner_ref: String,
+    releasing: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -189,9 +214,28 @@ struct ManagedContainer {
     pid: Option<u32>,
     labels: BTreeMap<String, String>,
     plan: ContainerdErofsPlan,
+    layer_keys: Vec<LayerMountKey>,
     container_owner_ref: String,
     lifecycle_lock: Arc<Mutex<()>>,
     cleanup: ContainerCleanupProgress,
+}
+
+struct InFlightCreateGuard<'a> {
+    state: &'a Mutex<RuntimeRegistry>,
+    image_digest: ImageDigest,
+}
+
+impl Drop for InFlightCreateGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(count) = guard.in_flight_image_creates.get_mut(&self.image_digest)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.in_flight_image_creates.remove(&self.image_digest);
+            }
+        }
+    }
 }
 
 impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
@@ -205,9 +249,11 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
             store,
             transport,
             plan_options,
+            image_ops_lock: Mutex::new(()),
             layer_ops_lock: Mutex::new(()),
             state: Mutex::new(RuntimeRegistry {
                 next_container_seq: 1,
+                next_image_gen: 1,
                 ..RuntimeRegistry::default()
             }),
         }
@@ -243,12 +289,39 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
             })
     }
 
-    /// Release a previously prepared image from this runtime and unpin its
-    /// `runtime:image:<digest>` references in [`ErofsLayerStore`].
+    /// List container IDs currently awaiting retryable cleanup (for example after a partial
+    /// creation rollback or failed `remove_container` teardown).
     ///
-    /// Fails closed with [`RuntimeError::InvalidState`] if any container referencing
-    /// `image_digest` still exists.
+    /// Callers can retry teardown on each returned ID via [`ContainerRuntime::remove_container`].
+    pub fn pending_cleanup_containers(&self) -> Result<Vec<ContainerId>, RuntimeError> {
+        let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+            operation: "pending_cleanup_containers",
+            detail: "containerd runtime state lock poisoned".to_owned(),
+        })?;
+        Ok(guard
+            .containers
+            .values()
+            .filter(|c| c.cleanup.removing)
+            .map(|c| c.id.clone())
+            .collect())
+    }
+
+    /// Release a previously prepared image from this runtime and unpin its
+    /// generation-scoped `runtime:image:<digest>:g<gen>` references in [`ErofsLayerStore`].
+    ///
+    /// Fails closed with [`RuntimeError::InvalidState`] if any container (including pending
+    /// cleanup records) or in-flight `create_container` call still references `image_digest`.
+    /// If store ref release fails, the prepared image remains registered in a releasing state
+    /// so `release_image` can be retried without leaking store pins.
     pub fn release_image(&self, image_digest: &ImageDigest) -> Result<(), RuntimeError> {
+        let _image_guard = self
+            .image_ops_lock
+            .lock()
+            .map_err(|_| RuntimeError::Backend {
+                operation: "release_image",
+                detail: "containerd runtime image ops lock poisoned".to_owned(),
+            })?;
+
         let image_owner_ref = {
             let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "release_image",
@@ -267,12 +340,27 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
                     ),
                 });
             }
-            let Some(removed) = guard.images.remove(image_digest) else {
+            if guard
+                .in_flight_image_creates
+                .get(image_digest)
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                return Err(RuntimeError::InvalidState {
+                    container_id: image_digest.to_string(),
+                    detail: format!(
+                        "cannot release prepared image '{image_digest}' while container creation is in flight"
+                    ),
+                });
+            }
+            let Some(record) = guard.images.get_mut(image_digest) else {
                 return Err(RuntimeError::ImageNotFound {
                     image_digest: image_digest.to_string(),
                 });
             };
-            removed.image_owner_ref
+            record.releasing = true;
+            record.image_owner_ref.clone()
         };
 
         self.store
@@ -281,15 +369,27 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
                 operation: "release_image",
                 detail: format!("failed to release store refs for '{image_owner_ref}': {e}"),
             })?;
+
+        let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+            operation: "release_image",
+            detail: "containerd runtime state lock poisoned".to_owned(),
+        })?;
+        guard.images.remove(image_digest);
         Ok(())
     }
 
-    fn rollback_layer_refs(&self, layers: &[(String, ErofsBlockSize)], owner_ref: &str) {
+    fn rollback_layer_refs(&self, layers: &[(String, ErofsBlockSize)], owner_ref: &str) -> bool {
+        let mut all_ok = true;
         for (diff_id, block_size) in layers {
-            let _ = self
+            if self
                 .store
-                .release_ref_with_block_size(diff_id, *block_size, owner_ref);
+                .release_ref_with_block_size(diff_id, *block_size, owner_ref)
+                .is_err()
+            {
+                all_ok = false;
+            }
         }
+        all_ok
     }
 
     fn get_lifecycle_lock(
@@ -436,15 +536,24 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
         ))
     }
 
-    /// Compute the unshared subset of `plan`'s lower layers owned exclusively by `container_id`,
-    /// unmount/detach them via the transport, and release `container_id`'s mount claims.
+    /// Compute the unshared subset of `layer_keys` owned exclusively by `container_id`,
+    /// unmount/detach them via the transport, and release `container_id`'s mount claims and
+    /// `virtio-blk` device slots ONLY AFTER the transport succeeds.
     ///
     /// Caller MUST hold `self.layer_ops_lock`.
     fn unmount_and_unclaim_unused_layers(
         &self,
         container_id: &ContainerId,
-        plan: &ContainerdErofsPlan,
+        layer_keys: &[LayerMountKey],
     ) -> Result<(), RuntimeError> {
+        let mut unique_keys = Vec::with_capacity(layer_keys.len());
+        let mut seen = BTreeSet::new();
+        for key in layer_keys {
+            if seen.insert(key.clone()) {
+                unique_keys.push(key.clone());
+            }
+        }
+
         let (unshared_attachments, unshared_mounts) = {
             let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "unmount_erofs_layers",
@@ -452,17 +561,15 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
             })?;
             let mut mounts = Vec::new();
             let mut attachments = Vec::new();
-            for (idx, mount) in plan.guest_erofs_mounts.iter().enumerate() {
-                let is_unshared = match guard.layer_mount_claims.get(&mount.mount_point) {
-                    None => true,
-                    Some(holders) => {
-                        holders.is_empty() || (holders.len() == 1 && holders.contains(container_id))
-                    }
-                };
-                if is_unshared {
-                    mounts.push(mount.clone());
-                    if let Some(att) = plan.virtio_blk_attachments.get(idx) {
-                        attachments.push(att.clone());
+            for key in &unique_keys {
+                if let Some(entry) = guard.active_layer_mounts.get(key) {
+                    let is_unshared = entry.holders.is_empty()
+                        || (entry.holders.len() == 1 && entry.holders.contains(container_id));
+                    if is_unshared {
+                        mounts.push(entry.mount.clone());
+                        if let Some(att) = &entry.attachment {
+                            attachments.push(att.clone());
+                        }
                     }
                 }
             }
@@ -478,15 +585,56 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
             operation: "unmount_erofs_layers",
             detail: "containerd runtime state lock poisoned".to_owned(),
         })?;
-        for mount in &plan.guest_erofs_mounts {
-            if let Some(holders) = guard.layer_mount_claims.get_mut(&mount.mount_point) {
-                holders.remove(container_id);
-                if holders.is_empty() {
-                    guard.layer_mount_claims.remove(&mount.mount_point);
+        for key in &unique_keys {
+            let mut empty_slot = None;
+            let mut remove_entry = false;
+            if let Some(entry) = guard.active_layer_mounts.get_mut(key) {
+                entry.holders.remove(container_id);
+                if entry.holders.is_empty() {
+                    empty_slot = entry.slot_index;
+                    remove_entry = true;
+                }
+            }
+            if remove_entry {
+                guard.active_layer_mounts.remove(key);
+                if let Some(slot) = empty_slot {
+                    guard.used_blk_slots.remove(&slot);
                 }
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_cleanup_container(
+        &self,
+        container_id: ContainerId,
+        spec: &ContainerSpec,
+        plan: ContainerdErofsPlan,
+        layer_keys: Vec<LayerMountKey>,
+        container_owner_ref: String,
+        cleanup: ContainerCleanupProgress,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.reserved_names.remove(&spec.name);
+            guard.names.insert(spec.name.clone(), container_id.clone());
+            guard.containers.insert(
+                container_id.clone(),
+                ManagedContainer {
+                    id: container_id,
+                    name: spec.name.clone(),
+                    image_digest: spec.image_digest.clone(),
+                    state: ContainerState::Stopped { exit_code: 0 },
+                    pid: None,
+                    labels: spec.labels.clone(),
+                    plan,
+                    layer_keys,
+                    container_owner_ref,
+                    lifecycle_lock: Arc::new(Mutex::new(())),
+                    cleanup,
+                },
+            );
+        }
     }
 }
 
@@ -515,13 +663,24 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             });
         }
 
-        let image_owner_ref = format!("runtime:image:{}", spec.image_digest);
-        let already_prepared = {
-            let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+        let _image_guard = self
+            .image_ops_lock
+            .lock()
+            .map_err(|_| RuntimeError::Backend {
+                operation: "prepare_image",
+                detail: "containerd runtime image ops lock poisoned".to_owned(),
+            })?;
+
+        // Allocate a unique generation-scoped owner ref so a failed re-prepare can roll
+        // back only its own pins without ever unpinning an already-prepared image.
+        let image_owner_ref = {
+            let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "prepare_image",
                 detail: "containerd runtime state lock poisoned".to_owned(),
             })?;
-            guard.images.contains_key(&spec.image_digest)
+            let generation = guard.next_image_gen;
+            guard.next_image_gen = guard.next_image_gen.saturating_add(1);
+            format!("runtime:image:{}:g{generation}", spec.image_digest)
         };
 
         // Resolve every layer directly against canonical `ErofsLayerStore` metadata,
@@ -535,7 +694,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
         }
 
         // Verify on-disk canonical blob SHA-256 + header under the store lock and pin
-        // `runtime:image:<digest>` in `ErofsLayerStore`.
+        // `runtime:image:<digest>:g<gen>` in `ErofsLayerStore`.
         let mut pinned_keys: Vec<(String, ErofsBlockSize)> =
             Vec::with_capacity(resolved_layers.len());
         let mut pinned_layers: Vec<PreparedImageLayer> = Vec::with_capacity(resolved_layers.len());
@@ -552,9 +711,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             ) {
                 Ok(pair) => pair,
                 Err(source) => {
-                    if !already_prepared {
-                        self.rollback_layer_refs(&pinned_keys, &image_owner_ref);
-                    }
+                    let _ = self.rollback_layer_refs(&pinned_keys, &image_owner_ref);
                     return Err(RuntimeError::InvalidLayer {
                         path: canonical_path,
                         source,
@@ -582,18 +739,48 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             erofs_layers,
         };
 
-        let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
-            operation: "prepare_image",
-            detail: "containerd runtime state lock poisoned".to_owned(),
-        })?;
-        guard.images.insert(
-            spec.image_digest.clone(),
-            PreparedImageRecord {
-                prepared: prepared.clone(),
-                layers: pinned_layers,
-                image_owner_ref,
-            },
-        );
+        let superseded_owner_ref = {
+            let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+                operation: "prepare_image",
+                detail: "containerd runtime state lock poisoned".to_owned(),
+            })?;
+            if let Some(existing) = guard.images.get(&spec.image_digest)
+                && guard
+                    .in_flight_image_creates
+                    .get(&spec.image_digest)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+                && existing.layers != pinned_layers
+            {
+                drop(guard);
+                let _ = self.rollback_layer_refs(&pinned_keys, &image_owner_ref);
+                return Err(RuntimeError::InvalidState {
+                    container_id: spec.image_digest.to_string(),
+                    detail: format!(
+                        "cannot replace prepared image '{}' with different layers while container creation is in flight",
+                        spec.image_digest
+                    ),
+                });
+            }
+            guard
+                .images
+                .insert(
+                    spec.image_digest.clone(),
+                    PreparedImageRecord {
+                        prepared: prepared.clone(),
+                        layers: pinned_layers,
+                        image_owner_ref,
+                        releasing: false,
+                    },
+                )
+                .map(|old| old.image_owner_ref)
+        };
+
+        if let Some(old_owner_ref) = superseded_owner_ref {
+            let _ = self.store.release_owner_refs(&old_owner_ref);
+        }
+
         Ok(prepared)
     }
 
@@ -609,7 +796,8 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             });
         }
 
-        // Phase 1: check name uniqueness, resolve prepared image, reserve name & container ID.
+        // Phase 1: check name uniqueness, resolve prepared image (rejecting releasing images),
+        // register an in-flight create guard, and reserve name & container ID.
         let (container_id, image_record) = {
             let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "create_container",
@@ -625,11 +813,29 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     image_digest: spec.image_digest.to_string(),
                 });
             };
+            if image_record.releasing {
+                return Err(RuntimeError::InvalidState {
+                    container_id: spec.image_digest.to_string(),
+                    detail: format!(
+                        "cannot create container while prepared image '{}' is releasing",
+                        spec.image_digest
+                    ),
+                });
+            }
             let seq = guard.next_container_seq;
             guard.next_container_seq = guard.next_container_seq.saturating_add(1);
             let id = ContainerId::new(format!("ctr-{seq:06}"))?;
             guard.reserved_names.insert(spec.name.clone());
+            *guard
+                .in_flight_image_creates
+                .entry(spec.image_digest.clone())
+                .or_insert(0) += 1;
             (id, image_record)
+        };
+
+        let _in_flight_guard = InFlightCreateGuard {
+            state: &self.state,
+            image_digest: spec.image_digest.clone(),
         };
 
         let release_reservation = |state: &Mutex<RuntimeRegistry>, name: &str| {
@@ -658,7 +864,8 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             ) {
                 Ok(pair) => pair,
                 Err(source) => {
-                    self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                    let _ =
+                        self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
                     release_reservation(&self.state, &spec.name);
                     return Err(RuntimeError::InvalidLayer {
                         path: fallback_path.clone(),
@@ -673,7 +880,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
         // Phase 3: build verified `ContainerdErofsPlan` using ONLY the verified canonical paths.
         let mut canonical_prepared = image_record.prepared.clone();
         canonical_prepared.erofs_layers = canonical_erofs_paths;
-        let plan = match ContainerdErofsPlan::plan_verified(
+        let mut plan = match ContainerdErofsPlan::plan_verified(
             &canonical_prepared,
             &container_id,
             spec,
@@ -681,45 +888,266 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
         ) {
             Ok(plan) => plan,
             Err(err) => {
-                self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                let _ = self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
                 release_reservation(&self.state, &spec.name);
                 return Err(err);
             }
         };
 
-        // Phase 4a: mount EROFS lower layers and record lower-layer mount ownership claims under
-        // `layer_ops_lock` so concurrent removals cannot unmount a shared lower layer.
+        // Phase 4a: allocate collision-free guest `virtio-blk` slots, mount only unmounted
+        // EROFS lower layers keyed by exact `(mount_point, erofs_sha256, block_size)`, and
+        // record mount ownership claims under `layer_ops_lock`.
+        let mut layer_keys: Vec<LayerMountKey> = Vec::with_capacity(plan.guest_erofs_mounts.len());
         {
             let _layer_guard = self.layer_ops_lock.lock().map_err(|_| {
-                self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                let _ = self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
                 release_reservation(&self.state, &spec.name);
                 RuntimeError::Backend {
                     operation: "create_container",
                     detail: "containerd runtime layer ops lock poisoned".to_owned(),
                 }
             })?;
-            if let Err(err) = self
-                .transport
-                .mount_erofs_layers(&plan.virtio_blk_attachments, &plan.guest_erofs_mounts)
+
+            struct PendingNewMount {
+                key: LayerMountKey,
+                slot_index: Option<usize>,
+                attachment: Option<VirtioBlkAttachment>,
+                mount: GuestErofsMount,
+            }
+
+            let mut pending_new: Vec<PendingNewMount> = Vec::new();
+            let mut pending_by_key: BTreeMap<LayerMountKey, usize> = BTreeMap::new();
+            let mut reused_keys: Vec<LayerMountKey> = Vec::new();
+            let mut batch_slots: BTreeSet<usize> = BTreeSet::new();
+
             {
-                self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
-                release_reservation(&self.state, &spec.name);
+                let guard = self.state.lock().map_err(|_| {
+                    let _ =
+                        self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                    release_reservation(&self.state, &spec.name);
+                    RuntimeError::Backend {
+                        operation: "create_container",
+                        detail: "containerd runtime state lock poisoned".to_owned(),
+                    }
+                })?;
+
+                let has_blk_attachments =
+                    plan.virtio_blk_attachments.len() == plan.guest_erofs_mounts.len();
+
+                for (idx, layer) in image_record.layers.iter().enumerate() {
+                    let mount_point = plan.guest_erofs_mounts[idx].mount_point.clone();
+                    let key = LayerMountKey {
+                        mount_point: mount_point.clone(),
+                        erofs_sha256: layer.erofs_sha256.clone(),
+                        block_size: layer.block_size,
+                    };
+
+                    if let Some(conflict_key) = guard
+                        .active_layer_mounts
+                        .keys()
+                        .find(|k| k.mount_point == mount_point && *k != &key)
+                        .cloned()
+                    {
+                        drop(guard);
+                        let _ = self
+                            .rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                        release_reservation(&self.state, &spec.name);
+                        return Err(RuntimeError::InvalidState {
+                            container_id: container_id.to_string(),
+                            detail: format!(
+                                "guest mountpoint '{}' is already mounted for ({}, {}), conflicting with ({}, {})",
+                                mount_point,
+                                conflict_key.erofs_sha256,
+                                conflict_key.block_size.human_label(),
+                                key.erofs_sha256,
+                                key.block_size.human_label()
+                            ),
+                        });
+                    }
+
+                    if let Some(existing) = guard.active_layer_mounts.get(&key) {
+                        plan.guest_erofs_mounts[idx].source = existing.mount.source.clone();
+                        plan.guest_erofs_mounts[idx].options = existing.mount.options.clone();
+                        plan.guest_erofs_mounts[idx].mount_argv = existing.mount.mount_argv.clone();
+                        if has_blk_attachments && let Some(att) = &existing.attachment {
+                            plan.virtio_blk_attachments[idx] = att.clone();
+                        }
+                        reused_keys.push(key.clone());
+                        layer_keys.push(key);
+                        continue;
+                    }
+
+                    if let Some(&pending_idx) = pending_by_key.get(&key) {
+                        let existing = &pending_new[pending_idx];
+                        plan.guest_erofs_mounts[idx].source = existing.mount.source.clone();
+                        plan.guest_erofs_mounts[idx].options = existing.mount.options.clone();
+                        plan.guest_erofs_mounts[idx].mount_argv = existing.mount.mount_argv.clone();
+                        if has_blk_attachments && let Some(att) = &existing.attachment {
+                            plan.virtio_blk_attachments[idx] = att.clone();
+                        }
+                        layer_keys.push(key);
+                        continue;
+                    }
+
+                    let (slot_index, attachment) = if has_blk_attachments {
+                        let mut slot = self.plan_options.guest_blk_start_index;
+                        while guard.used_blk_slots.contains(&slot) || batch_slots.contains(&slot) {
+                            slot =
+                                slot.checked_add(1)
+                                    .ok_or_else(|| RuntimeError::InvalidSpec {
+                                        detail: "guest virtio-blk device slot space exhausted"
+                                            .to_owned(),
+                                    })?;
+                        }
+                        batch_slots.insert(slot);
+                        let device_id = format!("erofs-{slot}");
+                        let guest_device = virtio_blk_device_path(slot);
+                        plan.virtio_blk_attachments[idx].id = device_id.clone();
+                        plan.virtio_blk_attachments[idx].guest_device = guest_device.clone();
+                        plan.guest_erofs_mounts[idx].source = ErofsMountSource::BlockDevice {
+                            device_id,
+                            device_path: guest_device.clone(),
+                        };
+                        let opts_joined = plan.guest_erofs_mounts[idx].options.join(",");
+                        plan.guest_erofs_mounts[idx].mount_argv = vec![
+                            "mount".to_owned(),
+                            "-t".to_owned(),
+                            "erofs".to_owned(),
+                            "-o".to_owned(),
+                            opts_joined,
+                            guest_device,
+                            mount_point,
+                        ];
+                        (Some(slot), Some(plan.virtio_blk_attachments[idx].clone()))
+                    } else {
+                        (None, None)
+                    };
+
+                    let pending_idx = pending_new.len();
+                    pending_new.push(PendingNewMount {
+                        key: key.clone(),
+                        slot_index,
+                        attachment,
+                        mount: plan.guest_erofs_mounts[idx].clone(),
+                    });
+                    pending_by_key.insert(key.clone(), pending_idx);
+                    layer_keys.push(key);
+                }
+            }
+
+            let new_attachments: Vec<VirtioBlkAttachment> = pending_new
+                .iter()
+                .filter_map(|p| p.attachment.clone())
+                .collect();
+            let new_mounts: Vec<GuestErofsMount> =
+                pending_new.iter().map(|p| p.mount.clone()).collect();
+
+            if !new_mounts.is_empty()
+                && let Err(err) = self
+                    .transport
+                    .mount_erofs_layers(&new_attachments, &new_mounts)
+            {
+                // A partial mount failure may have attached/mounted a prefix of `new_mounts`.
+                // Roll them back immediately; if rollback fails, retain claims, device slots,
+                // store pins, and a retryable cleanup record so GC cannot unlink in-use blobs.
+                let rollback_ok = self
+                    .transport
+                    .unmount_erofs_layers(&new_attachments, &new_mounts)
+                    .is_ok();
+                if rollback_ok {
+                    let refs_ok =
+                        self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                    if refs_ok {
+                        release_reservation(&self.state, &spec.name);
+                    } else {
+                        self.record_pending_cleanup_container(
+                            container_id,
+                            spec,
+                            plan,
+                            Vec::new(),
+                            container_owner_ref,
+                            ContainerCleanupProgress {
+                                removing: true,
+                                crun_deleted: true,
+                                overlay_torn_down: true,
+                                layers_unmounted: true,
+                                store_refs_released: false,
+                            },
+                        );
+                    }
+                } else {
+                    if let Ok(mut guard) = self.state.lock() {
+                        for item in pending_new {
+                            if let Some(slot) = item.slot_index {
+                                guard.used_blk_slots.insert(slot);
+                            }
+                            let mut holders = BTreeSet::new();
+                            holders.insert(container_id.clone());
+                            guard.active_layer_mounts.insert(
+                                item.key,
+                                ActiveLayerMount {
+                                    slot_index: item.slot_index,
+                                    attachment: item.attachment,
+                                    mount: item.mount,
+                                    holders,
+                                },
+                            );
+                        }
+                        for key in &reused_keys {
+                            if let Some(entry) = guard.active_layer_mounts.get_mut(key) {
+                                entry.holders.insert(container_id.clone());
+                            }
+                        }
+                    }
+                    self.record_pending_cleanup_container(
+                        container_id,
+                        spec,
+                        plan,
+                        layer_keys,
+                        container_owner_ref,
+                        ContainerCleanupProgress {
+                            removing: true,
+                            crun_deleted: true,
+                            overlay_torn_down: true,
+                            layers_unmounted: false,
+                            store_refs_released: false,
+                        },
+                    );
+                }
                 return Err(err);
             }
+
             let mut guard = self.state.lock().map_err(|_| {
-                self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                let _ = self
+                    .transport
+                    .unmount_erofs_layers(&new_attachments, &new_mounts);
+                let _ = self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
                 release_reservation(&self.state, &spec.name);
                 RuntimeError::Backend {
                     operation: "create_container",
                     detail: "containerd runtime state lock poisoned".to_owned(),
                 }
             })?;
-            for mount in &plan.guest_erofs_mounts {
-                guard
-                    .layer_mount_claims
-                    .entry(mount.mount_point.clone())
-                    .or_default()
-                    .insert(container_id.clone());
+            for item in pending_new {
+                if let Some(slot) = item.slot_index {
+                    guard.used_blk_slots.insert(slot);
+                }
+                let mut holders = BTreeSet::new();
+                holders.insert(container_id.clone());
+                guard.active_layer_mounts.insert(
+                    item.key,
+                    ActiveLayerMount {
+                        slot_index: item.slot_index,
+                        attachment: item.attachment,
+                        mount: item.mount,
+                        holders,
+                    },
+                );
+            }
+            for key in reused_keys {
+                if let Some(entry) = guard.active_layer_mounts.get_mut(&key) {
+                    entry.holders.insert(container_id.clone());
+                }
             }
         }
 
@@ -728,27 +1156,114 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             .transport
             .setup_overlay(&container_id, &plan.overlayfs_mount)
         {
-            if let Ok(_layer_guard) = self.layer_ops_lock.lock() {
-                let _ = self.unmount_and_unclaim_unused_layers(&container_id, &plan);
+            let layers_ok = self
+                .layer_ops_lock
+                .lock()
+                .ok()
+                .map(|_layer_guard| {
+                    self.unmount_and_unclaim_unused_layers(&container_id, &layer_keys)
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if layers_ok {
+                let refs_ok =
+                    self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                if refs_ok {
+                    release_reservation(&self.state, &spec.name);
+                } else {
+                    self.record_pending_cleanup_container(
+                        container_id,
+                        spec,
+                        plan,
+                        layer_keys,
+                        container_owner_ref,
+                        ContainerCleanupProgress {
+                            removing: true,
+                            crun_deleted: true,
+                            overlay_torn_down: true,
+                            layers_unmounted: true,
+                            store_refs_released: false,
+                        },
+                    );
+                }
+            } else {
+                self.record_pending_cleanup_container(
+                    container_id,
+                    spec,
+                    plan,
+                    layer_keys,
+                    container_owner_ref,
+                    ContainerCleanupProgress {
+                        removing: true,
+                        crun_deleted: true,
+                        overlay_torn_down: true,
+                        layers_unmounted: false,
+                        store_refs_released: false,
+                    },
+                );
             }
-            self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
-            release_reservation(&self.state, &spec.name);
             return Err(err);
         }
 
         if let Err(err) = self.transport.create_crun_container(&plan) {
-            let _ = self
+            let overlay_ok = self
                 .transport
-                .teardown_overlay(&container_id, &plan.overlayfs_mount);
-            if let Ok(_layer_guard) = self.layer_ops_lock.lock() {
-                let _ = self.unmount_and_unclaim_unused_layers(&container_id, &plan);
+                .teardown_overlay(&container_id, &plan.overlayfs_mount)
+                .is_ok();
+            let layers_ok = if overlay_ok {
+                self.layer_ops_lock
+                    .lock()
+                    .ok()
+                    .map(|_layer_guard| {
+                        self.unmount_and_unclaim_unused_layers(&container_id, &layer_keys)
+                            .is_ok()
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if overlay_ok && layers_ok {
+                let refs_ok =
+                    self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                if refs_ok {
+                    release_reservation(&self.state, &spec.name);
+                } else {
+                    self.record_pending_cleanup_container(
+                        container_id,
+                        spec,
+                        plan,
+                        layer_keys,
+                        container_owner_ref,
+                        ContainerCleanupProgress {
+                            removing: true,
+                            crun_deleted: true,
+                            overlay_torn_down: true,
+                            layers_unmounted: true,
+                            store_refs_released: false,
+                        },
+                    );
+                }
+            } else {
+                self.record_pending_cleanup_container(
+                    container_id,
+                    spec,
+                    plan,
+                    layer_keys,
+                    container_owner_ref,
+                    ContainerCleanupProgress {
+                        removing: true,
+                        crun_deleted: true,
+                        overlay_torn_down: overlay_ok,
+                        layers_unmounted: layers_ok,
+                        store_refs_released: false,
+                    },
+                );
             }
-            self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
-            release_reservation(&self.state, &spec.name);
             return Err(err);
         }
 
-        // Phase 5: commit container entry in runtime registry.
+        // Phase 5: commit container entry in runtime registry before `_in_flight_guard` drops.
         let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
             operation: "create_container",
             detail: "containerd runtime state lock poisoned".to_owned(),
@@ -765,6 +1280,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                 pid: None,
                 labels: spec.labels.clone(),
                 plan,
+                layer_keys,
                 container_owner_ref,
                 lifecycle_lock: Arc::new(Mutex::new(())),
                 cleanup: ContainerCleanupProgress::default(),
@@ -874,7 +1390,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             detail: "container lifecycle lock poisoned".to_owned(),
         })?;
 
-        let (plan, container_owner_ref, container_name, mut progress) = {
+        let (plan, layer_keys, container_owner_ref, container_name, mut progress) = {
             let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "remove_container",
                 detail: "containerd runtime state lock poisoned".to_owned(),
@@ -897,6 +1413,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             ctr.cleanup.removing = true;
             (
                 ctr.plan.clone(),
+                ctr.layer_keys.clone(),
                 ctr.container_owner_ref.clone(),
                 ctr.name.clone(),
                 ctr.cleanup.clone(),
@@ -953,7 +1470,7 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     operation: "remove_container",
                     detail: "containerd runtime layer ops lock poisoned".to_owned(),
                 })?;
-            self.unmount_and_unclaim_unused_layers(id, &plan)?;
+            self.unmount_and_unclaim_unused_layers(id, &layer_keys)?;
             progress.layers_unmounted = true;
             let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "remove_container",
@@ -1270,6 +1787,18 @@ impl GuestRuntimeTransport for InMemoryGuestTransport {
             if !att.read_only {
                 return Err(RuntimeError::InvalidSpec {
                     detail: format!("virtio-blk attachment '{}' must be read-only", att.id),
+                });
+            }
+            if let Some(existing) = guard.attachments.values().find(|other| {
+                other.layer_id != att.layer_id
+                    && (other.guest_device == att.guest_device || other.id == att.id)
+            }) {
+                return Err(RuntimeError::Backend {
+                    operation: "mount_erofs_layers",
+                    detail: format!(
+                        "virtio-blk slot collision: device '{}' ({}) is already attached to layer '{}'",
+                        att.id, att.guest_device, existing.layer_id
+                    ),
                 });
             }
             guard.attachments.insert(att.layer_id.clone(), att.clone());

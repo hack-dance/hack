@@ -8,15 +8,22 @@
 (* A live frontend whose release is refused retires its other records and     *)
 (* keeps only the lease record; `hack down` (HACK-2959) or the next start     *)
 (* then releases by that record, and a refused retry keeps it.                *)
+(* The route has one or more hosts (the project host and the alias host       *)
+(* `oauth.enabled` derives, HACK-3048). One lease serves every host; the       *)
+(* project is reported ready only after each host answered through it.        *)
 (* See COVERAGE.md beside this file for the source mapping.                   *)
 EXTENDS Naturals
 
-CONSTANTS RecordBeforeRequest,  \* the identity is durable before the lease request
+CONSTANTS Hosts,                \* the hosts of the run's route
+          RecordBeforeRequest,  \* the identity is durable before the lease request
           LeaseBeforeReady,     \* the project is reported ready only with the lease held
+          AnswerEveryHost,      \* ... and only after every host answered through it
           ReleaseAfterRemoval,  \* the lease is released only once the run is removed
           RetireAfterRelease,   \* the frontend's records are retired only after the release
           KeepRecordOnRefusal,  \* a refused `hack down` release keeps the lease record
           MaxDownRefusals       \* bound on refused `hack down` releases of one record
+
+ASSUME Hosts # {}
 
 VARIABLES run,        \* "ready" | "removed"
           record,     \* the lease identity file exists
@@ -24,12 +31,13 @@ VARIABLES run,        \* "ready" | "removed"
           front,      \* "alive" | "dead"
           announced,  \* the project was reported ready
           retired,    \* the frontend's records are retired
-          unsafeReady,\* ready was reported without the lease held
+          answered,   \* per host, it answered through the held lease
+          unsafeReady,\* ready was reported without the lease held or a host answering
           leaseKept,  \* a refused release left only the lease record behind
           downRefused,\* refused `hack down` releases of that record so far
           via         \* who released: "none" | "frontend" | "recovery" | "down" | "start"
 
-vars == <<run, record, lease, front, announced, retired, unsafeReady,
+vars == <<run, record, lease, front, announced, retired, answered, unsafeReady,
           leaseKept, downRefused, via>>
 
 \* Unchanged by every step before a release is refused.
@@ -42,6 +50,7 @@ TypeOK ==
     /\ front \in {"alive", "dead"}
     /\ announced \in BOOLEAN
     /\ retired \in BOOLEAN
+    /\ answered \in [Hosts -> BOOLEAN]
     /\ unsafeReady \in BOOLEAN
     /\ leaseKept \in BOOLEAN
     /\ downRefused \in 0..MaxDownRefusals
@@ -54,6 +63,7 @@ Init ==
     /\ front = "alive"
     /\ announced = FALSE
     /\ retired = FALSE
+    /\ answered = [h \in Hosts |-> FALSE]
     /\ unsafeReady = FALSE
     /\ leaseKept = FALSE
     /\ downRefused = 0
@@ -65,7 +75,7 @@ Starting == front = "alive" /\ run = "ready" /\ ~announced /\ ~retired
 Record ==
     /\ Starting /\ lease = "none" /\ ~record
     /\ record' = TRUE
-    /\ UNCHANGED <<run, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, lease, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED leftoverVars
 
 \* acquireNativeHttpsLease delivers the request to the shared owner.
@@ -73,37 +83,49 @@ Request ==
     /\ Starting /\ lease = "none"
     /\ RecordBeforeRequest => record
     /\ lease' = "requested"
-    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, record, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED leftoverVars
 
 \* The shared owner verified the ready run and admitted the lease.
 Grant ==
     /\ lease = "requested" /\ run = "ready"
     /\ lease' = "held"
-    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, record, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED leftoverVars
 
-\* publishAuthoredReady, after the host answered through the lease.
+AllAnswered == \A h \in Hosts : answered[h]
+
+\* routeHttps.acquire: host h answered through the held lease. The hosts are
+\* asked one after another, all under the one lease.
+Answer(h) ==
+    /\ Starting /\ lease = "held" /\ ~answered[h]
+    /\ answered' = [answered EXCEPT ![h] = TRUE]
+    /\ UNCHANGED <<run, record, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+\* publishAuthoredReady, after every host answered through the lease.
 Announce ==
     /\ Starting
-    /\ LeaseBeforeReady => lease = "held"
+    /\ LeaseBeforeReady =>
+           /\ lease = "held"
+           /\ IF AnswerEveryHost THEN AllAnswered ELSE \E h \in Hosts : answered[h]
     /\ announced' = TRUE
-    /\ unsafeReady' = (lease # "held")
-    /\ UNCHANGED <<run, record, lease, front, retired>>
+    /\ unsafeReady' = (lease # "held" \/ ~AllAnswered)
+    /\ UNCHANGED <<run, record, lease, front, retired, answered>>
     /\ UNCHANGED leftoverVars
 
 \* The frontend process is killed; its records and the lease stay.
 FrontLost ==
     /\ front = "alive"
     /\ front' = "dead"
-    /\ UNCHANGED <<run, record, lease, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, record, lease, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED leftoverVars
 
 \* The run is stopped and proven removed, by its frontend or by `hack down`.
 Remove ==
     /\ run = "ready"
     /\ run' = "removed"
-    /\ UNCHANGED <<record, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<record, lease, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED leftoverVars
 
 \* releaseAfterCleanup by the live frontend, or recoverNativeHttpsLease by the
@@ -115,7 +137,7 @@ Release ==
     /\ front = "alive" \/ record
     /\ lease' = "released"
     /\ via' = IF front = "alive" THEN "frontend" ELSE "recovery"
-    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, record, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED <<leaseKept, downRefused>>
 
 \* The live frontend's release was refused, or outlasted its bound
@@ -125,7 +147,7 @@ KeepLease ==
     /\ lease \in {"requested", "held"} /\ record
     /\ retired' = TRUE
     /\ leaseKept' = TRUE
-    /\ UNCHANGED <<run, record, lease, front, announced, unsafeReady>>
+    /\ UNCHANGED <<run, record, lease, front, announced, answered, unsafeReady>>
     /\ UNCHANGED <<downRefused, via>>
 
 \* Only a lease record is left of the run: nothing else is retained.
@@ -138,7 +160,7 @@ DownRelease ==
     /\ ReleaseAfterRemoval => run = "removed"
     /\ lease' = "released"
     /\ via' = "down"
-    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, record, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED <<leaseKept, downRefused>>
 
 \* That release was refused: the command fails and the record stays, so the
@@ -147,7 +169,7 @@ DownRefused ==
     /\ Leftover /\ downRefused < MaxDownRefusals
     /\ downRefused' = downRefused + 1
     /\ record' = KeepRecordOnRefusal
-    /\ UNCHANGED <<run, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, lease, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED <<leaseKept, via>>
 
 \* The next start's sweep releases the recorded lease before anything else
@@ -157,14 +179,14 @@ StartRelease ==
     /\ ReleaseAfterRemoval => run = "removed"
     /\ lease' = "released"
     /\ via' = "start"
-    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, record, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED <<leaseKept, downRefused>>
 
 \* The record is cleared only after the release is confirmed.
 Clear ==
     /\ record /\ lease = "released"
     /\ record' = FALSE
-    /\ UNCHANGED <<run, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<run, lease, front, announced, retired, answered, unsafeReady>>
     /\ UNCHANGED leftoverVars
 
 \* admission.retire (frontend) or retireAdmission (recovery).
@@ -172,17 +194,19 @@ Retire ==
     /\ run = "removed" /\ ~retired
     /\ RetireAfterRelease => lease \in {"none", "released"} /\ ~record
     /\ retired' = TRUE
-    /\ UNCHANGED <<run, record, lease, front, announced, unsafeReady>>
+    /\ UNCHANGED <<run, record, lease, front, announced, answered, unsafeReady>>
     /\ UNCHANGED leftoverVars
 
 Next ==
-    \/ Record \/ Request \/ Grant \/ Announce \/ FrontLost
+    \/ Record \/ Request \/ Grant \/ \E h \in Hosts : Answer(h)
+    \/ Announce \/ FrontLost
     \/ Remove \/ Release \/ Clear \/ Retire
     \/ KeepLease \/ DownRelease \/ DownRefused \/ StartRelease
 
 Spec == Init /\ [][Next]_vars
 
-\* A project reported ready is served through a held lease.
+\* A project reported ready is served through a held lease, and every host of
+\* its route answered through it.
 NoReadyWithoutLease == ~unsafeReady
 
 \* The shared owner never loses a lease while its run still exists.

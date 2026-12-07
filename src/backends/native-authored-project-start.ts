@@ -14,6 +14,7 @@ import {
 } from "../lib/native-authored-image-references.ts";
 import {
   type NativeStartRefusal,
+  nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
   nativeStartRefusals,
 } from "../lib/native-authored-start-admission.ts";
@@ -715,7 +716,15 @@ type Options = {
   /** Observation after publication; the immutable selection grants no runtime authority. */
   readonly onReady?: (
     selection: NativeAuthoredProjectRunSelection,
-    identity: { readonly projectName: string }
+    identity: {
+      readonly projectName: string;
+      /**
+       * The host `hack open` gives for the project's served route (HACK-3048):
+       * the OAuth alias host when `oauth.enabled` derives one, the project
+       * host otherwise. Absent when the project has no served route.
+       */
+      readonly openHostname?: string;
+    }
   ) => undefined;
   readonly onExitDiagnostic?: (diagnostic: NativeExitDiagnostic) => void;
   readonly onHookDiagnostic?: (event: NativeHookDiagnostic) => void;
@@ -1160,14 +1169,24 @@ function observeSelectedEnvironment(
 function observedReady(
   opts: Options,
   ready: NativeAuthoredProjectRunSelection,
-  projectName: unknown
+  result: Inputs["result"]
 ): void {
+  const projectName: unknown = result.plan.name;
   if (typeof projectName !== "string" || projectName.length === 0) {
     throw new Error(
       "Native admitted project name is unavailable; values omitted."
     );
   }
-  const observed: unknown = opts.onReady?.(ready, { projectName });
+  const route = nativeAuthoredRoute({
+    plan: result.plan,
+    resolution: result.routing_resolution,
+  });
+  const openHostname =
+    route === undefined ? undefined : nativeAuthoredOpenHostname(route, "auto");
+  const observed: unknown = opts.onReady?.(ready, {
+    projectName,
+    ...(openHostname === undefined ? {} : { openHostname }),
+  });
   if (observed !== undefined) {
     void Promise.resolve(observed).catch(() => undefined);
     throw new Error(
@@ -1680,7 +1699,7 @@ async function runPreparedLifecycle(ctx: {
               ),
             observe: (event) => observeHook(ctx.options, event),
             onReady: (value) => {
-              observedReady(ctx.options, value, ctx.inputs().result.plan.name);
+              observedReady(ctx.options, value, ctx.inputs().result);
               ctx.readyReported();
             },
             payload: () => ctx.payload,

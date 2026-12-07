@@ -1407,7 +1407,7 @@ macTest.each([
   {
     setting: "routes" as const,
     reason:
-      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
+      "it is a branch instance, and a branch instance with a route is not served yet",
   },
   {
     setting: "routes" as const,

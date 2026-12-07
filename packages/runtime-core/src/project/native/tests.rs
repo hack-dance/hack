@@ -1166,6 +1166,95 @@ fn one_project_hostname_route_lowers_to_the_compose_routing_shape() {
 }
 
 #[test]
+fn the_alias_derived_from_oauth_is_the_second_host_of_the_route() {
+    // HACK-3048: the project host and the derived alias host, sorted.
+    let aliased = route(&routed(json!({"oauth":{"enabled":true}})))
+        .unwrap()
+        .unwrap();
+    assert_eq!(aliased.service, "web");
+    assert_eq!(aliased.routing.port, 80);
+    assert_eq!(
+        aliased.routing.hostnames,
+        vec![
+            "fixture.hack.gy".to_owned(),
+            "fixture.hack.local".to_owned()
+        ]
+    );
+    // Another alias suffix is still the one derived alias.
+    assert_eq!(
+        route(&routed(json!({"oauth":{"enabled":true,"tld":"dev"}})))
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames,
+        vec![
+            "fixture.hack.dev".to_owned(),
+            "fixture.hack.local".to_owned()
+        ]
+    );
+    // `oauth` that is off, or absent, derives nothing.
+    for extra in [json!({"oauth":{"enabled":false}}), json!({"oauth":{}})] {
+        assert_eq!(
+            route(&routed(extra)).unwrap().unwrap().routing.hostnames,
+            vec!["fixture.hack.local".to_owned()]
+        );
+    }
+    // An alias equal to the project origin is the same host, claimed once.
+    assert_eq!(
+        route(&routed(
+            json!({"oauth":{"enabled":true},"routes":{"domain":"hack.gy"}})
+        ))
+        .unwrap()
+        .unwrap()
+        .routing
+        .hostnames,
+        vec!["fixture.hack.gy".to_owned()]
+    );
+}
+
+#[test]
+fn a_derived_alias_is_bound_to_the_authored_plan_and_to_the_route() {
+    let compiled = |project: &Value| {
+        let PlanResult::Success {
+            plan,
+            routing_resolution,
+            ..
+        } = hack_config_compiler::environment::plan(&request(project, json!({"web":{}})), &[])
+        else {
+            panic!("expected a plan");
+        };
+        (plan, routing_resolution)
+    };
+    let (plain, plain_resolution) = compiled(&routed(json!({})));
+    let (aliased, aliased_resolution) = compiled(&routed(json!({"oauth":{"enabled":true}})));
+    assert_eq!(
+        route_intent(&aliased, aliased_resolution.as_deref())
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames
+            .len(),
+        2
+    );
+    // A plan without oauth never takes an alias from another resolution.
+    assert_eq!(
+        route_intent(&plain, aliased_resolution.as_deref())
+            .unwrap_err()
+            .code,
+        "native_graph_subset"
+    );
+    // A resolution without the alias adds no host the plan did not resolve.
+    assert_eq!(
+        route_intent(&aliased, plain_resolution.as_deref())
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames,
+        vec!["fixture.hack.local".to_owned()]
+    );
+}
+
+#[test]
 fn every_other_route_shape_refuses_as_the_native_subset() {
     for extra in [
         // A second route, a service hostname, an HTTPS upstream.
@@ -1173,10 +1262,14 @@ fn every_other_route_shape_refuses_as_the_native_subset() {
             "routes":{"http":{"api":{"service":"api","port":81,"hostname":"api"}}}}),
         json!({"routes":{"http":{"web":{"hostname":"web"}}}}),
         json!({"routes":{"http":{"web":{"protocol":"https"}}}}),
-        // Aliases, authored or derived from oauth, and an open preference.
+        // Authored aliases, with and without oauth, and an open preference.
         json!({"routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
-        json!({"oauth":{"enabled":true}}),
+        json!({"oauth":{"enabled":true},
+            "routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
+        json!({"oauth":{"enabled":true},
+            "routes":{"aliases":{"oauth":{"domain":"login.test"}}}}),
         json!({"open":{"prefer":"dev"}}),
+        json!({"oauth":{"enabled":true},"open":{"prefer":"dev"}}),
         // An origin with a port is not a canonical hostname on the default port.
         json!({"routes":{"origin":"https://fixture.dev.test:8443"}}),
     ] {
@@ -1308,9 +1401,40 @@ fn only_a_publishing_owner_admits_the_supported_route_into_native_inputs() {
     );
     // Without the permit the same project refuses, as before.
     refusal(compile(options()), "native_graph_subset");
+    // HACK-3048: the alias derived from oauth is part of the admitted shape,
+    // and a different review from the same project without it.
+    let aliased = request(
+        &routed(json!({"oauth":{"enabled":true}})),
+        json!({"web":{}}),
+    );
+    let with_alias = compile_routed(
+        CompileOptions {
+            request: &aliased,
+            profiles: &[],
+            managed_values: &empty,
+        },
+        &permit,
+    )
+    .unwrap();
+    assert_eq!(
+        with_alias.route.as_ref().unwrap().routing.hostnames,
+        vec![
+            "fixture.hack.gy".to_owned(),
+            "fixture.hack.local".to_owned()
+        ]
+    );
+    assert_ne!(with_alias.review_identity(), inputs.review_identity());
+    refusal(
+        compile(CompileOptions {
+            request: &aliased,
+            profiles: &[],
+            managed_values: &empty,
+        }),
+        "native_graph_subset",
+    );
     // A permit does not widen the shape, and an unrouted project has no route.
     for extra in [
-        json!({"oauth":{"enabled":true}}),
+        json!({"routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
         json!({"open":{"prefer":"dev"}}),
         json!({"routes":{"http":{"web":{"hostname":"web"}}}}),
     ] {

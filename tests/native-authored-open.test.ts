@@ -13,6 +13,7 @@ import {
   nativeAuthoredOpen,
   nativeAuthoredOpenAddress,
 } from "../src/lib/native-authored-open.ts";
+import { NATIVE_ROUTE_SHAPE_REASONS } from "../src/lib/native-authored-start-admission.ts";
 import { NativeConfigCompilerError } from "../src/lib/native-config-compiler.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
@@ -30,8 +31,10 @@ const IMAGE = `sha256:${"d".repeat(64)}`;
 const ROUTES = {
   http: { web: { service: "web", port: 80, hostname: "project" } },
 };
-const SHAPE_REASON =
-  "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)";
+const R = NATIVE_ROUTE_SHAPE_REASONS;
+const OPEN_REASON =
+  "it sets open, which the native engine does not support for a native-format project";
+const ALIAS = "https://example.hack.gy";
 const HTTPS_REASON =
   "its route needs native HTTPS, which is not configured on this machine";
 let directory = "";
@@ -80,6 +83,17 @@ function resolution(extra: Readonly<Record<string, unknown>> = {}) {
     },
     ...extra,
   };
+}
+
+/** The compiler's resolution of {@link ROUTES} with `oauth.enabled`. */
+function aliasedResolution() {
+  return resolution({
+    derived_oauth_alias: ALIAS,
+    aliases: { oauth: ALIAS },
+    oauth_alias: "oauth",
+    open_origin: ALIAS,
+    routes: { web: { ...resolution().routes.web, aliases: { oauth: ALIAS } } },
+  });
 }
 
 /** The refusal a call throws, or a failure when it returns. */
@@ -176,6 +190,59 @@ test("HACK-3024: the target is nothing, www or the route's name, and --prefer ha
   ).toBe("E_USAGE");
 });
 
+test("HACK-3048: with the alias oauth derives, open gives the alias, --prefer dev the project host, and a ready run shows the open address", () => {
+  const aliased = plan({ routes: ROUTES, oauth: { enabled: true } });
+  const open = (prefer?: string, httpsPort = 18_443) =>
+    nativeAuthoredOpenAddress({
+      plan: aliased,
+      resolution: aliasedResolution(),
+      httpsPort,
+      prefer,
+    });
+  expect(open()).toBe("https://example.hack.gy:18443");
+  expect(open("auto")).toBe("https://example.hack.gy:18443");
+  expect(open("alias")).toBe("https://example.hack.gy:18443");
+  expect(open("dev")).toBe("https://example.hack.local:18443");
+  expect(open("dev", 443)).toBe("https://example.hack.local");
+  // The open address is the compiler's open origin.
+  expect(open()).toBe(`${aliasedResolution().open_origin}:18443`);
+  // A ready run's receipt lists its hosts sorted. `up` and `ps` show the one
+  // `open` gives when they know it, and never a host the run does not serve.
+  const route = {
+    hostnames: ["example.hack.gy", "example.hack.local"],
+    port: 80,
+  };
+  const shown = (preferred?: string) =>
+    nativeAuthoredRouteAddress({ route, httpsPort: 18_443, preferred });
+  expect(shown("example.hack.local")).toBe("https://example.hack.local:18443");
+  expect(shown("example.hack.gy")).toBe("https://example.hack.gy:18443");
+  expect(shown("other.hack.gy")).toBe("https://example.hack.gy:18443");
+  expect(shown()).toBe("https://example.hack.gy:18443");
+  expect(
+    nativeAuthoredUpReadyData({
+      projectName: "example",
+      branch: null,
+      readiness: { web: "started" },
+      route,
+      httpsPort: 18_443,
+      preferredHostname: "example.hack.local",
+    }).address
+  ).toBe("https://example.hack.local:18443");
+  // An alias that is the project host is one address for every preference.
+  for (const prefer of ["auto", "alias", "dev"]) {
+    expect(
+      nativeAuthoredOpenAddress({
+        plan: aliased,
+        resolution: resolution({
+          derived_oauth_alias: "https://example.hack.local",
+        }),
+        httpsPort: 18_443,
+        prefer,
+      })
+    ).toBe("https://example.hack.local:18443");
+  }
+});
+
 test("HACK-3024: a project without a route, an unserved route and a machine without native HTTPS are each refused with their reason", () => {
   const routed = plan({ routes: ROUTES });
   // No route: one line, whatever the machine has.
@@ -212,14 +279,24 @@ test("HACK-3024: a project without a route, an unserved route and a machine with
         },
       }),
       resolution(),
-      SHAPE_REASON,
+      R.routes,
     ],
-    [routed, resolution({ branch: "feature" }), SHAPE_REASON],
-    [routed, undefined, SHAPE_REASON],
+    [routed, resolution({ branch: "feature" }), R.branch],
+    [routed, undefined, R.other],
+    [
+      plan({ routes: { ...ROUTES, aliases: { p: { domain: "p.test" } } } }),
+      resolution({ aliases: { p: "https://example.p.test" } }),
+      R.alias,
+    ],
     [
       plan({ routes: ROUTES, open: { prefer: "dev" } }),
       resolution(),
-      `${SHAPE_REASON}; and it sets open, which the native engine does not support for a native-format project`,
+      OPEN_REASON,
+    ],
+    [
+      plan({ routes: ROUTES, open: { prefer: "dev" } }),
+      resolution({ branch: "feature" }),
+      `${R.branch}; and ${OPEN_REASON}`,
     ],
   ];
   for (const [candidate, resolved, reason] of unserved) {
@@ -339,7 +416,7 @@ test("HACK-3024: open resolves the configuration and the machine's HTTPS selecti
   expect(branched).toBeInstanceOf(HackCliError);
   expect(branched).toHaveProperty(
     "message",
-    `This project has no address on the native engine yet: ${SHAPE_REASON}.`
+    `This project has no address on the native engine yet: ${R.branch}.`
   );
 
   // A project without a route does not read the machine's settings.
@@ -406,7 +483,7 @@ test("HACK-3024: a configuration that cannot be read or is not valid is refused 
 });
 
 /** A native-format project with no route, the served route shape, or an unserved one. */
-type Shape = "unrouted" | "served" | "oauth";
+type Shape = "unrouted" | "served" | "oauth" | "alias";
 function authored(shape: Shape) {
   return {
     schema_version: 1,
@@ -416,6 +493,14 @@ function authored(shape: Shape) {
     },
     ...(shape === "unrouted" ? {} : { routes: ROUTES }),
     ...(shape === "oauth" ? { oauth: { enabled: true } } : {}),
+    ...(shape === "alias"
+      ? {
+          routes: {
+            ...ROUTES,
+            aliases: { preview: { domain: "preview.test" } },
+          },
+        }
+      : {}),
   };
 }
 
@@ -519,6 +604,44 @@ test(
 );
 
 test(
+  "HACK-3048: hack open --json gives the alias of a project with oauth.enabled, and --prefer dev its project host",
+  async () => {
+    const cases: readonly [readonly string[], string][] = [
+      [[], "https://routed-example.hack.gy:18443"],
+      [["--prefer", "auto"], "https://routed-example.hack.gy:18443"],
+      [["--prefer", "alias"], "https://routed-example.hack.gy:18443"],
+      [["--prefer", "dev"], "https://routed-example.hack.local:18443"],
+      [["web", "--prefer", "dev"], "https://routed-example.hack.local:18443"],
+    ];
+    for (const [args, url] of cases) {
+      const opened = await runOpen({
+        backend: "native",
+        shape: "oauth",
+        https: true,
+        args: [...args],
+      });
+      expect(opened.exit).toBe(0);
+      expect(JSON.parse(opened.stdout)).toEqual({ url });
+    }
+    // Without an alias, --prefer alias is a usage error that says so.
+    const plain = await runOpen({
+      backend: "native",
+      shape: "served",
+      https: true,
+      args: ["--prefer", "alias"],
+    });
+    expect(plain.exit).not.toBe(0);
+    expect(plain.stdout + plain.stderr).toContain(
+      "This project has no OAuth alias address. Use --prefer dev or leave --prefer out."
+    );
+    expect(await Bun.file(join(directory, ".hack", ".internal")).exists()).toBe(
+      false
+    );
+  },
+  CLI_TIMEOUT_MS * 2
+);
+
+test(
   "HACK-3024: hack open names why a native-format project has no address, and never says to switch to the Compose backend",
   async () => {
     const cases: readonly [Parameters<typeof runOpen>[0], string, string][] = [
@@ -533,9 +656,9 @@ test(
         `This project has no address on the native engine yet: ${HTTPS_REASON}.`,
       ],
       [
-        { backend: "native", shape: "oauth", https: true },
+        { backend: "native", shape: "alias", https: true },
         "E_NATIVE_PROJECT_UNSUPPORTED",
-        `This project has no address on the native engine yet: ${SHAPE_REASON}.`,
+        `This project has no address on the native engine yet: ${R.alias}.`,
       ],
       [
         { backend: "native", shape: "served", https: true, args: ["api"] },
@@ -550,7 +673,7 @@ test(
           args: ["--branch", "feature"],
         },
         "E_NATIVE_PROJECT_UNSUPPORTED",
-        `This project has no address on the native engine yet: ${SHAPE_REASON}.`,
+        `This project has no address on the native engine yet: ${R.branch}.`,
       ],
     ];
     for (const [input, code, message] of cases) {

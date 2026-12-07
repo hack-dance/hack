@@ -3566,16 +3566,35 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
-    // One native-format run with one HTTP route (HACK-2908): the owner
-    // publishes before it reports ready, and the run's cleanup releases the
-    // publication, relay and slot before any container stops; see
-    // tests/models/tla/README.md.
+    // One native-format run with one HTTP route on two hosts, the project
+    // host and the OAuth alias host (HACK-2908, HACK-3048): the owner
+    // publishes every host before it reports ready, and the run's cleanup
+    // releases the publications, relay and slot before any container stops;
+    // see tests/models/tla/README.md.
     name: "native-route-publication",
     module: "RoutePublication",
-    states: 83,
+    states: 105,
     invariant: "NoReadyWithoutRoute",
     fields: ["unsafeReady = TRUE", "reported = TRUE"],
     additionalControls: [
+      {
+        // Ready after only one of the two hosts was observed.
+        name: "one-host-ready",
+        negative: true,
+        invariant: "NoReadyWithoutRoute",
+        fields: [
+          "unsafeReady = TRUE",
+          "reported = TRUE",
+          'claim = [project |-> "observed", alias |-> "launched"]',
+        ],
+        alternativeWitnesses: [
+          [
+            "unsafeReady = TRUE",
+            "reported = TRUE",
+            'claim = [project |-> "launched", alias |-> "observed"]',
+          ],
+        ],
+      },
       {
         name: "stop-before-release",
         negative: true,
@@ -3602,7 +3621,7 @@ const contracts: readonly ModelContract[] = [
         fields: [
           'graph = "stopped"',
           'slot = "free"',
-          'claim = "none"',
+          'claim = [project |-> "none", alias |-> "none"]',
           'child = "reaped"',
         ],
       },
@@ -3613,13 +3632,32 @@ const contracts: readonly ModelContract[] = [
     // (HACK-2908): recorded before the request, held before ready, released
     // only after removal, records retired only after the release or a refused
     // one that keeps the record, which `hack down` then releases (HACK-2959);
-    // see tests/models/tla/native-route-lease/COVERAGE.md.
+    // see tests/models/tla/native-route-lease/COVERAGE.md. One lease serves
+    // both hosts of the route, and ready waits for each (HACK-3048).
     name: "native-route-lease",
     module: "RouteLease",
-    states: 106,
+    states: 235,
     invariant: "NoStrandedLease",
     fields: ['front = "dead"', "record = FALSE"],
     additionalControls: [
+      {
+        // Ready after only one of the two hosts answered through the lease.
+        name: "one-host-answered",
+        negative: true,
+        invariant: "NoReadyWithoutLease",
+        fields: [
+          "unsafeReady = TRUE",
+          "announced = TRUE",
+          "answered = [project |-> TRUE, alias |-> FALSE]",
+        ],
+        alternativeWitnesses: [
+          [
+            "unsafeReady = TRUE",
+            "announced = TRUE",
+            "answered = [project |-> FALSE, alias |-> TRUE]",
+          ],
+        ],
+      },
       {
         name: "ready-without-lease",
         negative: true,

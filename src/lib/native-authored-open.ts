@@ -5,6 +5,7 @@ import { CliUsageError } from "../cli/command.ts";
 import { HackCliError } from "./cli-result.ts";
 import { isRecord } from "./guards.ts";
 import {
+  nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
   nativeStartRefusals,
 } from "./native-authored-start-admission.ts";
@@ -19,7 +20,16 @@ export const NATIVE_AUTHORED_OPEN_NO_ROUTE =
 export const NATIVE_AUTHORED_OPEN_TARGET =
   "For a native-format project on the native engine, hack open takes no target or the name of the project's route. Values omitted.";
 
-const PREFERENCES = ["auto", "alias", "dev"];
+const PREFERENCES = ["auto", "alias", "dev"] as const;
+type Preference = (typeof PREFERENCES)[number];
+
+function preference(value: string | undefined): Preference {
+  const found = PREFERENCES.find((known) => known === (value ?? "auto"));
+  if (found === undefined) {
+    throw new CliUsageError("--prefer must be 'auto', 'alias', or 'dev'");
+  }
+  return found;
+}
 
 function refused(message: string): never {
   throw new HackCliError({ code: "E_NATIVE_PROJECT_UNSUPPORTED", message });
@@ -44,8 +54,9 @@ function routeName(plan: unknown): string | undefined {
 
 /**
  * The address `hack open` gives for a native-format project on the native
- * engine (HACK-3024): the project's one served route on the HTTPS port the
- * machine serves native routes on. It is read from the configuration alone,
+ * engine (HACK-3024): a host of the project's one served route on the HTTPS
+ * port the machine serves native routes on. Which host follows `--prefer`
+ * (HACK-3048). It is read from the configuration alone,
  * so it is the same whether or not the project runs, and it is the address a
  * ready run shows in the `hack up` closing line and in `hack ps`
  * ({@link nativeAuthoredRouteAddress}).
@@ -63,13 +74,14 @@ export function nativeAuthoredOpenAddress(opts: {
   readonly httpsPort: number | undefined;
   /** `hack open <target>`: empty, `www` or the route's name. */
   readonly target?: string;
-  /** `--prefer`; the served route has no OAuth alias. */
+  /**
+   * `--prefer`: `dev` is the project host; `alias` is the OAuth host that
+   * `oauth.enabled` derives; `auto`, the default, is the OAuth host when the
+   * project has one and the project host otherwise (HACK-3048).
+   */
   readonly prefer?: string;
 }): string {
-  const preference = opts.prefer ?? "auto";
-  if (!PREFERENCES.includes(preference)) {
-    throw new CliUsageError("--prefer must be 'auto', 'alias', or 'dev'");
-  }
+  const preferred = preference(opts.prefer);
   if (!declaresRoute(opts.plan)) {
     return refused(NATIVE_AUTHORED_OPEN_NO_ROUTE);
   }
@@ -89,15 +101,17 @@ export function nativeAuthoredOpenAddress(opts: {
   if (!(target === "" || target === "www" || target === routeName(opts.plan))) {
     return refused(NATIVE_AUTHORED_OPEN_TARGET);
   }
-  if (preference === "alias") {
+  const hostname = nativeAuthoredOpenHostname(route, preferred);
+  if (hostname === undefined) {
     throw new CliUsageError(
       "This project has no OAuth alias address. Use --prefer dev or leave --prefer out."
     );
   }
   return (
     nativeAuthoredRouteAddress({
-      route: { hostnames: [route.hostname], port: route.port },
+      route: { hostnames: route.hostnames, port: route.port },
       httpsPort: opts.httpsPort,
+      preferred: hostname,
     }) ??
     refused(
       "This project has no address on the native engine yet: its route needs native HTTPS, which is not configured on this machine."

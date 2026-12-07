@@ -38,10 +38,16 @@ fallback.
 ## Execution and completion
 
 These commands act on the whole project: `up` (in the foreground, or detached
-with `--detach` or `--json`), `restart`, `run`, `down`, `ps`, plain `logs`, and
-`exec`. A form or option this path does not support yet is refused with one line
-that names it, for example `hack down: --remove-data is not supported for a
-native-format project on the Compose backend yet.`
+with `--detach` or `--json`), `restart`, `run`, `down`, `ps`, `logs` (plain or
+`--json`), and `exec`. A form or option this path does not support yet is
+refused with one line that names it, for example `hack down: --remove-data is
+not supported for a native-format project on the Compose backend yet.`
+
+`hack logs --json` writes the `hack.logs.v1` stream with the same records as a
+Compose-format project, and `project` is the generated Compose project name.
+Ctrl-C ends a follow without an `end` line. The opt-in MCP log tools read it when
+the server runs in the project folder and no `projectName`, `repoRoot` or `path`
+is given. See [Logs JSON stream](logs-json.md#native-format-projects-on-the-compose-backend).
 
 Without `--json`, `hack up --detach` ends with the started line
 (`<address>  up in 2.5s · compose`, or `no address` for a project with no route),

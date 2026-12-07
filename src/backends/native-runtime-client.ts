@@ -1455,12 +1455,23 @@ async function readBoundedOutput(
   return result;
 }
 
+/**
+ * The runtime's cause of a HOME alias it could not create (HACK-3039): an
+ * entry already at that path, an OS error number, or an I/O error kind. It
+ * names an error, never a path or a value.
+ */
+const ALIAS_CREATION_CAUSE =
+  /^(?:already_exists|os_error_[0-9]{1,5}|io_[a-z]+(?:_[a-z]+){0,5})$/;
+
 function nativeFailureCause(input: {
   readonly code: string;
   readonly cause: unknown;
 }): string | undefined {
   if (typeof input.cause !== "string" || !ERROR_CODE.test(input.cause)) {
     return undefined;
+  }
+  if (input.code === "socket_alias_collision") {
+    return ALIAS_CREATION_CAUSE.test(input.cause) ? input.cause : undefined;
   }
   if (
     (input.code.startsWith("registry_") ||

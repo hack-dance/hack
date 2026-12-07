@@ -998,30 +998,32 @@ struct ScopedSpawnFault {
 }
 
 #[cfg(test)]
-static SCOPED_SPAWN_FAULT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    /// The spawn fault the test on this thread armed. It belongs to that thread:
+    /// a fault shared by the process was taken by whichever test ran a batch of
+    /// the armed name first, so two tests that run in one process failed as a
+    /// pair (HACK-3002).
+    static SCOPED_SPAWN_FAULT: std::cell::Cell<Option<ScopedSpawnFault>> = const { std::cell::Cell::new(None) };
+}
 
-#[cfg(test)]
-static SCOPED_SPAWN_FAULT: std::sync::Mutex<Option<ScopedSpawnFault>> = std::sync::Mutex::new(None);
-
+/// Fail the worker spawn at `fail_on_index` of the next batch named `batch_name`
+/// that `action` runs on this thread.
 #[cfg(test)]
 pub(super) fn with_scoped_spawn_failure_at<T>(
     batch_name: &'static str,
     fail_on_index: usize,
     action: impl FnOnce() -> T,
 ) -> T {
-    let _serial = SCOPED_SPAWN_FAULT_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            *SCOPED_SPAWN_FAULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            SCOPED_SPAWN_FAULT.set(None);
         }
     }
-    *SCOPED_SPAWN_FAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ScopedSpawnFault {
+    SCOPED_SPAWN_FAULT.set(Some(ScopedSpawnFault {
         batch_name,
         fail_on_index,
-    });
+    }));
     let _reset = Reset;
     action()
 }
@@ -1055,17 +1057,12 @@ where
         return vec![work(&items[0])];
     }
     #[cfg(test)]
-    let fail_at = {
-        let mut guard = SCOPED_SPAWN_FAULT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fault) = guard.as_ref()
-            && fault.batch_name == batch_name
-        {
-            let idx = fault.fail_on_index;
-            *guard = None;
-            Some(idx)
-        } else {
-            None
+    let fail_at = match SCOPED_SPAWN_FAULT.get() {
+        Some(fault) if fault.batch_name == batch_name => {
+            SCOPED_SPAWN_FAULT.set(None);
+            Some(fault.fail_on_index)
         }
+        _ => None,
     };
     std::thread::scope(|scope| {
         enum Slot<'scope, R> {
@@ -5303,6 +5300,28 @@ mod parallel_wave_review_tests {
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+
+    /// HACK-3002: the spawn fault a test arms is taken only by a batch that
+    /// test's own thread runs. A fault shared by the process was taken by another
+    /// test's batch of the same name, and both tests failed.
+    #[test]
+    fn an_armed_spawn_fault_is_not_taken_by_a_batch_on_another_thread() {
+        let batch = || {
+            run_scoped_batch(
+                "scoped_fault_owner",
+                &[0_u8, 1],
+                |_| false,
+                || false,
+                |_| true,
+            )
+        };
+        with_scoped_spawn_failure_at("scoped_fault_owner", 1, || {
+            let other = std::thread::spawn(batch).join().unwrap();
+            assert_eq!(other, [true, true], "another thread's batch took the fault");
+            assert_eq!(batch(), [true, false], "the arming thread's batch takes it");
+        });
+        assert_eq!(batch(), [true, true], "the fault is cleared after use");
+    }
 
     struct ShortHomeCleanup {
         link: PathBuf,

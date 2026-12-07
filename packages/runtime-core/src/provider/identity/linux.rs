@@ -1457,19 +1457,36 @@ mod tests {
             std::env::var_os("HACK_ZOMBIE_LEADER_READY_FILE")
                 .expect("HACK_ZOMBIE_LEADER_READY_FILE must be set"),
         );
+        // Step 1: signal readiness while the thread-group leader is still live so
+        // the parent can capture a real `ProcessIdentity` receipt via `observe()`.
+        let temp = ready.with_extension("tmp");
+        fs::write(&temp, b"ready\n").unwrap();
+        fs::rename(&temp, &ready).unwrap();
+
+        // Wait for the parent's 1-byte trigger before exiting the thread-group leader.
+        let mut trigger = [0u8; 1];
+        std::io::stdin().read_exact(&mut trigger).unwrap();
+
+        let wait_for_stdin_eof_and_exit = || -> ! {
+            let mut buf = [0u8; 1];
+            loop {
+                match std::io::stdin().read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            // SAFETY: terminates the entire thread group cleanly with status 0.
+            unsafe { libc::_exit(0) };
+        };
+
         let pid = i32::try_from(std::process::id()).unwrap();
         // SAFETY: SYS_gettid takes no arguments and returns the calling thread's kernel TID.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
         if tid == pid {
-            let ready_for_worker = ready.clone();
             std::thread::spawn(move || {
-                let temp = ready_for_worker.with_extension("tmp");
-                fs::write(&temp, b"ready\n").unwrap();
-                fs::rename(&temp, &ready_for_worker).unwrap();
-                let mut buf = [0u8; 1];
-                let _ = std::io::stdin().read(&mut buf);
-                // SAFETY: terminates the entire thread group cleanly with status 0.
-                unsafe { libc::_exit(0) };
+                wait_for_stdin_eof_and_exit();
             });
             // SAFETY: exits only the main thread while the worker keeps the thread group alive.
             unsafe { libc::pthread_exit(std::ptr::null_mut()) };
@@ -1494,18 +1511,13 @@ mod tests {
             assert_eq!(libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut()), 0);
             assert_eq!(libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1), 0);
         }
-        let temp = ready.with_extension("tmp");
-        fs::write(&temp, b"ready\n").unwrap();
-        fs::rename(&temp, &ready).unwrap();
-        let mut buf = [0u8; 1];
-        let _ = std::io::stdin().read(&mut buf);
-        // SAFETY: terminates the entire thread group cleanly with status 0.
-        unsafe { libc::_exit(0) };
+        wait_for_stdin_eof_and_exit();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn zombie_leader_with_live_worker_is_not_gone_or_skipped() {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
@@ -1563,7 +1575,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        // Capture the ProcessIdentity receipt while the thread-group leader is still live.
         let child_pid = i32::try_from(guard.child.as_ref().unwrap().id()).unwrap();
+        let pidfd = open_pidfd(child_pid).unwrap();
+        assert!(!record(child_pid).unwrap().leader_zombie);
+        let recorded = super::super::observe(child_pid).unwrap();
+        assert!(!super::super::provider_gone(&recorded).unwrap());
+
+        // Trigger the child's thread-group leader to exit while its worker thread stays alive.
+        {
+            let stdin = guard.child.as_mut().unwrap().stdin.as_mut().unwrap();
+            stdin.write_all(b"z").unwrap();
+            stdin.flush().unwrap();
+        }
+
         let leader_deadline = Instant::now() + Duration::from_secs(5);
         while !record(child_pid).is_ok_and(|rec| rec.leader_zombie) {
             if let Some(status) = guard.child.as_mut().unwrap().try_wait().unwrap() {
@@ -1577,11 +1602,8 @@ mod tests {
         }
 
         // Leader is `Z` while the worker thread is still alive: pidfd MUST NOT be POLLIN-ready.
-        let pidfd = open_pidfd(child_pid).unwrap();
         assert!(record(child_pid).unwrap().leader_zombie);
         assert!(!process_pidfd_exited(pidfd.as_raw_fd()).unwrap());
-
-        let recorded = super::super::observe(child_pid).unwrap();
         assert!(
             !super::super::provider_gone(&recorded).unwrap(),
             "zombie thread-group leader with a live worker thread must NOT be reported gone"
@@ -1595,15 +1617,33 @@ mod tests {
         // SAFETY: geteuid takes no arguments and has no preconditions.
         let uid = unsafe { libc::geteuid() };
         let expected = copy.canonicalize().unwrap();
-        assert_eq!(
-            inspect_census_pid(child_pid, &view, uid, &expected).unwrap(),
-            CensusOutcome::Running,
-            "zombie thread-group leader with live worker must still classify as Running"
-        );
-        assert!(
-            executable_running(&copy).unwrap(),
-            "executable_running must report Ok(true) while worker thread is alive"
-        );
+        // On Linux, `/proc/<pid>/exe` typically returns `ENOENT` once the leader calls
+        // `exit_mm()`, even while worker threads keep running. Census must preserve
+        // uncertainty (or classify Running if `exe` remains readable) — never `Other`/`Ok(false)`.
+        let exe_readable = fs::read_link(format!("/proc/{child_pid}/exe")).is_ok();
+        let single_pid = inspect_census_pid(child_pid, &view, uid, &expected).unwrap();
+        let outcome = executable_running(&copy);
+        if exe_readable {
+            assert_eq!(
+                single_pid,
+                CensusOutcome::Running,
+                "zombie leader with live worker and readable exe must classify as Running"
+            );
+            assert!(
+                matches!(outcome, Ok(true)),
+                "executable_running must report Ok(true) when exe is readable: {outcome:?}"
+            );
+        } else {
+            assert_eq!(
+                single_pid,
+                CensusOutcome::Uncertain,
+                "zombie leader with live worker and unreadable exe must preserve Uncertain, never Other"
+            );
+            let err = outcome.expect_err(
+                "executable_running must preserve uncertainty while worker thread is alive, never Ok(false)",
+            );
+            assert_eq!(err.code, "stop_uncertain");
+        }
 
         // Close stdin so the worker calls `_exit(0)`, leaving a true unreaped whole-process zombie.
         drop(guard.child.as_mut().unwrap().stdin.take());

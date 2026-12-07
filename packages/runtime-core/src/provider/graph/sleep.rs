@@ -2304,6 +2304,7 @@ mod tests {
         let web_id = test_container_id('1');
         let (mut receipt, root) =
             make_receipt(&provider, SLEEPING, &[("web", &web_id, Condition::Started)]);
+        // owner-root: path-only
         let control_root = startup::control_root(
             &candidate.state_root,
             &provider.owner,
@@ -2367,6 +2368,7 @@ mod tests {
             make_receipt(&provider, SLEEPING, &[("web", &web_id, Condition::Started)]);
         // Receipt belongs to an ENDED previous VM boot with the same runtime incarnation.
         let old_boot = "00000000-0000-4000-8000-000000000001";
+        // owner-root: path-only
         let old_control_root = startup::control_root(
             &candidate.state_root,
             &provider.owner,

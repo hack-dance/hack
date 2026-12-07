@@ -2916,13 +2916,15 @@ mod sleep_cleanup_tests {
         run: &str,
         _control_root: &Path,
         runtime: HostRelayRuntime,
-    ) {
+    ) -> crate::owned_tmp_root::OwnedTmpRoot {
+        let fg_root = crate::owned_tmp_root::OwnedTmpRoot::new(
+            crate::provider::graph::foreground::transport::root(candidate, run).unwrap(),
+        );
         let published =
             crate::provider::graph::foreground::transport::Publication::bind(candidate, run)
                 .unwrap();
         drop(published);
         let dead = make_dead_owner_identity();
-        let fg_root = crate::provider::graph::foreground::transport::root(candidate, run).unwrap();
         let fg_owner_path = fg_root.join("owner.json");
         let mut fg_record: Value = state::read(&fg_owner_path).unwrap();
         fg_record["process"] = serde_json::to_value(&dead).unwrap();
@@ -2932,6 +2934,7 @@ mod sleep_cleanup_tests {
         // publication while preserving the scoped control_root/relay-control
         // lock directory, matching an exited relay owner observed as Absent.
         drop(runtime);
+        fg_root
     }
 
     #[test]
@@ -3036,6 +3039,10 @@ mod sleep_cleanup_tests {
                     make_sleeping_relay_setup(&env, peer_run, &peer_id);
                 peer_receipt.phase = "ready-observed".into();
                 state::write(&peer_root.join("state.json"), &peer_receipt).unwrap();
+                let _peer_fg_guard = crate::owned_tmp_root::OwnedTmpRoot::new(
+                    crate::provider::graph::foreground::transport::root(&env.candidate, peer_run)
+                        .unwrap(),
+                );
                 let _peer_publication =
                     crate::provider::graph::foreground::transport::Publication::bind(
                         &env.candidate,
@@ -3073,7 +3080,8 @@ mod sleep_cleanup_tests {
                 // Simulate the delayed in-flight pause settling while the owner dies,
                 // while the peer stays up.
                 paused.store(true, Ordering::SeqCst);
-                kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
+                let _fg_guard =
+                    kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
 
                 let selection =
                     crate::provider::graph::foreground_owner(&env.candidate, run).unwrap();
@@ -3208,7 +3216,8 @@ mod sleep_cleanup_tests {
                 receipt.phase = "sleeping".into();
                 attach_host_dependency_service(&mut receipt);
                 state::write(&root.join("state.json"), &receipt).unwrap();
-                kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
+                let _fg_guard =
+                    kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
 
                 let selection =
                     crate::provider::graph::foreground_owner(&env.candidate, run).unwrap();
@@ -3336,6 +3345,10 @@ mod sleep_cleanup_tests {
                     make_sleeping_relay_setup(&env, peer_run, &peer_id);
                 peer_receipt.phase = "ready-observed".into();
                 state::write(&peer_root.join("state.json"), &peer_receipt).unwrap();
+                let _peer_fg_guard = crate::owned_tmp_root::OwnedTmpRoot::new(
+                    crate::provider::graph::foreground::transport::root(&env.candidate, peer_run)
+                        .unwrap(),
+                );
                 let _peer_publication =
                     crate::provider::graph::foreground::transport::Publication::bind(
                         &env.candidate,
@@ -3351,7 +3364,8 @@ mod sleep_cleanup_tests {
                 receipt.sleep_pending.insert(web_id.clone());
                 attach_host_dependency_service(&mut receipt);
                 state::write(&root.join("state.json"), &receipt).unwrap();
-                kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
+                let _fg_guard =
+                    kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
 
                 let selection =
                     crate::provider::graph::foreground_owner(&env.candidate, run).unwrap();

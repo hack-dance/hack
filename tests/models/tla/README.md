@@ -2288,14 +2288,18 @@ No fairness/eventual recovery is claimed.
 Atomic journal steps, identity and exit observations are assumptions here; real
 process tests, legacy journal and opt-in published-port VM fixtures, source
 compilation and Apple Silicon VM qualification remain separate evidence.
-For opt-in sleeping Compose runs (`sleep-intent`, `sleeping`, `wake-intent`, or
-unsettled `sleep_pending`/`wake_pending`), `HostRelayRuntime::cleanup` runs
-`sleep::thaw_for_cleanup` under the held provider lease before `StopPublisher`
-(`stop_relay_listener`) and `CleanupGuest` (`cleanup-intent`/container removal),
-committing `cleanup-intent` and settling crash-ambiguous `sleep_pending`/`wake_pending`
-once containers are confirmed removed, while `private_child.rs` refuses `docker exec`
-stop against a paused container; those sleep transitions are outside this 168-state
-model and covered by `startup::runtime::sleep_cleanup_tests`, `private_child::tests`,
+For opt-in sleeping Compose runs (`sleep-intent`, `sleeping`, `wake-intent`,
+`reconciled-cleanup-only`, or unsettled `sleep_pending`/`wake_pending`),
+`HostRelayRuntime::cleanup` runs `sleep::thaw_for_cleanup` under the held provider
+lease before `StopPublisher` (`stop_relay_listener`) and `CleanupGuest`
+(`cleanup-intent`/container removal): when crash-ambiguous `sleep_pending`/`wake_pending`
+entries remain, it commits `reconciled-cleanup-only` before relay cleanup enrollment (so
+an empty pending set in `reconciled-cleanup-only` still enters the thaw gate), defers
+pending-set clearing on non-sleep cleanup phases such as `cleanup-intent` until
+inspection confirms no container is paused, and settles those markers once containers are
+confirmed removed, while `private_child.rs` refuses `docker exec` stop against a paused
+container; those sleep transitions are outside this 168-state model and covered by
+`startup::runtime::sleep_cleanup_tests`, `private_child::tests`,
 `cleanup_enrollment::tests`, `dead_owner_cleanup::tests`, and `sleep::tests`. This
 model abstracts the audited predecessor-boot proof and does not cover provider-loss
 detection, concrete boot identity, host frontend hooks or filesystem power-loss

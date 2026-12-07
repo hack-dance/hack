@@ -82,12 +82,8 @@ export function nativeComposeOptionRefusal(
   if (input.services?.length) {
     return `hack ${input.operation} <service> acts on one service, which a native-format project does not support yet. Run hack ${input.operation} for the whole project.`;
   }
-  if (
-    input.operation === "logs" &&
-    input.logFormat !== undefined &&
-    input.logFormat !== "plain"
-  ) {
-    return `hack logs: --${input.logFormat} is ${NOT_YET}. Run hack logs for plain lines.`;
+  if (input.operation === "logs" && input.logFormat === "pretty") {
+    return `hack logs: --pretty is ${NOT_YET}. Run hack logs for plain lines or hack logs --json for records.`;
   }
   const prepares =
     input.operation === "up" ||

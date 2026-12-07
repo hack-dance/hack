@@ -159,6 +159,99 @@ test("the served route shapes are admitted: the project host alone, or with the 
   expect(nativeAuthoredOpenHostname(plain, "alias")).toBeUndefined();
 });
 
+test("HACK-3048: an instance named with --branch is admitted on its own branch-qualified hosts; a resolution for another branch is refused", () => {
+  const origin = "https://b1.example.hack.local";
+  const alias = "https://b1.example.hack.gy";
+  const branched = resolution({
+    branch: "b1",
+    project_origin: origin,
+    open_origin: origin,
+    routes: { web: { ...resolution().routes.web, origin } },
+  });
+  const routed = plan({ routes: ROUTES });
+  expect(
+    nativeAuthoredRoute({ plan: routed, resolution: branched, instance: "b1" })
+  ).toEqual({
+    service: "web",
+    hostname: "b1.example.hack.local",
+    hostnames: ["b1.example.hack.local"],
+    port: 80,
+  });
+  expect(
+    nativeStartRefusals(routed, branched, { https: true, instance: "b1" })
+  ).toEqual([]);
+
+  // With oauth the derived alias is branch-qualified too.
+  const aliased = plan({ routes: ROUTES, oauth: { enabled: true } });
+  const aliasedBranch = resolution({
+    branch: "b1",
+    project_origin: origin,
+    derived_oauth_alias: alias,
+    aliases: { oauth: alias },
+    oauth_alias: "oauth",
+    open_origin: alias,
+    routes: {
+      web: { ...resolution().routes.web, origin, aliases: { oauth: alias } },
+    },
+  });
+  expect(
+    nativeAuthoredRoute({
+      plan: aliased,
+      resolution: aliasedBranch,
+      instance: "b1",
+    })
+  ).toEqual({
+    service: "web",
+    hostname: "b1.example.hack.local",
+    oauthHostname: "b1.example.hack.gy",
+    hostnames: ["b1.example.hack.gy", "b1.example.hack.local"],
+    port: 80,
+  });
+
+  // The base instance beside it keeps its own host.
+  expect(
+    nativeAuthoredRoute({
+      plan: routed,
+      resolution: resolution(),
+      instance: null,
+    })?.hostnames
+  ).toEqual(["example.hack.local"]);
+
+  // A resolution that does not belong to the instance being started is
+  // refused: a linked worktree's own branch (no --branch), another branch,
+  // or a --branch start whose resolution names none.
+  for (const [resolved, instance] of [
+    [branched, null],
+    [branched, undefined],
+    [branched, "b2"],
+    [resolution(), "b1"],
+  ] as const) {
+    expect(
+      nativeAuthoredRoute({ plan: routed, resolution: resolved, instance })
+    ).toBeUndefined();
+    expect(
+      nativeStartRefusals(routed, resolved, { https: true, instance }).map(
+        (refusal) => refusal.reason
+      )
+    ).toEqual([NATIVE_ROUTE_SHAPE_REASONS.branch]);
+  }
+  expect(NATIVE_ROUTE_SHAPE_REASONS.branch).toContain("linked worktree");
+  // Authored aliases stay refused on a branch instance.
+  expect(
+    nativeStartRefusals(
+      plan({ routes: { ...ROUTES, aliases: { p: { domain: "p.test" } } } }),
+      resolution({
+        branch: "b1",
+        project_origin: origin,
+        open_origin: origin,
+        aliases: { p: "https://b1.example.p.test" },
+        routes: { web: { ...resolution().routes.web, origin } },
+      }),
+      { https: true, instance: "b1" }
+    ).map((refusal) => refusal.reason)
+  ).toEqual([NATIVE_ROUTE_SHAPE_REASONS.alias]);
+});
+
 test("every shape that is still refused is named by its own sentence, and none lists the derived alias (HACK-3048)", () => {
   const routed = plan({ routes: ROUTES });
   const aliased = plan({ routes: ROUTES, oauth: { enabled: true } });

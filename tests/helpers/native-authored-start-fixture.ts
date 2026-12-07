@@ -310,8 +310,9 @@ export function createNativeAuthoredStartHarness() {
      * route on the machine domain; the stand-in owner reports the route on
      * its ready receipt when its source asks it to publish, and every planning
      * and serving source's route fields are recorded in `routeSources`. The
-     * scope has no branch unless `branch` says otherwise: a branch instance is
-     * not the served shape.
+     * scope has no branch unless `branch` says otherwise. With a `branch`
+     * (HACK-3048) the stand-in compiler qualifies the project host and the
+     * alias with it, and the stand-in owner reports the qualified hosts.
      *
      * `"oauth"` (HACK-3048): the project also sets `oauth.enabled`. The
      * stand-in compiler derives the alias `https://fixture.hack.gy` as the
@@ -611,7 +612,8 @@ const result={transport_version:1,ok:true,semantic_hash:'c'.repeat(64),declared_
 if(${options.semanticAfterHook === true} && await Bun.file(${JSON.stringify(join(projectRoot, "hook-order"))}).exists())result.semantic_hash='e'.repeat(64);
 if(operation!=='compile'){
  result.local_resolution={overlay:request.explicit_overlay??null,origin:request.explicit_overlay===undefined?'project':'explicit',auto_branch:false,inherit_local:true,resolution_hash:'d'.repeat(64)};
- if(request.branch!==undefined)result.routing_resolution={domain:'hack.local',domain_origin:'default',branch:request.branch,project_origin:'https://'+request.branch+'.fixture.hack.local',aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:'https://'+request.branch+'.fixture.hack.local',routes:{}};
+ if(request.branch!==undefined&&source.routes){const domain=request.global_domain??'hack.local';const origin='https://'+request.branch+'.fixture.'+domain;const aliases=source.oauth?{oauth:'https://'+request.branch+'.fixture.hack.gy'}:{};result.routing_resolution={domain,domain_origin:request.global_domain===undefined?'default':'global',branch:request.branch,project_origin:origin,...(source.oauth?{derived_oauth_alias:aliases.oauth}:{}),aliases,oauth_alias:source.oauth?'oauth':null,open_preference:'auto',open_preference_origin:'default',open_origin:aliases.oauth??origin,routes:{web:{service:'web',port:80,protocol:'http',origin,aliases}}};}
+ else if(request.branch!==undefined)result.routing_resolution={domain:'hack.local',domain_origin:'default',branch:request.branch,project_origin:'https://'+request.branch+'.fixture.hack.local',aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:'https://'+request.branch+'.fixture.hack.local',routes:{}};
  else if(source.routes&&request.routing_probe===true)result.routing_inputs_required=true;
  else if(source.routes){const domain=request.global_domain??'hack.local';const origin='https://fixture.'+domain;const aliases=source.oauth?{oauth:'https://fixture.hack.gy'}:{};result.routing_resolution={domain,domain_origin:request.global_domain===undefined?'default':'global',project_origin:origin,...(source.oauth?{derived_oauth_alias:aliases.oauth}:{}),aliases,oauth_alias:source.oauth?'oauth':null,open_preference:'auto',open_preference_origin:'default',open_origin:aliases.oauth??origin,routes:{web:{service:'web',port:80,protocol:'http',origin,aliases}}};}
 }
@@ -739,7 +741,7 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
  if(${options.failBeforeReceipt === true}){console.error(JSON.stringify(${JSON.stringify(serveFailure(options))}));process.exit(2)}
  if(${options.stoppedDuringServe === true}){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
  const receipt={version:2,kind:'native-graph-runtime',owner:'f'.repeat(32),boot:'00000000-0000-0000-0000-000000000001',review,phase:'ready-observed',readiness:{web:'started'},resources:{'network:default':{kind:'network',key:'default',name:'hkn-'+input.run+'-network-0',id:'1'.repeat(64),image:null,phase:'created',outbound:true},'container:web':{kind:'container',key:'web',name:'hkn-'+input.run+'-container-0',id:'2'.repeat(64),image:'sha256:'+ '3'.repeat(64),phase:'started',networks:['default']}}};
- if(input.publish_route===true)receipt.resources['container:web'].routing={hostnames:['fixture.'+(input.global_domain??'hack.local'),...(${options.route === "oauth"}?['fixture.hack.gy']:[])].sort(),port:80};
+ if(input.publish_route===true)receipt.resources['container:web'].routing={hostnames:['fixture.'+(input.global_domain??'hack.local'),...(${options.route === "oauth"}?['fixture.hack.gy']:[])].map(host=>input.branch===null?host:input.branch+'.'+host).sort(),port:80};
  if(${options.removedBeforeReady === true}){
   if(${JSON.stringify(options.cleanup ?? "removed")}!=='live'){
    receipt.phase='removed';for(const resource of Object.values(receipt.resources))resource.phase='removed';

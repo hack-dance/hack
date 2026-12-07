@@ -59,6 +59,20 @@ import { resolveVerifiedPrimaryWorktreeRoot } from "./worktree-local-config.ts";
 // Preserve the generation error's public import and constructor identity.
 export { NativeComposeGenerationError } from "./native-compose-private-state.ts";
 
+/**
+ * A saved-mode open found no store folder for this checkout or instance: no
+ * start was ever prepared there, so nothing runs and nothing is retained
+ * (HACK-3020). It keeps the `E_NATIVE_COMPOSE_STATE` code and text, so
+ * callers that do not know it refuse exactly as before; the lifecycle
+ * commands report it as a project that was never started.
+ */
+export class NativeComposeNotStartedError extends NativeComposeGenerationError {
+  constructor() {
+    super("E_NATIVE_COMPOSE_STATE");
+    this.name = "NativeComposeNotStartedError";
+  }
+}
+
 const RECEIPT_LIMIT = 64 * 1024;
 function refuse(): never {
   throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_STATE");
@@ -1704,6 +1718,24 @@ async function openStore(opts: {
           : { dev: gitIdentity.dev, ino: gitIdentity.ino },
     };
     const internal = join(checkoutRoot, ".hack", ".internal");
+    // HACK-3020: in saved mode an absent store folder means no start was
+    // ever prepared for this checkout or instance. That is not unsafe state,
+    // so it gets its own error; anything else still refuses as before. An
+    // open that asked for absent state as an answer gets it from
+    // `requirePresent` instead.
+    const requireSaved = async (path: string) => {
+      if (opts.mode !== "saved" || opts.absentWhenMissing) {
+        return;
+      }
+      const absent = await lstat(path).then(
+        () => false,
+        (error: unknown) => hasCode(error, "ENOENT")
+      );
+      if (absent) {
+        throw new NativeComposeNotStartedError();
+      }
+    };
+    await requireSaved(internal);
     if (opts.mode !== "saved") {
       try {
         await mkdir(internal, { mode: 0o700 });
@@ -1716,6 +1748,7 @@ async function openStore(opts: {
     await requirePresent(internal);
     directories.push(await holdDirectory(internal, false));
     const root = join(internal, "native-compose");
+    await requireSaved(root);
     const ownedDirectory = async (path: string) =>
       opts.mode === "saved"
         ? await holdDirectory(path, true)
@@ -1731,6 +1764,7 @@ async function openStore(opts: {
       instance: opts.instance,
     });
     const instanceRoot = join(root, instanceId);
+    await requireSaved(instanceRoot);
     await requirePresent(instanceRoot);
     directories.push(await ownedDirectory(instanceRoot));
     const generationsRoot = join(instanceRoot, "generations");

@@ -6,6 +6,7 @@ import {
 import { nativeStartTimeoutSecondsFromInput } from "./native-authored-start-timeout.ts";
 import { assertNativeComposeFileSubset } from "./native-compose-file-subset.ts";
 import { NativeConfigCompilerError } from "./native-config-compiler.ts";
+import { NativeConfigInvalidError } from "./native-config-diagnostics.ts";
 import { environmentNameRefusal } from "./native-environment-name-error.ts";
 import { authoredFilePlanningRequired } from "./native-file-plan-protocol.ts";
 import {
@@ -155,6 +156,11 @@ async function acquireInputs(input: {
     const named = environmentNameRefusal(prepared.result.diagnostics);
     if (named) {
       throw named;
+    }
+    // HACK-3020: any other refusal prints the compiler's diagnostics, the
+    // lines `hack config validate` prints.
+    if (prepared.result.diagnostics.length > 0) {
+      throw new NativeConfigInvalidError(prepared.result.diagnostics);
     }
   }
   if (prepared.projectRoot !== projectRoot || !prepared.result.ok) {

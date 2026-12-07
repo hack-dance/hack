@@ -121,6 +121,11 @@ When `hack up` refuses for one of these reasons it names the reason too. With
 `--json`, `error.detail.unsupported` is the same list as `native_start.unsupported`
 and `error.detail.reasons` has one sentence for each cause; read those, not the
 message text. Both are absent when `hack up` cannot name the cause.
+With the Compose backend selected, `hack config validate` says the same for a
+service or job whose readiness check is `http` or `tcp`: the Compose backend runs
+only `exec` checks, a command inside the container. It gets one line, and
+`compose_start` in `--json`, naming the service and `readiness.kind`; `hack up`
+refuses the project with the same names. `hack init` writes no readiness check.
 `hack ps` shows the address of a running routed project in the row of its routed
 service. `hack open` opens that address, and `hack open --json` prints it, whether
 or not the project is running. With `oauth.enabled` that address is the OAuth

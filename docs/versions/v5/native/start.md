@@ -282,6 +282,14 @@ HTTPS service port, an authored alias (`routes.aliases`, `routes.oauth_alias`),
 an `open` preference and a linked worktree's own branch instance. `hack config
 validate` names each of these under `native_start`, with one reason per cause.
 
+Which readiness checks run on Compose: only `"kind": "exec"`, a command run
+inside the container that exits 0 once the service is ready. The format also
+accepts `http` and `tcp` checks; the Compose backend does not run them, and
+`hack up` refuses the project with `E_NATIVE_PROJECT_UNSUPPORTED`, naming the
+service and `readiness.kind`. On the Compose backend `hack config validate`
+names them first, under `compose_start` in `--json`. `hack init` writes no
+readiness check.
+
 A native-format project can have lifecycle hooks and its one route together.
 `up.before` runs first, and a failed `up.before` publishes nothing. `up.after`
 runs once the address answers. On a stop, `down.before` runs, the run is

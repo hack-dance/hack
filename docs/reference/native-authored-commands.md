@@ -177,7 +177,9 @@ Examples include `native_graph_receipt` for damaged or foreign evidence,
 applies only to attempts without lifecycle hooks, host processes or a live-stop
 owner. A canceled startup that retains nothing (`not-started`, such as Ctrl-C
 during preflight, `unreserved`, or confirmed removal) prints a cancellation note
-and exits 130; a canceled start that retained evidence still fails.
+and exits 130; a canceled start that retained evidence still fails. Ctrl-C reaches
+this command and the runtime request it is waiting for together; the start reports
+the same cancel whichever of the two sees the signal first.
 Readiness requires authenticated current observations and unchanged input before
 publication. The foreground owner remains attached until owned shutdown finishes;
 Ctrl-C requests that shutdown. Exact durable Removed evidence retires the tagged

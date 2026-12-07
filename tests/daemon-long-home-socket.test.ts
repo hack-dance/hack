@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { checkDaemonStatus } from "../src/commands/doctor-install-checks.ts";
+import { DAEMON_CLI_VERSION, requestDaemonJson } from "../src/daemon/client.ts";
 import {
   daemonHomeSocketHash,
   daemonRuntimeSocketDir,
@@ -33,6 +34,7 @@ import {
   secureRuntimeSocketDirectory,
   writeSocketPathRecord,
 } from "../src/daemon/socket-permissions.ts";
+import { restoreEnv } from "./helpers/env.ts";
 
 /**
  * HACK-3077: daemon sockets stay within OS `sockaddr_un.sun_path` limits
@@ -688,3 +690,118 @@ test.skipIf(process.platform !== "darwin")(
   },
   60_000
 );
+
+test("requestDaemonJson refreshes active socket path after daemon relocation on autostart and retry", async () => {
+  if (!sandboxDir) {
+    throw new Error("sandboxDir not initialized");
+  }
+  const origHackHome = process.env.HACK_HOME;
+  const origXdg = process.env.XDG_RUNTIME_DIR;
+  const servers: ReturnType<typeof Bun.serve>[] = [];
+
+  try {
+    const longHome = await makeLongHackHome("client-reloc");
+    const daemonRoot = await makeSafeDir(join(longHome, "daemon"), 0o700);
+    const hash = daemonHomeSocketHash({ daemonRoot });
+    const userDirName = daemonRuntimeUserDirName(UID);
+
+    const xdgOld = await makeSafeDir(join(sandboxDir, "xo"), 0o700);
+    const xdgNew = await makeSafeDir(join(sandboxDir, "xn"), 0o700);
+    const oldDir = join(xdgOld, userDirName, hash);
+    const newDir = join(xdgNew, userDirName, hash);
+    await secureRuntimeSocketDirectory({ socketDir: oldDir });
+    await secureRuntimeSocketDirectory({ socketDir: newDir });
+    const oldSocket = join(oldDir, "hackd.sock");
+    const newSocket = join(newDir, "hackd.sock");
+    const recordPath = join(daemonRoot, "hackd.socket-path");
+
+    // 1. Initial autostart relocation: stale socket-path record points at xdgOld
+    //    (socket missing), while the new daemon binds under xdgNew and updates
+    //    hackd.socket-path.
+    await writeSocketPathRecord({ recordPath, socketPath: oldSocket });
+    process.env.HACK_HOME = longHome;
+    process.env.XDG_RUNTIME_DIR = xdgNew;
+
+    let autostartCalls = 0;
+    const initialRes = await requestDaemonJson({
+      path: "/v1/projects",
+      autoStart: true,
+      ensureReady: async () => {
+        autostartCalls += 1;
+        const srv = Bun.serve({
+          unix: newSocket,
+          fetch: (req) => {
+            const url = new URL(req.url);
+            if (url.pathname === "/v1/status") {
+              return Response.json({ version: DAEMON_CLI_VERSION });
+            }
+            return Response.json({ relocated: "autostart" });
+          },
+        });
+        servers.push(srv);
+        await writeSocketPathRecord({ recordPath, socketPath: newSocket });
+        return true;
+      },
+    });
+    expect(autostartCalls).toBe(1);
+    expect(initialRes?.ok).toBe(true);
+    expect(initialRes?.json).toEqual({ relocated: "autostart" });
+
+    // Clean up initial server before testing the retry path.
+    while (servers.length > 0) {
+      servers.pop()?.stop(true);
+    }
+    await rm(newSocket, { force: true });
+
+    // 2. Retry relocation: initial socket under xdgOld passes the compatibility
+    //    probe (/v1/status) and then goes away before /v1/projects, triggering
+    //    the retry autostart which relocates the daemon to xdgNew.
+    const xdgRetry = await makeSafeDir(join(sandboxDir, "x2"), 0o700);
+    const retryDir = join(xdgRetry, userDirName, hash);
+    await secureRuntimeSocketDirectory({ socketDir: retryDir });
+    const retrySocket = join(retryDir, "hackd.sock");
+
+    let oldServer: ReturnType<typeof Bun.serve> | null = null;
+    oldServer = Bun.serve({
+      unix: oldSocket,
+      fetch: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname === "/v1/status") {
+          return Response.json({ version: DAEMON_CLI_VERSION });
+        }
+        // Simulate the old daemon crashing mid-request so requestDaemonRaw
+        // fails and enters resolveDaemonJsonResponse's retry path.
+        oldServer?.stop(true);
+        return new Response("closing", { status: 503 });
+      },
+    });
+    servers.push(oldServer);
+    await writeSocketPathRecord({ recordPath, socketPath: oldSocket });
+    process.env.XDG_RUNTIME_DIR = xdgRetry;
+
+    let retryCalls = 0;
+    const retryRes = await requestDaemonJson({
+      path: "/v1/projects",
+      autoStart: true,
+      ensureReady: async () => {
+        retryCalls += 1;
+        const srv = Bun.serve({
+          unix: retrySocket,
+          fetch: () => Response.json({ relocated: "retry" }),
+        });
+        servers.push(srv);
+        await writeSocketPathRecord({ recordPath, socketPath: retrySocket });
+        return true;
+      },
+    });
+    expect(retryCalls).toBe(1);
+    expect(retryRes?.ok).toBe(true);
+    expect(retryRes?.json).toEqual({ relocated: "retry" });
+  } finally {
+    while (servers.length > 0) {
+      servers.pop()?.stop(true);
+    }
+    restoreEnv("HACK_HOME", origHackHome);
+    restoreEnv("XDG_RUNTIME_DIR", origXdg);
+  }
+});

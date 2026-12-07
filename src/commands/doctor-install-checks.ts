@@ -14,6 +14,7 @@ import { resolveExecutingCliPath } from "../daemon/executing-cli.ts";
 import {
   type DaemonPaths,
   daemonRuntimeSocketDir,
+  resolveActiveDaemonSocketPath,
   resolveDaemonPaths,
 } from "../daemon/paths.ts";
 import {
@@ -297,9 +298,10 @@ export async function inspectInstallChecks(
 export async function repairInstallLeftovers(apply: boolean) {
   const paths = resolveDaemonPaths({});
   const state = await readDaemonStatus({ paths });
+  const socketPath = resolveActiveDaemonSocketPath({ paths });
   if (
     state.running ||
-    (state.socketExists && (await isUnixSocketAccepting(paths.socketPath)))
+    (state.socketExists && (await isUnixSocketAccepting(socketPath)))
   ) {
     return finding(
       "install-leftovers",
@@ -319,7 +321,7 @@ export async function repairInstallLeftovers(apply: boolean) {
   }
   const result = await removeDaemonFilesIfStale({
     pidPath: paths.pidPath,
-    socketPath: paths.socketPath,
+    socketPath,
     observedPid: state.pid,
     socketPathRecordPath: paths.socketPathRecordPath,
     runtimeSocketDir: daemonRuntimeSocketDir(paths),
@@ -339,8 +341,9 @@ export async function checkDaemonStatus(opts?: {
 }) {
   const paths = opts?.paths ?? resolveDaemonPaths({});
   const status = await readDaemonStatus({ paths });
+  const socketPath = resolveActiveDaemonSocketPath({ paths });
   const probe = status.socketExists
-    ? await probeDaemonApi({ socketPath: paths.socketPath, timeoutMs: 500 })
+    ? await probeDaemonApi({ socketPath, timeoutMs: 500 })
     : { reachable: false, compatible: false, version: null };
 
   const report = await withSystemdIncompatibleNextStep({

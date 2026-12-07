@@ -1271,7 +1271,7 @@ function outputDaemonStatusJson(opts: {
     next_step: opts.report.nextStep,
     start_refusal: opts.startRefusal,
     pid: opts.report.pid,
-    socket_path: opts.paths.socketPath,
+    socket_path: resolveActiveDaemonSocketPath({ paths: opts.paths }),
     socket_exists: opts.report.socketExists,
     log_path: opts.paths.logPath,
     log_exists: opts.report.logExists,

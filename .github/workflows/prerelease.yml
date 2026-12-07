@@ -257,22 +257,6 @@ jobs:
       # and hackd must report this release version.
       - name: Check the candidate starts its own hackd with the release version
         run: bun scripts/check-candidate-daemon-identity.ts "$HACK_PRERELEASE_BUNDLE" "$HACK_PRERELEASE_VERSION"
-      # Stage 1 VMM signing hook: when assets/native/hack-vmm is present in the
-      # candidate bundle, Developer-ID sign it with scripts/vmm.entitlements and
-      # notarize it alongside hack-native, hack-config-compiler, and
-      # hack-lifecycle-supervisor while keeping hack and hack-native free of the
-      # hypervisor entitlement.
-      - name: Sign and notarize hack-vmm and candidate binaries when staged
-        env:
-          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -f "$HACK_PRERELEASE_BUNDLE/assets/native/hack-vmm" ]; then
-            bash scripts/sign-stable-native.sh "$HACK_PRERELEASE_BUNDLE"
-          fi
       # One step still renders every checksum file and the installer: the Linux
       # jobs' archives and managers are verified here and listed in
       # SHA256SUMS-linux. SHA256SUMS keeps exactly the macOS archive line.

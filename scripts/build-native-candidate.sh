@@ -48,6 +48,10 @@ for opt in "$@"; do
     *) echo "Unknown build option" >&2; exit 64 ;;
   esac
 done
+if [ "$with_vmm" = true ] && [ -n "$version" ]; then
+  echo "Conflicting build options: Stage 1 --with-vmm artifacts are staged separately from versioned prerelease bundles until Stage 2" >&2
+  exit 64
+fi
 case "$out_arg" in /*) ;; *) echo "Output must be an absolute new directory" >&2; exit 64 ;; esac
 set -- "$out_arg"
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -60,6 +64,11 @@ if [ -e "$1" ] || [ -L "$1" ]; then
 fi
 parent=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P)
 out="$parent/$(basename -- "$1")"
+vmm_root="${out}.vmm"
+if [ "$with_vmm" = true ] && { [ -e "$vmm_root" ] || [ -L "$vmm_root" ]; }; then
+  echo "Refusing to replace an existing VMM sibling output path: $vmm_root" >&2
+  exit 73
+fi
 cd "$repo"
 case "$(rustc --version)" in "rustc 1.97.1 "*) ;; *) echo "Pinned Rust 1.97.1 is required" >&2; exit 69 ;; esac
 if [ "$(zig version)" != 0.15.2 ]; then
@@ -163,14 +172,18 @@ if [ "$with_vmm" = true ]; then
     --manifest-path packages/hack-vm-agent/Cargo.toml \
     --target aarch64-unknown-linux-musl \
     --target-dir .hack-local/native-vm-agent-target
-  vmm_stage="$out/assets/native"
+  vmm_stage="$vmm_root/assets/native"
   mkdir -p "$vmm_stage"
-  chmod 700 "$vmm_stage"
+  chmod 700 "$vmm_root" "$vmm_root/assets" "$vmm_stage"
   cp .hack-local/native-vmm-target/release/hack-vmm "$vmm_stage/hack-vmm"
   cp .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent "$vmm_stage/hack-vm-agent"
   chmod 755 "$vmm_stage/hack-vmm" "$vmm_stage/hack-vm-agent"
   /usr/bin/codesign --force --sign - --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"
   /usr/bin/codesign --verify --strict "$vmm_stage/hack-vmm"
+  (
+    cd "$vmm_root"
+    shasum -a 256 assets/native/hack-vmm assets/native/hack-vm-agent > SHA256SUMS
+  )
 fi
 if [ "$runtime_only" = true ]; then
   exit 0
@@ -235,12 +248,9 @@ fi
   shasum -a 256 hack-lifecycle-supervisor hack-config-compiler hack.project.schema.json hack.local.schema.json >> SHA256SUMS
   shasum -a 256 mcp/*/manifest.json mcp/*/hack-mcp-adapter mcp/*/hack-mcp-owner mcp/*/hack-mcp-backend >> SHA256SUMS
 )
-if [ "$with_vmm" = true ]; then
-  (
-    cd "$out"
-    shasum -a 256 assets/native/hack-vmm assets/native/hack-vm-agent >> SHA256SUMS
-  )
-fi
 echo "Candidate bundle: $out"
+if [ "$with_vmm" = true ]; then
+  echo "Stage 1 VMM sibling bundle: $vmm_root"
+fi
 echo "Verify SHA256SUMS before copying. Create a separate mode-0700 candidate home."
 echo "Run: $out/hack-native --candidate-root /absolute/private/candidate-home info --json"

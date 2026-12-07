@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -138,6 +146,29 @@ exit 0
   return { root, release, stubBin, logFile, teamId };
 }
 
+function runSignScript(fixture: {
+  readonly release: string;
+  readonly stubBin: string;
+  readonly teamId: string;
+}) {
+  return Bun.spawnSync(
+    ["bash", join(repoRoot, "scripts/sign-stable-native.sh"), fixture.release],
+    {
+      env: {
+        ...process.env,
+        PATH: `${fixture.stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        APPLE_CERTIFICATE_P12: "c3R1Yg==",
+        APPLE_CERTIFICATE_PASSWORD: "stub-password",
+        APPLE_ID: "stub@example.com",
+        APPLE_ID_PASSWORD: "stub-app-password",
+        APPLE_TEAM_ID: fixture.teamId,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+}
+
 describe("macOS hack-vmm signing, entitlements, and candidate staging contract", () => {
   test("scripts/vmm.entitlements carries hypervisor + disable-library-validation while cli.entitlements stays hypervisor-free", async () => {
     const vmmPlist = await Bun.file(
@@ -185,48 +216,29 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     expect(buildSyntax.exitCode).toBe(0);
   });
 
-  test("prerelease.yml wires optional hack-vmm Developer-ID signing cleanly without inline expressions in run", async () => {
+  test("prerelease.yml keeps exact-payload packaging clean in Stage 1 without half-wired VMM signing", async () => {
     const workflowText = await Bun.file(
       join(repoRoot, ".github/workflows/prerelease.yml")
     ).text();
-    const workflow = Bun.YAML.parse(workflowText) as {
-      jobs: {
-        build: {
-          steps: Array<{
-            name?: string;
-            env?: Record<string, string>;
-            run?: string;
-          }>;
-        };
-      };
-    };
-
-    const signStep = workflow.jobs.build.steps.find((step) =>
-      step.run?.includes("scripts/sign-stable-native.sh")
-    );
-    expect(signStep).toBeDefined();
-    expect(signStep?.run).toContain(
-      '"$HACK_PRERELEASE_BUNDLE/assets/native/hack-vmm"'
-    );
-    expect(signStep?.run).not.toContain("${{");
-    expect(signStep?.env?.APPLE_CERTIFICATE_P12).toBe(
-      "${{ secrets.APPLE_CERTIFICATE_P12 }}"
-    );
-    expect(signStep?.env?.APPLE_TEAM_ID).toBe("${{ secrets.APPLE_TEAM_ID }}");
+    expect(workflowText).not.toContain("scripts/sign-stable-native.sh");
+    expect(workflowText).not.toContain("hack-vmm");
   });
 
-  test("build-native-candidate.sh keeps hack-vmm opt-in via --with-vmm / HACK_CANDIDATE_WITH_VMM", async () => {
+  test("build-native-candidate.sh keeps hack-vmm opt-in in a separate sibling bundle and refuses mixing with --version", async () => {
     const script = await Bun.file(
       join(repoRoot, "scripts/build-native-candidate.sh")
     ).text();
     expect(script).toContain("with_vmm=false");
     expect(script).toContain("--with-vmm");
     expect(script).toContain("HACK_CANDIDATE_WITH_VMM");
+    expect(script).toContain('vmm_root="${out}.vmm"');
+    expect(script).toContain('vmm_stage="$vmm_root/assets/native"');
     expect(script).toContain("packages/hack-vmm/Cargo.toml");
     expect(script).toContain("packages/hack-vm-agent/Cargo.toml");
     expect(script).toContain("scripts/vmm.entitlements");
-    expect(script).toContain("assets/native/hack-vmm");
-    expect(script).toContain("assets/native/hack-vm-agent");
+    expect(script).toContain(
+      "Stage 1 --with-vmm artifacts are staged separately from versioned prerelease bundles"
+    );
   });
 
   for (const scenario of [
@@ -253,26 +265,7 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
 
       const fixture = await createSigningFixture(scenario);
       try {
-        const result = Bun.spawnSync(
-          [
-            "bash",
-            join(repoRoot, "scripts/sign-stable-native.sh"),
-            fixture.release,
-          ],
-          {
-            env: {
-              ...process.env,
-              PATH: `${fixture.stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-              APPLE_CERTIFICATE_P12: "c3R1Yg==",
-              APPLE_CERTIFICATE_PASSWORD: "stub-password",
-              APPLE_ID: "stub@example.com",
-              APPLE_ID_PASSWORD: "stub-app-password",
-              APPLE_TEAM_ID: fixture.teamId,
-            },
-            stdout: "pipe",
-            stderr: "pipe",
-          }
-        );
+        const result = runSignScript(fixture);
 
         expect(result.stderr.toString()).toBe("");
         expect(result.exitCode).toBe(0);
@@ -317,32 +310,123 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
       leakHypervisorOnNative: true,
     });
     try {
-      const result = Bun.spawnSync(
-        [
-          "bash",
-          join(repoRoot, "scripts/sign-stable-native.sh"),
-          leaked.release,
-        ],
-        {
-          env: {
-            ...process.env,
-            PATH: `${leaked.stubBin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-            APPLE_CERTIFICATE_P12: "c3R1Yg==",
-            APPLE_CERTIFICATE_PASSWORD: "stub-password",
-            APPLE_ID: "stub@example.com",
-            APPLE_ID_PASSWORD: "stub-app-password",
-            APPLE_TEAM_ID: leaked.teamId,
-          },
-          stdout: "pipe",
-          stderr: "pipe",
-        }
-      );
+      const result = runSignScript(leaked);
       expect(result.exitCode).not.toBe(0);
       expect(result.stderr.toString()).toContain(
         "Unexpected hypervisor entitlement"
       );
     } finally {
       await rm(leaked.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("sign-stable-native.sh refuses symlinked ancestor, dangling VMM symlink, symlinked helper, hardlinked input, and symlinked receipt before signing any binary", async () => {
+    if (!existsSync(PLIST_BUDDY_PATH)) {
+      return;
+    }
+
+    const cases: Array<{
+      readonly label: string;
+      readonly expectedError: string;
+      readonly mutate: (fixture: {
+        readonly root: string;
+        readonly release: string;
+      }) => Promise<void>;
+    }> = [
+      {
+        label: "symlinked assets ancestor",
+        expectedError: "Refusing symlinked assets directory",
+        mutate: async ({ root, release }) => {
+          const realAssets = join(root, "real-assets");
+          await mkdir(join(realAssets, "native"), { recursive: true });
+          await writeFile(join(realAssets, "native/hack-native"), "native\n");
+          await rm(join(release, "assets"), { recursive: true, force: true });
+          await symlink(realAssets, join(release, "assets"));
+        },
+      },
+      {
+        label: "symlinked assets/native ancestor",
+        expectedError: "Refusing symlinked assets/native directory",
+        mutate: async ({ root, release }) => {
+          const realNative = join(root, "real-native");
+          await mkdir(realNative, { recursive: true });
+          await writeFile(join(realNative, "hack-native"), "native\n");
+          await rm(join(release, "assets/native"), {
+            recursive: true,
+            force: true,
+          });
+          await symlink(realNative, join(release, "assets/native"));
+        },
+      },
+      {
+        label: "dangling hack-vmm symlink",
+        expectedError: "Refusing symlinked hack-vmm binary",
+        mutate: async ({ release }) => {
+          await rm(join(release, "assets/native/hack-vmm"), { force: true });
+          await symlink(
+            "/nonexistent/hack-vmm",
+            join(release, "assets/native/hack-vmm")
+          );
+        },
+      },
+      {
+        label: "symlinked helper binary",
+        expectedError: "Refusing symlinked helper binary hack-config-compiler",
+        mutate: async ({ root, release }) => {
+          const target = join(root, "real-compiler");
+          await writeFile(target, "compiler\n");
+          await rm(join(release, "hack-config-compiler"), { force: true });
+          await symlink(target, join(release, "hack-config-compiler"));
+        },
+      },
+      {
+        label: "hardlinked input binary",
+        expectedError:
+          "Refusing hardlinked helper binary hack-lifecycle-supervisor",
+        mutate: async ({ root, release }) => {
+          await link(
+            join(release, "hack-lifecycle-supervisor"),
+            join(root, "extra-link")
+          );
+        },
+      },
+      {
+        label: "preexisting symlinked notarization.json receipt",
+        expectedError:
+          "Refusing existing or symlinked output notarization receipt",
+        mutate: async ({ root, release }) => {
+          const outside = join(root, "outside-receipt.json");
+          await symlink(outside, join(release, "notarization.json"));
+        },
+      },
+      {
+        label: "preexisting symlinked notarized-binaries.sha256",
+        expectedError:
+          "Refusing existing or symlinked output notarized binary checksums",
+        mutate: async ({ root, release }) => {
+          const outside = join(root, "outside-sha.txt");
+          await symlink(outside, join(release, "notarized-binaries.sha256"));
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const fixture = await createSigningFixture({
+        layout: "stable",
+        withVmm: true,
+      });
+      try {
+        await tc.mutate(fixture);
+        const result = runSignScript(fixture);
+        expect(result.exitCode, tc.label).not.toBe(0);
+        expect(result.stderr.toString(), tc.label).toContain(tc.expectedError);
+        // Must refuse BEFORE invoking codesign on any binary.
+        expect(existsSync(fixture.logFile), `${tc.label}: codesign ran`).toBe(
+          false
+        );
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
     }
   }, 15_000);
 });

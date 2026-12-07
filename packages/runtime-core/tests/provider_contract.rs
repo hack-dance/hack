@@ -218,3 +218,88 @@ fn invalid_minimum_dependency_requests_refuse_before_runtime_effects() {
     assert_eq!(failure.code, "dependency_socket");
     assert!(!candidate.state_root.exists());
 }
+
+#[test]
+fn runtime_up_vmm_backend_selector_cli_contract() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let fixture = Fixture::new();
+    let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+
+    #[cfg(target_os = "macos")]
+    let libkrun_name = "libkrun.dylib";
+    #[cfg(not(target_os = "macos"))]
+    let libkrun_name = "libkrun.so";
+
+    let libkrun = fixture.0.join("lib").join(libkrun_name);
+    std::fs::create_dir_all(libkrun.parent().unwrap()).unwrap();
+    std::fs::write(&libkrun, b"stub-libkrun").unwrap();
+
+    let vmm_stub = fixture.0.join("hack-vmm");
+    std::fs::write(
+        &vmm_stub,
+        r#"#!/bin/sh
+case "$1" in
+  version)
+    printf '{"name":"hack-vmm","version":"0.1.0","protocol_version":2}\n'
+    ;;
+  inspect-abi)
+    printf '{"library_path":"%s","required_present":2,"required_total":2,"optional_present":0,"optional_total":0,"all_required_present":true,"symbols":[{"name":"krun_create_ctx","required":true,"present":true},{"name":"krun_start_enter","required":true,"present":true}]}\n' "$3"
+    ;;
+  *)
+    exit 64
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&vmm_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_hack-runtime-candidate");
+    let run = |extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(bin);
+        // Set HACK_NATIVE_HOT_RELOAD to a known sentinel so the default SmolVM
+        // branch exits deterministically before touching any runtime state.
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HACK_NATIVE_HOT_RELOAD", "sentinel-stop-before-smolvm-io")
+            .args([
+                "--candidate-root",
+                checkout.to_str().unwrap(),
+                "runtime",
+                "up",
+                "--json",
+            ]);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|e| {
+            panic!("expected JSON error on stderr, got {stderr:?}: {e}");
+        });
+        parsed["code"].as_str().unwrap().to_owned()
+    };
+
+    // 1. Explicit opt-in with valid stub reaches Stage 1 preflight refusal.
+    let stage1_code = run(&[
+        ("HACK_NATIVE_VMM", "hack-vmm"),
+        ("HACK_VMM_BINARY", vmm_stub.to_str().unwrap()),
+        ("HACK_VMM_LIBKRUN", libkrun.to_str().unwrap()),
+    ]);
+    assert_eq!(stage1_code, "hack_vmm_stage1_preflight_only");
+
+    // 2. Invalid backend selector fails closed without silent fallback.
+    let invalid_code = run(&[("HACK_NATIVE_VMM", "bogus")]);
+    assert_eq!(invalid_code, "invalid_vmm_backend");
+
+    // 3. Unset and explicit `smolvm` preserve the default SmolVM path (reaching
+    //    the SmolVM hot-reload check right after backend selection).
+    assert_eq!(run(&[]), "hot_reload_setting");
+    assert_eq!(run(&[("HACK_NATIVE_VMM", "smolvm")]), "hot_reload_setting");
+}

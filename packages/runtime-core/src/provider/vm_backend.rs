@@ -15,15 +15,17 @@
 //!   without parent traversal (`..`) and fail explicitly if missing or invalid.
 //! - Read-only observation ([`VmBackend::preflight`], [`VmBackend::health`])
 //!   never mutates provider state or signals processes.
-//! - [`VmBackend::stop`] rechecks full process identity (PID, native start
-//!   time, UID, and exact executable path) immediately before signaling; a
-//!   bare PID alone never authorizes `SIGTERM`.
+//! - [`VmBackend::stop`] requires a verified process identity before any stop
+//!   mutation; a missing or mismatched identity is always refused, and Stage 1
+//!   `hack-vmm` explicitly refuses unretained numeric PID termination until
+//!   Stage 2 wires a retained child/supervisor or verified Linux `pidfd`.
 
 use super::{artifact, identity, process, state};
 use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -95,7 +97,10 @@ impl VmBackendKind {
         match std::env::var(VMM_BACKEND_ENV) {
             Ok(value) => Self::parse(Some(&value)),
             Err(std::env::VarError::NotPresent) => Self::parse(None),
-            Err(std::env::VarError::NotUnicode(_)) => Self::parse(Some("\u{fffd}")),
+            Err(std::env::VarError::NotUnicode(_)) => Err(CandidateError::new(
+                "invalid_vmm_backend",
+                "HACK_NATIVE_VMM must be valid UTF-8 ('smolvm' or 'hack-vmm'); refusing silent fallback.",
+            )),
         }
     }
 }
@@ -421,11 +426,19 @@ impl VmBackend for SmolVmBackend {
     }
 
     fn stop(&self, request: &VmStopRequest) -> Result<(), CandidateError> {
-        if let Some(recorded) = &request.process
-            && !identity::alive(recorded.pid)?
-        {
+        let Some(recorded) = &request.process else {
+            return Err(CandidateError::new(
+                "process_identity_missing",
+                "Refusing to stop SmolVM without a verified process identity.",
+            ));
+        };
+        if !identity::alive(recorded.pid)? {
             return Ok(());
         }
+        let observed = identity::observe(recorded.pid)?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        identity::verify(recorded, &observed, &self.binary, uid)?;
         if request.machine.trim().is_empty() {
             return Err(CandidateError::new(
                 "invalid_machine_name",
@@ -582,9 +595,12 @@ impl HackVmmBackend {
 
     fn require_libkrun(&self) -> Result<&Path, CandidateError> {
         self.libkrun_path.as_deref().ok_or_else(|| {
+            let library = libkrun_library_names()[0];
             CandidateError::new(
                 "hack_vmm_libkrun_missing",
-                "libkrun.dylib was not found beside hack-vmm or in the prepared provider tree. Run `hack native setup` or set HACK_VMM_LIBKRUN to an absolute libkrun.dylib path.",
+                format!(
+                    "{library} was not found beside hack-vmm or in the prepared provider tree. Run `hack native setup` or set HACK_VMM_LIBKRUN to an absolute {library} path."
+                ),
             )
         })
     }
@@ -632,7 +648,7 @@ impl HackVmmBackend {
         let mut command = process::clean_command(&self.binary);
         command.args(["inspect-abi", "--libkrun"]).arg(libkrun);
         if let Some(dir) = libkrun.parent() {
-            command.env("DYLD_LIBRARY_PATH", dir);
+            command.env(library_path_env_var(), dir);
         }
         let output = process::capture(&mut command, self.command_timeout)?;
         // `hack-vmm inspect-abi` exits 0 when all required symbols are present and
@@ -789,27 +805,20 @@ impl VmBackend for HackVmmBackend {
         ];
         if request.dry_run {
             args.push("--dry-run".to_owned());
-        } else {
-            if let Some(console_log) = &request.console_log {
-                validate_absolute_no_parent_traversal(
-                    console_log,
-                    "hack_vmm_console_log_invalid",
-                    "hack-vmm console log path",
-                )?;
-                args.push("--console-log".to_owned());
-                args.push(console_log.display().to_string());
-            }
-            let timeout_ms = u64::try_from(request.timeout.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            args.push("--timeout-ms".to_owned());
-            args.push(timeout_ms.to_string());
+            args.push("--json".to_owned());
+        } else if let Some(console_log) = &request.console_log {
+            validate_absolute_no_parent_traversal(
+                console_log,
+                "hack_vmm_console_log_invalid",
+                "hack-vmm console log path",
+            )?;
+            args.push("--console-log".to_owned());
+            args.push(console_log.display().to_string());
         }
-        args.push("--json".to_owned());
 
         let mut env = Vec::new();
         if let Some(dir) = libkrun.parent() {
-            env.push(("DYLD_LIBRARY_PATH".to_owned(), dir.display().to_string()));
+            env.push((library_path_env_var().to_owned(), dir.display().to_string()));
         }
         Ok(VmCommandSpec {
             program: self.binary.clone(),
@@ -819,116 +828,99 @@ impl VmBackend for HackVmmBackend {
     }
 
     fn launch(&self, request: &VmLaunchRequest) -> Result<String, CandidateError> {
-        let spec = self.launch_command(request)?;
-        let output = process::capture(&mut spec.into_clean_command(), request.timeout)?;
-        if request.dry_run {
-            let exit_code = output.status.code();
-            if !output.status.success() && exit_code != Some(2) {
-                return Err(CandidateError::new(
-                    "hack_vmm_command_failed",
-                    format!(
-                        "hack-vmm boot --dry-run exited {}; {}",
-                        output.status,
-                        bounded_stderr(&output.stderr)
-                    ),
-                ));
-            }
-            let report: HackVmmBootReadiness =
-                serde_json::from_slice(&output.stdout).map_err(|error| {
-                    CandidateError::new(
-                        "hack_vmm_protocol",
-                        format!("Invalid JSON from `hack-vmm boot --dry-run --json`: {error}"),
-                    )
-                })?;
-            if !report.dry_run {
-                return Err(CandidateError::new(
-                    "hack_vmm_protocol",
-                    "hack-vmm dry-run response did not confirm dry_run=true.",
-                ));
-            }
-            if !report.ready {
-                let missing = if report.missing_required_symbols.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " Missing symbols: {}.",
-                        report.missing_required_symbols.join(", ")
-                    )
-                };
-                return Err(CandidateError::new(
-                    "hack_vmm_not_ready",
-                    format!("hack-vmm dry-run reported VM configuration is not ready.{missing}"),
-                ));
-            }
-            return String::from_utf8(output.stdout).map_err(|_| {
-                CandidateError::new("hack_vmm_protocol", "Non-UTF8 hack-vmm response.")
-            });
+        if !request.dry_run {
+            // Plain `hack-vmm boot` enters the foreground worker directly and
+            // does not exit while the VM is healthy; capturing it until exit
+            // would kill a running VM at the timeout. Stage 2 will supervise a
+            // retained child handle with a bounded readiness handshake.
+            return Err(CandidateError::new(
+                "hack_vmm_stage1_preflight_only",
+                "Stage 1 HackVmmBackend::launch supports only dry_run=true; live VM boot requires Stage 2 retained child supervision and readiness handshake.",
+            ));
         }
 
-        if output.status.success() {
-            return String::from_utf8(output.stdout).map_err(|_| {
-                CandidateError::new("hack_vmm_protocol", "Non-UTF8 hack-vmm response.")
-            });
+        let spec = self.launch_command(request)?;
+        let output = process::capture(&mut spec.into_clean_command(), request.timeout)?;
+        let exit_code = output.status.code();
+        if !output.status.success() && exit_code != Some(2) {
+            return Err(CandidateError::new(
+                "hack_vmm_command_failed",
+                format!(
+                    "hack-vmm boot --dry-run exited {}; {}",
+                    output.status,
+                    bounded_stderr(&output.stderr)
+                ),
+            ));
         }
-        Err(CandidateError::new(
-            "hack_vmm_command_failed",
-            format!(
-                "hack-vmm boot exited {}; {}",
-                output.status,
-                bounded_stderr(&output.stderr)
-            ),
-        ))
+        let report: HackVmmBootReadiness =
+            serde_json::from_slice(&output.stdout).map_err(|error| {
+                CandidateError::new(
+                    "hack_vmm_protocol",
+                    format!("Invalid JSON from `hack-vmm boot --dry-run --json`: {error}"),
+                )
+            })?;
+        if !report.dry_run {
+            return Err(CandidateError::new(
+                "hack_vmm_protocol",
+                "hack-vmm dry-run response did not confirm dry_run=true.",
+            ));
+        }
+        if !report.ready {
+            let missing = if report.missing_required_symbols.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " Missing symbols: {}.",
+                    report.missing_required_symbols.join(", ")
+                )
+            };
+            return Err(CandidateError::new(
+                "hack_vmm_not_ready",
+                format!("hack-vmm dry-run reported VM configuration is not ready.{missing}"),
+            ));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|_| CandidateError::new("hack_vmm_protocol", "Non-UTF8 hack-vmm response."))
     }
 
     fn stop(&self, request: &VmStopRequest) -> Result<(), CandidateError> {
-        if let Some(socket_path) = &request.control_socket
-            && socket_path.try_exists().map_err(state::io)?
-        {
-            // Best-effort vCPU pause/quiesce before signaling; do not mask
-            // process verification or termination if the control socket closed.
-            let _ = send_control_command(socket_path, r#"{"op":"pause"}"#, self.control_timeout);
-        }
-
         let Some(recorded) = &request.process else {
-            return Ok(());
+            return Err(CandidateError::new(
+                "hack_vmm_identity_missing",
+                "Refusing to stop or pause hack-vmm without a verified process identity.",
+            ));
         };
         if !identity::alive(recorded.pid)? {
             return Ok(());
         }
 
-        // Recheck full process identity immediately before signaling so a
-        // recycled PID can never receive SIGTERM.
-        let observed = identity::observe(recorded.pid)?;
+        // Verify process identity before considering any mutation. On hosts
+        // without native identity inspection (e.g. Linux Stage 1 before pidfd
+        // ownership), refuse explicitly rather than falling back to numeric
+        // PID signaling or an unauthenticated control-socket pause.
+        let observed = match identity::observe(recorded.pid) {
+            Ok(observed) => observed,
+            Err(error) if error.code == "unsupported_host" => {
+                return Err(CandidateError::new(
+                    "hack_vmm_stage1_stop_unsupported",
+                    "Stage 1 hack-vmm stop requires a retained child handle or verified pidfd ownership; unauthenticated pause and numeric PID signaling are refused.",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         identity::verify(recorded, &observed, &self.binary, uid)?;
 
-        // SAFETY: PID was just verified to match recorded start_micros, uid,
-        // and exact hack-vmm executable path above.
-        if unsafe { libc::kill(recorded.pid, libc::SIGTERM) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(());
-            }
-            return Err(CandidateError::new(
-                "hack_vmm_stop_failed",
-                format!("Failed to signal hack-vmm process: {error}"),
-            ));
-        }
-
-        let deadline = Instant::now() + request.timeout;
-        loop {
-            if !identity::alive(recorded.pid)? {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(CandidateError::new(
-                    "hack_vmm_stop_timeout",
-                    "Timed out waiting for verified hack-vmm process to exit after SIGTERM.",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        // Stage 1 does not retain a child handle, supervisor channel, or
+        // Linux pidfd for `hack-vmm`. Issuing `observe` followed by numeric
+        // `kill(pid, SIGTERM)` and `kill(pid, 0)` polling still races with PID
+        // reuse and cannot distinguish an unreaped zombie from a live process.
+        // Refuse live unretained stop explicitly until Stage 2 owns the child.
+        Err(CandidateError::new(
+            "hack_vmm_stage1_stop_unsupported",
+            "Stage 1 hack-vmm stop refuses unretained numeric PID termination and unauthenticated control-socket pause; live stop requires Stage 2 retained child/supervisor or pidfd ownership.",
+        ))
     }
 }
 
@@ -1144,6 +1136,22 @@ fn resolve_hack_vmm_binary(
     ))
 }
 
+fn library_path_env_var() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    }
+}
+
+fn libkrun_library_names() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["libkrun.dylib", "libkrun.2.dylib", "libkrun.1.dylib"]
+    } else {
+        &["libkrun.so", "libkrun.so.2", "libkrun.so.1"]
+    }
+}
+
 fn resolve_libkrun_library(
     candidate: &Candidate,
     binary: &Path,
@@ -1153,7 +1161,7 @@ fn resolve_libkrun_library(
         if raw.trim().is_empty() {
             return Err(CandidateError::new(
                 "hack_vmm_libkrun_missing",
-                "HACK_VMM_LIBKRUN is set but empty; provide an absolute libkrun.dylib path or unset it.",
+                "HACK_VMM_LIBKRUN is set but empty; provide an absolute libkrun shared library path or unset it.",
             ));
         }
         let path = PathBuf::from(raw);
@@ -1161,15 +1169,19 @@ fn resolve_libkrun_library(
         return Ok(Some(path));
     }
 
-    let mut candidates = Vec::new();
+    let mut search_dirs = Vec::new();
     if let Some(bin_dir) = binary.parent() {
-        candidates.push(bin_dir.join("lib/libkrun.dylib"));
+        search_dirs.push(bin_dir.join("lib"));
+        search_dirs.push(bin_dir.to_path_buf());
     }
-    candidates.push(artifact::root(candidate).join("lib/libkrun.dylib"));
+    search_dirs.push(artifact::root(candidate).join("lib"));
 
-    for path in candidates {
-        if fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-            return Ok(Some(path));
+    for dir in search_dirs {
+        for name in libkrun_library_names() {
+            let path = dir.join(name);
+            if fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                return Ok(Some(path));
+            }
         }
     }
     Ok(None)
@@ -1229,13 +1241,71 @@ fn observe_process_health(
     }
 }
 
-fn send_control_command(
+fn remaining_poll_ms(deadline: Instant, stage: &str) -> Result<libc::c_int, CandidateError> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(CandidateError::new(
+            "hack_vmm_control_timeout",
+            format!("Timed out while {stage} hack-vmm control socket."),
+        ));
+    };
+    if remaining.is_zero() {
+        return Err(CandidateError::new(
+            "hack_vmm_control_timeout",
+            format!("Timed out while {stage} hack-vmm control socket."),
+        ));
+    }
+    let ms = remaining.as_millis().clamp(1, i32::MAX as u128);
+    Ok(ms as libc::c_int)
+}
+
+fn poll_fd_until(
+    fd: libc::c_int,
+    events: libc::c_short,
+    deadline: Instant,
+    stage: &str,
+) -> Result<(), CandidateError> {
+    loop {
+        let timeout_ms = remaining_poll_ms(deadline, stage)?;
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` struct.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready > 0 {
+            return Ok(());
+        }
+        if ready == 0 {
+            return Err(CandidateError::new(
+                "hack_vmm_control_timeout",
+                format!("Timed out while {stage} hack-vmm control socket."),
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(CandidateError::new(
+            "hack_vmm_control_io",
+            format!("poll failed while {stage} hack-vmm control socket: {err}"),
+        ));
+    }
+}
+
+fn connect_unix_with_deadline(
     socket_path: &Path,
-    json_line: &str,
-    timeout: Duration,
-) -> Result<ControlReply, CandidateError> {
+    deadline: Instant,
+) -> Result<UnixStream, CandidateError> {
     let bytes = socket_path.as_os_str().as_encoded_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_UNIX_SOCKET_PATH_BYTES || bytes.contains(&0) {
+    let max_sun_path =
+        std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path)
+            .saturating_sub(1);
+    if bytes.is_empty()
+        || bytes.len() > MAX_UNIX_SOCKET_PATH_BYTES
+        || bytes.len() > max_sun_path
+        || bytes.contains(&0)
+    {
         return Err(CandidateError::new(
             "hack_vmm_control_socket_invalid",
             format!(
@@ -1244,59 +1314,144 @@ fn send_control_command(
         ));
     }
 
-    let mut stream = UnixStream::connect(socket_path).map_err(|error| {
-        CandidateError::new(
-            "hack_vmm_control_unreachable",
-            format!("Cannot connect to hack-vmm control socket: {error}"),
-        )
-    })?;
-    stream.set_write_timeout(Some(timeout)).map_err(state::io)?;
-    stream.set_read_timeout(Some(timeout)).map_err(state::io)?;
+    // SAFETY: creating a Unix domain stream socket with valid constants.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return Err(state::io(io::Error::last_os_error()));
+    }
+    // SAFETY: `raw_fd` is a newly created, valid owned file descriptor.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd = owned_fd.as_raw_fd();
+
+    // SAFETY: fcntl on our owned socket fd to set FD_CLOEXEC and O_NONBLOCK.
+    unsafe {
+        let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+        if fd_flags < 0 || libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) < 0 {
+            return Err(state::io(io::Error::last_os_error()));
+        }
+        let status_flags = libc::fcntl(fd, libc::F_GETFL);
+        if status_flags < 0 || libc::fcntl(fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) < 0 {
+            return Err(state::io(io::Error::last_os_error()));
+        }
+    }
+
+    // SAFETY: zero-initializing POD `sockaddr_un` and copying validated NUL-free bytes.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            addr.sun_path.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    // SAFETY: `addr` is properly initialized and `addr_len` bounds the path.
+    let rc = unsafe { libc::connect(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        let in_progress = err.raw_os_error().is_some_and(|code| {
+            code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
+        });
+        if !in_progress {
+            return Err(CandidateError::new(
+                "hack_vmm_control_unreachable",
+                format!("Cannot connect to hack-vmm control socket: {err}"),
+            ));
+        }
+        poll_fd_until(fd, libc::POLLOUT, deadline, "connecting to")?;
+        let mut so_error: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `so_error` is a valid writable `c_int` matching `opt_len`.
+        let gso = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut so_error).cast::<libc::c_void>(),
+                &raw mut opt_len,
+            )
+        };
+        if gso != 0 {
+            return Err(state::io(io::Error::last_os_error()));
+        }
+        if so_error != 0 {
+            let connect_err = io::Error::from_raw_os_error(so_error);
+            return Err(CandidateError::new(
+                "hack_vmm_control_unreachable",
+                format!("Cannot connect to hack-vmm control socket: {connect_err}"),
+            ));
+        }
+    }
+
+    Ok(UnixStream::from(owned_fd))
+}
+
+fn send_control_command(
+    socket_path: &Path,
+    json_line: &str,
+    timeout: Duration,
+) -> Result<ControlReply, CandidateError> {
+    let deadline = Instant::now() + timeout;
+    let mut stream = connect_unix_with_deadline(socket_path, deadline)?;
+    let fd = stream.as_raw_fd();
 
     let payload = format!("{json_line}\n");
-    stream.write_all(payload.as_bytes()).map_err(|error| {
-        CandidateError::new(
-            "hack_vmm_control_io",
-            format!("Failed writing request to hack-vmm control socket: {error}"),
-        )
-    })?;
-    stream.flush().map_err(|error| {
-        CandidateError::new(
-            "hack_vmm_control_io",
-            format!("Failed flushing request to hack-vmm control socket: {error}"),
-        )
-    })?;
+    let payload_bytes = payload.as_bytes();
+    let mut written = 0;
+    while written < payload_bytes.len() {
+        match stream.write(&payload_bytes[written..]) {
+            Ok(0) => {
+                return Err(CandidateError::new(
+                    "hack_vmm_control_io",
+                    "hack-vmm control socket closed while writing request.",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                poll_fd_until(fd, libc::POLLOUT, deadline, "writing to")?;
+            }
+            Err(error) => {
+                return Err(CandidateError::new(
+                    "hack_vmm_control_io",
+                    format!("Failed writing request to hack-vmm control socket: {error}"),
+                ));
+            }
+        }
+    }
 
     let mut response = Vec::new();
     let mut chunk = [0_u8; 1024];
-    let deadline = Instant::now() + timeout;
     loop {
-        if Instant::now() > deadline {
-            return Err(CandidateError::new(
-                "hack_vmm_control_timeout",
-                "Timed out reading reply from hack-vmm control socket.",
-            ));
-        }
-        let read = stream.read(&mut chunk).map_err(|error| {
-            CandidateError::new(
-                "hack_vmm_control_io",
-                format!("Failed reading reply from hack-vmm control socket: {error}"),
-            )
-        })?;
-        if read == 0 {
-            break;
-        }
-        if response.len().saturating_add(read) > MAX_CONTROL_RESPONSE_BYTES {
-            return Err(CandidateError::new(
-                "hack_vmm_control_protocol",
-                format!(
-                    "hack-vmm control socket reply exceeded {MAX_CONTROL_RESPONSE_BYTES} bytes."
-                ),
-            ));
-        }
-        response.extend_from_slice(&chunk[..read]);
-        if response.contains(&b'\n') {
-            break;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if response.len().saturating_add(read) > MAX_CONTROL_RESPONSE_BYTES {
+                    return Err(CandidateError::new(
+                        "hack_vmm_control_protocol",
+                        format!(
+                            "hack-vmm control socket reply exceeded {MAX_CONTROL_RESPONSE_BYTES} bytes."
+                        ),
+                    ));
+                }
+                response.extend_from_slice(&chunk[..read]);
+                if response.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                poll_fd_until(fd, libc::POLLIN, deadline, "reading from")?;
+            }
+            Err(error) => {
+                return Err(CandidateError::new(
+                    "hack_vmm_control_io",
+                    format!("Failed reading reply from hack-vmm control socket: {error}"),
+                ));
+            }
         }
     }
 
@@ -1603,7 +1758,7 @@ esac
     }
 
     #[test]
-    fn hack_vmm_health_and_stop_probe_control_socket_and_preserve_identity() {
+    fn hack_vmm_health_probes_control_socket_and_stop_refuses_missing_identity() {
         let sock_parent = crate::socket_test_parent();
         let sock_path = sock_parent.join(format!(
             "vmm-ctrl-{}-{}.sock",
@@ -1615,21 +1770,19 @@ esac
         let pause_seen_server = Arc::clone(&pause_seen);
 
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.contains("query_memory") {
-                    stream
-                        .write_all(b"{\"ok\":true,\"status\":\"ok\",\"memory_mib\":1536}\n")
-                        .unwrap();
-                } else if line.contains("pause") {
-                    pause_seen_server.store(true, Ordering::SeqCst);
-                    stream
-                        .write_all(b"{\"ok\":true,\"status\":\"paused\"}\n")
-                        .unwrap();
-                }
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.contains("query_memory") {
+                stream
+                    .write_all(b"{\"ok\":true,\"status\":\"ok\",\"memory_mib\":1536}\n")
+                    .unwrap();
+            } else if line.contains("pause") {
+                pause_seen_server.store(true, Ordering::SeqCst);
+                stream
+                    .write_all(b"{\"ok\":true,\"status\":\"paused\"}\n")
+                    .unwrap();
             }
         });
 
@@ -1643,18 +1796,102 @@ esac
         let health = backend.health(None, Some(&sock_path)).unwrap();
         assert_eq!(health.state, VmLifecycleState::Running);
         assert_eq!(health.guest_memory_mib, Some(1536));
+        server.join().unwrap();
 
-        backend
+        // Now bind a listener that must never receive any pause command when
+        // `process: None` is passed to `stop`.
+        let _ = fs::remove_file(&sock_path);
+        let guard_listener = UnixListener::bind(&sock_path).unwrap();
+        guard_listener.set_nonblocking(true).unwrap();
+
+        let err = backend
             .stop(&VmStopRequest {
                 machine: "pool-1".to_owned(),
                 process: None,
                 control_socket: Some(sock_path.clone()),
                 timeout: Duration::from_secs(2),
             })
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(err.code, "hack_vmm_identity_missing");
+        assert!(matches!(
+            guard_listener.accept(),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(!pause_seen.load(Ordering::SeqCst));
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn hack_vmm_rejects_live_non_dry_run_launch_in_stage1_and_sets_platform_loader_env() {
+        let root = TempRoot::new("vmm-live-refuse");
+        let libkrun = root.path().join("lib/libkrun.so");
+        fs::create_dir_all(libkrun.parent().unwrap()).unwrap();
+        fs::write(&libkrun, b"stub-lib").unwrap();
+        let config = root.path().join("vm.json");
+        fs::write(&config, b"{}").unwrap();
+        let console_log = root.path().join("console.log");
+
+        // Stub fails loudly if ever executed during non-dry-run launch.
+        let stub = root.path().join("hack-vmm");
+        write_executable(&stub, "#!/bin/sh\necho SHOULD_NOT_RUN >&2\nexit 99\n");
+        let backend = HackVmmBackend::from_paths(&stub, Some(libkrun.clone())).unwrap();
+
+        let live_req = VmLaunchRequest {
+            machine: "pool-1".to_owned(),
+            config_path: Some(config.clone()),
+            console_log: Some(console_log.clone()),
+            dry_run: false,
+            timeout: Duration::from_secs(5),
+        };
+        let cmd = backend.launch_command(&live_req).unwrap();
+        assert!(!cmd.args.iter().any(|arg| arg == "--timeout-ms"));
+        assert!(cmd.args.iter().any(|arg| arg == "--console-log"));
+        assert!(cmd.env.iter().any(|(k, v)| k == library_path_env_var()
+            && v == &libkrun.parent().unwrap().display().to_string()));
+
+        let err = backend.launch(&live_req).unwrap_err();
+        assert_eq!(err.code, "hack_vmm_stage1_preflight_only");
+    }
+
+    #[test]
+    fn hack_vmm_control_socket_times_out_stalled_peer_under_single_deadline() {
+        let sock_parent = crate::socket_test_parent();
+        let sock_path = sock_parent.join(format!(
+            "vmm-stall-{}-{}.sock",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_server = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            // Hold the connection open without sending any reply until the
+            // client has timed out and released us.
+            let limit = Instant::now() + Duration::from_secs(3);
+            while !done_server.load(Ordering::SeqCst) && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let started = Instant::now();
+        let err = send_control_command(
+            &sock_path,
+            r#"{"op":"query_memory"}"#,
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        done.store(true, Ordering::SeqCst);
         server.join().unwrap();
         let _ = fs::remove_file(&sock_path);
-        assert!(pause_seen.load(Ordering::SeqCst));
+
+        assert_eq!(err.code, "hack_vmm_control_timeout");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stalled control exchange took too long: {elapsed:?}"
+        );
     }
 
     #[test]
@@ -1684,18 +1921,39 @@ esac
                 .iter()
                 .any(|(k, v)| k == "SMOLVM_DISK_TRIM" && v == "0")
         );
+
+        // Stopping SmolVM without a recorded identity must fail closed without
+        // invoking name-based `smolvm machine stop`.
+        let missing_err = selected
+            .stop(&VmStopRequest {
+                machine: "hack-pool".to_owned(),
+                process: None,
+                control_socket: None,
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap_err();
+        assert_eq!(missing_err.code, "process_identity_missing");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn hack_vmm_stop_refuses_mismatched_process_identity_without_signaling() {
+    fn stop_refuses_mismatched_and_unretained_live_process_without_pausing_or_signaling() {
         let root = TempRoot::new("vmm-id-refuse");
         let stub = root.path().join("hack-vmm");
         write_executable(&stub, "#!/bin/sh\nexit 0\n");
         let backend = HackVmmBackend::from_paths(&stub, None).unwrap();
 
-        // Use current test process PID with a bogus executable/start time: stop MUST
-        // refuse with process_identity_mismatch and never signal self.
+        let sock_parent = crate::socket_test_parent();
+        let sock_path = sock_parent.join(format!(
+            "vmm-refuse-{}-{}.sock",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        let guard_listener = UnixListener::bind(&sock_path).unwrap();
+        guard_listener.set_nonblocking(true).unwrap();
+
+        // 1. Live PID with forged identity: hack-vmm stop refuses with
+        // process_identity_mismatch and never connects to control_socket.
         let pid = i32::try_from(std::process::id()).unwrap();
         let forged = identity::ProcessIdentity {
             pid,
@@ -1706,11 +1964,48 @@ esac
         let err = backend
             .stop(&VmStopRequest {
                 machine: "pool-1".to_owned(),
+                process: Some(forged.clone()),
+                control_socket: Some(sock_path.clone()),
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "process_identity_mismatch");
+        assert!(matches!(
+            guard_listener.accept(),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+
+        // 2. Live PID with forged identity: SmolVM stop also refuses without
+        // delegating to `smolvm machine stop --name`.
+        let candidate = test_candidate(root.path());
+        let smol = SmolVmBackend::new(&candidate);
+        let smol_err = smol
+            .stop(&VmStopRequest {
+                machine: "hack-pool".to_owned(),
                 process: Some(forged),
                 control_socket: None,
                 timeout: Duration::from_secs(1),
             })
             .unwrap_err();
-        assert_eq!(err.code, "process_identity_mismatch");
+        assert_eq!(smol_err.code, "process_identity_mismatch");
+
+        // 3. Even a verified live process identity on Stage 1 hack-vmm refuses
+        // unretained numeric kill / unauthenticated pause cleanly.
+        let real_self = identity::observe(pid).unwrap();
+        let self_backend = HackVmmBackend::from_paths(&real_self.executable, None).unwrap();
+        let stage1_err = self_backend
+            .stop(&VmStopRequest {
+                machine: "pool-1".to_owned(),
+                process: Some(real_self),
+                control_socket: Some(sock_path.clone()),
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap_err();
+        assert_eq!(stage1_err.code, "hack_vmm_stage1_stop_unsupported");
+        assert!(matches!(
+            guard_listener.accept(),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        let _ = fs::remove_file(&sock_path);
     }
 }

@@ -57,6 +57,7 @@ import {
   nativeStopFailureSummary,
   readNativeStopFailures,
 } from "./native-stop-diagnostics.ts";
+import { nativeVmmBackendEnvironment } from "./native-vmm-backend.ts";
 
 export const NATIVE_BUILD_RETENTION_TIMEOUT_MS = 30 * 60_000 + 5000;
 
@@ -966,11 +967,12 @@ export async function invokeNativeRuntime(opts: {
       env[key] = value;
     }
   }
-  // The two user settings a runtime request carries in its environment, both
-  // for `runtime up` only; an invalid value throws here, before the
-  // subprocess exists.
+  // User settings a runtime request carries in its environment, all for
+  // `runtime up` only; an invalid value throws here, before the subprocess
+  // exists.
   Object.assign(env, nativeHotReloadEnvironment(opts.args));
   Object.assign(env, nativeAdmissionReuseEnvironment(opts.args));
+  Object.assign(env, nativeVmmBackendEnvironment(opts.args));
   if (opts.onImageWait) {
     env.HACK_INTERNAL_REPORT_IMAGE_WAIT = imageBatch ? "batch" : "1";
   }

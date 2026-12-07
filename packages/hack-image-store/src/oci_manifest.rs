@@ -803,6 +803,7 @@ pub fn ingest_oci_layout(
             layer_index: idx,
             blob_path,
             compressed_digest: layer_desc.digest.clone(),
+            compressed_size: layer_desc.size,
             diff_id: diff_id.clone(),
             media_type: layer_desc.media_type.clone(),
             compression,
@@ -812,6 +813,11 @@ pub fn ingest_oci_layout(
     // Sync target block_size into per-layer build options.
     let mut effective_build_options = options.build_options.clone();
     effective_build_options.block_size = options.block_size;
+
+    // Begin a crash-recoverable store transaction: workers stage layer refs under the
+    // transaction's temporary `txn:...` token; only after all layers succeed do we
+    // atomically promote refs to `options.owner_ref` and publish all image aliases.
+    let txn = store.begin_transaction("oci")?;
 
     let layer_count = layer_jobs.len();
     let worker_count = options
@@ -825,7 +831,7 @@ pub fn ingest_oci_layout(
     let first_error: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
 
     let jobs_ref = &layer_jobs;
-    let owner_ref = options.owner_ref.as_str();
+    let txn_owner_ref = txn.owner_ref();
     let build_opts_ref = &effective_build_options;
     let results_ref = &results;
     let first_error_ref = &first_error;
@@ -844,7 +850,8 @@ pub fn ingest_oci_layout(
                         break;
                     };
 
-                    let outcome = ingest_single_layer_job(store, job, owner_ref, build_opts_ref);
+                    let outcome =
+                        ingest_single_layer_job(store, job, txn_owner_ref, build_opts_ref);
                     match outcome {
                         Ok(res) => match results_ref.lock() {
                             Ok(mut guard) => {
@@ -880,6 +887,8 @@ pub fn ingest_oci_layout(
         .into_inner()
         .map_err(|_| StoreError::LockPoisoned)?
     {
+        // Dropping `txn` here rolls back only `txn.owner_ref()` without releasing
+        // any pre-existing refs held by `options.owner_ref`.
         return Err(err);
     }
 
@@ -939,8 +948,14 @@ pub fn ingest_oci_layout(
     let snapshot_key = compute_snapshot_key(&platform, &runtime_layers);
 
     let layer_diff_ids: Vec<String> = ingested_layers.iter().map(|l| l.diff_id.clone()).collect();
+    let layer_keys: Vec<(String, ErofsBlockSize)> = layer_diff_ids
+        .iter()
+        .map(|diff_id| (diff_id.clone(), options.block_size))
+        .collect();
+
+    let mut image_records = Vec::with_capacity(2);
     if validate_owner_ref(&image_ref).is_ok() {
-        store.record_image(OciImageRecord {
+        image_records.push(OciImageRecord {
             image_ref: image_ref.clone(),
             block_size: options.block_size,
             layer_diff_ids: layer_diff_ids.clone(),
@@ -948,10 +963,10 @@ pub fn ingest_oci_layout(
             config_digest: Some(manifest.config.digest.clone()),
             platform: Some(platform.clone()),
             created_unix_s: 0,
-        })?;
+        });
     }
     if options.owner_ref != image_ref {
-        store.record_image(OciImageRecord {
+        image_records.push(OciImageRecord {
             image_ref: options.owner_ref.clone(),
             block_size: options.block_size,
             layer_diff_ids,
@@ -959,8 +974,12 @@ pub fn ingest_oci_layout(
             config_digest: Some(manifest.config.digest.clone()),
             platform: Some(platform.clone()),
             created_unix_s: 0,
-        })?;
+        });
     }
+
+    // Atomically promote all staged layers to `options.owner_ref`, strip the temporary
+    // `txn:...` token, and publish all image alias records in one locked `index.json` commit.
+    txn.commit(&options.owner_ref, &layer_keys, image_records)?;
 
     let prepared = PreparedImage {
         image_digest: image_digest.clone(),
@@ -994,6 +1013,7 @@ struct LayerWorkItem {
     layer_index: usize,
     blob_path: PathBuf,
     compressed_digest: String,
+    compressed_size: u64,
     diff_id: String,
     media_type: String,
     compression: LayerCompression,
@@ -1005,21 +1025,36 @@ fn ingest_single_layer_job(
     owner_ref: &str,
     build_options: &ErofsBuildOptions,
 ) -> Result<IngestLayerResult, StoreError> {
-    let file = File::open(&job.blob_path).map_err(|e| {
-        StoreError::io(
-            format!("failed to open OCI layer {} blob", job.layer_index),
-            Some(job.blob_path.clone()),
-            e,
-        )
-    })?;
     let request = IngestLayerRequest {
         expected_diff_id: Some(job.diff_id.clone()),
         expected_compressed_digest: Some(job.compressed_digest.clone()),
+        expected_compressed_bytes: Some(job.compressed_size),
         compression: job.compression,
         owner_ref: owner_ref.to_owned(),
         build_options: build_options.clone(),
     };
-    store.ingest_layer_stream(file, &request)
+
+    for attempt in 0..2 {
+        let file = File::open(&job.blob_path).map_err(|e| {
+            StoreError::io(
+                format!("failed to open OCI layer {} blob", job.layer_index),
+                Some(job.blob_path.clone()),
+                e,
+            )
+        })?;
+        match store.ingest_layer_stream(file, &request) {
+            Ok(res) => return Ok(res),
+            Err(StoreError::LayerNotFound { .. }) if attempt == 0 => {
+                // Concurrent GC evicted a warm candidate right after compressed-stream
+                // verification; reopen and rebuild once.
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(StoreError::LayerNotFound {
+        diff_id: job.diff_id.clone(),
+    })
 }
 
 fn resolve_manifest_descriptor(

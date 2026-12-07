@@ -4,6 +4,9 @@ mod fields;
 use fields::*;
 use std::io::{Read, Write};
 
+/// Minimum usable frame payload size (including the seven-byte header) accepted during
+/// `Welcome` negotiation; large enough for routed headers and handle-bearing v1 commands.
+pub const MIN_USABLE_FRAME: usize = 128;
 /// Maximum payload, excluding the four-byte network-order length.
 pub const MAX_FRAME: usize = 65536;
 /// Maximum combined UTF-8 bytes carried by `ContainerRunResult` stdout/stderr fields.
@@ -391,7 +394,7 @@ macro_rules! field_doc {
         "Bounded container execution identifier ([a-zA-Z0-9_-]{1,64})."
     };
     (erofs_devices) => {
-        "Ordered list of guest virtio-blk EROFS devices (/dev/vd[a-z])."
+        "Topmost-first ordered list of guest virtio-blk EROFS devices (/dev/vd[a-z]); index 0 is the highest OverlayFS lowerdir layer and the last entry is the base layer."
     };
     (workdir) => {
         "Absolute container working directory inside the merged rootfs."

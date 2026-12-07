@@ -22,7 +22,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{
+        ffi::OsStrExt,
+        io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
@@ -181,12 +185,19 @@ impl UnixControlClient {
         })
     }
 
-    /// Override the per-operation socket I/O timeout (must be non-zero).
+    /// Override the per-operation socket I/O timeout (must be non-zero and
+    /// representable on the monotonic clock).
     pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, VmmError> {
         if timeout.is_zero() {
             return Err(VmmError::invalid_input(
                 "control_timeout",
                 "timeout must be greater than zero",
+            ));
+        }
+        if Instant::now().checked_add(timeout).is_none() {
+            return Err(VmmError::invalid_input(
+                "control_timeout",
+                "timeout overflows monotonic clock deadline",
             ));
         }
         self.timeout = timeout;
@@ -295,7 +306,17 @@ impl UnixControlClient {
         operation: &'static str,
         command: &ControlCommand,
     ) -> Result<ControlReply, VmmError> {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = compute_deadline(self.timeout, operation)?;
+        self.exchange_on_stream_with_deadline(stream, operation, command, deadline)
+    }
+
+    fn exchange_on_stream_with_deadline(
+        &self,
+        stream: &mut UnixStream,
+        operation: &'static str,
+        command: &ControlCommand,
+        deadline: Instant,
+    ) -> Result<ControlReply, VmmError> {
         apply_initial_timeouts(stream, deadline, operation)?;
 
         let wire_request = encode_request(self.protocol, command)?;
@@ -331,11 +352,9 @@ impl UnixControlClient {
         operation: &'static str,
         command: &ControlCommand,
     ) -> Result<ControlReply, VmmError> {
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|source| VmmError::Io {
-            context: "connecting to libkrun control socket",
-            source,
-        })?;
-        self.exchange_on_stream(&mut stream, operation, command)
+        let deadline = compute_deadline(self.timeout, operation)?;
+        let mut stream = connect_unix_stream_with_deadline(&self.socket_path, deadline, operation)?;
+        self.exchange_on_stream_with_deadline(&mut stream, operation, command, deadline)
     }
 }
 
@@ -403,6 +422,15 @@ fn validate_snapshot_dir(dir: &Path) -> Result<&str, VmmError> {
     Ok(dir_str)
 }
 
+fn compute_deadline(timeout: Duration, operation: &'static str) -> Result<Instant, VmmError> {
+    Instant::now().checked_add(timeout).ok_or_else(|| {
+        VmmError::control_socket(
+            operation,
+            "control socket timeout overflows monotonic clock deadline",
+        )
+    })
+}
+
 fn remaining_timeout(deadline: Instant, operation: &'static str) -> Result<Duration, VmmError> {
     deadline
         .checked_duration_since(Instant::now())
@@ -413,6 +441,284 @@ fn remaining_timeout(deadline: Instant, operation: &'static str) -> Result<Durat
                 "control socket request timed out before completion",
             )
         })
+}
+
+fn build_unix_sockaddr(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let path_bytes = path.as_os_str().as_bytes();
+    if path_bytes.is_empty() || path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unix socket path must be non-empty and NUL-free",
+        ));
+    }
+    // SAFETY: `libc::sockaddr_un` is a POD C struct; zero-initialization leaves
+    // `sun_path` NUL-terminated after copying strictly fewer than `sun_path.len()` bytes.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket path length {} exceeds sockaddr_un capacity {}",
+                path_bytes.len(),
+                addr.sun_path.len() - 1
+            ),
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let addr_len = sun_path_offset + path_bytes.len() + 1;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "ios",
+    ))]
+    {
+        addr.sun_len = u8::try_from(addr_len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "sockaddr_un length exceeds u8")
+        })?;
+    }
+    let socklen = libc::socklen_t::try_from(addr_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sockaddr_un length exceeds socklen_t",
+        )
+    })?;
+    Ok((addr, socklen))
+}
+
+fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
+    // SAFETY: `fd` is a valid open file descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let new_flags = if nonblocking {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    if new_flags == flags {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a valid open file descriptor owned by the caller.
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn create_nonblocking_unix_socket() -> io::Result<OwnedFd> {
+    // SAFETY: Creates an AF_UNIX stream socket with standard POSIX arguments.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly created, uniquely owned non-negative file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    // Mark FD_CLOEXEC so child processes never inherit the control socket.
+    // SAFETY: `owned` is a valid open socket fd.
+    let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `owned` is a valid open socket fd.
+    if unsafe {
+        libc::fcntl(
+            owned.as_raw_fd(),
+            libc::F_SETFD,
+            fd_flags | libc::FD_CLOEXEC,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let enable: libc::c_int = 1;
+        // SAFETY: `owned` is a valid socket fd and `enable` is a valid `c_int` option value.
+        let rc = unsafe {
+            libc::setsockopt(
+                owned.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&enable as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    set_nonblocking(owned.as_raw_fd(), true)?;
+    Ok(owned)
+}
+
+fn wait_connect_ready(
+    fd: RawFd,
+    deadline: Instant,
+    operation: &'static str,
+) -> Result<(), VmmError> {
+    loop {
+        let rem = remaining_timeout(deadline, operation)?;
+        let timeout_ms: libc::c_int = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` entry for `fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc == 0 {
+            let _ = remaining_timeout(deadline, operation)?;
+            continue;
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "waiting for libkrun control socket connect",
+                source: err,
+            });
+        }
+
+        let mut so_err: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `so_err` and `opt_len` are valid stack locations for `getsockopt(SO_ERROR)`.
+        let gso_rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut opt_len,
+            )
+        };
+        if gso_rc < 0 {
+            return Err(VmmError::Io {
+                context: "checking libkrun control socket connect status",
+                source: io::Error::last_os_error(),
+            });
+        }
+        if so_err == 0 {
+            return Ok(());
+        }
+        return Err(VmmError::Io {
+            context: "connecting to libkrun control socket",
+            source: io::Error::from_raw_os_error(so_err),
+        });
+    }
+}
+
+fn connect_unix_stream_with_deadline(
+    path: &Path,
+    deadline: Instant,
+    operation: &'static str,
+) -> Result<UnixStream, VmmError> {
+    let _ = remaining_timeout(deadline, operation)?;
+    let (addr, addr_len) = build_unix_sockaddr(path).map_err(|source| VmmError::Io {
+        context: "building Unix control socket address",
+        source,
+    })?;
+    let owned = create_nonblocking_unix_socket().map_err(|source| VmmError::Io {
+        context: "creating non-blocking Unix control socket",
+        source,
+    })?;
+
+    loop {
+        let rem = remaining_timeout(deadline, operation)?;
+        // SAFETY: `owned` is a valid AF_UNIX socket fd and `addr` is initialized
+        // for `addr_len` bytes.
+        let rc = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code) if code == libc::EINPROGRESS => {
+                wait_connect_ready(owned.as_raw_fd(), deadline, operation)?;
+                break;
+            }
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                // On Linux (and some BSDs), non-blocking AF_UNIX `connect(2)` returns
+                // `EAGAIN` when the listener backlog is saturated instead of queueing.
+                // Retry bounded by the caller's monotonic deadline.
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
+                continue;
+            }
+            _ => {
+                return Err(VmmError::Io {
+                    context: "connecting to libkrun control socket",
+                    source: err,
+                });
+            }
+        }
+    }
+
+    set_nonblocking(owned.as_raw_fd(), false).map_err(|source| VmmError::Io {
+        context: "restoring blocking mode on control socket",
+        source,
+    })?;
+    Ok(UnixStream::from(owned))
+}
+
+/// Probe whether a Unix domain stream socket at `path` has a live listener
+/// without blocking.
+///
+/// Returns `Ok(true)` if a live listener accepts or queues the connection
+/// (including `EINPROGRESS` / `EAGAIN` / `EWOULDBLOCK` when the listener backlog
+/// is full), `Ok(false)` on `ECONNREFUSED` or `ENOENT`, and `Err(e)` on any
+/// other unexpected I/O error so callers fail closed.
+pub(crate) fn probe_unix_socket_live(path: &Path) -> io::Result<bool> {
+    let (addr, addr_len) = build_unix_sockaddr(path)?;
+    let owned = create_nonblocking_unix_socket()?;
+    loop {
+        // SAFETY: `owned` is a valid AF_UNIX socket fd and `addr` is initialized
+        // for `addr_len` bytes.
+        let rc = unsafe {
+            libc::connect(
+                owned.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                addr_len,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code)
+                if code == libc::EINPROGRESS
+                    || code == libc::EAGAIN
+                    || code == libc::EWOULDBLOCK =>
+            {
+                return Ok(true);
+            }
+            Some(code) if code == libc::ECONNREFUSED || code == libc::ENOENT => {
+                return Ok(false);
+            }
+            _ => return Err(err),
+        }
+    }
 }
 
 fn clamp_socket_timeout(rem: Duration) -> Duration {
@@ -1187,5 +1493,196 @@ mod tests {
         ));
         mock.clear_error("pause");
         mock.pause().unwrap();
+    }
+
+    #[test]
+    fn checked_deadline_rejects_overflow_and_expired_connect() {
+        let client = UnixControlClient::new("/tmp/valid.sock").unwrap();
+        let overflow_err = client
+            .with_timeout(Duration::MAX)
+            .expect_err("Duration::MAX must fail checked deadline validation");
+        assert!(matches!(
+            overflow_err,
+            VmmError::InvalidInput {
+                field: "control_timeout",
+                ..
+            }
+        ));
+
+        let compute_err = compute_deadline(Duration::MAX, "pause")
+            .expect_err("compute_deadline must not panic on Duration::MAX");
+        assert!(matches!(
+            compute_err,
+            VmmError::ControlSocket {
+                operation: "pause",
+                ..
+            }
+        ));
+
+        // Already-expired deadline fails before even attempting connect(2).
+        let dir = TestSocketDir::new("hack-vmm-ctl-expired");
+        let sock_path = dir.socket("missing.sock");
+        let expired = Instant::now() - Duration::from_millis(1);
+        let err = connect_unix_stream_with_deadline(&sock_path, expired, "resume")
+            .expect_err("expired deadline must fail before connect");
+        assert!(matches!(
+            err,
+            VmmError::ControlSocket {
+                operation: "resume",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn backlog_saturated_unix_listener_respects_connect_deadline_and_live_probe() {
+        let dir = TestSocketDir::new("hack-vmm-ctl-backlog");
+
+        // 1. Live silent listener (never accepts/replies): probe reports live,
+        // and control RPC fails within the configured total deadline.
+        let silent_sock = dir.socket("silent.sock");
+        let _silent_listener = UnixListener::bind(&silent_sock).expect("bind silent listener");
+        assert!(probe_unix_socket_live(&silent_sock).expect("probe silent listener"));
+
+        let silent_client = UnixControlClient::new(&silent_sock)
+            .unwrap()
+            .with_timeout(Duration::from_millis(120))
+            .unwrap();
+        let started = Instant::now();
+        let stall_err = silent_client
+            .pause()
+            .expect_err("silent live listener must time out within deadline");
+        let stall_elapsed = started.elapsed();
+        assert!(
+            matches!(
+                stall_err,
+                VmmError::ControlSocket {
+                    operation: "pause",
+                    ..
+                }
+            ),
+            "expected ControlSocket timeout error, got {stall_err:?}"
+        );
+        assert!(
+            stall_elapsed < Duration::from_secs(2),
+            "stalled RPC exceeded deadline bound: {stall_elapsed:?}"
+        );
+
+        // 2. Bind a raw AF_UNIX listener with backlog = 1 and never call accept().
+        let sock_path = dir.socket("full.sock");
+        let listener_fd = {
+            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(fd >= 0, "socket() failed: {}", io::Error::last_os_error());
+            // SAFETY: freshly created unique socket fd.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let (addr, addr_len) = build_unix_sockaddr(&sock_path).expect("sockaddr");
+            // SAFETY: valid socket fd and initialized sockaddr_un.
+            let bind_rc = unsafe {
+                libc::bind(
+                    owned.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            };
+            assert_eq!(bind_rc, 0, "bind() failed: {}", io::Error::last_os_error());
+            // SAFETY: bound AF_UNIX socket.
+            let listen_rc = unsafe { libc::listen(owned.as_raw_fd(), 1) };
+            assert_eq!(
+                listen_rc,
+                0,
+                "listen() failed: {}",
+                io::Error::last_os_error()
+            );
+            owned
+        };
+
+        // Saturate the accept queue using non-blocking client sockets.
+        // Linux returns EAGAIN/EWOULDBLOCK when the AF_UNIX listen backlog is
+        // full; macOS/XNU returns ECONNREFUSED once `so_qlen` exceeds the limit.
+        let mut fillers: Vec<OwnedFd> = Vec::new();
+        let mut saturated_with_backpressure = false;
+        let (addr, addr_len) = build_unix_sockaddr(&sock_path).expect("sockaddr");
+        for _ in 0..64 {
+            let sock = create_nonblocking_unix_socket().expect("filler socket");
+            // SAFETY: valid non-blocking AF_UNIX socket and sockaddr_un.
+            let rc = unsafe {
+                libc::connect(
+                    sock.as_raw_fd(),
+                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            };
+            if rc == 0 {
+                fillers.push(sock);
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(code)
+                    if code == libc::EINPROGRESS
+                        || code == libc::EAGAIN
+                        || code == libc::EWOULDBLOCK
+            ) {
+                saturated_with_backpressure = true;
+                fillers.push(sock);
+                break;
+            }
+            if cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::ECONNREFUSED) {
+                break;
+            }
+            panic!("unexpected error filling backlog: {err}");
+        }
+
+        let full_client = UnixControlClient::new(&sock_path)
+            .unwrap()
+            .with_timeout(Duration::from_millis(120))
+            .unwrap();
+        let started = Instant::now();
+        let err = full_client
+            .pause()
+            .expect_err("saturated listener must fail within deadline");
+        let elapsed = started.elapsed();
+        if saturated_with_backpressure {
+            // On kernels reporting EAGAIN/EINPROGRESS for a full accept queue,
+            // probe_unix_socket_live must still report the listener as live, and
+            // connect_unix_stream_with_deadline must time out cleanly.
+            assert!(probe_unix_socket_live(&sock_path).expect("probe saturated listener"));
+            assert!(
+                matches!(
+                    err,
+                    VmmError::ControlSocket {
+                        operation: "pause",
+                        ..
+                    }
+                ),
+                "expected ControlSocket timeout error, got {err:?}"
+            );
+        } else {
+            // On macOS/XNU, a full AF_UNIX listen queue returns ECONNREFUSED immediately.
+            assert!(
+                matches!(
+                    err,
+                    VmmError::Io {
+                        context: "connecting to libkrun control socket",
+                        ref source,
+                    } if source.kind() == io::ErrorKind::ConnectionRefused
+                ),
+                "expected ConnectionRefused connect error on macOS, got {err:?}"
+            );
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "connect timeout took too long: {elapsed:?}"
+        );
+
+        // Once the listener closes (leaving a stale socket pathname on disk),
+        // probe_unix_socket_live reports false (ECONNREFUSED).
+        drop(fillers);
+        drop(listener_fd);
+        assert!(!probe_unix_socket_live(&sock_path).expect("probe stale socket"));
+        assert!(
+            !probe_unix_socket_live(&dir.socket("absent.sock")).expect("probe nonexistent socket")
+        );
     }
 }

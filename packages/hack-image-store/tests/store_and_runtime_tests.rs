@@ -3,17 +3,18 @@ use flate2::write::GzEncoder;
 use hack_image_store::{
     BuildSpec, ContainerId, ContainerRuntime, ContainerSpec, ContainerState, ContainerdErofsPlan,
     ContainerdPlanOptions, DEFAULT_NON_ROOT_GID, DEFAULT_NON_ROOT_UID, EROFS_BLOCK_SIZE,
-    EROFS_BLOCK_SIZE_4K, ErofsBlockSize, ErofsBuildOptions, ErofsLayerInput, ErofsLayerStore,
-    ErofsMountMode, ErofsMountSource, ExecResult, ExecSpec, ImageDigest, ImageLayerSpec,
-    IngestLayerRequest, LAYER_INDEX_SCHEMA_VERSION, LayerCompression, MAX_PLAN_LAYERS,
-    MockContainerRuntime, MountSpec, OCI_RUNTIME_SPEC_VERSION, OciRlimit, OciRuntimeSpec,
-    RuntimeError, RuntimeKind, StoreError, build_erofs_from_tar_reader, format_sha256_digest,
-    layer_index_key, read_erofs_file, verify_erofs_image, virtio_blk_device_path,
+    EROFS_BLOCK_SIZE_4K, ErofsBlockSize, ErofsBuildLimits, ErofsBuildOptions, ErofsLayerInput,
+    ErofsLayerStore, ErofsMountMode, ErofsMountSource, ExecResult, ExecSpec, ImageDigest,
+    ImageLayerSpec, IngestLayerRequest, LAYER_INDEX_SCHEMA_VERSION, LayerCompression,
+    MAX_PLAN_LAYERS, MockContainerRuntime, MountSpec, OCI_RUNTIME_SPEC_VERSION, OciImageRecord,
+    OciRlimit, OciRuntimeSpec, RuntimeError, RuntimeKind, StoreError, build_erofs_from_tar_reader,
+    format_sha256_digest, layer_index_key, read_erofs_file, verify_erofs_image,
+    virtio_blk_device_path,
 };
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1039,6 +1040,288 @@ fn containerd_erofs_plan_enforces_kernel_page_size_compatibility_and_fscache_mod
         )
         .is_err()
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn warm_cache_hit_verifies_compressed_stream_digest_and_length_before_attaching_ref() {
+    let root = temp_store_dir("b31-warm-cache-verify");
+    let store = ErofsLayerStore::open(&root).expect("open store");
+
+    let tar = build_layer_tar(&[("etc/app.conf", b"mode=prod\n")]);
+    let diff_id = sha256_digest(&tar);
+    let gz = gzip_compress(&tar);
+    let comp_digest = sha256_digest(&gz);
+    let comp_len = gz.len() as u64;
+
+    // 1. Cold ingest populates the warm cache.
+    let mut cold_req = IngestLayerRequest::new("owner:initial");
+    cold_req.compression = LayerCompression::Gzip;
+    cold_req.expected_diff_id = Some(diff_id.clone());
+    cold_req.expected_compressed_digest = Some(comp_digest.clone());
+    cold_req.expected_compressed_bytes = Some(comp_len);
+    let first = store
+        .ingest_layer_stream(&gz[..], &cold_req)
+        .expect("cold ingest");
+    assert!(!first.deduplicated);
+
+    // 2. Warm-cache hit with a SAME-LENGTH corrupted compressed blob MUST fail with DigestMismatch
+    //    and MUST NOT attach the caller's owner_ref.
+    let mut corrupted = gz.clone();
+    corrupted[0] ^= 0xFF;
+    assert_eq!(corrupted.len(), gz.len());
+
+    let mut bad_req = IngestLayerRequest::new("owner:corrupt");
+    bad_req.compression = LayerCompression::Gzip;
+    bad_req.expected_diff_id = Some(diff_id.clone());
+    bad_req.expected_compressed_digest = Some(comp_digest.clone());
+    bad_req.expected_compressed_bytes = Some(comp_len);
+    let err = store
+        .ingest_layer_stream(&corrupted[..], &bad_req)
+        .expect_err("corrupted warm-cache compressed stream must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::DigestMismatch {
+                kind: "compressed_digest",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+    let (rec_after_corrupt, _) = store.get_layer(&diff_id).unwrap().unwrap();
+    assert!(
+        !rec_after_corrupt.refs.contains("owner:corrupt"),
+        "corrupted warm-cache call must NOT attach owner ref"
+    );
+
+    // 3. Warm-cache hit with mismatched expected_compressed_bytes MUST fail and NOT attach ref.
+    let mut bad_len_req = IngestLayerRequest::new("owner:badlen");
+    bad_len_req.compression = LayerCompression::Gzip;
+    bad_len_req.expected_diff_id = Some(diff_id.clone());
+    bad_len_req.expected_compressed_digest = Some(comp_digest.clone());
+    bad_len_req.expected_compressed_bytes = Some(comp_len + 1);
+    let err = store
+        .ingest_layer_stream(&gz[..], &bad_len_req)
+        .expect_err("length mismatch on warm-cache hit must fail");
+    assert!(
+        matches!(err, StoreError::InvalidManifest { .. }),
+        "unexpected error: {err}"
+    );
+    let (rec_after_len, _) = store.get_layer(&diff_id).unwrap().unwrap();
+    assert!(!rec_after_len.refs.contains("owner:badlen"));
+
+    // 4. Valid warm-cache hit streams and verifies digest + length, deduplicates cleanly,
+    //    and attaches the new owner_ref without rebuilding EROFS.
+    let mut valid_req = IngestLayerRequest::new("owner:verified");
+    valid_req.compression = LayerCompression::Gzip;
+    valid_req.expected_diff_id = Some(diff_id.clone());
+    valid_req.expected_compressed_digest = Some(comp_digest);
+    valid_req.expected_compressed_bytes = Some(comp_len);
+    let second = store
+        .ingest_layer_stream(&gz[..], &valid_req)
+        .expect("verified warm-cache hit");
+    assert!(second.deduplicated);
+    assert_eq!(second.blob_path, first.blob_path);
+    let (rec_after_valid, _) = store.get_layer(&diff_id).unwrap().unwrap();
+    assert!(rec_after_valid.refs.contains("owner:initial"));
+    assert!(rec_after_valid.refs.contains("owner:verified"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn multi_handle_concurrent_updates_preserve_all_layers_refs_and_images() {
+    let root = temp_store_dir("b32-multi-handle-locking");
+    let setup_store = ErofsLayerStore::open(&root).expect("open setup store");
+
+    // Seed one shared layer that all 8 handles will concurrently attach refs to.
+    let shared_tar = build_layer_tar(&[("shared.txt", b"shared-content")]);
+    let shared_diff_id = sha256_digest(&shared_tar);
+    let mut seed_req = IngestLayerRequest::new("owner:seed");
+    seed_req.compression = LayerCompression::Plain;
+    setup_store
+        .ingest_layer_stream(&shared_tar[..], &seed_req)
+        .expect("seed shared layer");
+
+    let workers = 8usize;
+    let mut handles = Vec::with_capacity(workers);
+    for worker_id in 0..workers {
+        let root_clone = root.clone();
+        let shared_id = shared_diff_id.clone();
+        handles.push(std::thread::spawn(move || {
+            // Each worker opens its OWN independent ErofsLayerStore handle to test cross-handle
+            // interprocess file locking on index.json.
+            let store = ErofsLayerStore::open(&root_clone).expect("open worker store");
+            let owner = format!("owner:worker-{worker_id}");
+            let unique_tar = build_layer_tar(&[(
+                &format!("worker-{worker_id}.txt"),
+                format!("payload-{worker_id}").as_bytes(),
+            )]);
+            let mut worker_req = IngestLayerRequest::new(&owner);
+            worker_req.compression = LayerCompression::Plain;
+            let res = store
+                .ingest_layer_stream(&unique_tar[..], &worker_req)
+                .expect("ingest unique layer");
+
+            store
+                .add_ref(&shared_id, &owner)
+                .expect("add ref to shared layer");
+
+            store
+                .record_image(OciImageRecord {
+                    image_ref: format!("ghcr.io/hack/concurrent:{worker_id}"),
+                    block_size: ErofsBlockSize::Kib16,
+                    layer_diff_ids: vec![shared_id, res.record.diff_id.clone()],
+                    manifest_digest: None,
+                    config_digest: None,
+                    platform: Some("linux/arm64".to_owned()),
+                    created_unix_s: 1_700_000_000 + worker_id as u64,
+                })
+                .expect("record worker image");
+
+            res.record.diff_id
+        }));
+    }
+
+    let mut unique_diff_ids = Vec::with_capacity(workers);
+    for handle in handles {
+        unique_diff_ids.push(handle.join().expect("worker thread panicked"));
+    }
+
+    // Re-open fresh handle and verify zero lost updates across layers, refs, and images.
+    let verifier = ErofsLayerStore::open(&root).expect("open verifier store");
+    let layers = verifier.list_layers().expect("list layers");
+    assert_eq!(
+        layers.len(),
+        1 + workers,
+        "all unique + shared layers present"
+    );
+
+    let (shared_rec, _) = verifier.get_layer(&shared_diff_id).unwrap().unwrap();
+    assert_eq!(
+        shared_rec.refs.len(),
+        1 + workers,
+        "all concurrent add_ref calls must survive without lost updates"
+    );
+    for (worker_id, expected_diff_id) in unique_diff_ids.iter().enumerate() {
+        assert!(
+            shared_rec
+                .refs
+                .contains(&format!("owner:worker-{worker_id}"))
+        );
+        let img = verifier
+            .get_image(
+                &format!("ghcr.io/hack/concurrent:{worker_id}"),
+                ErofsBlockSize::Kib16,
+            )
+            .expect("get image")
+            .expect("image record must not be lost");
+        assert_eq!(&img.layer_diff_ids[1], expected_diff_id);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gc_preserves_locked_active_staging_temp_files_and_sweeps_unlocked_orphans() {
+    let root = temp_store_dir("b32-gc-staging-lock");
+    let _store = ErofsLayerStore::open(&root).expect("open store");
+    let tmp_dir = root.join("tmp");
+
+    // Create an active staging temp file holding an exclusive OS file lock.
+    let active_staging = tmp_dir.join("active-writer.tmp");
+    let active_file = File::create(&active_staging).expect("create active staging");
+    active_file.lock().expect("lock active staging file");
+
+    // Create an abandoned orphan temp file with no holder lock.
+    let orphan_staging = tmp_dir.join("abandoned-writer.tmp");
+    fs::write(&orphan_staging, b"stale partial blob").expect("write orphan staging");
+
+    // Run GC from a second independent store handle (simulating another process).
+    let gc_store = ErofsLayerStore::open(&root).expect("open gc store");
+    let report = gc_store.gc_unreferenced().expect("gc run");
+
+    assert!(
+        active_staging.exists(),
+        "GC must NOT unlink a live locked staging file"
+    );
+    assert!(
+        !orphan_staging.exists(),
+        "GC must sweep unlocked orphan temp files"
+    );
+    assert_eq!(report.removed_orphan_temps, 1);
+
+    // Once the writer finishes and releases its lock, a subsequent GC can sweep it if abandoned.
+    drop(active_file);
+    let report2 = gc_store.gc_unreferenced().expect("second gc run");
+    assert!(!active_staging.exists());
+    assert_eq!(report2.removed_orphan_temps, 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn store_rejects_gzip_and_zstd_decompression_bombs_at_decoded_tar_ceiling() {
+    let root = temp_store_dir("b35-decompression-bomb");
+    let store = ErofsLayerStore::open(&root).expect("open store");
+
+    // Build a 1 MiB zero-filled tar-like payload that compresses down to a few KiB.
+    let mut bomb_tar = build_layer_tar(&[("zero.bin", &vec![0u8; 512 * 1024])]);
+    bomb_tar.extend(std::iter::repeat_n(0u8, 512 * 1024));
+    let gz_bomb = gzip_compress(&bomb_tar);
+    let zstd_bomb = zstd_compress(&bomb_tar);
+    assert!(
+        gz_bomb.len() < 16 * 1024,
+        "gzip bomb should be tiny on wire"
+    );
+    assert!(
+        zstd_bomb.len() < 16 * 1024,
+        "zstd bomb should be tiny on wire"
+    );
+
+    let tight_limits = ErofsBuildLimits {
+        max_decoded_tar_bytes: 64 * 1024,
+        ..ErofsBuildLimits::default()
+    };
+
+    let mut gz_req = IngestLayerRequest::new("owner:gz-bomb");
+    gz_req.compression = LayerCompression::Gzip;
+    gz_req.build_options.limits = tight_limits.clone();
+    let gz_err = store
+        .ingest_layer_stream(&gz_bomb[..], &gz_req)
+        .expect_err("gzip decompression bomb must be rejected");
+    assert!(
+        matches!(
+            gz_err,
+            StoreError::LimitExceeded {
+                limit: "max_decoded_tar_bytes",
+                ..
+            }
+        ),
+        "unexpected gzip bomb error: {gz_err}"
+    );
+
+    let mut zstd_req = IngestLayerRequest::new("owner:zstd-bomb");
+    zstd_req.compression = LayerCompression::Zstd;
+    zstd_req.build_options.limits = tight_limits;
+    let zstd_err = store
+        .ingest_layer_stream(&zstd_bomb[..], &zstd_req)
+        .expect_err("zstd decompression bomb must be rejected");
+    assert!(
+        matches!(
+            zstd_err,
+            StoreError::LimitExceeded {
+                limit: "max_decoded_tar_bytes",
+                ..
+            }
+        ),
+        "unexpected zstd bomb error: {zstd_err}"
+    );
+
+    // No layers or orphaned staging artifacts should remain.
+    assert!(store.list_layers().unwrap().is_empty());
 
     let _ = fs::remove_dir_all(&root);
 }

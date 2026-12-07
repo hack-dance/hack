@@ -7,10 +7,12 @@
 //! guest exits, [`LiveBootRunner`] spawns the current `hack-vmm` executable in
 //! `--internal-vmm-worker` mode under a dedicated [`ChildGuard`] RAII handle:
 //!
-//! 1. The worker cleans stale Unix socket files (strictly verified via
-//!    `FileType::is_socket()`), applies [`UmaskGuard`], loads `libkrun` via
-//!    [`DlopenKrunApi`], configures the context with [`VmmLauncher`], optionally
-//!    attaches a console log file, and calls `krun_start_enter`.
+//! 1. The worker loads `libkrun` via [`DlopenKrunApi`] and validates boot
+//!    readiness before touching any socket path, then acquires exclusive
+//!    [`UnixSocketClaim`] locks to reject live listeners and remove only
+//!    confirmed-stale Unix sockets, applies [`UmaskGuard`], configures an
+//!    RAII-guarded [`crate::config::KrunContext`] with [`VmmLauncher`],
+//!    optionally attaches a console log file, and calls `krun_start_enter`.
 //! 2. The parent prepends `libkrun`'s parent directory to `DYLD_LIBRARY_PATH`
 //!    (macOS) or `LD_LIBRARY_PATH` (Linux) so sibling libkrunfw is
 //!    discovered automatically without hardcoding host library paths.
@@ -30,6 +32,7 @@
 use crate::{
     VmmError,
     config::{UmaskGuard, VmConfig, VmmLauncher, VsockBridge, evaluate_boot_readiness},
+    control_client::probe_unix_socket_live,
     krun::{DlopenKrunApi, KrunApi},
 };
 use hack_vm_protocol::{
@@ -39,11 +42,13 @@ use hack_vm_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    os::fd::AsFd,
     os::unix::{
         fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -238,8 +243,10 @@ pub fn stage_minimal_rootfs(
     let written_bytes = copy_result?;
 
     if let Some(token) = owner_token {
-        write_atomic_secret_file(&out_dir.join("storage").join(".hack-local-owner"), token)?;
-        write_atomic_secret_file(&out_dir.join("etc").join("hack-owner"), token)?;
+        write_atomic_secret_file(
+            &out_dir.join(crate::initramfs::INITRAMFS_OWNER_TOKEN_ENTRY),
+            token,
+        )?;
     }
 
     Ok(StageRootfsReport {
@@ -292,8 +299,87 @@ fn write_atomic_secret_file(target: &Path, content: &str) -> Result<(), VmmError
     res
 }
 
-/// Remove a stale Unix domain socket file if present, refusing to touch any non-socket path.
-pub fn remove_stale_unix_socket(path: &Path) -> Result<(), VmmError> {
+/// RAII exclusive ownership claim for a host Unix domain socket pathname.
+///
+/// Holds a non-blocking exclusive advisory `flock(2)` on a sibling `<socket>.lock`
+/// file (opened with `O_NOFOLLOW` and mode `0o600`) for the lifetime of the worker.
+/// The lock file is intentionally NOT unlinked on drop to avoid the POSIX
+/// `flock` unlink race where a concurrent process locks a newly created inode.
+#[derive(Debug)]
+pub struct UnixSocketClaim {
+    _lock_file: File,
+    socket_path: PathBuf,
+    lock_path: PathBuf,
+}
+
+impl UnixSocketClaim {
+    /// Return the claimed Unix socket pathname.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Return the sibling advisory lockfile pathname.
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+}
+
+fn socket_lock_path(path: &Path) -> Result<PathBuf, VmmError> {
+    let file_name = path.file_name().ok_or_else(|| {
+        VmmError::invalid_input(
+            "socket_path",
+            format!(
+                "Unix socket path '{}' must include a file name",
+                path.display()
+            ),
+        )
+    })?;
+    let mut lock_name = OsString::from(".");
+    lock_name.push(file_name);
+    lock_name.push(".lock");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.join(lock_name))
+}
+
+fn acquire_nonblocking_flock(file: &File, socket_path: &Path) -> Result<(), VmmError> {
+    loop {
+        // SAFETY: `file` is a valid open file descriptor owned by the caller.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+                return Err(VmmError::invalid_input(
+                    "socket_path",
+                    format!(
+                        "Unix socket '{}' is currently claimed by another live worker",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            _ => {
+                return Err(VmmError::Io {
+                    context: "acquiring exclusive advisory lock for Unix socket",
+                    source: err,
+                });
+            }
+        }
+    }
+}
+
+/// Exclusively claim ownership of `path`'s Unix socket namespace, verify that
+/// any existing socket at `path` is genuinely stale (no live listener), and
+/// unlink only a confirmed-stale socket while holding the lock.
+///
+/// Refuses to touch non-socket paths, paths already claimed by another live
+/// worker, or sockets with an active listener.
+pub fn claim_unix_socket(path: &Path) -> Result<UnixSocketClaim, VmmError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -302,6 +388,22 @@ pub fn remove_stale_unix_socket(path: &Path) -> Result<(), VmmError> {
             source,
         })?;
     }
+
+    let lock_path = socket_lock_path(path)?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|source| VmmError::Io {
+            context: "opening Unix socket ownership lockfile",
+            source,
+        })?;
+
+    acquire_nonblocking_flock(&lock_file, path)?;
+
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.file_type().is_socket() {
@@ -313,17 +415,89 @@ pub fn remove_stale_unix_socket(path: &Path) -> Result<(), VmmError> {
                     ),
                 ));
             }
-            fs::remove_file(path).map_err(|source| VmmError::Io {
-                context: "removing stale Unix socket",
-                source,
-            })
+            match probe_unix_socket_live(path) {
+                Ok(true) => {
+                    return Err(VmmError::invalid_input(
+                        "socket_path",
+                        format!(
+                            "refusing to remove active Unix socket '{}' with a live listener",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(false) => {
+                    if let Err(source) = fs::remove_file(path)
+                        && source.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(VmmError::Io {
+                            context: "removing stale Unix socket",
+                            source,
+                        });
+                    }
+                }
+                Err(source) => {
+                    return Err(VmmError::Io {
+                        context: "probing Unix socket liveness before cleanup",
+                        source,
+                    });
+                }
+            }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(VmmError::Io {
-            context: "inspecting Unix socket path",
-            source,
-        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(VmmError::Io {
+                context: "inspecting Unix socket path",
+                source,
+            });
+        }
     }
+
+    Ok(UnixSocketClaim {
+        _lock_file: lock_file,
+        socket_path: path.to_path_buf(),
+        lock_path,
+    })
+}
+
+/// Remove a stale Unix domain socket file if present after acquiring an
+/// exclusive ownership lock and confirming no live listener is bound.
+///
+/// Refuses non-socket paths, locked namespaces, and sockets with active listeners.
+pub fn remove_stale_unix_socket(path: &Path) -> Result<(), VmmError> {
+    let _claim = claim_unix_socket(path)?;
+    Ok(())
+}
+
+fn claim_worker_sockets(cfg: &VmConfig) -> Result<Vec<UnixSocketClaim>, VmmError> {
+    let mut paths = BTreeSet::new();
+    for bridge in &cfg.vsock_bridges {
+        if bridge.listen && !paths.insert(bridge.host_socket_path.clone()) {
+            return Err(VmmError::invalid_input(
+                "socket_path",
+                format!(
+                    "duplicate listening Unix socket path '{}'",
+                    bridge.host_socket_path.display()
+                ),
+            ));
+        }
+    }
+    if let Some(control_socket) = &cfg.control_socket
+        && !paths.insert(control_socket.clone())
+    {
+        return Err(VmmError::invalid_input(
+            "socket_path",
+            format!(
+                "control socket '{}' collides with a vsock bridge socket path",
+                control_socket.display()
+            ),
+        ));
+    }
+
+    let mut claims = Vec::with_capacity(paths.len());
+    for path in paths {
+        claims.push(claim_unix_socket(&path)?);
+    }
+    Ok(claims)
 }
 
 fn read_bounded_config(config_path: &Path) -> Result<VmConfig, VmmError> {
@@ -354,8 +528,76 @@ fn read_bounded_config(config_path: &Path) -> Result<VmConfig, VmmError> {
     Ok(cfg)
 }
 
-/// Execute the dedicated single-VM worker process: load `libkrun`, configure the
-/// context, optionally bind a guest console log file, and enter `krun_start_enter`.
+fn attach_worker_console(api: &dyn KrunApi, ctx_id: u32, log_path: &Path) -> Result<(), VmmError> {
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| VmmError::Io {
+            context: "creating console log parent directory",
+            source,
+        })?;
+    }
+    let devnull = OpenOptions::new()
+        .read(true)
+        .open("/dev/null")
+        .map_err(|source| VmmError::Io {
+            context: "opening /dev/null for guest console input",
+            source,
+        })?;
+    let log_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(log_path)
+        .map_err(|source| VmmError::Io {
+            context: "opening guest console log file",
+            source,
+        })?;
+    if api.supports_virtio_console_default() {
+        api.add_virtio_console_default(
+            ctx_id,
+            Some(devnull.as_fd()),
+            Some(log_file.as_fd()),
+            Some(log_file.as_fd()),
+        )?;
+    } else if api.supports_serial_console_default() {
+        api.add_serial_console_default(ctx_id, Some(devnull.as_fd()), Some(log_file.as_fd()))?;
+    }
+    Ok(())
+}
+
+fn run_configured_worker(
+    api: &dyn KrunApi,
+    cfg: &VmConfig,
+    console_log_override: Option<&Path>,
+) -> Result<(), VmmError> {
+    // Keep the RAII `KrunContext` guard armed across console setup and
+    // `krun_start_enter` so any failure frees `ctx_id` (and releases all
+    // retained console descriptors) automatically.
+    let ctx = VmmLauncher::new().configure_context(api, cfg)?;
+
+    let effective_console = console_log_override.or(cfg.console_log.as_deref());
+    if let Some(log_path) = effective_console {
+        attach_worker_console(api, ctx.ctx_id(), log_path)?;
+    }
+
+    if let Err(err) = api.krun_start_enter(ctx.ctx_id()) {
+        if let Some(detail) = api.get_last_error() {
+            return Err(VmmError::supervisor(
+                "krun_start_enter",
+                format!("{err}: {detail}"),
+            ));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Execute the dedicated single-VM worker process: load and validate `libkrun`,
+/// exclusively claim the worker's Unix socket namespace, configure an
+/// RAII-guarded context, optionally bind a guest console log file, and enter
+/// `krun_start_enter`.
 pub fn run_vmm_worker(
     config_path: &Path,
     libkrun_path: &Path,
@@ -364,15 +606,8 @@ pub fn run_vmm_worker(
     let cfg = read_bounded_config(config_path)?;
     crate::preflight::check_kvm(Path::new("/dev/kvm"))?;
 
-    for bridge in &cfg.vsock_bridges {
-        if bridge.listen {
-            remove_stale_unix_socket(&bridge.host_socket_path)?;
-        }
-    }
-    if let Some(control_socket) = &cfg.control_socket {
-        remove_stale_unix_socket(control_socket)?;
-    }
-
+    // Load and validate `libkrun` BEFORE claiming or cleaning any sockets so a
+    // misconfigured or failing launch never touches another worker's paths.
     let api = DlopenKrunApi::load(libkrun_path)?;
     let readiness = evaluate_boot_readiness(&cfg, api.inspect_symbols(), config_path, false)?;
     if !readiness.ready {
@@ -391,59 +626,12 @@ pub fn run_vmm_worker(
         ));
     }
 
+    // Hold exclusive socket ownership claims across context setup and
+    // `krun_start_enter` for the entire lifetime of the worker.
+    let _socket_claims = claim_worker_sockets(&cfg)?;
     let _umask = UmaskGuard::apply(cfg.share_umask);
-    let ctx_id = VmmLauncher::new().configure(&api, &cfg)?;
 
-    let effective_console = console_log_override.or(cfg.console_log.as_deref());
-    // Keep console file descriptors owned for the entire duration of `krun_start_enter`.
-    let _console_files = if let Some(log_path) = effective_console {
-        if let Some(parent) = log_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| VmmError::Io {
-                context: "creating console log parent directory",
-                source,
-            })?;
-        }
-        let devnull = OpenOptions::new()
-            .read(true)
-            .open("/dev/null")
-            .map_err(|source| VmmError::Io {
-                context: "opening /dev/null for guest console input",
-                source,
-            })?;
-        let log_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(log_path)
-            .map_err(|source| VmmError::Io {
-                context: "opening guest console log file",
-                source,
-            })?;
-        let in_fd = devnull.as_raw_fd();
-        let out_fd = log_file.as_raw_fd();
-        if api.supports_virtio_console_default() {
-            api.add_virtio_console_default(ctx_id, in_fd, out_fd, out_fd)?;
-        } else if api.supports_serial_console_default() {
-            api.add_serial_console_default(ctx_id, in_fd, out_fd)?;
-        }
-        Some((devnull, log_file))
-    } else {
-        None
-    };
-
-    if let Err(err) = api.krun_start_enter(ctx_id) {
-        if let Some(detail) = api.get_last_error() {
-            return Err(VmmError::supervisor(
-                "krun_start_enter",
-                format!("{err}: {detail}"),
-            ));
-        }
-        return Err(err);
-    }
-    Ok(())
+    run_configured_worker(&api, &cfg, console_log_override)
 }
 
 /// Specification for mounting and reading a file from an attached EROFS virtio-blk disk.
@@ -3544,6 +3732,179 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_worker_and_claim_refuse_live_listener_and_keep_it_reachable() {
+        let dir = temp_test_dir("hack-vmm-live-sock");
+        let sock_path = dir.join("live-agent.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind live listener");
+
+        let server = thread::spawn(move || {
+            let mut accepted = 0usize;
+            while accepted < 4 {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4];
+                if stream.read_exact(&mut buf).is_ok() && &buf == b"ping" {
+                    stream.write_all(b"pong").expect("write pong");
+                    return;
+                }
+                accepted += 1;
+            }
+            panic!("never received expected ping from live client");
+        });
+
+        // Direct claim and stale-cleanup calls must refuse a live listener.
+        let claim_err = claim_unix_socket(&sock_path).expect_err("must refuse live listener");
+        assert!(matches!(
+            claim_err,
+            VmmError::InvalidInput {
+                field: "socket_path",
+                ..
+            }
+        ));
+        assert!(sock_path.exists());
+
+        let stale_err =
+            remove_stale_unix_socket(&sock_path).expect_err("must refuse removing live listener");
+        assert!(matches!(
+            stale_err,
+            VmmError::InvalidInput {
+                field: "socket_path",
+                ..
+            }
+        ));
+        assert!(sock_path.exists());
+
+        // A conflicting worker launch (even with a bad libkrun path) must fail
+        // before touching or unlinking the live socket pathname.
+        let cfg = VmConfig {
+            root_dir: Some(dir.clone()),
+            vsock_bridges: vec![VsockBridge {
+                port: 5000,
+                host_socket_path: sock_path.clone(),
+                listen: true,
+            }],
+            ..VmConfig::default()
+        };
+        let cfg_path = dir.join("worker.json");
+        fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let worker_err = run_vmm_worker(&cfg_path, Path::new("/nonexistent/libkrun.dylib"), None)
+            .expect_err("conflicting worker launch must fail");
+        assert!(matches!(worker_err, VmmError::LibraryLoad { .. }));
+        assert!(sock_path.exists());
+
+        // The live listener must still be bound and reachable by real clients.
+        let mut client =
+            UnixStream::connect(&sock_path).expect("live listener must remain reachable");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(b"ping").expect("write ping");
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).expect("read pong");
+        assert_eq!(&reply, b"pong");
+
+        server.join().expect("listener thread exited cleanly");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_unix_socket_enforces_exclusive_lock_until_dropped() {
+        let dir = temp_test_dir("hack-vmm-sock-lock");
+        let sock_path = dir.join("worker.sock");
+
+        let claim1 = claim_unix_socket(&sock_path).expect("first exclusive claim succeeds");
+        assert_eq!(claim1.socket_path(), sock_path.as_path());
+        assert!(claim1.lock_path().exists());
+
+        // A concurrent claim on the same socket namespace must be rejected
+        // immediately while `claim1` is held, even before bind().
+        let err = claim_unix_socket(&sock_path).expect_err("second concurrent claim must fail");
+        assert!(matches!(
+            err,
+            VmmError::InvalidInput {
+                field: "socket_path",
+                ..
+            }
+        ));
+
+        // Dropping the claim releases the exclusive flock (without unlinking
+        // the lockfile inode), allowing a subsequent worker to claim cleanly.
+        let lock_path = claim1.lock_path().to_path_buf();
+        drop(claim1);
+        assert!(lock_path.exists());
+
+        let claim2 = claim_unix_socket(&sock_path).expect("claim succeeds after prior drop");
+        drop(claim2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_configured_worker_frees_context_on_console_and_start_enter_failures() {
+        use crate::krun::MockKrunApi;
+
+        let dir = temp_test_dir("hack-vmm-worker-ctx");
+        let cfg = VmConfig {
+            root_dir: Some(dir.clone()),
+            ..VmConfig::default()
+        };
+
+        // 1. Failure opening console log path (parent is a regular file) must free ctx_id.
+        let mock = MockKrunApi::new();
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, b"file").unwrap();
+        let bad_log = blocker.join("console.log");
+        let err = run_configured_worker(&mock, &cfg, Some(&bad_log))
+            .expect_err("unwritable console path must fail");
+        assert!(matches!(err, VmmError::Io { .. }));
+        assert!(
+            mock.live_contexts().is_empty(),
+            "context must be freed on console open failure"
+        );
+
+        // 2. Failure inside `krun_add_virtio_console_default` must free ctx_id
+        // and retain zero descriptors.
+        let mock = MockKrunApi::new();
+        mock.inject_error("krun_add_virtio_console_default", -libc::EINVAL);
+        let good_log = dir.join("console.log");
+        let err = run_configured_worker(&mock, &cfg, Some(&good_log))
+            .expect_err("console registration error must surface");
+        assert!(matches!(
+            err,
+            VmmError::KrunCall {
+                symbol: "krun_add_virtio_console_default",
+                ..
+            }
+        ));
+        assert!(
+            mock.live_contexts().is_empty(),
+            "context must be freed on console registration failure"
+        );
+        assert_eq!(mock.retained_console_fd_count(1), 0);
+
+        // 3. Failure inside `krun_start_enter` captures `get_last_error()`,
+        // frees ctx_id via RAII, and releases retained console fds.
+        let mock = MockKrunApi::new();
+        mock.inject_error("krun_start_enter", -libc::EPERM);
+        mock.set_mock_last_error(Some("hvf entitlement missing".to_owned()));
+        let err = run_configured_worker(&mock, &cfg, Some(&good_log))
+            .expect_err("krun_start_enter failure must surface");
+        assert!(matches!(
+            err,
+            VmmError::Supervisor {
+                context: "krun_start_enter",
+                ref reason,
+            } if reason.contains("hvf entitlement missing")
+        ));
+        assert!(
+            mock.live_contexts().is_empty(),
+            "context must be freed after krun_start_enter failure"
+        );
+        assert_eq!(mock.retained_console_fd_count(1), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn build_library_search_path_prepends_libkrun_parent() {
         let p = Path::new("/opt/hack/lib/libkrun.dylib");
         assert_eq!(
@@ -4140,6 +4501,7 @@ mod tests {
                 let Ok((mut stream, _)) = http_listener.accept() else {
                     continue;
                 };
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut req_buf = [0u8; 1024];
                 let _ = stream.read(&mut req_buf);
@@ -4168,6 +4530,7 @@ mod tests {
                 let Ok((uds, _)) = vsock_listener.accept() else {
                     continue;
                 };
+                let _ = uds.set_nonblocking(false);
                 thread::spawn(move || {
                     let Ok(tcp) = TcpStream::connect(http_addr) else {
                         return;

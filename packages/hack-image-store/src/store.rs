@@ -33,8 +33,9 @@
 //!   an earlier crash are swept during [`ErofsLayerStore::gc_unreferenced`].
 
 use crate::erofs::{
-    EROFS_BLOCK_SIZE_16K, ErofsBlockSize, ErofsBuildOptions, ErofsStreamWriter, ErofsSummary,
-    verify_erofs_header_from_block0, verify_erofs_header_with_block_size, verify_erofs_image,
+    BoundedStreamReader, EROFS_BLOCK_SIZE_16K, ErofsBlockSize, ErofsBuildOptions,
+    ErofsStreamWriter, ErofsSummary, verify_erofs_header_from_block0,
+    verify_erofs_header_with_block_size, verify_erofs_image,
 };
 use crate::error::StoreError;
 use crate::index::{
@@ -50,11 +51,11 @@ use ruzstd::decoding::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static INGEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -64,6 +65,9 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const ZSTD_SKIP_MAGIC_TAIL: [u8; 3] = [0x2A, 0x4D, 0x18];
 const HASH_READ_BUF_SIZE: usize = 256 * 1024;
 const MAX_TRAILING_DRAIN_BYTES: u64 = 16 * 1024 * 1024;
+const STORE_LOCK_FILENAME: &str = "store.lock";
+const TXNS_DIR_NAME: &str = "txns";
+const TXN_OWNER_PREFIX: &str = "txn:";
 
 /// Compression format of an incoming OCI layer stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,13 +88,21 @@ pub enum LayerCompression {
 pub struct IngestLayerRequest {
     /// Optional expected uncompressed tar `diff_id` (`"sha256:..."`).
     ///
-    /// When supplied and already present for `build_options.block_size` with a valid
-    /// on-disk EROFS blob, ingestion short-circuits before reading the stream, increments
-    /// refcount, and returns `deduplicated = true`.
+    /// When supplied without `expected_compressed_digest` or `expected_compressed_bytes`,
+    /// and already present for `build_options.block_size` with a valid on-disk EROFS blob,
+    /// ingestion short-circuits before reading the stream, increments refcount, and returns
+    /// `deduplicated = true`.
+    ///
+    /// When `expected_compressed_digest` or `expected_compressed_bytes` is also provided,
+    /// the supplied stream is ALWAYS streamed and cryptographically verified before attaching
+    /// any reference or reusing a cached EROFS blob.
     pub expected_diff_id: Option<String>,
-    /// Optional expected compressed stream digest (`"sha256:..."`), verified during
-    /// single-pass streaming if the layer is not already cached.
+    /// Optional expected compressed stream digest (`"sha256:..."`), always verified against
+    /// the supplied stream before reusing a cached layer or publishing a new blob.
     pub expected_compressed_digest: Option<String>,
+    /// Optional expected exact compressed byte length of the supplied stream, always verified
+    /// before reusing a cached layer or publishing a new blob.
+    pub expected_compressed_bytes: Option<u64>,
     /// Stream compression codec (defaults to [`LayerCompression::Auto`]).
     pub compression: LayerCompression,
     /// Owner reference ID (e.g. image digest or VM lease ID) pinning this layer against GC.
@@ -106,6 +118,7 @@ impl IngestLayerRequest {
         Self {
             expected_diff_id: None,
             expected_compressed_digest: None,
+            expected_compressed_bytes: None,
             compression: LayerCompression::Auto,
             owner_ref: owner_ref.into(),
             build_options: ErofsBuildOptions::default(),
@@ -182,32 +195,101 @@ pub struct StoreInspection {
     pub layers: Vec<InspectedLayer>,
 }
 
+/// Exclusive store lock guard combining an in-process mutex with a cross-process
+/// advisory file lock (`flock`) on `<root>/store.lock`.
+struct StoreLockGuard<'a> {
+    _in_process: MutexGuard<'a, ()>,
+    _lock_file: File,
+}
+
+/// Scoped multi-layer ingestion transaction backed by a live exclusive lockfile in
+/// `<root>/txns/<id>.lock` and a unique temporary `txn:<id>` owner reference.
+///
+/// Layers ingested under [`Self::owner_ref`] remain pinned against GC while the transaction
+/// is alive. Calling [`Self::commit`] atomically promotes all layer refs to the final owner,
+/// removes the temporary transaction token, and publishes all image alias records in a single
+/// locked `index.json` commit. Dropping without committing rolls back only the temporary
+/// transaction token without releasing any pre-existing references held by the final owner.
+#[derive(Debug)]
+pub struct StoreTransaction<'a> {
+    store: &'a ErofsLayerStore,
+    txn_owner_ref: String,
+    lock_path: PathBuf,
+    lock_file: Option<File>,
+    committed: bool,
+}
+
+impl<'a> StoreTransaction<'a> {
+    /// Temporary owner reference token (`"txn:..."`) used while staging layers.
+    pub fn owner_ref(&self) -> &str {
+        &self.txn_owner_ref
+    }
+
+    /// Atomically promote staged layers from the temporary transaction token to
+    /// `final_owner_ref` and record all `images` in a single locked `index.json` commit.
+    pub fn commit(
+        mut self,
+        final_owner_ref: &str,
+        layers: &[(String, ErofsBlockSize)],
+        images: Vec<OciImageRecord>,
+    ) -> Result<(), StoreError> {
+        self.store.commit_image_transaction(
+            &self.txn_owner_ref,
+            final_owner_ref,
+            layers,
+            images,
+        )?;
+        self.committed = true;
+        let _ = fs::remove_file(&self.lock_path);
+        self.lock_file.take();
+        Ok(())
+    }
+}
+
+impl Drop for StoreTransaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.store.release_owner_refs(&self.txn_owner_ref);
+            let _ = fs::remove_file(&self.lock_path);
+        }
+        self.lock_file.take();
+    }
+}
+
 /// Shared host content-addressed OCI + 4 KiB / 16 KiB-aligned EROFS layer store.
 ///
-/// In-process mutations are serialized via an internal mutex; on-disk updates use
-/// atomic temp-file + `sync_all` + rename publication for crash safety.
+/// Mutations are serialized both in-process and across independent handles/processes via
+/// an exclusive advisory file lock on `<root>/store.lock`. On-disk updates use atomic
+/// temp-file + `sync_all` + rename publication for crash safety, and in-flight staging
+/// files hold live file locks so concurrent GC only sweeps abandoned crash leftovers.
 #[derive(Debug)]
 pub struct ErofsLayerStore {
     root: PathBuf,
     mutation_lock: Mutex<()>,
+    active_staging: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl ErofsLayerStore {
-    /// Open or initialize the store at `root`, ensuring `blobs/sha256/` and `tmp/` exist.
+    /// Open or initialize the store at `root`, ensuring `blobs/sha256/`, `tmp/`, and `txns/` exist.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
         let blobs_dir = root.join("blobs").join("sha256");
         let tmp_dir = root.join("tmp");
+        let txns_dir = root.join(TXNS_DIR_NAME);
         fs::create_dir_all(&blobs_dir).map_err(|e| {
             StoreError::io("failed to create EROFS blobs directory", Some(blobs_dir), e)
         })?;
         fs::create_dir_all(&tmp_dir).map_err(|e| {
             StoreError::io("failed to create EROFS tmp directory", Some(tmp_dir), e)
         })?;
+        fs::create_dir_all(&txns_dir).map_err(|e| {
+            StoreError::io("failed to create EROFS txns directory", Some(txns_dir), e)
+        })?;
 
         let store = Self {
             root,
             mutation_lock: Mutex::new(()),
+            active_staging: Mutex::new(BTreeSet::new()),
         };
         // Validate existing index.json upfront so corruption surfaces immediately.
         let _ = LayerIndex::load(&store.index_path())?;
@@ -283,6 +365,118 @@ impl ErofsLayerStore {
     /// Path to `index.json`.
     pub fn index_path(&self) -> PathBuf {
         self.root.join("index.json")
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.root.join(STORE_LOCK_FILENAME)
+    }
+
+    fn txns_dir(&self) -> PathBuf {
+        self.root.join(TXNS_DIR_NAME)
+    }
+
+    fn open_lock_file(&self) -> Result<File, StoreError> {
+        let path = self.lock_path();
+        File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| StoreError::io("failed to open EROFS store lock file", Some(path), e))
+    }
+
+    fn acquire_store_lock(&self) -> Result<StoreLockGuard<'_>, StoreError> {
+        let in_process = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock().map_err(|e| {
+            StoreError::io(
+                "failed to acquire exclusive EROFS store lock",
+                Some(self.lock_path()),
+                e,
+            )
+        })?;
+        Ok(StoreLockGuard {
+            _in_process: in_process,
+            _lock_file: lock_file,
+        })
+    }
+
+    fn acquire_store_lock_shared(&self) -> Result<File, StoreError> {
+        let lock_file = self.open_lock_file()?;
+        lock_file.lock_shared().map_err(|e| {
+            StoreError::io(
+                "failed to acquire shared EROFS store lock",
+                Some(self.lock_path()),
+                e,
+            )
+        })?;
+        Ok(lock_file)
+    }
+
+    /// Begin a crash-recoverable multi-layer store transaction with a unique live-locked
+    /// temporary `txn:...` owner token.
+    pub fn begin_transaction(&self, tag: &str) -> Result<StoreTransaction<'_>, StoreError> {
+        let clean_tag: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        let prefix = if clean_tag.is_empty() {
+            "ingest"
+        } else {
+            clean_tag.as_str()
+        };
+        let seq = INGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let txn_id = format!("{prefix}-{}-{seq}", std::process::id());
+        let txn_owner_ref = format!("{TXN_OWNER_PREFIX}{txn_id}");
+        validate_owner_ref(&txn_owner_ref)?;
+
+        let txns_dir = self.txns_dir();
+        fs::create_dir_all(&txns_dir).map_err(|e| {
+            StoreError::io(
+                "failed to create EROFS txns directory",
+                Some(txns_dir.clone()),
+                e,
+            )
+        })?;
+        let lock_path = txns_dir.join(format!("{txn_id}.lock"));
+
+        // Hold shared store lock while creating and locking the transaction lockfile so
+        // concurrent GC cannot observe an unlocked freshly-created lockfile.
+        let _shared = self.acquire_store_lock_shared()?;
+        let lock_file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                StoreError::io(
+                    "failed to create EROFS transaction lockfile",
+                    Some(lock_path.clone()),
+                    e,
+                )
+            })?;
+        lock_file.lock().map_err(|e| {
+            let _ = fs::remove_file(&lock_path);
+            StoreError::io(
+                "failed to lock EROFS transaction lockfile",
+                Some(lock_path.clone()),
+                e,
+            )
+        })?;
+        drop(_shared);
+
+        Ok(StoreTransaction {
+            store: self,
+            txn_owner_ref,
+            lock_path,
+            lock_file: Some(lock_file),
+            committed: false,
+        })
     }
 
     /// Compute the canonical blob path for a validated `diff_id` (`"sha256:..."`)
@@ -380,12 +574,20 @@ impl ErofsLayerStore {
     /// `(diff_id, request.build_options.block_size)`.
     ///
     /// - If `(request.expected_diff_id, block_size)` already exists in the store and its
-    ///   `.erofs` blob passes [`verify_erofs_header_with_block_size`], increments the
-    ///   reference count immediately and returns `deduplicated: true` without reading `reader`.
-    /// - Otherwise, streams `reader` once: hashing compressed bytes, decompressing, hashing
-    ///   uncompressed tar bytes (`diff_id`), and writing block-aligned EROFS blocks directly
-    ///   to a staging file before atomically publishing the immutable `0o444` blob and
-    ///   updating `index.json`.
+    ///   `.erofs` blob passes [`verify_erofs_header_with_block_size`]:
+    ///   - When neither `expected_compressed_digest` nor `expected_compressed_bytes` is set,
+    ///     increments the reference count immediately without reading `reader`.
+    ///   - When `expected_compressed_digest` is set and matches the cached record's
+    ///     `compressed_digest`, ALWAYS streams and verifies the supplied compressed blob's
+    ///     SHA-256 digest and optional byte length BEFORE attaching a ref and reusing the
+    ///     cached EROFS blob.
+    ///   - When `expected_compressed_digest` differs from the cached record (e.g. different
+    ///     codec) or only `expected_compressed_bytes` is set, streams and decompresses the
+    ///     input to verify compressed bytes, compressed digest, and `diff_id`, then reuses
+    ///     the cached EROFS blob without overwriting it.
+    /// - Otherwise, streams `reader` once under an enforced decoded-stream byte bound,
+    ///   writing block-aligned EROFS blocks directly to a live-locked staging file before
+    ///   atomically publishing the immutable `0o444` blob and updating `index.json`.
     pub fn ingest_layer_stream<R: Read>(
         &self,
         reader: R,
@@ -401,81 +603,179 @@ impl ErofsLayerStore {
 
         let block_size = request.build_options.block_size;
 
-        // Fast-path deduplication before touching the network/stream reader.
-        if let Some(expected_diff_id) = &request.expected_diff_id
-            && let Some(hit) =
-                self.try_dedup_hit(expected_diff_id, block_size, &request.owner_ref)?
-        {
-            return Ok(hit);
+        // Deduplication fast path:
+        // - Only skip reading `reader` when caller did NOT request compressed digest/length
+        //   verification.
+        // - When `expected_compressed_digest` is provided and matches the cached record,
+        //   stream-hash and length-verify the compressed input BEFORE attaching any ref.
+        if let Some(expected_diff_id) = &request.expected_diff_id {
+            match (
+                request.expected_compressed_digest.as_deref(),
+                request.expected_compressed_bytes,
+            ) {
+                (None, None) => {
+                    if let Some(hit) =
+                        self.try_dedup_hit(expected_diff_id, block_size, &request.owner_ref)?
+                    {
+                        return Ok(hit);
+                    }
+                }
+                (Some(expected_comp), expected_len) => {
+                    if self.has_verified_dedup_candidate(
+                        expected_diff_id,
+                        block_size,
+                        expected_comp,
+                    )? {
+                        verify_compressed_stream(
+                            reader,
+                            expected_comp,
+                            expected_len,
+                            request
+                                .build_options
+                                .limits
+                                .max_output_bytes
+                                .max(request.build_options.limits.effective_decoded_tar_bytes()),
+                        )?;
+                        if let Some(hit) =
+                            self.try_dedup_hit(expected_diff_id, block_size, &request.owner_ref)?
+                        {
+                            return Ok(hit);
+                        }
+                        return Err(StoreError::LayerNotFound {
+                            diff_id: expected_diff_id.clone(),
+                        });
+                    }
+                }
+                (None, Some(_)) => {
+                    // Must stream and decompress to verify both compressed byte length and diff_id.
+                }
+            }
         }
 
-        // Stage build into a unique temporary file under `<root>/tmp/`.
-        let seq = INGEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging_path = self.root.join("tmp").join(format!(
-            "ingest-{}-{seq}.{}.erofs.tmp",
-            std::process::id(),
-            block_size.label()
-        ));
-        let mut temp_guard = TempFileGuard::new(staging_path.clone());
-
-        let staging_file = File::options()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&staging_path)
-            .map_err(|e| {
-                StoreError::io(
-                    "failed to create EROFS staging file",
-                    Some(staging_path.clone()),
-                    e,
-                )
-            })?;
-
+        // Stage build into a unique live-locked temporary file under `<root>/tmp/`.
+        let (staging_path, staging_file, mut temp_guard) = self.create_staging_file(block_size)?;
         let mut writer = ErofsStreamWriter::new(staging_file, request.build_options.clone())?;
 
         // Single-pass pipeline:
-        //   reader -> HashingReader (compressed_digest) -> BufReader (256 KiB)
-        //          -> Decompressor -> HashingReader (diff_id) -> BufReader (256 KiB)
+        //   reader -> HashingReader (compressed_digest + compressed_bytes) -> BufReader (256 KiB)
+        //          -> Decompressor -> BoundedStreamReader (max_decoded_tar_bytes)
+        //          -> HashingReader (diff_id) -> BufReader (256 KiB)
         //          -> tar::Archive -> ErofsStreamWriter (256 KiB BufWriter)
+        let max_decoded_tar = request.build_options.limits.effective_decoded_tar_bytes();
         let mut compressed_buf =
             BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(reader));
         let codec = resolve_compression(&mut compressed_buf, request.compression)?;
 
-        let (diff_id_bytes, compressed_bytes) = match codec {
+        let (diff_id_bytes, compressed_bytes, actual_compressed_len) = match codec {
             ResolvedCompression::Plain => {
                 // For uncompressed tar streams, compressed_digest == diff_id; hash once.
-                writer.ingest_tar_archive(&mut compressed_buf)?;
-                drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
-                let digest = compressed_buf.into_inner().finalize_bytes();
-                (digest, digest)
+                let (mut bounded_plain, breached) =
+                    BoundedStreamReader::new(&mut compressed_buf, max_decoded_tar);
+                if let Err(err) = writer.ingest_tar_archive(&mut bounded_plain) {
+                    let actual = breached.load(Ordering::Acquire);
+                    if actual > 0 {
+                        return Err(StoreError::LimitExceeded {
+                            limit: "max_decoded_tar_bytes",
+                            max: max_decoded_tar,
+                            actual,
+                        });
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = drain_bounded(&mut bounded_plain, MAX_TRAILING_DRAIN_BYTES) {
+                    let actual = breached.load(Ordering::Acquire);
+                    if actual > 0 {
+                        return Err(StoreError::LimitExceeded {
+                            limit: "max_decoded_tar_bytes",
+                            max: max_decoded_tar,
+                            actual,
+                        });
+                    }
+                    return Err(err);
+                }
+                drop(bounded_plain);
+                let (digest, len) = compressed_buf.into_inner().finalize_with_len();
+                (digest, digest, len)
             }
             ResolvedCompression::Gzip => {
                 let gz = MultiGzDecoder::new(&mut compressed_buf);
+                let (bounded_gz, breached) = BoundedStreamReader::new(gz, max_decoded_tar);
                 let mut uncompressed =
-                    BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(gz));
-                writer.ingest_tar_archive(&mut uncompressed)?;
-                drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES)?;
+                    BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(bounded_gz));
+                if let Err(err) = writer.ingest_tar_archive(&mut uncompressed) {
+                    let actual = breached.load(Ordering::Acquire);
+                    if actual > 0 {
+                        return Err(StoreError::LimitExceeded {
+                            limit: "max_decoded_tar_bytes",
+                            max: max_decoded_tar,
+                            actual,
+                        });
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES) {
+                    let actual = breached.load(Ordering::Acquire);
+                    if actual > 0 {
+                        return Err(StoreError::LimitExceeded {
+                            limit: "max_decoded_tar_bytes",
+                            max: max_decoded_tar,
+                            actual,
+                        });
+                    }
+                    return Err(err);
+                }
                 let diff_bytes = uncompressed.into_inner().finalize_bytes();
                 drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
-                let comp_bytes = compressed_buf.into_inner().finalize_bytes();
-                (diff_bytes, comp_bytes)
+                let (comp_bytes, len) = compressed_buf.into_inner().finalize_with_len();
+                (diff_bytes, comp_bytes, len)
             }
             ResolvedCompression::Zstd => {
                 let zstd = MultiZstdDecoder::new(&mut compressed_buf);
+                let (bounded_zstd, breached) = BoundedStreamReader::new(zstd, max_decoded_tar);
                 let mut uncompressed =
-                    BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(zstd));
-                writer.ingest_tar_archive(&mut uncompressed)?;
-                drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES)?;
+                    BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(bounded_zstd));
+                if let Err(err) = writer.ingest_tar_archive(&mut uncompressed) {
+                    let actual = breached.load(Ordering::Acquire);
+                    if actual > 0 {
+                        return Err(StoreError::LimitExceeded {
+                            limit: "max_decoded_tar_bytes",
+                            max: max_decoded_tar,
+                            actual,
+                        });
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES) {
+                    let actual = breached.load(Ordering::Acquire);
+                    if actual > 0 {
+                        return Err(StoreError::LimitExceeded {
+                            limit: "max_decoded_tar_bytes",
+                            max: max_decoded_tar,
+                            actual,
+                        });
+                    }
+                    return Err(err);
+                }
                 let diff_bytes = uncompressed.into_inner().finalize_bytes();
                 drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
-                let comp_bytes = compressed_buf.into_inner().finalize_bytes();
-                (diff_bytes, comp_bytes)
+                let (comp_bytes, len) = compressed_buf.into_inner().finalize_with_len();
+                (diff_bytes, comp_bytes, len)
             }
         };
 
         let diff_id = format_sha256_digest(&diff_id_bytes);
         let compressed_digest = format_sha256_digest(&compressed_bytes);
 
+        if let Some(expected_len) = request.expected_compressed_bytes
+            && actual_compressed_len != expected_len
+        {
+            return Err(StoreError::invalid_manifest(
+                None,
+                format!(
+                    "compressed layer byte length mismatch: expected {expected_len} bytes, read {actual_compressed_len} bytes"
+                ),
+            ));
+        }
         if let Some(expected_comp) = &request.expected_compressed_digest
             && expected_comp != &compressed_digest
         {
@@ -495,7 +795,7 @@ impl ErofsLayerStore {
             });
         }
 
-        // Second dedup check (handles `expected_diff_id == None` and concurrent races).
+        // Second dedup check (handles `expected_diff_id == None`, cross-codec hits, and concurrent races).
         if let Some(hit) = self.try_dedup_hit(&diff_id, block_size, &request.owner_ref)? {
             return Ok(hit);
         }
@@ -530,10 +830,7 @@ impl ErofsLayerStore {
         let blobs_dir = self.root.join("blobs").join("sha256");
         let key = layer_index_key(&diff_id, block_size);
 
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
 
         // Final recheck under lock in case another writer published while we were building.
@@ -603,10 +900,7 @@ impl ErofsLayerStore {
         validate_owner_ref(owner_ref)?;
         let key = layer_index_key(diff_id, block_size);
 
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
         let Some(record) = index.layers.get_mut(&key) else {
             return Err(StoreError::LayerNotFound {
@@ -621,6 +915,78 @@ impl ErofsLayerStore {
         let updated = record.clone();
         index.save_atomic(&self.index_path())?;
         Ok(updated)
+    }
+
+    /// Verify a canonical stored `(diff_id, block_size)` blob's exact `erofs_sha256`,
+    /// byte length, and on-disk EROFS header under the store lock, then pin it to `owner_ref`
+    /// and return its `(LayerRecord, canonical_blob_path)`.
+    pub fn pin_verified_layer(
+        &self,
+        diff_id: &str,
+        block_size: ErofsBlockSize,
+        expected_erofs_sha256: &str,
+        expected_erofs_bytes: u64,
+        owner_ref: &str,
+    ) -> Result<(LayerRecord, PathBuf), StoreError> {
+        validate_sha256_digest(diff_id)?;
+        validate_sha256_digest(expected_erofs_sha256)?;
+        validate_owner_ref(owner_ref)?;
+        let key = layer_index_key(diff_id, block_size);
+
+        let _guard = self.acquire_store_lock()?;
+        let mut index = LayerIndex::load(&self.index_path())?;
+        let Some(record) = index.layers.get_mut(&key) else {
+            return Err(StoreError::LayerNotFound {
+                diff_id: diff_id.to_owned(),
+            });
+        };
+
+        if record.erofs_sha256 != expected_erofs_sha256 {
+            return Err(StoreError::DigestMismatch {
+                kind: "erofs_sha256",
+                expected: expected_erofs_sha256.to_owned(),
+                actual: record.erofs_sha256.clone(),
+            });
+        }
+        if record.erofs_bytes != expected_erofs_bytes {
+            return Err(StoreError::invalid_erofs(
+                None,
+                format!(
+                    "stored layer '{diff_id}' ({}) erofs_bytes {} does not match expected {expected_erofs_bytes}",
+                    block_size.human_label(),
+                    record.erofs_bytes
+                ),
+            ));
+        }
+
+        let blob_path = record.blob_path(&self.root)?;
+        let mut blob_file = File::open(&blob_path).map_err(|e| {
+            StoreError::io(
+                "failed to open canonical EROFS blob for verification",
+                Some(blob_path.clone()),
+                e,
+            )
+        })?;
+        let actual_sha256 = hash_and_verify_erofs_file(
+            &mut blob_file,
+            &blob_path,
+            block_size,
+            expected_erofs_bytes,
+        )?;
+        if actual_sha256 != expected_erofs_sha256 {
+            return Err(StoreError::DigestMismatch {
+                kind: "erofs_sha256",
+                expected: expected_erofs_sha256.to_owned(),
+                actual: actual_sha256,
+            });
+        }
+
+        let changed = record.refs.insert(owner_ref.to_owned());
+        let updated = record.clone();
+        if changed {
+            index.save_atomic(&self.index_path())?;
+        }
+        Ok((updated, blob_path))
     }
 
     /// Release an owner reference from a stored 16 KiB layer.
@@ -646,17 +1012,16 @@ impl ErofsLayerStore {
         validate_owner_ref(owner_ref)?;
         let key = layer_index_key(diff_id, block_size);
 
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
         let Some(record) = index.layers.get_mut(&key) else {
             return Ok(None);
         };
-        record.refs.remove(owner_ref);
+        let changed = record.refs.remove(owner_ref);
         let updated = record.clone();
-        index.save_atomic(&self.index_path())?;
+        if changed {
+            index.save_atomic(&self.index_path())?;
+        }
         Ok(Some(updated))
     }
 
@@ -665,10 +1030,7 @@ impl ErofsLayerStore {
     pub fn release_owner_refs(&self, owner_ref: &str) -> Result<usize, StoreError> {
         validate_owner_ref(owner_ref)?;
 
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
         let mut touched = 0usize;
         for record in index.layers.values_mut() {
@@ -680,6 +1042,85 @@ impl ErofsLayerStore {
             index.save_atomic(&self.index_path())?;
         }
         Ok(touched)
+    }
+
+    /// Atomically promote a transaction's staged layer refs to `final_owner_ref`,
+    /// strip `txn_owner_ref`, and record all `images` in one locked `index.json` commit.
+    fn commit_image_transaction(
+        &self,
+        txn_owner_ref: &str,
+        final_owner_ref: &str,
+        layers: &[(String, ErofsBlockSize)],
+        mut images: Vec<OciImageRecord>,
+    ) -> Result<(), StoreError> {
+        validate_owner_ref(txn_owner_ref)?;
+        validate_owner_ref(final_owner_ref)?;
+        for (diff_id, _) in layers {
+            validate_sha256_digest(diff_id)?;
+        }
+        let now = unix_now_s();
+        for img in &mut images {
+            validate_owner_ref(&img.image_ref)?;
+            if img.layer_diff_ids.is_empty() {
+                return Err(StoreError::invalid_plan(
+                    "image record must contain at least 1 layer diff_id",
+                ));
+            }
+            for diff_id in &img.layer_diff_ids {
+                validate_sha256_digest(diff_id)?;
+            }
+            if let Some(digest) = &img.manifest_digest {
+                validate_sha256_digest(digest)?;
+            }
+            if let Some(digest) = &img.config_digest {
+                validate_sha256_digest(digest)?;
+            }
+            if img.created_unix_s == 0 {
+                img.created_unix_s = now;
+            }
+        }
+
+        let _guard = self.acquire_store_lock()?;
+        let mut index = LayerIndex::load(&self.index_path())?;
+
+        // Validate every referenced layer exists and has a valid on-disk header BEFORE mutating.
+        for (diff_id, block_size) in layers {
+            let key = layer_index_key(diff_id, *block_size);
+            let Some(record) = index.layers.get(&key) else {
+                return Err(StoreError::LayerNotFound {
+                    diff_id: diff_id.clone(),
+                });
+            };
+            let blob_path = record.blob_path(&self.root)?;
+            verify_erofs_header_with_block_size(&blob_path, *block_size)?;
+        }
+        for img in &images {
+            for diff_id in &img.layer_diff_ids {
+                let key = layer_index_key(diff_id, img.block_size);
+                if !index.layers.contains_key(&key) {
+                    return Err(StoreError::LayerNotFound {
+                        diff_id: diff_id.clone(),
+                    });
+                }
+            }
+        }
+
+        // Apply all ref promotions, txn token cleanup, and image aliases in memory.
+        for (diff_id, block_size) in layers {
+            let key = layer_index_key(diff_id, *block_size);
+            if let Some(record) = index.layers.get_mut(&key) {
+                record.refs.insert(final_owner_ref.to_owned());
+            }
+        }
+        for record in index.layers.values_mut() {
+            record.refs.remove(txn_owner_ref);
+        }
+        for img in images {
+            let key = image_index_key(&img.image_ref, img.block_size);
+            index.images.insert(key, img);
+        }
+
+        index.save_atomic(&self.index_path())
     }
 
     /// Record an ordered multi-layer [`OciImageRecord`] in `index.json`.
@@ -706,10 +1147,7 @@ impl ErofsLayerStore {
             record.created_unix_s = unix_now_s();
         }
 
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
         for diff_id in &record.layer_diff_ids {
             let layer_key = layer_index_key(diff_id, record.block_size);
@@ -750,10 +1188,7 @@ impl ErofsLayerStore {
         block_size: ErofsBlockSize,
     ) -> Result<bool, StoreError> {
         validate_owner_ref(image_ref)?;
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
         let key = image_index_key(image_ref, block_size);
         let removed = index.images.remove(&key).is_some();
@@ -763,24 +1198,26 @@ impl ErofsLayerStore {
         Ok(removed)
     }
 
-    /// Garbage-collect unreferenced layers, orphan blobs, and orphan staging temp files.
+    /// Garbage-collect abandoned transaction refs, unreferenced layers, orphan blobs, and
+    /// abandoned staging temp files.
     ///
-    /// Crash-safety order:
-    /// 1. Under lock, reload `index.json` and identify all records with `refs.is_empty()`.
-    /// 2. Remove those records (and any image records referencing removed layers) from `index.json`
-    ///    and atomically persist `index.json` first (commit point—no future reader can observe a
-    ///    dangling index entry).
-    /// 3. Unlink the removed blobs.
-    /// 4. Sweep any unindexed `.erofs` blobs in `blobs/sha256/` (left behind if a prior
-    ///    crash occurred between blob rename and index persistence).
-    /// 5. Sweep leftover staging temp files in `tmp/`.
+    /// Crash-safety & concurrency invariants:
+    /// 1. Acquires the exclusive interprocess `<root>/store.lock` and reloads `index.json`.
+    /// 2. Recovers abandoned `txn:...` refs whose `<root>/txns/<id>.lock` is missing or
+    ///    unlocked (never touching live transactions or non-transaction owner refs).
+    /// 3. Removes zero-ref records (and any image records referencing removed layers) from
+    ///    `index.json` and atomically persists `index.json` BEFORE unlinking blobs.
+    /// 4. Sweeps unindexed orphan `.erofs` blobs from `blobs/sha256/`.
+    /// 5. Sweeps ONLY abandoned staging temp files from `tmp/`—any file currently tracked
+    ///    in-process or holding a live advisory `flock` is preserved.
     pub fn gc_unreferenced(&self) -> Result<GcReport, StoreError> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
         let mut report = GcReport::default();
+
+        // Recover any abandoned `txn:...` owner refs from crashed multi-layer ingests
+        // without touching live transactions or non-transaction owner refs.
+        let abandoned_txns = self.recover_abandoned_transactions(&mut index)?;
 
         let to_remove: Vec<(String, LayerRecord)> = index
             .layers
@@ -812,6 +1249,8 @@ impl ErofsLayerStore {
                 report.removed_layers.push(rec.diff_id);
                 report.removed_layer_keys.push(key);
             }
+        } else if abandoned_txns > 0 {
+            index.save_atomic(&self.index_path())?;
         }
 
         // Collect all filenames still actively referenced by remaining index records.
@@ -853,7 +1292,7 @@ impl ErofsLayerStore {
             }
         }
 
-        // Sweep orphan staging temp files from `tmp/`.
+        // Sweep ONLY abandoned staging temp files from `tmp/`.
         let tmp_dir = self.root.join("tmp");
         if tmp_dir.exists() {
             let entries = fs::read_dir(&tmp_dir).map_err(|e| {
@@ -872,15 +1311,211 @@ impl ErofsLayerStore {
                     )
                 })?;
                 let path = entry.path();
-                if path.is_file() {
-                    let bytes = remove_file_counting_bytes(&path)?;
-                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-                    report.removed_orphan_temps += 1;
+                if !path.is_file() {
+                    continue;
+                }
+                if self.is_staging_active(&path)? {
+                    continue;
+                }
+                let file = match File::open(&path) {
+                    Ok(f) => f,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(StoreError::io(
+                            "failed opening staging temp file during GC",
+                            Some(path),
+                            err,
+                        ));
+                    }
+                };
+                match file.try_lock() {
+                    Ok(()) => {
+                        // Acquired exclusive lock: no live worker owns this staging file.
+                        let bytes = remove_file_counting_bytes(&path)?;
+                        drop(file);
+                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                        report.removed_orphan_temps += 1;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        // Actively held by another handle or process; preserve it.
+                    }
+                    Err(TryLockError::Error(err)) => {
+                        return Err(StoreError::io(
+                            "failed probing lock on staging temp file during GC",
+                            Some(path),
+                            err,
+                        ));
+                    }
                 }
             }
         }
 
         Ok(report)
+    }
+
+    fn recover_abandoned_transactions(&self, index: &mut LayerIndex) -> Result<usize, StoreError> {
+        let txns_dir = self.txns_dir();
+        let mut txn_refs: BTreeSet<String> = BTreeSet::new();
+        for rec in index.layers.values() {
+            for owner in &rec.refs {
+                if owner.starts_with(TXN_OWNER_PREFIX) {
+                    txn_refs.insert(owner.clone());
+                }
+            }
+        }
+
+        let mut abandoned: BTreeSet<String> = BTreeSet::new();
+        for txn_ref in txn_refs {
+            let txn_id = &txn_ref[TXN_OWNER_PREFIX.len()..];
+            let lock_path = txns_dir.join(format!("{txn_id}.lock"));
+            match File::open(&lock_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => {
+                        // Lock is unheld: the transaction's owning process crashed/exited.
+                        abandoned.insert(txn_ref);
+                        let _ = fs::remove_file(&lock_path);
+                        drop(file);
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        // Transaction is actively in flight; preserve its staged refs.
+                    }
+                    Err(TryLockError::Error(err)) => {
+                        return Err(StoreError::io(
+                            "failed probing transaction lockfile during GC",
+                            Some(lock_path),
+                            err,
+                        ));
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // No live lockfile exists for this transaction token; treat as abandoned.
+                    abandoned.insert(txn_ref);
+                }
+                Err(err) => {
+                    return Err(StoreError::io(
+                        "failed opening transaction lockfile during GC",
+                        Some(lock_path),
+                        err,
+                    ));
+                }
+            }
+        }
+
+        let mut removed_refs = 0usize;
+        if !abandoned.is_empty() {
+            for rec in index.layers.values_mut() {
+                for txn_ref in &abandoned {
+                    if rec.refs.remove(txn_ref) {
+                        removed_refs += 1;
+                    }
+                }
+            }
+        }
+
+        // Sweep any leftover unlocked `.lock` files in `txns/` even if no refs remain.
+        if txns_dir.exists()
+            && let Ok(entries) = fs::read_dir(&txns_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Ok(file) = File::open(&path)
+                    && file.try_lock().is_ok()
+                {
+                    let _ = fs::remove_file(&path);
+                    drop(file);
+                }
+            }
+        }
+
+        Ok(removed_refs)
+    }
+
+    fn create_staging_file(
+        &self,
+        block_size: ErofsBlockSize,
+    ) -> Result<(PathBuf, File, TempFileGuard<'_>), StoreError> {
+        let seq = INGEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_path = self.root.join("tmp").join(format!(
+            "ingest-{}-{seq}.{}.erofs.tmp",
+            std::process::id(),
+            block_size.label()
+        ));
+
+        // Acquire shared store lock while creating and locking the staging file so GC
+        // (which takes exclusive store lock) can never observe an unlocked newly-created file.
+        let _shared = self.acquire_store_lock_shared()?;
+        let staging_file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&staging_path)
+            .map_err(|e| {
+                StoreError::io(
+                    "failed to create EROFS staging file",
+                    Some(staging_path.clone()),
+                    e,
+                )
+            })?;
+        staging_file.lock().map_err(|e| {
+            let _ = fs::remove_file(&staging_path);
+            StoreError::io(
+                "failed to lock EROFS staging file",
+                Some(staging_path.clone()),
+                e,
+            )
+        })?;
+        let lock_clone = staging_file.try_clone().map_err(|e| {
+            let _ = fs::remove_file(&staging_path);
+            StoreError::io(
+                "failed to clone EROFS staging lock handle",
+                Some(staging_path.clone()),
+                e,
+            )
+        })?;
+        {
+            let mut active = self
+                .active_staging
+                .lock()
+                .map_err(|_| StoreError::LockPoisoned)?;
+            active.insert(staging_path.clone());
+        }
+        drop(_shared);
+
+        let guard = TempFileGuard::new(staging_path.clone(), lock_clone, &self.active_staging);
+        Ok((staging_path, staging_file, guard))
+    }
+
+    fn is_staging_active(&self, path: &Path) -> Result<bool, StoreError> {
+        let active = self
+            .active_staging
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        Ok(active.contains(path))
+    }
+
+    fn has_verified_dedup_candidate(
+        &self,
+        diff_id: &str,
+        block_size: ErofsBlockSize,
+        expected_compressed_digest: &str,
+    ) -> Result<bool, StoreError> {
+        validate_sha256_digest(diff_id)?;
+        let key = layer_index_key(diff_id, block_size);
+        let index = LayerIndex::load(&self.index_path())?;
+        let Some(existing) = index.layers.get(&key) else {
+            return Ok(false);
+        };
+        if existing.compressed_digest != expected_compressed_digest {
+            return Ok(false);
+        }
+        let blob_path = existing.blob_path(&self.root)?;
+        match verify_erofs_header_with_block_size(&blob_path, block_size) {
+            Ok(info) => Ok(info.image_bytes == existing.erofs_bytes),
+            Err(_) => Ok(false),
+        }
     }
 
     fn try_dedup_hit(
@@ -892,10 +1527,7 @@ impl ErofsLayerStore {
         validate_sha256_digest(diff_id)?;
         let key = layer_index_key(diff_id, block_size);
 
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)?;
+        let _guard = self.acquire_store_lock()?;
         let mut index = LayerIndex::load(&self.index_path())?;
         let Some(existing) = index.layers.get_mut(&key) else {
             return Ok(None);
@@ -919,6 +1551,73 @@ impl ErofsLayerStore {
             deduplicated: true,
         }))
     }
+}
+
+fn verify_compressed_stream<R: Read>(
+    mut reader: R,
+    expected_compressed_digest: &str,
+    expected_compressed_bytes: Option<u64>,
+    fallback_max_bytes: u64,
+) -> Result<(), StoreError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_READ_BUF_SIZE];
+    let mut total_read = 0u64;
+    let max_read = expected_compressed_bytes.unwrap_or(fallback_max_bytes);
+
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| {
+            StoreError::io(
+                "failed reading compressed layer stream for digest verification",
+                None,
+                e,
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if let Some(expected_len) = expected_compressed_bytes
+            && total_read > expected_len
+        {
+            return Err(StoreError::invalid_manifest(
+                None,
+                format!(
+                    "compressed layer byte length mismatch: expected {expected_len} bytes, stream exceeded length (read at least {total_read} bytes)"
+                ),
+            ));
+        }
+        if expected_compressed_bytes.is_none() && total_read > max_read {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_compressed_stream_bytes",
+                max: max_read,
+                actual: total_read,
+            });
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    if let Some(expected_len) = expected_compressed_bytes
+        && total_read != expected_len
+    {
+        return Err(StoreError::invalid_manifest(
+            None,
+            format!(
+                "compressed layer byte length mismatch: expected {expected_len} bytes, read {total_read} bytes"
+            ),
+        ));
+    }
+
+    let digest = hasher.finalize();
+    let actual_digest = format_sha256_digest(&digest);
+    if actual_digest != expected_compressed_digest {
+        return Err(StoreError::DigestMismatch {
+            kind: "compressed_digest",
+            expected: expected_compressed_digest.to_owned(),
+            actual: actual_digest,
+        });
+    }
+
+    Ok(())
 }
 
 fn default_store_root() -> Result<PathBuf, StoreError> {
@@ -975,10 +1674,11 @@ fn resolve_compression<R: BufRead>(
     }
 }
 
-/// Transparent SHA-256 hashing pass-through reader.
+/// Transparent SHA-256 hashing and byte-counting pass-through reader.
 struct HashingReader<R> {
     inner: R,
     hasher: Sha256,
+    bytes_read: u64,
 }
 
 impl<R: Read> HashingReader<R> {
@@ -986,14 +1686,19 @@ impl<R: Read> HashingReader<R> {
         Self {
             inner,
             hasher: Sha256::new(),
+            bytes_read: 0,
         }
     }
 
     fn finalize_bytes(self) -> [u8; 32] {
+        self.finalize_with_len().0
+    }
+
+    fn finalize_with_len(self) -> ([u8; 32], u64) {
         let digest = self.hasher.finalize();
         let mut out = [0u8; 32];
         out.copy_from_slice(&digest);
-        out
+        (out, self.bytes_read)
     }
 }
 
@@ -1001,6 +1706,7 @@ impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n > 0 {
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
             self.hasher.update(&buf[..n]);
         }
         Ok(n)
@@ -1251,25 +1957,41 @@ fn unix_now_s() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// RAII guard that removes a staging temp file if ingestion exits early on error.
-struct TempFileGuard {
+/// RAII guard that holds a live exclusive lock on an in-flight staging file, tracks it
+/// in `active_staging`, and removes it if ingestion exits early on error.
+struct TempFileGuard<'a> {
     path: Option<PathBuf>,
+    lock_file: Option<File>,
+    active_staging: &'a Mutex<BTreeSet<PathBuf>>,
 }
 
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+impl<'a> TempFileGuard<'a> {
+    fn new(path: PathBuf, lock_file: File, active_staging: &'a Mutex<BTreeSet<PathBuf>>) -> Self {
+        Self {
+            path: Some(path),
+            lock_file: Some(lock_file),
+            active_staging,
+        }
     }
 
     fn disarm(&mut self) {
-        self.path = None;
+        if let Some(path) = self.path.take()
+            && let Ok(mut active) = self.active_staging.lock()
+        {
+            active.remove(&path);
+        }
+        self.lock_file.take();
     }
 }
 
-impl Drop for TempFileGuard {
+impl Drop for TempFileGuard<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(&path);
+            if let Ok(mut active) = self.active_staging.lock() {
+                active.remove(&path);
+            }
         }
+        self.lock_file.take();
     }
 }

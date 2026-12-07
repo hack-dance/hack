@@ -357,6 +357,110 @@ pub(super) fn exec_input_until(
     decode_execution(response)
 }
 
+/// Outcome of a bounded guest exec that distinguishes proven pre-send failure and
+/// confirmed process termination (`status == "completed"` with a normal exit code) from
+/// uncertain transport/protocol outcomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SettledExec {
+    /// No request bytes were written to the guest socket (socket unavailable, connect failed,
+    /// request failed to encode, or deadline expired before send). The guest never received
+    /// the command.
+    NotSent,
+    /// The guest agent confirmed `status == "completed"` with `exit_code == 0` and valid
+    /// base64 UTF-8 `stdout`.
+    CompletedOk(String),
+    /// The guest agent confirmed `status == "completed"` with a normal non-zero exit code
+    /// (`1..=127`, excluding [`GUEST_IDENTITY_REFUSED`]), proving the synchronous guest command
+    /// exited and nothing remains in flight.
+    CompletedFailed(i64),
+    /// The guest agent confirmed `status == "completed"` with [`GUEST_IDENTITY_REFUSED`] (86).
+    IdentityMismatch,
+    /// Request bytes may have been transmitted and the guest agent did not prove normal
+    /// termination (write error, timeout, disconnect/EOF, malformed reply, non-`"completed"`
+    /// status, missing/signal exit code, or invalid stdout on exit 0).
+    Uncertain,
+}
+
+/// Execute a synchronous guest script with an aggregate deadline, distinguishing proven
+/// pre-send failure and confirmed process completion from uncertain post-send outcomes.
+pub(super) fn exec_settled_until(
+    path: &Path,
+    script: &str,
+    arguments: &[&str],
+    deadline: Instant,
+) -> SettledExec {
+    let Ok(mut stream) = connect_until(path, deadline) else {
+        return SettledExec::NotSent;
+    };
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return SettledExec::NotSent;
+    };
+    let milliseconds = remaining.as_millis().min(40_000);
+    if milliseconds == 0 {
+        return SettledExec::NotSent;
+    }
+    let mut command = vec!["/bin/sh", "-c", script, "hack-local"];
+    command.extend_from_slice(arguments);
+    let body = json!({
+        "method": "vm_exec",
+        "command": command,
+        "env": [["PATH", GUEST_PATH]],
+        "workdir": "/",
+        "timeout_ms": milliseconds,
+        "interactive": false,
+        "tty": false,
+        "background": false,
+        "stdin_data": null
+    });
+    let Ok(bytes) = encode(&body) else {
+        return SettledExec::NotSent;
+    };
+    let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+        return SettledExec::NotSent;
+    };
+    let Ok(response) = exchange(&mut stream, &bytes, timeout) else {
+        return SettledExec::Uncertain;
+    };
+    if Instant::now() >= deadline {
+        return SettledExec::Uncertain;
+    }
+    decode_settled_execution(response)
+}
+
+/// Decode a guest `vm_exec` response while preserving the distinction between confirmed
+/// normal exit (`status == "completed"` with exit code `0..=127`) and uncertain outcomes
+/// (non-`"completed"` status, signal/negative exit code, missing fields, or invalid stdout).
+pub(super) fn decode_settled_execution(response: Value) -> SettledExec {
+    if response["status"] != "completed" {
+        return SettledExec::Uncertain;
+    }
+    let Some(exit_code) = response["exit_code"].as_i64() else {
+        return SettledExec::Uncertain;
+    };
+    if exit_code == GUEST_IDENTITY_REFUSED {
+        return SettledExec::IdentityMismatch;
+    }
+    if exit_code == 0 {
+        let Some(encoded) = response["stdout"].as_str() else {
+            return SettledExec::Uncertain;
+        };
+        let Ok(decoded) = STANDARD.decode(encoded) else {
+            return SettledExec::Uncertain;
+        };
+        return match String::from_utf8(decoded) {
+            Ok(stdout) => SettledExec::CompletedOk(stdout),
+            Err(_) => SettledExec::Uncertain,
+        };
+    }
+    // Normal POSIX exit codes (1..=127) prove the synchronous command exited on its own.
+    // Signal exits (>= 128, e.g. 137 after timeout SIGKILL) or negative values stay uncertain.
+    if (1..=127).contains(&exit_code) {
+        SettledExec::CompletedFailed(exit_code)
+    } else {
+        SettledExec::Uncertain
+    }
+}
+
 pub fn exec_input(
     path: &Path,
     script: &str,

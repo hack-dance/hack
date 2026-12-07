@@ -16,6 +16,7 @@ import {
   takeLeaseWaitLines,
 } from "../src/backends/native-runtime-client.ts";
 import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
+import { nativePoolStopCommand } from "../src/lib/doctor-native-pool.ts";
 import {
   expectClosedRefusal,
   expectCodedRefusal,
@@ -4059,6 +4060,182 @@ setTimeout(() => process.exit(0), 5000).unref();
       } catch {
         // Already exited.
       }
+    }
+  }
+);
+
+bunTest(
+  "memory_return_uncertain prints an actionable home-scoped pool-stop and retry instruction on CLI and warm-service paths",
+  async () => {
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+
+    // 1. Direct message formatting with and without runtime context.
+    const runtime = {
+      binary: "/opt/hack/bin/hack-native",
+      home: "/tmp/hack native home",
+    };
+    const expectedStop = nativePoolStopCommand(runtime);
+    const withRuntime = nativeFailureMessage(
+      { code: "memory_return_uncertain" },
+      ["graph", "up"],
+      runtime
+    );
+    expect(withRuntime).toContain("memory_return_uncertain");
+    expect(withRuntime).toContain(expectedStop);
+    expect(withRuntime).toContain("native recover if the VM already exited");
+    expect(withRuntime).toContain("retry");
+    expect(withRuntime).not.toContain("inspect owned state before retrying");
+
+    const withoutRuntime = nativeFailureMessage(
+      { code: "memory_return_uncertain" },
+      ["graph", "up"]
+    );
+    expect(withoutRuntime).toContain("doctor");
+    expect(withoutRuntime).toContain("pool-stop command");
+    expect(withoutRuntime).not.toContain("inspect owned state before retrying");
+
+    // 2. One-shot CLI path threads opts.runtime into the error message and the reported
+    //    command executes `runtime down --json` against the same home.
+    const cliHome = await mkdtemp(join("/tmp", "hmem-cli-"));
+    roots.push(cliHome);
+    const cliBin = join(cliHome, "fake-runtime.sh");
+    const downLog = join(cliHome, "down.args");
+    await writeFile(
+      cliBin,
+      [
+        "#!/bin/sh",
+        'if [ "$3" = "runtime" ] && [ "$4" = "down" ] && [ "$5" = "--json" ]; then',
+        `  printf '%s\\n' "$@" > "${downLog}"`,
+        '  printf \'{"phase":"stopped"}\\n\'',
+        "  exit 0",
+        "fi",
+        'printf \'{"code":"memory_return_uncertain","message":"fenced"}\\n\' >&2',
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o700 }
+    );
+    await chmod(cliBin, 0o700);
+    const cliRuntime = { binary: cliBin, home: cliHome };
+    const cliError = await invokeNativeRuntime({
+      runtime: cliRuntime,
+      cwd: cliHome,
+      args: ["runtime", "status", "--json"],
+    }).catch((err: unknown) => err);
+    expect(cliError).toBeInstanceOf(NativeRuntimeRequestError);
+    const cliMsg = (cliError as NativeRuntimeRequestError).message;
+    const reportedStop = nativePoolStopCommand(cliRuntime);
+    expect(cliMsg).toContain(reportedStop);
+    expect((cliError as NativeRuntimeRequestError).nativeCode).toBe(
+      "memory_return_uncertain"
+    );
+
+    // Run the exact reported stop command in a subshell and verify it targets this home's
+    // `runtime down --json` recovery path.
+    const stopProc = Bun.spawnSync(["/bin/sh", "-c", reportedStop], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(stopProc.exitCode).toBe(0);
+    expect(JSON.parse(stopProc.stdout.toString("utf8"))).toEqual({
+      phase: "stopped",
+    });
+    expect((await readFile(downLog, "utf8")).trim().split("\n")).toEqual([
+      "--candidate-root",
+      cliHome,
+      "runtime",
+      "down",
+      "--json",
+    ]);
+
+    // 3. Warm runtime-service Unix socket path also formats the home-scoped stop command.
+    const svcHome = await mkdtemp(join("/tmp", "hmem-svc-"));
+    roots.push(svcHome);
+    const serviceDir = join(svcHome, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+    const svcBin = join(svcHome, "svc-bin.sh");
+    await writeFile(
+      svcBin,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nexit 1\n`,
+      { mode: 0o700 }
+    );
+    await chmod(svcBin, 0o700);
+
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+    const server = createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.byteLength < 4 + len) {
+            return;
+          }
+          const body = buf.subarray(4, 4 + len).toString("utf8");
+          buf = buf.subarray(4 + len);
+          const req = JSON.parse(body) as { id: string; op: string };
+          if (req.op === "hello") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  schema: "hack.runtime.service.hello.v1",
+                  frame: 1,
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
+                  ops: [
+                    { name: "hello", versions: [1] },
+                    { name: "runtime.status", versions: [1] },
+                  ],
+                },
+              })
+            );
+          } else {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ok: false,
+                  error: {
+                    code: "memory_return_uncertain",
+                    message: "fenced",
+                  },
+                },
+              })
+            );
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    await chmod(socketPath, 0o600);
+    try {
+      const svcRuntime = { binary: svcBin, home: svcHome };
+      const svcError = await invokeNativeRuntime({
+        runtime: svcRuntime,
+        cwd: svcHome,
+        args: ["runtime", "status", "--json"],
+      }).catch((err: unknown) => err);
+      expect(svcError).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((svcError as NativeRuntimeRequestError).nativeCode).toBe(
+        "memory_return_uncertain"
+      );
+      expect((svcError as NativeRuntimeRequestError).message).toContain(
+        nativePoolStopCommand(svcRuntime)
+      );
+    } finally {
+      closeNativeServicePool();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }
 );

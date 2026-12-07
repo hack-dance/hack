@@ -15,12 +15,16 @@
 //! - **Boot-bound dispatch fence**: BEFORE sending the guest reclaim RPC, the worker durably
 //!   transitions `memory-return.json` to `phase = "dispatched"` (atomic write + file fsync +
 //!   parent directory fsync) bound to `(owner_token, guest_boot_id)`. The record is cleared
-//!   ONLY after the guest returns the affirmative `memory-return-reclaimed-v1` marker proving
-//!   `sync` and at least one writable kernel reclaim knob succeeded, or after the VM boot ends
-//!   (`finish_stopped`, `down_observed` on a stopped pool, or a fresh boot). If the guest
-//!   request times out, disconnects, returns a non-affirmative reply, or the host worker dies
-//!   while kernel-blocked reclaim is still active in the guest, same-boot admission fails
-//!   closed (`memory_return_uncertain`) until the boot ends.
+//!   after the guest returns the affirmative `memory-return-reclaimed-v1` marker proving
+//!   `sync` and at least one writable kernel reclaim knob succeeded, after a proven terminal
+//!   no-op/failure (`status == "completed"` with a normal non-zero exit code such as exit 2 on
+//!   `sync` failure, exit 4 when neither kernel knob is writable, or exit 86 on identity
+//!   mismatch), after a proven pre-send socket/connect failure where no bytes were sent, or
+//!   after the VM boot ends (`finish_stopped`, `down_observed` on a stopped pool, or a fresh
+//!   boot). If the guest request times out, disconnects after send, returns a non-affirmative
+//!   reply or signal/non-completed status, or the host worker dies while kernel-blocked reclaim
+//!   is still active in the guest, same-boot admission fails closed (`memory_return_uncertain`)
+//!   until the boot ends.
 //! - **Observation-safe cancellation**: read-only and cleanup connections (`enforce_budget ==
 //!   false`, including `hack down`'s final `graph inspect`) leave a `scheduled` request intact;
 //!   work-admitting connections (`OwnedGuest::connect`, `running_start::resume`, `start_pool`
@@ -73,18 +77,19 @@ const MAX_BUSY_DEFERRALS: usize = 10;
 
 /// Guest reclaim command executed under the host provider lease once idle admission is re-verified.
 ///
-/// Checks owner token and guest boot identity first (exiting non-zero on mismatch), requires
-/// `sync` to exist and succeed, writes `1` (clean page cache only) to `/proc/sys/vm/drop_caches`
-/// and/or `1` to `/proc/sys/vm/compact_memory`, and emits [`RECLAIM_CONFIRMED_MARKER`] ONLY
-/// after at least one kernel reclaim write succeeded.
+/// Checks owner token and guest boot identity first (exiting with [`agent::GUEST_IDENTITY_REFUSED`]
+/// = 86 on mismatch), requires `sync` to exist and succeed (exit 2), writes `1` (clean page cache
+/// only) to `/proc/sys/vm/drop_caches` and/or `1` to `/proc/sys/vm/compact_memory`, and emits
+/// [`RECLAIM_CONFIRMED_MARKER`] ONLY after at least one kernel reclaim write succeeded (otherwise
+/// exits 4).
 pub(super) const RECLAIM_SCRIPT: &str = r#"
 set -eu
 owner_file=/storage/.hack-local-owner
 boot_file=/proc/sys/kernel/random/boot_id
 drop_caches_file=/proc/sys/vm/drop_caches
 compact_file=/proc/sys/vm/compact_memory
-test -r "$owner_file" && test "$(cat "$owner_file" 2>/dev/null)" = "${1-}" || exit 3
-test -r "$boot_file" && test "$(cat "$boot_file" 2>/dev/null)" = "${2-}" || exit 3
+test -r "$owner_file" && test "$(cat "$owner_file" 2>/dev/null)" = "${1-}" || exit 86
+test -r "$boot_file" && test "$(cat "$boot_file" 2>/dev/null)" = "${2-}" || exit 86
 command -v sync >/dev/null 2>&1 || exit 2
 sync || exit 2
 applied=0
@@ -139,10 +144,18 @@ pub(super) enum ReclaimOutcome {
     DeferredBusy,
     /// Current time is before the request's `due_unix_ms` (including extended deadlines).
     WaitUntil(u64),
-    /// Pool is no longer running, owner/boot changed, or live verification failed.
+    /// Pool is no longer running, owner/boot changed, live verification failed, or guest
+    /// confirmed identity mismatch (`exit 86`).
     SkippedStaleOwner,
     /// Pool is no longer idle at the effect boundary (live run, build, recovery, or exec session).
     SkippedNotIdle,
+    /// Request provably failed before any bytes were written to the guest socket (e.g. socket
+    /// missing or connect refused); the dispatch fence was cleared.
+    SkippedNotSent,
+    /// Guest agent confirmed the script terminated with a normal non-zero exit code (e.g.
+    /// exit 2 on `sync` failure or exit 4 when neither kernel knob is writable); nothing is in
+    /// flight and the dispatch fence was cleared.
+    SkippedFailed,
     /// Guest reclaim ran, confirmed an affirmative effect, and cleared the dispatch fence.
     Reclaimed,
     /// A guest reclaim was dispatched (or record was corrupt) and did not confirm settlement;
@@ -484,14 +497,16 @@ fn try_acquire_worker_lock(provider_root: &Path) -> Option<File> {
 /// it re-reads `memory-return.json`, checks the deadline, verifies owner/boot identity and
 /// live provider liveness, rechecks `pool_users::require_idle` and
 /// `image_build::require_no_active_build`, persists a durable `phase = "dispatched"` fence
-/// BEFORE dispatching to the guest, and clears that fence ONLY on an affirmative
-/// [`RECLAIM_CONFIRMED_MARKER`] reply.
+/// BEFORE dispatching to the guest, and clears that fence on an affirmative
+/// [`RECLAIM_CONFIRMED_MARKER`] reply, a proven terminal failure (`status == "completed"`
+/// with a normal non-zero exit code), or a proven pre-send failure. Unproven outcomes keep
+/// `phase = "dispatched"` until the VM boot ends.
 pub(super) fn execute_reclaim_if_idle(
     candidate: &Candidate,
     now_ms: u64,
     load_owner: impl FnOnce(&Candidate) -> Result<Owner, CandidateError>,
     verify_owner: impl FnOnce(&Candidate, &Owner) -> Result<(), CandidateError>,
-    run_guest: impl FnOnce(&Candidate, &Owner, &str, &[&str], Instant) -> Result<String, CandidateError>,
+    run_guest: impl FnOnce(&Candidate, &Owner, &str, &[&str], Instant) -> agent::SettledExec,
 ) -> ReclaimOutcome {
     let provider_root = root(candidate);
     let lock = match state::Lock::acquire_existing(&provider_root) {
@@ -561,11 +576,25 @@ pub(super) fn execute_reclaim_if_idle(
         deadline,
     );
     match result {
-        Ok(stdout) if stdout.trim() == RECLAIM_CONFIRMED_MARKER => {
+        agent::SettledExec::CompletedOk(stdout) if stdout.trim() == RECLAIM_CONFIRMED_MARKER => {
             remove_request_file(&provider_root);
             ReclaimOutcome::Reclaimed
         }
-        Ok(_) | Err(_) => ReclaimOutcome::ReclaimUncertain,
+        agent::SettledExec::NotSent => {
+            remove_request_file(&provider_root);
+            ReclaimOutcome::SkippedNotSent
+        }
+        agent::SettledExec::IdentityMismatch => {
+            remove_request_file(&provider_root);
+            ReclaimOutcome::SkippedStaleOwner
+        }
+        agent::SettledExec::CompletedFailed(_) => {
+            remove_request_file(&provider_root);
+            ReclaimOutcome::SkippedFailed
+        }
+        agent::SettledExec::CompletedOk(_) | agent::SettledExec::Uncertain => {
+            ReclaimOutcome::ReclaimUncertain
+        }
     }
 }
 
@@ -611,8 +640,10 @@ pub fn run_memory_return_worker(candidate: &Candidate) {
                 Owner::load,
                 verify_live,
                 |candidate, owner, script, args, deadline| {
-                    let path = socket(candidate, owner, "agent.sock")?;
-                    agent::exec_until(&path, script, args, deadline)
+                    let Ok(path) = socket(candidate, owner, "agent.sock") else {
+                        return agent::SettledExec::NotSent;
+                    };
+                    agent::exec_settled_until(&path, script, args, deadline)
                 },
             ) {
                 ReclaimOutcome::WaitUntil(due_ms) => {
@@ -635,6 +666,8 @@ pub fn run_memory_return_worker(candidate: &Candidate) {
                 ReclaimOutcome::Cancelled
                 | ReclaimOutcome::SkippedStaleOwner
                 | ReclaimOutcome::SkippedNotIdle
+                | ReclaimOutcome::SkippedNotSent
+                | ReclaimOutcome::SkippedFailed
                 | ReclaimOutcome::Reclaimed => break,
             }
         }
@@ -778,7 +811,7 @@ mod tests {
             |_, _| Ok(()),
             |_, _, _, _, _| {
                 *calls.borrow_mut() += 1;
-                Ok(format!("{RECLAIM_CONFIRMED_MARKER}\n"))
+                agent::SettledExec::CompletedOk(format!("{RECLAIM_CONFIRMED_MARKER}\n"))
             },
         );
         assert_eq!(outcome, ReclaimOutcome::WaitUntil(30_500));
@@ -798,7 +831,7 @@ mod tests {
                 assert_eq!(args, ["tok-1", "boot-1"]);
                 assert!(deadline >= before + RECLAIM_EXEC_BUDGET);
                 *observed_phase_during_guest.borrow_mut() = Some(load_record(&provider_root));
-                Ok(format!("{RECLAIM_CONFIRMED_MARKER}\n"))
+                agent::SettledExec::CompletedOk(format!("{RECLAIM_CONFIRMED_MARKER}\n"))
             },
         );
         assert_eq!(outcome, ReclaimOutcome::Reclaimed);
@@ -829,12 +862,7 @@ mod tests {
             20_000,
             |c| Ok(owner_with(c, "running", "tok-1", Some("boot-1"))),
             |_, _| Ok(()),
-            |_, _, _, _, _| {
-                Err(CandidateError::new(
-                    "agent_protocol_uncertain",
-                    "guest reclaim timed out while kernel-blocked",
-                ))
-            },
+            |_, _, _, _, _| agent::SettledExec::Uncertain,
         );
         assert_eq!(outcome, ReclaimOutcome::ReclaimUncertain);
         assert!(matches!(
@@ -884,7 +912,7 @@ mod tests {
             60_000,
             |c| Ok(owner_with(c, "running", "tok-1", Some("boot-2"))),
             |_, _| Ok(()),
-            |_, _, _, _, _| Ok(String::new()),
+            |_, _, _, _, _| agent::SettledExec::CompletedOk(String::new()),
         );
         assert_eq!(no_effect, ReclaimOutcome::ReclaimUncertain);
         assert_eq!(
@@ -944,7 +972,9 @@ mod tests {
             16_000,
             |c| Ok(owner_with(c, "running", "tok-down", Some("boot-down"))),
             |_, _| Ok(()),
-            |_, _, _, _, _| Ok(format!("{RECLAIM_CONFIRMED_MARKER}\n")),
+            |_, _, _, _, _| {
+                agent::SettledExec::CompletedOk(format!("{RECLAIM_CONFIRMED_MARKER}\n"))
+            },
         );
         assert_eq!(outcome, ReclaimOutcome::Reclaimed);
 
@@ -1136,17 +1166,22 @@ mod tests {
                 &format!("compact_file={}", compact.display()),
             );
 
-        // 1. Mismatched owner or boot exits non-zero, emits no marker, and touches nothing.
+        // 1. Mismatched owner or boot exits with GUEST_IDENTITY_REFUSED (86), emits no marker,
+        //    and touches nothing.
         let wrong = std::process::Command::new("/bin/sh")
             .args(["-c", &script, "reclaim", "wrong-owner", "boot-xyz"])
             .output()
             .unwrap();
-        assert!(!wrong.status.success(), "mismatched identity must fail");
+        assert_eq!(
+            wrong.status.code(),
+            Some(agent::GUEST_IDENTITY_REFUSED as i32),
+            "mismatched identity must exit with GUEST_IDENTITY_REFUSED (86)"
+        );
         assert!(wrong.stdout.is_empty());
         assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
         assert_eq!(fs::read_to_string(&compact).unwrap(), "");
 
-        // 2. Failing `sync` aborts before writing drop_caches or compact_memory.
+        // 2. Failing `sync` exits 2 before writing drop_caches or compact_memory.
         let fail_bin = root.join("fail-bin");
         fs::create_dir_all(&fail_bin).unwrap();
         let fail_sync = fail_bin.join("sync");
@@ -1164,12 +1199,16 @@ mod tests {
             .args(["-c", &script, "reclaim", "owner-tok", "boot-xyz"])
             .output()
             .unwrap();
-        assert!(!failed.status.success(), "failing sync must refuse reclaim");
+        assert_eq!(
+            failed.status.code(),
+            Some(2),
+            "failing sync must exit 2 before touching knobs"
+        );
         assert!(failed.stdout.is_empty());
         assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
         assert_eq!(fs::read_to_string(&compact).unwrap(), "");
 
-        // 3. Missing `sync` in PATH aborts before writing drop_caches or compact_memory.
+        // 3. Missing `sync` in PATH exits 2 before writing drop_caches or compact_memory.
         let empty_bin = root.join("empty-bin");
         fs::create_dir_all(&empty_bin).unwrap();
         let cat_path = if Path::new("/bin/cat").exists() {
@@ -1183,15 +1222,16 @@ mod tests {
             .args(["-c", &script, "reclaim", "owner-tok", "boot-xyz"])
             .output()
             .unwrap();
-        assert!(
-            !missing.status.success(),
-            "missing sync must refuse reclaim"
+        assert_eq!(
+            missing.status.code(),
+            Some(2),
+            "missing sync must exit 2 before touching knobs"
         );
         assert!(missing.stdout.is_empty());
         assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
         assert_eq!(fs::read_to_string(&compact).unwrap(), "");
 
-        // 4. Neither kernel knob writable exits non-zero and never emits the success marker.
+        // 4. Neither kernel knob writable exits 4 and never emits the success marker.
         let ok_bin = root.join("ok-bin");
         fs::create_dir_all(&ok_bin).unwrap();
         let sync_log = root.join("sync.log");
@@ -1221,9 +1261,10 @@ mod tests {
             .args(["-c", &ro_script, "reclaim", "owner-tok", "boot-xyz"])
             .output()
             .unwrap();
-        assert!(
-            !no_knobs.status.success(),
-            "unwritable knobs must not claim success"
+        assert_eq!(
+            no_knobs.status.code(),
+            Some(4),
+            "unwritable knobs must exit 4 and never claim success"
         );
         assert!(no_knobs.stdout.is_empty());
 
@@ -1243,6 +1284,310 @@ mod tests {
         assert_eq!(fs::read_to_string(&sync_log).unwrap(), "sync\n");
         assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "1\n");
         assert_eq!(fs::read_to_string(&compact).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn real_agent_socket_clears_fence_on_proven_terminal_or_unsent_failures_and_keeps_fence_on_uncertain()
+     {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use std::os::unix::net::UnixListener;
+
+        enum ServerAction {
+            Reply(serde_json::Value),
+            DisconnectAfterRead,
+            HangPastDeadline,
+        }
+
+        fn run_mock_agent(socket_path: &Path, action: ServerAction) -> std::thread::JoinHandle<()> {
+            let _ = fs::remove_file(socket_path);
+            let listener = UnixListener::bind(socket_path).unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req = vec![0u8; len];
+                if stream.read_exact(&mut req).is_err() {
+                    return;
+                }
+                match action {
+                    ServerAction::Reply(value) => {
+                        let body = serde_json::to_vec(&value).unwrap();
+                        let _ = stream.write_all(&(body.len() as u32).to_be_bytes());
+                        let _ = stream.write_all(&body);
+                    }
+                    ServerAction::DisconnectAfterRead => {
+                        drop(stream);
+                    }
+                    ServerAction::HangPastDeadline => {
+                        std::thread::sleep(Duration::from_millis(350));
+                    }
+                }
+            })
+        }
+
+        let home = TempHome::new("real-agent-decoder");
+        let candidate = home.candidate();
+        let running = owner_with(&candidate, "running", "tok-real", Some("boot-real"));
+        let provider_root = init_provider_lock(&candidate);
+        struct SockDir(PathBuf);
+        impl Drop for SockDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let sock_dir = SockDir(crate::private_test_root(Path::new("/tmp"), "mr"));
+        let sock_path = sock_dir.0.join("a.sock");
+
+        // 1. Completed exit-4 (neither reclaim knob writable) clears the fence and keeps same-boot
+        //    admission open.
+        let server = run_mock_agent(
+            &sock_path,
+            ServerAction::Reply(serde_json::json!({"status": "completed", "exit_code": 4})),
+        );
+        schedule_request(&provider_root, true, true, &running, 1_000).unwrap();
+        let exit4 = execute_reclaim_if_idle(
+            &candidate,
+            20_000,
+            |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+            |_, _| Ok(()),
+            |_, _, script, args, deadline| {
+                agent::exec_settled_until(&sock_path, script, args, deadline)
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(exit4, ReclaimOutcome::SkippedFailed);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        require_settled_for_admission(&provider_root, &running, true).unwrap();
+
+        // 2. Completed exit-2 (pre-effect `sync` failure) clears the fence and allows admission.
+        let server = run_mock_agent(
+            &sock_path,
+            ServerAction::Reply(serde_json::json!({"status": "completed", "exit_code": 2})),
+        );
+        schedule_request(&provider_root, true, true, &running, 21_000).unwrap();
+        let exit2 = execute_reclaim_if_idle(
+            &candidate,
+            40_000,
+            |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+            |_, _| Ok(()),
+            |_, _, script, args, deadline| {
+                agent::exec_settled_until(&sock_path, script, args, deadline)
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(exit2, ReclaimOutcome::SkippedFailed);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        require_settled_for_admission(&provider_root, &running, true).unwrap();
+
+        // 3. Completed exit-86 (identity mismatch) clears the fence and returns SkippedStaleOwner.
+        let server = run_mock_agent(
+            &sock_path,
+            ServerAction::Reply(serde_json::json!({
+                "status": "completed",
+                "exit_code": agent::GUEST_IDENTITY_REFUSED
+            })),
+        );
+        schedule_request(&provider_root, true, true, &running, 41_000).unwrap();
+        let exit86 = execute_reclaim_if_idle(
+            &candidate,
+            60_000,
+            |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+            |_, _| Ok(()),
+            |_, _, script, args, deadline| {
+                agent::exec_settled_until(&sock_path, script, args, deadline)
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(exit86, ReclaimOutcome::SkippedStaleOwner);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        require_settled_for_admission(&provider_root, &running, true).unwrap();
+
+        // 4. Known pre-send socket failure (socket absent) clears the fence and allows admission.
+        let missing_sock = sock_dir.0.join("missing.sock");
+        schedule_request(&provider_root, true, true, &running, 61_000).unwrap();
+        let unsent = execute_reclaim_if_idle(
+            &candidate,
+            80_000,
+            |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+            |_, _| Ok(()),
+            |_, _, script, args, deadline| {
+                agent::exec_settled_until(&missing_sock, script, args, deadline)
+            },
+        );
+        assert_eq!(unsent, ReclaimOutcome::SkippedNotSent);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        require_settled_for_admission(&provider_root, &running, true).unwrap();
+
+        // 5. Affirmative completed exit-0 with marker succeeds and clears the fence.
+        let server = run_mock_agent(
+            &sock_path,
+            ServerAction::Reply(serde_json::json!({
+                "status": "completed",
+                "exit_code": 0,
+                "stdout": STANDARD.encode(format!("{RECLAIM_CONFIRMED_MARKER}\n"))
+            })),
+        );
+        schedule_request(&provider_root, true, true, &running, 81_000).unwrap();
+        let reclaimed = execute_reclaim_if_idle(
+            &candidate,
+            100_000,
+            |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+            |_, _| Ok(()),
+            |_, _, script, args, deadline| {
+                agent::exec_settled_until(&sock_path, script, args, deadline)
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(reclaimed, ReclaimOutcome::Reclaimed);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+
+        // 6. Post-send disconnect keeps `phase = "dispatched"` and refuses same-boot admission.
+        let server = run_mock_agent(&sock_path, ServerAction::DisconnectAfterRead);
+        schedule_request(&provider_root, true, true, &running, 101_000).unwrap();
+        let disconnected = execute_reclaim_if_idle(
+            &candidate,
+            120_000,
+            |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+            |_, _| Ok(()),
+            |_, _, script, args, deadline| {
+                agent::exec_settled_until(&sock_path, script, args, deadline)
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(disconnected, ReclaimOutcome::ReclaimUncertain);
+        assert_eq!(
+            require_settled_for_admission(&provider_root, &running, true)
+                .unwrap_err()
+                .code,
+            UNCERTAIN_CODE
+        );
+        clear_after_boot_ended(&provider_root);
+
+        // 7. Post-send timeout keeps `phase = "dispatched"` and refuses same-boot admission.
+        let server = run_mock_agent(&sock_path, ServerAction::HangPastDeadline);
+        schedule_request(&provider_root, true, true, &running, 121_000).unwrap();
+        let timed_out = execute_reclaim_if_idle(
+            &candidate,
+            140_000,
+            |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+            |_, _| Ok(()),
+            |_, _, script, args, _| {
+                agent::exec_settled_until(
+                    &sock_path,
+                    script,
+                    args,
+                    Instant::now() + Duration::from_millis(120),
+                )
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(timed_out, ReclaimOutcome::ReclaimUncertain);
+        assert_eq!(
+            require_settled_for_admission(&provider_root, &running, true)
+                .unwrap_err()
+                .code,
+            UNCERTAIN_CODE
+        );
+        clear_after_boot_ended(&provider_root);
+
+        // 8. Non-`"completed"` agent status and signal exit (>= 128, e.g. 137 after SIGKILL)
+        //    keep `phase = "dispatched"` and refuse same-boot admission.
+        for reply in [
+            serde_json::json!({"status": "error", "exit_code": 1}),
+            serde_json::json!({"status": "completed", "exit_code": 137}),
+        ] {
+            let server = run_mock_agent(&sock_path, ServerAction::Reply(reply));
+            schedule_request(&provider_root, true, true, &running, 141_000).unwrap();
+            let uncertain = execute_reclaim_if_idle(
+                &candidate,
+                160_000,
+                |c| Ok(owner_with(c, "running", "tok-real", Some("boot-real"))),
+                |_, _| Ok(()),
+                |_, _, script, args, deadline| {
+                    agent::exec_settled_until(&sock_path, script, args, deadline)
+                },
+            );
+            server.join().unwrap();
+            assert_eq!(uncertain, ReclaimOutcome::ReclaimUncertain);
+            assert_eq!(
+                require_settled_for_admission(&provider_root, &running, true)
+                    .unwrap_err()
+                    .code,
+                UNCERTAIN_CODE
+            );
+            clear_after_boot_ended(&provider_root);
+        }
+    }
+
+    #[test]
+    fn runtime_down_clears_dispatched_memory_return_fence_so_admission_recovers() {
+        let home = TempHome::new("down-clears-fence");
+        let candidate = home.candidate();
+        let provider_root = init_provider_lock(&candidate);
+        let provider_home = provider_root.join("home");
+        state::private_directory(&provider_home).unwrap();
+
+        let suffix = format!("{:08x}1378", std::process::id());
+        let token = format!("{suffix}abcdef0123456789abcd");
+        #[cfg(not(target_os = "macos"))]
+        let _alias_dir = state::LinuxTestAliasDir::new();
+        #[cfg(not(target_os = "macos"))]
+        let short_home = _alias_dir.path().join(format!("hkl-{suffix}"));
+        #[cfg(target_os = "macos")]
+        let short_home = PathBuf::from(format!("/private/tmp/hkl-{suffix}"));
+        struct AliasGuard(PathBuf);
+        impl Drop for AliasGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _ = fs::remove_file(&short_home);
+        std::os::unix::fs::symlink(&provider_home, &short_home).unwrap();
+        let _alias_guard = AliasGuard(short_home.clone());
+
+        let stopped_owner: Owner = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "checkout": candidate.checkout,
+            "token": token,
+            "machine": format!("hack-{suffix}"),
+            "short_home": short_home,
+            "created": true,
+            "phase": "stopped",
+            "process": null,
+            "storage": null,
+            "overlay": null,
+            "guest_boot_id": "boot-rec",
+            "daemon_pid": null,
+            "daemon_start": null,
+            "rootfs_digest": null
+        }))
+        .unwrap();
+        stopped_owner.save(&candidate).unwrap();
+        let dispatched = Request {
+            version: REQUEST_VERSION,
+            phase: Phase::Dispatched,
+            owner_token: token,
+            guest_boot_id: "boot-rec".into(),
+            generation: 1,
+            due_unix_ms: 16_000,
+        };
+        write_request(&provider_root, &dispatched).unwrap();
+        assert_eq!(
+            require_settled_for_admission(&provider_root, &stopped_owner, true)
+                .unwrap_err()
+                .code,
+            UNCERTAIN_CODE
+        );
+
+        // `runtime down --json` (`lifecycle::down(..., LiveRuns::Refuse)`) is the exact command
+        // reported by `nativeMemoryReturnUncertainMessage`; verify it clears the fence cleanly.
+        let status = super::super::down(&candidate, super::super::LiveRuns::Refuse).unwrap();
+        assert_eq!(status.phase, "stopped");
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        require_settled_for_admission(&provider_root, &stopped_owner, true).unwrap();
     }
 
     #[test]

@@ -20,6 +20,7 @@ import {
 import { childEnvironment } from "../lib/child-environment.ts";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { startupTimingSpawn } from "../lib/command-timings.ts";
+import { nativePoolStopCommand } from "../lib/doctor-native-pool.ts";
 import { isRecord } from "../lib/guards.ts";
 import { normalizeHomeDir, readAbsolutePathOverride } from "../lib/home-dir.ts";
 import { NATIVE_APPEND_DEFAULT_WAIT_MS } from "../lib/native-append-cancellation.ts";
@@ -1169,7 +1170,8 @@ export async function invokeNativeRuntime(opts: {
       timedOut,
       failure,
       opts.args,
-      opts.serviceExecResponse
+      opts.serviceExecResponse,
+      opts.runtime
     );
   } finally {
     opts.signal?.removeEventListener("abort", cancel);
@@ -1383,13 +1385,37 @@ export function nativeProviderPinMessage(): string {
 export const NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE =
   "Native exec refused (graph_service_exec_environment_changed): the service has env values that this run did not start with, for example after hack env set. Run hack down, then hack up, to start with them. No command was started.";
 
+/**
+ * Home-scoped stop and retry guidance when a previous debounced guest memory-return request
+ * did not confirm completion on the active VM boot (`memory_return_uncertain`).
+ *
+ * `hack native recover` refuses a responsive running VM, so the primary recovery path is
+ * the home-scoped `runtime down --json` command (with `hack native recover` only if the VM
+ * already exited).
+ */
+export function nativeMemoryReturnUncertainMessage(runtime?: {
+  readonly binary: string;
+  readonly home: string;
+}): string {
+  const up = currentLauncherCommand(["up"]);
+  const recover = currentLauncherCommand(["native", "recover"]);
+  const stopHint = runtime
+    ? `Stop the native VM pool with ${nativePoolStopCommand(runtime)} (or run ${recover} if the VM already exited), then retry ${up}.`
+    : `Run ${currentLauncherCommand(["doctor"])} for this home's pool-stop command (or run ${recover} if the VM already exited), then retry ${up}.`;
+  return `Native runtime request refused (memory_return_uncertain): a previous guest memory-return request did not confirm completion on this VM boot. ${stopHint}`;
+}
+
 /** The line a failed runtime request prints; exported for its tests. */
 export function nativeFailureMessage(
   failure: NativeFailure | undefined,
-  args: readonly string[] = []
+  args: readonly string[] = [],
+  runtime?: { readonly binary: string; readonly home: string }
 ): string {
   if (failure?.code === "provider_pin_changed") {
     return `Native runtime request failed (provider_pin_changed); ${nativeProviderPinMessage()}`;
+  }
+  if (failure?.code === "memory_return_uncertain") {
+    return nativeMemoryReturnUncertainMessage(runtime);
   }
   if (failure?.code === "graph_service_exec_environment_changed") {
     return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
@@ -1425,7 +1451,8 @@ function completionResponse(
   timedOut: boolean,
   failure: NativeFailure | undefined,
   args: readonly string[],
-  serviceExecResponse?: boolean
+  serviceExecResponse?: boolean,
+  runtime?: { readonly binary: string; readonly home: string }
 ): unknown {
   if (serviceExecResponse && !timedOut && !failure) {
     return parseExecCompletion(bytes, code);
@@ -1439,7 +1466,7 @@ function completionResponse(
   }
   if (code !== 0 || (serviceExecResponse && failure)) {
     throw new NativeRuntimeRequestError({
-      message: nativeFailureMessage(failure, args),
+      message: nativeFailureMessage(failure, args, runtime),
       nativeCode: failure?.code,
       nativeCauseCode: failure?.causeCode,
       nativeMessage: failure?.message,
@@ -3879,7 +3906,10 @@ async function sendSessionRequest(opts: {
       ? { kind: "uncertain_disconnect", keepSession: false }
       : { kind: "transport_fallback", keepSession: false };
   }
-  return interpretServiceReply(reply.value, requestId, request, opts.args);
+  return interpretServiceReply(reply.value, requestId, request, opts.args, {
+    binary: opts.session.binary,
+    home: opts.session.home,
+  });
 }
 
 async function runOnSession(opts: {
@@ -3997,7 +4027,8 @@ function interpretServiceReply(
   reply: unknown,
   expectedId: string,
   request: NativeServiceRpcRequest,
-  args: readonly string[]
+  args: readonly string[],
+  runtime?: { readonly binary: string; readonly home: string }
 ): SessionCallResult {
   const uncertainOnInvalid = isUncertainOnPostWriteDisconnect(request.op);
   if (!isRecord(reply) || reply.id !== expectedId || reply.ok !== true) {
@@ -4050,7 +4081,7 @@ function interpretServiceReply(
     kind: "native_error",
     keepSession: true,
     error: new NativeRuntimeRequestError({
-      message: nativeFailureMessage(failure, args),
+      message: nativeFailureMessage(failure, args, runtime),
       nativeCode: failure.code,
       nativeCauseCode: failure.causeCode,
       nativeMessage: failure.message,

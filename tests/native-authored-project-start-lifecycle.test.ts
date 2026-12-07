@@ -735,8 +735,14 @@ async function standInOwner(
 // frontend's own validation and have the served shape, that a finite-hook
 // source carries the route under both permits, and that the stand-in owner's
 // routed ready receipt is one the frontend accepts.
-test("HACK-2947: the routed hook fixture compiles to the one served route, its hook sources carry the route and its stand-in owner reports it", async () => {
-  const selected = await fixture({ finiteHooks: true, route: true });
+async function routedFixtureCase(expected: {
+  readonly route: true | "oauth";
+  /** The host OAuth uses, when the project derives one. */
+  readonly oauthHostname?: string;
+  /** Every host of the route, sorted, as the owner's receipt lists them. */
+  readonly hostnames: readonly string[];
+}) {
+  const selected = await fixture({ finiteHooks: true, route: expected.route });
   expect(selected.scope.branch).toBeNull();
   const inputs = await acquireNativeExecutionInputs({
     projectRoot: selected.scope.projectRoot,
@@ -747,6 +753,10 @@ test("HACK-2947: the routed hook fixture compiles to the one served route, its h
   expect(nativeAuthoredRoute({ plan, resolution })).toEqual({
     service: "web",
     hostname: "fixture.hack.local",
+    ...(expected.oauthHostname === undefined
+      ? {}
+      : { oauthHostname: expected.oauthHostname }),
+    hostnames: expected.hostnames,
     port: 80,
   });
   expect(
@@ -810,7 +820,7 @@ test("HACK-2947: the routed hook fixture compiles to the one served route, its h
       try {
         const receipt = parseNativeAuthoredReady(served.answer, review);
         expect(nativeAuthoredReceiptRoute(receipt)).toEqual({
-          hostnames: ["fixture.hack.local"],
+          hostnames: expected.hostnames,
           port: 80,
         });
       } finally {
@@ -823,7 +833,67 @@ test("HACK-2947: the routed hook fixture compiles to the one served route, its h
     ["frontend-plan", 3, true],
     ["frontend-serve", 3, true],
   ]);
-});
+}
+
+test("HACK-2947: the routed hook fixture compiles to the one served route, its hook sources carry the route and its stand-in owner reports it", () =>
+  routedFixtureCase({ route: true, hostnames: ["fixture.hack.local"] }));
+
+// HACK-3048: the same for a project with `oauth.enabled`. The route has the
+// project host and the alias host; the owner's receipt lists both, sorted.
+test("HACK-3048: the routed fixture with oauth.enabled compiles to the route with the alias host, and its stand-in owner reports both hosts", () =>
+  routedFixtureCase({
+    route: "oauth",
+    oauthHostname: "fixture.hack.gy",
+    hostnames: ["fixture.hack.gy", "fixture.hack.local"],
+  }));
+
+macTest(
+  "HACK-3048: a start of a project with oauth.enabled sees the project host and the alias host answer under one lease, and tells the ready observer the host hack open gives",
+  async () => {
+    const selected = await fixture({ finiteHooks: true, route: "oauth" });
+    const owner = routeOwner(selected);
+    let stop: Promise<void> | undefined;
+    let heldAtReady: string[] | undefined;
+    let opened: string | undefined;
+    let served: unknown;
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      https: owner.https,
+      routeHttps: owner.routeHttps,
+      onReady: (selection, identity) => {
+        heldAtReady = leaseRecords(selected);
+        opened = identity.openHostname;
+        served = nativeAuthoredReceiptRoute(selection.record.receipt);
+        stop = stopNativeAuthoredProject({
+          scope: selected.scope,
+          timeoutMs: STOP_TIMEOUT_MS,
+        });
+        return undefined;
+      },
+    });
+    await stop;
+    expect(code).toBe(0);
+    // One lease for the run: taken once, each host asked, released once.
+    expect(owner.events).toEqual([
+      "acquire after [up-before]",
+      "verify fixture.hack.gy/",
+      "verify fixture.hack.local/",
+      "release after [up-before,up-after,down-before,down-after]",
+      "confirm",
+    ]);
+    expect(served).toEqual({
+      hostnames: ["fixture.hack.gy", "fixture.hack.local"],
+      port: 80,
+    });
+    expect(opened).toBe("fixture.hack.gy");
+    expect(heldAtReady).toHaveLength(1);
+    expect(leaseRecords(selected)).toEqual([]);
+    expect(await loadNativeAuthoredProjectRun(selected.scope)).toBeNull();
+  },
+  CASE_TIMEOUT_MS
+);
 
 macTest(
   "HACK-2947: a hook project with the served route publishes it; the lease is taken before up.after and released after down.after",

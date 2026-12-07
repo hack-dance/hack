@@ -37,6 +37,14 @@ const CODE = /^[a-z][a-z0-9_]{0,63}$/;
 /** Admission is pure in the runtime, so each request is short and bounded. */
 const ADMISSION_TIMEOUT_MS = 10_000;
 const TRAILING_STOP = /\.$/;
+/**
+ * `runtime ensure-image ... --json --report-download` (HACK-3032): the runtime
+ * writes `hack.image-wait:working <pinned reference>` to stderr when it starts
+ * to download the image's archive and `hack.image-wait:finished ...` when the
+ * download ends. It is an argument of the request, not an environment
+ * setting: the runtime gets a closed environment. Only this stage passes it.
+ */
+const NATIVE_ENSURE_IMAGE_REPORT_DOWNLOAD = "--report-download";
 
 type Requests = {
   readonly runtime: NativeRuntimeSelection;
@@ -291,6 +299,8 @@ async function ensureNativeAuthoredImage(
     readonly workloads: readonly string[];
     readonly signal: AbortSignal;
     readonly onWait?: (reference: string | null) => void;
+    /** The runtime started to download this reference's archive. */
+    readonly onPulling?: () => void;
   }
 ): Promise<string> {
   if (opts.signal.aborted) {
@@ -298,19 +308,33 @@ async function ensureNativeAuthoredImage(
   }
   const { reference, workloads } = opts;
   let ensured: unknown;
+  let pulling = false;
   try {
     ensured = await (opts.invoke ?? invokeNativeRuntime)({
       runtime: opts.runtime,
       cwd: opts.projectRoot,
       args: [
         ...nativeEnsureImageArgs(reference, undefined),
+        // HACK-3032: the runtime says when it starts to download the archive.
+        NATIVE_ENSURE_IMAGE_REPORT_DOWNLOAD,
         ...nativeImagePolicyArgs(opts.env),
         ...(opts.tagMode ? ["--image-tag-mode", opts.tagMode] : []),
       ],
       timeoutMs: NATIVE_IMAGE_ENSURE_TIMEOUT_MS,
       signal: opts.signal,
-      onImageWait: (waiting, subject) =>
-        opts.onWait?.(waiting ? (subject ?? opts.canonical) : null),
+      onImageWait: (waiting, subject, working) => {
+        if (working) {
+          // This request's own download started or ended: not a wait on
+          // another start. One request can download more than one archive
+          // for a reference; the pull is said once.
+          if (waiting && !pulling) {
+            pulling = true;
+            opts.onPulling?.();
+          }
+          return;
+        }
+        opts.onWait?.(waiting ? (subject ?? opts.canonical) : null);
+      },
     });
   } catch (error) {
     if (
@@ -376,6 +400,12 @@ export async function resolveNativeAuthoredImages(
     readonly signal: AbortSignal;
     /** A wait on another start's download of the same image began or ended. */
     readonly onWait?: (reference: string | null) => void;
+    /**
+     * The runtime started to download the archive of this reference: the image
+     * is not in the native VM and the host does not hold its archive. Called
+     * at most once per reference, before its {@link onResolved} or refusal.
+     */
+    readonly onPulling?: (reference: string) => void;
     readonly onResolved?: (image: NativeAuthoredResolvedImage) => void;
   }
 ): Promise<NativeAuthoredImagePins> {
@@ -393,6 +423,7 @@ export async function resolveNativeAuthoredImages(
         reference,
         canonical,
         workloads,
+        onPulling: () => opts.onPulling?.(reference),
       }));
     byCanonical.set(canonical, imageId);
     pins[reference] = imageId;
@@ -403,8 +434,8 @@ export async function resolveNativeAuthoredImages(
 
 /**
  * The line a start writes before its first image request. It says nothing
- * about a pull: the start does not know whether one happens until the
- * request answers.
+ * about a pull: {@link nativeAuthoredPullingImageLine} is written when the
+ * runtime starts one.
  */
 export function nativeAuthoredResolvingImagesLine(count: number): string {
   return `Resolving ${count} image ${count === 1 ? "reference" : "references"}.`;
@@ -413,14 +444,24 @@ export function nativeAuthoredResolvingImagesLine(count: number): string {
 /** The longest reference a line repeats in full; a detached owner's notice is bounded. */
 const SHOWN_REFERENCE_LENGTH = 384;
 
+function shownReference(reference: string): string {
+  return reference.length > SHOWN_REFERENCE_LENGTH
+    ? `${reference.slice(0, SHOWN_REFERENCE_LENGTH)}...`
+    : reference;
+}
+
+/**
+ * The line a start writes when the runtime starts to download a reference's
+ * archive (HACK-3032). A reference that is loaded in the native VM, or whose
+ * archive the host already holds, gets no such line.
+ */
+export function nativeAuthoredPullingImageLine(reference: string): string {
+  return `Image ${shownReference(reference)}: not in the native VM; pulling it.`;
+}
+
 /** The line a start writes for each reference it resolved. */
 export function nativeAuthoredResolvedImageLine(
   image: NativeAuthoredResolvedImage
 ): string {
-  const { reference } = image;
-  const shown =
-    reference.length > SHOWN_REFERENCE_LENGTH
-      ? `${reference.slice(0, SHOWN_REFERENCE_LENGTH)}...`
-      : reference;
-  return `Image ${shown}: ready, resolved to ${image.imageId}`;
+  return `Image ${shownReference(image.reference)}: ready, resolved to ${image.imageId}`;
 }

@@ -71,8 +71,13 @@ the file has no `routes` and no `open` preference, and the steps end with
 `hack ps` in place of `hack open`.
 [Native configuration with Compose](../../reference/native-compose-commands.md)
 lists the commands this format supports. `hack status` and `hack projects` list
-the project by name but show it as `unavailable` and do not report its state
-yet; run `hack ps` in the project for that.
+the project with the services its file declares and its state: on the Compose
+backend from the containers `hack up` started for it (the same ones `hack ps`
+shows), on the native backend from the native runtime. A native-format
+`.hack/hack.config.json` project started with `hack up` but not made by
+`hack init` is registered the first time `hack projects` or `hack status` sees
+it running. Branch instances of a native-format project are not counted in
+that state; run `hack ps` in the checkout for them.
 
 ## Check the result
 
@@ -97,9 +102,14 @@ With the native engine selected, `hack config validate` also says when a valid
 native-format project will not start there yet. A native-format project with one
 HTTP route on the project hostname starts on the native engine and answers at
 `https://<project>.<domain>` through native HTTPS; `hack up` reports it ready once
-that address answers, and `hack down` stops it answering. Native HTTPS must be
-configured, and the project must have no host processes, host bindings, `oauth`,
-alias, `open` preference or branch instance. Lifecycle hooks work with a route:
+that address answers, and `hack down` stops it answering. With `oauth.enabled`
+the route also answers at the OAuth alias host the configuration derives (for
+example `https://<project>.hack.gy`), and `hack up` waits for both hosts.
+`hack up --branch <name>` starts a branch instance beside it on its own hosts,
+`https://<name>.<project>.<domain>`. Native HTTPS must be configured, and the
+project must have no host processes, host bindings, authored alias
+(`routes.aliases`, `routes.oauth_alias`) or `open` preference; in a linked
+worktree, name the branch instance with `--branch`. Lifecycle hooks work with a route:
 `up.before` runs before anything is published, `up.after` runs once the address
 answers, and the down hooks run as in any other stop. A project that sets `open`,
 has routes of any other shape, or has a route on a machine where native HTTPS is
@@ -111,9 +121,15 @@ When `hack up` refuses for one of these reasons it names the reason too. With
 `--json`, `error.detail.unsupported` is the same list as `native_start.unsupported`
 and `error.detail.reasons` has one sentence for each cause; read those, not the
 message text. Both are absent when `hack up` cannot name the cause.
+With the Compose backend selected, `hack config validate` says the same for a
+service or job whose readiness check is `http` or `tcp`: the Compose backend runs
+only `exec` checks, a command inside the container. It gets one line, and
+`compose_start` in `--json`, naming the service and `readiness.kind`; `hack up`
+refuses the project with the same names. `hack init` writes no readiness check.
 `hack ps` shows the address of a running routed project in the row of its routed
 service. `hack open` opens that address, and `hack open --json` prints it, whether
-or not the project is running.
+or not the project is running. With `oauth.enabled` that address is the OAuth
+alias host; `hack open --prefer dev` gives the project host.
 "Answers" means the service returned a status below 500 to one request made
 through the route. When it does not within 30 seconds, `hack up` stops the
 project and names the route, the service's port and what the last request

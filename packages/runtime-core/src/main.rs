@@ -126,7 +126,7 @@ Usage:
   hack-local runtime build-image --request <private-0600-request.json> --json
   hack-local runtime reclaim-build-images [--best-effort] --json
   hack-local runtime retain-build-bases --json [IMAGE-POLICY]
-  hack-local runtime ensure-image --reference <[registry/]repository[:tag]|[registry/]repository@sha256:digest|sha256:image-id> [--emulation native|prefer-native|amd64] --json [IMAGE-POLICY]
+  hack-local runtime ensure-image --reference <[registry/]repository[:tag]|[registry/]repository@sha256:digest|sha256:image-id> [--emulation native|prefer-native|amd64] --json [--report-download] [IMAGE-POLICY]
   hack-local runtime cache-image --reference REF [--emulation native|prefer-native|amd64] --json [IMAGE-POLICY]
   hack-local runtime image-tag-status --json [REFERENCE...]
   hack-local runtime up ... --amd64-emulation [--json]
@@ -2376,13 +2376,28 @@ fn image_for_command(
         )
     })?;
     let candidate = discover_candidate(requested)?;
+    let (report_download, flags) = image_report_download(command, flags);
     let policy = image_policy(flags)?;
     let result = if command == "cache-image" {
         image_ensure::cache(&candidate, reference, &policy, emulation)?
+    } else if report_download {
+        image_ensure::ensure_reporting_download(&candidate, reference, &policy, emulation)?
     } else {
         image_ensure::ensure_with(&candidate, reference, &policy, emulation)?
     };
     print_json(&result)
+}
+
+/// HACK-3032: `ensure-image` alone takes `--report-download`, as the first argument after
+/// `--json`: the caller asks to be told on stderr when the image's archive starts to
+/// download and when that ends. Returns whether it was given and the arguments left for
+/// the image policy. On any other request, or in any other position, it is left in
+/// place and the image policy parser refuses it.
+fn image_report_download<'a, 'b>(command: &str, flags: &'a [&'b str]) -> (bool, &'a [&'b str]) {
+    match flags {
+        ["--report-download", rest @ ..] if command == "ensure-image" => (true, rest),
+        _ => (false, flags),
+    }
 }
 
 fn image_policy(
@@ -2540,6 +2555,50 @@ mod usage_tests {
         assert!(super::HELP.contains(
             "hack-local graph serve|serve-restore ... [--report-started [--returned-at-started]]"
         ));
+    }
+    /// HACK-3032: only `ensure-image` takes `--report-download`, right after `--json`; any
+    /// other request or position leaves it for the image policy parser, which refuses it.
+    #[test]
+    fn only_ensure_image_takes_report_download_first_after_json() {
+        use super::{image_policy, image_report_download};
+        assert!(super::HELP.contains("runtime ensure-image --reference"));
+        assert!(super::HELP.contains("--json [--report-download] [IMAGE-POLICY]"));
+        let policy = ["--image-tag-mode", "refresh"];
+        let asked = ["--report-download", "--image-tag-mode", "refresh"];
+        assert_eq!(
+            image_report_download("ensure-image", &asked),
+            (true, &policy[..])
+        );
+        assert!(image_policy(&policy).is_ok());
+        assert_eq!(
+            image_report_download("ensure-image", &policy),
+            (false, &policy[..])
+        );
+        assert_eq!(image_report_download("ensure-image", &[]), (false, &[][..]));
+        for (command, flags) in [
+            ("cache-image", &asked[..]),
+            ("ensure-images", &asked[..]),
+            ("admit-image", &asked[..]),
+            (
+                "ensure-image",
+                &["--image-tag-mode", "refresh", "--report-download"][..],
+            ),
+            (
+                "ensure-image",
+                &["--report-download", "--report-download"][..],
+            ),
+        ] {
+            let (reported, rest) = image_report_download(command, flags);
+            if command != "ensure-image" {
+                assert!(!reported);
+                assert_eq!(rest, flags);
+            }
+            assert_eq!(
+                image_policy(rest).err().unwrap().code,
+                "image_policy",
+                "{command} {flags:?}"
+            );
+        }
     }
     /// HACK-2477: every `runtime down` form, in either flag order, and nothing else.
     #[test]

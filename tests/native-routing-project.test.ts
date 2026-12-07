@@ -86,11 +86,11 @@ else {
  const result={transport_version:1,ok:true,semantic_hash:'a'.repeat(64),declared_workloads:{},plan};
  if(operation!=='compile') {
   result.local_resolution={overlay:null,origin:'project',auto_branch:false,inherit_local:false,resolution_hash:'b'.repeat(64)};
-  if(${opts.routing || opts.localRouting ? "true" : "false"} || request.explicit_domain!==undefined) {
+  if(${opts.routing || opts.localRouting ? "true" : "false"} || request.explicit_domain!==undefined || request.branch!==undefined) {
    const domain=request.explicit_domain??request.global_domain??'hack.local';
-   const origin='https://fixture.'+domain;
+   const origin='https://'+(request.branch===undefined?'':request.branch+'.')+'fixture.'+domain;
    if(request.routing_probe===true) result.routing_inputs_required=true;
-   else result.routing_resolution={domain,domain_origin:request.explicit_domain!==undefined?'explicit':request.global_domain!==undefined?'global':'default',project_origin:origin,aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:origin,routes:{}};
+   else result.routing_resolution={domain,domain_origin:request.explicit_domain!==undefined?'explicit':request.global_domain!==undefined?'global':'default',project_origin:origin,aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:origin,routes:{},...(request.branch===undefined?{}:{branch:request.branch})};
   }
  }
  if(operation==='plan') result.environment_plan={plan_version:1,overlay:null,overlay_exists:false,complete:true,workloads:{},warnings:[],diagnostics:[]};
@@ -283,3 +283,48 @@ for (const operation of ["validate", "plan"] as const) {
     expect(await Bun.file(receipt).exists()).toBe(false);
   });
 }
+
+test("HACK-3048: an explicit branch instance of a routed plan resolves under the machine's routing domain, and an unrouted one never reads it", async () => {
+  await mockCompiler({ routing: true });
+  await globalPolicy();
+  const result = await planNativeProject({
+    startDir: projectRoot,
+    compilerBranch: "feature",
+  });
+  expect(result.ok).toBe(true);
+  if (!result.ok) {
+    throw new Error("Expected planning success");
+  }
+  expect(result.routing_resolution?.domain).toBe("global.invalid");
+  const calls = await requests();
+  const resolved = calls.filter((call) => call.operation === "resolve");
+  // The explicit branch skips the probe: one resolve, with the domain and
+  // branch together, and the plan made from the same inputs.
+  expect(resolved).toHaveLength(1);
+  expect(resolved[0].request).not.toHaveProperty("routing_probe");
+  expect(resolved[0].request.global_domain).toBe("global.invalid");
+  expect(resolved[0].request.branch).toBe("feature");
+  const planned = calls.find((call) => call.operation === "plan");
+  expect(planned.request.global_domain).toBe("global.invalid");
+  expect(planned.request.branch).toBe("feature");
+  expect(JSON.stringify(calls)).not.toContain(CANARY);
+
+  // Without routes or open the branch instance never reads global policy,
+  // even when it cannot be read.
+  await rm(receipt, { force: true });
+  await mockCompiler();
+  await globalPolicy(`broken ${CANARY}`);
+  expect(
+    (
+      await validateNativeProject({
+        startDir: projectRoot,
+        compilerBranch: "feature",
+      })
+    ).ok
+  ).toBe(true);
+  const unrouted = (await requests()).filter(
+    (call) => call.operation === "resolve"
+  );
+  expect(unrouted).toHaveLength(1);
+  expect(unrouted[0].request).not.toHaveProperty("global_domain");
+});

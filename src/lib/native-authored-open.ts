@@ -80,6 +80,11 @@ export function nativeAuthoredOpenAddress(opts: {
    * project has one and the project host otherwise (HACK-3048).
    */
   readonly prefer?: string;
+  /**
+   * `--branch`: the branch instance the resolution was made for (HACK-3048);
+   * absent for the base instance.
+   */
+  readonly instance?: string;
 }): string {
   const preferred = preference(opts.prefer);
   if (!declaresRoute(opts.plan)) {
@@ -87,10 +92,12 @@ export function nativeAuthoredOpenAddress(opts: {
   }
   const reasons = nativeStartRefusals(opts.plan, opts.resolution ?? {}, {
     https: opts.httpsPort !== undefined,
+    instance: opts.instance,
   }).map((refusal) => refusal.reason);
   const route = nativeAuthoredRoute({
     plan: opts.plan,
     resolution: opts.resolution,
+    instance: opts.instance,
   });
   if (reasons.length > 0 || route === undefined) {
     return refused(
@@ -132,8 +139,8 @@ export type NativeAuthoredOpenSeams = {
  * native engine. Reads the project configuration through the compiler and the
  * machine's native HTTPS selection, as a start does; makes no runtime request,
  * starts nothing and reads no saved run. `--branch` is passed to the compiler
- * as a start passes it, so a branch instance is refused for the reason a
- * start refuses it.
+ * as a start passes it, so a branch instance gives its own branch-qualified
+ * address (HACK-3048), and is refused for the reason a start refuses it.
  */
 export async function nativeAuthoredOpen(
   opts: {
@@ -184,5 +191,6 @@ export async function nativeAuthoredOpen(
     httpsPort: https?.httpsPort,
     target: opts.target,
     prefer: opts.prefer,
+    ...(opts.instance === undefined ? {} : { instance: opts.instance }),
   });
 }

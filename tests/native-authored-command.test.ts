@@ -1407,7 +1407,7 @@ macTest.each([
   {
     setting: "routes" as const,
     reason:
-      "it is a branch instance, and a branch instance with a route is not served yet",
+      "its branch instance comes from this linked worktree, not from hack up --branch, and only an instance named with --branch is served with a route yet",
   },
   {
     setting: "routes" as const,

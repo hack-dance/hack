@@ -4201,6 +4201,7 @@ bunTest(
     const stopProc = Bun.spawnSync(["/bin/sh", "-c", reportedStop], {
       stdout: "pipe",
       stderr: "pipe",
+      timeout: 5000,
     });
     expect(stopProc.exitCode).toBe(0);
     expect(JSON.parse(stopProc.stdout.toString("utf8"))).toEqual({

@@ -1497,20 +1497,36 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
         )
         .unwrap();
         assert!(inspected_startup["ok"].is_boolean(), "{inspected_startup}");
-        let preflight = call(
-            &state_root,
-            "graph.retained_preflight",
-            json!({ "run_id": run_id, "report_lease_wait": true }),
-        )
-        .unwrap();
-        assert!(preflight["ok"].is_boolean(), "{preflight}");
-        let selection = call(
-            &state_root,
-            "graph.restore_selection",
-            json!({ "run_id": run_id, "report_lease_wait": true }),
-        )
-        .unwrap();
-        assert!(selection["ok"].is_boolean(), "{selection}");
+        #[cfg(target_os = "macos")]
+        {
+            let preflight = call(
+                &state_root,
+                "graph.retained_preflight",
+                json!({ "run_id": run_id, "report_lease_wait": true }),
+            )
+            .unwrap();
+            assert!(preflight["ok"].is_boolean(), "{preflight}");
+            let selection = call(
+                &state_root,
+                "graph.restore_selection",
+                json!({ "run_id": run_id, "report_lease_wait": true }),
+            )
+            .unwrap();
+            assert!(selection["ok"].is_boolean(), "{selection}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for op in ["graph.retained_preflight", "graph.restore_selection"] {
+                let err = call(
+                    &state_root,
+                    op,
+                    json!({ "run_id": run_id, "report_lease_wait": true }),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "service_refused");
+                assert!(err.message.contains("E_UNSUPPORTED_HOST"), "{err:?}");
+            }
+        }
         let expect_plan = planned_norm["value"]["plan_id"].as_str().unwrap();
         let compat = call(
             &state_root,
@@ -1539,6 +1555,17 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             assert!(owner["ok"].is_boolean(), "{owner}");
             let cleanup = call(&state_root, "graph.cleanup", json!({ "run_id": run_id })).unwrap();
             assert!(cleanup["ok"].is_boolean(), "{cleanup}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let err = call(
+                &state_root,
+                "graph.foreground_owner",
+                json!({ "run_id": run_id }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "service_refused");
+            assert!(err.message.contains("E_UNSUPPORTED_HOST"), "{err:?}");
         }
 
         // Reuse a single session across multiple calls and verify strict protocol bounds.

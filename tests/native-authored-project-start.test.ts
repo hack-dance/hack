@@ -1641,6 +1641,34 @@ nativeHostTest(
 );
 
 nativeHostTest(
+  "HACK-3032: a start says when the runtime downloads an image, before the line that it is ready",
+  async () => {
+    const selected = await fixture({
+      image: "busybox:1.37.0",
+      imagePull: "downloads",
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const lines: string[] = [];
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      pool: { notice: () => undefined },
+      images: { notice: (line) => lines.push(line), env: {} },
+      onReady: () => undefined,
+    });
+    expect(code).toBe(0);
+    expect(lines).toEqual([
+      "Resolving 1 image reference.",
+      "Image busybox:1.37.0: not in the native VM; pulling it.",
+      `Image busybox:1.37.0: ready, resolved to sha256:${"3".repeat(64)}`,
+    ]);
+  },
+  CASE_TIMEOUT_MS
+);
+
+nativeHostTest(
   "HACK-3008: an image its registry does not have ends the start before the plan, by name, with nothing reserved",
   async () => {
     const selected = await fixture({
@@ -1694,6 +1722,78 @@ nativeHostTest(
   },
   CASE_TIMEOUT_MS
 );
+
+// HACK-3046: Ctrl-C reaches the frontend and the runtime request it waits for
+// together. The stand-in request ends itself by the signal and the frontend
+// receives none, so its own signal is never aborted: the order in which the
+// start used to report a failed startup instead of the cancel.
+for (const stopSignal of ["SIGINT", "SIGTERM"] as const) {
+  nativeHostTest(
+    `HACK-3046: an image download ended by ${stopSignal} before the frontend saw the signal is a canceled start with nothing reserved`,
+    async () => {
+      const selected = await fixture({
+        image: "busybox:1.37.0",
+        runtimeStopped: true,
+        runtimeUp: "starts",
+        requestEndedBySignal: { request: "ensure-image", signal: stopSignal },
+      });
+      const controller = new AbortController();
+      const error = await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run,
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+          signal: controller.signal,
+          pool: { notice: () => undefined },
+          images: { notice: () => undefined, env: {} },
+        }),
+        "not-started"
+      );
+      expect(controller.signal.aborted).toBe(false);
+      expect(error).toMatchObject({ stage: "images", canceled: true });
+      expect(await runtimeRequests(selected.calls)).toEqual([
+        "runtime admit-image --reference",
+        "runtime status --json",
+        "runtime up --json",
+        "runtime ensure-image --reference",
+      ]);
+      expect(await Bun.file(selected.delivery).exists()).toBe(false);
+      expect(await artifacts(selected.scope)).toEqual([]);
+    },
+    CASE_TIMEOUT_MS
+  );
+
+  nativeHostTest(
+    `HACK-3046: a start of the native VM ended by ${stopSignal} before the frontend saw the signal is a canceled start with nothing reserved`,
+    async () => {
+      const selected = await fixture({
+        runtimeStopped: true,
+        requestEndedBySignal: { request: "up", signal: stopSignal },
+      });
+      const controller = new AbortController();
+      const error = await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run,
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+          signal: controller.signal,
+          pool: { notice: () => undefined },
+        }),
+        "not-started"
+      );
+      expect(controller.signal.aborted).toBe(false);
+      expect(error).toMatchObject({ stage: "runtime-start", canceled: true });
+      expect(await runtimeRequests(selected.calls)).toEqual([
+        "graph native plan",
+        "runtime status --json",
+        "runtime up --json",
+      ]);
+      expect(await Bun.file(selected.delivery).exists()).toBe(false);
+      expect(await artifacts(selected.scope)).toEqual([]);
+    },
+    CASE_TIMEOUT_MS
+  );
+}
 
 nativeHostTest(
   "HACK-3008: a reference form the runtime refuses ends the start before the VM is started",

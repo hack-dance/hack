@@ -675,6 +675,8 @@ export async function waitNativeProjectFinalization(opts: {
     }
     return false;
   };
+  const pollScheduleMs = [5, 10, 20, 50, 100] as const;
+  let pollStep = 0;
   let nextBirthRead = 0;
   while (true) {
     if (await acknowledged()) {
@@ -698,7 +700,10 @@ export async function waitNativeProjectFinalization(opts: {
       }
       throw refused();
     }
-    await Bun.sleep(Math.min(100, Math.max(1, end - performance.now())));
+    const delayMs =
+      pollScheduleMs[Math.min(pollStep, pollScheduleMs.length - 1)] ?? 100;
+    pollStep += 1;
+    await Bun.sleep(Math.min(delayMs, Math.max(1, end - performance.now())));
   }
 }
 

@@ -14,6 +14,7 @@ import {
 } from "../lib/native-authored-image-references.ts";
 import {
   type NativeStartRefusal,
+  nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
   nativeStartRefusals,
 } from "../lib/native-authored-start-admission.ts";
@@ -63,6 +64,7 @@ import {
 } from "./native-authored-host-processes.ts";
 import {
   admitNativeAuthoredImages,
+  nativeAuthoredPullingImageLine,
   nativeAuthoredResolvedImageLine,
   nativeAuthoredResolvingImagesLine,
   resolveNativeAuthoredImages,
@@ -119,6 +121,7 @@ import {
 import { recordNativeResourceOwner } from "./native-resource-runs.ts";
 import {
   invokeNativeRuntime,
+  isNativeRuntimeStopError,
   NATIVE_GRAPH_UNRESERVED,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
@@ -713,7 +716,15 @@ type Options = {
   /** Observation after publication; the immutable selection grants no runtime authority. */
   readonly onReady?: (
     selection: NativeAuthoredProjectRunSelection,
-    identity: { readonly projectName: string }
+    identity: {
+      readonly projectName: string;
+      /**
+       * The host `hack open` gives for the project's served route (HACK-3048):
+       * the OAuth alias host when `oauth.enabled` derives one, the project
+       * host otherwise. Absent when the project has no served route.
+       */
+      readonly openHostname?: string;
+    }
   ) => undefined;
   readonly onExitDiagnostic?: (diagnostic: NativeExitDiagnostic) => void;
   readonly onHookDiagnostic?: (event: NativeHookDiagnostic) => void;
@@ -828,6 +839,7 @@ function routeSource(
     nativeAuthoredRoute({
       plan: inputs.result.plan,
       resolution: inputs.result.routing_resolution,
+      instance: options.scope.branch,
     }) === undefined
   ) {
     return {};
@@ -993,6 +1005,7 @@ async function resolveImagesForStart(ctx: {
     ...requests,
     canonical,
     onWait: seams?.onWait,
+    onPulling: (reference) => notice(nativeAuthoredPullingImageLine(reference)),
     onResolved: (image) => notice(nativeAuthoredResolvedImageLine(image)),
   });
   seams?.resolved?.();
@@ -1157,14 +1170,25 @@ function observeSelectedEnvironment(
 function observedReady(
   opts: Options,
   ready: NativeAuthoredProjectRunSelection,
-  projectName: unknown
+  result: Inputs["result"]
 ): void {
+  const projectName: unknown = result.plan.name;
   if (typeof projectName !== "string" || projectName.length === 0) {
     throw new Error(
       "Native admitted project name is unavailable; values omitted."
     );
   }
-  const observed: unknown = opts.onReady?.(ready, { projectName });
+  const route = nativeAuthoredRoute({
+    plan: result.plan,
+    resolution: result.routing_resolution,
+    instance: opts.scope.branch,
+  });
+  const openHostname =
+    route === undefined ? undefined : nativeAuthoredOpenHostname(route, "auto");
+  const observed: unknown = opts.onReady?.(ready, {
+    projectName,
+    ...(openHostname === undefined ? {} : { openHostname }),
+  });
   if (observed !== undefined) {
     void Promise.resolve(observed).catch(() => undefined);
     throw new Error(
@@ -1677,7 +1701,7 @@ async function runPreparedLifecycle(ctx: {
               ),
             observe: (event) => observeHook(ctx.options, event),
             onReady: (value) => {
-              observedReady(ctx.options, value, ctx.inputs().result.plan.name);
+              observedReady(ctx.options, value, ctx.inputs().result);
               ctx.readyReported();
             },
             payload: () => ctx.payload,
@@ -1860,6 +1884,20 @@ async function runPreparedLifecycle(ctx: {
   return code;
 }
 
+/**
+ * Whether the user stopped a start that failed with `error`. Ctrl-C reaches
+ * this command and the runtime request it is waiting for together, so the
+ * request can end as stopped before this command's own handler has aborted
+ * `signal` (HACK-3046; HACK-3042 for a Compose-format project). Both orders
+ * are the same cancel. Exported for its tests.
+ */
+export function nativeAuthoredStartCanceled(opts: {
+  readonly signal: AbortSignal | undefined;
+  readonly error: unknown;
+}): boolean {
+  return opts.signal?.aborted === true || isNativeRuntimeStopError(opts.error);
+}
+
 async function failedAdmission(opts: {
   readonly error: unknown;
   readonly options: Options;
@@ -1921,18 +1959,22 @@ async function failedAdmission(opts: {
     nativeCode = "native_graph_subset";
     nativeCauseCode = undefined;
   }
+  const canceled = nativeAuthoredStartCanceled({
+    signal: opts.options.signal,
+    error,
+  });
   const httpsOwnerEnded = nativeAuthoredHttpsOwnerEndedReport({
     httpsOwnerExited: error instanceof HttpsOwnerExited,
     ready: attempt?.ready !== undefined,
     outcome,
-    canceled: opts.options.signal?.aborted === true,
+    canceled,
   });
   if (httpsOwnerEnded) {
     return httpsOwnerEnded;
   }
   const report = new NativeAuthoredProjectStartError({
     outcome,
-    canceled: opts.options.signal?.aborted === true,
+    canceled,
     nativeCode,
     nativeCauseCode,
     stage: opts.stage,
@@ -2251,6 +2293,7 @@ export async function serveNativeAuthoredProject(
             {
               https: opts.https !== undefined,
               hostProcesses: persistent,
+              instance: opts.scope.branch,
             }
           );
           // HACK-3007, HACK-3008: neither the VM's start nor an image pull
@@ -2546,7 +2589,7 @@ export async function serveNativeAuthoredProject(
     }
     const report = new NativeAuthoredProjectStartError({
       outcome: "retained",
-      canceled: opts.signal?.aborted === true,
+      canceled: nativeAuthoredStartCanceled({ signal: opts.signal, error }),
       stage,
     });
     throw (

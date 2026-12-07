@@ -310,10 +310,16 @@ export function createNativeAuthoredStartHarness() {
      * route on the machine domain; the stand-in owner reports the route on
      * its ready receipt when its source asks it to publish, and every planning
      * and serving source's route fields are recorded in `routeSources`. The
-     * scope has no branch unless `branch` says otherwise: a branch instance is
-     * not the served shape.
+     * scope has no branch unless `branch` says otherwise. With a `branch`
+     * (HACK-3048) the stand-in compiler qualifies the project host and the
+     * alias with it, and the stand-in owner reports the qualified hosts.
+     *
+     * `"oauth"` (HACK-3048): the project also sets `oauth.enabled`. The
+     * stand-in compiler derives the alias `https://fixture.hack.gy` as the
+     * real one does, and the stand-in owner reports the project host and the
+     * alias host, sorted, on its ready receipt.
      */
-    readonly route?: boolean;
+    readonly route?: boolean | "oauth";
     readonly failedStatus?: boolean;
     readonly changeDuringStatus?: boolean;
     readonly changeDuringPlan?: boolean;
@@ -351,9 +357,21 @@ export function createNativeAuthoredStartHarness() {
     /**
      * HACK-3008: `resolves` (the default) answers `runtime ensure-image` with
      * the content ID of the fixture's receipt; `not-found` refuses it with the
-     * closed code `registry_image_not_found`.
+     * closed code `registry_image_not_found`. HACK-3032: `downloads` answers
+     * like `resolves` after it wrote the runtime's two download lines to
+     * stderr, which it does only for a request that passes
+     * `--report-download` right after `--json`.
      */
-    readonly imagePull?: "resolves" | "not-found";
+    readonly imagePull?: "resolves" | "not-found" | "downloads";
+    /**
+     * HACK-3046: the named `runtime` request ends itself by the signal, as it
+     * does when Ctrl-C reaches it before the frontend's own handler ran. The
+     * frontend itself receives no signal.
+     */
+    readonly requestEndedBySignal?: {
+      readonly request: "up" | "ensure-image";
+      readonly signal: "SIGINT" | "SIGTERM";
+    };
     /**
      * HACK-2715 review round 2: once the test writes `pool-ended` in the fixture
      * root, the ready live-stop graph owner exits the way it does when its pool
@@ -390,6 +408,17 @@ export function createNativeAuthoredStartHarness() {
   };
 
   let compilerFixtureNode: Promise<string | null> | undefined;
+
+  /**
+   * The stand-in's line for `requestEndedBySignal`: the named request sends
+   * itself the signal and never answers. Empty when the option is unset.
+   */
+  function endedBySignal(options: FixtureOptions): string {
+    const ended = options.requestEndedBySignal;
+    return ended
+      ? `if(args[2]==='runtime'&&args[3]===${JSON.stringify(ended.request)}){process.kill(process.pid,${JSON.stringify(ended.signal)});await new Promise((resolve)=>setTimeout(resolve,5000));process.exit(99)}`
+      : "";
+  }
 
   /**
    * What the stand-in's serve prints when `failBeforeReceipt` ends it: a code
@@ -492,6 +521,7 @@ export function createNativeAuthoredStartHarness() {
             },
           }
         : {}),
+      ...(options.route === "oauth" ? { oauth: { enabled: true } } : {}),
       ...(options.finiteHooks
         ? {
             host: {
@@ -577,14 +607,15 @@ const protocol={transport_version:1,authored_version:1,plan_version:1,resolve_ve
 if(process.argv[2]==='--protocol'){console.log(${options.compilerFailure === true ? JSON.stringify(CANARY) : "JSON.stringify(protocol)"});process.exit(0)}
 const operation=process.argv[2];const raw=await Bun.stdin.text();const request=operation==='compile'?{}:JSON.parse(raw);
 const source=${JSON.stringify(source)};
-const plan={plan_version:1,name:'fixture',selected_profiles:[],services:{web:source.services.web},jobs:{},worktree:{inherit_local:true,auto_branch:false},...(source.host?{host:source.host}:{}),...(source.routes?{routes:{aliases:{},http:{web:{...source.routes.http.web,protocol:'http'}}}}:{})};
+const plan={plan_version:1,name:'fixture',selected_profiles:[],services:{web:source.services.web},jobs:{},worktree:{inherit_local:true,auto_branch:false},...(source.host?{host:source.host}:{}),...(source.routes?{routes:{aliases:{},http:{web:{...source.routes.http.web,protocol:'http'}}}}:{}),...(source.oauth?{oauth:source.oauth}:{})};
 const result={transport_version:1,ok:true,semantic_hash:'c'.repeat(64),declared_workloads:{web:'service',off:'service'},plan,...(source.host?{host_env_targets:{include_default:true,workloads:[]}}:{})};
 if(${options.semanticAfterHook === true} && await Bun.file(${JSON.stringify(join(projectRoot, "hook-order"))}).exists())result.semantic_hash='e'.repeat(64);
 if(operation!=='compile'){
  result.local_resolution={overlay:request.explicit_overlay??null,origin:request.explicit_overlay===undefined?'project':'explicit',auto_branch:false,inherit_local:true,resolution_hash:'d'.repeat(64)};
- if(request.branch!==undefined)result.routing_resolution={domain:'hack.local',domain_origin:'default',branch:request.branch,project_origin:'https://'+request.branch+'.fixture.hack.local',aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:'https://'+request.branch+'.fixture.hack.local',routes:{}};
+ if(request.branch!==undefined&&source.routes){const domain=request.global_domain??'hack.local';const origin='https://'+request.branch+'.fixture.'+domain;const aliases=source.oauth?{oauth:'https://'+request.branch+'.fixture.hack.gy'}:{};result.routing_resolution={domain,domain_origin:request.global_domain===undefined?'default':'global',branch:request.branch,project_origin:origin,...(source.oauth?{derived_oauth_alias:aliases.oauth}:{}),aliases,oauth_alias:source.oauth?'oauth':null,open_preference:'auto',open_preference_origin:'default',open_origin:aliases.oauth??origin,routes:{web:{service:'web',port:80,protocol:'http',origin,aliases}}};}
+ else if(request.branch!==undefined)result.routing_resolution={domain:'hack.local',domain_origin:'default',branch:request.branch,project_origin:'https://'+request.branch+'.fixture.hack.local',aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:'https://'+request.branch+'.fixture.hack.local',routes:{}};
  else if(source.routes&&request.routing_probe===true)result.routing_inputs_required=true;
- else if(source.routes){const domain=request.global_domain??'hack.local';const origin='https://fixture.'+domain;result.routing_resolution={domain,domain_origin:request.global_domain===undefined?'default':'global',project_origin:origin,aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:origin,routes:{web:{service:'web',port:80,protocol:'http',origin,aliases:{}}}};}
+ else if(source.routes){const domain=request.global_domain??'hack.local';const origin='https://fixture.'+domain;const aliases=source.oauth?{oauth:'https://fixture.hack.gy'}:{};result.routing_resolution={domain,domain_origin:request.global_domain===undefined?'default':'global',project_origin:origin,...(source.oauth?{derived_oauth_alias:aliases.oauth}:{}),aliases,oauth_alias:source.oauth?'oauth':null,open_preference:'auto',open_preference_origin:'default',open_origin:aliases.oauth??origin,routes:{web:{service:'web',port:80,protocol:'http',origin,aliases}}};}
 }
 if(operation==='plan')result.environment_plan={plan_version:1,overlay:request.env_metadata.overlay,overlay_exists:request.env_metadata.overlay_exists,complete:true,workloads:{web:${options.noManaged === true ? "{PUBLIC:{kind:'literal',value:'$EXACT'}}" : "{RENAMED:{kind:'managed',key:'TOKEN',scope:'global',secret:false}}"}},warnings:[],diagnostics:[]};
 if(operation==='plan'&&source.host)result.environment_plan.host=Object.fromEntries(['up','down'].flatMap(phase=>['before','after'].flatMap(order=>source.host[phase][order].map(hook=>[hook.name,{env_target:hook.env_target,bindings:{}}]))));
@@ -653,13 +684,14 @@ import {createHash} from 'node:crypto';import {join} from 'node:path';
 const args=process.argv.slice(2);const action=args[4];await appendFile(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');
 const exists=async(path)=>{try{await readFile(path);return true}catch{return false}};
 if(${options.runtimeStopped === true}&&args[2]==='runtime'&&args[3]==='status'){console.log(JSON.stringify(await exists(${JSON.stringify(poolUp)})?{phase:'running',process_alive:true}:{phase:'stopped',process_alive:false}));process.exit(0)}
+${endedBySignal(options)}
 if(${options.runtimeUp === "starts"}&&args[2]==='runtime'&&args[3]==='up'){await writeFile(${JSON.stringify(poolUp)},'');console.log(JSON.stringify({phase:'running',process_alive:true}));process.exit(0)}
 if(${options.runtimeUp === "refused"}&&args[2]==='runtime'&&args[3]==='up'){console.error(JSON.stringify({code:'recovery_required',message:${JSON.stringify(CANARY)}}));process.exit(2)}
 if(${options.runtimeStoppedOnRecheck === true}&&args[2]==='runtime'&&args[3]==='status'){if(await exists(${JSON.stringify(statusSeen)})){console.log(JSON.stringify({phase:'stopped',process_alive:false}));process.exit(0)}await writeFile(${JSON.stringify(statusSeen)},'')}
 if(${options.runtimeStatusHangs === true}&&args[2]==='runtime'&&args[3]==='status'){const staged=${JSON.stringify(statusPid)}+'.'+process.pid;await writeFile(staged,process.pid+'\\n');await rename(staged,${JSON.stringify(statusPid)});await new Promise((resolve)=>setTimeout(resolve,${STAND_IN_CAP_MS}));process.exit(0)}
 if(${options.runtimeStatusWrappedStop === true}&&args[2]==='runtime'&&args[3]==='status'){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
 if(args[2]==='runtime'&&args[3]==='admit-image'){const reference=args[args.indexOf('--reference')+1];if(reference.startsWith('Refused')){console.error(JSON.stringify({code:'registry_image',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({reference:'docker.io/library/'+reference,kind:'docker_hub'}));process.exit(0)}
-if(args[2]==='runtime'&&args[3]==='ensure-image'){if(${options.imagePull === "not-found"}){console.error(JSON.stringify({code:'registry_image_not_found',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({image_id:'sha256:'+'3'.repeat(64),platform:'linux/arm64'}));process.exit(0)}
+if(args[2]==='runtime'&&args[3]==='ensure-image'){if(${options.imagePull === "not-found"}){console.error(JSON.stringify({code:'registry_image_not_found',message:${JSON.stringify(CANARY)}}));process.exit(2)}if(${options.imagePull === "downloads"}&&args[args.indexOf('--json')+1]==='--report-download'){const pinned='docker.io/library/busybox@sha256:'+'5'.repeat(64);console.error('hack.image-wait:working '+pinned);console.error('hack.image-wait:finished '+pinned)}console.log(JSON.stringify({image_id:'sha256:'+'3'.repeat(64),platform:'linux/arm64'}));process.exit(0)}
 const pinsHash=(pins)=>createHash('sha256').update('hack.native-image-pins/v1\\0').update('{'+Object.keys(pins).sort().map((reference)=>JSON.stringify(reference)+':'+JSON.stringify(pins[reference])).join(',')+'}').digest('hex');
 const journal=${JSON.stringify(journal)};
 const root=${JSON.stringify(join(projectDir, ".internal", "native-authored-runs"))};
@@ -709,7 +741,7 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
  if(${options.failBeforeReceipt === true}){console.error(JSON.stringify(${JSON.stringify(serveFailure(options))}));process.exit(2)}
  if(${options.stoppedDuringServe === true}){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
  const receipt={version:2,kind:'native-graph-runtime',owner:'f'.repeat(32),boot:'00000000-0000-0000-0000-000000000001',review,phase:'ready-observed',readiness:{web:'started'},resources:{'network:default':{kind:'network',key:'default',name:'hkn-'+input.run+'-network-0',id:'1'.repeat(64),image:null,phase:'created',outbound:true},'container:web':{kind:'container',key:'web',name:'hkn-'+input.run+'-container-0',id:'2'.repeat(64),image:'sha256:'+ '3'.repeat(64),phase:'started',networks:['default']}}};
- if(input.publish_route===true)receipt.resources['container:web'].routing={hostnames:['fixture.'+(input.global_domain??'hack.local')],port:80};
+ if(input.publish_route===true)receipt.resources['container:web'].routing={hostnames:['fixture.'+(input.global_domain??'hack.local'),...(${options.route === "oauth"}?['fixture.hack.gy']:[])].map(host=>input.branch===null?host:input.branch+'.'+host).sort(),port:80};
  if(${options.removedBeforeReady === true}){
   if(${JSON.stringify(options.cleanup ?? "removed")}!=='live'){
    receipt.phase='removed';for(const resource of Object.values(receipt.resources))resource.phase='removed';

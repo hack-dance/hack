@@ -165,7 +165,9 @@ process.stdout.write(JSON.stringify({algorithm:"${DATA_BACKUP_TREE_DIGEST}",entr
  * with its own mode, uid and gid, which are the same inode's; symlinks carry their target, devices their rdev (glibc
  * `makedev`), directories and FIFOs nothing. Tar cannot hold sockets, so
  * `excludedSockets` is 0. Any other entry type, a bad checksum or a
- * truncated stream exits non-zero.
+ * truncated stream exits non-zero. The stream must end with tar's zero
+ * end-of-archive block: a stream cut at an entry boundary or inside a header
+ * is truncated, not a shorter archive.
  */
 export const DATA_BACKUP_ARCHIVE_DIGEST_SCRIPT = `
 const crypto=require("node:crypto");
@@ -185,7 +187,7 @@ const makedev=(ma,mi)=>{const M=BigInt(ma),m=BigInt(mi);return String(Number(((M
 const entries=[],known=new Map();
 let longName=null,longLink=null,pax={},global={};
 for(;;){
- if(!(await need(512))){if(entries.length===0)fail("empty archive");break;}
+ if(!(await need(512)))fail(buf.length===0&&entries.length===0?"empty archive":"truncated archive");
  const h=await take(512);
  if(h.every(x=>x===0))break;
  let sum=0;for(let i=0;i<512;i++)sum+=i>=148&&i<156?32:h[i];

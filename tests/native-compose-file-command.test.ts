@@ -21,7 +21,7 @@ test.each([
   "resources",
   "logging",
   "build-secrets",
-] as const)("real compiler %s refusal uses the fixed input error before engine and hook effects", async (field) => {
+] as const)("real compiler %s refusal prints its diagnostic before engine and hook effects", async (field) => {
   const unsupported =
     field === "build-secrets"
       ? {
@@ -67,14 +67,21 @@ test.each([
   );
   const result = await invokeFiles(fixture);
   expect(result.code).not.toBe(0);
-  expect(JSON.parse(result.stdout)).toEqual({
-    ok: false,
-    error: {
-      code: "E_CONFIG_INVALID",
-      message:
-        "Native execution inputs are invalid or changed; prepare a fresh generation. Values omitted.",
-    },
-  });
+  // HACK-3020: the refusal names the compiler's diagnostic, never its value.
+  const pointer =
+    field === "build-secrets"
+      ? "/jobs/unsupported/build/secrets"
+      : `/services/unsupported/${field}`;
+  const reply = JSON.parse(result.stdout);
+  expect(reply.ok).toBe(false);
+  expect(reply.error.code).toBe("E_CONFIG_INVALID");
+  expect(reply.error.message).toStartWith(
+    "The project file does not validate, so nothing was started or changed:\n"
+  );
+  expect(reply.error.message).toContain(JSON.stringify(pointer));
+  expect(reply.error.detail.diagnostics).toEqual([
+    expect.objectContaining({ document: "project", pointer }),
+  ]);
   expect(result.stdout + result.stderr).not.toContain(FILE_CANARY);
   expect(await Bun.file(join(fixture.parent, "requests")).exists()).toBe(false);
   expect(await Bun.file(hook).exists()).toBe(false);

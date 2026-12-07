@@ -48,6 +48,37 @@ pub(in crate::provider) use stop::StopFailure;
 pub(in crate::provider) use stop::with_test_stop_socket;
 
 const MAX_BODY: u64 = 4 * 1024 * 1024;
+
+/// Validate an engine RFC 3339 timestamp syntax across all targets.
+pub(in crate::provider) fn valid_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let date = if let Some(date) = text.strip_suffix('Z') {
+        date.as_bytes()
+    } else if bytes.len() >= 25 {
+        let offset = &bytes[bytes.len() - 6..];
+        if !matches!(offset[0], b'+' | b'-')
+            || offset[3] != b':'
+            || ![offset[1], offset[2], offset[4], offset[5]]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        &bytes[..bytes.len() - 6]
+    } else {
+        return false;
+    };
+    if !(date.len() == 19 || (21..=29).contains(&date.len())) {
+        return false;
+    }
+    date.iter().enumerate().all(|(i, ch)| match i {
+        4 | 7 => *ch == b'-',
+        10 => *ch == b'T',
+        13 | 16 => *ch == b':',
+        19 => *ch == b'.',
+        _ => ch.is_ascii_digit(),
+    })
+}
 const ENGINE_CACHE_CAPACITY: usize = 8;
 /// Disable HTTP keep-alive socket reuse across cached requests: `Client` uses
 /// `retry::never()` so a half-closed UDS connection dropped by `dockerd` or

@@ -170,20 +170,29 @@ pub(super) fn command(
             "Private graph environment input is invalid, expired, or unavailable; values omitted.",
         ));
     }
+    if action == "exec"
+        && let Some((plan, container, generation)) = options.expected
+    {
+        let pinned = graph::PinnedServiceExecOptions {
+            run: options.run,
+            service: options.service,
+            expected_plan: plan,
+            expected_container: container,
+            expected_generation: generation,
+            argv: &options.argv,
+            workdir: options.workdir,
+            timeout: options.timeout,
+        };
+        let result = if let Some(managed) = managed.as_ref() {
+            graph::service_exec_pinned_with_environment(candidate, pinned, managed)?
+        } else {
+            graph::service_exec_pinned(candidate, pinned)?
+        };
+        return serde_json::to_value(result).map_err(|_| invalid());
+    }
     let selection = graph::service_selection(candidate, options.run, options.service)?;
     if action == "exec-selection" {
         return serde_json::to_value(selection).map_err(|_| invalid());
-    }
-    if let Some((plan, container, generation)) = options.expected {
-        if selection.plan != plan
-            || selection.container != container
-            || selection.generation != generation
-        {
-            return Err(CandidateError::new(
-                "graph_service_exec",
-                "Fresh exec selection changed; no command was started.",
-            ));
-        }
     }
     if action == "logs" {
         return serde_json::to_value(graph::service_logs(
@@ -209,11 +218,7 @@ pub(super) fn command(
         workdir: options.workdir,
         timeout: options.timeout,
     };
-    let result = if let Some(managed) = managed.as_ref() {
-        graph::service_exec_with_environment(candidate, exec_options, managed)?
-    } else {
-        graph::service_exec(candidate, exec_options)?
-    };
+    let result = graph::service_exec(candidate, exec_options)?;
     serde_json::to_value(result).map_err(|_| invalid())
 }
 

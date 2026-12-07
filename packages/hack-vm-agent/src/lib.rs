@@ -57,8 +57,33 @@ const MAX_READ_FILE_BYTES: u64 = 32 * 1024;
 
 #[derive(Default)]
 struct Registry {
+    closed: bool,
     admitted: Option<u128>,
     live: HashMap<String, Option<Job>>,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    closed: bool,
+    in_flight: usize,
+}
+
+struct AdmissionGuard<'a> {
+    agent: &'a Agent,
+}
+
+impl Drop for AdmissionGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .agent
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if state.in_flight == 0 {
+            self.agent.admission_cv.notify_all();
+        }
+    }
 }
 
 /// Stateful guest agent handling command executions and v2 native system capabilities.
@@ -68,6 +93,10 @@ pub struct Agent {
     kernel: String,
     jobs: Mutex<Registry>,
     work: Condvar,
+    admission: Mutex<AdmissionState>,
+    admission_cv: Condvar,
+    admission_closed: AtomicBool,
+    cleanup_done: Mutex<bool>,
     shutdown: AtomicBool,
     system: Arc<dyn SystemOps>,
     bootstrap: Arc<dyn BootstrapOps>,
@@ -98,6 +127,10 @@ impl Agent {
             kernel,
             jobs: Mutex::default(),
             work: Condvar::new(),
+            admission: Mutex::default(),
+            admission_cv: Condvar::new(),
+            admission_closed: AtomicBool::new(false),
+            cleanup_done: Mutex::new(false),
             shutdown: AtomicBool::new(false),
             system,
             bootstrap: Arc::new(OsBootstrap),
@@ -167,27 +200,211 @@ impl Agent {
         self.shutdown.load(Ordering::Acquire)
     }
 
-    /// Mark the agent as shutting down, wake the job supervisor, tear down active port
-    /// forwarders, persistent containers, socket bridges, and managed daemons, and invoke
-    /// `SystemOps::on_shutdown`.
-    pub fn trigger_shutdown(&self) {
-        let already = {
-            let _guard = self.jobs.lock().unwrap();
-            self.shutdown.swap(true, Ordering::AcqRel)
-        };
-        self.work.notify_all();
-        if !already {
-            self.port_forwards.stop_all();
-            self.containers.stop_all_containers();
-            self.sockets.stop_all();
-            self.daemons.stop_all();
-            self.system.on_shutdown();
+    /// Returns true once request admission has been atomically closed for shutdown.
+    pub fn is_admission_closed(&self) -> bool {
+        self.admission_closed.load(Ordering::Acquire)
+    }
+
+    fn try_enter_admission(&self) -> Option<AdmissionGuard<'_>> {
+        let mut state = self
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return None;
         }
+        state.in_flight = state.in_flight.saturating_add(1);
+        Some(AdmissionGuard { agent: self })
+    }
+
+    fn close_subregistry_admission(&self) {
+        {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            jobs.closed = true;
+        }
+        self.work.notify_all();
+        self.port_forwards.close_admission();
+        self.containers.close_admission();
+        self.sockets.close_admission();
+        self.daemons.close_admission();
+    }
+
+    fn close_admission_and_settle(&self) {
+        {
+            let mut state = self
+                .admission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closed = true;
+            self.admission_closed.store(true, Ordering::Release);
+        }
+        self.close_subregistry_admission();
+
+        // Wait (bounded) for concurrent non-shutdown dispatches to finish before sweeping.
+        let mut state = self
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let settle_deadline = Instant::now() + Duration::from_millis(500);
+        while state.in_flight > 0 {
+            let Some(remaining) = settle_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, wait_res) = self
+                .admission_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn stop_all_jobs(&self, grace: Duration) {
+        let mut drained: Vec<Job> = {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            jobs.closed = true;
+            self.work.notify_all();
+
+            // Wait (bounded) for any in-flight Job::start reservations to observe `closed` and
+            // roll back cleanly before we finish shutdown.
+            let start_deadline = Instant::now() + Duration::from_secs(2);
+            while jobs.live.values().any(Option::is_none) {
+                let Some(rem) = start_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                if rem.is_zero() {
+                    break;
+                }
+                let (guard, wait_res) = self
+                    .work
+                    .wait_timeout(jobs, rem)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                jobs = guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+
+            let mut out = Vec::new();
+            let keys: Vec<String> = jobs.live.keys().cloned().collect();
+            for key in keys {
+                if jobs.live.get(&key).is_some_and(Option::is_some)
+                    && let Some(Some(job)) = jobs.live.remove(&key)
+                {
+                    out.push(job);
+                }
+            }
+            out
+        };
+
+        if drained.is_empty() {
+            return;
+        }
+
+        // Send SIGTERM to all unfinished jobs first, wait bounded grace, then SIGKILL + reap all.
+        for job in &mut drained {
+            job.refresh();
+            if !job.finished() {
+                let _ = job.signal(hack_vm_protocol::Signal::Terminate);
+            }
+        }
+        let deadline = Instant::now() + grace;
+        loop {
+            for job in &mut drained {
+                job.refresh();
+            }
+            if drained.iter().all(Job::finished) {
+                break;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        for job in &mut drained {
+            let _ = job.release();
+        }
+    }
+
+    fn run_shutdown_cleanup_once(&self) {
+        let mut done = self
+            .cleanup_done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *done {
+            return;
+        }
+        self.close_admission_and_settle();
+        self.stop_all_jobs(Duration::from_millis(500));
+        self.port_forwards.stop_all();
+        self.containers.stop_all_containers();
+        self.sockets.stop_all();
+        self.daemons.stop_all();
+        self.system.on_shutdown();
+        *done = true;
+    }
+
+    /// Close request admission atomically, settle in-flight starts, terminate and reap all owned
+    /// jobs, port forwarders, persistent containers, socket bridges, and managed daemons, invoke
+    /// `SystemOps::on_shutdown`, and signal the accept loop and job supervisor to exit.
+    pub fn trigger_shutdown(&self) {
+        self.run_shutdown_cleanup_once();
+        {
+            let _guard = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.shutdown.store(true, Ordering::Release);
+        }
+        self.work.notify_all();
     }
 
     /// Execute one already capability-checked request.
     pub fn dispatch(&self, req: Request) -> Response {
         use Request::*;
+        if let Shutdown { sync_first } = req {
+            let first_shutdown = {
+                let mut state = self
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.closed {
+                    false
+                } else {
+                    state.closed = true;
+                    self.admission_closed.store(true, Ordering::Release);
+                    true
+                }
+            };
+            if !first_shutdown {
+                return Response::Conflict {};
+            }
+            // Close sub-registry admission immediately before syncing and sweeping so no other
+            // peer can admit new work while shutdown is running.
+            self.close_subregistry_admission();
+            let reply = power::prepare_shutdown(self.system.as_ref(), sync_first);
+            self.run_shutdown_cleanup_once();
+            return reply;
+        }
+
+        let Some(_admission_guard) = self.try_enter_admission() else {
+            return Response::Conflict {};
+        };
+
         let handle = match &req {
             List {} => {
                 let jobs = self.jobs.lock().unwrap();
@@ -238,9 +455,7 @@ impl Agent {
             } => {
                 return memory::trim_memory(self.system.as_ref(), *drop_caches, *compact_memory);
             }
-            Shutdown { sync_first } => {
-                return power::prepare_shutdown(self.system.as_ref(), *sync_first);
-            }
+            Shutdown { .. } => unreachable!(),
             SyncClock { host_unix_ns } => {
                 return power::sync_clock(self.system.as_ref(), *host_unix_ns);
             }
@@ -442,7 +657,7 @@ impl Agent {
             stdin,
         } = req
         {
-            if retired_or_live {
+            if jobs.closed || retired_or_live {
                 return Response::Conflict {};
             }
             if jobs.live.len() >= usize::from(MAX_JOBS) {
@@ -451,9 +666,20 @@ impl Agent {
             jobs.admitted = Some(counter);
             jobs.live.insert(handle.id.clone(), None);
             drop(jobs);
-            let job = Job::start(argv, env, cwd, stdin);
+            let mut job = Job::start(argv, env, cwd, stdin);
             let status = job.inspect();
-            self.jobs.lock().unwrap().live.insert(handle.id, Some(job));
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if jobs.closed {
+                jobs.live.remove(&handle.id);
+                self.work.notify_all();
+                drop(jobs);
+                job.terminate_and_reap(Duration::from_millis(200));
+                return Response::Conflict {};
+            }
+            jobs.live.insert(handle.id, Some(job));
             self.work.notify_one();
             return status;
         }
@@ -494,11 +720,18 @@ impl Agent {
 struct FdExchange<'a> {
     fd: BorrowedFd<'a>,
     deadline: Instant,
+    shutdown: Option<&'a AtomicBool>,
 }
 
 impl FdExchange<'_> {
     fn transfer(&self, events: i16, op: impl Fn() -> isize) -> io::Result<usize> {
         loop {
+            if self
+                .shutdown
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+            }
             let remaining = self
                 .deadline
                 .checked_duration_since(Instant::now())
@@ -509,10 +742,12 @@ impl FdExchange<'_> {
                 events,
                 revents: 0,
             };
-            let ms = remaining
-                .as_nanos()
-                .div_ceil(1_000_000)
-                .min(i32::MAX as u128) as i32;
+            let max_slice_ms = if self.shutdown.is_some() {
+                50u128
+            } else {
+                i32::MAX as u128
+            };
+            let ms = remaining.as_nanos().div_ceil(1_000_000).min(max_slice_ms) as i32;
             // SAFETY: `self.fd` is a live borrowed socket fd and `pfd` is a valid single-element array.
             let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
             if ready == 0 {
@@ -602,9 +837,13 @@ impl Write for FdExchange<'_> {
 /// Serve a single accepted client socket descriptor (`AF_UNIX` or `AF_VSOCK`)
 /// until peer disconnect, protocol violation, or shutdown.
 pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
+    if agent.is_admission_closed() || agent.is_shutting_down() {
+        return;
+    }
     let mut io = FdExchange {
         fd,
         deadline: Instant::now() + Duration::from_secs(10),
+        shutdown: Some(&agent.admission_closed),
     };
     let Ok(Frame {
         channel: 0,
@@ -619,7 +858,11 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
     else {
         return;
     };
+    if agent.is_admission_closed() || agent.is_shutting_down() {
+        return;
+    }
     io.deadline = Instant::now() + Duration::from_secs(10);
+    io.shutdown = None;
     let Some(version) = negotiate(min, max) else {
         let _ = write_frame(&mut io, 0, true, &Response::Invalid {});
         return;
@@ -649,7 +892,11 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
     }
     let mut last = 0;
     loop {
+        if agent.is_admission_closed() || agent.is_shutting_down() {
+            return;
+        }
         io.deadline = Instant::now() + Duration::from_secs(10);
+        io.shutdown = Some(&agent.admission_closed);
         let Ok(Frame {
             channel,
             end: true,
@@ -670,6 +917,7 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
         };
         let shutting_down = matches!(reply, Response::ShuttingDown {});
         io.deadline = Instant::now() + Duration::from_secs(10);
+        io.shutdown = None;
         if write_frame(&mut io, channel, true, &reply).is_err() {
             if shutting_down {
                 agent.trigger_shutdown();
@@ -761,6 +1009,9 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
                 continue;
             }
         };
+        if agent.is_admission_closed() || agent.is_shutting_down() {
+            continue;
+        }
         if peers.load(Ordering::Relaxed) >= 16 {
             continue;
         }
@@ -777,9 +1028,10 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
             peers.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    agent.run_shutdown_cleanup_once();
     agent.work.notify_all();
     let _ = supervisor_handle.join();
-    wait_for_peers_drain(&peers, Duration::from_millis(50));
+    wait_for_peers_drain(&peers, Duration::from_millis(250));
     Ok(())
 }
 
@@ -868,6 +1120,9 @@ pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
         }
         // SAFETY: `conn_raw` is a newly accepted valid fd owned exclusively by `conn_fd`.
         let conn_fd = unsafe { OwnedFd::from_raw_fd(conn_raw) };
+        if agent.is_admission_closed() || agent.is_shutting_down() {
+            continue;
+        }
         if peers.load(Ordering::Relaxed) >= 16 {
             continue;
         }
@@ -884,9 +1139,10 @@ pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
             peers.fetch_sub(1, Ordering::AcqRel);
         }
     }
+    agent.run_shutdown_cleanup_once();
     agent.work.notify_all();
     let _ = supervisor_handle.join();
-    wait_for_peers_drain(&peers, Duration::from_millis(50));
+    wait_for_peers_drain(&peers, Duration::from_millis(250));
     Ok(())
 }
 

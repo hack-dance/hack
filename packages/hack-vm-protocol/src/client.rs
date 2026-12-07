@@ -170,7 +170,9 @@ pub struct SocketReady {
 pub struct ContainerRunSpec {
     /// Bounded container execution identifier (`[a-zA-Z0-9_-]{1,64}`).
     pub id: String,
-    /// Ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    /// Topmost-first ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    /// `erofs_devices[0]` is mounted as the highest OverlayFS `lowerdir` layer (taking precedence
+    /// over subsequent entries), and the final entry is the base image layer.
     pub erofs_devices: Vec<String>,
     /// Container program and arguments (`argv[0]` required).
     pub argv: Vec<String>,
@@ -227,7 +229,9 @@ pub struct MemoryTrimResult {
 pub struct ContainerStartSpec {
     /// Bounded container identifier (`[a-zA-Z0-9_-]{1,64}`).
     pub id: String,
-    /// Ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    /// Topmost-first ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    /// `erofs_devices[0]` is mounted as the highest OverlayFS `lowerdir` layer (taking precedence
+    /// over subsequent entries), and the final entry is the base image layer.
     pub erofs_devices: Vec<String>,
     /// Container program and arguments (`argv[0]` required).
     pub argv: Vec<String>,
@@ -432,9 +436,7 @@ impl<'a> Session<'a> {
         else {
             return Err(Error::Invalid);
         };
-        if !(min..=max).contains(&version) || selected & !capabilities != 0 {
-            return Err(Error::Invalid);
-        }
+        validate_welcome(min, max, capabilities, version, selected, max_frame)?;
         Ok(Self {
             stream,
             timeout,
@@ -1023,5 +1025,129 @@ impl GuestClient for Session<'_> {
         }
         self.next = channel.checked_add(1);
         Ok(reply.message)
+    }
+}
+
+/// Validate a negotiated `Welcome` contract before constructing a [`Session`].
+///
+/// Enforces:
+/// - `version` falls within the client's offered `min..=max` range.
+/// - `selected` capability bits are a subset of the client's `offered` capabilities.
+/// - Protocol v1 (`version == 1`) carries zero capability bits (`selected == 0`).
+/// - `max_frame` lies within [`MIN_USABLE_FRAME`]..=[`MAX_FRAME`].
+fn validate_welcome(
+    min: u16,
+    max: u16,
+    offered: u64,
+    version: u16,
+    selected: u64,
+    max_frame: u32,
+) -> Result<(), Error> {
+    if !(min..=max).contains(&version) {
+        return Err(Error::Invalid);
+    }
+    if selected & !offered != 0 {
+        return Err(Error::Invalid);
+    }
+    if version == 1 && selected != 0 {
+        return Err(Error::Invalid);
+    }
+    if !(MIN_USABLE_FRAME as u32..=MAX_FRAME as u32).contains(&max_frame) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_welcome_enforces_frame_bounds_and_v1_capability_rules() {
+        // Valid v1 (zero capabilities) and v2 (offered capabilities) contracts succeed.
+        assert_eq!(
+            validate_welcome(1, VERSION, ALL_CAPABILITIES, 1, 0, MIN_USABLE_FRAME as u32),
+            Ok(())
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                2,
+                CAP_MEMORY | CAP_CONTAINER,
+                MAX_FRAME as u32,
+            ),
+            Ok(())
+        );
+
+        // Reject unusable or out-of-range max_frame values.
+        assert_eq!(
+            validate_welcome(1, VERSION, ALL_CAPABILITIES, 2, CAP_MEMORY, 0),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                2,
+                CAP_MEMORY,
+                (MIN_USABLE_FRAME as u32) - 1,
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                2,
+                CAP_MEMORY,
+                (MAX_FRAME as u32) + 1,
+            ),
+            Err(Error::Invalid)
+        );
+
+        // Reject any v2 capability bits when protocol_version == 1.
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                1,
+                CAP_MEMORY,
+                MAX_FRAME as u32
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                1,
+                CAP_BOOTSTRAP,
+                MAX_FRAME as u32
+            ),
+            Err(Error::Invalid)
+        );
+
+        // Reject unoffered capabilities and out-of-range protocol versions.
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                CAP_MEMORY,
+                2,
+                CAP_MEMORY | CAP_POWER,
+                MAX_FRAME as u32
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(2, VERSION, ALL_CAPABILITIES, 1, 0, MAX_FRAME as u32),
+            Err(Error::Invalid)
+        );
     }
 }

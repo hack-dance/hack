@@ -1575,11 +1575,9 @@ mod tests {
         let disk_bytes = fs::read(&out_gz).unwrap();
         let entries = verify_newc_cpio(&disk_bytes).expect("written initramfs must verify");
         assert!(entries.iter().any(|e| e.path == "init" && e.is_file));
-        assert!(
-            entries
-                .iter()
-                .any(|e| e.path == "etc/hack-owner" && (e.mode & 0o777) == 0o600)
-        );
+        assert!(entries.iter().any(|e| {
+            e.path == hack_vmm::initramfs::INITRAMFS_OWNER_TOKEN_ENTRY && (e.mode & 0o777) == 0o600
+        }));
 
         let out_raw = dir.join("agent.cpio");
         let (text_out, code) = run_command(Command::BuildInitramfs {

@@ -21,15 +21,15 @@ Hack-owned VMM crate for Hack v5.1 (`libkrun` FFI loader, typed VM configuration
 - Every string passed across the C ABI is validated NUL-free (`CString::new`) before calling into `libkrun`.
 - String pointer arrays (`argv`, `envp`, `port_map`, `rlimits`) hold owned `CString` buffers and a trailing `NULL` pointer for the entire FFI call.
 - `DlopenKrunApi` owns its `dlopen` handle in an RAII `DlHandle` guard (`dlclose` on drop) and validates all 13 required core `krun_*` symbols at load time. Optional elastic/control/snapshot symbols (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`) are resolved dynamically via `dlsym`, cleanly skipped when absent on older `libkrun` builds, and surfaced via `inspect_symbols(&self)`.
-- `VmmLauncher::configure` validates `VmConfig` before allocating a context, and wraps the allocated `ctx_id` in an RAII `CtxGuard` that frees `ctx_id` automatically if any subsequent configuration call fails.
+- `VmmLauncher::configure_context` validates `VmConfig` before allocating a context, and wraps the allocated `ctx_id` in an RAII `KrunContext` guard that frees `ctx_id` (and releases any duplicated console descriptors) automatically on drop if any subsequent configuration, console setup, or `krun_start_enter` call fails.
 
 ### 2. Bounded Live `libkrun` Control Socket
-- `UnixControlClient` (`ControlSocketClient`) enforces socket path validation (`<= 103` bytes on macOS), wall-clock deadlines on writes and reads, and strict response byte caps (`64 KiB` default, `4 MiB` ceiling) across both `JsonLines` and `HttpOverUnix` framing.
+- `UnixControlClient` (`ControlSocketClient`) enforces socket path validation (`<= 103` bytes on macOS), checked monotonic wall-clock deadlines covering non-blocking `connect` plus writes and reads, and strict response byte caps (`64 KiB` default, `4 MiB` ceiling) across both `JsonLines` and `HttpOverUnix` framing.
 - `VmmSupervisor` accepts an optional `ControlTransport` (via `with_control_transport` or per-call `*_with_control(..., Option<&dyn ControlTransport>, ...)`) and dispatches `resize_memory_mib` / `resize_vcpus` on `AdjustBalloon` / `ScaleVcpus` and `pause` / `resume` on `Frozen` / `Thawing` transitions alongside guest `CAP_MEMORY` / `CAP_POWER` RPCs.
 
 ### 3. Pure-Rust Deterministic `newc` CPIO Initramfs
 - Zero external tools (`cpio`, `gzip`, `find`) are invoked.
-- Packages a static Linux `hack-vm-agent` binary as `/init` (`0o100755`), essential root directories (`dev`, `proc`, `sys`, `run`, `mnt`, `storage`, `etc` with strict modes), optional `/etc/hack-owner` (`0o100600`), and `TRAILER!!!` with 4-byte record alignment and optional 512-byte CPIO block padding.
+- Packages a static Linux `hack-vm-agent` binary as `/init` (`0o100755`), essential root directories (`dev`, `proc`, `sys`, `run`, `mnt`, `storage`, `etc` with strict modes), optional `/storage/.hack-local-owner` (`0o100600`), and `TRAILER!!!` with 4-byte record alignment, archive-wide byte budgeting (`256 MiB` ceiling), and optional 512-byte CPIO block padding.
 - Deterministic inode numbering (`1..`), `mtime = 0`, and deterministic gzip headers (`mtime = 0`, Unix OS byte `3`) yield identical SHA-256 digests across builds; archives are self-verified via `verify_newc_cpio` and published atomically via sibling temp-file + `sync_all` + `rename`.
 
 ### 4. Elastic Small-Start Config & Zero Pre-Boot Tree Walk

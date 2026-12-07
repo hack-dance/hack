@@ -89,6 +89,8 @@ struct FakeSystemOps {
     sysctl_writes: Mutex<Vec<(String, String)>>,
     clock_history: Mutex<Vec<u64>>,
     shutdown_called: AtomicBool,
+    fail_sysctl: AtomicBool,
+    fail_clock_sync: AtomicBool,
 }
 
 impl FakeSystemOps {
@@ -120,9 +122,19 @@ impl FakeSystemOps {
             sysctl_writes: Mutex::new(Vec::new()),
             clock_history: Mutex::new(Vec::new()),
             shutdown_called: AtomicBool::new(false),
+            fail_sysctl: AtomicBool::new(false),
+            fail_clock_sync: AtomicBool::new(false),
         };
         ops.flush_meminfo();
         ops
+    }
+
+    fn set_fail_sysctl(&self, fail: bool) {
+        self.fail_sysctl.store(fail, Ordering::Release);
+    }
+
+    fn set_fail_clock_sync(&self, fail: bool) {
+        self.fail_clock_sync.store(fail, Ordering::Release);
     }
 
     fn flush_meminfo(&self) {
@@ -171,6 +183,11 @@ impl SystemOps for FakeSystemOps {
     }
 
     fn write_sysctl(&self, rel_path: &str, value: &str) -> io::Result<()> {
+        if self.fail_sysctl.load(Ordering::Acquire) {
+            return Err(io::Error::other(format!(
+                "injected sysctl failure for {rel_path}"
+            )));
+        }
         let target = self.proc_root.join(rel_path);
         fs::write(&target, value.as_bytes())?;
         self.sysctl_writes
@@ -205,6 +222,9 @@ impl SystemOps for FakeSystemOps {
     }
 
     fn set_realtime_clock(&self, host_unix_ns: u64) -> io::Result<u64> {
+        if self.fail_clock_sync.load(Ordering::Acquire) {
+            return Err(io::Error::other("injected guest clock sync failure"));
+        }
         self.clock_history.lock().unwrap().push(host_unix_ns);
         Ok(host_unix_ns)
     }
@@ -235,12 +255,27 @@ impl FakeBootstrapOps {
         let storage_dir = root.join("storage");
         fs::create_dir_all(&etc_dir).expect("create fake /etc");
         fs::create_dir_all(&storage_dir).expect("create fake /storage");
-        let owner_token_path = storage_dir.join(".hack-local-owner");
+        let owner_token_path =
+            root.join(hack_vm_agent::bootstrap::DEFAULT_OWNER_TOKEN_PATH.trim_start_matches('/'));
         fs::write(&owner_token_path, format!("{owner_token}\n")).expect("write owner token");
 
         Self {
             etc_dir,
             owner_token_path,
+            mounts: Mutex::new(Vec::new()),
+            mtus: Mutex::new(Vec::new()),
+            rosetta_paths: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Construct bootstrap ops directly against an unpacked guest filesystem
+    /// without pre-populating or rewriting the owner token file, using the
+    /// exact production path constant `DEFAULT_OWNER_TOKEN_PATH`.
+    fn from_existing_root(root: &Path) -> Self {
+        Self {
+            etc_dir: root.join("etc"),
+            owner_token_path: root
+                .join(hack_vm_agent::bootstrap::DEFAULT_OWNER_TOKEN_PATH.trim_start_matches('/')),
             mounts: Mutex::new(Vec::new()),
             mtus: Mutex::new(Vec::new()),
             rosetta_paths: Mutex::new(Vec::new()),
@@ -530,9 +565,18 @@ const TEST_INCARNATION_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 impl TestAgentHarness {
     fn start(owner_token: &str) -> Self {
         let temp = TempDir::new("hvmm-e2e");
+        let bootstrap = Arc::new(FakeBootstrapOps::new(temp.path(), owner_token));
+        Self::start_with_bootstrap(temp, bootstrap)
+    }
+
+    fn start_from_existing_root(temp: TempDir) -> Self {
+        let bootstrap = Arc::new(FakeBootstrapOps::from_existing_root(temp.path()));
+        Self::start_with_bootstrap(temp, bootstrap)
+    }
+
+    fn start_with_bootstrap(temp: TempDir, bootstrap: Arc<FakeBootstrapOps>) -> Self {
         let root = temp.path().to_path_buf();
         let system = Arc::new(FakeSystemOps::new(&root));
-        let bootstrap = Arc::new(FakeBootstrapOps::new(&root, owner_token));
         let daemons = Arc::new(FakeDaemonOps::new());
         let sockets = Arc::new(FakeSocketOps::new());
 
@@ -1232,4 +1276,441 @@ fn supervisor_dispatches_over_real_unix_control_socket_listener() {
             ControlCommand::Resume,
         ]
     );
+}
+
+#[test]
+fn power_control_failures_do_not_strand_state_and_recover_independently() {
+    use hack_vmm::control_client::{ControlCallRecord, MockControlClient};
+
+    let harness = TestAgentHarness::start("owner-token-power-recovery");
+    let mut session =
+        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
+
+    let vm_cfg = VmConfig::default();
+    let power_cfg = PowerControllerConfig {
+        idle_freeze_delay_ms: 5_000,
+        quiesce_timeout_ms: 2_000,
+    };
+    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, power_cfg);
+    let control = MockControlClient::new(2048, 2);
+
+    // 1. Pause failure must keep state in Quiescing (not Frozen) and retry cleanly.
+    assert_eq!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 1_000)
+            .unwrap(),
+        PowerState::Running
+    );
+    control.inject_error("pause", "transient control socket busy");
+    let pause_err = supervisor
+        .tick_power_with_control(&mut session, Some(&control), 0, 6_000)
+        .expect_err("pause failure must propagate");
+    assert!(matches!(
+        pause_err,
+        VmmError::ControlSocket {
+            operation: "pause",
+            ..
+        }
+    ));
+    assert_eq!(supervisor.power_state(), PowerState::Quiescing);
+    assert!(!supervisor.is_vcpus_frozen());
+    assert!(!control.is_paused());
+
+    // Clear pause error -> next idle tick retries pause and commits Frozen.
+    control.clear_error("pause");
+    assert_eq!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 6_100)
+            .unwrap(),
+        PowerState::Frozen
+    );
+    assert!(supervisor.is_vcpus_frozen());
+    assert!(control.is_paused());
+
+    // 2. Resume failure must stay Frozen and MUST NOT return host/stale timestamp.
+    let stale_ns = 1_765_000_010_000_000_000u64;
+    control.inject_error("resume", "hypervisor vcpu resume failed");
+    let resume_err = supervisor
+        .wake_on_activity_with_control(&mut session, Some(&control), stale_ns, 7_000)
+        .expect_err("resume failure must fail closed");
+    assert!(matches!(
+        resume_err,
+        VmmError::ControlSocket {
+            operation: "resume",
+            ..
+        }
+    ));
+    assert_eq!(supervisor.power_state(), PowerState::Frozen);
+    assert!(supervisor.is_vcpus_frozen());
+    assert_eq!(supervisor.last_synced_guest_unix_ns(), None);
+
+    // Clear resume error -> next wake succeeds and returns confirmed guest timestamp.
+    control.clear_error("resume");
+    let wake_ns_1 = 1_765_000_020_000_000_000u64;
+    assert_eq!(
+        supervisor
+            .wake_on_activity_with_control(&mut session, Some(&control), wake_ns_1, 7_100)
+            .expect("wake retry after resume recovery must succeed"),
+        wake_ns_1
+    );
+    assert_eq!(supervisor.power_state(), PowerState::Running);
+    assert!(!supervisor.is_vcpus_frozen());
+    assert_eq!(supervisor.last_synced_guest_unix_ns(), Some(wake_ns_1));
+
+    // 3. Clock-sync failure after resume succeeds leaves state in Thawing and
+    // fails closed; subsequent wake retries ONLY SyncClock (no duplicate Resume).
+    assert_eq!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 20_000)
+            .unwrap(),
+        PowerState::Running
+    );
+    assert_eq!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 25_000)
+            .unwrap(),
+        PowerState::Frozen
+    );
+
+    let resumes_before_clock_fail = control
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, ControlCallRecord::Resume))
+        .count();
+    harness.system.set_fail_clock_sync(true);
+    let failed_sync_ns = 1_765_000_030_000_000_000u64;
+    let sync_err = supervisor
+        .wake_on_activity_with_control(&mut session, Some(&control), failed_sync_ns, 26_000)
+        .expect_err("clock sync failure must fail closed and never return stale/host timestamp");
+    assert!(matches!(
+        sync_err,
+        VmmError::Protocol {
+            context: "synchronizing guest clock after thaw",
+            ..
+        }
+    ));
+    assert_eq!(
+        supervisor.power_state(),
+        PowerState::Thawing {
+            sync_clock_ns: failed_sync_ns,
+        }
+    );
+    assert!(!supervisor.is_vcpus_frozen());
+    assert!(!control.is_paused());
+    // Stale previous timestamp must NOT have been overwritten by the failed attempt.
+    assert_eq!(supervisor.last_synced_guest_unix_ns(), Some(wake_ns_1));
+
+    // Clear clock-sync failure -> retry runs ONLY SyncClock with fresh timestamp,
+    // without issuing another Resume call.
+    harness.system.set_fail_clock_sync(false);
+    let fresh_sync_ns = 1_765_000_040_000_000_000u64;
+    assert_eq!(
+        supervisor
+            .wake_on_activity_with_control(&mut session, Some(&control), fresh_sync_ns, 26_500)
+            .expect("clock-sync retry must complete wake"),
+        fresh_sync_ns
+    );
+    assert_eq!(supervisor.power_state(), PowerState::Running);
+    assert_eq!(supervisor.last_synced_guest_unix_ns(), Some(fresh_sync_ns));
+    let resumes_after_clock_retry = control
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, ControlCallRecord::Resume))
+        .count();
+    assert_eq!(
+        resumes_after_clock_retry,
+        resumes_before_clock_fail + 1,
+        "clock-sync retry must not send a duplicate Resume"
+    );
+
+    // 4. Activity arriving after a failed pause reconciles cleanly via Resume + SyncClock.
+    assert_eq!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 40_000)
+            .unwrap(),
+        PowerState::Running
+    );
+    control.inject_error("pause", "ambiguous pause transport timeout");
+    assert!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 45_000)
+            .is_err()
+    );
+    assert_eq!(supervisor.power_state(), PowerState::Quiescing);
+    control.clear_error("pause");
+    let reconcile_ns = 1_765_000_050_000_000_000u64;
+    assert_eq!(
+        supervisor
+            .wake_on_activity_with_control(&mut session, Some(&control), reconcile_ns, 45_500)
+            .expect("activity after ambiguous pause must reconcile to Running"),
+        reconcile_ns
+    );
+    assert_eq!(supervisor.power_state(), PowerState::Running);
+}
+
+#[test]
+fn memory_and_vcpu_partial_failures_preserve_applied_state_and_retry() {
+    use hack_vmm::control_client::MockControlClient;
+
+    let harness = TestAgentHarness::start("owner-token-mem-partial");
+    let mut session =
+        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
+
+    let vm_cfg = VmConfig::builder()
+        .initial_vcpus(2)
+        .max_vcpus(4)
+        .initial_memory_mib(2048)
+        .max_memory_mib(6144)
+        .build()
+        .unwrap();
+    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, PowerControllerConfig::default());
+    let control = MockControlClient::new(2048, 2);
+
+    // Force guest low-available-memory pressure while active.
+    {
+        let mut mem = harness.system.mem.lock().unwrap();
+        mem.available_kib = 128 * 1024;
+    }
+    harness.system.flush_meminfo();
+
+    // 1. Memory resize failure must leave applied memory & vCPUs unchanged.
+    control.inject_error("resize_memory_mib", "balloon busy");
+    let err = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            1,
+            1_000,
+        )
+        .expect_err("memory resize failure must surface");
+    assert!(matches!(
+        err,
+        VmmError::ControlSocket {
+            operation: "resize_memory_mib",
+            ..
+        }
+    ));
+    assert_eq!(supervisor.memory_controller().active_memory_mib(), 2048);
+    assert_eq!(supervisor.memory_controller().online_vcpus(), 2);
+
+    // 2. Partial success: memory resize succeeds (2560 MiB), vCPU scale fails.
+    control.clear_error("resize_memory_mib");
+    control.inject_error("resize_vcpus", "vcpu hotplug temporarily unavailable");
+    let err = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            1,
+            1_500,
+        )
+        .expect_err("vcpu scale failure must surface");
+    assert!(matches!(
+        err,
+        VmmError::ControlSocket {
+            operation: "resize_vcpus",
+            ..
+        }
+    ));
+    // Memory resize WAS committed, while vCPU count remains at applied 2.
+    assert_eq!(supervisor.memory_controller().active_memory_mib(), 2560);
+    assert_eq!(supervisor.memory_controller().online_vcpus(), 2);
+    assert_eq!(control.current_memory_mib(), 2560);
+    assert_eq!(control.current_vcpus(), 2);
+
+    // 3. Clear vCPU error -> next tick commits vCPU scale-up to 4 cleanly.
+    control.clear_error("resize_vcpus");
+    let recovered_up = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            1,
+            2_000,
+        )
+        .expect("retry after vcpu failure must succeed");
+    assert_eq!(recovered_up.online_vcpus, 4);
+    assert_eq!(control.current_vcpus(), 4);
+
+    // 4. Reclaim failure after quiet grace must not commit reclaim cooldown or shrink balloon.
+    {
+        let mut mem = harness.system.mem.lock().unwrap();
+        mem.available_kib = 1_536 * 1024;
+        mem.cached_kib = 512 * 1024;
+    }
+    harness.system.flush_meminfo();
+    supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            0,
+            10_000,
+        )
+        .expect("start quiet grace");
+
+    let active_before_reclaim = supervisor.memory_controller().active_memory_mib();
+    harness.system.set_fail_sysctl(true);
+    let reclaim_err = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            0,
+            26_000,
+        )
+        .expect_err("reclaim sysctl failure must surface");
+    assert!(matches!(
+        reclaim_err,
+        VmmError::Protocol {
+            context: "executing guest memory reclaim",
+            ..
+        }
+    ));
+    assert_eq!(
+        supervisor.memory_controller().active_memory_mib(),
+        active_before_reclaim
+    );
+    assert_eq!(supervisor.memory_controller().last_reclaim_ms(), None);
+
+    // Clear sysctl error -> immediate next tick (no cooldown penalty!) succeeds.
+    harness.system.set_fail_sysctl(false);
+    let recovered_reclaim = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            0,
+            26_100,
+        )
+        .expect("reclaim retry must succeed immediately");
+    assert!(recovered_reclaim.reclaim_executed.is_some());
+    assert!(recovered_reclaim.active_memory_mib < active_before_reclaim);
+    assert_eq!(recovered_reclaim.online_vcpus, 2);
+    assert_eq!(
+        supervisor.memory_controller().last_reclaim_ms(),
+        Some(26_100)
+    );
+}
+
+fn unpack_newc_cpio(bytes: &[u8], dest_root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut offset = 0usize;
+    while offset + 110 <= bytes.len() {
+        let header = &bytes[offset..offset + 110];
+        assert_eq!(&header[0..6], b"070701", "expected newc magic");
+        let mode = u32::from_str_radix(std::str::from_utf8(&header[14..22]).unwrap(), 16).unwrap();
+        let filesize =
+            usize::from_str_radix(std::str::from_utf8(&header[54..62]).unwrap(), 16).unwrap();
+        let namesize =
+            usize::from_str_radix(std::str::from_utf8(&header[94..102]).unwrap(), 16).unwrap();
+
+        let name_start = offset + 110;
+        let name = std::str::from_utf8(&bytes[name_start..name_start + namesize - 1]).unwrap();
+        let name_pad = (4 - ((110 + namesize) % 4)) % 4;
+        let data_start = name_start + namesize + name_pad;
+        let data_end = data_start + filesize;
+        let data_pad = (4 - (filesize % 4)) % 4;
+
+        if name == "TRAILER!!!" {
+            break;
+        }
+
+        let target = dest_root.join(name);
+        if (mode & 0o170_000) == 0o040_000 {
+            fs::create_dir_all(&target).expect("create unpacked dir");
+            // Keep test directories owner-writable so host-side fake /proc and TempDir cleanup work.
+            fs::set_permissions(&target, fs::Permissions::from_mode((mode & 0o7777) | 0o700))
+                .expect("set unpacked dir mode");
+        } else if (mode & 0o170_000) == 0o100_000 {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).expect("create parent dir");
+            }
+            fs::write(&target, &bytes[data_start..data_end]).expect("write unpacked file");
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o7777))
+                .expect("set unpacked file mode");
+        }
+        offset = data_end + data_pad;
+    }
+}
+
+#[test]
+fn initramfs_embedded_owner_token_verifies_via_agent_production_path() {
+    use hack_vmm::initramfs::{
+        AgentInitramfsSpec, GUEST_OWNER_TOKEN_PATH, INITRAMFS_OWNER_TOKEN_ENTRY,
+        build_agent_initramfs,
+    };
+
+    // Shared path contract between hack-vmm and hack-vm-agent.
+    assert_eq!(
+        GUEST_OWNER_TOKEN_PATH,
+        hack_vm_agent::bootstrap::DEFAULT_OWNER_TOKEN_PATH
+    );
+    assert_eq!(
+        INITRAMFS_OWNER_TOKEN_ENTRY,
+        hack_vm_agent::bootstrap::DEFAULT_OWNER_TOKEN_PATH.trim_start_matches('/')
+    );
+
+    let build_dir = TempDir::new("hvmm-b25-build");
+    let fake_agent = build_dir.path().join("hack-vm-agent");
+    fs::write(&fake_agent, b"\x7fELF-static-agent-initramfs-b25").unwrap();
+
+    let cpio_path = build_dir.path().join("agent.cpio");
+    let expected_token = "initramfs-owner-secret-b25";
+    let report = build_agent_initramfs(
+        &AgentInitramfsSpec::new(&fake_agent)
+            .with_owner_token(expected_token)
+            .with_gzip(false),
+        &cpio_path,
+    )
+    .expect("build initramfs with owner token");
+    assert!(report.has_owner_token);
+
+    // Unpack the real generated CPIO archive into a fresh guest rootfs.
+    let guest_root = TempDir::new("hvmm-b25-root");
+    let cpio_bytes = fs::read(&cpio_path).expect("read built initramfs");
+    unpack_newc_cpio(&cpio_bytes, guest_root.path());
+
+    let unpacked_owner = guest_root
+        .path()
+        .join(hack_vm_agent::bootstrap::DEFAULT_OWNER_TOKEN_PATH.trim_start_matches('/'));
+    assert!(
+        unpacked_owner.is_file(),
+        "unpacked initramfs must contain owner token at production path {}",
+        hack_vm_agent::bootstrap::DEFAULT_OWNER_TOKEN_PATH
+    );
+    assert_eq!(fs::metadata(&unpacked_owner).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(&unpacked_owner).unwrap(),
+        format!("{expected_token}\n")
+    );
+
+    // Drive a real hack-vm-agent against the unpacked initramfs filesystem.
+    let harness = TestAgentHarness::start_from_existing_root(guest_root);
+    let mut session =
+        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
+
+    // 1. Wrong owner token fails closed.
+    let mut supervisor = VmmSupervisor::default();
+    let bad_plan = BootstrapPlan::new().with_owner_token("wrong-owner-token");
+    let err = supervisor
+        .boot_and_bootstrap(&mut session, &bad_plan)
+        .expect_err("wrong owner token must fail against unpacked initramfs");
+    assert!(matches!(
+        err,
+        VmmError::Protocol {
+            context: "verifying guest owner token",
+            ..
+        }
+    ));
+
+    // 2. Matching embedded owner token verifies cleanly over VerifyOwner RPC.
+    let good_plan = BootstrapPlan::new().with_owner_token(expected_token);
+    let boot_report = supervisor
+        .boot_and_bootstrap(&mut session, &good_plan)
+        .expect("embedded initramfs owner token must verify via agent production path");
+    assert!(boot_report.owner_detail.is_some());
+    assert!(supervisor.is_bootstrapped());
 }

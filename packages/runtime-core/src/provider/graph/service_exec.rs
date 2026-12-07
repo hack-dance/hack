@@ -228,7 +228,7 @@ pub fn service_exec(
     candidate: &Candidate,
     options: ServiceExecOptions<'_>,
 ) -> Result<ServiceExecResult, CandidateError> {
-    service_exec_inner(candidate, options, None)
+    service_exec_inner(candidate, options, None, None)
 }
 /// Explicit fresh per-command environment; never changes the startup allocation.
 pub fn service_exec_with_environment(
@@ -236,11 +236,68 @@ pub fn service_exec_with_environment(
     options: ServiceExecOptions<'_>,
     managed: &super::super::managed_environment::Managed,
 ) -> Result<ServiceExecResult, CandidateError> {
-    service_exec_inner(candidate, options, Some(managed))
+    service_exec_inner(candidate, options, None, Some(managed))
 }
+
+/// Caller-pinned service exec options (plan, container, generation already observed):
+/// verifies all pins under the single exec provider lease without an extra selection round trip.
+pub struct PinnedServiceExecOptions<'a> {
+    pub run: &'a str,
+    pub service: &'a str,
+    pub expected_plan: &'a str,
+    pub expected_container: &'a str,
+    pub expected_generation: &'a str,
+    pub argv: &'a [String],
+    pub workdir: Option<&'a str>,
+    pub timeout: Duration,
+}
+
+pub fn service_exec_pinned(
+    candidate: &Candidate,
+    options: PinnedServiceExecOptions<'_>,
+) -> Result<ServiceExecResult, CandidateError> {
+    service_exec_pinned_inner(candidate, options, None)
+}
+
+pub fn service_exec_pinned_with_environment(
+    candidate: &Candidate,
+    options: PinnedServiceExecOptions<'_>,
+    managed: &super::super::managed_environment::Managed,
+) -> Result<ServiceExecResult, CandidateError> {
+    service_exec_pinned_inner(candidate, options, Some(managed))
+}
+
+fn service_exec_pinned_inner(
+    candidate: &Candidate,
+    options: PinnedServiceExecOptions<'_>,
+    managed: Option<&super::super::managed_environment::Managed>,
+) -> Result<ServiceExecResult, CandidateError> {
+    if !hex(options.expected_plan, 64) {
+        return Err(refused());
+    }
+    let exec_options = ServiceExecOptions {
+        run: options.run,
+        service: options.service,
+        expected_container: options.expected_container,
+        // Bound to the live engine's authenticated guest boot inside service_exec_inner.
+        expected_boot: "pinned",
+        expected_generation: options.expected_generation,
+        argv: options.argv,
+        workdir: options.workdir,
+        timeout: options.timeout,
+    };
+    service_exec_inner(
+        candidate,
+        exec_options,
+        Some(options.expected_plan),
+        managed,
+    )
+}
+
 fn service_exec_inner(
     candidate: &Candidate,
     options: ServiceExecOptions<'_>,
+    expected_plan: Option<&str>,
     managed: Option<&super::super::managed_environment::Managed>,
 ) -> Result<ServiceExecResult, CandidateError> {
     validate(&options)?;
@@ -273,6 +330,16 @@ fn service_exec_inner(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => return Err(refused()),
     };
+    let mut options = options;
+    if let Some(plan) = expected_plan {
+        if receipt.plan_id != plan {
+            return Err(error(
+                "graph_service_exec",
+                "Fresh exec selection changed; no command was started.",
+            ));
+        }
+        options.expected_boot = engine.guest().boot_id();
+    }
     let resource = binding(&receipt, engine.guest().boot_id(), pending, &options)?;
     let container = inspect_resource(&engine, &receipt, resource)?.ok_or_else(refused)?;
     if container["State"]["Running"] != true

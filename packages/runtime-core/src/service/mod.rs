@@ -92,6 +92,7 @@ const OPS: &[&str] = &[
     "service.status",
     "service.retire",
     "runtime.status",
+    "runtime.probe",
     "runtime.up_warm",
     "runtime.admit_images",
     "image.ensure_warm",
@@ -105,6 +106,9 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.run_selection",
+    "graph.refresh_dependencies",
+    "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -120,6 +124,7 @@ const OPS: &[&str] = &[
     "service.status",
     "service.retire",
     "runtime.status",
+    "runtime.probe",
     "runtime.up_warm",
     "runtime.admit_images",
     "image.ensure_warm",
@@ -133,6 +138,9 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.run_selection",
+    "graph.refresh_dependencies",
+    "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -1349,7 +1357,7 @@ fn session(shared: &Shared, mut stream: UnixStream) {
         // `service.request`, parented on the trace and span ids the client sends.
         // Emits nothing until the HACK-2458 record types land; no local type.
         let result = answer(shared, &mut greeted, &request);
-        let written = reply(&mut stream, &id, result);
+        let written = reply_with_limit(&mut stream, &id, result, response_frame_limit(&request.op));
         drop(busy);
         if written.is_err() {
             return;
@@ -1414,6 +1422,7 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
             let candidate = require_candidate(shared)?;
             encode_result(crate::provider::status(candidate))
         }
+        "runtime.probe" => runtime_probe_rpc(shared, &request.args),
         "runtime.up_warm" => runtime_up_warm_rpc(shared, &request.args),
         "runtime.admit_images" => admit_images_rpc(&request.args),
         "image.ensure_warm" => image_ensure_warm_rpc(shared, &request.args),
@@ -1483,6 +1492,9 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
         }
         "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
         "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
+        "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
+        "graph.refresh_dependencies" => graph_refresh_dependencies_rpc(shared, &request.args),
+        "graph.exec" => graph_exec_rpc(shared, &request.args),
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
         "graph.sleep" => {
             let run_id = parse_run_id(&request.args)?;
@@ -2419,6 +2431,199 @@ fn graph_source_compatibility_rpc(shared: &Shared, args: &Value) -> Result<Value
     })
 }
 
+pub(super) fn response_frame_limit(op: &str) -> usize {
+    let name = op.split_once('@').map_or(op, |(name, _)| name);
+    if name == "graph.exec" {
+        frame::EXEC_RESPONSE_FRAME_LIMIT
+    } else {
+        CONTROL_FRAME_LIMIT
+    }
+}
+
+fn is_valid_service_name(service: &str) -> bool {
+    !service.is_empty()
+        && service.len() <= 128
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeProbeArgs {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+fn runtime_probe_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed = if args.is_null() {
+        RuntimeProbeArgs { profile: None }
+    } else {
+        serde_json::from_value::<RuntimeProbeArgs>(args.clone()).map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "runtime.probe accepts only an optional profile argument.",
+            )
+        })?
+    };
+    let candidate = require_candidate(shared)?;
+    match parsed.profile.as_deref() {
+        None => encode_result(crate::provider::probe(candidate)),
+        Some("research") => encode_result(
+            crate::provider::probe_with_profile(candidate, crate::provider::Profile::Research)
+                .map(crate::provider::admission::Report::from),
+        ),
+        Some("development") => encode_result(
+            crate::provider::probe_with_profile(candidate, crate::provider::Profile::Development)
+                .map(crate::provider::admission::Report::from),
+        ),
+        Some(_) => Err((
+            "E_BAD_REQUEST",
+            "runtime.probe profile must be research or development.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphServiceArgs {
+    run_id: String,
+    service: String,
+}
+
+fn graph_run_selection_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphServiceArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.run_selection requires run_id and service.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_valid_service_name(&parsed.service) {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.run_selection requires a valid service name.",
+        ));
+    }
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_result(crate::provider::graph::foreground::jobs::selection(
+            candidate,
+            run_id,
+            &parsed.service,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, &parsed.service);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+fn graph_refresh_dependencies_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.refresh_dependencies requires run_id with optional report_lease_wait flag.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_lease_read(parsed.report_lease_wait, || {
+            crate::provider::graph::foreground::refresh_dependencies_request(candidate, run_id)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, parsed.report_lease_wait);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphExecArgs {
+    run_id: String,
+    service: String,
+    expect_plan: String,
+    expect_container: String,
+    expect_generation: String,
+    argv: Vec<String>,
+    #[serde(default)]
+    workdir: Option<String>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_exec_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphExecArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_valid_service_name(&parsed.service) {
+        return Err(("E_BAD_REQUEST", "graph.exec requires a valid service name."));
+    }
+    if !is_sha256_hex(&parsed.expect_plan)
+        || !is_sha256_hex(&parsed.expect_container)
+        || !is_sha256_hex(&parsed.expect_generation)
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec requires 64-character hexadecimal expect_plan, expect_container, and expect_generation.",
+        ));
+    }
+    if parsed.argv.is_empty()
+        || parsed.argv.len() > 256
+        || parsed.argv[0].is_empty()
+        || parsed.argv.iter().any(|value| value.contains('\0'))
+        || parsed.argv.iter().map(String::len).sum::<usize>() > 65536
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec argv is empty or out of bounds.",
+        ));
+    }
+    let seconds = parsed.timeout_seconds.unwrap_or(30);
+    if !(1..=120).contains(&seconds) {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec timeout_seconds must be between 1 and 120.",
+        ));
+    }
+    if parsed.workdir.as_deref().is_some_and(|path| {
+        !path.starts_with('/') || path.len() > RPC_PATH_LIMIT || path.contains('\0')
+    }) {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec workdir must be an absolute path within bounds.",
+        ));
+    }
+    let candidate = require_candidate(shared)?;
+    encode_lease_read(parsed.report_lease_wait, || {
+        crate::provider::graph::service_exec_pinned(
+            candidate,
+            crate::provider::graph::PinnedServiceExecOptions {
+                run: run_id,
+                service: &parsed.service,
+                expected_plan: &parsed.expect_plan,
+                expected_container: &parsed.expect_container,
+                expected_generation: &parsed.expect_generation,
+                argv: &parsed.argv,
+                workdir: parsed.workdir.as_deref(),
+                timeout: Duration::from_secs(seconds),
+            },
+        )
+    })
+}
+
 fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Result<Value, Refusal> {
     match result {
         Ok(value) => serde_json::to_value(value)
@@ -2433,13 +2638,22 @@ fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Resu
 /// TIMINGS HOOK (hack.timings/1, HACK-2458): finished span lines for the request
 /// go back with its reply once the record types land; never on stdout or stderr.
 fn reply(stream: &mut UnixStream, id: &Value, result: Result<Value, Refusal>) -> Result<(), ()> {
+    reply_with_limit(stream, id, result, CONTROL_FRAME_LIMIT)
+}
+
+fn reply_with_limit(
+    stream: &mut UnixStream,
+    id: &Value,
+    result: Result<Value, Refusal>,
+    limit: usize,
+) -> Result<(), ()> {
     let bytes = match result {
         Ok(result) => {
             serde_json::to_vec(&json!({"id": id, "ok": true, "result": result})).map_err(|_| ())?
         }
         Err(refused) => refusal(id, refused),
     };
-    frame::write(stream, &bytes, CONTROL_FRAME_LIMIT).map_err(|_| ())
+    frame::write(stream, &bytes, limit).map_err(|_| ())
 }
 
 /// A refusal reply. Nothing in this slice has effects, so none is ever admitted.

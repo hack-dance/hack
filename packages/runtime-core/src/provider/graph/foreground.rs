@@ -824,26 +824,37 @@ fn serve_input<'a>(
                 }
                 let observer = crate::provider::engine::Observer::connect(candidate)?;
                 let root = super::directory(candidate, &receipt.run)?;
-                let (snapshot, checked) = super::status::stable(&root, || {
-                    let snapshot = super::inspect_using(candidate, &observer, &receipt.run)?;
-                    let checked = runtime.check_readonly(&observer, &snapshot.receipt, &root);
-                    Ok((snapshot, checked))
+                let (loaded_receipt, checked) = super::status::stable(&root, || {
+                    let (loaded, loaded_root) = super::load_at(
+                        super::inspection_root(candidate, &receipt.run)?,
+                        &receipt.run,
+                        observer.incarnation(),
+                    )?;
+                    if loaded_root.starts_with(candidate.state_root.join("run/graph-archive"))
+                        && loaded.phase != "removed"
+                    {
+                        return Err(super::error(
+                            "graph_confirmation_location",
+                            "An archived graph attempt is inspected only once it is removed.",
+                        ));
+                    }
+                    let checked = runtime.check_readonly(&observer, &loaded, &loaded_root);
+                    Ok((loaded, checked))
                 })?;
-                let images = snapshot
-                    .receipt
+                let images = loaded_receipt
                     .resources
                     .values()
                     .filter_map(|resource| {
                         resource.image.as_ref().map(|image| (&resource.key, image))
                     })
                     .collect::<BTreeMap<_, _>>();
-                let runtime_error = if snapshot.receipt.extending.is_empty() {
+                let runtime_error = if loaded_receipt.extending.is_empty() {
                     checked.err().map(|error| error.code)
                 } else {
                     Some("graph_extend_incomplete")
                 };
                 Ok::<_, CandidateError>(
-                    json!({"ok":true,"run":snapshot.receipt.run,"phase":snapshot.receipt.phase,"plan":snapshot.receipt.plan_id,"generation":redelivery::generation(&snapshot.receipt)?,"foreground_alive":true,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"publisher_ports":publishers.port_status(),"service_images":images}),
+                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"publisher_ports":publishers.port_status(),"service_images":images}),
                 )
             })();
             let value = match status {

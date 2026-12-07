@@ -1000,8 +1000,8 @@ export async function invokeNativeRuntime(opts: {
     Object.keys(admissionReuseEnv).length > 0;
   const serviceEligible =
     bound === undefined &&
-    !opts.serviceExecResponse &&
-    opts.processGroup !== "own" &&
+    (!opts.serviceExecResponse ||
+      (opts.args[0] === "graph" && opts.args[1] === "exec")) &&
     stepStoreRuntimeArgs().length === 0 &&
     process.env.HACK_NATIVE_SERVICE_DISABLE !== "1" &&
     process.env.HACK_NATIVE_RUNTIME_SERVICE !== "0";
@@ -1953,6 +1953,7 @@ function validNativeAuthoredExecDrainSelection(
 }
 
 const NATIVE_SERVICE_CONTROL_FRAME_LIMIT = 128 * 1024;
+const NATIVE_SERVICE_EXEC_RESPONSE_FRAME_LIMIT = 4 * 1024 * 1024;
 const NATIVE_SERVICE_SOCKET_PATH_LIMIT = 103;
 const NATIVE_SERVICE_HANDSHAKE_TIMEOUT_MS = 2000;
 const NATIVE_SERVICE_ADMIT_BATCH_LIMIT = 64;
@@ -1965,6 +1966,7 @@ const NATIVE_SERVICE_POOL_IDLE_MS = 2000;
 
 type NativeServiceOp =
   | "runtime.status"
+  | "runtime.probe"
   | "runtime.up_warm"
   | "runtime.admit_images"
   | "image.ensure_warm"
@@ -1978,6 +1980,9 @@ type NativeServiceOp =
   | "graph.foreground_owner"
   | "graph.retained_preflight"
   | "graph.restore_selection"
+  | "graph.run_selection"
+  | "graph.refresh_dependencies"
+  | "graph.exec"
   | "graph.source_compatibility"
   | "graph.sleep"
   | "graph.wake"
@@ -2412,6 +2417,165 @@ function selectGraphWakeServiceRequest(
   };
 }
 
+function selectGraphRunSelectionServiceRequest(
+  args: readonly string[]
+): NativeServiceRpcRequest | undefined {
+  const runId = args[3];
+  const service = args[5];
+  if (
+    args.length !== 7 ||
+    args[2] !== "--run-id" ||
+    !NATIVE_RUN.test(runId ?? "") ||
+    args[4] !== "--service" ||
+    !NATIVE_SERVICE.test(service ?? "") ||
+    args[6] !== "--json"
+  ) {
+    return undefined;
+  }
+  return {
+    op: "graph.run_selection",
+    args: { run_id: runId, service },
+    unwrapSingle: false,
+  };
+}
+
+function parseGraphExecFlags(args: readonly string[]):
+  | {
+      readonly values: ReadonlyMap<string, string>;
+      readonly argv: readonly string[];
+    }
+  | undefined {
+  const values = new Map<string, string>();
+  let json = false;
+  let index = 2;
+  let argv: readonly string[] | undefined;
+  while (index < args.length) {
+    const key = args[index];
+    index += 1;
+    if (key === "--") {
+      argv = args.slice(index);
+      break;
+    }
+    if (key === "--json") {
+      if (json) {
+        return undefined;
+      }
+      json = true;
+      continue;
+    }
+    if (
+      key !== "--run-id" &&
+      key !== "--service" &&
+      key !== "--timeout-seconds" &&
+      key !== "--workdir" &&
+      key !== "--expect-plan" &&
+      key !== "--expect-container" &&
+      key !== "--expect-generation"
+    ) {
+      return undefined;
+    }
+    const value = args[index];
+    index += 1;
+    if (value === undefined || values.has(key)) {
+      return undefined;
+    }
+    values.set(key, value);
+  }
+  if (!json || argv === undefined) {
+    return undefined;
+  }
+  return { values, argv };
+}
+
+function validGraphExecArgv(argv: readonly string[]): boolean {
+  if (argv.length === 0 || argv.length > 256 || argv[0]?.length === 0) {
+    return false;
+  }
+  let totalBytes = 0;
+  for (const item of argv) {
+    if (item.includes("\0")) {
+      return false;
+    }
+    totalBytes += Buffer.byteLength(item);
+    if (totalBytes > 65_536) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseGraphExecTimeout(
+  timeoutRaw: string | undefined
+): { readonly ok: true; readonly seconds?: number } | { readonly ok: false } {
+  if (timeoutRaw === undefined) {
+    return { ok: true };
+  }
+  if (!DIGITS_ONLY_RE.test(timeoutRaw)) {
+    return { ok: false };
+  }
+  const seconds = Number.parseInt(timeoutRaw, 10);
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 120) {
+    return { ok: false };
+  }
+  return { ok: true, seconds };
+}
+
+function selectGraphExecServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  const parsed = parseGraphExecFlags(args);
+  if (!(parsed && validGraphExecArgv(parsed.argv))) {
+    return undefined;
+  }
+  const runId = parsed.values.get("--run-id");
+  const service = parsed.values.get("--service");
+  const expectPlan = parsed.values.get("--expect-plan");
+  const expectContainer = parsed.values.get("--expect-container");
+  const expectGeneration = parsed.values.get("--expect-generation");
+  if (
+    !(
+      NATIVE_RUN.test(runId ?? "") &&
+      NATIVE_SERVICE.test(service ?? "") &&
+      NATIVE_HASH.test(expectPlan ?? "") &&
+      NATIVE_HASH.test(expectContainer ?? "") &&
+      NATIVE_HASH.test(expectGeneration ?? "")
+    )
+  ) {
+    return undefined;
+  }
+  const timeout = parseGraphExecTimeout(parsed.values.get("--timeout-seconds"));
+  if (!timeout.ok) {
+    return undefined;
+  }
+  const workdir = parsed.values.get("--workdir");
+  if (
+    workdir !== undefined &&
+    (!workdir.startsWith("/") ||
+      workdir.includes("\0") ||
+      Buffer.byteLength(workdir) > 4096)
+  ) {
+    return undefined;
+  }
+  return {
+    op: "graph.exec",
+    args: {
+      run_id: runId,
+      service,
+      expect_plan: expectPlan,
+      expect_container: expectContainer,
+      expect_generation: expectGeneration,
+      argv: parsed.argv,
+      ...(workdir !== undefined ? { workdir } : {}),
+      ...(timeout.seconds !== undefined
+        ? { timeout_seconds: timeout.seconds }
+        : {}),
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
 function selectGraphServiceRequest(
   args: readonly string[],
   reportLeaseWait: boolean
@@ -2431,6 +2595,14 @@ function selectGraphServiceRequest(
   if (args[1] === "wake") {
     return selectGraphWakeServiceRequest(args, reportLeaseWait);
   }
+  if (args[1] === "exec") {
+    return selectGraphExecServiceRequest(args, reportLeaseWait);
+  }
+  if (args[1] === "run-selection") {
+    return reportLeaseWait
+      ? undefined
+      : selectGraphRunSelectionServiceRequest(args);
+  }
   const runId = args[3];
   if (
     args.length !== 5 ||
@@ -2443,6 +2615,7 @@ function selectGraphServiceRequest(
   const leaseOps: Readonly<Record<string, NativeServiceOp>> = {
     "retained-preflight": "graph.retained_preflight",
     "restore-selection": "graph.restore_selection",
+    "refresh-dependencies": "graph.refresh_dependencies",
   };
   const leaseOp = args[1] !== undefined ? leaseOps[args[1]] : undefined;
   if (leaseOp) {
@@ -2990,6 +3163,9 @@ function selectRuntimeServiceRequest(opts: {
     if (args[1] === "status") {
       return { op: "runtime.status", args: {}, unwrapSingle: false };
     }
+    if (args[1] === "probe") {
+      return { op: "runtime.probe", args: {}, unwrapSingle: false };
+    }
     if (args[1] === "managed-hostname-authority") {
       return {
         op: "runtime.managed_hostname_authority",
@@ -2997,6 +3173,19 @@ function selectRuntimeServiceRequest(opts: {
         unwrapSingle: false,
       };
     }
+  }
+  if (
+    args.length === 5 &&
+    args[1] === "probe" &&
+    args[2] === "--profile" &&
+    (args[3] === "research" || args[3] === "development") &&
+    args[4] === "--json"
+  ) {
+    return {
+      op: "runtime.probe",
+      args: { profile: args[3] },
+      unwrapSingle: false,
+    };
   }
   if (args[1] === "setup") {
     return selectSetupInspectServiceRequest(args);
@@ -3613,6 +3802,8 @@ function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
   return (
     op === "runtime.up_warm" ||
     op === "image.ensure_warm" ||
+    op === "graph.refresh_dependencies" ||
+    op === "graph.exec" ||
     isGraphMutationServiceOp(op)
   );
 }
@@ -3679,6 +3870,7 @@ function createFramedSocketReader(socket: Socket) {
   let closed = false;
   let failed = false;
   let waiter: (() => void) | undefined;
+  let activeMaxFrameBytes = NATIVE_SERVICE_CONTROL_FRAME_LIMIT;
 
   const notify = () => {
     const wake = waiter;
@@ -3691,10 +3883,7 @@ function createFramedSocketReader(socket: Socket) {
       typeof chunk === "string"
         ? new TextEncoder().encode(chunk)
         : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    if (
-      buffered.byteLength + bytes.byteLength >
-      NATIVE_SERVICE_CONTROL_FRAME_LIMIT + 4
-    ) {
+    if (buffered.byteLength + bytes.byteLength > activeMaxFrameBytes + 4) {
       failed = true;
       socket.destroy();
       notify();
@@ -3727,7 +3916,7 @@ function createFramedSocketReader(socket: Socket) {
       buffered.byteOffset,
       buffered.byteLength
     ).getUint32(0, false);
-    if (length === 0 || length > NATIVE_SERVICE_CONTROL_FRAME_LIMIT) {
+    if (length === 0 || length > activeMaxFrameBytes) {
       return { status: "error" };
     }
     if (buffered.byteLength < 4 + length) {
@@ -3753,7 +3942,10 @@ function createFramedSocketReader(socket: Socket) {
       readonly timeoutMs: number;
       readonly signal?: AbortSignal;
       readonly fallbackOnTimeout: boolean;
+      readonly maxFrameBytes?: number;
     }): Promise<FrameReadOutcome> {
+      activeMaxFrameBytes =
+        opts.maxFrameBytes ?? NATIVE_SERVICE_CONTROL_FRAME_LIMIT;
       return new Promise((resolve) => {
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3764,6 +3956,7 @@ function createFramedSocketReader(socket: Socket) {
           }
           settled = true;
           waiter = undefined;
+          activeMaxFrameBytes = NATIVE_SERVICE_CONTROL_FRAME_LIMIT;
           clearTimeout(timer);
           opts.signal?.removeEventListener("abort", onAbort);
           resolve(outcome);
@@ -4052,6 +4245,10 @@ async function sendSessionRequest(opts: {
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
     fallbackOnTimeout: false,
+    maxFrameBytes:
+      request.op === "graph.exec"
+        ? NATIVE_SERVICE_EXEC_RESPONSE_FRAME_LIMIT
+        : undefined,
   });
   if (reply.kind === "canceled") {
     throw new NativeRuntimeRequestError({
@@ -4188,6 +4385,19 @@ async function tryInvokeNativeService(opts: {
   return { handled: false };
 }
 
+function isValidServiceExecReplyValue(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Number.isInteger(value.exit_code) &&
+    typeof value.exit_code === "number" &&
+    value.exit_code >= 0 &&
+    value.exit_code <= 255 &&
+    typeof value.stdout_base64 === "string" &&
+    typeof value.stderr_base64 === "string" &&
+    typeof value.truncated === "boolean"
+  );
+}
+
 function interpretServiceReply(
   reply: unknown,
   expectedId: string,
@@ -4223,6 +4433,12 @@ function interpretServiceReply(
       : { kind: "protocol_fallback", keepSession: false };
   }
   if (reply.result.ok) {
+    if (
+      request.op === "graph.exec" &&
+      !isValidServiceExecReplyValue(reply.result.value)
+    ) {
+      return { kind: "uncertain_disconnect", keepSession: false };
+    }
     if (request.unwrapSingle) {
       if (
         !Array.isArray(reply.result.value) ||

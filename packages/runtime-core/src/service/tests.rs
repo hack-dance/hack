@@ -1922,3 +1922,193 @@ fn warm_up_and_image_ensure_warm_ops_advertise_validate_and_fallback_cleanly() {
         assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
     });
 }
+
+#[test]
+fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
+    within(move || {
+        let home = Root::new();
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: DEFAULT_DRAIN,
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        let mut stream = connect(&state_root);
+        let greeting = hello(&mut stream);
+        let op_names: Vec<&str> = greeting["result"]["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        for expected in [
+            "runtime.probe",
+            "graph.run_selection",
+            "graph.refresh_dependencies",
+            "graph.exec",
+        ] {
+            assert!(
+                op_names.contains(&expected),
+                "missing {expected} in {op_names:?}"
+            );
+        }
+
+        // runtime.probe works with default and explicit profiles.
+        for args in [
+            json!({}),
+            json!({ "profile": "development" }),
+            json!({ "profile": "research" }),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "probe", "op": "runtime.probe", "args": args }),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(reply["result"]["ok"].is_boolean(), "{reply}");
+        }
+
+        // Strict validation -> E_BAD_REQUEST for all four ops.
+        let run_id = "a".repeat(32);
+        let hex64 = "b".repeat(64);
+        for (op, args) in [
+            ("runtime.probe", json!({ "profile": "invalid" })),
+            ("runtime.probe", json!({ "unknown": true })),
+            (
+                "graph.run_selection",
+                json!({ "run_id": "bad", "service": "api" }),
+            ),
+            (
+                "graph.run_selection",
+                json!({ "run_id": run_id, "service": "../api" }),
+            ),
+            (
+                "graph.run_selection",
+                json!({ "run_id": run_id, "service": "api", "extra": 1 }),
+            ),
+            ("graph.refresh_dependencies", json!({ "run_id": "bad" })),
+            (
+                "graph.refresh_dependencies",
+                json!({ "run_id": run_id, "extra": 1 }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": "short",
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["true"],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": [],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["echo", "bad\0arg"],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["true"],
+                    "timeout_seconds": 121,
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["true"],
+                    "workdir": "relative/path",
+                }),
+            ),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "bad", "op": op, "args": args }),
+            );
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
+        }
+
+        // Response frame limit is raised only for graph.exec.
+        assert_eq!(
+            response_frame_limit("graph.exec"),
+            frame::EXEC_RESPONSE_FRAME_LIMIT
+        );
+        assert_eq!(
+            response_frame_limit("graph.exec@1"),
+            frame::EXEC_RESPONSE_FRAME_LIMIT
+        );
+        assert_eq!(response_frame_limit("graph.status"), CONTROL_FRAME_LIMIT);
+        assert_eq!(response_frame_limit("runtime.probe"), CONTROL_FRAME_LIMIT);
+
+        // Large (>128 KiB) exec reply round-trips under EXEC_RESPONSE_FRAME_LIMIT
+        // while staying refused under CONTROL_FRAME_LIMIT.
+        let payload = vec![b'x'; CONTROL_FRAME_LIMIT + 32 * 1024];
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let writer_payload = payload.clone();
+        let writer_thread = std::thread::spawn(move || {
+            frame::write(&mut tx, &writer_payload, frame::EXEC_RESPONSE_FRAME_LIMIT).unwrap();
+        });
+        let received = frame::read(
+            &mut rx,
+            Duration::from_secs(2),
+            frame::EXEC_RESPONSE_FRAME_LIMIT,
+        )
+        .unwrap();
+        writer_thread.join().unwrap();
+        assert_eq!(received.len(), payload.len());
+
+        let (mut tx2, mut rx2) = UnixStream::pair().unwrap();
+        let writer_thread2 = std::thread::spawn(move || {
+            let _ = frame::write(&mut tx2, &payload, frame::EXEC_RESPONSE_FRAME_LIMIT);
+        });
+        assert!(matches!(
+            frame::read(&mut rx2, Duration::from_secs(2), CONTROL_FRAME_LIMIT),
+            Err(frame::FrameError::TooLarge(_))
+        ));
+        let _ = writer_thread2.join();
+
+        drop(stream);
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}

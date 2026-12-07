@@ -6,7 +6,8 @@ pub mod status;
 use super::engine::inspection::Inspection;
 mod service_exec;
 pub use service_exec::{
-    ServiceExecOptions, ServiceExecResult, service_exec, service_exec_generation,
+    PinnedServiceExecOptions, ServiceExecOptions, ServiceExecResult, service_exec,
+    service_exec_generation, service_exec_pinned, service_exec_pinned_with_environment,
     service_exec_with_environment,
 };
 mod sleep;
@@ -4188,22 +4189,29 @@ fn inspect_using(
     let interrupted_start_cleanup_incomplete = interrupted_start_cleanup::incomplete(&root, run)?;
     type InspectEntry = Result<(Option<Value>, Option<Observation>), CandidateError>;
     let entries: Vec<(&String, &Resource)> = receipt.resources.iter().collect();
+    #[cfg(test)]
+    let fixture_active = crate::provider::engine::fixture::active(candidate);
+    #[cfg(not(test))]
+    let fixture_active = false;
     let inspect_entry = |resource: &Resource| -> InspectEntry {
         let inspected = inspect_resource(engine, &receipt, resource)?;
         let observed = match &inspected {
-            Some(v) if resource.kind == Kind::Container => {
-                Some(probes::observe(engine, &receipt, &resource.key, v)?)
-            }
+            Some(v) if resource.kind == Kind::Container => Some(
+                probes::observe_finding_parallel(
+                    engine,
+                    &receipt,
+                    &resource.key,
+                    v,
+                    !fixture_active,
+                )
+                .map(|(obs, _)| obs)?,
+            ),
             _ => None,
         };
         Ok((inspected, observed))
     };
     let mut raw_results: BTreeMap<&String, InspectEntry> = BTreeMap::new();
     for chunk in entries.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
-        #[cfg(test)]
-        let fixture_active = crate::provider::engine::fixture::active(candidate);
-        #[cfg(not(test))]
-        let fixture_active = false;
         let outcomes: Vec<InspectEntry> = if chunk.len() == 1 || fixture_active {
             chunk
                 .iter()
@@ -8570,18 +8578,19 @@ mod parallel_wave_review_tests {
                 assert_eq!(cleaned.phase, "removed");
             },
         );
-        // stop_owned performs 3 inspects per container (disarm, prepare, terminal observe).
+        // When no container requires a restart-policy update, stop_owned performs 2 inspects
+        // per container (merged disarm+prepare preflight, then terminal observe).
         // With verified terminal-ID reuse, remove_owned_resources_parallel_verified skips
-        // the 4th pre-DELETE inspect completely (0 cleanup_inspect calls).
+        // any additional pre-DELETE inspect completely (0 cleanup_inspect calls).
         assert_eq!(
             pre_delete_a_inspects.load(Ordering::SeqCst),
-            3,
-            "terminal-ID reuse must skip redundant 4th pre-DELETE inspect for container a"
+            2,
+            "merged already-disarmed preflight + terminal-ID reuse must perform 2 pre-DELETE inspects for container a"
         );
         assert_eq!(
             pre_delete_b_inspects.load(Ordering::SeqCst),
-            3,
-            "terminal-ID reuse must skip redundant 4th pre-DELETE inspect for container b"
+            2,
+            "merged already-disarmed preflight + terminal-ID reuse must perform 2 pre-DELETE inspects for container b"
         );
         assert_eq!(
             cleanup_inspect_calls.load(Ordering::SeqCst),

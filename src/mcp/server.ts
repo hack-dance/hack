@@ -34,6 +34,7 @@ import { resolveHackInvocation } from "../lib/hack-cli.ts";
 import { HACK_VERSION } from "../lib/hack-version.ts";
 import { holdProcessUntil } from "../lib/process-exit.ts";
 import { findProjectContext } from "../lib/project.ts";
+import { ProjectInputSelectionError } from "../lib/project-input-selection.ts";
 import {
   AmbiguousProjectNameError,
   normalizeProjectName,
@@ -942,6 +943,9 @@ function registerTools(opts: {
         ...buildBranchArgs({ branch: input.branch }),
         ...buildProfileArgs({ profiles: input.profiles }),
         "--json",
+        // The tool collects live events until maxEvents or maxMs. Its stdout is
+        // a pipe, so `hack logs` follows only when asked (HACK-2938).
+        "--follow",
         ...buildLogSelectionArgs(input),
       ];
 
@@ -2261,6 +2265,27 @@ function toProjectSelection(input: ProjectSelection): ProjectSelection {
   };
 }
 
+/**
+ * Whether the CLI, started in `cwd` with no project argument, selects a
+ * project there. A native-format project counts: its commands resolve it from
+ * the working folder, and the CLI gives the answer for each of them, so the
+ * server must not refuse it first. `path`, `repoRoot` and `projectName` still
+ * need a registered project, which a native-format project is not (HACK-3050).
+ */
+async function projectAtWorkingFolder(cwd: string): Promise<boolean> {
+  try {
+    return (await findProjectContext(cwd)) !== null;
+  } catch (error) {
+    if (
+      error instanceof ProjectInputSelectionError &&
+      error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
+    ) {
+      return true;
+    }
+    throw error;
+  }
+}
+
 async function resolveProjectArgs(opts: {
   readonly registryPath: string;
   readonly selection: ProjectSelection;
@@ -2308,8 +2333,7 @@ async function resolveProjectArgs(opts: {
     return { ok: true, args: [`--path=${absPath}`] };
   }
 
-  const context = await findProjectContext(opts.cwd);
-  if (context) {
+  if (await projectAtWorkingFolder(opts.cwd)) {
     return { ok: true, args: [] };
   }
 

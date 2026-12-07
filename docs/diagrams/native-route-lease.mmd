@@ -1,0 +1,49 @@
+---
+title: RouteLease · HTTPS lease
+---
+stateDiagram-v2
+  direction TB
+  [*] --> none
+  none --> recorded : Record
+  recorded --> requested : Request [record]
+  requested --> held : Grant [run ready]
+  held --> held : Answer [one host]
+  held --> announced : Announce [every host answered]
+  requested --> removed : Remove
+  held --> removed : Remove
+  announced --> removed : Remove
+  removed --> kept : KeepLease [alive, record]
+  removed --> released : Release [alive or record]
+  kept --> kept : DownRefused [under bound]
+  kept --> swept : DownRelease [Leftover]
+  kept --> swept : StartRelease [Leftover]
+  swept --> settled : Clear [released]
+  released --> cleared : Clear [released]
+  cleared --> settled : Retire [released, no record]
+  settled --> [*]
+
+  note right of removed
+    Run removed, lease still out.
+    FrontLost can happen in any
+    state; then only the record
+    reaches the lease.
+    INV NoStrandedLease
+  end note
+  note left of kept
+    Leftover: records retired,
+    lease record kept, lease out.
+    A refused hack down keeps
+    the record (DownRefused).
+    INV NoRetireOverLease
+  end note
+
+  classDef live stroke-width:1.6px
+  classDef wait stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  classDef idle stroke-width:1.6px
+  class none,recorded idle
+  class requested,held,removed,released,cleared,swept wait
+  class announced live
+  class kept fail
+  class settled ok

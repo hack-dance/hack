@@ -15,6 +15,11 @@ import {
   touchesDocsSite,
 } from "../scripts/ci-change-scope.ts";
 import { fullPushPlan } from "../scripts/ci-pr-plan.ts";
+import {
+  EMPTY_TEST_POOL_TABLE,
+  formatTestPoolTable,
+  TEST_POOL_TABLE_PATH,
+} from "../scripts/test-pools.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 
@@ -283,6 +288,12 @@ describe("pull request diff", () => {
     expect(changeScope(pullRequestPaths(root) ?? [])).toBe("docs");
     await mkdir(join(root, "tests"), { recursive: true });
     await mkdir(join(root, "packages/db"), { recursive: true });
+    // The plan splits the selection by the checkout's pool table.
+    await mkdir(join(root, "scripts"), { recursive: true });
+    await writeFile(
+      join(root, TEST_POOL_TABLE_PATH),
+      formatTestPoolTable(EMPTY_TEST_POOL_TABLE)
+    );
     const result = Bun.spawnSync(
       [
         process.execPath,

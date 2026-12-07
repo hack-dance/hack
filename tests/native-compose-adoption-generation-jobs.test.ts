@@ -558,7 +558,8 @@ boundedTest(
             return outcome;
           },
         }),
-        "E_LEGACY_ADOPTION_STATE"
+        // The race edits .hack/hack.project.json (HACK-2905).
+        "E_LEGACY_ADOPTION_EDITED"
       );
       expect(await mutationCommands()).toEqual([
         ["container", "start", ID],

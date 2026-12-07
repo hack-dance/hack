@@ -97,6 +97,12 @@ macOS tests. Linux checks do not replace the macOS host check or
 actual candidate bundle build. List target/feature commands and results in the
 ready note; do not infer guest compilation from host tests or green hosted jobs.
 
+Off macOS, authored (native-format) dispatch refuses every native-engine form with
+`E_NATIVE_PROJECT_UNSUPPORTED`, so a refusal row for a form macOS supports still passes
+on hosted Linux CI (#1422). State each such row's platform with
+`tests/helpers/native-authored-platform.ts` (`unsupportedEverywhere`, `supportedOnMacos`,
+`refusedOnMacosAs`); they check the row against the source's macOS form checks on any host.
+
 After merging runtime changes, run the whole `bun run test:local` suite on the
 merged tree, not only the previously touched test filters. A clean text merge can
 break source-order/model-binding tests when an entry point becomes a wrapper.
@@ -226,7 +232,7 @@ Read [CI](../../../.github/workflows/ci.yml) for current hosted gates. A local p
 does not mean CI ran.
 
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
-light PRs run only the five Linux shards and report selected macOS paths as
+light PRs run only the four Linux shards and report selected macOS paths as
 deferred to the integration run. `ci:mac`/`ci:e2e` opt into selected tiers;
 `ci:full` opts into all ordinary PR tiers. Ready CLI-source PRs (`src/`, `index.ts`, `packages/cli/`) retain Linux x64
 Config compiler and relocated acceptance, including refusal HOME/output contracts.

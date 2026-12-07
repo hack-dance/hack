@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -9,9 +10,18 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  nativeAuthoredPoolCreateArgs,
+  nativeAuthoredPoolStartReport,
+} from "../src/backends/native-authored-pool-start.ts";
 import type { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
 import type { stopNativeAuthoredProject } from "../src/backends/native-authored-project-run.ts";
 import {
+  NATIVE_AUTHORED_ENDED_AFTER_READY,
+  NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT,
+  NATIVE_AUTHORED_HTTPS_OWNER_ENDED,
+  NativeAuthoredEndedAfterReadyError,
+  NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
   type serveNativeAuthoredProject,
 } from "../src/backends/native-authored-project-start.ts";
@@ -20,17 +30,36 @@ import {
   NativeAuthoredReservedStartError,
   NativeAuthoredStopUnavailableError,
 } from "../src/backends/native-authored-stop-errors.ts";
+import {
+  resolveNativeHostSettings,
+  resolveNativeHttpsSelection,
+  resolveNativePoolStartSettings,
+} from "../src/backends/native-project-settings.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
+  NATIVE_AUTHORED_CANCELED_IMAGES_NOTE,
+  NATIVE_AUTHORED_COMMAND_ENV_KEYS,
+  nativeAuthoredCanceledRuntimeStartNote,
+  nativeAuthoredCommandEnvironment,
   nativeAuthoredCommandFailure,
-  nativeAuthoredStartStartedNothing,
+  nativeAuthoredEndedAfterReadyExit,
+  nativeAuthoredHttpsOwnerEndedExit,
+  nativeAuthoredStartFailureExit,
+  nativeAuthoredStartRefusal,
   tryNativeAuthoredCommand,
 } from "../src/lib/native-authored-command.ts";
+import { NativeAuthoredImageError } from "../src/lib/native-authored-image-references.ts";
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
 import { NativeEnvironmentNameError } from "../src/lib/native-environment-name-error.ts";
 import { refuseUnsupportedNativeUpOptions } from "../src/lib/native-up-refusals.ts";
+import {
+  authoredFormRefusalCode,
+  NATIVE_AUTHORED_UNSUPPORTED,
+  refusedOnMacosAs,
+  unsupportedEverywhere,
+} from "./helpers/native-authored-platform.ts";
 import { withOwnedProcessListeners } from "./helpers/owned-process-listeners.ts";
 
 const roots: string[] = [];
@@ -87,7 +116,7 @@ test.each([
 const unsupported: readonly Partial<NativeComposeCommandOptions>[] = [
   { operation: "restart", services: ["web"] },
   { operation: "restart", detach: true },
-  { operation: "restart", json: true },
+  // `restart --json` is supported on macOS (HACK-2927); see its own case below.
   { operation: "restart", recover: true },
   { operation: "restart", unsupportedOptions: true },
   { operation: "restart", service: "web" },
@@ -162,20 +191,109 @@ test.each([
   }).catch((error: unknown) => error);
   // Where authored foreground starts are supported, a detached start gets the
   // image project's one-line E_USAGE refusal instead of the generic one.
+  // HACK-2950: both helpers check the row against macOS's form checks too.
   const detachedStart =
-    process.platform === "darwin" &&
     options.detach === true &&
     ["up", "restart"].includes(options.operation ?? "up");
   expect(result).toBeInstanceOf(HackCliError);
   expect(result).toHaveProperty(
     "code",
-    detachedStart ? "E_USAGE" : "E_NATIVE_PROJECT_UNSUPPORTED"
+    detachedStart
+      ? refusedOnMacosAs(options, "E_USAGE")
+      : unsupportedEverywhere(options)
   );
   expect(calls).toBe(0);
   expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
 });
 
+/**
+ * Runs `body` with `process.platform` reading as `platform`, so the
+ * dispatch's own platform gates can be exercised from either host. Only the
+ * form checks run before the first await in these cases.
+ */
+async function onPlatform<T>(
+  platform: NodeJS.Platform,
+  body: () => Promise<T>
+): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  if (!original) {
+    throw new Error("process.platform has no property descriptor");
+  }
+  Object.defineProperty(process, "platform", {
+    ...original,
+    value: platform,
+  });
+  try {
+    return await body();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+
+test("HACK-2950: restart --json passes macOS's form checks; only the platform gate refuses it elsewhere", async () => {
+  const form = { operation: "restart", json: true } as const;
+  expect(authoredFormRefusalCode(form, "darwin")).toBeNull();
+  expect(authoredFormRefusalCode(form, "linux")).toBe(
+    NATIVE_AUTHORED_UNSUPPORTED
+  );
+  for (const platform of ["darwin", "linux"] as const) {
+    const selected = await fixture();
+    const absent = join(selected.root, "absent");
+    const result = await onPlatform(platform, () =>
+      tryNativeAuthoredCommand({
+        ...selected,
+        // The detached restart resolves this root first, so on "darwin" the
+        // request stops there, past the form checks and before any launch.
+        selected: { ...selected.selected, projectRoot: absent },
+        options: { ...selected.options, ...form },
+        serve: () => Promise.reject(new Error("Must not start")),
+        stop: () => Promise.reject(new Error("Must not stop")),
+      }).catch((error: unknown) => error)
+    );
+    if (platform === "darwin") {
+      expect(result).not.toBeInstanceOf(HackCliError);
+      expect(result).toHaveProperty("code", "ENOENT");
+    } else {
+      expect(result).toHaveProperty("code", NATIVE_AUTHORED_UNSUPPORTED);
+    }
+    expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
+  }
+});
+
+test.each([
+  ...unsupported,
+])("HACK-2950: dispatch on darwin refuses %j exactly as its form checks do", async (options) => {
+  const selected = await fixture();
+  const result = await onPlatform("darwin", () =>
+    tryNativeAuthoredCommand({
+      ...selected,
+      selected: {
+        ...selected.selected,
+        projectRoot: join(selected.root, "absent"),
+      },
+      options: { ...selected.options, ...options },
+      env: { HACK_RUNTIME_BACKEND: "native" },
+      serve: () => Promise.reject(new Error("Must not start")),
+      stop: () => Promise.reject(new Error("Must not stop")),
+    }).catch((error: unknown) => error)
+  );
+  expect(result).toBeInstanceOf(HackCliError);
+  expect(result).toHaveProperty(
+    "code",
+    authoredFormRefusalCode(options, "darwin")
+  );
+  expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
+});
+
 const macTest = process.platform === "darwin" ? test : test.skip;
+/**
+ * A case that reaches the start through its `serve` seam only: it passes the
+ * platform gate with `process.platform` reading as macOS, so it runs on every
+ * host.
+ */
+function onDarwinTest(name: string, body: () => Promise<void>): void {
+  test(name, () => onPlatform("darwin", body));
+}
 macTest(
   "public ps suppresses success after its completed status owner is canceled",
   async () => {
@@ -316,6 +434,34 @@ macTest(
       })
     ).toBe(0);
     expect(order).toEqual([]);
+    // HACK-2959: with nothing else retained, a recorded HTTPS lease of an
+    // earlier run is released here; a refusal keeps it and fails the command.
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        options,
+        unreservedSelected: () => Promise.resolve(false),
+        nothingToRecover: () => Promise.resolve(true),
+        leaseRecordsPending: () => Promise.resolve(true),
+        releaseLeaseRecords: () => {
+          order.push("release-leases");
+          return Promise.resolve();
+        },
+      })
+    ).toBe(0);
+    expect(order).toEqual(["release-leases"]);
+    const kept = await tryNativeAuthoredCommand({
+      ...selected,
+      options,
+      unreservedSelected: () => Promise.resolve(false),
+      nothingToRecover: () => Promise.resolve(true),
+      leaseRecordsPending: () => Promise.resolve(true),
+      releaseLeaseRecords: () => Promise.reject(new Error("owner refused")),
+    }).catch((error: unknown) => error);
+    expect(kept).toBeInstanceOf(HackCliError);
+    expect(String((kept as HackCliError).message)).toContain(
+      "could not be released"
+    );
   }
 );
 
@@ -831,7 +977,6 @@ macTest(
       { profiles: [] },
       { profiles: ["dev"] },
       { services: [] },
-      { json: true },
       { detach: true },
       { unsupportedOptions: true },
     ]) {
@@ -1024,6 +1169,7 @@ macTest(
       instance: "feature/$exact",
       profiles: ["b", "a"],
       overlay: "dev",
+      imageTagMode: "offline" as const,
     };
     const original = { ...selected.env };
     const observed: Startup[] = [];
@@ -1060,6 +1206,8 @@ macTest(
     });
     expect(startup.profiles).toEqual(["b", "a"]);
     expect(startup.overlay).toBe("dev");
+    // HACK-3008: `up --offline` reaches the step that resolves images.
+    expect(startup.images?.tagMode).toBe("offline");
     expect(startup.startupTimeoutMs).toBe(1500);
     expect(startup.run).toMatch(/^[a-f0-9]{32}$/);
     expect(startup.signal?.aborted).toBe(false);
@@ -1257,10 +1405,58 @@ macTest(
 
 macTest.each([
   {
+    setting: "routes" as const,
+    reason:
+      "its branch instance comes from this linked worktree, not from hack up --branch, and only an instance named with --branch is served with a route yet",
+  },
+  {
+    setting: "routes" as const,
+    reason:
+      "its route needs native HTTPS, which is not configured on this machine",
+  },
+  {
+    setting: "routes" as const,
+    reason:
+      "its route cannot be published yet while the project has host processes or host bindings (lifecycle hooks alone are supported)",
+  },
+])(
+  "HACK-2963: up and restart report the cause of a subset refusal in the error detail: $reason",
+  async (refusal) => {
+    const selected = await fixture();
+    for (const operation of ["up", "restart"] as const) {
+      const value = await tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation },
+        stop: () => Promise.resolve(),
+        serve: () =>
+          Promise.reject(
+            new NativeAuthoredProjectStartError({
+              outcome: "not-started",
+              canceled: false,
+              stage: "native-plan",
+              nativeCode: "native_graph_subset",
+              subsetRefusals: [refusal],
+            })
+          ),
+      }).catch((error: unknown) => error);
+      expect(value).toBeInstanceOf(HackCliError);
+      expect(value).toHaveProperty("code", "E_NATIVE_PROJECT_UNSUPPORTED");
+      expect(value).toHaveProperty("detail.nativeCode", "native_graph_subset");
+      expect(value).toHaveProperty("detail.unsupported", [refusal.setting]);
+      expect(value).toHaveProperty("detail.reasons", [refusal.reason]);
+      expect(String(value)).toContain(refusal.reason);
+    }
+  }
+);
+
+macTest.each([
+  {
     outcome: "not-started" as const,
     stage: "reservation" as const,
     nativeCode: "runtime_not_running",
-    text: "Native runtime is not running; nothing was started. Start the native runtime, then run this command again.",
+    // HACK-3007: a start boots a runtime that is not running, so this is one
+    // that stopped under the start; the next command is the same one.
+    text: "Native runtime is not running; nothing was started. Run this command again: it starts the native runtime.",
   },
   {
     outcome: "retained" as const,
@@ -1313,6 +1509,734 @@ macTest.each([
   }
 );
 
+/** A start whose native VM could not be started, as the start module reports it. */
+function poolStartFailure(
+  refusal: NativeRuntimeRequestError,
+  opts: { readonly canceled?: boolean } = {}
+): NativeAuthoredProjectStartError {
+  return new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: opts.canceled ?? false,
+    stage: "runtime-start",
+    nativeCode: refusal.nativeCode,
+    nativeCauseCode: refusal.nativeCauseCode,
+    runtimeStart: nativeAuthoredPoolStartReport(refusal),
+    admission: refusal.nativeAdmission,
+  });
+}
+
+const GIB = 1024 ** 3;
+/** A first start refused for free disk, as the runtime's diagnostic reads. */
+const diskAdmission = {
+  reasons: [
+    {
+      kind: "disk",
+      freeBytes: 56.5 * GIB,
+      requiredBytes: 58 * GIB,
+      basis: "new-pool-storage-overlay-host-reserve",
+      existingPoolRequiredBytes: 16 * GIB,
+    },
+  ],
+} as const;
+const diskAdmissionSentence =
+  "Native start refused (admission_rejected): the native VM was not started. Free disk is 56.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.";
+
+function admissionRefused(): NativeRuntimeRequestError {
+  return new NativeRuntimeRequestError({
+    message: "Native runtime request failed (admission_rejected).",
+    nativeCode: "admission_rejected",
+    nativeAdmission: diskAdmission,
+  });
+}
+
+test("HACK-3001: a native-format start the runtime refused for free disk prints the refusal with both numbers", () => {
+  const error = poolStartFailure(admissionRefused());
+  expect(error.admission).toEqual(diskAdmission);
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(cli.message).toBe(diskAdmissionSentence);
+  expect(cli.message).not.toContain("Native runtime is not running");
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "runtime-start",
+    nativeCode: "admission_rejected",
+    admission: diskAdmission,
+  });
+
+  // Only a checked refusal is kept, and only beside the runtime-start report.
+  const unchecked = new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: false,
+    stage: "runtime-start",
+    nativeCode: "admission_rejected",
+    runtimeStart: diskAdmissionSentence,
+    admission: { reasons: [{ kind: "disk", freeBytes: "56" }] },
+  });
+  expect(unchecked.admission).toBeUndefined();
+  const elsewhere = new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: false,
+    stage: "reservation",
+    nativeCode: "admission_rejected",
+    admission: diskAdmission,
+  });
+  expect(elsewhere.admission).toBeUndefined();
+});
+
+test("HACK-3007: a native VM that could not be started is reported with the runtime's code and the next command", () => {
+  const refusal = new NativeRuntimeRequestError({
+    message: "Native runtime request failed (recovery_required).",
+    nativeCode: "recovery_required",
+  });
+  const error = poolStartFailure(refusal);
+  expect(error.runtimeStart).toBe(nativeAuthoredPoolStartReport(refusal));
+  expect(error.message).toBe(
+    "Native authored startup failed (recovery_required); stage runtime-start; the native runtime could not be started, so no native consumer was started. Values omitted."
+  );
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(cli.message).toStartWith(
+    "The native runtime could not be started (recovery_required), so this project was not started."
+  );
+  expect(cli.message).toEndWith(
+    "doctor for the native runtime's state, then run this command again."
+  );
+  expect(cli.message).not.toContain("Native runtime is not running");
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "runtime-start",
+    nativeCode: "recovery_required",
+  });
+});
+
+test("HACK-3007: the report is kept only for a start that started nothing at the runtime-start stage", () => {
+  const report =
+    "The native runtime could not be started, so this project was not started.";
+  for (const [stage, outcome] of [
+    ["reservation", "not-started"],
+    ["runtime-start", "retained"],
+    ["runtime", "removed"],
+  ] as const) {
+    const error = new NativeAuthoredProjectStartError({
+      outcome,
+      canceled: false,
+      stage,
+      runtimeStart: report,
+    });
+    expect(error.runtimeStart).toBeUndefined();
+    expect(error.message).not.toContain("could not be started");
+  }
+});
+
+test("HACK-3007: a start canceled while the native VM was starting says the runtime may be running", () => {
+  const note = nativeAuthoredCanceledRuntimeStartNote();
+  expect(note).toStartWith(
+    "Native project start was canceled while the native runtime was starting; no project service was started and no startup intent was reserved. The native runtime may be running: run "
+  );
+  expect(note).toEndWith("doctor for its state.");
+});
+
+/** A start that ended while resolving its image references, as the start module reports it. */
+function imageFailure(
+  images: unknown,
+  opts: {
+    readonly outcome?: NativeAuthoredProjectStartError["outcome"];
+    readonly stage?: NativeAuthoredProjectStartError["stage"];
+  } = {}
+): NativeAuthoredProjectStartError {
+  return new NativeAuthoredProjectStartError({
+    outcome: opts.outcome ?? "not-started",
+    canceled: false,
+    stage: opts.stage ?? "images",
+    nativeCode:
+      images instanceof NativeAuthoredImageError
+        ? images.refusals[0]?.code
+        : undefined,
+    images,
+  });
+}
+
+test("HACK-3008: an image that could not be pulled is reported by service, reference and cause", () => {
+  const refusals = [
+    {
+      workloads: ["api", "web"],
+      reference: "busybox:9.99",
+      code: "registry_image_not_found",
+      reason: "was not found in its registry; check the name and the tag",
+    },
+  ];
+  const error = imageFailure(new NativeAuthoredImageError(refusals, false));
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(cli.message).toBe(
+    "Services api, web: image busybox:9.99 was not found in its registry; check the name and the tag (registry_image_not_found).\nNo service of this project was started and nothing is retained."
+  );
+  expect(cli.message).not.toContain("native_graph_admission");
+  expect(cli.message).not.toContain("Values omitted");
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "images",
+    nativeCode: "registry_image_not_found",
+    images: refusals,
+  });
+});
+
+test("HACK-3008: a refused reference form is an unsupported project, named the same way", () => {
+  const refusals = [
+    {
+      workloads: ["web"],
+      reference: "Bad/Name:1",
+      code: "native_image_reference",
+      reason:
+        "is not an image reference the native engine can pull; use name:tag, registry-host/name:tag, name@sha256:<digest> or a sha256:<image ID> (a local registry needs HACK_NATIVE_LOCAL_REGISTRIES)",
+    },
+    {
+      workloads: ["db"],
+      code: "native_image_reference",
+      reason:
+        "is not an image reference the native engine accepts; use name:tag, registry-host/name:tag, name@sha256:<digest> or a sha256:<image ID>",
+    },
+  ];
+  const error = imageFailure(new NativeAuthoredImageError(refusals, true));
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(cli.message).toBe(
+    `Service web: image Bad/Name:1 ${refusals[0]?.reason} (native_image_reference).\nService db: its image ${refusals[1]?.reason} (native_image_reference).\nNothing was started. Correct the project's configuration; hack config validate checks it before hack up.`
+  );
+  expect(cli.detail).toEqual({
+    outcome: "not-started",
+    canceled: false,
+    stage: "images",
+    nativeCode: "native_image_reference",
+    images: refusals,
+  });
+});
+
+test("HACK-3008: a pull_policy is refused by service with its own code before anything starts", () => {
+  const refusals = [
+    {
+      workloads: ["api", "web"],
+      code: "native_image_pull_policy",
+      reason:
+        "has a pull_policy, which the native engine does not apply; remove the field (a missing image is pulled, a present one is used as it is)",
+    },
+  ];
+  const error = imageFailure(new NativeAuthoredImageError(refusals, true));
+  const cli = nativeAuthoredStartRefusal(error);
+  expect(cli.code).toBe("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(cli.message).toBe(
+    `Services api, web: the image of each ${refusals[0]?.reason} (native_image_pull_policy).\nNothing was started. Correct the project's configuration; hack config validate checks it before hack up.`
+  );
+  expect(cli.message).not.toContain("native_graph_subset");
+  expect(cli.detail).toMatchObject({
+    stage: "images",
+    nativeCode: "native_image_pull_policy",
+    images: refusals,
+  });
+});
+
+test("HACK-3008: the image report is kept only for a genuine image refusal of a start that started nothing", () => {
+  const refusal = new NativeAuthoredImageError(
+    [
+      {
+        workloads: ["web"],
+        reference: "busybox:1",
+        code: "x",
+        reason: "is refused",
+      },
+    ],
+    true
+  );
+  for (const error of [
+    imageFailure(refusal, { outcome: "retained" }),
+    imageFailure(refusal, { outcome: "removed", stage: "runtime" }),
+    imageFailure(new Error("Service web: image busybox:1 is refused (x).")),
+    imageFailure({ refusals: refusal.refusals, unsupported: true }),
+  ]) {
+    expect(error.imageReport).toBeUndefined();
+    expect(error.imageRefusals).toBeUndefined();
+    expect(error.imageUnsupported).toBeUndefined();
+    expect(nativeAuthoredStartRefusal(error).detail).not.toHaveProperty(
+      "images"
+    );
+    expect(nativeAuthoredStartRefusal(error).message).not.toContain("busybox");
+  }
+});
+
+test("HACK-3008: a start canceled while resolving images says what stays", () => {
+  expect(NATIVE_AUTHORED_CANCELED_IMAGES_NOTE).toStartWith(
+    "Native project start was canceled while its images were being resolved; no project service was started and no startup intent was reserved."
+  );
+});
+
+onDarwinTest(
+  "HACK-3007: up and restart report a native VM that could not be started, and never as a runtime that is not running",
+  async () => {
+    const selected = await fixture();
+    for (const nativeCode of ["recovery_required", "runtime_not_running"]) {
+      for (const operation of ["up", "restart"] as const) {
+        const value = await tryNativeAuthoredCommand({
+          ...selected,
+          options: { ...selected.options, operation },
+          stop: () => Promise.resolve(),
+          serve: () =>
+            Promise.reject(
+              poolStartFailure(
+                new NativeRuntimeRequestError({
+                  message: `Native runtime request failed (${nativeCode}).`,
+                  nativeCode,
+                })
+              )
+            ),
+        }).catch((error: unknown) => error);
+        expect(value).toBeInstanceOf(HackCliError);
+        expect(value).toHaveProperty("code", "E_STARTUP_INCOMPLETE");
+        expect(value).toHaveProperty(
+          "message",
+          expect.stringContaining(
+            `The native runtime could not be started (${nativeCode}), so this project was not started.`
+          )
+        );
+        expect(value).toHaveProperty("detail.stage", "runtime-start");
+        expect(value).toHaveProperty("startBlocker", undefined);
+      }
+    }
+  }
+);
+
+onDarwinTest(
+  "HACK-3001: up and restart of a native-format project print the admission refusal, not a runtime that is not running",
+  async () => {
+    const selected = await fixture();
+    for (const operation of ["up", "restart"] as const) {
+      const value = await tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation },
+        stop: () => Promise.resolve(),
+        serve: () => Promise.reject(poolStartFailure(admissionRefused())),
+      }).catch((error: unknown) => error);
+      expect(value).toBeInstanceOf(HackCliError);
+      expect(value).toHaveProperty("code", "E_STARTUP_INCOMPLETE");
+      expect(value).toHaveProperty("message", diskAdmissionSentence);
+      expect(value).toHaveProperty("detail.admission", diskAdmission);
+      expect(value).toHaveProperty("detail.nativeCode", "admission_rejected");
+      expect(value).toHaveProperty("startBlocker", undefined);
+    }
+  }
+);
+
+onDarwinTest(
+  "HACK-3007: a start canceled while the native VM was starting exits 130",
+  async () => {
+    const selected = await fixture();
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        serve: () =>
+          Promise.reject(
+            poolStartFailure(
+              new NativeRuntimeRequestError({ message: "canceled" }),
+              { canceled: true }
+            )
+          ),
+      })
+    ).toBe(130);
+  }
+);
+
+/** Gives the fixture project a name, so its machine settings can be looked up. */
+async function named(root: string, name: string): Promise<void> {
+  await writeFile(
+    join(root, ".hack/hack.config.json"),
+    JSON.stringify({
+      schema_version: 1,
+      name,
+      services: { web: { image: `sha256:${"a".repeat(64)}` } },
+    })
+  );
+}
+
+onDarwinTest(
+  "HACK-3007: a start hands over the machine's choices for a native VM it creates",
+  async () => {
+    const selected = await fixture();
+    await named(selected.root, "pool-fixture");
+    const seen: Startup["pool"][] = [];
+    // A home of its own, with no machine record: never the contributor's.
+    const home = join(selected.root, "home");
+    const run = (env: Record<string, string>) =>
+      tryNativeAuthoredCommand({
+        ...selected,
+        env: { ...selected.env, HOME: home, ...env },
+        serve: (startup) => {
+          seen.push(startup.pool);
+          return Promise.resolve(0);
+        },
+      });
+    expect(await run({})).toBe(0);
+    expect(seen[0]?.settings).toEqual({
+      sharedSource: false,
+      allowedHosts: [],
+    });
+    expect(seen[0]?.starting).toBeFunction();
+    expect(seen[0]?.started).toBeFunction();
+    expect(seen[0]?.notice).toBeFunction();
+    expect(seen[0]?.onLeaseWait).toBeFunction();
+    expect(
+      await run({
+        HACK_NATIVE_SHARED_SOURCE: "1",
+        HACK_NATIVE_ALLOW_HOSTS: "a.example.test,b.example.test",
+      })
+    ).toBe(0);
+    expect(seen[1]?.settings).toEqual({
+      sharedSource: true,
+      allowedHosts: ["a.example.test", "b.example.test"],
+    });
+    // A value that cannot be used refuses before the start, as for a
+    // Compose-format project.
+    let calls = 0;
+    const refused = await tryNativeAuthoredCommand({
+      ...selected,
+      env: {
+        ...selected.env,
+        HOME: home,
+        HACK_NATIVE_ALLOW_HOSTS: "not a host",
+      },
+      serve: () => {
+        calls++;
+        return Promise.resolve(0);
+      },
+    }).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(Error);
+    expect(calls).toBe(0);
+  }
+);
+
+onDarwinTest(
+  "HACK-3007 review: machine settings under a custom XDG_CONFIG_HOME reach the VM a start creates",
+  async () => {
+    const selected = await fixture();
+    await named(selected.root, "xdg-fixture");
+    // The machine record lives outside $HOME/.config and outside the project.
+    const base = await realpath(
+      await mkdtemp(join(tmpdir(), "native-authored-command-xdg-"))
+    );
+    roots.push(base);
+    const home = join(base, "home");
+    const config = join(base, "config");
+    const directory = join(config, "hack", "native", "xdg-fixture");
+    await mkdir(home, { mode: 0o700 });
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await chmod(directory, 0o700);
+    const file = join(directory, "settings.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        projectRoots: [selected.root],
+        allowHosts: ["registry.example.com", "mirror.example.org"],
+      }),
+      { mode: 0o600 }
+    );
+    await chmod(file, 0o600);
+    const env = { ...selected.env, HOME: home, XDG_CONFIG_HOME: config };
+    let pool: Startup["pool"];
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env,
+        serve: (startup) => {
+          pool = startup.pool;
+          return Promise.resolve(0);
+        },
+      })
+    ).toBe(0);
+    const settings = pool?.settings;
+    // Approved hosts are kept sorted, as for a Compose-format start.
+    expect(settings).toEqual({
+      sharedSource: false,
+      allowedHosts: ["mirror.example.org", "registry.example.com"],
+    });
+    if (settings === undefined) {
+      throw new Error("the start handed over no machine settings");
+    }
+    // The VM is created with the approved hosts only, never open access.
+    const args = nativeAuthoredPoolCreateArgs({
+      projectRoot: selected.root,
+      needs: { source: false, route: false },
+      settings,
+    });
+    expect(args).toEqual([
+      "runtime",
+      "up",
+      "--profile",
+      "development",
+      "--minimum-bridge-sockets",
+      "16",
+      "--minimum-dependency-sockets",
+      "8",
+      "--allow-host",
+      "mirror.example.org",
+      "--allow-host",
+      "registry.example.com",
+      "--json",
+    ]);
+    expect(args).not.toContain("--internet");
+    // A Compose-format start of the same project resolves the same choices
+    // from the same record.
+    const host = await resolveNativeHostSettings({
+      env,
+      projectName: "xdg-fixture",
+      projectRoot: selected.root,
+    });
+    expect(host.machineFile).toBe(file);
+    expect(settings).toEqual({
+      sharedSource: host.sharedSource,
+      allowedHosts: host.allowedHosts,
+    });
+  }
+);
+
+onDarwinTest(
+  "HACK-3007 review: a start that cannot read the project's name hands over no settings for a new VM",
+  async () => {
+    // No project document: the name the machine record is kept under is
+    // unknown, so the start must not create a VM from the environment alone.
+    const selected = await fixture();
+    let pool: Startup["pool"];
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env: {
+          ...selected.env,
+          HACK_NATIVE_ALLOW_HOSTS: "registry.example.com",
+        },
+        serve: (startup) => {
+          pool = startup.pool;
+          return Promise.resolve(0);
+        },
+      })
+    ).toBe(0);
+    expect(pool).toBeDefined();
+    expect(pool?.settings).toBeUndefined();
+  }
+);
+
+test("HACK-3007 review: every variable the machine settings lookup reads reaches a native-format command", async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "native-authored-command-env-"))
+  );
+  roots.push(root);
+  const read = new Set<string>();
+  const env = new Proxy<Record<string, string | undefined>>(
+    { HOME: join(root, "home") },
+    {
+      get: (target, key) => {
+        if (typeof key === "string") {
+          read.add(key);
+          return target[key];
+        }
+        return;
+      },
+      has: (target, key) => {
+        if (typeof key === "string") {
+          read.add(key);
+        }
+        return key in target;
+      },
+    }
+  );
+  const lookup = { env, projectName: "env-fixture", projectRoot: root };
+  await resolveNativePoolStartSettings(lookup);
+  await resolveNativeHttpsSelection(lookup);
+  expect(read.has("XDG_CONFIG_HOME")).toBe(true);
+  const forwarded = new Set<string>(NATIVE_AUTHORED_COMMAND_ENV_KEYS);
+  expect([...read].filter((key) => !forwarded.has(key))).toEqual([]);
+  // The command keeps each of them from the environment it is given.
+  const given = Object.fromEntries(
+    NATIVE_AUTHORED_COMMAND_ENV_KEYS.map((key) => [key, `value of ${key}`])
+  );
+  const kept: Readonly<Record<string, string | undefined>> =
+    nativeAuthoredCommandEnvironment({
+      ...given,
+      HACK_RUNTIME_BACKEND: "native",
+      UNRELATED: "dropped",
+    });
+  expect(kept).toEqual({ ...given, HACK_RUNTIME_BACKEND: "native" });
+});
+
+// HACK-2972 (seen on a real VM): the shared HTTPS owner was killed under a
+// ready foreground run. `hack up` stopped the run, then reported a failed
+// startup as a coded error, which `HACK_DEBUG=1` repeats with its stack.
+test("HACK-2972: a ready run stopped for a lost HTTPS owner prints one line and throws no coded error", () => {
+  const written: string[] = [];
+  const write = (line: string) => written.push(line);
+  expect(
+    nativeAuthoredHttpsOwnerEndedExit(
+      new NativeAuthoredHttpsOwnerEndedError(),
+      write
+    )
+  ).toBe(1);
+  expect(written).toEqual([`${NATIVE_AUTHORED_HTTPS_OWNER_ENDED}\n`]);
+  const text = written.join("");
+  expect(text.trimEnd()).not.toContain("\n");
+  // No error code, no error class name and no stack frame.
+  expect(text).not.toMatch(/E_[A-Z_]+|HackCliError|startup failed|^\s+at /m);
+  // Every other start failure is left to its coded report.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+    }),
+    new Error(NATIVE_AUTHORED_HTTPS_OWNER_ENDED),
+  ]) {
+    expect(nativeAuthoredHttpsOwnerEndedExit(other, write)).toBeUndefined();
+  }
+  expect(written).toHaveLength(1);
+});
+
+macTest(
+  "HACK-2972: native up exits 1 with one stderr line when the shared HTTPS owner ends under its ready run",
+  async () => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      // The command resolves: no coded error reaches the top-level printer,
+      // the only place that prints an error a second time or with its stack.
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () => Promise.reject(new NativeAuthoredHttpsOwnerEndedError()),
+        })
+      ).toBe(1);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(
+        lines.filter((line) => line.includes("shared HTTPS owner"))
+      ).toEqual([`${NATIVE_AUTHORED_HTTPS_OWNER_ENDED}\n`]);
+      expect(lines.join("")).not.toMatch(
+        /E_STARTUP_INCOMPLETE|HackCliError|startup failed|^\s+at /m
+      );
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+);
+
+// HACK-2978: any other failure after "Project is ready" was reported as
+// `E_STARTUP_INCOMPLETE: Native authored startup failed`, a coded error. The
+// project had started, so the command line prints one line instead.
+test("HACK-2978: a run that failed after ready prints one line and throws no coded error", () => {
+  const written: string[] = [];
+  const write = (line: string) => written.push(line);
+  const removed = new NativeAuthoredEndedAfterReadyError({
+    outcome: "removed",
+    canceled: false,
+    nativeCode: "native_graph_foreground",
+  });
+  const kept = new NativeAuthoredEndedAfterReadyError({
+    outcome: "retained",
+    canceled: false,
+  });
+  expect(nativeAuthoredEndedAfterReadyExit(removed, write)).toBe(1);
+  expect(nativeAuthoredEndedAfterReadyExit(kept, write)).toBe(1);
+  expect(written).toEqual([
+    `${NATIVE_AUTHORED_ENDED_AFTER_READY} Reported cause: native_graph_foreground.\n`,
+    `${NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT}\n`,
+  ]);
+  for (const text of written) {
+    expect(text.trimEnd()).not.toContain("\n");
+    // No error code, no error class name and no stack frame.
+    expect(text).not.toMatch(/E_[A-Z_]+|HackCliError|startup failed|^\s+at /m);
+  }
+  // A failure before ready, and any other error, keeps its own report.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+    }),
+    new NativeAuthoredHttpsOwnerEndedError(),
+    new Error(NATIVE_AUTHORED_ENDED_AFTER_READY),
+  ]) {
+    expect(nativeAuthoredEndedAfterReadyExit(other, write)).toBeUndefined();
+  }
+  expect(written).toHaveLength(2);
+});
+
+macTest.each([
+  ["removed", NATIVE_AUTHORED_ENDED_AFTER_READY],
+  ["retained", NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT],
+] as const)(
+  "HACK-2978: native up exits 1 with one stderr line when its ready run failed (%s)",
+  async (outcome, line) => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      // The command resolves: no coded error reaches the top-level printer.
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () =>
+            Promise.reject(
+              new NativeAuthoredEndedAfterReadyError({
+                outcome,
+                canceled: false,
+              })
+            ),
+        })
+      ).toBe(1);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(
+        lines.filter((text) => text.includes("had started and was ready"))
+      ).toEqual([`${line}\n`]);
+      expect(lines.join("")).not.toMatch(
+        /E_STARTUP_INCOMPLETE|HackCliError|startup failed|^\s+at /m
+      );
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+);
+
+macTest(
+  "HACK-2978: a Ctrl-C that stopped a ready run keeps its canceled note and exit 130",
+  async () => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () =>
+            Promise.reject(
+              new NativeAuthoredEndedAfterReadyError({
+                outcome: "removed",
+                canceled: true,
+              })
+            ),
+        })
+      ).toBe(130);
+      expect(
+        stderr.mock.calls
+          .map(([chunk]) => String(chunk))
+          .filter((text) => text.includes("had started and was ready"))
+      ).toEqual([]);
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+);
+
 macTest.each(["up", "restart"] as const)(
   "a detached native %s gives the image project's one-line E_USAGE refusal",
   async (operation) => {
@@ -1355,7 +2279,7 @@ if (process.platform !== "darwin") {
         env: { HACK_RUNTIME_BACKEND: "native" },
       })
     ).rejects.toThrow(
-      "requires whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS"
+      "hack up: a native-format project runs on the native engine on macOS only. This request ran no input or runtime operation."
     );
     expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
   });
@@ -1923,6 +2847,103 @@ macTest(
   }
 );
 
+macTest(
+  "HACK-3013: ps asks with the machine's HTTPS port and shows a routed service's address in the table and in JSON",
+  async () => {
+    const selected = await fixture();
+    const item = {
+      container: "2".repeat(64),
+      state: "running",
+      health: "healthy",
+      exitCode: null,
+    } as const;
+    const ports: unknown[] = [];
+    const written: string[] = [];
+    const write = spyOn(process.stdout, "write").mockImplementation(
+      (chunk: string | Uint8Array) => {
+        written.push(String(chunk));
+        return true;
+      }
+    );
+    const ps = (
+      options: { readonly json?: true; readonly psWide?: boolean },
+      httpsSelection: () => Promise<
+        | {
+            readonly caddyBinary: string;
+            readonly caddySha256: string;
+            readonly httpsPort: number;
+          }
+        | undefined
+      >
+    ) =>
+      tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation: "ps", ...options },
+        httpsSelection,
+        observe: ({ httpsPort }) => {
+          ports.push(httpsPort);
+          return Promise.resolve({
+            backend: "native",
+            status: "observed",
+            run: "a".repeat(32),
+            phase: "ready-observed",
+            items: [
+              { ...item, service: "db" },
+              {
+                ...item,
+                service: "web",
+                ...(httpsPort === 8443
+                  ? { address: "https://fixture.hack.local:8443" }
+                  : {}),
+              },
+            ],
+          });
+        },
+        frontendLost: () => Promise.resolve(false),
+      });
+    const selection = () =>
+      Promise.resolve({
+        caddyBinary: "/opt/caddy",
+        caddySha256: "0".repeat(64),
+        httpsPort: 8443,
+      });
+    try {
+      expect(await ps({ psWide: false }, selection)).toBe(0);
+      const table = written.join("");
+      expect(table).toContain("https://fixture.hack.local:8443");
+      // Only the service without a route has no address.
+      expect(table.match(/no address/g)).toHaveLength(1);
+      written.length = 0;
+      expect(await ps({ json: true }, selection)).toBe(0);
+      expect(
+        JSON.parse(written.join("")).data.items.map(
+          (entry: { readonly service: string; readonly address?: string }) => [
+            entry.service,
+            entry.address,
+          ]
+        )
+      ).toEqual([
+        ["db", undefined],
+        ["web", "https://fixture.hack.local:8443"],
+      ]);
+      // No HTTPS selection, or one that cannot be read: ps still answers.
+      written.length = 0;
+      expect(
+        await ps({ psWide: false }, () => Promise.resolve(undefined))
+      ).toBe(0);
+      expect(
+        await ps({ psWide: false }, () =>
+          Promise.reject(new Error("unreadable settings"))
+        )
+      ).toBe(0);
+      expect(written.join("")).not.toContain("https://");
+      expect(ports).toEqual([8443, 8443, undefined, undefined]);
+    } finally {
+      write.mockRestore();
+    }
+  }
+);
+
 // HACK-2823 (seen on a real VM at next.33): a `hack down` killed mid-recovery
 // left the next one refusing once with "run hack down again", which did not
 // work; `down --recover` did. The refusal names it, with the launcher in use.
@@ -1954,19 +2975,168 @@ test("HACK-2823: a stop refused over an interrupted recovery names down --recove
   }
 });
 
-test("HACK-2909: only a start that started and reserved nothing is a detached pre-VM refusal", () => {
-  const started = (outcome: NativeAuthoredProjectStartError["outcome"]) =>
-    nativeAuthoredStartStartedNothing(
-      new NativeAuthoredProjectStartError({
-        outcome,
-        canceled: false,
-        stage: "native-plan",
-        nativeCode: "native_graph_subset",
-      })
+// `up -d` and `up --json` start through a detached owner, which sends its
+// launcher the closed error thrown here. HACK-2909 sent it only for a start
+// that reserved nothing and HACK-2946 added an unanswered route; HACK-3012
+// sends it for every outcome, so there is no outcome left that reads
+// "startup was not confirmed". tests/native-detached-up.test.ts runs the
+// owner and the launcher.
+test("HACK-3012: a failed start throws its closed refusal for every outcome, with the cause its owner named", () => {
+  const cause = {
+    code: "graph_image_not_loaded",
+    service: "web",
+    reason:
+      "Service web: The image of this service is not loaded in the native VM; nothing of the service was created.",
+  };
+  const thrown = (
+    outcome: NativeAuthoredProjectStartError["outcome"],
+    ownerCause?: unknown
+  ): HackCliError => {
+    try {
+      nativeAuthoredStartFailureExit(
+        new NativeAuthoredProjectStartError({
+          outcome,
+          canceled: false,
+          stage: "runtime",
+          nativeCode: "graph_image_not_loaded",
+          ownerCause,
+        })
+      );
+    } catch (error) {
+      if (error instanceof HackCliError) {
+        return error;
+      }
+      throw error;
+    }
+    throw new Error("the failed start threw nothing");
+  };
+  const left = {
+    "not-started": "no native consumer was started",
+    removed: "exact native cleanup was confirmed",
+    unreserved:
+      "native runtime state was never reserved; the startup intent was retired and nothing is retained",
+    retained:
+      "startup evidence is retained; inspect owned state before retrying",
+  } as const;
+  for (const outcome of [
+    "not-started",
+    "removed",
+    "unreserved",
+    "retained",
+  ] as const) {
+    const error = thrown(outcome, cause);
+    expect(error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(error.message).toBe(
+      `Native authored startup failed (graph_image_not_loaded); stage runtime; ${left[outcome]}. Values omitted.\n${cause.reason}`
     );
-  expect(started("not-started")).toBe(true);
-  // Unknown or retained outcomes keep "startup was not confirmed".
-  for (const outcome of ["retained", "removed", "unreserved"] as const) {
-    expect(started(outcome)).toBe(false);
+    expect(error.detail).toEqual({
+      outcome,
+      canceled: false,
+      stage: "runtime",
+      nativeCode: "graph_image_not_loaded",
+      cause,
+    });
+    // An owner that named no cause adds no line and no detail.
+    const bare = thrown(outcome);
+    expect(bare.message).toBe(
+      `Native authored startup failed (graph_image_not_loaded); stage runtime; ${left[outcome]}. Values omitted.`
+    );
+    expect(bare.detail).toEqual({
+      outcome,
+      canceled: false,
+      stage: "runtime",
+      nativeCode: "graph_image_not_loaded",
+    });
+    // Anything that is not the closed cause shape is dropped.
+    expect(thrown(outcome, { ...cause, reason: "two\nlines" }).detail).toEqual(
+      bare.detail
+    );
+    expect(thrown(outcome, { ...cause, extra: "x" }).detail).toEqual(
+      bare.detail
+    );
   }
+});
+
+test("HACK-3012: a canceled start and an unanswered route do not repeat the owner's cause", () => {
+  const cause = {
+    code: "native_graph_foreground",
+    reason: "Runtime: The run ended before it was ready.",
+  };
+  const canceled = new NativeAuthoredProjectStartError({
+    outcome: "removed",
+    canceled: true,
+    stage: "runtime",
+    ownerCause: cause,
+  });
+  expect(canceled.ownerCause).toBeUndefined();
+  expect(canceled.message).not.toContain(cause.reason);
+  // A canceled start that retained nothing exits 130 and throws nothing.
+  expect(nativeAuthoredStartFailureExit(canceled)).toBe(130);
+  const unanswered = new NativeAuthoredProjectStartError({
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+    routeUnanswered: {
+      hostname: "fixture.hack.local",
+      port: 3000,
+      service: "web",
+      seen: "frontend",
+      statusCode: 502,
+      waitedMs: 30_000,
+    },
+    ownerCause: cause,
+  });
+  expect(unanswered.routeUnanswered).toBeDefined();
+  expect(unanswered.ownerCause).toBeUndefined();
+  expect(unanswered.message).not.toContain(cause.reason);
+});
+
+test("HACK-2946: an unanswered route is reported with the route and the port, in the message and in error.detail", () => {
+  const route = {
+    hostname: "fixture.hack.local",
+    port: 3000,
+    service: "web",
+    seen: "frontend" as const,
+    statusCode: 502,
+    waitedMs: 30_000,
+  };
+  const failed = (
+    outcome: NativeAuthoredProjectStartError["outcome"],
+    canceled = false
+  ) =>
+    new NativeAuthoredProjectStartError({
+      outcome,
+      canceled,
+      stage: "runtime",
+      routeUnanswered: route,
+    });
+  const refusal = nativeAuthoredStartRefusal(failed("removed"));
+  expect(refusal.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(refusal.message).toBe(
+    "Native authored startup failed; stage runtime; exact native cleanup was confirmed. Values omitted.\nThe route https://fixture.hack.local did not answer within 30 s: the native HTTPS frontend answered with status 502 by itself, and no answer came from port 3000 of service web. Check that the service listens on port 3000, on an address other containers can reach (0.0.0.0, not only 127.0.0.1). A service that needs longer to start needs a health check."
+  );
+  expect(refusal.detail).toEqual({
+    outcome: "removed",
+    canceled: false,
+    stage: "runtime",
+    route,
+  });
+  // A start that named no route keeps the detail it had.
+  expect(
+    nativeAuthoredStartRefusal(
+      new NativeAuthoredProjectStartError({
+        outcome: "removed",
+        canceled: false,
+        stage: "runtime",
+      })
+    ).detail
+  ).toEqual({ outcome: "removed", canceled: false, stage: "runtime" });
+
+  // A canceled start blames no route.
+  expect(failed("removed", true).routeUnanswered).toBeUndefined();
+  expect(nativeAuthoredStartRefusal(failed("removed", true)).detail).toEqual({
+    outcome: "removed",
+    canceled: true,
+    stage: "runtime",
+  });
 });

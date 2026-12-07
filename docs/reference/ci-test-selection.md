@@ -1,7 +1,7 @@
 # Pull-request CI evidence
 
 A PR uses a light tier by default: typecheck, lint/privacy, secret scan, docs
-checks when relevant, and selected Linux unit files on five Linux shards. It runs
+checks when relevant, and selected Linux unit files on four Linux shards. It runs
 no macOS jobs, Docker E2E shards or state-model job. Ready PRs changing CLI
 source (`src/`, `index.ts`, `packages/cli/`) retain the existing Linux x64
 Config compiler job, including its release build and relocated CLI acceptance.
@@ -34,7 +34,7 @@ The exception leaves the compiler, candidate, state-model, build and docs
 selections under the existing policy. The workflow checks both sides of
 renames. Integration pushes continue to qualify Docker under the existing
 push policy. The static guard tests stay selected in the Linux pool for
-ordinary PRs, including when the selector classifies them as platform-sensitive.
+ordinary PRs; they run in both pools.
 The task-catalog guard checks recipe provenance digests in `.hack/tasks.json`
 against the checkout.
 
@@ -149,15 +149,72 @@ its macOS hint checks in the macOS pool. A change to CLI commands or shared
 output modules therefore checks this contract before integration. This adds no
 macOS minutes per PR; the duration table budgets about four Linux seconds when
 the file is selected. `DOCTOR_OUTPUT_TESTS` does the same for the Doctor test
-files that the platform pattern would keep on macOS: a pull request that adds or
+files that would otherwise run only on macOS: a pull request that adds or
 rewords a Doctor row runs every Doctor test on its Linux shards, where the cases
 that need macOS skip themselves. Together they take about two Linux minutes when
 all are selected, most of it in `tests/doctor-fix-noninteractive.test.ts`. A
-test fails when a Doctor test file would run only on macOS. The
+test fails when a Doctor test file would run only on macOS.
+`tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
+the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
+on the Compose backend, which need no engine, and takes about ten Linux seconds.
+`tests/native-compose-engine-reads.test.ts` is listed for the opposite reason:
+the platform pattern would keep it on Linux, and its direct Engine API reads on
+a Unix socket also have to hold on macOS, where a Docker context is the usual
+selection.
+`tests/native-compose-storage-docker-client.test.ts` runs on both hosts for a
+different reason: each host's C compiler builds the fake Docker client of the
+storage command fixture, storage command tests of both pools use that client,
+and this file holds it to the shell client it replaces. It takes about a second.
+The
 deferral report separates files already run on Linux
 from files awaiting all execution; both still await macOS qualification.
 Each file retains its suite
 working directory and Bun preload.
+
+### Which pool a test file runs in
+
+The pool of a test file is stated in `scripts/test-pools.json` and nowhere else.
+The planner looks the file up. It reads no test source for this, so a word in a
+comment or a string cannot move a test, and a file changes pool only when the
+table changes in the same diff. A file the table does not name runs in the Linux
+pool.
+
+| Part of the table | Pool | What it lists |
+| --- | --- | --- |
+| `macos_platform` | macOS | Files whose code reads the host platform (`process.platform`, `platform()` of `node:os`), in the file or in a test helper function it imports |
+| `macos_cli_paths` | macOS | Files that start the CLI and assert on a path, a link or a file mode. Such tests have found Mac-only failures (a temp folder behind a symlink, a volume that ignores case) without naming a platform |
+| `macos_stated` | macOS | Files that need macOS for a reason the code does not show, each with the reason |
+| `linux_stated` | Linux | Files the two rules above would keep on macOS that run on Linux all the same, each with the reason |
+| `macos_unreviewed` | macOS | Files an earlier word match kept on macOS that nobody has checked since. Removing an entry sends the file to Linux. Do not add entries |
+| `linux_unreviewed` | Linux | Files the CLI rule would keep on macOS that ran only on Linux before the table existed. Do not add entries; a new file gets a reason in `linux_stated` |
+
+`tests/test-pools.test.ts` runs on every pull request and compares the table
+with the code. It parses the test files with the TypeScript compiler, so only
+code counts, and it follows imports through test helpers by name: a helper
+module with one platform-gated function gates only the tests that import that
+function. A new test file that reads the platform, or that starts the CLI and
+asserts on a path, fails this test until it is listed. The failure names the
+file, the place in code and the exact line to add or remove. A file with no such
+code that still needs macOS goes in `macos_stated`.
+
+```bash
+bun scripts/test-pool-scan.ts          # print what the table lacks
+bun scripts/test-pool-scan.ts --write  # rewrite the two scanned parts
+```
+
+The two scanned parts are a record of the code. The other four are decisions:
+review a diff that moves a file out of a macOS part as a loss of macOS coverage
+for that file.
+
+On macOS the temp folder is behind a symlink; on Linux only the symlinked
+`TMPDIR` step of shard 8 gives a test one. When a file that asserts on a link, a
+file mode or a path leaves the macOS pool, add it to
+`scripts/test-shard-symlink-temp-files.json`. The files that left the macOS pool
+when the table was introduced and make such an assertion are in that list.
+A file whose fixture resolves its temp root (`realpath`) before it builds any
+path may stay off that list; its `linux_stated` reason says so. The step runs
+after shard 8's own files and the planner does not balance it, so each file on
+the list lengthens shard 8.
 
 The candidate job follows its crate, its config-compiler path dependency, guest, launcher, helper/toolchain and CI
 inputs. The compiler's native host matrix follows its crate/build/toolchain/CI

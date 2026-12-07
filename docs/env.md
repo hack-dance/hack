@@ -228,28 +228,152 @@ values:
   never two of them. References work in `version: 1` and `version: 2` layers and
   need no project key.
 - Hack treats a reference as a secret everywhere it reports on values.
-- **This version records references but does not resolve them yet.** Any
-  command that loads the project's env values stops with
-  `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for a
-  variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs`,
-  `hack env get`, `hack env exec`, `hack env materialize` and host commands.
-  It stops before it reads the project key or hands any value to a process.
-  That is the whole guarantee in this version. In addition, on the Compose
-  engine, `up`, `restart`, `run` and `exec` check for a reference as soon as
-  they know which env they will use, before they write generated Compose files,
-  update the git exclude file or start anything. Steps that come before that
-  point still happen: prerequisite checks, and for a `--branch` instance the
-  record of when the branch was last used. The native engine, `down`, `logs`
-  and host commands have no early check. Unattended start does not start such
-  a project. The message names each variable and its
-  provider, never the reference. To run now, give the variable a value on this
-  machine with `hack env set --local KEY`; the machine-local value wins and the
-  shared reference stays in the file.
+- Store one with `hack env set --ref KEY=<reference>` (or
+  `hack env set --ref KEY <reference>`), with `--service` and `--local` as for
+  any value. It checks the form of the reference and writes it as given. It
+  contacts no provider and needs no project key. `hack env unset KEY` removes
+  it, and setting a value for the same name replaces it.
+- `hack env get KEY` resolves a reference and prints the value, byte for byte.
+  It resolves that one variable only, so another variable's reference that
+  cannot be supplied does not stop it. See
+  [1Password references](#1password-references) for how.
+- `hack env exec`, `hack env shell`, `hack host exec` and `hack host shell`
+  resolve the references of the one target they run for (`global`, or the
+  service named with `--service`, for the host or for Compose) and hand the
+  values to the command they start, in its environment and nowhere else.
+  - Only that target's winning entries count. A reference another service
+    holds is not resolved and does not stop the command.
+  - In a project that holds a reference, these commands also open only their
+    own target's encrypted values. An encrypted value of another service that
+    cannot be opened (a wrong or missing key for it) no longer stops them. In
+    a project with no reference they still check every value first, as before.
+  - Every reference is resolved before the command starts. If one cannot be
+    supplied, the command is not started at all.
+  - The same reference under two names is read once. References are read one
+    at a time, so approval prompts do not pile up.
+  - A reference may not supply a variable whose name starts with `DOCKER_`,
+    `COMPOSE_`, `BUILDKIT_`, `BUILDX_` or `HACK_`. Those are settings for the
+    tools, not values for your program, and the command refuses before it
+    contacts a provider. `hack env get` of such a variable still works.
+- On the Compose engine, `hack up`, `hack restart` and `hack run` resolve the
+  references of the project's services and deliver them to the containers.
+  - They resolve every reference that any service in the Compose file
+    receives, not only the services you name, because the generated env file
+    covers the whole project. Each different reference is read once per
+    command, one at a time.
+  - This is the first thing these commands do with the env: before they write
+    generated Compose files, update the git exclude file, run a lifecycle
+    command or start anything. If a reference cannot be supplied, nothing is
+    started and the project is left as it was. Steps that come before that
+    point still happen: prerequisite checks, and for a `--branch` instance
+    the record of when the branch was last used.
+  - A resolved value reaches a container through a generated `HACK_ENV_*`
+    variable in the environment of the `docker compose` process, the same way
+    as every other managed value (see [Runtime behavior](#runtime-behavior)).
+    It is never written to a file.
+  - **Your own Compose files cannot use a reference-backed variable.** Hack
+    never exports a resolved reference under its own name (the name is set
+    to an empty string for Compose on every command), so `${API_TOKEN}`
+    in `docker-compose.yml`, in a file it extends or in the `.env` beside it
+    would silently become an empty string. `up`, `restart` and `run` refuse
+    instead, before they contact a provider, when the Compose files use such
+    a variable or when Hack cannot tell (the file `include`s other projects,
+    `COMPOSE_FILE` or `COMPOSE_ENV_FILES` is set, or Compose cannot list the
+    model's variables). The service still gets the variable in its
+    environment; only substitution into the Compose file is unavailable. A
+    Compose file that names a `HACK_ENV_*` variable is refused too.
+  - **Lifecycle commands and other host processes do not receive references
+    yet.** A reference in the `global` scope is set to an empty string in the
+    environment of `lifecycle` hooks and processes (also for `hack down`
+    hooks), and the command prints one line that names the variables. It is
+    empty rather than absent so that a variable of the same name in your
+    shell does not stand in for it. A reference may not supply a variable
+    that a shared host helper reads (`upstreamEnv` or `env` of
+    `lifecycle.sharedHelpers`); `up`, `restart` and `run` refuse that before
+    they contact a provider.
+  - The env files, the Compose file, the `.env` beside it and the project
+    config are read before the first provider call and again after the last.
+    If any of them changed while a provider was answering (an approval can
+    take a while), the values are discarded and the command stops with
+    "changed while this command was running". Run it again.
+  - A reference in a scope that is not a service of the project's Compose
+    file is resolved and checked like any other, because a Compose file can
+    take services from other files.
+  - A changed secret in the provider is not noticed. Containers get the new
+    value on the next `hack restart`, or the next `hack up` that recreates
+    them. The stale-env warning of `hack exec` compares the reference text,
+    never the value, so it reports a changed reference and not a changed
+    secret.
+  - A reference may not supply a variable whose name starts with `DOCKER_`,
+    `COMPOSE_`, `BUILDKIT_`, `BUILDX_` or `HACK_`, or a variable Hack passes
+    on to Docker (proxy and TLS settings such as `HTTPS_PROXY`). Every
+    Compose command of the project refuses while such a reference is in use
+    by a service or in the `global` scope.
+- `hack exec`, `hack ps`, `hack logs`, `hack down`, `hack pull` and the
+  `hack data` commands start no provider. They leave references out, which
+  changes nothing for them: a running container already has its value, and
+  Hack never gives a reference to Compose to address the project with. So
+  stopping a project never depends on a provider or a sign-in.
+- **Not resolved yet:** the native engine, `hack env materialize`, unattended
+  (login) start, and a project that uses remote prerequisites. These stop
+  with `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for
+  a variable they would load, and hand no value to any process. The message
+  names each variable and its provider, never the reference. To run now, give
+  the variable a value on this machine with `hack env set --local KEY`; the
+  machine-local value wins and the shared reference stays in the file.
 - Commands that only read the env files never resolve a reference and start no
   provider program: `hack env list` (it shows `<external:provider>` with
   `--show-values`, and an `external` field with `--json`), `hack env explain`,
   the env checks in `hack doctor`, and project metadata. A reference can name a
   vault or an item, so only `hack env explain KEY` prints the reference itself.
+
+#### 1Password references
+
+A reference that starts with `op://` is read with the 1Password command line
+tool, `op`, which you install and sign in to yourself. Hack never asks for,
+reads or stores a 1Password credential. If 1Password asks you to approve the
+read, that prompt is 1Password's own.
+
+- Form: `op://<vault>/<item>/<field>` or
+  `op://<vault>/<item>/<section>/<field>`, each part 1 to 255 bytes, optionally
+  ending in `?attribute=` followed by one of `otp`, `type`, `value`, `title`,
+  `id`, `purpose`, `section`. Anything else is refused before a program runs.
+- What runs: `op read --no-newline -- <reference>`, with nothing on its
+  standard input, in a directory that is not your project, with your own
+  environment minus Hack's keys. Its output is the value, unchanged. Hack
+  allows it 10 seconds and 64 KiB.
+- Which `op`: the file named by `HACK_OP_PATH` when that is set (it must be an
+  absolute path), otherwise the first `op` in the absolute entries of your
+  `PATH`. Relative and empty `PATH` entries are skipped. An `op` that lies
+  inside the project, or inside any checkout of its repository, is never run,
+  directly or through a link: a repository must not be able to supply the
+  program that reads your vault. "Any checkout" means every checkout found
+  going up from the project folder (so a submodule or a nested repository does
+  not hide the repository around it), and for each of those its main checkout
+  and its linked worktrees. Hack reads that from the repositories' own files
+  and does not run `git` for it. If a repository is there but its layout
+  cannot be followed all the way, Hack runs no provider program and says so.
+  One case that always ends that way: a linked worktree of a repository made
+  with `git init --separate-git-dir`, because git records nowhere which folder
+  the main checkout is.
+  - If your home directory, or another folder above the project, is itself a
+    git checkout, an `op` anywhere under it is refused too. Install `op`
+    outside it, for example in a system directory.
+  - A separate clone of the same repository somewhere else on disk is not
+    covered.
+  - This rule is about which program Hack will use as the secret provider.
+    Hack still runs other tools, such as `git`, from your `PATH` as it always
+    has. Do not put a repository's own directories on your `PATH`.
+- When it fails, Hack says which variable and gives one of a few fixed
+  reasons: the program was not found, it did not answer in time, or it did not
+  return the value. 1Password's own message is never shown, logged or stored,
+  because it can contain what you asked for. "Did not return the value" covers
+  signed out, not allowed and no such item; run the same `op read` yourself to
+  see which.
+- Interrupting the command (Ctrl-C) ends `op` first.
+- A value that changed in 1Password is read again on the next
+  `hack env get`. Nothing is cached between commands and nothing is written
+  to disk.
 
 A layer that holds secrets written under a v2 project key has `version: 2` and an
 `id`:
@@ -641,8 +765,8 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack env materialize` | `--env`, `--service` | Writes `.hack/.env` once, at invocation. | Rerun `hack env materialize`. | Compatibility output for external tools; runtime injection does not depend on it. |
 | `hack env exec` | `--env`, `--service`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
 | `hack env shell` | `--env`, `--service`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
-| `hack host exec` | `--env`, `--scope`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
-| `hack host shell` | `--env`, `--scope`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
+| `hack host exec` | `--env`, `--scope`, `--service`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
+| `hack host shell` | `--env`, `--scope`, `--service`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
 | `hack config show` | `--env` | Reads the selected Compose checkout's layers and winning values. Secrets are shown as markers. | Rerun to read current files. | Compose projects. Requires `--json`. No runtime required. |
 | `hack config validate` | `--env` | Checks a Compose patch on stdin against the selected layers without decrypting env secrets. Patch mode requires `--stdin` and `--json` and omits `--file`, `--profile` and `--domain`. | Not needed. | Native validation with `--env` resolves the selection without reading managed env documents. It requires an authored project and cannot be combined with `--file`. |
 | `hack config apply` | `--env` | Checks and writes the Compose patch against the selected layers. | Env edits take effect the next time services start. | Compose projects. Requires `--json` and a patch on stdin. Does not restart services. |
@@ -1333,9 +1457,16 @@ with the original key. Copy `.hack.secret.key` from a machine that has it, or se
 `HACK_ENV_SECRET_KEY` to the same key. Do not run `hack env add --secret` there to
 "generate" a key: a new key cannot decrypt the existing values. When a command needs
 the key and finds none, its error says this instead of suggesting a new key.
+`hack down` and `hack logs` use the key when they find one, and otherwise leave
+encrypted values undecrypted, unless an encrypted global value could select the
+Docker engine or Compose project (Docker connection variables, `COMPOSE_*`), or
+the project's Compose files may use it (it appears in the Compose file or `.env`,
+or in `docker compose config --variables`), or, for `down`, the project has
+`down` lifecycle hooks.
 `hack env add --secret` and `hack env set --secret` refuse, before writing anything,
 when `HACK_ENV_SECRET_KEY` is set but no `.hack.secret.key` exists (a new key file
-would be used instead of that key), and when a secret already in the layer does not
+would be used instead of that key; pass `--key-env HACK_ENV_SECRET_KEY` to use the
+environment's key for that run), and when a secret already in the layer does not
 open under the key readers use (the layer would end up with mixed keys). Replacing
 the one entry being set is allowed. `hack doctor`'s `secret integrity` check reports
 a layer whose secrets do not all open under one key, naming the secrets that do not
@@ -1832,6 +1963,24 @@ the same way in both formats). `--service global`, or no `--service`, still work
 env layers first. Preview with `hack env migrate --json`, then use
 `hack env migrate --apply`, which also converts projects with only `.hack/.env`.
 Then set or unset the service-scoped value.
+
+Hack reads the legacy `.hack/.env` only for variables that the legacy contract
+(`hack.env.json`) declares. In a project with no env layers, `hack env set KEY value` for a
+variable the contract does not declare (or with no contract at all) still writes
+`.hack/.env`, and then warns that Hack will not read it: `hack env get`, `hack env explain`,
+`hack env exec` and the env Hack gives to services leave the value out. The same warning
+follows `hack env set --secret` for an undeclared variable. Compose may still use the file
+itself, when the Compose file substitutes `${KEY}` from it or a service lists it under
+`env_file`. Hack manages and delivers values that live in env layers;
+`hack env migrate --json` shows whether the project can be moved to them. That migration
+refuses when it would change what a service receives, for example when a service does not
+list `.env` in `env_file`.
+
+With `HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK=1` and the keychain as the secret store, a
+legacy `hack env unset KEY` still removes the key from `.hack/.env` and reports that the
+secret store was not checked. When Hack reads that variable from the keychain in this
+project (the contract declares it as a secret, or declares it at all while plaintext is
+mirrored to the backend), the command exits 1, because the value may still be there.
 
 Values migrated from `.hack/.env` live in the machine-local layer, and a later layer wins
 over a more specific scope in an earlier one. So to override a migrated key for one service,

@@ -30,12 +30,41 @@ struct CacheState {
     disk_reserved: u64,
 }
 
+/// Told when the download of an archive starts (`true`) and when it ends (`false`), with
+/// the pinned reference.
+type DownloadReporter = Box<dyn Fn(bool, &str) + Send + Sync>;
+
 #[derive(Default)]
 struct ImageCache {
     state: Mutex<CacheState>,
     changed: Condvar,
     importer: Mutex<()>,
     pins: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// Set only for a request that asked for the report (HACK-3032). No other request,
+    /// batch or build reports a download.
+    download_report: Option<DownloadReporter>,
+}
+
+/// One archive download as its request's reporter sees it: the start when this is made,
+/// the end when it is dropped, whatever the download's result.
+struct DownloadReport<'a>(Option<(&'a DownloadReporter, &'a str)>);
+
+impl<'a> DownloadReport<'a> {
+    fn begin(cache: &'a ImageCache, reference: &'a str) -> Self {
+        let report = cache.download_report.as_ref();
+        if let Some(report) = report {
+            report(true, reference);
+        }
+        Self(report.map(|report| (report, reference)))
+    }
+}
+
+impl Drop for DownloadReport<'_> {
+    fn drop(&mut self) {
+        if let Some((report, reference)) = self.0 {
+            report(false, reference);
+        }
+    }
 }
 
 impl ImageCache {
@@ -670,6 +699,38 @@ pub fn ensure_with(
     )
 }
 
+/// [`ensure_with`] for a caller that asked to be told when the image's archive is
+/// downloaded (`runtime ensure-image ... --json --report-download`, HACK-3032). Just
+/// before the registry download of an archive starts it writes
+/// `hack.image-wait:working <pinned reference>` to stderr, and
+/// `hack.image-wait:finished <pinned reference>` when that download ends, whatever its
+/// result. An image that is loaded in the guest, or whose archive the host already
+/// holds, writes nothing, and so does a request that fails before it selects an archive.
+pub fn ensure_reporting_download(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    platform: PlatformPolicy,
+) -> Result<EnsuredImage, CandidateError> {
+    let _fence = super::image_build::wait_for_image_fence(candidate, policy)?;
+    let cache = ImageCache {
+        download_report: Some(Box::new(|working: bool, reference: &str| {
+            let state = if working { "working" } else { "finished" };
+            eprintln!("hack.image-wait:{state} {reference}");
+        })),
+        ..ImageCache::default()
+    };
+    timed_acquire(
+        Step::ImageEnsure,
+        candidate,
+        reference,
+        policy,
+        platform,
+        true,
+        (&cache, None),
+    )
+}
+
 type ImageBatchEntry = (usize, Result<EnsuredImage, CandidateError>, u64);
 
 /// Distinct references can prepare archives together. Only the existing loader imports.
@@ -1210,7 +1271,12 @@ fn ensure_pinned_coordinated(
         };
         drop(state);
         let dir = &reservation.path;
-        let acquired = acquire(&reference, &dir.join("image.tar"), platform, limit)?;
+        // A cache that reports is an `ensure-image` request's: its acquisition is a
+        // registry download (an offline request returned before this call).
+        let acquired = {
+            let _download = DownloadReport::begin(coordinator, &reference);
+            acquire(&reference, &dir.join("image.tar"), platform, limit)
+        }?;
         if !platform.candidates().contains(&acquired.platform) {
             return Err(refused(
                 "Acquired image platform is outside the requested platform policy.",
@@ -1581,6 +1647,81 @@ mod tests {
         let root = f.1.state_root.join("artifacts");
         assert_eq!(fs::read_dir(root.join("image-staging")).unwrap().count(), 0);
         assert_eq!(usage(&f.1, &root.join("images")).unwrap(), (1, 7));
+    }
+
+    /// HACK-3032: a request that asked for it is told when an archive download starts and
+    /// ends, also when the download fails; a reused archive and a request that did not
+    /// ask report nothing.
+    #[test]
+    fn a_download_is_reported_only_to_a_cache_that_asked_and_only_when_it_happens() {
+        let f = Fixture::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let reporting = || {
+            let seen = Arc::clone(&seen);
+            ImageCache {
+                download_report: Some(Box::new(move |working: bool, reference: &str| {
+                    seen.lock().unwrap().push((working, reference.to_owned()));
+                })),
+                ..ImageCache::default()
+            }
+        };
+        let ensure = |cache: &ImageCache, id: usize, fails: bool| {
+            ensure_pinned_coordinated(
+                (&f.1, cache),
+                &pin(id),
+                &ImagePolicy::default(),
+                PlatformPolicy::Native,
+                |_, _| panic!("no platform lookup"),
+                |reference, path, platform, limit| {
+                    // The start is reported before the download, the end not before it ends.
+                    assert_eq!(*seen.lock().unwrap().last().unwrap(), (true, pin(id)));
+                    if fails {
+                        return Err(refused("fixture acquisition failed"));
+                    }
+                    acquire(reference, path, platform, limit)
+                },
+                |_, _, _, _| Ok(()),
+            )
+        };
+        assert!(!ensure(&reporting(), 1, false).unwrap().archive_reused);
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            [(true, pin(1)), (false, pin(1))]
+        );
+        // The archive is on the host now: it is loaded without a download.
+        let reused = ensure_pinned_coordinated(
+            (&f.1, &reporting()),
+            &pin(1),
+            &ImagePolicy::default(),
+            PlatformPolicy::Native,
+            |_, _| panic!("no platform lookup"),
+            |_, _, _, _| panic!("a cached archive is not downloaded"),
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert!(reused.archive_reused);
+        assert!(seen.lock().unwrap().is_empty());
+        // A download that fails is reported as started and ended.
+        assert_eq!(
+            ensure(&reporting(), 2, true).unwrap_err().message,
+            "fixture acquisition failed"
+        );
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            [(true, pin(2)), (false, pin(2))]
+        );
+        // A request that did not ask is told nothing.
+        ensure_pinned_coordinated(
+            (&f.1, &ImageCache::default()),
+            &pin(3),
+            &ImagePolicy::default(),
+            PlatformPolicy::Native,
+            |_, _| panic!("no platform lookup"),
+            acquire,
+            |_, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

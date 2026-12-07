@@ -7,8 +7,12 @@ import {
   HackCliError,
 } from "../lib/cli-result.ts";
 import { beginComposeBuildWarnings } from "../lib/compose-build-privacy.ts";
-import { setNoInteractiveFlag } from "../lib/interactivity.ts";
+import {
+  isExplicitlyNonInteractive,
+  setNoInteractiveFlag,
+} from "../lib/interactivity.ts";
 import { closeLifecycleProgress } from "../lib/lifecycle-progress.ts";
+import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { reserveStdoutForMachineOutput } from "../lib/machine-stdout.ts";
 import {
   MissingProjectContextError,
@@ -17,6 +21,7 @@ import {
 import { LegacyComposeAdoptionSelectionError } from "../lib/native-compose-adoption-marker.ts";
 import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
+import { ProjectEnvValueDecryptError } from "../lib/project-env-decrypt-error.ts";
 import {
   type EngineSelection,
   runtimeEngineScope,
@@ -37,6 +42,7 @@ import {
   parseOptionsForCommand,
   parsePositionalsForCommand,
   resolveCommand,
+  scannedCommandPath,
 } from "./command.ts";
 import { resolveRequestedEnvName } from "./env-selection.ts";
 import { printHelpForPath } from "./help.ts";
@@ -175,6 +181,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       error,
       jsonRequested,
       handlerPath,
+      usagePath: handlerPath ?? usagePathFromArgv(CLI_SPEC, argv),
       startSelector,
       logFollowJson:
         jsonRequested &&
@@ -252,17 +259,32 @@ async function resolveInvocationEngine(input: {
   return undefined;
 }
 
-function isFollowLogs(argv: readonly string[]): boolean {
+export function isFollowLogs(argv: readonly string[]): boolean {
   try {
     const parsed = parseCliArgv(CLI_SPEC, argv, { allowUnknownOptions: true });
+    // The same decision `hack logs` makes (HACK-2938).
     return (
       resolveCommand(CLI_SPEC, parsed.positionals).command?.name === "logs" &&
-      parsed.values["no-follow"] !== true
+      resolveLogsFollow({
+        follow: parsed.values.follow === true,
+        noFollow: parsed.values["no-follow"] === true,
+        explicitlyNonInteractive:
+          parsed.values["no-interactive"] === true ||
+          isExplicitlyNonInteractive(),
+      })
     );
   } catch {
     // A missing option value can defeat even permissive parsing. The direct
     // command spelling is still unambiguous; do not infer it from option values.
-    return argv[0] === "logs" && !argv.includes("--no-follow");
+    return (
+      argv[0] === "logs" &&
+      resolveLogsFollow({
+        follow: argv.includes("--follow") || argv.includes("-f"),
+        noFollow: argv.includes("--no-follow"),
+        explicitlyNonInteractive:
+          argv.includes("--no-interactive") || isExplicitlyNonInteractive(),
+      })
+    );
   }
 }
 
@@ -315,6 +337,11 @@ export async function handleRunCliError(opts: {
   readonly error: unknown;
   readonly jsonRequested: boolean;
   readonly handlerPath?: readonly string[];
+  /**
+   * The deepest command the arguments named, when parsing failed before a
+   * handler took the request: its help is printed instead of the root help.
+   */
+  readonly usagePath?: readonly string[];
   readonly logFollowJson?: boolean;
   readonly startSelector?: {
     readonly path?: string;
@@ -358,7 +385,9 @@ export async function handleRunCliError(opts: {
     // Do not use the UI logger here: clack writes errors to stdout.
     process.stderr.write(`ERROR: ${error.message}\n`);
     if (opts.handlerPath === undefined) {
-      await printHelpForPath(CLI_SPEC, []);
+      // The arguments were wrong: show the help of the command they named
+      // (HACK-2938), and the root help only when they named none.
+      await printHelpForPath(CLI_SPEC, opts.usagePath ?? []);
     } else {
       process.stderr.write(`${usageHint(opts.handlerPath)}\n`);
     }
@@ -399,6 +428,9 @@ export async function handleRunCliError(opts: {
     // A known refusal: its message is the whole report. A stack would only
     // repeat it with internal frames.
     logger.error({ message: error.message });
+    if (error instanceof ProjectEnvValueDecryptError) {
+      logger.error({ message: error.hint });
+    }
     logDebugStack(error);
     return 1;
   }
@@ -500,14 +532,41 @@ function selectedProjectBlocker(
 }
 
 /** One-line pointer to a command's help, printed after a handler refusal. */
+/**
+ * The command path argv names, for the help shown after a parse error. It
+ * uses the parser's own scan, so an option value is never read as a command.
+ */
+export function usagePathFromArgv(
+  cli: typeof CLI_SPEC,
+  argv: readonly string[]
+): readonly string[] {
+  return scannedCommandPath(cli, argv);
+}
+
 export function usageHint(path: readonly string[]): string {
   return `See \`${["hack", ...path].join(" ")} --help\` for usage.`;
 }
 
-/** Known errors show their stack only on request (`HACK_DEBUG=1`). */
+/** The `at` lines of a stack, without its leading `Name: message` text. */
+const STACK_FRAME_LINE = /^\s+at /;
+
+/**
+ * Known errors show their stack only on request (`HACK_DEBUG=1`), and only its
+ * frames: the message was just printed, so the stack's own copy of it (which
+ * starts `HackCliError: ...`) would print the refusal a second time
+ * (HACK-3054). A stack with no frames prints nothing.
+ */
 function logDebugStack(error: Error): void {
-  if (isTruthyEnv(process.env.HACK_DEBUG) && error.stack) {
-    logger.error({ message: error.stack });
+  if (!(isTruthyEnv(process.env.HACK_DEBUG) && error.stack)) {
+    return;
+  }
+  const frames = error.stack
+    .split("\n")
+    .filter((line) => STACK_FRAME_LINE.test(line));
+  if (frames.length > 0) {
+    logger.error({
+      message: `${error.name} stack (HACK_DEBUG=1):\n${frames.join("\n")}`,
+    });
   }
 }
 

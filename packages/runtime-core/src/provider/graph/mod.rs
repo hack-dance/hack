@@ -513,6 +513,26 @@ fn directory(candidate: &Candidate, run: &str) -> Result<PathBuf, CandidateError
     }
     Ok(candidate.state_root.join("run/graphs").join(run))
 }
+/// Whether a native-format run keeps a journal under this run id, live or in
+/// the bounded history of removed runs (`run/native-graph-archive`): a removed
+/// run moves there once other runs are created, and a caller holding only its
+/// id (a shared HTTPS lease still to release) must keep reading it as
+/// native-format. Anything other than a confirmed absence counts as present.
+fn native_journal_exists(candidate: &Candidate, run: &std::ffi::OsStr) -> bool {
+    ["run/native-graphs", "run/native-graph-archive"]
+        .iter()
+        .any(|parent| {
+            !fs::symlink_metadata(candidate.state_root.join(parent).join(run))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+/// Whether a Compose-format run keeps a journal under this run id. Anything
+/// other than a confirmed absence counts as present.
+#[cfg(feature = "native-config-plan")]
+pub(super) fn compose_journal_exists(candidate: &Candidate, run: &str) -> bool {
+    !fs::symlink_metadata(candidate.state_root.join("run/graphs").join(run))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
 fn inspect_resource(
     engine: &impl Inspection,
     receipt: &Receipt,
@@ -978,30 +998,32 @@ struct ScopedSpawnFault {
 }
 
 #[cfg(test)]
-static SCOPED_SPAWN_FAULT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    /// The spawn fault the test on this thread armed. It belongs to that thread:
+    /// a fault shared by the process was taken by whichever test ran a batch of
+    /// the armed name first, so two tests that run in one process failed as a
+    /// pair (HACK-3002).
+    static SCOPED_SPAWN_FAULT: std::cell::Cell<Option<ScopedSpawnFault>> = const { std::cell::Cell::new(None) };
+}
 
-#[cfg(test)]
-static SCOPED_SPAWN_FAULT: std::sync::Mutex<Option<ScopedSpawnFault>> = std::sync::Mutex::new(None);
-
+/// Fail the worker spawn at `fail_on_index` of the next batch named `batch_name`
+/// that `action` runs on this thread.
 #[cfg(test)]
 pub(super) fn with_scoped_spawn_failure_at<T>(
     batch_name: &'static str,
     fail_on_index: usize,
     action: impl FnOnce() -> T,
 ) -> T {
-    let _serial = SCOPED_SPAWN_FAULT_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            *SCOPED_SPAWN_FAULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            SCOPED_SPAWN_FAULT.set(None);
         }
     }
-    *SCOPED_SPAWN_FAULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(ScopedSpawnFault {
+    SCOPED_SPAWN_FAULT.set(Some(ScopedSpawnFault {
         batch_name,
         fail_on_index,
-    });
+    }));
     let _reset = Reset;
     action()
 }
@@ -1035,17 +1057,12 @@ where
         return vec![work(&items[0])];
     }
     #[cfg(test)]
-    let fail_at = {
-        let mut guard = SCOPED_SPAWN_FAULT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fault) = guard.as_ref()
-            && fault.batch_name == batch_name
-        {
-            let idx = fault.fail_on_index;
-            *guard = None;
-            Some(idx)
-        } else {
-            None
+    let fail_at = match SCOPED_SPAWN_FAULT.get() {
+        Some(fault) if fault.batch_name == batch_name => {
+            SCOPED_SPAWN_FAULT.set(None);
+            Some(fault.fail_on_index)
         }
+        _ => None,
     };
     std::thread::scope(|scope| {
         enum Slot<'scope, R> {
@@ -3365,6 +3382,18 @@ fn run_inputs(
         driver.check_cancelled()?;
     }
     state::private_directory(root.parent().expect("graph parent"))?;
+    // HACK-2908: bridge slots and host publications are keyed by run id alone,
+    // and a native-format run keeps its journal elsewhere. Under this provider
+    // lease, an id that already names a native-format run is never reused.
+    if root
+        .file_name()
+        .is_some_and(|run| native_journal_exists(candidate, run))
+    {
+        return Err(error(
+            "graph_run_id",
+            "This graph attempt ID already names a native-format run; nothing was created.",
+        ));
+    }
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&root)
@@ -3601,6 +3630,15 @@ pub fn inspect_with_startup_wait(
     run: &str,
     startup_wait: bool,
 ) -> Result<Snapshot, CandidateError> {
+    // HACK-2908: a native-format run keeps its own journal. Name that
+    // plainly, so a caller that holds only a run id (the shared HTTPS owner)
+    // knows to ask `graph native inspect` instead of reading this as absent.
+    if native_journal_exists(candidate, std::ffi::OsStr::new(run)) {
+        return Err(error(
+            "graph_native_run",
+            "This run is a native-format run; inspect it with graph native inspect.",
+        ));
+    }
     #[cfg(target_os = "macos")]
     if unreserved(candidate, run)? {
         return Err(error(
@@ -5057,6 +5095,23 @@ fn resolve_named_user(
     Ok(())
 }
 
+/// The code of a start whose service names an image the native VM does not hold.
+const IMAGE_NOT_LOADED: &str = "graph_image_not_loaded";
+
+/// The refusal of a pinned image the engine does not have (HACK-3012). The engine's
+/// own not-found answer names neither the cause nor the service, and a start that
+/// ends on it leaves the user nothing to act on. Every other failure passes unchanged.
+fn image_not_loaded(service: &str, failure: CandidateError) -> CandidateError {
+    if failure.code != "engine_not_found" {
+        return failure;
+    }
+    error(
+        IMAGE_NOT_LOADED,
+        "The image of this service is not loaded in the native VM; nothing of the service was created.",
+    )
+    .with_service(service)
+}
+
 fn verify_images(
     engine: &Engine<'_>,
     resources: &BTreeMap<String, Resource>,
@@ -5074,14 +5129,16 @@ fn verify_images(
             .get(&format!("container:{service}"))
             .filter(|resource| resource.kind == Kind::Container)
             .ok_or_else(|| error("graph_image", "Selected service has no container resource."))?;
-        let image = engine.request(
-            Method::GET,
-            &format!(
-                "/v1.53/images/{}/json",
-                resource.image.as_deref().expect("image")
-            ),
-            None,
-        )?;
+        let image = engine
+            .request(
+                Method::GET,
+                &format!(
+                    "/v1.53/images/{}/json",
+                    resource.image.as_deref().expect("image")
+                ),
+                None,
+            )
+            .map_err(|failure| image_not_loaded(&resource.key, failure))?;
         if image["Id"].as_str() != resource.image.as_deref()
             || !admitted_architecture(engine, resource, &image)
         {
@@ -5151,6 +5208,44 @@ fn verify_images(
 }
 
 #[cfg(test)]
+mod image_not_loaded_tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_image_the_engine_does_not_have_is_named_with_its_service() {
+        // The engine's own answer carries a formatted message, which never leaves the runtime.
+        let absent = CandidateError::new("engine_not_found", format!("status {}", 404));
+        assert!(!absent.message_fixed);
+        let refused = image_not_loaded("web-1.api_x", absent);
+        assert_eq!(refused.code, IMAGE_NOT_LOADED);
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            json!({
+                "code": "graph_image_not_loaded",
+                "message": "The image of this service is not loaded in the native VM; nothing of the service was created.",
+                "message_fixed": true,
+                "service": "web-1.api_x"
+            })
+        );
+    }
+
+    #[test]
+    fn every_other_engine_failure_passes_unchanged() {
+        for code in [
+            "engine_rejected",
+            "engine_protocol",
+            "native_graph_canceled",
+        ] {
+            let failure = CandidateError::new(code, format!("status {}", 500));
+            let passed = image_not_loaded("web", failure);
+            assert_eq!(passed.code, code);
+            assert_eq!(passed.message, "status 500");
+            assert!(passed.service.is_none() && !passed.message_fixed);
+        }
+    }
+}
+
+#[cfg(test)]
 mod rosetta_mount_tests {
     use super::*;
 
@@ -5205,6 +5300,28 @@ mod parallel_wave_review_tests {
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+
+    /// HACK-3002: the spawn fault a test arms is taken only by a batch that
+    /// test's own thread runs. A fault shared by the process was taken by another
+    /// test's batch of the same name, and both tests failed.
+    #[test]
+    fn an_armed_spawn_fault_is_not_taken_by_a_batch_on_another_thread() {
+        let batch = || {
+            run_scoped_batch(
+                "scoped_fault_owner",
+                &[0_u8, 1],
+                |_| false,
+                || false,
+                |_| true,
+            )
+        };
+        with_scoped_spawn_failure_at("scoped_fault_owner", 1, || {
+            let other = std::thread::spawn(batch).join().unwrap();
+            assert_eq!(other, [true, true], "another thread's batch took the fault");
+            assert_eq!(batch(), [true, false], "the arming thread's batch takes it");
+        });
+        assert_eq!(batch(), [true, true], "the fault is cleared after use");
+    }
 
     struct ShortHomeCleanup {
         link: PathBuf,

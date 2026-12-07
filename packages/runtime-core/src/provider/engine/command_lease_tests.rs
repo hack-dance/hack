@@ -550,6 +550,7 @@ fn the_authored_run_requester_waits_before_it_contacts_the_owner() {
         "web",
         &["true".to_owned()],
         None,
+        None,
     )
     .err()
     .unwrap();
@@ -586,6 +587,7 @@ fn the_authored_exec_requester_waits_before_it_contacts_the_owner() {
         &"a".repeat(32),
         "web",
         &["true".to_owned()],
+        None,
         None,
     )
     .err()

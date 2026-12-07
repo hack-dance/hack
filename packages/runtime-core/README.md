@@ -36,8 +36,57 @@ publish first into the Compose-format `RoutingPlan` (hostnames and port): exactl
 service, on an HTTPS origin with the default port. More than one route, another
 hostname, any alias (including the one derived from `oauth`), `open`, a branch
 instance and an HTTPS upstream refuse with `native_graph_subset`. It is intent only:
-`compile` and `review` still refuse every project that sets `routes` until a native
-graph owner publishes the route, so `hack up` does not start a host that never answers.
+`compile` and `review` still refuse every project that sets `routes`.
+
+Only a publishing owner admits that route. A native graph source with
+`"publish_route": true` (ordinary sources only, never with frontend hooks) makes
+`graph native plan` review it and `graph native serve` own it: the routed service's
+resource carries the `RoutingPlan` in the native journal, and after the run is ready the
+owner reserves a bridge slot, starts the guest relay, launches the same
+`graph publish-bridge` child a Compose-format owner launches and waits until the host
+publication is observed. It reports ready only then. The run's cleanup retires the
+publication, the relay and the slot before any container stops, for the owner and for the
+dead-owner recovery alike. A publisher that exits under a ready run stops the run with
+`native_graph_route_lost`. The publisher runs in a session of its own, so the
+recovery after a killed owner, which first proves that owner's session and group empty,
+is not refused by the publisher its own cleanup is about to stop. `graph bridges --run-id` reads a native run through its own
+journal. The route is admitted while the service meets its own readiness (started, or its
+exec readiness healthy); there is no separate HTTP route probe yet. A killed publisher
+is noticed in about ten seconds. The ownerless `graph native run` refuses a publishing
+source with `native_graph_route_owner`. The checked model is
+`tests/models/tla/native-route-publication`
+([chart](../../docs/reference/state-charts/native-route-publication.svg)).
+
+`hack up` sets `publish_route` for a native-format project whose routes are that one
+shape, when native HTTPS is configured and the project has no frontend hooks; every
+other routed project still refuses. The source also carries the frontend's
+`"global_domain"` (the machine's `default_domain`), so the runtime's review resolves
+the same hostname the frontend reviewed. After the owner reports ready, the frontend
+takes the shared HTTPS lease for the run, waits until the host answers through it, and
+only then reports the project ready; it releases the lease after the run is proven
+removed. The lease identity is recorded beside the run record before the request is
+sent, so `hack down` releases the lease of a frontend that was killed. A frontend whose
+release is refused stops the run as usual and keeps only that record; the next `hack up`
+of that project instance releases the recorded lease before it starts, and refuses if it
+still cannot; `hack down` with nothing else retained releases it too. A lease of an
+owner that was retired after it exited is normally verified on the lease's own boot;
+once that boot has ended, a native-format run is verified on the current boot instead
+(its journal of the ended boot is `removed` and nothing of it is left), and
+`graph bridges` answers for such a run. A release the shared owner already acknowledged is final for these callers.
+A removed run stays readable as native-format after its journal moves to the bounded
+history (`graph inspect` still answers `graph_native_run`, and the bridge fence reads it
+with no endpoint); the history does not evict a removed run's journal while a shared HTTPS
+lease naming that run is unsettled (the live owner keeps it, or it was archived with an
+earlier boot's owner and has no record of its own yet), so a refused release can be
+retried however many other runs come and go. A settlement the runtime recorded in such
+an archive is final for these callers, so a retry after a lost reply needs no journal. When the pool boot ended under the run, the release archives the earlier
+boot's shared HTTPS owner; `runtime archive-previous-boot-shared-https` proves a
+native-format run from its own journal (`removed` on the ended boot, owner unpublished,
+no resource, bridge slot or hostname publication left). The shared HTTPS
+owner verifies a native-format run through `graph native inspect`: Compose-format
+`graph inspect` answers `graph_native_run` for such a run id. The checked model is
+`tests/models/tla/native-route-lease`
+([chart](../../docs/reference/state-charts/native-route-lease.svg)).
 
 `project::native::review` validates the same subset without acquiring private values.
 Its hash-only identity includes the authored semantic hash, local-resolution hash,
@@ -387,6 +436,18 @@ optional `profiles`, and compiler-owned `env_metadata`. Its `overlay` is `"inher
 (also the omission default), `"base"`, or `{"named":"NAME"}`; null refuses. The source
 and authored files are rechecked before private preparation and effects. It returns
 a native `review_id`; Compose plan IDs and normalized-input fields are not accepted.
+The envelope may carry `image_pins` (HACK-3008): a map from an authored image
+reference, a tag or a `repository@sha256:` digest, to the `sha256:` content ID the
+caller found or pulled for it. The runtime pulls nothing for a native source. A pinned
+workload runs the content ID. Every entry must name the authored image of a selected
+workload (`native_image_pins` otherwise), a content ID is never pinned again, and a
+reference that no entry resolves still refuses with `native_graph_admission`. The
+review then carries `image_pins_hash`, the hash of the map, so `run|serve
+--expect-review` refuses any other pins for the same authored files. Without the
+field, or with an empty map, the review is byte for byte what it was. The CLI sets
+the field for a native-format project: it resolves each tag and repository digest with
+`runtime ensure-image` before its plan stage
+([image references](../../docs/reference/native-authored-commands.md#image-references)).
 Optional `run|serve --environment-stdin` receives a bounded private pipe envelope with
 `version: 2`, `kind: "native-graph-environment"`, `review`, `run`,
 `lifetime_seconds` (1..300), and selected source-keyed `services`. Public selection

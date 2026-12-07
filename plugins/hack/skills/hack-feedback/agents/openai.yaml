@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Feedback"
+  short_description: "Draft privacy-reviewed Hack bug reports"
+  default_prompt: "Use $hack-feedback to draft a privacy-reviewed offline issue report about this Hack problem."
+
+policy:
+  allow_implicit_invocation: true

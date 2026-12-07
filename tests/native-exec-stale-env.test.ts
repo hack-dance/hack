@@ -639,8 +639,10 @@ describe("authored native exec stale env check", () => {
       },
     });
 
+    // HACK-2944: the exec itself receives the values resolved now; only the
+    // running service still has the env it started with.
     expect(warning).toBe(
-      buildStaleNativeEnvWarning({ service: "web", exec: "started" })
+      buildStaleNativeEnvWarning({ service: "web", exec: "fresh" })
     );
     // The same public selectors startup used are resolved again.
     expect(selections).toEqual([{ overlay: "qa", profiles: ["extra"] }]);
@@ -974,10 +976,14 @@ describe("authored native command wiring", () => {
             fingerprint({ web: { [KEY]: SECRET_BEFORE } })
           );
           request.onReady?.(
-            // Only readiness is observed by this notification seam; it grants
-            // no receipt authority and does not exercise receipt admission.
+            // This notification seam observes the receipt's readiness and
+            // its resources (for the route address, HACK-3013); it grants no
+            // receipt authority and does not exercise receipt admission. A
+            // parsed receipt always has `resources`; this run has no route.
             {
-              record: { receipt: { readiness: { web: "started" } } },
+              record: {
+                receipt: { readiness: { web: "started" }, resources: {} },
+              },
             } as unknown as Parameters<NonNullable<typeof request.onReady>>[0],
             { projectName: "fixture" }
           );

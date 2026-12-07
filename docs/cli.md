@@ -232,7 +232,8 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
 
   `tests/missing-project-error-code.test.ts` pins each command that takes `--path`.
 - Known Hack errors and closed native runtime refusals print their message only, never a stack
-  trace; set `HACK_DEBUG=1` to add the stack. Unexpected exceptions always print their stack.
+  trace; set `HACK_DEBUG=1` to add the stack's frames after the message (the message is not
+  printed again). Unexpected exceptions always print their stack.
 - `--no-interactive` (or `HACK_NO_INTERACTIVE=1`) is a global flag: commands never prompt — they
   apply documented defaults or fail fast with `E_INTERACTIVE_REQUIRED`.
 - A run whose stdin or stdout is not a TTY (piped input, an agent harness, CI) is treated the same
@@ -546,7 +547,10 @@ When a carrier budget or the whole-phase cap runs out, the command reports the
 closed effect reason `storage-budget` in `error.detail.native_compose_effect_refusal`,
 and the human summary names `HACK_NATIVE_STORAGE_TIMEOUT_MS`. A refusal with its own
 cause, such as a helper policy refusal, keeps that reason even when it is caught after
-the carrier deadline; raising the storage budget does not address it. Exhaustion leaves the
+the carrier deadline; raising the storage budget does not address it. The reason
+`engine-inventory-changed` means that other containers or volumes on the same Docker
+engine were created or removed during every attempt of one storage check; retry when
+that activity settles. Exhaustion leaves the
 same retained, uncertain state as any other storage refusal; inspect saved state
 before retrying.
 

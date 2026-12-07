@@ -5,6 +5,12 @@ import { dirname, join, resolve } from "node:path";
 import { fullPushPlan } from "../scripts/ci-pr-plan.ts";
 import { CI_JOBS } from "../scripts/prerelease-plan.ts";
 import {
+  EMPTY_TEST_POOL_TABLE,
+  formatTestPoolTable,
+  TEST_POOL_TABLE_PATH,
+  type TestPoolTable,
+} from "../scripts/test-pools.ts";
+import {
   bunFilesRan,
   bunTestFile,
   classifyFileRun,
@@ -63,11 +69,20 @@ const FIXTURE_SUITES: readonly TestSuite[] = [
   { id: "db", cwd: "packages/db", root: "packages/db" },
 ];
 
-/** A throwaway Git work tree with test files; nothing is committed. */
+/** A pool table that names only the files of the given parts. */
+function poolTable(macos: Partial<TestPoolTable> = {}): TestPoolTable {
+  return { ...EMPTY_TEST_POOL_TABLE, ...macos };
+}
+
+/**
+ * A throwaway Git work tree with test files; nothing is committed. It holds
+ * an empty duration table and a pool table (empty unless `pools` is given).
+ */
 async function fixtureRepo(opts: {
   readonly files: readonly string[];
   readonly gitignore?: string;
   readonly durations?: Record<string, number>;
+  readonly pools?: Partial<TestPoolTable>;
 }): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "hack-test-shard-"));
   owned.push(root);
@@ -92,6 +107,10 @@ async function fixtureRepo(opts: {
   await writeFile(
     join(root, DURATION_TABLE_PATH),
     formatDurationTable({ source: "fixture", seconds: opts.durations ?? {} })
+  );
+  await writeFile(
+    join(root, TEST_POOL_TABLE_PATH),
+    formatTestPoolTable(poolTable(opts.pools))
   );
   return root;
 }
@@ -415,8 +434,11 @@ describe("test shard coverage check", () => {
 });
 
 describe("pooled layout and focused runs (HACK-1960)", () => {
-  async function sourceRepo(sources: Record<string, string>): Promise<string> {
-    const root = await fixtureRepo({ files: Object.keys(sources) });
+  async function sourceRepo(
+    sources: Record<string, string>,
+    pools?: Partial<TestPoolTable>
+  ): Promise<string> {
+    const root = await fixtureRepo({ files: Object.keys(sources), pools });
     for (const [path, text] of Object.entries(sources)) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(join(root, path), text);
@@ -475,49 +497,96 @@ describe("pooled layout and focused runs (HACK-1960)", () => {
     ).toThrow("needs more than");
   });
 
-  test("keeps platform-sensitive files, directly or through test helpers, in the macOS pool", async () => {
-    const root = await sourceRepo({
-      "tests/direct.test.ts":
+  // Every word the retired pattern matched, in a comment and in a string.
+  const OLD_PATTERN_WORDS = [
+    "// process.platform platform() darwin macOS launchctl osascript",
+    "// sandbox-exec keychain /private/tmp /private/var lsof pgrep sysctl",
+    "// kqueue fsevents",
+    'export const words = "darwin macOS lsof pgrep /private/tmp keychain";',
+    "",
+  ].join("\n");
+
+  test("the pool table alone decides the pool: every macOS part, and nothing a source says", async () => {
+    const sources = {
+      "tests/platform.test.ts": "",
+      "tests/cli-paths.test.ts": "",
+      "tests/stated.test.ts": "",
+      "tests/unreviewed.test.ts": "",
+      "tests/linux-stated.test.ts": "",
+      "tests/linux-unreviewed.test.ts": "",
+      // Not in the table: Linux, whatever the source says.
+      "tests/gated-unlisted.test.ts":
         'test.skipIf(process.platform !== "darwin")("x", () => {});\n',
-      "tests/indirect.test.ts": 'import { lsofRows } from "./helpers/lsof";\n',
-      "tests/helpers/lsof.ts": 'export const lsofRows = ["lsof", "-nP"];\n',
-      "tests/product.test.ts": 'import { x } from "../src/x.ts";\n',
-      "src/x.ts": "export const x = process.platform;\n",
+      "tests/wordy.test.ts": `import "./helpers/wordy";\n${OLD_PATTERN_WORDS}`,
+      "tests/helpers/wordy.ts": OLD_PATTERN_WORDS,
       "tests/plain.test.ts": 'import { expect, test } from "bun:test";\n',
       "packages/db/tests/smoke.test.ts": "",
+    };
+    const root = await sourceRepo(sources, {
+      macos_platform: ["tests/platform.test.ts"],
+      macos_cli_paths: ["tests/cli-paths.test.ts"],
+      macos_stated: { "tests/stated.test.ts": "fixture reason" },
+      linux_stated: { "tests/linux-stated.test.ts": "fixture reason" },
+      macos_unreviewed: ["tests/unreviewed.test.ts"],
+      linux_unreviewed: ["tests/linux-unreviewed.test.ts"],
     });
-    const macos = await buildVerifiedPlan({
-      repoRoot: root,
-      count: 1,
-      suites: FIXTURE_SUITES,
-      pool: "macos",
+    const plans = async () => ({
+      macos: await buildVerifiedPlan({
+        repoRoot: root,
+        count: 1,
+        suites: FIXTURE_SUITES,
+        pool: "macos",
+      }),
+      linux: await buildVerifiedPlan({
+        repoRoot: root,
+        count: 2,
+        suites: FIXTURE_SUITES,
+        pool: "linux",
+      }),
     });
-    const linux = await buildVerifiedPlan({
-      repoRoot: root,
-      count: 2,
-      suites: FIXTURE_SUITES,
-      pool: "linux",
-    });
+    const { macos, linux } = await plans();
     expect(macos.scope).toEqual([
-      "tests/direct.test.ts",
-      "tests/indirect.test.ts",
+      "tests/cli-paths.test.ts",
+      "tests/platform.test.ts",
+      "tests/stated.test.ts",
+      "tests/unreviewed.test.ts",
     ]);
-    // Product code is not read: the test decides what it observes.
     expect(linux.scope).toEqual([
       "packages/db/tests/smoke.test.ts",
+      "tests/gated-unlisted.test.ts",
+      "tests/linux-stated.test.ts",
+      "tests/linux-unreviewed.test.ts",
       "tests/plain.test.ts",
-      "tests/product.test.ts",
+      "tests/wordy.test.ts",
     ]);
     expectExactPartition({ shards: linux.shards, files: linux.scope });
-    // An explicit entry moves a file the pattern misses.
+
+    // Adding or removing a comment or a string, in a test file or in a helper
+    // many tests import, moves nothing (HACK-3043).
+    await writeFile(join(root, "tests/helpers/wordy.ts"), "export {};\n");
+    await writeFile(
+      join(root, "tests/plain.test.ts"),
+      `import "./helpers/wordy";\n${OLD_PATTERN_WORDS}`
+    );
+    await writeFile(
+      join(root, "tests/platform.test.ts"),
+      "// no platform word left\n"
+    );
+    const after = await plans();
+    expect(after.macos.scope).toEqual(macos.scope);
+    expect(after.linux.scope).toEqual(linux.scope);
+
+    // The seam replaces the checked-in table.
     const pinned = await buildVerifiedPlan({
       repoRoot: root,
       count: 1,
       suites: FIXTURE_SUITES,
       pool: "macos",
-      macosFiles: { "tests/plain.test.ts": "fixture reason" },
+      pools: poolTable({
+        macos_stated: { "tests/plain.test.ts": "fixture reason" },
+      }),
     });
-    expect(pinned.scope).toContain("tests/plain.test.ts");
+    expect(pinned.scope).toEqual(["tests/plain.test.ts"]);
     // A both-pool entry runs on each host; the coverage check still holds.
     for (const pool of ["macos", "linux"] as const) {
       const both = await buildVerifiedPlan({
@@ -529,6 +598,31 @@ describe("pooled layout and focused runs (HACK-1960)", () => {
       });
       expect(both.scope).toContain("tests/plain.test.ts");
     }
+  });
+
+  test("a pooled plan refuses a checkout without a readable pool table; the full layout needs none", async () => {
+    const root = await sourceRepo({ "tests/a.test.ts": "" });
+    const pooled = () =>
+      buildVerifiedPlan({
+        repoRoot: root,
+        count: 1,
+        suites: FIXTURE_SUITES,
+        pool: "linux",
+      });
+    await writeFile(join(root, TEST_POOL_TABLE_PATH), "{}\n");
+    await expect(pooled()).rejects.toThrow(
+      "test shard: scripts/test-pools.json must carry the schema hack.test-pools.v1."
+    );
+    await rm(join(root, TEST_POOL_TABLE_PATH));
+    await expect(pooled()).rejects.toThrow(
+      "test shard: scripts/test-pools.json is missing."
+    );
+    const full = await buildVerifiedPlan({
+      repoRoot: root,
+      count: 1,
+      suites: FIXTURE_SUITES,
+    });
+    expect(full.scope).toEqual(["tests/a.test.ts"]);
   });
 
   test("focus selects files naming the sources directly, through helpers or scripts, not scenario fixtures", async () => {
@@ -1182,7 +1276,7 @@ describe("hosted test CI fan-in", () => {
       GITHUB_STEP_SUMMARY: join(root, "summary"),
     };
     const files: string[] = [];
-    for (let index = 4; index <= 8; index++) {
+    for (let index = POOLED_MACOS_SHARDS + 1; index <= 8; index++) {
       const child = Bun.spawnSync(
         [
           process.execPath,

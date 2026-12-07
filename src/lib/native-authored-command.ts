@@ -1,9 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { nativeAuthoredExecOptions } from "../backends/native-authored-exec-options.ts";
-import type { NativeAuthoredReceipt } from "../backends/native-authored-graph-protocol.ts";
+import {
+  type NativeAuthoredReceipt,
+  type NativeAuthoredRoute,
+  nativeAuthoredRouteAddress,
+} from "../backends/native-authored-graph-protocol.ts";
 import { nativeAuthoredStopTakeover } from "../backends/native-authored-hook-takeover.ts";
+import type { NativeAuthoredPoolSettings } from "../backends/native-authored-pool-start.ts";
 import { nativeAuthoredProjectExec } from "../backends/native-authored-project-exec.ts";
 import {
   followNativeAuthoredProjectLogs,
@@ -28,14 +33,26 @@ import {
 import {
   loadNativeAuthoredProjectRun,
   type NativeAuthoredProjectRunScope,
+  nativeAuthoredHomeAbsentNothingRetained,
+  nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover,
   nativeAuthoredSelectedRun,
   stopNativeAuthoredProject,
+  withNativeAuthoredProjectAdmission,
 } from "../backends/native-authored-project-run.ts";
 import {
+  exitNativeAuthoredOwnerLost,
+  exitNativeAuthoredPoolEnded,
+  NativeAuthoredEndedAfterReadyError,
+  NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
+  releasePendingRouteLeases,
   serveNativeAuthoredProject,
 } from "../backends/native-authored-project-start.ts";
+import {
+  type NativeAuthoredHttpsSelection,
+  nativeAuthoredReceiptRoute,
+} from "../backends/native-authored-route-https.ts";
 import { NativeAuthoredProjectNotStartedError } from "../backends/native-authored-runtime-binary.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
@@ -64,8 +81,16 @@ import {
 } from "../backends/native-authored-unreserved-start.ts";
 import { nativeRuntimeUnavailableMessage } from "../backends/native-beta.ts";
 import { isNativeCommandNotRun } from "../backends/native-command-lease.ts";
-import { resolveNativeAuthoredExecStaleEnvWarning } from "../backends/native-exec-stale-env.ts";
+import {
+  NativeAuthoredExecSelectionUnknownError,
+  resolveNativeAuthoredExecStaleEnvWarning,
+} from "../backends/native-exec-stale-env.ts";
+import { recoverNativeHttpsLease } from "../backends/native-https-owner.ts";
 import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
+import {
+  resolveNativeHttpsSelection,
+  resolveNativePoolStartSettings,
+} from "../backends/native-project-settings.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
 import {
   isNativeRuntimeNotRunning,
@@ -77,11 +102,25 @@ import {
 import { CliUsageError } from "../cli/command.ts";
 import { display } from "../ui/display.ts";
 import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
-import { logger } from "../ui/logger.ts";
+import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import { isRecord } from "./guards.ts";
+import {
+  NATIVE_AUTHORED_DOWN_NOTES,
+  type NativeAuthoredDownOutcome,
+  nativeAuthoredDownData,
+  nativeAuthoredRunningServices,
+} from "./native-authored-down-result.ts";
+import { nativeAuthoredFormRefusalMessage } from "./native-authored-form-refusal.ts";
+import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
+import {
+  nativeAuthoredOpenHostname,
+  nativeAuthoredRoute,
+  nativeStartRefusalDetail,
+} from "./native-authored-start-admission.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
   nativeStartTimeoutEnvWins,
@@ -91,13 +130,19 @@ import {
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
+import { readNativeConfigInput } from "./native-config-compiler.ts";
 import { retireNativeOwnerStderr } from "./native-detached-stderr.ts";
 import {
   isNativeDetachedOwnerProcess,
   nativeDetachedOwnerArgs,
+  nativeDetachedUnitFinished,
   nativeDetachedUpKeepsHookOutput,
   nativeDetachedUpPrestart,
+  nativeDetachedUpProgress,
   nativeDetachedUpReady,
+  reportNativeImageDownloadWait,
+  reportNativeImageNotice,
+  reportNativeStartLeaseWait,
   startNativeDetachedUp,
 } from "./native-detached-up.ts";
 import {
@@ -105,17 +150,34 @@ import {
   createNativeEnvFingerprintSession,
   type NativeEnvFingerprintSession,
 } from "./native-env-fingerprint-state.ts";
+import { validateNativeProject } from "./native-project-validation.ts";
 import {
   NATIVE_AUTHORED_ATTEMPT_LIMIT,
   NativeAuthoredAttemptLimitError,
   nativeForegroundDetachRefusal,
 } from "./native-up-refusals.ts";
 import { scopedHackCommand } from "./printed-shell-command.ts";
+import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
 import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
 function unsupported(): never {
   throw nativeAuthoredUnsupportedError();
+}
+
+/**
+ * The refusal of a form the checks below do not pass (HACK-3003): it names
+ * the flag or form that is not supported. Raised before any input, runtime or
+ * project-root work.
+ */
+function refuseForm(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): never {
+  throw new HackCliError({
+    code: "E_NATIVE_PROJECT_UNSUPPORTED",
+    message: nativeAuthoredFormRefusalMessage(options, platform),
+  });
 }
 
 /** The closed refusal for a command form authored projects do not support yet. */
@@ -127,9 +189,12 @@ export function nativeAuthoredUnsupportedError(): HackCliError {
   });
 }
 
-function assertLogsOptions(options: NativeComposeCommandOptions): void {
+function assertLogsOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== "logs" ||
     !nativeAuthoredLogsOptions(
       options.service,
@@ -147,7 +212,7 @@ function assertLogsOptions(options: NativeComposeCommandOptions): void {
     (options.logFormat !== undefined &&
       options.logFormat !== (options.json ? "json" : "plain"))
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
@@ -238,9 +303,12 @@ async function runAuthoredLogs(input: {
   }
 }
 
-function assertStatusOptions(options: NativeComposeCommandOptions): void {
+function assertStatusOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== "ps" ||
     options.detach ||
     options.recover ||
@@ -255,17 +323,19 @@ function assertStatusOptions(options: NativeComposeCommandOptions): void {
     options.profiles !== undefined ||
     options.overlay !== undefined
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
-function assertRecoveryOptions(options: NativeComposeCommandOptions): void {
+function assertRecoveryOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== "down" ||
     !options.recover ||
     options.detach ||
-    options.json ||
     options.unsupportedOptions ||
     options.services !== undefined ||
     options.service !== undefined ||
@@ -277,15 +347,18 @@ function assertRecoveryOptions(options: NativeComposeCommandOptions): void {
     options.profiles !== undefined ||
     options.overlay !== undefined
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
-function assertForegroundOptions(options: NativeComposeCommandOptions): void {
+function assertForegroundOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   // Where authored foreground up/restart is supported, a detached start gets
   // the same one-line refusal as an image project, not the generic one.
   if (
-    process.platform === "darwin" &&
+    platform === "darwin" &&
     options.detach &&
     (options.operation === "up" || options.operation === "restart")
   ) {
@@ -294,10 +367,13 @@ function assertForegroundOptions(options: NativeComposeCommandOptions): void {
     });
   }
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     !["up", "down", "restart"].includes(options.operation) ||
     options.detach ||
-    options.json ||
+    // `restart --json` is a detached restart through the launcher (HACK-2927)
+    // and `down --json` prints its result as one value (HACK-3003). `up --json`
+    // reaches the owner through the launcher, without the flag.
+    (options.json && options.operation === "up") ||
     options.recover ||
     options.unsupportedOptions ||
     options.services?.length ||
@@ -312,7 +388,7 @@ function assertForegroundOptions(options: NativeComposeCommandOptions): void {
         options.overlay !== undefined ||
         options.services !== undefined))
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 
@@ -332,55 +408,116 @@ const CANCELED_STARTUP_NOTES: Readonly<
 };
 
 /**
- * HACK-2909: whether a failed start is a pre-VM refusal, with nothing started
- * and nothing reserved. Only then does a detached owner send its launcher the
- * closed error `startupFailure` throws, so `up -d` prints the foreground's
- * code and sentence. Any other outcome may have reached the runtime: its
- * launcher keeps "startup was not confirmed" and the operator inspects it.
+ * HACK-2972: the exit of a foreground `up` or `restart` whose run was stopped
+ * because the shared HTTPS owner ended under it, or undefined for any other
+ * failure. The run had started, so this is not a startup refusal: one line on
+ * stderr says what ended and what to do, as for a lost graph owner, and the
+ * command exits 1. No coded error is thrown, so nothing else is printed (no
+ * second copy, and no stack with `HACK_DEBUG=1`).
  */
-export function nativeAuthoredStartStartedNothing(
-  error: NativeAuthoredProjectStartError
-): boolean {
-  return error.outcome === "not-started";
+export function nativeAuthoredHttpsOwnerEndedExit(
+  error: unknown,
+  write: (line: string) => unknown = (line) => process.stderr.write(line)
+): number | undefined {
+  if (!(error instanceof NativeAuthoredHttpsOwnerEndedError)) {
+    return;
+  }
+  write(`${error.message}\n`);
+  return 1;
 }
 
-function startupFailure(error: unknown): number {
+/**
+ * HACK-2978: the exit of a foreground `up` or `restart` whose run failed after
+ * the project was reported ready, or undefined for any other failure. The
+ * project had started, so this is not a startup refusal: one line on stderr
+ * says what happened to the run and what to do, and the command exits 1. No
+ * coded error is thrown, so nothing else is printed.
+ */
+export function nativeAuthoredEndedAfterReadyExit(
+  error: unknown,
+  write: (line: string) => unknown = (line) => process.stderr.write(line)
+): number | undefined {
+  if (!(error instanceof NativeAuthoredEndedAfterReadyError)) {
+    return;
+  }
+  write(`${error.message}\n`);
+  return 1;
+}
+
+/**
+ * The exit of a failed native-format start, or the closed error it throws.
+ *
+ * A detached owner of `up` sends that closed error to its launcher for every
+ * outcome (HACK-3012), so `up -d` and `up --json` print what the foreground
+ * prints: the code, what the start left behind (nothing, a confirmed cleanup,
+ * or retained evidence) and the cause the graph owner named. Before, only a
+ * start that reserved nothing (HACK-2909) and an unanswered route after a
+ * confirmed cleanup (HACK-2946) were sent, and every failure after the pool
+ * was ready read "startup was not confirmed". The phase that lets the error
+ * cross is opened for `up` in `tryNativeAuthoredCommand` and is left open
+ * here; restart never enters it and keeps its own report.
+ */
+export function nativeAuthoredStartFailureExit(error: unknown): number {
+  // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
+  return nativeAuthoredHttpsOwnerEndedExit(error) ?? startupRefusal(error);
+}
+
+/**
+ * The note of a canceled start that retained nothing. A cancel while the
+ * native VM was starting says so: that start may have gone on (HACK-3007).
+ */
+function canceledStartupNote(
+  error: NativeAuthoredProjectStartError
+): string | undefined {
+  if (!error.canceled) {
+    return;
+  }
+  if (error.stage === "images" && error.outcome === "not-started") {
+    return NATIVE_AUTHORED_CANCELED_IMAGES_NOTE;
+  }
+  return error.stage === "runtime-start" && error.outcome === "not-started"
+    ? nativeAuthoredCanceledRuntimeStartNote()
+    : CANCELED_STARTUP_NOTES[error.outcome];
+}
+
+/**
+ * What a start canceled while it was resolving its images says (HACK-3008):
+ * the native VM may have been started for it, and a finished download stays.
+ */
+export const NATIVE_AUTHORED_CANCELED_IMAGES_NOTE =
+  "Native project start was canceled while its images were being resolved; no project service was started and no startup intent was reserved. The native runtime stays as it is, and an image that finished downloading is kept.";
+
+/** What a start canceled while it was starting the native VM says (HACK-3007). */
+export function nativeAuthoredCanceledRuntimeStartNote(): string {
+  return `Native project start was canceled while the native runtime was starting; no project service was started and no startup intent was reserved. The native runtime may be running: run ${currentLauncherCommand(["doctor"])} for its state.`;
+}
+
+function startupRefusal(error: unknown): number {
   if (error instanceof NativeAuthoredProjectStartError) {
-    const canceledNote = error.canceled
-      ? CANCELED_STARTUP_NOTES[error.outcome]
-      : undefined;
+    const canceledNote = canceledStartupNote(error);
     if (canceledNote) {
       logger.info({ message: canceledNote });
       return 130;
     }
-    if (!nativeAuthoredStartStartedNothing(error)) {
-      // Only `up` enters the phase (see `tryNativeAuthoredCommand`); this
-      // only leaves it, so restart keeps its own unconfirmed-start report.
-      nativeDetachedUpPrestart(false);
-    }
-    if (nativeCodesReportRuntimeNotRunning(error)) {
+    // A native VM this start could not boot has its own report (HACK-3007);
+    // "run this command again" would only repeat it.
+    if (
+      error.runtimeStart === undefined &&
+      nativeCodesReportRuntimeNotRunning(error)
+    ) {
       throw stoppedRuntimeStartup(error);
     }
     if (error.nativeCode === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
       throw new NativeAuthoredAttemptLimitError();
     }
-    let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
-    if (error.nativeCode === "native_graph_subset") {
-      code = "E_NATIVE_PROJECT_UNSUPPORTED";
-    } else if (error.environmentName) {
-      code = error.environmentName.code;
+    // Last, in place of the generic refusal only: a canceled note (a Ctrl-C
+    // that stopped a ready run keeps its 130) and every more specific report
+    // above come first.
+    const endedAfterReady = nativeAuthoredEndedAfterReadyExit(error);
+    if (endedAfterReady !== undefined) {
+      return endedAfterReady;
     }
-    throw new HackCliError({
-      code,
-      message: error.message,
-      detail: {
-        outcome: error.outcome,
-        canceled: error.canceled,
-        stage: error.stage,
-        ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
-        ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
-      },
-    });
+    throw nativeAuthoredStartRefusal(error);
   }
   throw new HackCliError({
     code: "E_CONFIG_INVALID",
@@ -389,24 +526,80 @@ function startupFailure(error: unknown): number {
 }
 
 /**
+ * The closed CLI error of a failed start that no more specific report covers.
+ * Its `detail` is what `hack up --json` prints as `error.detail`. For a subset
+ * refusal whose cause this frontend could name (HACK-2963) it also carries
+ * `unsupported`, the list `hack config validate --json` gives in
+ * `native_start.unsupported`, and `reasons`, one fixed sentence per cause;
+ * both are absent when no cause is known. For a published route that did not
+ * answer before ready (HACK-2946) it carries `route`: the hostname, the
+ * service's port, what the last request showed and how long the wait lasted.
+ * For a native VM that could not be started (HACK-3007) the message is the
+ * start's own report: the runtime's code and sentence and the next command.
+ * When the runtime refused to boot it for disk, memory or host state
+ * (HACK-3001) the message is that refusal with its numbers, and `admission`
+ * carries the reasons as for a Compose-format start.
+ * For an image reference that was refused or could not be resolved
+ * (HACK-3008) the message names each service, its reference and the cause,
+ * and `images` carries the same as `{ workloads, reference, code, reason }`
+ * entries; a refused reference form is `E_NATIVE_PROJECT_UNSUPPORTED`.
+ * For a start its graph owner ended with a named cause (HACK-3012) the message
+ * ends with that cause's line and `cause` carries it as `{ code, service,
+ * image, reason }`: an image that is not loaded in the native VM, a pool
+ * without capacity for a route, or the runtime's own fixed sentence.
+ * Pure.
+ */
+export function nativeAuthoredStartRefusal(
+  error: NativeAuthoredProjectStartError
+): HackCliError {
+  let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
+  if (
+    error.nativeCode === "native_graph_subset" ||
+    error.imageUnsupported === true
+  ) {
+    code = "E_NATIVE_PROJECT_UNSUPPORTED";
+  } else if (error.environmentName) {
+    code = error.environmentName.code;
+  }
+  return new HackCliError({
+    code,
+    message: error.runtimeStart ?? error.imageReport ?? error.message,
+    detail: {
+      outcome: error.outcome,
+      canceled: error.canceled,
+      stage: error.stage,
+      ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
+      ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
+      ...nativeStartRefusalDetail(error.subsetRefusals),
+      ...(error.routeUnanswered ? { route: error.routeUnanswered } : {}),
+      ...(error.admission ? { admission: error.admission } : {}),
+      ...nativeAuthoredImageRefusalDetail(error.imageRefusals),
+      ...(error.ownerCause ? { cause: error.ownerCause } : {}),
+    },
+  });
+}
+
+/**
  * A start refused because the candidate runtime is stopped reports that cause
- * directly, as logs does, with the next action. When nothing was reserved
- * (`not-started`), `ps` keeps reporting `not_started`. A start that reserved
- * its intent before the runtime stopped keeps that evidence, so `ps` reports
- * `pending` until the retained attempt is inspected. A start whose consumer
- * never reserved runtime state (`unreserved`) had its intent retired, so `ps`
- * reports `not_started`.
+ * directly, as logs does, with the next action. A start boots a runtime that
+ * is not running itself (HACK-3007), so this is one that stopped while the
+ * start was under way or whose state could not be read at first, and running
+ * the command again starts it. When nothing was reserved (`not-started`),
+ * `ps` keeps reporting `not_started`. A start that reserved its intent before
+ * the runtime stopped keeps that evidence, so `ps` reports `pending` until the
+ * retained attempt is inspected. A start whose consumer never reserved runtime
+ * state (`unreserved`) had its intent retired, so `ps` reports `not_started`.
  */
 function stoppedRuntimeStartup(
   error: NativeAuthoredProjectStartError
 ): HackCliError {
   const message = {
     "not-started":
-      "Native runtime is not running; nothing was started. Start the native runtime, then run this command again.",
+      "Native runtime is not running; nothing was started. Run this command again: it starts the native runtime.",
     removed:
-      "Native runtime is not running; this start did not stay up and its native cleanup was confirmed. Start the native runtime, then run this command again.",
+      "Native runtime is not running; this start did not stay up and its native cleanup was confirmed. Run this command again: it starts the native runtime.",
     unreserved:
-      "Native runtime is not running; this start never reserved runtime state and its startup intent was retired, so `hack ps` reports not_started. Start the native runtime, then run this command again.",
+      "Native runtime is not running; this start never reserved runtime state and its startup intent was retired, so `hack ps` reports not_started. Run this command again: it starts the native runtime.",
     retained:
       "Native runtime is not running; this start did not reach Ready and its startup evidence is retained, so `hack ps` reports it as pending. Start the native runtime and inspect owned state before retrying.",
   }[error.outcome];
@@ -437,7 +630,7 @@ function restartFailure(error: unknown): number {
     error.phase === "start"
   ) {
     if (error.startup) {
-      return startupFailure(error.startup);
+      return nativeAuthoredStartFailureExit(error.startup);
     }
     if (error.canceled) {
       logger.info({
@@ -446,7 +639,7 @@ function restartFailure(error: unknown): number {
       });
       return 130;
     }
-    return startupFailure(error);
+    return nativeAuthoredStartFailureExit(error);
   }
   throw new HackCliError({
     code: "E_LIFECYCLE_FAILED",
@@ -471,25 +664,56 @@ const FOREGROUND_MODES: Readonly<
   down: "stop",
   restart: "restart",
 };
-function commandMode(options: NativeComposeCommandOptions): Mode {
+/**
+ * The form checks: which runner a request reaches, or the closed refusal it
+ * gets before any input, runtime or project-root work. Pure; `platform` is
+ * `process.platform` at dispatch. Off macOS every form refuses as unsupported.
+ */
+function commandMode(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): Mode {
   if (options.operation === "exec" || options.operation === "run") {
-    assertCommandOptions(options, options.operation);
+    assertCommandOptions(options, options.operation, platform);
     return options.operation;
   }
   if (options.operation === "logs") {
-    assertLogsOptions(options);
+    assertLogsOptions(options, platform);
     return "logs";
   }
   if (options.operation === "ps") {
-    assertStatusOptions(options);
+    assertStatusOptions(options, platform);
     return "status";
   }
   if (options.operation === "down" && options.recover === true) {
-    assertRecoveryOptions(options);
+    assertRecoveryOptions(options, platform);
     return "recovery";
   }
-  assertForegroundOptions(options);
+  assertForegroundOptions(options, platform);
   return FOREGROUND_MODES[options.operation] ?? unsupported();
+}
+
+/**
+ * HACK-2950: the refusal authored dispatch's form checks give `options` on
+ * `platform`, or null when the form passes them there and dispatch goes on to
+ * runtime selection and its runner. Off macOS every native-engine form is
+ * refused here with `E_NATIVE_PROJECT_UNSUPPORTED`, so a host-only test cannot
+ * tell a form that macOS refuses from one it supports; tests state the macOS
+ * outcome through this (tests/helpers/native-authored-platform.ts).
+ */
+export function nativeAuthoredFormRefusal(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): HackCliError | null {
+  try {
+    commandMode(options, platform);
+    return null;
+  } catch (error: unknown) {
+    if (error instanceof HackCliError) {
+      return error;
+    }
+    throw error;
+  }
 }
 
 const STATUS_NOTES: Readonly<
@@ -552,7 +776,7 @@ async function showStatus(options: {
       hintWhenEmpty: result.status === "not_started",
       rows: result.items.map((item) => ({
         ...item,
-        address: null,
+        address: item.address ?? null,
         state: psServiceState(item),
       })),
     });
@@ -702,6 +926,15 @@ function commandFailure(options: {
     if (lost) {
       throw lost;
     }
+    if (
+      options.error instanceof NativeAuthoredLeaseReleaseRefusedError ||
+      options.error instanceof NativeAuthoredTakeoverDownAfterFailedError
+    ) {
+      throw new HackCliError({
+        code: "E_LIFECYCLE_FAILED",
+        message: options.error.message,
+      });
+    }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
       // HACK-2715 review round 2 (M1): plain `hack down` sends a still-running
       // owner its stop before it reports this refusal; the stop needs no pool.
@@ -727,7 +960,7 @@ function commandFailure(options: {
   if (options.mode === "restart") {
     return hangup(restartFailure(options.error));
   }
-  return hangup(startupFailure(options.error));
+  return hangup(nativeAuthoredStartFailureExit(options.error));
 }
 
 function captureCommandOptions(
@@ -752,6 +985,11 @@ type Seams = {
   readonly retireUnreserved?: typeof retireNativeAuthoredUnreservedStart;
   /** Read-only empty-selection seam for repeated recovery (HACK-1312). */
   readonly nothingToRecover?: typeof nativeAuthoredProjectNothingToRecover;
+  /** Read-only check for a native home that does not exist yet (HACK-3034). */
+  readonly homeAbsent?: typeof nativeAuthoredHomeAbsentNothingRetained;
+  /** Leftover HTTPS lease seams for `hack down` (HACK-2959). */
+  readonly leaseRecordsPending?: typeof nativeAuthoredLeaseRecordsPending;
+  readonly releaseLeaseRecords?: (input: LifecycleInput) => Promise<void>;
   /** Starts a stopped pool before a stop or recovery of an ended boot's run (HACK-2715). */
   readonly startStoppedPool?: typeof startStoppedPoolForAuthoredRecovery;
   /** Names a boot-bound ended-boot run after a failed stop (HACK-2715 review round 2). */
@@ -761,10 +999,16 @@ type Seams = {
   /** Starts the stopped pool once that check found a recoverable run. */
   readonly startPool?: typeof startNativeRuntimeForAuthoredRecovery;
   readonly observe?: typeof nativeAuthoredProjectPs;
+  /** The machine's native HTTPS selection as `ps` reads it (HACK-3013). */
+  readonly httpsSelection?: typeof authoredHttpsSelection;
+  /** The host `hack open` gives, as `ps` reads it (HACK-3048). */
+  readonly openHostname?: typeof authoredOpenHostname;
   /** Read-only lost-frontend probe of `ps` (HACK-2780). */
   readonly frontendLost?: typeof nativeAuthoredFrontendLost;
   readonly logs?: typeof nativeAuthoredProjectLogs;
   readonly stop?: typeof stopNativeAuthoredProject;
+  /** The saved ready run `down --json` names its stopped services from (HACK-3003). */
+  readonly savedRun?: typeof loadNativeAuthoredProjectRun;
   readonly exec?: typeof nativeAuthoredProjectExec;
   readonly run?: typeof nativeAuthoredProjectRun;
   /** Advisory stale-env seam; the CLI always uses the real resolver. */
@@ -791,11 +1035,55 @@ type LifecycleInput = RunnerInput & {
   readonly forceSignal: AbortSignal;
 };
 
+/**
+ * What `ps` writes a published route with.
+ *
+ * `httpsPort` (HACK-3013) is the machine's selection, read as a start reads
+ * it. A selection that cannot be read gives no port, so `ps` still reports
+ * the services and shows no address.
+ *
+ * `preferredHostname` (HACK-3048) is the host `hack open` gives. A route has
+ * more than one host only when the project asks for an OAuth alias, so only
+ * such a project pays the configuration read; any other project, and one
+ * whose configuration cannot be read, shows the route's first host.
+ */
+async function statusAddressing(input: LifecycleInput): Promise<{
+  readonly httpsPort: number | undefined;
+  readonly preferredHostname?: string;
+}> {
+  const document = await authoredDocument(input);
+  let httpsPort: number | undefined;
+  try {
+    httpsPort = (
+      await (input.seams.httpsSelection ?? authoredHttpsSelection)(
+        input,
+        documentName(document)
+      )
+    )?.httpsPort;
+  } catch {
+    return { httpsPort: undefined };
+  }
+  if (
+    httpsPort === undefined ||
+    !(isRecord(document?.oauth) && document.oauth.enabled === true)
+  ) {
+    return { httpsPort };
+  }
+  const preferredHostname = await (
+    input.seams.openHostname ?? authoredOpenHostname
+  )(input).catch(() => undefined);
+  return {
+    httpsPort,
+    ...(preferredHostname === undefined ? {} : { preferredHostname }),
+  };
+}
+
 async function runStatus(input: LifecycleInput): Promise<number> {
   const observed = await (input.seams.observe ?? nativeAuthoredProjectPs)({
     runtime: input.runtime,
     scope: input.scope,
     signal: input.signal,
+    ...(await statusAddressing(input)),
   });
   if (input.signal.aborted) {
     return 130;
@@ -919,11 +1207,98 @@ export const NATIVE_AUTHORED_TAKEOVER_NOTES = {
 export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT =
   "The foreground hack up of this project is gone; its graph owner is stopping the project with data retained. Waiting for it to exit.";
 
-async function runRecovery(
+/** What `down --json` reports besides the outcome; read before anything is stopped. */
+type DownContext = {
+  readonly startedAt: number;
+  /** The services of the saved ready run; empty for a text `down`. */
+  readonly running: readonly string[];
+};
+
+async function downContext(input: LifecycleInput): Promise<DownContext> {
+  const startedAt = performance.now();
+  if (!input.options.json) {
+    return { startedAt, running: [] };
+  }
+  // A saved run that cannot be read names no services; the stop or recovery
+  // then reports that run itself.
+  const saved = await (input.seams.savedRun ?? loadNativeAuthoredProjectRun)(
+    input.scope
+  ).catch(() => null);
+  return {
+    startedAt,
+    running: saved
+      ? nativeAuthoredRunningServices(saved.record.receipt.readiness)
+      : [],
+  };
+}
+
+/**
+ * Close a finished stop or recovery. Text: the outcome's line, as before.
+ * `--json` (HACK-3003): that line goes to stderr with the other notes, and
+ * stdout carries one result in the shape the Compose engine prints for a stop.
+ * The project's name is read from its configuration; a stop does not need
+ * it, so a configuration that cannot be read gives the folder's name.
+ */
+async function reportDown(
+  input: LifecycleInput,
+  context: DownContext,
+  outcome: NativeAuthoredDownOutcome
+): Promise<number> {
+  if (outcome !== "stopped") {
+    logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
+  }
+  const durationMs = performance.now() - context.startedAt;
+  if (!input.options.json) {
+    if (outcome === "stopped") {
+      writeLifecycleStopped(durationMs, { retained: true });
+    }
+    return 0;
+  }
+  emitCliResult({
+    result: okResult({
+      data: nativeAuthoredDownData({
+        projectName:
+          (await authoredProjectName(input)) ??
+          basename(input.scope.projectRoot),
+        branch: input.scope.branch,
+        outcome,
+        running: context.running,
+        durationMs,
+      }),
+    }),
+  });
+  return 0;
+}
+
+async function runRecovery(input: LifecycleInput): Promise<number> {
+  const context = await downContext(input);
+  if (await homeAbsentNothingRetained(input)) {
+    return await reportDown(input, context, "nothing_retained");
+  }
+  return await reportDown(input, context, await recoveryOutcome(input));
+}
+
+/**
+ * HACK-3034: on a machine whose native home does not exist yet (no `hack
+ * native setup` for it), a project with no native run state has nothing to
+ * stop or recover. `hack down` and `hack down --recover` then report nothing
+ * retained, as for an existing empty home (HACK-2997), without asking the
+ * runtime anything and without creating the home.
+ */
+async function homeAbsentNothingRetained(
+  input: LifecycleInput
+): Promise<boolean> {
+  return await (
+    input.seams.homeAbsent ?? nativeAuthoredHomeAbsentNothingRetained
+  )(input.scope);
+}
+
+/** Run a recovery and say what it did; the caller reports it. */
+async function recoveryOutcome(
   input: LifecycleInput,
   checked?: PoolChecked,
   takeover?: NativeAuthoredStopTakeover
-): Promise<number> {
+): Promise<Exclude<NativeAuthoredDownOutcome, "stopped">> {
   if (
     await (
       input.seams.unreservedSelected ?? nativeAuthoredUnreservedStartSelected
@@ -938,11 +1313,7 @@ async function runRecovery(
         timeoutMs: input.startupTimeoutMs,
         signal: input.signal,
       });
-      logger.info({
-        message:
-          "Retired an incomplete native startup that never reserved runtime state; nothing else was changed.",
-      });
-      return 0;
+      return "start_retired";
     } catch (error) {
       if (
         input.signal.aborted ||
@@ -959,13 +1330,15 @@ async function runRecovery(
       input.seams.nothingToRecover ?? nativeAuthoredProjectNothingToRecover
     )(input.scope)
   ) {
+    // HACK-2959: an earlier run may have stopped with its shared HTTPS lease
+    // unreleased (the release was refused then). Only its lease record is
+    // left; settle it here instead of leaving it for the next `hack up`.
+    if (await releaseLeftoverLeases(input)) {
+      return "lease_released";
+    }
     // A repeat after a completed recovery or retirement is a no-op, not a
     // refusal: no saved generation, intent or owner evidence remains.
-    logger.info({
-      message:
-        "Nothing to recover: no native project state is retained for this selection; nothing was changed.",
-    });
-    return 0;
+    return "nothing_retained";
   }
   // HACK-2715: a run whose pool stopped under it (runtime down --force, a crash
   // or a host reboot) is recovered in a new boot, so a stopped pool starts
@@ -986,14 +1359,93 @@ async function runRecovery(
       ...(takeover ? { takeover } : {}),
     })
   );
-  logger.info({
-    message: "Selected native project recovered; persistent data is retained.",
-  });
-  return 0;
+  return "recovered";
+}
+
+/**
+ * Release every shared HTTPS lease this project instance still has recorded,
+ * under the project's admission so no start runs beside it. False when there
+ * is none. A lease that still cannot be released keeps its record and fails
+ * the command with what to do next.
+ */
+async function releaseLeftoverLeases(input: LifecycleInput): Promise<boolean> {
+  if (
+    !(await (
+      input.seams.leaseRecordsPending ?? nativeAuthoredLeaseRecordsPending
+    )(input.scope))
+  ) {
+    return false;
+  }
+  const deadline = performance.now() + input.startupTimeoutMs;
+  const remaining = () => {
+    const left = Math.floor(deadline - performance.now());
+    if (left < 1 || input.signal.aborted) {
+      throw new Error("Native lease release budget is spent; values omitted.");
+    }
+    return left;
+  };
+  try {
+    await (
+      input.seams.releaseLeaseRecords ??
+      ((selected: LifecycleInput) =>
+        withNativeAuthoredProjectAdmission(selected.scope, (admission) =>
+          releasePendingRouteLeases({
+            runtime: selected.runtime,
+            admission,
+            recover: recoverNativeHttpsLease,
+            remaining,
+            signal: selected.signal,
+          })
+        ))
+    )(input);
+  } catch (error) {
+    if (input.signal.aborted) {
+      throw error;
+    }
+    throw new NativeAuthoredLeaseReleaseRefusedError();
+  }
+  return true;
+}
+
+const NATIVE_AUTHORED_LEASE_RELEASE_REFUSED =
+  "The native HTTPS lease an earlier run of this project left recorded could not be released; its record is kept and nothing else is retained. Make sure the native runtime is running, then run hack down again.";
+
+/**
+ * `hack down` found only a recorded HTTPS lease and could not release it
+ * (HACK-2959). A class of its own so the stop and recovery catch-all, which
+ * replaces every other error with its generic text, reports this one as it is.
+ */
+class NativeAuthoredLeaseReleaseRefusedError extends Error {
+  constructor() {
+    super(NATIVE_AUTHORED_LEASE_RELEASE_REFUSED);
+  }
+}
+
+/**
+ * What `hack down` says when it took over a lost frontend's stop and the
+ * run's `down.after` hook failed (HACK-2780, HACK-3035). The project is
+ * stopped, so it sends the user to no recovery command.
+ */
+export function nativeAuthoredTakeoverDownAfterFailed(): string {
+  return `The project is stopped and its data is kept, but its down.after hook failed. Nothing else is pending, so ${currentLauncherCommand(["down", "--recover"])} is not needed. Fix the down.after hook in the project file before the next stop; ${currentLauncherCommand(["up"])} starts the project again.`;
+}
+
+/**
+ * A takeover stop whose `down.after` hook failed (HACK-3035). A class of its
+ * own so the stop catch-all, which replaces every other error with the
+ * "stop is unconfirmed" text, reports this one as it is.
+ */
+class NativeAuthoredTakeoverDownAfterFailedError extends Error {
+  constructor() {
+    super(nativeAuthoredTakeoverDownAfterFailed());
+  }
 }
 
 async function runStop(input: LifecycleInput): Promise<number> {
-  const startedAt = performance.now();
+  const context = await downContext(input);
+  if (await homeAbsentNothingRetained(input)) {
+    return await reportDown(input, context, "nothing_retained");
+  }
   // HACK-2715 review round 2: after the pool stopped under the run, its
   // detached owner may still run (seen on a real VM). On a stopped pool its stop
   // is sent first, and the pool stays stopped: the stop needs no pool, the
@@ -1035,7 +1487,7 @@ async function runStop(input: LifecycleInput): Promise<number> {
       // HACK-2780: with its frontend lost and its owner still running, plain
       // `hack down` takes over the stop in the frontend's order.
       let downAfterFailed = false;
-      const code = await runRecovery(
+      const outcome = await recoveryOutcome(
         input,
         { found },
         nativeAuthoredStopTakeover({
@@ -1050,13 +1502,10 @@ async function runStop(input: LifecycleInput): Promise<number> {
         })
       );
       if (downAfterFailed) {
-        throw new HackCliError({
-          code: "E_LIFECYCLE_FAILED",
-          message:
-            "Native project stopped with data retained, but its down.after hook failed. The stopped generation was retired; nothing else is pending.",
-        });
+        logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
+        throw new NativeAuthoredTakeoverDownAfterFailedError();
       }
-      return code;
+      return await reportDown(input, context, outcome);
     }
     if (found === "none") {
       // A running pool sent the stop as well: name a boot-bound run there too.
@@ -1064,8 +1513,7 @@ async function runStop(input: LifecycleInput): Promise<number> {
     }
     throw error;
   }
-  writeLifecycleStopped(performance.now() - startedAt, { retained: true });
-  return 0;
+  return await reportDown(input, context, "stopped");
 }
 
 /**
@@ -1095,16 +1543,35 @@ function envFingerprintSession(
   });
 }
 
-/** Value-free detached identity uses the admitted name, as runtime metadata does. */
+/**
+ * Value-free detached identity uses the admitted name, as runtime metadata
+ * does. `address` is the published route of a routed run, which the launcher
+ * prints in its closing line as it does for a Compose-format project.
+ */
 export function nativeAuthoredUpReadyData(opts: {
   readonly projectName: string;
   readonly branch: string | null;
   readonly readiness: NativeAuthoredReceipt["readiness"];
+  /** The route the ready run published, from its receipt. */
+  readonly route?: NativeAuthoredRoute;
+  /** The HTTPS port native routes are served on, when the machine has one. */
+  readonly httpsPort?: number | null;
+  /**
+   * The host `hack open` gives (HACK-3048). The closing line shows it when
+   * the run serves it, and the route's first host otherwise.
+   */
+  readonly preferredHostname?: string;
 }) {
+  const address = nativeAuthoredRouteAddress({
+    route: opts.route,
+    httpsPort: opts.httpsPort,
+    preferred: opts.preferredHostname,
+  });
   return {
     project: opts.projectName,
     branch: opts.branch,
     composeProject: runtimeHostMetadataComposeProject(opts),
+    ...(address === undefined ? {} : { address }),
     started: Object.keys(opts.readiness).filter(
       (name) => opts.readiness[name] !== "completed"
     ),
@@ -1119,11 +1586,131 @@ export function nativeAuthoredUpReadyData(opts: {
  * delivered env selection is captured as value-free digests and recorded once
  * the run is ready, so exec can warn when the env resolved later differs.
  */
+/**
+ * The native HTTPS frontend for this project (HACK-2908): the environment,
+ * then the machine settings file kept under the project's name, then the
+ * setup Caddy, as for a Compose-format project. A project whose name cannot
+ * be read here keeps the environment-only selection; its start reports the
+ * unreadable input itself.
+ */
+async function authoredHttpsSelection(
+  input: LifecycleInput,
+  projectName: string | undefined
+): Promise<NativeAuthoredHttpsSelection | undefined> {
+  if (projectName === undefined) {
+    return parseNativeHttpsSelection(input.env);
+  }
+  return await resolveNativeHttpsSelection({
+    env: input.env,
+    projectName,
+    projectRoot: input.scope.projectRoot,
+  });
+}
+
+/** The project's configuration document as written, or undefined when unreadable. */
+function authoredDocument(
+  input: LifecycleInput
+): Promise<Record<string, unknown> | undefined> {
+  return (async () => {
+    const selected = await inspectProjectInputsAtRoot({
+      projectRoot: input.scope.projectRoot,
+    });
+    if (selected?.kind !== "native") {
+      return;
+    }
+    const document: unknown = JSON.parse(
+      new TextDecoder().decode(
+        await readNativeConfigInput({ path: selected.nativeFile })
+      )
+    );
+    return isRecord(document) ? document : undefined;
+  })().catch(() => undefined);
+}
+
+function documentName(
+  document: Record<string, unknown> | undefined
+): string | undefined {
+  return typeof document?.name === "string" ? document.name : undefined;
+}
+
+/** The project's name as its configuration states it, or undefined when unreadable. */
+async function authoredProjectName(
+  input: LifecycleInput
+): Promise<string | undefined> {
+  return documentName(await authoredDocument(input));
+}
+
+/**
+ * The host `hack open` gives for this project's served route (HACK-3048),
+ * resolved through the compiler as `hack open` and a start resolve it.
+ * Undefined when the project has no served route. Reads the configuration
+ * only: no runtime request, and nothing is written.
+ */
+async function authoredOpenHostname(
+  input: LifecycleInput
+): Promise<string | undefined> {
+  const result = await validateNativeProject({
+    startDir: input.scope.projectRoot,
+    ...(input.scope.branch === null
+      ? {}
+      : { compilerBranch: input.scope.branch }),
+  });
+  if (!result.ok) {
+    return;
+  }
+  const route = nativeAuthoredRoute({
+    plan: result.plan,
+    resolution: result.routing_resolution,
+    instance: input.scope.branch,
+  });
+  return route === undefined
+    ? undefined
+    : nativeAuthoredOpenHostname(route, "auto");
+}
+
+/**
+ * What the machine selected for this start (HACK-2908, HACK-3007): the native
+ * HTTPS frontend, and the choices for a native VM this start creates. Both
+ * come from the environment, then the machine settings file kept under the
+ * project's name, as for a Compose-format project.
+ *
+ * `pool` is undefined when the project's name cannot be read: the machine
+ * file is kept under that name, so its approved hosts are unknown, and the
+ * start then creates no VM (it refuses in a home that has none) instead of
+ * creating one with unrestricted outbound access.
+ */
+async function authoredMachineSelection(input: LifecycleInput): Promise<{
+  readonly https: NativeAuthoredHttpsSelection | undefined;
+  readonly pool: NativeAuthoredPoolSettings | undefined;
+}> {
+  const projectName = await authoredProjectName(input);
+  return {
+    https: await authoredHttpsSelection(input, projectName),
+    pool:
+      projectName === undefined
+        ? undefined
+        : await resolveNativePoolStartSettings({
+            env: input.env,
+            projectName,
+            projectRoot: input.scope.projectRoot,
+          }),
+  };
+}
+
+/** One-line notices of a start: a detached owner hands them to its launcher. */
+function writeStartNotice(line: string): void {
+  if (!reportNativeImageNotice(line)) {
+    process.stderr.write(`${line}\n`);
+  }
+}
+
 function startupSelection(
   input: LifecycleInput,
-  envFingerprints: NativeEnvFingerprintSession
+  envFingerprints: NativeEnvFingerprintSession,
+  machine: Awaited<ReturnType<typeof authoredMachineSelection>>
 ): Parameters<typeof serveNativeAuthoredProject>[0] {
   const run = randomBytes(16).toString("hex");
+  const { https } = machine;
   return {
     runtime: input.runtime,
     scope: input.scope,
@@ -1148,7 +1735,41 @@ function startupSelection(
       );
       return undefined;
     },
-    httpsPort: nativeHttpsPort(input.env),
+    httpsPort: https?.httpsPort ?? null,
+    ...(https ? { https } : {}),
+    // HACK-3007: a start boots the native VM when it is not running. A
+    // detached owner reports the phase and its end to its launcher, as a
+    // Compose-format start does; its closed refusal still reaches the
+    // launcher, because nothing of the project exists while the VM starts.
+    pool: {
+      settings: machine.pool,
+      starting: () => nativeDetachedUpProgress("runtime"),
+      started: () => {
+        nativeDetachedUnitFinished({ kind: "pool-ready" });
+        // The rest of the start is the project's: a launcher that runs out
+        // of time later must not say the runtime was still starting.
+        nativeDetachedUpProgress("services");
+      },
+      notice: writeStartNotice,
+      onLeaseWait: reportNativeStartLeaseWait,
+    },
+    // HACK-3008: image references are resolved before the plan. Downloads
+    // have their own bound, so a detached owner reports the phase to its
+    // launcher as a Compose-format start does, and each resolved reference
+    // as a notice with the content ID it resolved to.
+    images: {
+      starting: () => nativeDetachedUpProgress("images"),
+      resolved: () => nativeDetachedUpProgress("services"),
+      notice: writeStartNotice,
+      onWait: reportNativeImageDownloadWait,
+      env: input.env,
+      tagMode: input.options.imageTagMode,
+    },
+    // HACK-2962: a graph owner killed under a ready run ends this command as
+    // a crash would, so `hack down` can recover the run.
+    exitOnOwnerLost: exitNativeAuthoredOwnerLost,
+    // HACK-2715: likewise when the pool boot ends under a ready run.
+    exitOnPoolEnd: exitNativeAuthoredPoolEnded,
     startupTimeoutMs: input.startupTimeoutMs,
     ...(input.expectedStartTimeoutSeconds === undefined
       ? {}
@@ -1171,6 +1792,9 @@ function startupSelection(
           projectName: identity.projectName,
           branch: input.scope.branch,
           readiness: receipt.readiness,
+          route: nativeAuthoredReceiptRoute(receipt),
+          httpsPort: https?.httpsPort,
+          preferredHostname: identity.openHostname,
         })
       );
       logger.info({ message: "Project is ready. Press Ctrl-C to stop." });
@@ -1183,7 +1807,11 @@ async function runStart(input: LifecycleInput): Promise<number> {
   const envFingerprints = envFingerprintSession(input);
   try {
     const code = await (input.seams.serve ?? serveNativeAuthoredProject)(
-      startupSelection(input, envFingerprints)
+      startupSelection(
+        input,
+        envFingerprints,
+        await authoredMachineSelection(input)
+      )
     );
     // A hook project's stop after a closed terminal completes normally; it
     // exits 129 as Compose `hack up` and the no-hook path do (HACK-2780).
@@ -1197,7 +1825,11 @@ async function runRestart(input: LifecycleInput): Promise<number> {
   const envFingerprints = envFingerprintSession(input);
   try {
     return await restartNativeAuthoredProject({
-      ...startupSelection(input, envFingerprints),
+      ...startupSelection(
+        input,
+        envFingerprints,
+        await authoredMachineSelection(input)
+      ),
       stopTimeoutMs: input.stopTimeoutMs,
       onStopped: () => {
         // The stopped run's record is stale; a failed start leaves none.
@@ -1443,6 +2075,63 @@ function settleBeforeAbort(
 }
 
 /**
+ * The variables a native-format command reads besides the engine selection.
+ * Everything the machine settings lookup reads is listed: a variable left out
+ * here is unset for it, and the lookup then answers from another place than a
+ * Compose-format start does (`tests/native-authored-command.test.ts` checks
+ * every variable the lookup reads against this list).
+ */
+export const NATIVE_AUTHORED_COMMAND_ENV_KEYS = [
+  "HACK_NATIVE_BINARY",
+  "HACK_NATIVE_HOME",
+  "HACK_HOME",
+  "HACK_ASSETS_DIR",
+  "HOME",
+  // Where the machine settings file is kept: `$XDG_CONFIG_HOME` when it is
+  // absolute, else `$HOME/.config` (HACK-3007 review). Without it a machine
+  // that keeps its settings elsewhere would have its HTTPS selection, its
+  // source-sharing grant and its approved outbound hosts ignored.
+  "XDG_CONFIG_HOME",
+  "HACK_COMPOSE_STARTUP_TIMEOUT_MS",
+  "HACK_NATIVE_CADDY_BINARY",
+  "HACK_NATIVE_CADDY_SHA256",
+  "HACK_NATIVE_HTTPS_PORT",
+  // HACK-3007: the machine's choices for a native VM a start creates.
+  "HACK_NATIVE_SHARED_SOURCE",
+  "HACK_NATIVE_ALLOW_HOSTS",
+  "HACK_NATIVE_PREPARED_BASE",
+  "HACK_NATIVE_PREPARED_BASE_STORE",
+] as const;
+
+type NativeAuthoredCommandEnvKey =
+  (typeof NATIVE_AUTHORED_COMMAND_ENV_KEYS)[number];
+
+/**
+ * The closed environment of a native-format command: the engine selection
+ * (the given environment's own, or the process's resolved one) and
+ * {@link NATIVE_AUTHORED_COMMAND_ENV_KEYS} of the source environment.
+ */
+export function nativeAuthoredCommandEnvironment(
+  explicit?: Readonly<Record<string, string | undefined>>
+): Readonly<
+  Record<
+    NativeAuthoredCommandEnvKey | "HACK_RUNTIME_BACKEND",
+    string | undefined
+  >
+> {
+  const source = explicit ?? process.env;
+  const selected = Object.fromEntries(
+    NATIVE_AUTHORED_COMMAND_ENV_KEYS.map((key) => [key, source[key]])
+  ) as Record<NativeAuthoredCommandEnvKey, string | undefined>;
+  return {
+    ...selected,
+    HACK_RUNTIME_BACKEND: explicit
+      ? source.HACK_RUNTIME_BACKEND
+      : activeRuntimeEngine().engine,
+  };
+}
+
+/**
  * Explicit native dispatch after exact authored-family and adoption selection.
  * Compose and omitted selections retain their existing owner. Foreground up delegates
  * to the tagged lifetime owner; ordinary down uses its authenticated stop. Foreground
@@ -1461,32 +2150,22 @@ export async function tryNativeAuthoredCommand(
     readonly env?: Readonly<Record<string, string | undefined>>;
   }
 ): Promise<number | null> {
-  const sourceEnv = opts.env ?? process.env;
-  const env = {
-    HACK_RUNTIME_BACKEND: opts.env
-      ? sourceEnv.HACK_RUNTIME_BACKEND
-      : activeRuntimeEngine().engine,
-    HACK_NATIVE_BINARY: sourceEnv.HACK_NATIVE_BINARY,
-    HACK_NATIVE_HOME: sourceEnv.HACK_NATIVE_HOME,
-    HACK_HOME: sourceEnv.HACK_HOME,
-    HACK_ASSETS_DIR: sourceEnv.HACK_ASSETS_DIR,
-    HOME: sourceEnv.HOME,
-    HACK_COMPOSE_STARTUP_TIMEOUT_MS: sourceEnv.HACK_COMPOSE_STARTUP_TIMEOUT_MS,
-    HACK_NATIVE_CADDY_BINARY: sourceEnv.HACK_NATIVE_CADDY_BINARY,
-    HACK_NATIVE_CADDY_SHA256: sourceEnv.HACK_NATIVE_CADDY_SHA256,
-    HACK_NATIVE_HTTPS_PORT: sourceEnv.HACK_NATIVE_HTTPS_PORT,
-  };
+  const env = nativeAuthoredCommandEnvironment(opts.env);
   if (env.HACK_RUNTIME_BACKEND !== "native") {
     return null;
   }
   const options = captureCommandOptions(opts.options);
   if (options.operation === "up") {
-    // HACK-2909: from here until the start reports an outcome other than
-    // `not-started`, a detached owner's closed refusal is what the foreground
-    // prints (see `startupFailure`). Restart keeps its own reports.
+    // HACK-2909, HACK-3012: from here on, a detached owner's closed refusal
+    // is what the foreground prints, whatever the failed start left behind
+    // (see `nativeAuthoredStartFailureExit`). Restart keeps its own reports.
     nativeDetachedUpPrestart(true);
   }
-  const mode = commandMode(options);
+  const mode = commandMode(options, process.platform);
+  if (options.json && (mode === "stop" || mode === "recovery")) {
+    // Stdout carries one JSON value: the notes of a stop go to stderr.
+    setLoggerBackendOverride({ backend: "console" });
+  }
   if (mode === "start" || mode === "restart") {
     // Refuse a partial HTTPS selection before any input or runtime work.
     nativeHttpsPort(env);
@@ -1509,7 +2188,12 @@ export async function tryNativeAuthoredCommand(
       branch: options.instance ?? null,
       authored: true,
     };
-    if ((await loadNativeAuthoredProjectRun(scope))?.record.detached) {
+    // `--json` restarts detached, as for an image project: the launcher
+    // reports the result as one JSON value (HACK-2927).
+    if (
+      options.json ||
+      (await loadNativeAuthoredProjectRun(scope))?.record.detached
+    ) {
       // The detached owner's output is not shown: refuse the cap here.
       await assertNativeAuthoredStartTimeoutWithinCap({ projectRoot, env });
       return await startNativeDetachedUp({
@@ -1524,7 +2208,7 @@ export async function tryNativeAuthoredCommand(
             env: options.overlay,
           },
         }),
-        json: false,
+        json: options.json === true,
         diagnosticScope: scope,
       });
     }
@@ -1545,10 +2229,11 @@ export async function tryNativeAuthoredCommand(
  */
 function assertCommandOptions(
   options: NativeComposeCommandOptions,
-  operation: "exec" | "run"
+  operation: "exec" | "run",
+  platform: NodeJS.Platform
 ): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== operation ||
     !nativeAuthoredExecOptions(
       options.service,
@@ -1566,7 +2251,7 @@ function assertCommandOptions(
     options.profiles !== undefined ||
     options.overlay !== undefined
   ) {
-    unsupported();
+    refuseForm(options, platform);
   }
 }
 type CommandContract = {
@@ -1612,6 +2297,13 @@ export function nativeAuthoredCommandFailure(input: {
       code: "E_LIFECYCLE_FAILED",
       message: pending ? contract.pending : contract.notStarted,
       detail: { status: pending ? "pending" : "not_started" },
+    });
+  }
+  if (input.error instanceof NativeAuthoredExecSelectionUnknownError) {
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message: input.error.message,
+      detail: { status: "not_run" },
     });
   }
   if (

@@ -1,23 +1,63 @@
-export const SITE_ORIGIN = "https://hack.foo";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
 
-const headingPattern = /^#\s+(.+)$/m;
-export const inlineLinkPattern =
-  /(!?\[(?:[^[\]\n]|\n(?![ \t]*\n)|\[[^[\]\n]*\])*\]\([ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|[^\s)]+)((?:[^)\n]|\n(?![ \t]*\n))*\))/g;
-export const definitionLinkPattern =
-  /^([ \t]{0,3}(?:(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+))*\[[^\]\n]+\]:[ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|\S+)(.*)$/gm;
-const autolinkPattern = /(<)(https:\/\/hack\.foo\/[^>\s]+)(>)/g;
+export const SITE_ORIGIN = "https://hack.foo";
 
 const docTargetPattern =
   /^(?:https:\/\/hack\.foo)?(\/docs\/(?:v4|v5)(?:\.md\/?|\/[^?#\s)>]*)?)(\?[^#\s)>]*)?(#[^)\s>]*)?$/;
 const llmsTargetPattern =
   /^(?:https:\/\/hack\.foo)?(\/(?:v4|v5)\/llms(?:-full)?\.txt)(\?[^#\s)>]*)?(#[^)\s>]*)?$/;
-const fenceOpenPattern =
-  /^([ \t]*(?:(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+))*)(`{3,}|~{3,})(.*)$/;
-const atxHeadingPattern = /^[ \t]{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
-const setextUnderlinePattern = /^[ \t]{0,3}(?:=+|-+)[ \t]*$/;
-const nonSetextParagraphLinePattern =
-  /^[ \t]*(?:$|>|#{1,6}(?:[ \t]|$)|(?:[-*+]|\d+[.)])[ \t]|\[[^\]\n]+\]:[ \t]|(?:[-*_][ \t]*){3,}$)/;
 const customHeadingIdPattern = /\s*\[#([^\]]+)\]\s*$/;
+const htmlCommentOnlyPattern = /^(?:<!--(?:(?!-->)[\s\S])*-->[ \t\r\n]*)+$/;
+
+interface MdastPoint {
+  readonly line: number;
+  readonly column: number;
+  readonly offset?: number;
+}
+
+interface MdastPosition {
+  readonly start: MdastPoint;
+  readonly end: MdastPoint;
+}
+
+interface MdastNode {
+  readonly type: string;
+  readonly depth?: number;
+  readonly url?: string;
+  readonly value?: string;
+  readonly children?: readonly MdastNode[];
+  readonly position?: MdastPosition;
+}
+
+type FromMarkdownFn = (
+  value: string,
+  options?: {
+    readonly extensions?: readonly unknown[];
+    readonly mdastExtensions?: readonly unknown[];
+  }
+) => MdastNode;
+type ToStringFn = (node: MdastNode) => string;
+type SluggerCtor = new () => { slug(value: string): string };
+type GfmTableExtensionFn = () => unknown;
+
+const repositoryRoot = resolve(import.meta.dir, "../..");
+const siteRequire = createRequire(resolve(repositoryRoot, "site/package.json"));
+const { fromMarkdown } = (await import(
+  siteRequire.resolve("mdast-util-from-markdown")
+)) as { fromMarkdown: FromMarkdownFn };
+const { gfmTable } = (await import(
+  siteRequire.resolve("micromark-extension-gfm-table")
+)) as { gfmTable: GfmTableExtensionFn };
+const { gfmTableFromMarkdown } = (await import(
+  siteRequire.resolve("mdast-util-gfm-table")
+)) as { gfmTableFromMarkdown: GfmTableExtensionFn };
+const { toString: mdastToString } = (await import(
+  siteRequire.resolve("mdast-util-to-string")
+)) as { toString: ToStringFn };
+const { default: GithubSlugger } = (await import(
+  siteRequire.resolve("github-slugger")
+)) as { default: SluggerCtor };
 
 export interface LlmsPageEntry {
   readonly slug: string;
@@ -39,178 +79,320 @@ export interface MarkdownDocumentInput {
   readonly source: MarkdownDocumentSource;
 }
 
-export interface MarkdownBlock {
-  readonly text: string;
-  readonly fenced: boolean;
+export type DocsVersion = "v4" | "v5";
+
+export interface RewriteMarkdownLinksOptions {
+  readonly rewriteAutolinks: boolean;
+  readonly transform: (target: string) => string;
+  readonly shouldConvertImageToLink?: (
+    rawTarget: string,
+    replacement: string
+  ) => boolean;
 }
 
-interface ActiveFence {
-  readonly quoteDepth: number;
-  readonly listContentIndent: number;
-  readonly char: "`" | "~";
-  readonly length: number;
+interface TextEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
 }
 
-const listItemPrefixPattern = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)/;
+interface DestinationToken {
+  readonly start: number;
+  readonly end: number;
+  readonly isAngle: boolean;
+  readonly rawUrl: string;
+}
 
-function columnWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    width += ch === "\t" ? 4 - (width % 4) : 1;
+function visitMdast(node: MdastNode, visitor: (node: MdastNode) => void): void {
+  visitor(node);
+  for (const child of node.children ?? []) {
+    visitMdast(child, visitor);
   }
-  return width;
 }
 
-function leadingIndentWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    if (ch === " ") {
-      width += 1;
-    } else if (ch === "\t") {
-      width += 4 - (width % 4);
+function skipDestinationLeadingWhitespace(
+  content: string,
+  from: number,
+  limit: number
+): number {
+  let pos = from;
+  while (pos < limit) {
+    const ch = content[pos];
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      pos += 1;
+    } else if (ch === "\n") {
+      pos += 1;
+      while (
+        pos < limit &&
+        (content[pos] === " " || content[pos] === "\t" || content[pos] === ">")
+      ) {
+        pos += 1;
+      }
     } else {
       break;
     }
   }
-  return width;
+  return pos;
 }
 
-function countQuoteDepth(prefix: string): number {
-  let count = 0;
-  for (const ch of prefix) {
-    if (ch === ">") {
-      count += 1;
+function readAngleDestinationToken(
+  content: string,
+  tokenStart: number,
+  limit: number
+): DestinationToken | null {
+  let pos = tokenStart + 1;
+  while (pos < limit) {
+    if (content[pos] === "\\" && pos + 1 < limit) {
+      pos += 2;
+    } else if (content[pos] === ">") {
+      return {
+        start: tokenStart,
+        end: pos + 1,
+        isAngle: true,
+        rawUrl: content.slice(tokenStart + 1, pos),
+      };
+    } else {
+      pos += 1;
     }
   }
-  return count;
+  return null;
 }
 
-function stripQuotePrefix(line: string, depth: number): string | null {
-  let cursor = 0;
-  for (let i = 0; i < depth; i += 1) {
-    while (line[cursor] === " " || line[cursor] === "\t") {
-      cursor += 1;
-    }
-    if (line[cursor] !== ">") {
-      return null;
-    }
-    cursor += 1;
-    if (line[cursor] === " " || line[cursor] === "\t") {
-      cursor += 1;
+function readBareDestinationToken(
+  content: string,
+  tokenStart: number,
+  limit: number
+): DestinationToken | null {
+  let pos = tokenStart;
+  let parenDepth = 0;
+  while (pos < limit) {
+    const ch = content[pos];
+    if (ch === "\\" && pos + 1 < limit) {
+      pos += 2;
+    } else if (ch === "(") {
+      parenDepth += 1;
+      pos += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) {
+        break;
+      }
+      parenDepth -= 1;
+      pos += 1;
+    } else if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      break;
+    } else {
+      pos += 1;
     }
   }
-  return line.slice(cursor);
-}
-
-function matchFenceOpen(
-  line: string,
-  activeListIndent: number
-): ActiveFence | null {
-  const match = fenceOpenPattern.exec(line);
-  if (!match) {
+  if (pos === tokenStart) {
     return null;
-  }
-  const prefix = match[1] ?? "";
-  const fence = match[2] ?? "";
-  const info = match[3] ?? "";
-  const char = fence[0] as "`" | "~";
-  if (char === "`" && info.includes("`")) {
-    return null;
-  }
-  const quoteDepth = countQuoteDepth(prefix);
-  const afterQuotePrefix = stripQuotePrefix(prefix, quoteDepth) ?? "";
-  let listContentIndent = 0;
-  if (listItemPrefixPattern.test(afterQuotePrefix)) {
-    listContentIndent = columnWidth(afterQuotePrefix);
-  } else if (
-    activeListIndent > 0 &&
-    leadingIndentWidth(afterQuotePrefix) >= activeListIndent
-  ) {
-    listContentIndent = activeListIndent;
   }
   return {
-    quoteDepth,
-    listContentIndent,
-    char,
-    length: fence.length,
+    start: tokenStart,
+    end: pos,
+    isAngle: false,
+    rawUrl: content.slice(tokenStart, pos),
   };
 }
 
-function isFenceClose(line: string, fence: ActiveFence): boolean {
-  const remainder = stripQuotePrefix(line, fence.quoteDepth);
-  if (remainder === null) {
-    return false;
+function readDestinationToken(
+  content: string,
+  from: number,
+  limit: number
+): DestinationToken | null {
+  const pos = skipDestinationLeadingWhitespace(content, from, limit);
+  if (pos >= limit) {
+    return null;
   }
-  const trimmed = remainder.trim();
-  if (trimmed.length < fence.length) {
-    return false;
-  }
-  for (const ch of trimmed) {
-    if (ch !== fence.char) {
-      return false;
-    }
-  }
-  return true;
+  return content[pos] === "<"
+    ? readAngleDestinationToken(content, pos, limit)
+    : readBareDestinationToken(content, pos, limit);
 }
 
-/** Partition Markdown into alternating prose and fenced-code blocks, including blockquote and list containers. */
-export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
-  const blocks: MarkdownBlock[] = [];
-  let buffer: string[] = [];
-  let activeFence: ActiveFence | null = null;
-  let activeListIndent = 0;
-
-  const flush = (fenced: boolean) => {
-    if (buffer.length > 0) {
-      blocks.push({ text: buffer.join("\n"), fenced });
-      buffer = [];
-    }
-  };
-
-  for (const line of content.split("\n")) {
-    if (activeFence) {
-      const remainder = stripQuotePrefix(line, activeFence.quoteDepth);
-      const containerEnded =
-        (activeFence.quoteDepth > 0 && remainder === null) ||
-        (activeFence.listContentIndent > 0 &&
-          remainder !== null &&
-          remainder.trim().length > 0 &&
-          leadingIndentWidth(remainder) < activeFence.listContentIndent);
-      if (containerEnded) {
-        flush(true);
-        activeFence = null;
-        activeListIndent = 0;
-      } else {
-        buffer.push(line);
-        if (isFenceClose(line, activeFence)) {
-          flush(true);
-          activeFence = null;
-        }
-        continue;
-      }
-    }
-    const opened = matchFenceOpen(line, activeListIndent);
-    if (opened) {
-      flush(false);
-      activeFence = opened;
-      buffer.push(line);
+function findLinkDestinationStart(
+  content: string,
+  node: MdastNode,
+  start: number,
+  end: number
+): number | null {
+  const lastChild = node.children?.at(-1);
+  let pos = lastChild?.position?.end.offset ?? start + 1;
+  while (pos + 1 < end) {
+    if (content[pos] === "\\" && pos + 1 < end) {
+      pos += 2;
       continue;
     }
-    const afterQuotes = line.replace(/^(?:[ \t]*>[ \t]?)+/, "");
-    const listMatch = listItemPrefixPattern.exec(afterQuotes);
-    if (listMatch?.[1]) {
-      activeListIndent = columnWidth(listMatch[1]);
-    } else if (
-      activeListIndent > 0 &&
-      afterQuotes.trim().length > 0 &&
-      leadingIndentWidth(afterQuotes) < activeListIndent
-    ) {
-      activeListIndent = 0;
+    if (content[pos] === "]" && content[pos + 1] === "(") {
+      return pos + 2;
     }
-    buffer.push(line);
+    pos += 1;
   }
-  flush(activeFence !== null);
-  return blocks;
+  return null;
+}
+
+function skipInlineCodeSpan(
+  content: string,
+  start: number,
+  end: number
+): number {
+  let fenceLen = 0;
+  while (start + fenceLen < end && content[start + fenceLen] === "`") {
+    fenceLen += 1;
+  }
+  const fence = "`".repeat(fenceLen);
+  let close = content.indexOf(fence, start + fenceLen);
+  while (close !== -1 && close + fenceLen <= end) {
+    if (content[close - 1] !== "`" && content[close + fenceLen] !== "`") {
+      return close + fenceLen;
+    }
+    close = content.indexOf(fence, close + 1);
+  }
+  return start + fenceLen;
+}
+
+function findImageDestinationStart(
+  content: string,
+  start: number,
+  end: number
+): number | null {
+  let pos = start + 2;
+  let depth = 1;
+  while (pos < end) {
+    const ch = content[pos];
+    if (ch === "\\" && pos + 1 < end) {
+      pos += 2;
+      continue;
+    }
+    if (ch === "`") {
+      pos = skipInlineCodeSpan(content, pos, end);
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0 && content[pos + 1] === "(") {
+        return pos + 2;
+      }
+    }
+    pos += 1;
+  }
+  return null;
+}
+
+function findInlineDestinationStart(
+  content: string,
+  node: MdastNode,
+  start: number,
+  end: number
+): number | null {
+  return node.type === "link"
+    ? findLinkDestinationStart(content, node, start, end)
+    : findImageDestinationStart(content, start, end);
+}
+
+function findDefinitionDestinationStart(
+  content: string,
+  start: number,
+  end: number
+): number | null {
+  let pos = start + 1;
+  while (pos + 1 < end) {
+    if (content[pos] === "\\" && pos + 1 < end) {
+      pos += 2;
+    } else if (content[pos] === "]" && content[pos + 1] === ":") {
+      return pos + 2;
+    } else {
+      pos += 1;
+    }
+  }
+  return null;
+}
+
+function collectLinkEdit(
+  content: string,
+  node: MdastNode,
+  options: RewriteMarkdownLinksOptions,
+  edits: TextEdit[]
+): void {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) {
+    return;
+  }
+  if (
+    node.type === "link" &&
+    content[start] === "<" &&
+    content[end - 1] === ">"
+  ) {
+    if (!options.rewriteAutolinks) {
+      return;
+    }
+    const rawUrl = content.slice(start + 1, end - 1);
+    const nextUrl = options.transform(rawUrl);
+    if (nextUrl !== rawUrl) {
+      edits.push({ start, end, replacement: `<${nextUrl}>` });
+    }
+    return;
+  }
+  const destStart =
+    node.type === "definition"
+      ? findDefinitionDestinationStart(content, start, end)
+      : findInlineDestinationStart(content, node, start, end);
+  if (destStart === null) {
+    return;
+  }
+  const token = readDestinationToken(content, destStart, end);
+  if (!token) {
+    return;
+  }
+  const nextUrl = options.transform(token.rawUrl);
+  if (nextUrl !== token.rawUrl) {
+    edits.push({
+      start: token.start,
+      end: token.end,
+      replacement: token.isAngle ? `<${nextUrl}>` : nextUrl,
+    });
+  }
+  if (
+    node.type === "image" &&
+    content[start] === "!" &&
+    options.shouldConvertImageToLink?.(token.rawUrl, nextUrl)
+  ) {
+    edits.push({ start, end: start + 1, replacement: "View image: " });
+  }
+}
+
+/**
+ * Rewrite Markdown links, images, definitions, and (optionally) autolinks using
+ * CommonMark AST positions so code blocks, inline code, and HTML blocks remain
+ * byte-for-byte untouched.
+ */
+export function rewriteMarkdownLinks(
+  content: string,
+  options: RewriteMarkdownLinksOptions
+): string {
+  const tree = fromMarkdown(content);
+  const edits: TextEdit[] = [];
+  visitMdast(tree, (node) => {
+    if (
+      node.type === "link" ||
+      node.type === "image" ||
+      node.type === "definition"
+    ) {
+      collectLinkEdit(content, node, options, edits);
+    }
+  });
+  if (edits.length === 0) {
+    return content;
+  }
+  edits.sort((a, b) => b.start - a.start);
+  let output = content;
+  for (const edit of edits) {
+    output =
+      output.slice(0, edit.start) + edit.replacement + output.slice(edit.end);
+  }
+  return output;
 }
 
 /** Public Markdown route for a versioned docs page (same URL as HTML plus `.md`). */
@@ -246,232 +428,28 @@ export function rewriteMarkdownExportTarget(target: string): string {
   return target;
 }
 
-function rewriteTargetToken(rawTarget: string): string {
-  if (rawTarget.startsWith("<") && rawTarget.endsWith(">")) {
-    const inner = rawTarget.slice(1, -1);
-    const rewritten = rewriteMarkdownExportTarget(inner);
-    return rewritten === inner ? rawTarget : `<${rewritten}>`;
-  }
-  return rewriteMarkdownExportTarget(rawTarget);
-}
-
-/**
- * Split a non-fenced Markdown prose block into alternating prose and inline-code
- * segments (including multiline code spans within a paragraph) so backtick code
- * spans are preserved byte-for-byte.
- */
-export function splitInlineCodeSpans(
-  text: string
-): { readonly text: string; readonly code: boolean }[] {
-  const segments: { text: string; code: boolean }[] = [];
-  let cursor = 0;
-  let proseStart = 0;
-  while (cursor < text.length) {
-    if (text[cursor] !== "`") {
-      cursor += 1;
-      continue;
-    }
-    let fenceLen = 0;
-    while (text[cursor + fenceLen] === "`") {
-      fenceLen += 1;
-    }
-    const fence = "`".repeat(fenceLen);
-    let close = text.indexOf(fence, cursor + fenceLen);
-    while (close !== -1) {
-      const beforeOk = text[close - 1] !== "`";
-      const afterOk = text[close + fenceLen] !== "`";
-      if (beforeOk && afterOk) {
-        break;
-      }
-      close = text.indexOf(fence, close + 1);
-    }
-    if (
-      close === -1 ||
-      /\n[ \t]*\n/.test(text.slice(cursor + fenceLen, close))
-    ) {
-      cursor += fenceLen;
-      continue;
-    }
-    if (cursor > proseStart) {
-      segments.push({ text: text.slice(proseStart, cursor), code: false });
-    }
-    const end = close + fenceLen;
-    segments.push({ text: text.slice(cursor, end), code: true });
-    cursor = end;
-    proseStart = end;
-  }
-  if (proseStart < text.length) {
-    segments.push({ text: text.slice(proseStart), code: false });
-  }
-  return segments;
-}
-
-const codeSpanPlaceholderPrefix = "\u0001HACKCODE";
-const codeSpanPlaceholderPattern = /\u0001HACKCODE(\d+)\u0002/g;
-
-export function maskInlineCodeSpans(text: string): {
-  readonly masked: string;
-  readonly codeSpans: readonly string[];
-} {
-  const codeSpans: string[] = [];
-  const masked = splitInlineCodeSpans(text)
-    .map((segment) => {
-      if (!segment.code) {
-        return segment.text;
-      }
-      const index = codeSpans.push(segment.text) - 1;
-      return `${codeSpanPlaceholderPrefix}${index}\u0002`;
-    })
-    .join("");
-  return { masked, codeSpans };
-}
-
-export function unmaskInlineCodeSpans(
-  text: string,
-  codeSpans: readonly string[]
-): string {
-  return text.replace(
-    codeSpanPlaceholderPattern,
-    (_, rawIndex: string) => codeSpans[Number(rawIndex)] ?? ""
-  );
-}
-
-function rewriteProseChunk(chunk: string, patterns: readonly RegExp[]): string {
-  let rewritten = chunk;
-  for (const pattern of patterns) {
-    rewritten = rewritten.replace(
-      pattern,
-      (full, prefix: string, rawTarget: string, suffix: string) => {
-        if (!rawTarget) {
-          return full;
-        }
-        const replacement = rewriteTargetToken(rawTarget);
-        if (replacement === rawTarget) {
-          return full;
-        }
-        return `${prefix}${replacement}${suffix}`;
-      }
-    );
-  }
-  return rewritten;
-}
-
-/** Rewrite internal docs links outside fenced and inline code to absolute `.md` URLs. */
+/** Rewrite internal docs links outside fenced, indented, HTML, and inline code to absolute `.md` URLs. */
 export function rewriteMarkdownExportLinks(content: string): string {
-  const patterns = [inlineLinkPattern, definitionLinkPattern, autolinkPattern];
-  return splitMarkdownBlocks(content)
-    .map((block) => {
-      if (block.fenced) {
-        return block.text;
-      }
-      const { masked, codeSpans } = maskInlineCodeSpans(block.text);
-      const rewritten = rewriteProseChunk(masked, patterns);
-      return unmaskInlineCodeSpans(rewritten, codeSpans);
-    })
-    .join("\n");
+  return rewriteMarkdownLinks(content, {
+    rewriteAutolinks: true,
+    transform: rewriteMarkdownExportTarget,
+  });
 }
 
-/** Extract all non-code Markdown link destinations, reference definitions, and hack.foo autolinks. */
+/** Extract all CommonMark link, image, definition, and autolink destinations. */
 export function extractMarkdownLinkTargets(content: string): string[] {
   const targets: string[] = [];
-  for (const block of splitMarkdownBlocks(content)) {
-    if (block.fenced) {
-      continue;
+  visitMdast(fromMarkdown(content), (node) => {
+    if (
+      (node.type === "link" ||
+        node.type === "image" ||
+        node.type === "definition") &&
+      node.url
+    ) {
+      targets.push(node.url);
     }
-    const { masked } = maskInlineCodeSpans(block.text);
-    for (const pattern of [
-      inlineLinkPattern,
-      definitionLinkPattern,
-      autolinkPattern,
-    ]) {
-      for (const match of masked.matchAll(pattern)) {
-        const raw = match[2] ?? "";
-        if (!raw) {
-          continue;
-        }
-        targets.push(
-          raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw
-        );
-      }
-    }
-  }
+  });
   return targets;
-}
-
-const namedHtmlEntities: Readonly<Record<string, string>> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: "\u00a0",
-  mdash: "—",
-  ndash: "–",
-};
-
-function decodeHtmlEntities(text: string): string {
-  return text.replace(
-    /&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi,
-    (full, dec?: string, hex?: string, named?: string) => {
-      if (dec) {
-        const code = Number.parseInt(dec, 10);
-        return code > 0 && code <= 0x10_ff_ff
-          ? String.fromCodePoint(code)
-          : full;
-      }
-      if (hex) {
-        const code = Number.parseInt(hex, 16);
-        return code > 0 && code <= 0x10_ff_ff
-          ? String.fromCodePoint(code)
-          : full;
-      }
-      if (named) {
-        return namedHtmlEntities[named.toLowerCase()] ?? full;
-      }
-      return full;
-    }
-  );
-}
-
-function unwrapCodeSpan(span: string): string {
-  let fenceLen = 0;
-  while (span[fenceLen] === "`") {
-    fenceLen += 1;
-  }
-  let inner = span.slice(fenceLen, span.length - fenceLen);
-  if (
-    inner.length >= 2 &&
-    inner.startsWith(" ") &&
-    inner.endsWith(" ") &&
-    /[^ ]/.test(inner)
-  ) {
-    inner = inner.slice(1, -1);
-  }
-  return inner;
-}
-
-function flattenHeadingText(raw: string): string {
-  const { masked, codeSpans } = maskInlineCodeSpans(raw);
-  const flattened = decodeHtmlEntities(masked)
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/(?<!\w)__([^_]+)__(?!\w)/g, "$1")
-    .replace(/(?<!\w)_([^_]+)_(?!\w)/g, "$1")
-    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, "$1");
-  return flattened
-    .replace(codeSpanPlaceholderPattern, (_, rawIndex: string) =>
-      unwrapCodeSpan(codeSpans[Number(rawIndex)] ?? "")
-    )
-    .trim();
-}
-
-function githubSlug(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}_ -]/gu, "")
-    .replace(/ /g, "-");
 }
 
 /**
@@ -481,9 +459,12 @@ function githubSlug(value: string): string {
  */
 export function extractMarkdownHeadingSlugs(content: string): Set<string> {
   const slugs = new Set<string>();
-  const occurrences = new Map<string, number>();
-
-  const recordHeading = (rawHeading: string) => {
+  const slugger = new GithubSlugger();
+  visitMdast(fromMarkdown(content), (node) => {
+    if (node.type !== "heading") {
+      return;
+    }
+    const rawHeading = mdastToString(node).trim();
     const customMatch = customHeadingIdPattern.exec(rawHeading);
     if (customMatch?.[1]) {
       const id = customMatch[1].trim();
@@ -492,59 +473,195 @@ export function extractMarkdownHeadingSlugs(content: string): Set<string> {
       }
       return;
     }
-    const base = githubSlug(flattenHeadingText(rawHeading));
-    if (!base) {
-      return;
+    const slug = slugger.slug(rawHeading);
+    if (slug) {
+      slugs.add(slug);
     }
-    let result = base;
-    while (occurrences.has(result)) {
-      const next = (occurrences.get(base) ?? 0) + 1;
-      occurrences.set(base, next);
-      result = `${base}-${next}`;
-    }
-    occurrences.set(result, 0);
-    slugs.add(result);
-  };
+  });
+  return slugs;
+}
 
-  for (const block of splitMarkdownBlocks(content)) {
-    if (block.fenced) {
+function trimBlankLines(content: string): string {
+  const trimmed = content
+    .replace(/^(?:[ \t]*\r?\n)+/, "")
+    .replace(/(?:\r?\n[ \t]*)+$/, "");
+  return /^[ \t]*$/.test(trimmed) ? "" : trimmed;
+}
+
+function findLeadingH1Node(tree: MdastNode): MdastNode | null {
+  for (const child of tree.children ?? []) {
+    if (
+      child.type === "html" &&
+      htmlCommentOnlyPattern.test((child.value ?? "").trim())
+    ) {
       continue;
     }
-    const lines = block.text.split("\n");
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? "";
-      const atx = atxHeadingPattern.exec(line);
-      if (atx?.[1]) {
-        recordHeading(atx[1]);
-        continue;
+    if (child.type === "heading" && child.depth === 1) {
+      return child;
+    }
+    return null;
+  }
+  return null;
+}
+
+function leadingH1Span(content: string): {
+  readonly lineStart: number;
+  readonly lineEnd: number;
+  readonly afterNewline: number;
+} | null {
+  const heading = findLeadingH1Node(fromMarkdown(content));
+  const start = heading?.position?.start.offset;
+  const end = heading?.position?.end.offset;
+  if (start === undefined || end === undefined) {
+    return null;
+  }
+  const previousNewline = start > 0 ? content.lastIndexOf("\n", start - 1) : -1;
+  const candidateLineStart = previousNewline === -1 ? 0 : previousNewline + 1;
+  const lineStart = /^[ \t]*$/.test(content.slice(candidateLineStart, start))
+    ? candidateLineStart
+    : start;
+  let lineEnd = end;
+  while (
+    lineEnd < content.length &&
+    (content[lineEnd] === " " || content[lineEnd] === "\t")
+  ) {
+    lineEnd += 1;
+  }
+  let afterNewline = lineEnd;
+  if (content[afterNewline] === "\r" && content[afterNewline + 1] === "\n") {
+    afterNewline += 2;
+  } else if (content[afterNewline] === "\n") {
+    afterNewline += 1;
+  }
+  return { lineStart, lineEnd, afterNewline };
+}
+
+/** Return the leading top-level H1 text outside code and HTML blocks, if present. */
+export function extractLeadingMarkdownH1(content: string): string | null {
+  const heading = findLeadingH1Node(fromMarkdown(content));
+  if (!heading) {
+    return null;
+  }
+  return mdastToString(heading).replace(/\s+/g, " ").trim();
+}
+
+/** Strip a leading top-level H1 outside code and HTML blocks without altering following indentation. */
+export function stripLeadingMarkdownH1(content: string): string {
+  const span = leadingH1Span(content);
+  if (!span) {
+    return trimBlankLines(content);
+  }
+  return trimBlankLines(
+    content.slice(0, span.lineStart) + content.slice(span.afterNewline)
+  );
+}
+
+/**
+ * Align the document's leading H1 with the canonical manifest title so the
+ * HTML page `<DocsTitle>`, `llms.txt` link text, and `.md` twin H1 agree,
+ * without treating `# ` or Setext lines inside code or HTML blocks as headings.
+ */
+export function normalizeMarkdownTitle(content: string, title: string): string {
+  const trimmed = trimBlankLines(content);
+  const span = leadingH1Span(trimmed);
+  if (!span) {
+    return trimmed.trim().length > 0
+      ? `# ${title}\n\n${trimmed}`
+      : `# ${title}`;
+  }
+  return trimBlankLines(
+    `${trimmed.slice(0, span.lineStart)}# ${title}${trimmed.slice(span.lineEnd)}`
+  );
+}
+
+/** Extract inline backtick code span values from a short prose string such as an `llms.txt` description. */
+export function extractBacktickCodeTokens(text: string): string[] {
+  const tokens: string[] = [];
+  visitMdast(fromMarkdown(text), (node) => {
+    if (node.type === "inlineCode") {
+      const token = (node.value ?? "").trim();
+      if (token) {
+        tokens.push(token);
       }
-      const nextLine = lines[i + 1];
-      if (
-        nextLine !== undefined &&
-        setextUnderlinePattern.test(nextLine) &&
-        !nonSetextParagraphLinePattern.test(line)
-      ) {
-        recordHeading(line);
-        i += 1;
+    }
+  });
+  return tokens;
+}
+
+function serializeMdastProse(node: MdastNode): string {
+  if (node.type === "code" || node.type === "html") {
+    return "";
+  }
+  if (node.type === "break") {
+    return " ";
+  }
+  if (node.type === "inlineCode") {
+    return `\`${node.value ?? ""}\``;
+  }
+  if (typeof node.value === "string") {
+    return node.value;
+  }
+  return (node.children ?? []).map(serializeMdastProse).join("");
+}
+
+function normalizeProseText(node: MdastNode): string {
+  return serializeMdastProse(node).replace(/\s+/g, " ").trim();
+}
+
+function collectMarkdownTableCells(
+  tableNode: MdastNode,
+  blocks: string[]
+): void {
+  const rows = (tableNode.children ?? []).filter(
+    (child) => child.type === "tableRow"
+  );
+  for (const row of rows.slice(1)) {
+    for (const cellNode of row.children ?? []) {
+      const cell = normalizeProseText(cellNode);
+      if (cell) {
+        blocks.push(cell);
       }
     }
   }
-  return slugs;
+}
+
+/**
+ * Extract isolated prose blocks (paragraphs, headings, and individual GFM table body cells,
+ * excluding code and HTML blocks) with inline code spans preserved using the same GFM table
+ * grammar as Fumadocs so table cells never bleed across rows.
+ */
+export function extractMarkdownProseBlocks(content: string): string[] {
+  const blocks: string[] = [];
+  const tree = fromMarkdown(content, {
+    extensions: [gfmTable()],
+    mdastExtensions: [gfmTableFromMarkdown()],
+  });
+  visitMdast(tree, (node) => {
+    if (node.type === "paragraph" || node.type === "heading") {
+      const normalized = normalizeProseText(node);
+      if (normalized) {
+        blocks.push(normalized);
+      }
+      return;
+    }
+    if (node.type === "table") {
+      collectMarkdownTableCells(node, blocks);
+    }
+  });
+  return blocks;
 }
 
 /** Build the raw Markdown document served at `<page-url>.md`. */
 export function renderMarkdownDocument(input: MarkdownDocumentInput): string {
-  const rewritten = rewriteMarkdownExportLinks(input.text).trim();
-  const body = headingPattern.test(rewritten)
-    ? rewritten
-    : `# ${input.title}\n\n${rewritten}`;
+  const rewritten = trimBlankLines(rewriteMarkdownExportLinks(input.text));
+  const body = normalizeMarkdownTitle(rewritten, input.title);
   const sourceFile = input.source.explicit ? input.source.file : input.file;
   const sourceUrl = `https://github.com/hack-dance/hack/blob/${input.source.revision}/${input.source.file}`;
   return `${body}\n\n---\n\nSource: [${input.source.label} · ${sourceFile}](${sourceUrl}).\n`;
 }
 
-/** Curated one-line descriptions for `llms.txt` entries. */
-const slugDescriptions: Readonly<Record<string, string>> = {
+/** Shared curated one-line descriptions for `llms.txt` entries whose content matches across versions. */
+const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   // Start here
   index: "Documentation overview and entry points for Hack.",
   install: "Install the Hack CLI and set up local runtime prerequisites.",
@@ -553,19 +670,12 @@ const slugDescriptions: Readonly<Record<string, string>> = {
   upgrade: "Upgrade an existing Hack v4 installation and project to v5.",
   "release-notes":
     "Summary of Hack v5 changes, native preview, env layers, and retired commands.",
-  core: "Core concepts: services, routing/TLS, `.hack/` config, and runtime backends.",
   env: "Environment variables, overlays, host/service scopes, and encrypted secrets.",
   lifecycle:
     "Host-side startup hooks and long-running lifecycle processes around `hack up`.",
   sessions: "Persistent project shells and tmux-backed workspaces.",
-  dev: "Run multiple projects and feature branches side by side without port collisions.",
-  "agent-handoff":
-    "Context, guardrails, and raw Markdown URLs for handing a Hack repo to an agent.",
-  integrations:
-    "Opt-in agent plugins, skills, and `hack mcp serve` integration setup.",
+  dev: "Run a foreground project runner via `hack dev` and `.hack/dev.json` alongside an installed app.",
   cli: "Supported CLI command surface and decision guide for running commands.",
-  architecture:
-    "System architecture, proxy network, daemon, and container runtime layers.",
   troubleshooting:
     "Diagnostic checklist starting with `hack doctor` for common failures.",
 
@@ -573,16 +683,14 @@ const slugDescriptions: Readonly<Record<string, string>> = {
   "guides/init-project": "Configure a repository under `.hack/` for Hack.",
   "guides/run-project":
     "Start, inspect, follow logs, and stop a project and its services.",
-  "guides/run-commands":
-    "Choose between `hack exec`, `hack host exec`, and `hack env exec`.",
   "guides/machine-output":
-    "Use `--json` output, exit codes, and non-interactive flags in scripts.",
+    "Use `--json` stdout rules, exit codes, `ok` envelopes, and `--json --progress` streams in scripts.",
   "guides/parallel-work":
     "Isolate parallel feature branches and git worktrees with `--branch`.",
   "guides/share-environment":
     "Share environment config and encrypted secret keys safely across machines.",
   "guides/project-helpers":
-    "Configure host-side helper processes and reusable project tasks.",
+    "Configure long-running host helpers (tunnels, proxies) and up-before lifecycle hooks.",
   "guides/development-runtime-safety":
     "Preserve hot reload in worktrees without runaway file watchers.",
   "guides/global-settings":
@@ -593,11 +701,11 @@ const slugDescriptions: Readonly<Record<string, string>> = {
     "macOS local DNS, HTTPS routing, and browser connectivity.",
   "guides/macos-certificate-trust": "Trust local HTTPS certificates on macOS.",
   "guides/linux-setup":
-    "Set up Hack, Docker Compose, DNS, and routing on Linux hosts.",
+    "Configure Linux host DNS routing via `hack global install`, local CA trust via `hack global trust`, and the optional `hack daemon`.",
   "guides/linux-certificate-trust":
     "Configure Linux host trust env, distribution trust store (sudo), and browser CA trust.",
-  "guides/agent-first-setup":
-    "Explicit opt-in setup for coding agents without automatic repo file edits.",
+  "guides/install-plugin":
+    "Install the v5 `hack` plugin (and optional `hack-mcp`) for Claude Code, Codex, Cursor, and T3 Code.",
   "guides/breaking-changes":
     "Breaking changes and retired commands moving from v4 to v5.",
   "guides/prereleases":
@@ -622,7 +730,8 @@ const slugDescriptions: Readonly<Record<string, string>> = {
   "guides/cloud-cursor": "Use Hack inside Cursor cloud agent environments.",
   "guides/cloud-boat": "Use Hack inside boat.dev workspaces.",
   "guides/cloud-daytona": "Use Hack inside Daytona workspaces.",
-  "guides/cloud-codex": "Use Hack inside OpenAI Codex cloud sandboxes.",
+  "guides/cloud-codex":
+    "Use Hack in OpenAI Codex cloud (two-tier env-only and Docker-gated full-stack setup).",
   "guides/codex-managed-environments":
     "Run Hack in managed coding-agent containers and slim execution mode.",
 
@@ -676,7 +785,6 @@ const slugDescriptions: Readonly<Record<string, string>> = {
     "Full technical reference for the native candidate runtime.",
 
   // Reference
-  reference: "Index of Hack reference documentation and contracts.",
   "reference/overview":
     "Overview of reference schemas, command contracts, and JSON reports.",
   "reference/cli":
@@ -689,12 +797,50 @@ const slugDescriptions: Readonly<Record<string, string>> = {
     "Schema fields for native-authored project configuration.",
   "reference/project-env-reports":
     "JSON report shapes for project status and environment inspection.",
-  "reference/diagnostic-reports":
-    "JSON report shapes for `hack doctor` and diagnostic commands.",
   "reference/mcp-tools": "Tool definitions exposed by `hack mcp serve`.",
   "reference/mcp-fields":
     "Exact MCP tool input schemas and structured result fields.",
   "reference/mcp-logs": "Log streaming and inspection behavior through MCP.",
+};
+
+/** Version-specific curated descriptions where v4 and v5 pages diverge. */
+const versionSlugDescriptions: Readonly<
+  Record<DocsVersion, Readonly<Record<string, string>>>
+> = {
+  v4: {
+    core: "Core v4 workflow: local project orchestration, stable hostnames, env, lifecycle, sessions, and `hack doctor`.",
+    architecture:
+      "System architecture: Caddy proxy, CoreDNS, logging stack, optional `hackd` daemon, and Compose networks.",
+    "agent-handoff":
+      "Context, agent instructions, and versioned LLM index URLs for handing a Hack v4 repo to an agent.",
+    integrations:
+      "Local helper setup, `hack setup sync`, `hack agent prime`, optional native plugin, and `hack mcp serve`.",
+    "guides/run-commands":
+      "Choose between `hack exec`, `hack run`, and `hack host exec` for container vs host commands.",
+    "guides/agent-first-setup":
+      "Agent-driven project onboarding via `hack init --with`, `hack agent onboard`, and partial adoption.",
+    reference:
+      "Index of Hack v4 CLI, architecture, environment, session, extension, and beta documentation.",
+    "reference/diagnostic-reports":
+      "JSON report shapes for doctor, update, host telemetry, and v4 setup diagnostics.",
+  },
+  v5: {
+    core: "Core concepts: projects, instances, services, local URLs, `.hack/` config, and Compose/native backends.",
+    architecture:
+      "System architecture, proxy network, daemon, and container runtime layers.",
+    "agent-handoff":
+      "Context, agent instructions, and raw Markdown URLs for handing a Hack repo to an agent.",
+    integrations:
+      "Opt-in `hack` plugin skills and optional `hack mcp serve` integration (automatic instruction injection retired).",
+    "guides/run-commands":
+      "Choose between `hack exec`, `hack run`, and `hack host exec`, plus `hack files` and env overlays/scopes.",
+    "guides/agent-first-setup":
+      "Explicit opt-in agent onboarding (`hack agent onboard`) without modifying `AGENTS.md` or `CLAUDE.md`.",
+    reference:
+      "Index of Hack CLI, architecture, environment, session, and reference documentation.",
+    "reference/diagnostic-reports":
+      "JSON report shapes for doctor, `hack update`, host telemetry, and native config diagnostics.",
+  },
 };
 
 const startHereOrder = [
@@ -730,6 +876,7 @@ const guidesOrder = [
   "guides/macos-certificate-trust",
   "guides/linux-setup",
   "guides/linux-certificate-trust",
+  "guides/install-plugin",
   "guides/agent-first-setup",
   "guides/breaking-changes",
   "guides/prereleases",
@@ -867,13 +1014,25 @@ function fallbackDescription(page: LlmsPageEntry): string {
   return `${page.title}.`;
 }
 
-export function describeLlmsPage(page: LlmsPageEntry): string {
-  return slugDescriptions[page.slug] ?? fallbackDescription(page);
+export function getCuratedLlmsDescription(
+  version: DocsVersion,
+  slug: string
+): string | undefined {
+  return versionSlugDescriptions[version][slug] ?? sharedSlugDescriptions[slug];
+}
+
+export function describeLlmsPage(
+  version: DocsVersion,
+  page: LlmsPageEntry
+): string {
+  return (
+    getCuratedLlmsDescription(version, page.slug) ?? fallbackDescription(page)
+  );
 }
 
 /** Render a compact, grouped `llms.txt` index pointing at per-page `.md` URLs. */
 export function renderLlmsIndex(input: {
-  readonly version: "v4" | "v5";
+  readonly version: DocsVersion;
   readonly label: string;
   readonly revision: string;
   readonly pages: readonly LlmsPageEntry[];
@@ -908,7 +1067,9 @@ export function renderLlmsIndex(input: {
     lines.push("", `## ${name}`, "");
     for (const page of ordered) {
       const url = documentMarkdownUrl(input.version, page.slug);
-      lines.push(`- [${page.title}](${url}): ${describeLlmsPage(page)}`);
+      lines.push(
+        `- [${page.title}](${url}): ${describeLlmsPage(input.version, page)}`
+      );
     }
   }
 

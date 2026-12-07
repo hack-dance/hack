@@ -431,11 +431,7 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let base = if cfg!(target_os = "macos") {
-                PathBuf::from("/private/tmp")
-            } else {
-                std::env::temp_dir()
-            };
+            let base = crate::socket_test_parent();
             let path = base.join(format!(
                 "hkd-dr-{}-{}-{}",
                 std::process::id(),

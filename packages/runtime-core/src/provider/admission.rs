@@ -1,6 +1,6 @@
 use super::Profile;
 use super::process::{Clock, clean_command, run};
-use crate::CandidateError;
+use crate::{AdmissionDiagnostic, AdmissionReason, CandidateError};
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
@@ -40,6 +40,20 @@ impl MemoryPressure {
                 Some(4) => MemoryPressureState::Critical,
                 _ => MemoryPressureState::Unknown,
             },
+        }
+    }
+
+    /// The state a refusal reports: the parsed one, or `unknown` for a level and state
+    /// that do not belong together.
+    fn reported_state(self) -> &'static str {
+        if self != Self::from_level(self.memory_pressure_level) {
+            return "unknown";
+        }
+        match self.memory_pressure_state {
+            MemoryPressureState::Normal => "normal",
+            MemoryPressureState::Warning => "warning",
+            MemoryPressureState::Critical => "critical",
+            MemoryPressureState::Unknown => "unknown",
         }
     }
 
@@ -459,6 +473,108 @@ fn disk_shortfall(profile: Profile, owned: OwnedPool, available: u64) -> Option<
     })
 }
 
+/// Every startup predicate `sample` fails, in the probe's order and from the sample's own
+/// observations: what a refused start carries beside the probe's sentences, so a frontend
+/// can state the numbers (HACK-3001). A predicate whose observation is missing names
+/// nothing here.
+pub(super) fn refusal(sample: &Admission) -> Vec<AdmissionReason> {
+    if !sample.host_supported {
+        return vec![AdmissionReason::Host];
+    }
+    let mut reasons = Vec::new();
+    let headroom = match sample.profile {
+        Profile::Research => sample.free_memory_bytes,
+        Profile::Development => sample.free_plus_file_cache_estimate_bytes,
+    };
+    if let Some(available_bytes) =
+        headroom.filter(|bytes| *bytes < sample.minimum_free_memory_bytes)
+    {
+        reasons.push(AdmissionReason::Memory {
+            available_bytes,
+            required_bytes: sample.minimum_free_memory_bytes,
+            basis: sample.memory_budget_basis,
+        });
+    }
+    if !sample.memory_pressure.admitted(sample.profile) {
+        reasons.push(AdmissionReason::MemoryPressure {
+            state: sample.memory_pressure.reported_state(),
+        });
+    }
+    if sample
+        .load_ceiling
+        .zip(sample.one_minute_load)
+        .is_some_and(|(ceiling, load)| load >= ceiling)
+    {
+        reasons.push(AdmissionReason::Load);
+    }
+    if let Some(free_bytes) = sample
+        .disk_free_bytes
+        .filter(|free| *free < sample.minimum_disk_free_bytes)
+    {
+        let fresh = disk_budget(Profile::Development, OwnedPool::Fresh).1;
+        reasons.push(AdmissionReason::Disk {
+            free_bytes,
+            required_bytes: sample.minimum_disk_free_bytes,
+            basis: sample.disk_budget_basis,
+            // Only a start that would create the pool pays for its disks; say what the
+            // next start, with the pool in place, needs.
+            existing_pool_required_bytes: (sample.disk_budget_basis == fresh)
+                .then(|| disk_budget(Profile::Development, OwnedPool::Stopped).0),
+        });
+    }
+    if !sample.thermal_normal {
+        reasons.push(AdmissionReason::Thermal);
+    }
+    reasons
+}
+
+/// The `admission_rejected` error for a sample that does not qualify: the probe's own
+/// sentences, as before, and the closed [`refusal`].
+pub(super) fn rejected(sample: &Admission) -> CandidateError {
+    CandidateError::new(
+        "admission_rejected",
+        if sample.reasons.is_empty() {
+            String::from("A required startup resource observation is not admitted.")
+        } else {
+            sample.reasons.join(" ")
+        },
+    )
+    .with_admission(refusal(sample))
+}
+
+/// The `admission_rejected` error for a swapout count that changed between two samples of
+/// one start, with the caller's fixed sentence.
+pub(super) fn swapouts_changed(message: &'static str) -> CandidateError {
+    CandidateError::new("admission_rejected", message).with_admission(vec![AdmissionReason::Swap])
+}
+
+/// What `runtime probe --profile` prints: the sample and, when it does not qualify, the
+/// closed refusal a refused start would carry, so a frontend explains both the same way.
+#[derive(Debug, Serialize)]
+pub struct Report {
+    #[serde(flatten)]
+    pub sample: Admission,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<AdmissionDiagnostic>,
+}
+
+impl From<Admission> for Report {
+    fn from(sample: Admission) -> Self {
+        let reasons = if sample.admitted {
+            Vec::new()
+        } else {
+            refusal(&sample)
+        };
+        Self {
+            sample,
+            refusal: (!reasons.is_empty()).then_some(AdmissionDiagnostic {
+                version: 1,
+                reasons,
+            }),
+        }
+    }
+}
+
 /// Whether an admitted Development sample also passes the unchanged fresh-allocation budget.
 /// Free disk is the only predicate that depends on the disk basis, so an admitted sample
 /// whose observed free disk fits the fresh budget is admitted on that budget too.
@@ -788,20 +904,10 @@ fn check(
             && headroom.is_some_and(|bytes| bytes >= profile.minimum_free_memory_bytes())
     });
     let Some(swapouts) = swapouts else {
-        return Err(CandidateError::new(
-            "admission_rejected",
-            if sample.reasons.is_empty() {
-                "A required startup resource observation is not admitted.".into()
-            } else {
-                sample.reasons.join(" ")
-            },
-        ));
+        return Err(rejected(sample));
     };
     if baseline_swapouts.is_some_and(|baseline| baseline != swapouts) {
-        return Err(CandidateError::new(
-            "admission_rejected",
-            "Swapouts changed during admission.",
-        ));
+        return Err(swapouts_changed("Swapouts changed during admission."));
     }
     Ok(swapouts)
 }
@@ -952,6 +1058,260 @@ mod tests {
         let mut research = reserve(200 * GIB);
         research.profile = Profile::Research;
         assert!(!fits_fresh_budget(&research));
+    }
+
+    /// A Development sample for a start that would create the pool, passing every predicate.
+    fn fresh_development_sample() -> Admission {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let (minimum, basis) = disk_budget(Profile::Development, OwnedPool::Fresh);
+        Admission {
+            profile: Profile::Development,
+            host_supported: true,
+            free_memory_bytes: Some(2 * GIB),
+            minimum_free_memory_bytes: Profile::Development.minimum_free_memory_bytes(),
+            free_plus_file_cache_estimate_bytes: Some(12 * GIB),
+            memory_budget_basis: "free-plus-file-cache-estimate",
+            memory_pressure: MemoryPressure::from_level(Some(1)),
+            memory_pressure_normal: true,
+            disk_free_bytes: Some(200 * GIB),
+            minimum_disk_free_bytes: minimum,
+            disk_budget_basis: basis,
+            one_minute_load: Some(40.0),
+            load_ceiling: load_ceiling(Profile::Development),
+            thermal_normal: true,
+            swapouts: Some(7),
+            admitted: true,
+            reasons: Vec::new(),
+            retained_reserve_refusal: None,
+        }
+    }
+
+    /// As the probe records a failed predicate: its sentence, and `admitted` false.
+    fn refused(mut sample: Admission, sentence: &str) -> Admission {
+        sample.reasons.push(sentence.into());
+        sample.admitted = false;
+        sample
+    }
+
+    #[test]
+    fn a_refused_sample_names_each_failed_predicate_with_its_numbers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // A sample that passes names nothing, and its probe report has no refusal.
+        assert!(refusal(&fresh_development_sample()).is_empty());
+        let passing = serde_json::to_value(Report::from(fresh_development_sample())).unwrap();
+        assert_eq!(passing["admitted"], true);
+        assert_eq!(passing["disk_free_bytes"], 200 * GIB);
+        assert_eq!(passing["memory_pressure_state"], "normal");
+        assert!(passing.get("refusal").is_none());
+
+        // Free disk under the budget of a start that creates the pool: both numbers, and
+        // what the next start needs once the pool exists.
+        let mut disk = refused(
+            fresh_development_sample(),
+            "Free disk is below the development VM storage and host reserve budget.",
+        );
+        disk.disk_free_bytes = Some(58 * GIB - 1);
+        let fresh_disk = AdmissionReason::Disk {
+            free_bytes: 58 * GIB - 1,
+            required_bytes: 58 * GIB,
+            basis: "new-pool-storage-overlay-host-reserve",
+            existing_pool_required_bytes: Some(16 * GIB),
+        };
+        assert_eq!(refusal(&disk), [fresh_disk]);
+        let error = rejected(&disk);
+        assert_eq!(error.code, "admission_rejected");
+        assert_eq!(
+            error.message,
+            "Free disk is below the development VM storage and host reserve budget."
+        );
+        assert!(!error.message_fixed);
+        assert_eq!(error.admission().unwrap().reasons, [fresh_disk]);
+        let report = serde_json::to_value(Report::from(disk)).unwrap();
+        assert_eq!(report["admitted"], false);
+        assert_eq!(
+            report["refusal"],
+            serde_json::json!({"version": 1, "reasons": [{
+                "kind": "disk",
+                "free_bytes": 58 * GIB - 1,
+                "required_bytes": 58 * GIB,
+                "basis": "new-pool-storage-overlay-host-reserve",
+                "existing_pool_required_bytes": 16 * GIB
+            }]})
+        );
+        // The budget itself is inclusive: exactly 58 GiB free is not a disk refusal.
+        let mut boundary = fresh_development_sample();
+        boundary.disk_free_bytes = Some(58 * GIB);
+        assert!(refusal(&boundary).is_empty());
+
+        // With a verified pool in place only the host reserve is asked for, and there is
+        // no smaller later requirement to mention.
+        for owned in [OwnedPool::Running, OwnedPool::Stopped] {
+            let (minimum, basis) = disk_budget(Profile::Development, owned);
+            let mut reserve = refused(
+                fresh_development_sample(),
+                disk_shortfall(Profile::Development, owned, 0).unwrap(),
+            );
+            reserve.minimum_disk_free_bytes = minimum;
+            reserve.disk_budget_basis = basis;
+            reserve.disk_free_bytes = Some(15 * GIB);
+            assert_eq!(
+                refusal(&reserve),
+                [AdmissionReason::Disk {
+                    free_bytes: 15 * GIB,
+                    required_bytes: 16 * GIB,
+                    basis,
+                    existing_pool_required_bytes: None,
+                }]
+            );
+        }
+
+        // Available memory under the budget.
+        let mut memory = refused(fresh_development_sample(), "memory below budget");
+        memory.free_plus_file_cache_estimate_bytes = Some(10 * GIB - 1);
+        assert_eq!(
+            refusal(&memory),
+            [AdmissionReason::Memory {
+                available_bytes: 10 * GIB - 1,
+                required_bytes: 10 * GIB,
+                basis: "free-plus-file-cache-estimate",
+            }]
+        );
+
+        // Memory pressure: Development admits normal and warning, nothing else; a level
+        // and state that do not belong together are reported as unknown.
+        let mut warning = fresh_development_sample();
+        warning.memory_pressure = MemoryPressure::from_level(Some(2));
+        assert!(refusal(&warning).is_empty());
+        for (level, state) in [
+            (Some(4), "critical"),
+            (Some(3), "unknown"),
+            (None, "unknown"),
+        ] {
+            let mut pressure = refused(fresh_development_sample(), "pressure");
+            pressure.memory_pressure = MemoryPressure::from_level(level);
+            assert_eq!(
+                refusal(&pressure),
+                [AdmissionReason::MemoryPressure { state }]
+            );
+        }
+        let mut mismatched = refused(fresh_development_sample(), "pressure");
+        mismatched.memory_pressure.memory_pressure_level = Some(4);
+        assert_eq!(
+            refusal(&mismatched),
+            [AdmissionReason::MemoryPressure { state: "unknown" }]
+        );
+
+        // A thermal or performance warning.
+        let mut thermal = refused(
+            fresh_development_sample(),
+            "Thermal/performance status is not confirmed normal.",
+        );
+        thermal.thermal_normal = false;
+        assert_eq!(refusal(&thermal), [AdmissionReason::Thermal]);
+
+        // Research alone has a load ceiling, a raw free-memory floor and a normal-only
+        // pressure rule.
+        let mut research = refused(fresh_development_sample(), "research");
+        research.profile = Profile::Research;
+        research.minimum_free_memory_bytes = Profile::Research.minimum_free_memory_bytes();
+        research.memory_budget_basis = "raw-free-pages";
+        research.memory_pressure = MemoryPressure::from_level(Some(2));
+        research.load_ceiling = load_ceiling(Profile::Research);
+        (research.minimum_disk_free_bytes, research.disk_budget_basis) =
+            disk_budget(Profile::Research, OwnedPool::Fresh);
+        research.disk_free_bytes = Some(99 * GIB);
+        assert_eq!(
+            refusal(&research),
+            [
+                AdmissionReason::Memory {
+                    available_bytes: 2 * GIB,
+                    required_bytes: 16 * GIB,
+                    basis: "raw-free-pages",
+                },
+                AdmissionReason::MemoryPressure { state: "warning" },
+                AdmissionReason::Load,
+                AdmissionReason::Disk {
+                    free_bytes: 99 * GIB,
+                    required_bytes: 100 * GIB,
+                    basis: "research-floor",
+                    existing_pool_required_bytes: None,
+                },
+            ]
+        );
+
+        // Several failed predicates keep the probe's order.
+        let mut several = refused(disk_and_memory(), "thermal");
+        several.thermal_normal = false;
+        assert_eq!(
+            refusal(&several)
+                .iter()
+                .map(|reason| serde_json::to_value(reason).unwrap()["kind"].clone())
+                .collect::<Vec<_>>(),
+            ["memory", "disk", "thermal"]
+        );
+
+        // An unsupported host is the only reason: nothing else was observed.
+        let mut host = refused(several, "WU02 provider requires Apple Silicon macOS.");
+        host.host_supported = false;
+        assert_eq!(refusal(&host), [AdmissionReason::Host]);
+
+        // A sample that fails without a predicate this vocabulary knows (here: no
+        // swapout count) keeps its sentence and carries no refusal.
+        let mut unobserved = fresh_development_sample();
+        unobserved.swapouts = None;
+        let error = check(Profile::Development, &unobserved, None).unwrap_err();
+        assert_eq!(error.code, "admission_rejected");
+        assert_eq!(
+            error.message,
+            "A required startup resource observation is not admitted."
+        );
+        assert!(error.admission().is_none());
+    }
+
+    fn disk_and_memory() -> Admission {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut sample = refused(fresh_development_sample(), "memory");
+        sample.free_plus_file_cache_estimate_bytes = Some(4 * GIB);
+        sample.disk_free_bytes = Some(30 * GIB);
+        refused(sample, "disk")
+    }
+
+    #[test]
+    fn every_refused_start_check_carries_the_closed_refusal() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // The first sample, a chained sample and a changed swapout count.
+        let error = check(Profile::Development, &disk_and_memory(), None).unwrap_err();
+        assert_eq!(error.code, "admission_rejected");
+        assert_eq!(error.message, "memory disk");
+        assert_eq!(
+            error.admission().unwrap().reasons,
+            [
+                AdmissionReason::Memory {
+                    available_bytes: 4 * GIB,
+                    required_bytes: 10 * GIB,
+                    basis: "free-plus-file-cache-estimate",
+                },
+                AdmissionReason::Disk {
+                    free_bytes: 30 * GIB,
+                    required_bytes: 58 * GIB,
+                    basis: "new-pool-storage-overlay-host-reserve",
+                    existing_pool_required_bytes: Some(16 * GIB),
+                },
+            ]
+        );
+        let swapped =
+            check(Profile::Development, &fresh_development_sample(), Some(6)).unwrap_err();
+        assert_eq!(swapped.code, "admission_rejected");
+        assert_eq!(swapped.message, "Swapouts changed during admission.");
+        assert!(swapped.message_fixed);
+        assert_eq!(
+            swapped.admission().unwrap().reasons,
+            [AdmissionReason::Swap]
+        );
+        assert_eq!(
+            check(Profile::Development, &fresh_development_sample(), Some(7)).unwrap(),
+            7
+        );
     }
 
     #[test]

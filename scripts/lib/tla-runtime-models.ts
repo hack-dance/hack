@@ -14,6 +14,12 @@ type ModelContract = {
   readonly invariant: string;
   readonly fields: WitnessFields;
   readonly alternativeWitnesses?: readonly WitnessFields[];
+  /**
+   * TLC workers for the model's own `negative` control (default 2). One worker
+   * makes breadth-first search report the same shortest violation every time,
+   * for a control whose invariant several traces break.
+   */
+  readonly negativeWorkers?: 1;
   readonly additionalControls?: readonly {
     readonly name: string;
     readonly module?:
@@ -23,7 +29,8 @@ type ModelContract = {
       | "RetainedGuard"
       | "ExecStopWait"
       | "CommandAccept"
-      | "ServingExit";
+      | "ServingExit"
+      | "ProofShape";
     readonly negative: boolean;
     readonly states?: number;
     readonly invariant?: string;
@@ -804,6 +811,70 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-storage-holder-read",
+    module: "HolderRead",
+    states: 217,
+    invariant: "Safe",
+    fields: ["attempt = 2", 'pc = "accepted"'],
+    alternativeWitnesses: [["attempt = 3", 'pc = "accepted"']],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRetry",
+        fields: ["attempt = 2", 'pc = "accepted"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
+    // Which transport a planned routing or ownership read uses, the Docker CLI
+    // or one request on the engine socket; see
+    // docs/reference/native-compose-ownership.md.
+    name: "native-engine-read-transport",
+    module: "EngineReads",
+    states: 1536,
+    invariant: "SameEngine",
+    fields: ["explicit = FALSE", "wrong = TRUE"],
+    additionalControls: [
+      {
+        name: "one-table",
+        negative: true,
+        invariant: "Safe",
+        fields: ["binding = 2", "stale = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "fallback",
+        negative: true,
+        invariant: "NoFallback",
+        fields: ["fellBack = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "direct-context-reachable",
+        negative: true,
+        invariant: "NeverDirectContext",
+        fields: ["explicit = FALSE", "directContext = TRUE", "wrong = FALSE"],
+        workers: 1,
+      },
+      {
+        name: "cli-kept-reachable",
+        negative: true,
+        invariant: "NeverKeepsCli",
+        fields: ["keptCli = TRUE"],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "native-storage-witness",
     module: "Witness",
     states: 352,
@@ -1546,6 +1617,77 @@ const contracts: readonly ModelContract[] = [
           'opened = [a |-> "original", b |-> "staged"]',
           'committed = [a |-> "original", b |-> "absent"]',
         ],
+      },
+    ],
+  },
+  {
+    name: "native-image-resolve",
+    module: "ImageResolve",
+    states: 125,
+    invariant: "FormsBeforeEffects",
+    // The first effect of a start whose form only the runtime refuses: the
+    // VM start when the VM was stopped, else the first pull request.
+    fields: ["vmStarts = 1", "asked = {}"],
+    alternativeWitnesses: [["vmStarts = 0", "asked = {1}"]],
+    additionalControls: [
+      { name: "rebound", negative: false, states: 173 },
+      {
+        name: "unbound",
+        negative: true,
+        invariant: "RunsWhatWasReviewed",
+        fields: ['phase = "started"', "asked = {1, 2}"],
+      },
+      {
+        name: "keep-pulling",
+        negative: true,
+        invariant: "StopsAtFirstFailure",
+        fields: ["asked = {1, 2}", "failed = TRUE"],
+      },
+      {
+        name: "reachable",
+        negative: true,
+        invariant: "NeverStarted",
+        fields: ['phase = "started"', "failed = FALSE"],
+      },
+    ],
+  },
+  {
+    name: "native-owner-report",
+    module: "OwnerReport",
+    states: 32,
+    invariant: "FailureIsReported",
+    // The gate before HACK-3012: an owner whose start failed after the VM was
+    // up exited without sending its error, and the launcher printed an
+    // unconfirmed start.
+    fields: [
+      'owner = "exited"',
+      'launcher = "unconfirmed"',
+      'sent = "nothing"',
+    ],
+    additionalControls: [
+      {
+        name: "claims-kept",
+        negative: true,
+        invariant: "ClaimsOnlyWhatWasKept",
+        fields: ["claims = TRUE", "kept = FALSE"],
+      },
+      {
+        name: "no-drain",
+        negative: true,
+        invariant: "UnconfirmedMeansSilent",
+        fields: ['launcher = "unconfirmed"', 'sent = "refusal"'],
+      },
+      {
+        name: "reachable",
+        negative: true,
+        invariant: "NeverNamedCause",
+        fields: ['launcher = "refusal"', 'shown = "outcome-and-cause"'],
+      },
+      {
+        name: "silent",
+        negative: true,
+        invariant: "NeverUnconfirmed",
+        fields: ['owner = "dead"', 'launcher = "unconfirmed"'],
       },
     ],
   },
@@ -3060,26 +3202,34 @@ const contracts: readonly ModelContract[] = [
     // apps/desktop/core/src/config_edit/buffer.rs: the desktop Config draft.
     // A save replaces only the version the user saw (Base or the version
     // chosen with Keep mine), a dirty draft is never reloaded quietly, and
-    // an unchanged draft writes nothing.
+    // an unchanged draft writes nothing, and quitting with edits needs
+    // Discard or a Save all that left the draft clean.
     name: "config-draft",
     module: "ConfigDraft",
-    states: 752,
+    states: 2702,
     invariant: "NoBlindOverwrite",
-    fields: ["draft = 2", "blind = TRUE", "base = 2", "disk = 2", "mine = -3"],
+    fields: ["draft = 3", "blind = TRUE", "base = 3", "disk = 3", "mine = -3"],
+    // Several saves overwrite blindly once the save trusts its last check: the
+    // witness is the save after an outside write and an edit. With two workers
+    // a loaded host reported other ones first (a save after an outside delete,
+    // after an edit and then an outside write, or one step later after two
+    // outside writes) in 63 of 320 runs (HACK-2999). One worker reports the
+    // witness every time.
+    negativeWorkers: 1,
     additionalControls: [
       {
         name: "quiet-reload-dirty",
         negative: true,
         workers: 1,
         invariant: "EditsKept",
-        fields: ["draft = 3", "base = 3", "mine = 2", "disk = 3"],
+        fields: ["draft = 2", "base = 2", "mine = 3", "disk = 2"],
       },
       {
         name: "keep-mine-any",
         negative: true,
         workers: 1,
         invariant: "NoBlindOverwrite",
-        fields: ["blind = TRUE", "armed = -1", "chosen = -1", "disk = 2"],
+        fields: ["blind = TRUE", "armed = -1", "chosen = -1", "disk = 3"],
       },
       {
         name: "noop-writes",
@@ -3087,6 +3237,19 @@ const contracts: readonly ModelContract[] = [
         workers: 1,
         invariant: "NoopWritesNothing",
         fields: ["draft = 1", "bogus = TRUE", "disk = 1"],
+      },
+      {
+        name: "quit-before-clean",
+        negative: true,
+        workers: 1,
+        invariant: "QuitKeepsEdits",
+        fields: [
+          'quit = "exited"',
+          "discarded = FALSE",
+          "draft = 3",
+          "base = 1",
+          "outside = 2",
+        ],
       },
     ],
   },
@@ -3343,6 +3506,303 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverStaleStop",
         fields: ['opc = "failed"', 'lease = "free"'],
+      },
+    ],
+  },
+  {
+    name: "native-route-inventory-read",
+    module: "RouteInventory",
+    states: 1238,
+    invariant: "Safe",
+    fields: ['pc = "accepted"', 'since = {"c"}'],
+    additionalControls: [
+      {
+        name: "refusal-reachable",
+        negative: true,
+        invariant: "NeverRefused",
+        fields: ["attempt = 3", 'pc = "refused"'],
+        workers: 1,
+      },
+      {
+        name: "repeat-accepted-reachable",
+        negative: true,
+        invariant: "NeverAcceptedAfterRepeat",
+        fields: ["repeated = TRUE", 'pc = "accepted"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
+    // Which routing checks `hack up` and `hack restart` make for a routed
+    // native-format project on the Compose backend, and the two that stand on
+    // the routing check directly before them.
+    name: "native-route-check-schedule",
+    module: "RouteChecks",
+    states: 168,
+    invariant: "EffectsGuarded",
+    fields: ['unguarded = {"armed"}', "storage = TRUE", "builds = FALSE"],
+    additionalControls: [
+      {
+        name: "record-kept",
+        negative: true,
+        invariant: "EffectsGuarded",
+        fields: ['unguarded = {"hook"}', "hooks = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "guard-reuse-reachable",
+        negative: true,
+        invariant: "NeverReusesGuard",
+        fields: ['reused = {"arm"}'],
+        workers: 1,
+      },
+      {
+        name: "transition-reuse-reachable",
+        negative: true,
+        invariant: "NeverReusesTransition",
+        fields: ['reused = {"arm", "finalize"}'],
+        workers: 1,
+      },
+    ],
+  },
+  {
+    // One native-format run with one HTTP route on two hosts, the project
+    // host and the OAuth alias host (HACK-2908, HACK-3048): the owner
+    // publishes every host before it reports ready, and the run's cleanup
+    // releases the publications, relay and slot before any container stops.
+    // Another instance of the project (the base, or a branch instance,
+    // HACK-3048) publishes its own hosts beside it, and the registry never
+    // lets two graphs own one host; see tests/models/tla/README.md.
+    name: "native-route-publication",
+    module: "RoutePublication",
+    states: 210,
+    invariant: "NoReadyWithoutRoute",
+    fields: ["unsafeReady = TRUE", "reported = TRUE"],
+    additionalControls: [
+      {
+        // Ready after only one of the two hosts was observed.
+        name: "one-host-ready",
+        negative: true,
+        invariant: "NoReadyWithoutRoute",
+        fields: [
+          "unsafeReady = TRUE",
+          "reported = TRUE",
+          'claim = [project |-> "observed", alias |-> "launched"]',
+        ],
+        alternativeWitnesses: [
+          [
+            "unsafeReady = TRUE",
+            "reported = TRUE",
+            'claim = [project |-> "launched", alias |-> "observed"]',
+          ],
+        ],
+      },
+      {
+        name: "stop-before-release",
+        negative: true,
+        invariant: "NoStopBeforeRelease",
+        fields: ['graph = "stopped"', 'cleanup = "stopped"'],
+        workers: 1,
+      },
+      {
+        name: "unbound-exit",
+        negative: true,
+        invariant: "NoUnboundExit",
+        fields: [
+          "earlyExit = TRUE",
+          "proof = FALSE",
+          'cleanup = "released"',
+          'owner = "alive"',
+        ],
+        workers: 1,
+      },
+      {
+        name: "retirement-reachable",
+        negative: true,
+        invariant: "NeverRetired",
+        fields: [
+          'graph = "stopped"',
+          'slot = "free"',
+          'claim = [project |-> "none", alias |-> "none"]',
+          'child = "reaped"',
+        ],
+      },
+      {
+        // Without the registry's claim check, a branch instance on the base
+        // instance's own hosts publishes them for both graphs.
+        name: "shared-host",
+        negative: true,
+        invariant: "NoSharedHost",
+        fields: ['other = "claimed"', 'child = "live"'],
+      },
+      {
+        // A branch instance whose hosts are not qualified with its branch is
+        // refused while the base holds them: never ready side by side.
+        name: "unqualified-alone",
+        negative: false,
+        states: 155,
+      },
+      {
+        // With branch-qualified hosts both instances are ready together.
+        name: "side-by-side-reachable",
+        negative: true,
+        invariant: "NeverSideBySide",
+        fields: ["reported = TRUE", 'other = "claimed"', 'cleanup = "idle"'],
+      },
+    ],
+  },
+  {
+    // The frontend of one routed native-format run and its shared HTTPS lease
+    // (HACK-2908): recorded before the request, held before ready, released
+    // only after removal, records retired only after the release or a refused
+    // one that keeps the record, which `hack down` then releases (HACK-2959);
+    // see tests/models/tla/native-route-lease/COVERAGE.md. One lease serves
+    // both hosts of the route, and ready waits for each (HACK-3048). Another
+    // instance of the project holds its own lease beside it; records keyed by
+    // instance keep every sweep to this instance's leases.
+    name: "native-route-lease",
+    module: "RouteLease",
+    states: 470,
+    invariant: "NoStrandedLease",
+    fields: ['front = "dead"', "record = FALSE"],
+    additionalControls: [
+      {
+        // Ready after only one of the two hosts answered through the lease.
+        name: "one-host-answered",
+        negative: true,
+        invariant: "NoReadyWithoutLease",
+        fields: [
+          "unsafeReady = TRUE",
+          "announced = TRUE",
+          "answered = [project |-> TRUE, alias |-> FALSE]",
+        ],
+        alternativeWitnesses: [
+          [
+            "unsafeReady = TRUE",
+            "announced = TRUE",
+            "answered = [project |-> FALSE, alias |-> TRUE]",
+          ],
+        ],
+      },
+      {
+        name: "ready-without-lease",
+        negative: true,
+        invariant: "NoReadyWithoutLease",
+        fields: ["unsafeReady = TRUE", "announced = TRUE"],
+      },
+      {
+        name: "release-before-removal",
+        negative: true,
+        invariant: "NoReleaseBeforeRemoval",
+        fields: ['run = "ready"', 'lease = "released"'],
+      },
+      {
+        name: "retire-over-lease",
+        negative: true,
+        invariant: "NoRetireOverLease",
+        fields: ["retired = TRUE", "record = TRUE"],
+      },
+      {
+        name: "settlement-reachable",
+        negative: true,
+        invariant: "NeverSettled",
+        fields: ["retired = TRUE", 'lease = "released"', "record = FALSE"],
+      },
+      {
+        // A refused `hack down` that dropped the record strands the lease.
+        name: "refused-down-drops-record",
+        negative: true,
+        invariant: "NoStrandedLease",
+        fields: ["retired = TRUE", "record = FALSE", "downRefused = 1"],
+      },
+      {
+        // The retry is reached: a refused `hack down`, then one that settles.
+        name: "down-retry-reachable",
+        negative: true,
+        invariant: "NeverDownRetry",
+        fields: ['via = "down"', "record = FALSE", "downRefused = 1"],
+        alternativeWitnesses: [
+          ['via = "down"', "record = FALSE", "downRefused = 2"],
+        ],
+      },
+      {
+        // Lease records keyed by project, not by instance: a sweep of this
+        // instance releases the other instance's lease while its run is up.
+        name: "project-keyed-record",
+        negative: true,
+        invariant: "NoForeignRelease",
+        fields: ["otherLost = TRUE", 'other = "none"'],
+      },
+      {
+        // Both instances are ready together, each through its own lease.
+        name: "side-by-side-reachable",
+        negative: true,
+        invariant: "NeverSideBySide",
+        fields: ["announced = TRUE", 'lease = "held"', 'other = "held"'],
+      },
+    ],
+  },
+  {
+    // One routed native-format run of a project with lifecycle hooks
+    // (HACK-2947): no route after a failed up.before, the lease held before
+    // up.after and released only after down.after, no down hook once the graph
+    // owner was killed, and a frontend that then ends as a crash would, so
+    // `hack down` still selects the run; see
+    // tests/models/tla/native-route-hooks/COVERAGE.md.
+    name: "native-route-hooks",
+    module: "RouteHooks",
+    states: 42,
+    invariant: "NoStrandedRun",
+    fields: ['front = "unwound"', 'graph = "lost"'],
+    additionalControls: [
+      {
+        name: "publish-after-failed-hook",
+        negative: true,
+        invariant: "NoPublishAfterFailedHook",
+        fields: ['upBefore = "failed"', 'graph = "ready"'],
+      },
+      {
+        name: "up-after-without-lease",
+        negative: true,
+        invariant: "NoHookedReadyWithoutLease",
+        fields: ["upAfter = TRUE", 'lease = "none"'],
+      },
+      {
+        name: "release-before-down-after",
+        negative: true,
+        invariant: "NoReleaseBeforeDownAfter",
+        fields: [
+          'lease = "released"',
+          "downBefore = TRUE",
+          "downAfter = FALSE",
+        ],
+      },
+      {
+        name: "down-hook-after-owner-loss",
+        negative: true,
+        invariant: "NoDownHookAfterOwnerLoss",
+        fields: ["ownerLost = TRUE", "downBefore = TRUE"],
+      },
+      {
+        // An ordinary stop settles: both down hooks, then the release.
+        name: "stop-reachable",
+        negative: true,
+        invariant: "NeverStopSettled",
+        fields: ["retired = TRUE", 'via = "frontend"', "downAfter = TRUE"],
+      },
+      {
+        // `hack down` after a lost frontend settles with both down hooks.
+        name: "takeover-reachable",
+        negative: true,
+        invariant: "NeverTakeoverSettled",
+        fields: ["retired = TRUE", 'via = "takeover"', "downAfter = TRUE"],
+      },
+      {
+        // `hack down` after a killed graph owner settles with no down hook.
+        name: "recovery-reachable",
+        negative: true,
+        invariant: "NeverRecoverySettled",
+        fields: ["retired = TRUE", 'via = "recovery"', "downBefore = FALSE"],
       },
     ],
   },
@@ -4327,6 +4787,21 @@ const contracts: readonly ModelContract[] = [
         invariant: "NativeCanComeUp",
         fields: ['nowner = "gone"', 'nrun = "ready"', "nhooks = TRUE"],
       },
+      // HACK-3007 (seen on a real VM): a native-authored `hack up` needed a pool
+      // that was already running and named no command that starts one. It now
+      // starts a stopped pool itself, after `runtime recover` when the provider
+      // died (`NativeUpActs`, also checked by `two-projects`). The control
+      // refuses a stopped or crashed pool as before; it keeps the first boot of
+      // a home, since the runner takes no violation of the initial state.
+      {
+        name: "native-up-stopped-pool",
+        negative: true,
+        invariant: "NativeUpActs",
+        fields: ['pool = "stopped"', 'nrun = "none"', 'nowner = "none"'],
+        alternativeWitnesses: [
+          ['pool = "crashed"', 'nrun = "none"', 'nowner = "none"'],
+        ],
+      },
     ],
   },
   {
@@ -4352,6 +4827,74 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverReleaseLive",
         fields: ['mapping = "released"', "procs = TRUE", "unsafe = TRUE"],
+      },
+    ],
+  },
+  {
+    // HACK-3019: `hack down --remove-data` for a native-format project on the
+    // Compose backend. `negative` removes without the identity check, so a
+    // volume another owner replaced is removed; `by-name` also selects by name
+    // prefix; `no-stop` removes after an unconfirmed stop. The two reachability
+    // controls show a full removal and a reported partial one.
+    name: "native-compose-remove-data",
+    module: "RemoveData",
+    states: 69,
+    invariant: "OnlyOwned",
+    fields: ['pc = "removing"', "removedForeign = TRUE", "similar = TRUE"],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "by-name",
+        negative: true,
+        invariant: "OnlyOwned",
+        fields: ["similar = FALSE", "removedForeign = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "no-stop",
+        negative: true,
+        invariant: "NoRemovalWithoutStop",
+        fields: [
+          'pc = "removing"',
+          "stopConfirmed = FALSE",
+          "removedForeign = FALSE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "slot-first",
+        negative: true,
+        invariant: "WitnessHasSlot",
+        fields: [
+          'pc = "removing"',
+          "retained = {a, b}",
+          "removed = {a}",
+          "slots = {b}",
+        ],
+        workers: 1,
+      },
+      {
+        name: "done-reachable",
+        negative: true,
+        invariant: "NeverDone",
+        fields: [
+          'pc = "done"',
+          "retained = {}",
+          "removed = {a, b}",
+          "reported = {a, b}",
+        ],
+        workers: 1,
+      },
+      {
+        name: "partial-reachable",
+        negative: true,
+        invariant: "NeverPartial",
+        fields: [
+          'pc = "partial"',
+          "stopConfirmed = TRUE",
+          "removedForeign = FALSE",
+        ],
+        workers: 1,
       },
     ],
   },
@@ -4907,6 +5450,393 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverHits",
         ...statKeyedHits({ withCtime: true, stale: false }),
+      },
+    ],
+  },
+  {
+    // HACK-2905: the adopted project's published candidate is pinned by its
+    // bytes. Up runs only on the published bytes (an identical save is
+    // re-pinned); rollback journals the exact edit, archives it and restores
+    // the originals. `negative` checks identity only, `up-no-check` nothing;
+    // `discard-edit` drops an edit; `unbound-archive` accepts any file in the
+    // edit slot. Witnesses are the violating states.
+    name: "adoption-candidate-pin",
+    module: "CandidatePin",
+    states: 474,
+    invariant: "NoRunOnEditedBytes",
+    fields: [
+      'ranBytes = "edited"',
+      'bytes = "edited"',
+      'ident = "pinned"',
+      'lastUp = "ran"',
+      'phase = "active"',
+      'shape = "regular"',
+    ],
+    additionalControls: [
+      {
+        name: "up-no-check",
+        negative: true,
+      },
+      {
+        name: "discard-edit",
+        negative: true,
+        invariant: "NoLostEdit",
+        fields: [
+          'phase = "rolledBack"',
+          'rolledFrom = "edited"',
+          'editSlot = "empty"',
+          'originals = "restored"',
+          'bytes = "absent"',
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "rolledBack"',
+            'rolledFrom = "edited"',
+            'editSlot = "foreign"',
+            'originals = "restored"',
+            'bytes = "absent"',
+          ],
+        ],
+      },
+      {
+        name: "unbound-archive",
+        negative: true,
+        invariant: "ArchiveIsTheEdit",
+        fields: [
+          'phase = "rolledBack"',
+          "reported = TRUE",
+          'editSlot = "foreign"',
+          'originals = "restored"',
+          'bytes = "absent"',
+        ],
+      },
+      {
+        name: "reachability",
+        negative: true,
+        invariant: "UpNeverRuns",
+        fields: [
+          'ranBytes = "published"',
+          'lastUp = "ran"',
+          'phase = "active"',
+        ],
+      },
+      {
+        name: "edit-reported",
+        negative: true,
+        invariant: "NeverReportsEdit",
+        fields: [
+          'phase = "rolledBack"',
+          "reported = TRUE",
+          'editSlot = "edited"',
+          "record = TRUE",
+        ],
+      },
+    ],
+  },
+  {
+    // HACK-2905 finish copy: each adopted volume is copied into a new native
+    // target, verified, then the native receipt commits (the switch). The
+    // negative switches before verification and runs a half copy. A resumed
+    // copy without emptying is caught only by the manifest compare:
+    // `recopy-no-compare` fails and `recopy-compared` stays safe. The others
+    // remove the rollback, original-keeping, abandon and native-start guards.
+    // Witnesses are the violating states; the targets are symmetric.
+    name: "native-finish-copy",
+    module: "FinishCopy",
+    states: 176,
+    invariant: "NoHalfCopiedVolumeUsed",
+    fields: [
+      'phase = "finished"',
+      'runner = "native"',
+      "mounted = [v1 |-> TRUE, v2 |-> TRUE]",
+      "verified = [v1 |-> FALSE, v2 |-> FALSE]",
+    ],
+    additionalControls: [
+      {
+        name: "recopy-no-compare",
+        negative: true,
+        fields: [
+          'phase = "finished"',
+          'runner = "native"',
+          'tgt = [v1 |-> "dirty", v2 |-> "full"]',
+          "verified = [v1 |-> TRUE, v2 |-> TRUE]",
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "finished"',
+            'runner = "native"',
+            'tgt = [v1 |-> "full", v2 |-> "dirty"]',
+            "verified = [v1 |-> TRUE, v2 |-> TRUE]",
+          ],
+        ],
+      },
+      { name: "recopy-compared", negative: false, states: 288 },
+      {
+        name: "rollback-after-switch",
+        negative: true,
+        invariant: "NoRollbackAfterSwitching",
+        fields: [
+          'phase = "active"',
+          'rollbackFrom = "switching"',
+          "nativeCurrent = FALSE",
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "active"',
+            'rollbackFrom = "finished"',
+            "nativeCurrent = FALSE",
+          ],
+        ],
+      },
+      {
+        name: "finish-deletes-original",
+        negative: true,
+        invariant: "OriginalsNeverDeletedByFinish",
+        fields: [
+          'phase = "finished"',
+          'orig = [v1 |-> "deleted", v2 |-> "deleted"]',
+        ],
+      },
+      {
+        name: "abandon-mounted",
+        negative: true,
+        invariant: "AbandonOnlyUnused",
+        fields: [
+          "removedMounted = TRUE",
+          'tgt = [v1 |-> "absent", v2 |-> "absent"]',
+          "nativeCurrent = FALSE",
+        ],
+      },
+      {
+        name: "native-before-finished",
+        negative: true,
+        invariant: "OneOwner",
+        fields: [
+          'phase = "switching"',
+          'runner = "native"',
+          "nativeCurrent = TRUE",
+        ],
+      },
+      {
+        name: "reachability",
+        negative: true,
+        invariant: "NeverRunsNative",
+        fields: [
+          'phase = "finished"',
+          'runner = "native"',
+          'tgt = [v1 |-> "full", v2 |-> "full"]',
+          "verified = [v1 |-> TRUE, v2 |-> TRUE]",
+        ],
+      },
+    ],
+  },
+  {
+    // HACK-2986: the order of reads and effects in a routed adoption. A read
+    // in NoEngine keeps its file checks and takes no engine read; an entry
+    // read in NoEngine enters a routing proof with the observation already
+    // held. Each control drops the engine part of the read that stays and
+    // lets the foreign actor change the engine in the gap named by
+    // `foreignAt`. `baseline` is the order before the change. `ProofShape`
+    // opens one routing proof for candidates T3a and T3b. HACK-2987: a
+    // refusal at the store's read rolls the new route claim back
+    // (`stranded-claim`); `stranded-before` and `p1-claim` are the order
+    // before it. Witnesses are the violating states.
+    name: "adoption-routing-reads",
+    module: "RoutingReads",
+    states: 6245,
+    invariant: "NoUnprovenEffect",
+    fields: ['bad = {"engine"}', 'foreignAt = "R2"'],
+    additionalControls: [
+      {
+        name: "baseline",
+        negative: false,
+        states: 6224,
+      },
+      {
+        name: "u0",
+        negative: true,
+        fields: ['bad = {"begin"}', 'foreignAt = "L"'],
+      },
+      {
+        name: "u0-lease",
+        negative: true,
+        fields: ['bad = {"use"}', 'foreignAt = "L"'],
+      },
+      {
+        name: "s2",
+        negative: true,
+        fields: ['bad = {"complete"}', 'foreignAt = "R4"'],
+      },
+      {
+        name: "s3",
+        negative: true,
+        fields: ['bad = {"commit"}', 'foreignAt = "R6"'],
+      },
+      {
+        name: "p1-generate",
+        negative: true,
+        fields: ['bad = {"generate"}', 'foreignAt = "B2"'],
+      },
+      {
+        name: "p1-claim",
+        negative: true,
+        invariant: "NoStrandedClaim",
+        fields: [
+          'status = "refused"',
+          'claims = "held"',
+          'phase = "none"',
+          'foreignAt = "B5"',
+        ],
+      },
+      {
+        name: "p1-prepared",
+        negative: true,
+        fields: ['bad = {"prepared"}', 'foreignAt = "B5"'],
+      },
+      {
+        name: "q1",
+        negative: true,
+        fields: ['bad = {"swap"}', 'foreignAt = "Q1"'],
+      },
+      {
+        name: "x2",
+        negative: true,
+        fields: ['bad = {"releasing"}', 'foreignAt = "K3"'],
+      },
+      {
+        name: "x1-candidate",
+        negative: true,
+        fields: ['bad = {"restore"}', 'foreignAt = "K1"'],
+      },
+      {
+        name: "no-window",
+        negative: true,
+        fields: ['bad = {"complete"}', 'proxy = "serving"', 'engine = "ok"'],
+      },
+      {
+        name: "carry-across-effect",
+        negative: true,
+        invariant: "ReuseRule",
+        fields: ['misuse = "R4"'],
+      },
+      {
+        name: "carry-across-unlock",
+        negative: true,
+        invariant: "ReuseRule",
+        fields: ['misuse = "Q1"'],
+      },
+      {
+        name: "keep-staged",
+        negative: true,
+        invariant: "NothingStagedAfterRefusal",
+        fields: ['status = "refused"', "staged = TRUE", 'foreignAt = "R6"'],
+      },
+      {
+        name: "release-before-handoff",
+        negative: true,
+        invariant: "HandoffOrder",
+        fields: ['claims = "released"', 'handoff = "held"'],
+      },
+      {
+        name: "claim-rolled-back",
+        negative: false,
+        states: 711,
+      },
+      {
+        name: "stranded-claim",
+        negative: false,
+        states: 95,
+      },
+      {
+        name: "stranded-before",
+        negative: true,
+        invariant: "NoStrandedClaim",
+        fields: [
+          'status = "refused"',
+          'claims = "held"',
+          'phase = "none"',
+          'foreignAt = "B7"',
+        ],
+      },
+      {
+        name: "done-up",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "up"', 'status = "done"'],
+      },
+      {
+        name: "done-down",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "down"', 'status = "done"'],
+      },
+      {
+        name: "done-adopt",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "adopt"', 'status = "done"'],
+      },
+      {
+        name: "done-rollback",
+        negative: true,
+        invariant: "NeverDone",
+        fields: ['cmd = "rollback"', 'status = "done"'],
+      },
+      {
+        name: "shape-read",
+        module: "ProofShape",
+        negative: false,
+        states: 53,
+      },
+      {
+        name: "shape-window",
+        module: "ProofShape",
+        negative: false,
+        states: 95,
+      },
+      {
+        name: "t3a",
+        module: "ProofShape",
+        negative: true,
+        invariant: "AcceptedSitesOwn",
+        fields: [
+          'verdict = "accepted"',
+          'sites = "foreign"',
+          'answered = "own"',
+        ],
+      },
+      {
+        name: "t3a-probe",
+        module: "ProofShape",
+        negative: false,
+        states: 44,
+      },
+      {
+        name: "t3b",
+        module: "ProofShape",
+        negative: false,
+        states: 86,
+      },
+      {
+        name: "t3b-transient",
+        module: "ProofShape",
+        negative: true,
+        invariant: "NoBlindRouteRead",
+        fields: ['verdict = "accepted"', "blind = TRUE"],
+      },
+      {
+        name: "window-transient",
+        module: "ProofShape",
+        negative: true,
+        invariant: "NoBlindRouteRead",
+        fields: ['verdict = "accepted"', "blind = TRUE"],
+      },
+      {
+        name: "shape-accepts",
+        module: "ProofShape",
+        negative: true,
+        invariant: "NeverAccepted",
+        fields: ['verdict = "accepted"', 'sites = "own"'],
       },
     ],
   },

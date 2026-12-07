@@ -34,7 +34,7 @@ import { resolveComposeProjectName } from "../lib/compose-project-name.ts";
 import { getString, isRecord } from "../lib/guards.ts";
 import { resolveLifecycleComposeProjectName } from "../lib/lifecycle-runtime.ts";
 import { quoteShellWord } from "../lib/logs.ts";
-import { nativeAuthoredUnsupportedError } from "../lib/native-authored-command.ts";
+import { nativeAuthoredFormRefusalMessage } from "../lib/native-authored-form-refusal.ts";
 import { readNativeComposeDocument } from "../lib/native-compose-backend-features.ts";
 import { selectNativeComposeProject } from "../lib/native-compose-selection.ts";
 import {
@@ -845,7 +845,14 @@ export async function refuseAuthoredTargetedUp(opts: {
     project: opts.project,
   }).catch(() => null);
   if (authored) {
-    throw nativeAuthoredUnsupportedError();
+    // The sentence authored dispatch gives a service selection (HACK-3003).
+    throw new HackCliError({
+      code: "E_NATIVE_PROJECT_UNSUPPORTED",
+      message: nativeAuthoredFormRefusalMessage(
+        { operation: "up", services: ["selected"] },
+        process.platform
+      ),
+    });
   }
 }
 

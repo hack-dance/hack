@@ -463,7 +463,9 @@ type RegistrationUpsertOptions = {
    * Format of the project being registered. The default, `legacy`, refuses a
    * native-format directory as before. `native` registers a project whose
    * `.hack/hack.config.json` is in the native format and refuses any other
-   * shape; only `hack init --native` passes it, for the file it just wrote.
+   * shape. `hack init --native` passes it for the file it just wrote, and
+   * the listing's runtime auto-registration for a running native-format
+   * project (HACK-3022).
    */
   readonly inputFamily?: RegistrationInputFamily;
   readonly nowIso?: string;

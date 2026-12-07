@@ -92,6 +92,7 @@ const OPS: &[&str] = &[
     "service.status",
     "service.retire",
     "runtime.status",
+    "runtime.probe",
     "runtime.up_warm",
     "runtime.admit_images",
     "image.ensure_warm",
@@ -105,6 +106,8 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.run_selection",
+    "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -120,6 +123,7 @@ const OPS: &[&str] = &[
     "service.status",
     "service.retire",
     "runtime.status",
+    "runtime.probe",
     "runtime.up_warm",
     "runtime.admit_images",
     "image.ensure_warm",
@@ -133,6 +137,8 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.run_selection",
+    "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -1295,6 +1301,57 @@ fn reserve_reply(shared: &Shared) -> Option<Busy<'_>> {
     Some(Busy(shared))
 }
 
+/// Non-blocking peer disconnect probe for an open client session socket.
+/// Returns `true` when the client has closed or reset its side of the socket.
+fn peer_disconnected(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single initialized `pollfd` for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return true;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            let mut byte = 0u8;
+            // SAFETY: `byte` is valid writable 1-byte storage; `MSG_PEEK | MSG_DONTWAIT` never consumes data or blocks.
+            let peek = unsafe {
+                libc::recv(
+                    fd,
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if peek == 0 {
+                return true;
+            }
+            if peek < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) {
+                    continue;
+                }
+                return !matches!(err, Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK);
+            }
+        }
+        return false;
+    }
+}
+
 fn session(shared: &Shared, mut stream: UnixStream) {
     if crate::node::peer_uid(&stream).ok() != Some(euid()) {
         return;
@@ -1348,8 +1405,8 @@ fn session(shared: &Shared, mut stream: UnixStream) {
         // TIMINGS HOOK (hack.timings/1, HACK-2458): one span per request, step
         // `service.request`, parented on the trace and span ids the client sends.
         // Emits nothing until the HACK-2458 record types land; no local type.
-        let result = answer(shared, &mut greeted, &request);
-        let written = reply(&mut stream, &id, result);
+        let result = answer(shared, &mut greeted, &request, &body, &stream);
+        let written = reply_with_limit(&mut stream, &id, result, response_frame_limit(&request.op));
         drop(busy);
         if written.is_err() {
             return;
@@ -1357,7 +1414,13 @@ fn session(shared: &Shared, mut stream: UnixStream) {
     }
 }
 
-fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Value, Refusal> {
+fn answer(
+    shared: &Shared,
+    greeted: &mut bool,
+    request: &Request,
+    raw_body: &[u8],
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
     if request.v != u64::from(FRAME_VERSION) {
         return Err(("E_FRAME_VERSION", "Unsupported frame version."));
     }
@@ -1414,6 +1477,7 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
             let candidate = require_candidate(shared)?;
             encode_result(crate::provider::status(candidate))
         }
+        "runtime.probe" => runtime_probe_rpc(shared, &request.args),
         "runtime.up_warm" => runtime_up_warm_rpc(shared, &request.args),
         "runtime.admit_images" => admit_images_rpc(&request.args),
         "image.ensure_warm" => image_ensure_warm_rpc(shared, &request.args),
@@ -1483,6 +1547,8 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
         }
         "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
         "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
+        "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
+        "graph.exec" => graph_exec_rpc(shared, raw_body, &request.args, stream),
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
         "graph.sleep" => {
             let run_id = parse_run_id(&request.args)?;
@@ -2419,6 +2485,212 @@ fn graph_source_compatibility_rpc(shared: &Shared, args: &Value) -> Result<Value
     })
 }
 
+pub(super) fn response_frame_limit(op: &str) -> usize {
+    let name = op.split_once('@').map_or(op, |(name, _)| name);
+    if name == "graph.exec" {
+        frame::EXEC_RESPONSE_FRAME_LIMIT
+    } else {
+        CONTROL_FRAME_LIMIT
+    }
+}
+
+fn is_valid_service_name(service: &str) -> bool {
+    !service.is_empty()
+        && service.len() <= 128
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeProbeArgs {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+fn runtime_probe_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed = if args.is_null() {
+        RuntimeProbeArgs { profile: None }
+    } else {
+        serde_json::from_value::<RuntimeProbeArgs>(args.clone()).map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "runtime.probe accepts only an optional profile argument.",
+            )
+        })?
+    };
+    let candidate = require_candidate(shared)?;
+    match parsed.profile.as_deref() {
+        None => encode_result(crate::provider::probe(candidate)),
+        Some("research") => encode_result(
+            crate::provider::probe_with_profile(candidate, crate::provider::Profile::Research)
+                .map(crate::provider::admission::Report::from),
+        ),
+        Some("development") => encode_result(
+            crate::provider::probe_with_profile(candidate, crate::provider::Profile::Development)
+                .map(crate::provider::admission::Report::from),
+        ),
+        Some(_) => Err((
+            "E_BAD_REQUEST",
+            "runtime.probe profile must be research or development.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphServiceArgs {
+    run_id: String,
+    service: String,
+}
+
+fn graph_run_selection_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphServiceArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.run_selection requires run_id and service.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_valid_service_name(&parsed.service) {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.run_selection requires a valid service name.",
+        ));
+    }
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_result(crate::provider::graph::foreground::jobs::selection(
+            candidate,
+            run_id,
+            &parsed.service,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, &parsed.service);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+#[derive(Deserialize)]
+struct TypedArgsEnvelope<T> {
+    args: T,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphExecArgs {
+    run_id: String,
+    service: String,
+    expect_plan: String,
+    expect_container: String,
+    expect_generation: String,
+    argv: Vec<String>,
+    #[serde(default)]
+    workdir: Option<String>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_exec_rpc(
+    shared: &Shared,
+    raw_body: &[u8],
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    if !args.is_object() {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+        ));
+    }
+    // Deserialize `args` directly from the original wire bytes so duplicate keys
+    // inside the args object (such as repeated pins or argv) are rejected before
+    // any serde_json::Value map normalization could collapse them.
+    let parsed: GraphExecArgs = serde_json::from_slice::<TypedArgsEnvelope<GraphExecArgs>>(raw_body)
+        .map(|envelope| envelope.args)
+        .map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+            )
+        })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_valid_service_name(&parsed.service) {
+        return Err(("E_BAD_REQUEST", "graph.exec requires a valid service name."));
+    }
+    if !is_sha256_hex(&parsed.expect_plan)
+        || !is_sha256_hex(&parsed.expect_container)
+        || !is_sha256_hex(&parsed.expect_generation)
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec requires 64-character hexadecimal expect_plan, expect_container, and expect_generation.",
+        ));
+    }
+    if parsed.argv.is_empty()
+        || parsed.argv.len() > 256
+        || parsed.argv[0].is_empty()
+        || parsed
+            .argv
+            .iter()
+            .any(|value| value.contains('\0') || value.len() > 16 * 1024)
+        || parsed.argv.iter().map(String::len).sum::<usize>() > 65536
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec argv is empty or out of bounds.",
+        ));
+    }
+    let seconds = parsed.timeout_seconds.unwrap_or(30);
+    if !(1..=120).contains(&seconds) {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec timeout_seconds must be between 1 and 120.",
+        ));
+    }
+    if parsed.workdir.as_deref().is_some_and(|path| {
+        !path.starts_with('/') || path.len() > RPC_PATH_LIMIT || path.contains('\0')
+    }) {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec workdir must be an absolute path within bounds.",
+        ));
+    }
+    let candidate = require_candidate(shared)?;
+    let client_live = || {
+        if peer_disconnected(stream) {
+            Err(CandidateError::new(
+                "service_client_disconnected",
+                "Service client disconnected before graph.exec began.",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    encode_lease_read(parsed.report_lease_wait, || {
+        crate::provider::graph::service_exec_pinned_checked(
+            candidate,
+            crate::provider::graph::PinnedServiceExecOptions {
+                run: run_id,
+                service: &parsed.service,
+                expected_plan: &parsed.expect_plan,
+                expected_container: &parsed.expect_container,
+                expected_generation: &parsed.expect_generation,
+                argv: &parsed.argv,
+                workdir: parsed.workdir.as_deref(),
+                timeout: Duration::from_secs(seconds),
+            },
+            &client_live,
+        )
+    })
+}
+
 fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Result<Value, Refusal> {
     match result {
         Ok(value) => serde_json::to_value(value)
@@ -2433,13 +2705,22 @@ fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Resu
 /// TIMINGS HOOK (hack.timings/1, HACK-2458): finished span lines for the request
 /// go back with its reply once the record types land; never on stdout or stderr.
 fn reply(stream: &mut UnixStream, id: &Value, result: Result<Value, Refusal>) -> Result<(), ()> {
+    reply_with_limit(stream, id, result, CONTROL_FRAME_LIMIT)
+}
+
+fn reply_with_limit(
+    stream: &mut UnixStream,
+    id: &Value,
+    result: Result<Value, Refusal>,
+    limit: usize,
+) -> Result<(), ()> {
     let bytes = match result {
         Ok(result) => {
             serde_json::to_vec(&json!({"id": id, "ok": true, "result": result})).map_err(|_| ())?
         }
         Err(refused) => refusal(id, refused),
     };
-    frame::write(stream, &bytes, CONTROL_FRAME_LIMIT).map_err(|_| ())
+    frame::write(stream, &bytes, limit).map_err(|_| ())
 }
 
 /// A refusal reply. Nothing in this slice has effects, so none is ever admitted.

@@ -1,11 +1,14 @@
-import { createNativeComposeEngineIdentityAdmissions } from "./native-compose-engine-identity.ts";
+import {
+  type createNativeComposeEngineIdentityAdmissions,
+  nativeComposeCommandEngineAdmissions,
+} from "./native-compose-engine-identity.ts";
 import type { createNativeComposeProbe } from "./native-compose-ownership.ts";
 
 type Probe = ReturnType<typeof createNativeComposeProbe>;
 const IDENTITY = ["info", "--format", "{{json .ID}}"] as const;
 
-/** One admission table per CLI process; a process runs exactly one native command. */
-const commandAdmissions = createNativeComposeEngineIdentityAdmissions();
+/** The command's one admission table, which its other engine reads consult too. */
+const commandAdmissions = nativeComposeCommandEngineAdmissions.identity;
 
 function identityQuery(args: readonly string[]): boolean {
   return (
@@ -23,7 +26,8 @@ function identityQuery(args: readonly string[]): boolean {
  * Every other query, every ineligible selection and every unadmitted binding
  * goes to the supplied CLI probe unchanged. The direct read shares this probe's
  * signal and deadline, and the same environment snapshot the CLI probe
- * captured. Recovery observation keeps its own CLI probes.
+ * captured. Recovery observation keeps its own CLI probes. The ingress
+ * observation wraps its probe the same way for Docker context selections.
  */
 export function nativeComposeStorageIdentityProbe(opts: {
   readonly probe: Probe;

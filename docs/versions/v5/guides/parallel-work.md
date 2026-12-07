@@ -54,3 +54,11 @@ override selection. An exact writable source root must be available to the
 pool when the workload requires it. Projects the pool was started with can
 run together. A running pool refuses an unshared root until it is stopped. See [source sharing](../../guides/native-candidate.md#explicit-writable-development-source).
 Authored native configuration uses its [explicit branch selector](https://github.com/hack-dance/hack/blob/next/docs/reference/native-authored-commands.md).
+A native-format project with its one route starts a branch instance with
+`hack up --branch <name>` on its own hosts: `https://<name>.<project>.<domain>`,
+and `https://<name>.<project>.hack.gy` with `oauth.enabled`. The base and the
+branch instance each hold their own HTTPS lease; `hack down --branch <name>`
+stops only the branch instance, and `hack open --branch <name>` gives its
+address. In a linked worktree, start it with `--branch`: the branch instance
+the worktree selects by itself is not served with a route yet. See
+[Native start](../native/start.md).

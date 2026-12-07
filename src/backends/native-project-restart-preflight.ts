@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
@@ -773,13 +774,18 @@ export async function preflightNativeRestart(opts: {
         proof: activeImages?.proof,
         invoke: deps.invoke,
       });
-      await verifyNativeActiveReview({
-        runtime: opts.runtime,
-        projectRoot: opts.scope.projectRoot,
-        retained: opts.run,
-        proof: reviewIdentity?.activeProof,
-        invoke: deps.invoke,
-      });
+      if (
+        reviewIdentity?.activeProof !== undefined &&
+        !isDeepStrictEqual(reviewIdentity.activeProof, activeImages?.proof)
+      ) {
+        await verifyNativeActiveReview({
+          runtime: opts.runtime,
+          projectRoot: opts.scope.projectRoot,
+          retained: opts.run,
+          proof: reviewIdentity.activeProof,
+          invoke: deps.invoke,
+        });
+      }
       if (stoppedRetry && recoverStopped && !opts.cleanedRetry) {
         const observed = await inspectRestartGraph({
           ...opts,

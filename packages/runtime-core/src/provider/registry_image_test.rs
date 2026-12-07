@@ -542,6 +542,9 @@ fn bearer_challenges_try_an_anonymous_token_before_the_users_docker_credentials(
         failure.message.contains("requires credentials"),
         "{failure:?}"
     );
+    // HACK-3008: the registry's 401 is the cause, as it is when configured
+    // credentials are refused, so a start can say that access was refused.
+    assert_eq!(failure.cause_code.as_deref(), Some("registry_http_401"));
     assert_eq!(output.entries(), 0);
     // With an `auths` entry the second token request carries Basic credentials, and only
     // registry-origin requests carry the resulting bearer token.
@@ -1587,7 +1590,8 @@ fn publication_preserves_existing_output_and_failed_writes_leave_no_final_file()
     let write = |bytes: &'static [u8]| {
         move |file: &mut File| file.write_all(bytes).map_err(|_| error("write"))
     };
-    assert!(publish(&output, write(b"replacement"), |_, _| Ok(())).is_err());
+    let open_ok = |path: &Path, _: (u64, u64), _: &()| File::open(path).map_err(|_| error("open"));
+    assert!(publish(&output, write(b"replacement"), open_ok).is_err());
     assert_eq!(fs::read(&output).unwrap(), b"existing");
     fs::remove_file(&output).unwrap();
     assert!(
@@ -1597,17 +1601,22 @@ fn publication_preserves_existing_output_and_failed_writes_leave_no_final_file()
                 file.write_all(b"partial").unwrap();
                 Err::<(), _>(error("injected write failure"))
             },
-            |_, _| Ok(())
+            open_ok,
         )
         .is_err()
     );
     assert!(!output.exists());
     // A verification failure after the write also publishes nothing.
-    assert!(publish(&output, write(b"complete"), |_, _| Err(error("injected"))).is_err());
+    assert!(
+        publish(&output, write(b"complete"), |_, _, _| Err(error(
+            "injected"
+        )))
+        .is_err()
+    );
     assert_eq!(root.entries(), 0);
-    publish(&output, write(b"complete"), |path, _| {
+    publish(&output, write(b"complete"), |path, _, _| {
         assert_eq!(fs::read(path).unwrap(), b"complete");
-        Ok(())
+        File::open(path).map_err(|_| error("open"))
     })
     .unwrap();
     assert_eq!(fs::read(&output).unwrap(), b"complete");
@@ -2627,14 +2636,15 @@ fn cold_acquire_and_prevalidated_load_decompresses_each_layer_once_with_zero_ext
     let output = Output::new();
     let pin = pinned_reference(&registry, &content);
 
-    // Cold acquire performs zero extra archive validation passes (Pass 3 eliminated)
-    // and decompresses each compressed layer (1 zstd + 1 gzip) exactly once.
+    // Cold acquire verifies the owned temporary archive's on-disk SHA-256 once before
+    // publication (1 linear hash pass) and decompresses each compressed layer (1 zstd +
+    // 1 gzip) exactly once.
     let (acquired, acquire_passes, acquire_decodes) =
         image_load::tests::archive_passes_and_decodes(|| {
             acquire(&pin, &output.archive(), &policy, policy.archive_limit)
         });
     let acquired = acquired.unwrap();
-    assert_eq!(acquire_passes, 0);
+    assert_eq!(acquire_passes, 1);
     assert_eq!(acquire_decodes, content.layer_digests.len() as u32);
     let streamed = acquired
         .validated
@@ -2868,13 +2878,18 @@ fn six_layer_content(wrong_diff_index: Option<usize>) -> Content {
 fn parallel_layer_downloads_run_concurrently_preserve_deterministic_tar_order_and_respect_limits() {
     use std::sync::atomic::AtomicUsize;
 
+    #[derive(Default)]
+    struct Overlap {
+        active: usize,
+        overlapped: bool,
+        later_finished: bool,
+    }
+
     let content = six_layer_content(None);
-    let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let overlap_lock = Arc::new((Mutex::new(0_usize), std::sync::Condvar::new()));
+    let overlap_lock = Arc::new((Mutex::new(Overlap::default()), std::sync::Condvar::new()));
 
     let serve_content = content.clone();
-    let serve_in_flight = in_flight.clone();
     let serve_max = max_in_flight.clone();
     let serve_overlap = overlap_lock.clone();
     let registry = ConcurrentRegistry::serve(Arc::new(move |request, _port| {
@@ -2897,25 +2912,39 @@ fn parallel_layer_downloads_run_concurrently_preserve_deterministic_tar_order_an
                 return Reply::new(200, serve_content.blobs[blob].clone());
             }
             if let Some(index) = serve_content.layer_digests.iter().position(|d| d == blob) {
-                let current = serve_in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-                serve_max.fetch_max(current, AtomicOrdering::SeqCst);
+                let (lock, cv) = &*serve_overlap;
                 {
-                    let (lock, cv) = &*serve_overlap;
-                    let mut count = lock.lock().unwrap();
-                    *count += 1;
-                    cv.notify_all();
-                    // Hold layer 0 briefly until a sibling layer overlaps in flight so
-                    // later layers complete before layer 0 (testing deterministic tar order).
-                    if index == 0 {
-                        let _ =
-                            cv.wait_timeout_while(count, Duration::from_secs(2), |seen| *seen < 2);
+                    let mut state = lock.lock().unwrap();
+                    state.active += 1;
+                    serve_max.fetch_max(state.active, AtomicOrdering::SeqCst);
+                    if state.active >= 2 {
+                        state.overlapped = true;
+                        cv.notify_all();
+                    }
+                    // Hold the first arriving layer until a sibling overlaps in flight,
+                    // and hold layer 0 until a later layer finishes so out-of-order
+                    // completion is always exercised.
+                    if !state.overlapped {
+                        state = cv
+                            .wait_timeout_while(state, Duration::from_secs(2), |s| !s.overlapped)
+                            .unwrap()
+                            .0;
+                    }
+                    if index == 0 && !state.later_finished {
+                        let _ = cv.wait_timeout_while(state, Duration::from_secs(2), |s| {
+                            !s.later_finished
+                        });
                     }
                 }
-                if index == 0 {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
                 let body = serve_content.blobs[blob].clone();
-                serve_in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+                {
+                    let mut state = lock.lock().unwrap();
+                    state.active -= 1;
+                    if index > 0 {
+                        state.later_finished = true;
+                        cv.notify_all();
+                    }
+                }
                 return Reply::new(200, body);
             }
         }
@@ -2940,7 +2969,7 @@ fn parallel_layer_downloads_run_concurrently_preserve_deterministic_tar_order_an
         (2..=MAX_LAYER_CONCURRENCY).contains(&peak),
         "expected bounded concurrency in 2..={MAX_LAYER_CONCURRENCY}, got {peak}"
     );
-    assert_eq!(passes1, 0);
+    assert_eq!(passes1, 1);
     assert_eq!(decodes1, 6);
     // 1 manifest + 1 config + 6 layer blobs = 8 requests (including worker threads).
     assert_eq!(requests1, 8);
@@ -3068,4 +3097,287 @@ fn parallel_layer_downloads_run_concurrently_preserve_deterministic_tar_order_an
     .unwrap_err();
     assert_eq!(err.code, "image_archive");
     assert_eq!(tight_out.entries(), 0);
+}
+
+fn flip_one_byte_in_place(path: &Path) {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte).unwrap();
+    byte[0] ^= 1;
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(&byte).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn explicit_acquire_and_cold_cache_pull_refuse_single_byte_tamper_after_assembly() {
+    let content = content();
+    let registry = Registry::start(content.clone(), Auth::None, false);
+    let docker = empty_docker();
+    let policy = registry.policy(&docker);
+    let pin = pinned_reference(&registry, &content);
+
+    // 1. Explicit acquire must refuse a same-length 1-byte tamper after assembly and
+    // leave no published archive behind.
+    let output = Output::new();
+    let err = with_after_assembly_fault(flip_one_byte_in_place, || {
+        acquire(&pin, &output.archive(), &policy, policy.archive_limit)
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "image_archive");
+    assert!(!output.archive().exists());
+    assert_eq!(output.entries(), 0);
+
+    // 2. Cold cache-only pull (`hack pull`) must refuse the same post-assembly tamper.
+    let root1 = crate::unique_test_root(&std::env::temp_dir(), "cold-pull-after-assembly-tamper");
+    let candidate1 = crate::Candidate::discover(&root1).unwrap();
+    let err = with_after_assembly_fault(flip_one_byte_in_place, || {
+        crate::provider::image_ensure::cache(&candidate1, &pin, &policy, PlatformPolicy::Native)
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "image_archive");
+    std::fs::remove_dir_all(&root1).unwrap();
+
+    // 3. Cold cache-only pull must also refuse a same-length 1-byte tamper on the
+    // cached file between publication and cache-only confirmation, even when an
+    // in-memory `Validated` proof matches the file length.
+    let root2 = crate::unique_test_root(&std::env::temp_dir(), "cold-pull-before-confirm-tamper");
+    let candidate2 = crate::Candidate::discover(&root2).unwrap();
+    let err = crate::provider::image_ensure::with_before_cache_confirm_fault(
+        flip_one_byte_in_place,
+        || crate::provider::image_ensure::cache(&candidate2, &pin, &policy, PlatformPolicy::Native),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "image_archive");
+    std::fs::remove_dir_all(&root2).unwrap();
+
+    // 4. Without tampering, cold cache-only pull succeeds and still decodes each
+    // compressed layer exactly once.
+    let root3 = crate::unique_test_root(&std::env::temp_dir(), "cold-pull-clean");
+    let candidate3 = crate::Candidate::discover(&root3).unwrap();
+    let (ensured, _passes, decodes) = image_load::tests::archive_passes_and_decodes(|| {
+        crate::provider::image_ensure::cache(&candidate3, &pin, &policy, PlatformPolicy::Native)
+    });
+    assert_eq!(ensured.unwrap().phase, "archive-verified");
+    assert_eq!(decodes, content.layer_digests.len() as u32);
+    std::fs::remove_dir_all(&root3).unwrap();
+}
+
+#[test]
+fn concurrent_layer_401_waits_for_settled_credentialed_token_refresh() {
+    #[derive(Default)]
+    struct Gate {
+        cred_token_in_flight: bool,
+        challenged_during_refresh: usize,
+    }
+
+    let content = six_layer_content(None);
+    let gate = Arc::new((Mutex::new(Gate::default()), std::sync::Condvar::new()));
+    let expected_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{USER}:{PASSWORD}"))
+    );
+
+    let serve_content = content.clone();
+    let serve_gate = gate.clone();
+    let serve_basic = expected_basic.clone();
+    let registry = ConcurrentRegistry::serve(Arc::new(move |request, port| {
+        if request.path.starts_with("/token") {
+            if request.authorization.as_deref() != Some(serve_basic.as_str()) {
+                return Reply::new(401, "{}");
+            }
+            // Hold the credentialed token response on a barrier until a sibling layer
+            // request snapshots shared auth and receives a 401 during this refresh.
+            let (lock, cv) = &*serve_gate;
+            let mut state = lock.lock().unwrap();
+            state.cred_token_in_flight = true;
+            cv.notify_all();
+            let _ = cv.wait_timeout_while(state, Duration::from_secs(5), |s| {
+                s.challenged_during_refresh < 1
+            });
+            return Reply::new(200, r#"{"token":"secret-token"}"#)
+                .header("Content-Type", "application/json");
+        }
+        // Serve manifest and config anonymously so auth is still `Stage::Anonymous`
+        // when parallel layer workers start.
+        if let Some(reference) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/manifests/"))
+        {
+            return match serve_content.manifests.get(reference) {
+                Some((media_type, bytes)) => {
+                    Reply::new(200, bytes.clone()).header("Content-Type", media_type.clone())
+                }
+                None => Reply::new(404, "{}"),
+            };
+        }
+        if let Some(blob) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/blobs/"))
+        {
+            if blob == serve_content.config_digest {
+                return Reply::new(200, serve_content.blobs[blob].clone());
+            }
+            if let Some(index) = serve_content.layer_digests.iter().position(|d| d == blob) {
+                // Layer 0 waits until the credentialed token refresh is in flight, then
+                // succeeds so the main thread appends layer 0 and opens slot 4 (layer 4)
+                // during the in-flight refresh, forcing a fresh auth snapshot inside the
+                // refresh window.
+                if index == 0 {
+                    let (lock, cv) = &*serve_gate;
+                    let state = lock.lock().unwrap();
+                    let _ = cv.wait_timeout_while(state, Duration::from_secs(5), |s| {
+                        !s.cred_token_in_flight
+                    });
+                    return Reply::new(200, serve_content.blobs[blob].clone());
+                }
+                if request.authorization.as_deref() == Some("Bearer secret-token") {
+                    return Reply::new(200, serve_content.blobs[blob].clone());
+                }
+                {
+                    let (lock, cv) = &*serve_gate;
+                    let mut state = lock.lock().unwrap();
+                    if state.cred_token_in_flight {
+                        state.challenged_during_refresh += 1;
+                        cv.notify_all();
+                    }
+                }
+                return Reply::new(401, "{}").header(
+                    "WWW-Authenticate",
+                    format!(
+                        r#"Bearer realm="http://127.0.0.1:{port}/token",service="test",scope="repository:{REPOSITORY}:pull""#
+                    ),
+                );
+            }
+        }
+        Reply::new(404, "{}")
+    }));
+
+    let docker = DockerFixture::new(&serde_json::json!({"auths": {
+        registry.domain(): {"auth": base64::engine::general_purpose::STANDARD.encode(format!("{USER}:{PASSWORD}"))}
+    }}));
+    let policy = registry.policy(&docker);
+    let pin = format!(
+        "{}/{REPOSITORY}@{}",
+        registry.domain(),
+        content.index_digest
+    );
+    let out = Output::new();
+    let acquired = acquire(&pin, &out.archive(), &policy, policy.archive_limit).unwrap();
+    assert_eq!(acquired.image_id, content.config_digest);
+    assert!(
+        gate.0.lock().unwrap().challenged_during_refresh >= 1,
+        "at least one sibling layer must challenge during the in-flight token refresh"
+    );
+    image_load::validate_file_for(
+        &out.archive(),
+        &acquired.archive_sha256,
+        &acquired.image_id,
+        &policy,
+        acquired.platform,
+    )
+    .unwrap();
+}
+
+#[test]
+fn parallel_layer_late_failure_after_earlier_append_with_siblings_in_flight() {
+    #[derive(Default)]
+    struct Gate {
+        l4_requested: bool,
+        l1_failed: bool,
+    }
+
+    let content = six_layer_content(None);
+    let gate = Arc::new((Mutex::new(Gate::default()), std::sync::Condvar::new()));
+
+    let serve_content = content.clone();
+    let serve_gate = gate.clone();
+    let registry = ConcurrentRegistry::serve(Arc::new(move |request, _port| {
+        if let Some(reference) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/manifests/"))
+        {
+            return match serve_content.manifests.get(reference) {
+                Some((media_type, bytes)) => {
+                    Reply::new(200, bytes.clone()).header("Content-Type", media_type.clone())
+                }
+                None => Reply::new(404, "{}"),
+            };
+        }
+        if let Some(blob) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/blobs/"))
+        {
+            if blob == serve_content.config_digest {
+                return Reply::new(200, serve_content.blobs[blob].clone());
+            }
+            if let Some(index) = serve_content.layer_digests.iter().position(|d| d == blob) {
+                if index == 0 {
+                    // Layer 0 succeeds immediately so it is appended to the tar and
+                    // opens slot 4 (layer 4) while layers 1, 2, and 3 remain in flight.
+                    return Reply::new(200, serve_content.blobs[blob].clone());
+                }
+                let (lock, cv) = &*serve_gate;
+                if index == 4 {
+                    let mut state = lock.lock().unwrap();
+                    state.l4_requested = true;
+                    cv.notify_all();
+                    let _ = cv.wait_timeout_while(state, Duration::from_secs(5), |s| !s.l1_failed);
+                    return Reply::new(200, serve_content.blobs[blob].clone());
+                }
+                if index == 1 {
+                    let state = lock.lock().unwrap();
+                    let mut state = cv
+                        .wait_timeout_while(state, Duration::from_secs(5), |s| !s.l4_requested)
+                        .unwrap()
+                        .0;
+                    state.l1_failed = true;
+                    cv.notify_all();
+                    return Reply::new(404, "{}");
+                }
+                if index == 2 || index == 3 {
+                    let state = lock.lock().unwrap();
+                    let _ = cv.wait_timeout_while(state, Duration::from_secs(5), |s| !s.l1_failed);
+                    return Reply::new(200, serve_content.blobs[blob].clone());
+                }
+                return Reply::new(200, serve_content.blobs[blob].clone());
+            }
+        }
+        Reply::new(404, "{}")
+    }));
+
+    let docker = empty_docker();
+    let policy = registry.policy(&docker);
+    let pin = format!(
+        "{}/{REPOSITORY}@{}",
+        registry.domain(),
+        content.index_digest
+    );
+    let out = Output::new();
+    let err = acquire(&pin, &out.archive(), &policy, policy.archive_limit).unwrap_err();
+    assert_eq!(err.code, "registry_image_not_found");
+    assert_eq!(out.entries(), 0);
+    let state = gate.0.lock().unwrap();
+    assert!(
+        state.l4_requested && state.l1_failed,
+        "layer 0 must append and trigger layer 4 before layer 1 fails while siblings are in flight"
+    );
+    let requests = registry.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.path.ends_with(&content.layer_digests[4])),
+        "layer 4 should have been requested once layer 0 was appended"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.ends_with(&content.layer_digests[5])),
+        "layer 5 must not be requested after layer 1 fails"
+    );
 }

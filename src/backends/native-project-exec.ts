@@ -17,10 +17,7 @@ import {
   nativeInteractiveRequested,
 } from "./native-interactive-exec.ts";
 import { refreshNativeProjectDependencies } from "./native-project-dependency-refresh.ts";
-import {
-  type NativeProjectPsResult,
-  nativeProjectPs,
-} from "./native-project-observe.ts";
+import { nativeProjectPs } from "./native-project-observe.ts";
 import {
   loadNativeProjectRun,
   type NativeProjectRun,
@@ -69,6 +66,21 @@ function decode(value: unknown): Buffer {
   return bytes;
 }
 const GENERATION = /^[a-f0-9]{64}$/;
+function execIdentityPinArgs(opts: {
+  readonly planId: string;
+  readonly container: string;
+  readonly generation: string;
+}): string[] {
+  return [
+    "--expect-plan",
+    opts.planId,
+    "--expect-container",
+    opts.container,
+    "--expect-generation",
+    opts.generation,
+  ];
+}
+
 async function freshDelivery(opts: {
   readonly scope: NativeProjectRunScope;
   readonly mapping: NativeProjectRun;
@@ -78,11 +90,15 @@ async function freshDelivery(opts: {
   readonly generation: string;
   readonly composeFile: string;
 }) {
-  const extra: string[] = [];
   const { mapping } = opts;
   if (mapping.run !== opts.run || !GENERATION.test(opts.generation)) {
     throw refused();
   }
+  const extra = execIdentityPinArgs({
+    planId: mapping.planId,
+    container: opts.container,
+    generation: opts.generation,
+  });
   const values = await prepareNativeExecEnvironment({
     ...opts,
     run: mapping,
@@ -108,15 +124,7 @@ async function freshDelivery(opts: {
   );
   // `graph exec` re-checks these exact plan, container and generation pins
   // inside the runtime before delivering private stdin to the container.
-  extra.push(
-    "--expect-plan",
-    mapping.planId,
-    "--expect-container",
-    opts.container,
-    "--expect-generation",
-    opts.generation,
-    "--environment-stdin"
-  );
+  extra.push("--environment-stdin");
   return { payload, extra, generation: opts.generation };
 }
 /**
@@ -180,18 +188,8 @@ async function nativeProjectExecAttempt(opts: {
   }
   // `up` may have returned at started: wait for ready first, as scripts
   // written for `up -d && hack exec` expect (bounded by the start budget).
-  // Capture the final snapshot so we do not immediately re-query `graph status`
-  // (+ `graph owner-status`) when dependency refresh rebinds no slots.
-  let readyPs: NativeProjectPsResult | undefined;
   await waitForNativeProjectReady({
-    ps: async () => {
-      const snapshot = await nativeProjectPs({
-        ...opts,
-        includeReadiness: true,
-      });
-      readyPs = snapshot;
-      return snapshot;
-    },
+    ps: () => nativeProjectPs({ ...opts, includeReadiness: true }),
     budgetMs:
       resolveNativeStartTimeoutSeconds({
         env: process.env,
@@ -246,13 +244,10 @@ async function nativeProjectExecAttempt(opts: {
     command: "hack exec",
     onLeaseWait,
   });
-  // When dependency refresh rebound one or more slots (or the initial wait did
-  // not capture an observed snapshot), re-read live container identities before
-  // exec; otherwise reuse the snapshot just observed above.
-  const before =
-    readyPs !== undefined && refreshed.changedSlots.length === 0
-      ? readyPs
-      : await nativeProjectPs(opts);
+  // Re-read live container identities after dependency refresh so a same-run
+  // replacement completing during refresh (even with changed_slots = []) is
+  // freshly observed and pinned before `graph exec`.
+  const before = await nativeProjectPs(opts);
   if (before.status === "provider_pin_changed") {
     throw new NativeRuntimeRequestError({
       nativeCode: "provider_pin_changed",
@@ -288,6 +283,12 @@ async function nativeProjectExecAttempt(opts: {
   ) {
     throw refused();
   }
+  if (
+    refreshed.mapping.run !== before.run ||
+    !GENERATION.test(refreshed.generation)
+  ) {
+    throw refused();
+  }
   const invoke = withExecLeaseRefusal(opts.invoke ?? invokeNativeRuntime);
   const { payload, extra, generation } = opts.composeFile
     ? await freshDelivery({
@@ -299,7 +300,15 @@ async function nativeProjectExecAttempt(opts: {
         generation: refreshed.generation,
         composeFile: opts.composeFile,
       })
-    : { payload: undefined, extra: [], generation: undefined };
+    : {
+        payload: undefined,
+        extra: execIdentityPinArgs({
+          planId: refreshed.mapping.planId,
+          container: service.container,
+          generation: refreshed.generation,
+        }),
+        generation: refreshed.generation,
+      };
   if (!opts.invoke && nativeInteractiveRequested()) {
     try {
       const exitCode = await nativeInteractiveExec({
@@ -315,7 +324,7 @@ async function nativeProjectExecAttempt(opts: {
         workdir: opts.workdir,
         native: false,
         payload,
-        expectedContainer: generation ? service.container : undefined,
+        expectedContainer: service.container,
         expectedGeneration: generation,
       });
       return {

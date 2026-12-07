@@ -97,6 +97,9 @@ has every flag.
 - **New read-only reports** for apps and monitors: `hack version --json`,
   `hack projects --json --observe`, `hack global status --json --observe` and
   `hack update --check --json --observe`.
+- **`hack config validate --json` reads a Compose patch only with `--stdin`.**
+  Without it, validation never reads stdin, so an inherited open stdin cannot
+  make it wait. Scripts that pipe a patch add `--stdin`.
 
 See [Scripts and JSON output](guides/machine-output.md) and
 [Command and output contracts](reference/command-contracts.md).

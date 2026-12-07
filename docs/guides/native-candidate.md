@@ -833,7 +833,7 @@ output and arbitrary owner diagnostics remain suppressed.
 A private IPC readiness/acceptance exchange transfers only launcher responsibility;
 it creates no new runtime authority. Launcher loss before acceptance requests
 ordinary graceful stop. After acceptance, terminal exit does not stop the owner.
-An unconfirmed startup keeps the original recovery evidence: inspect `hack ps`
+An unconfirmed startup removes nothing: run `hack ps` to see what it left
 before retrying. Owner death uses the existing explicit recovery path, with its
 same incarnation checks and retained-uncertainty limits. No daemon adoption,
 automatic replay, or separate graph supervision tick is introduced.
@@ -1277,7 +1277,12 @@ stateDiagram-v2
     state "native orphaned" as norphaned
     state "native removed" as nremoved
     state "native refused" as nrefused
-    [*] --> nstarting : native-authored hack up
+    state "native VM not running" as nvm
+    [*] --> nvmcheck : native-authored hack up
+    state nvmcheck <<choice>>
+    nvmcheck --> nstarting : [VM running]
+    nvmcheck --> nvm : [VM not running]
+    nvm --> nstarting : hack up starts the VM
     nstarting --> nready : start completes
     nstarting --> norphaned : forced down, starting
     nready --> norphaned : forced down, owner exits
@@ -1285,7 +1290,7 @@ stateDiagram-v2
     state nrecover <<choice>>
     nrecover --> nremoved : [graph2, no env]
     nrecover --> nrefused : [data, source or env]
-    nremoved --> nstarting : hack up
+    nremoved --> nvmcheck : hack up
 
     note right of ready
         runtime down refuses a live
@@ -1345,6 +1350,16 @@ stateDiagram-v2
         DownConfirms,
         NoOwnerLeftByForce.
     end note
+    note right of nvm
+        No VM yet, VM stopped, or its
+        provider died. hack up creates
+        or starts it (runtime up, after
+        runtime recover), then starts
+        as on a running VM. A VM that
+        cannot start refuses the start
+        with nothing of the project
+        started. INV NativeUpActs.
+    end note
     note right of nrefused
         Data, source, custom network
         or managed env: no pool start.
@@ -1360,6 +1375,7 @@ stateDiagram-v2
     class orphaned wait
     class norphaned wait
     class crashed wait
+    class nvm wait
     class finalizing wait
     class stranded fail
     class nrefused fail
@@ -2041,6 +2057,14 @@ It reports host load without refusing solely because unrelated jobs raise the
 one-minute average. The research profile keeps its normal-only pressure policy,
 16 GiB raw-free-memory floor, 100 GiB disk floor and host-load qualification
 envelope.
+
+A refused start fails with `admission_rejected` and a closed `admission`
+diagnostic: one entry for each failed predicate (`host`, `memory`,
+`memory_pressure`, `load`, `disk`, `thermal` or `swap`) with the observed and
+required byte counts for memory and disk. `runtime probe --profile development
+--json` prints the same list under `refusal`. The CLI writes its message from
+these entries ("Free disk is 55.7 GiB; the first native start needs 58 GiB free
+..."), and `hack doctor` reports them as `native start capacity`.
 
 For live Development effects, the host headroom floor is 2 GiB under normal
 pressure and 4 GiB under warning, plus measured provider footprint above the

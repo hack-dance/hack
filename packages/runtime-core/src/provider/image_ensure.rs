@@ -855,8 +855,10 @@ fn ensure_one_warm(
         }) else {
             return Ok(WarmEnsureOutcome::NeedsFullEnsure);
         };
-        if policy.build_deadline.is_none() {
-            image_tag_store::protect_service_image(candidate, reference)?;
+        if policy.build_deadline.is_none()
+            && !image_tag_store::is_service_image_protected(candidate, reference)?
+        {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
         }
         return Ok(WarmEnsureOutcome::Verified(EnsuredImage {
             pinned_reference: reference.to_owned(),
@@ -908,8 +910,11 @@ fn ensure_one_warm(
                 && receipt.image_id == config
         })
         .map(|receipt| receipt.archive_sha256);
-    if policy.build_deadline.is_none() && reference.contains('@') {
-        image_tag_store::protect_service_image(candidate, &config)?;
+    if policy.build_deadline.is_none()
+        && reference.contains('@')
+        && !image_tag_store::is_service_image_protected(candidate, &config)?
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
     }
     Ok(WarmEnsureOutcome::Verified(EnsuredImage {
         pinned_reference: pinned,
@@ -1304,13 +1309,22 @@ fn confirm_selection(
                 };
                 let Some(observer) = observer else {
                     config()?;
+                    #[cfg(test)]
+                    run_before_cache_confirm_fault(path);
                     if prevalidated_matches_cached_file(
                         path,
                         receipt,
                         policy,
                         prevalidated.as_ref(),
                     ) {
-                        return Ok(());
+                        return image_load::verify_owned_file_digest(
+                            path,
+                            &receipt.archive_sha256,
+                            receipt.archive_bytes,
+                            None,
+                            policy,
+                        )
+                        .map(|_| ());
                     }
                     return image_load::validate_file_for(
                         path,
@@ -1518,6 +1532,41 @@ fn ensure_pinned_coordinated(
         phase: "content-id-verified",
         platform: receipt.platform,
     })
+}
+
+#[cfg(test)]
+type PathFault = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_CACHE_CONFIRM_FAULT: std::cell::RefCell<Option<PathFault>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_before_cache_confirm_fault<T>(
+    fault: impl FnMut(&Path) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<PathFault>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_CACHE_CONFIRM_FAULT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous =
+        BEFORE_CACHE_CONFIRM_FAULT.with(|slot| slot.borrow_mut().replace(Box::new(fault)));
+    let _reset = Reset(previous);
+    run()
+}
+
+#[cfg(test)]
+fn run_before_cache_confirm_fault(path: &Path) {
+    BEFORE_CACHE_CONFIRM_FAULT.with(|slot| {
+        if let Some(fault) = slot.borrow_mut().as_mut() {
+            fault(path);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2458,7 +2507,6 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", root.join("receipt.json")).unwrap();
         assert!(read_receipt(&root.join("receipt.json")).is_err());
     }
-
     #[test]
     fn cold_acquire_threads_prevalidated_but_reused_cache_entry_always_revalidates() {
         let f = Fixture::new();
@@ -2513,7 +2561,14 @@ mod tests {
                             &policy,
                             prevalidated.as_ref(),
                         ) {
-                            return Ok(());
+                            return image_load::verify_owned_file_digest(
+                                path,
+                                &receipt.archive_sha256,
+                                receipt.archive_bytes,
+                                None,
+                                &policy,
+                            )
+                            .map(|_| ());
                         }
                         image_load::validate_file_for(
                             path,
@@ -2528,16 +2583,78 @@ mod tests {
             })
         };
 
-        // Cold miss: acquire runs once (1 pass inside the fake acquire closure), and the
-        // load closure skips duplicate validation because `!reused && prevalidated.matches`.
-        let (cold, cold_passes, _cold_decodes) = run(false);
+        // Cold miss: acquire validates once and the cache-only confirmation verifies the
+        // on-disk SHA-256 without repeating layer decompression.
+        let (cold, cold_passes, cold_decodes) = run(false);
         assert!(!cold.unwrap().archive_reused);
-        assert_eq!(cold_passes, 1);
+        assert_eq!(cold_passes, 2);
 
         // Warm hit: acquire does not run, `reused == true`, and `load` revalidates the
         // on-disk cached archive (1 full validation pass).
-        let (warm, warm_passes, _warm_decodes) = run(true);
+        let (warm, warm_passes, warm_decodes) = run(true);
         assert!(warm.unwrap().archive_reused);
         assert_eq!(warm_passes, 1);
+        assert_eq!(cold_decodes, warm_decodes);
+    }
+    #[test]
+    fn warm_service_pin_check_is_read_only() {
+        let f = Fixture::new();
+        let id = format!("sha256:{}", "a".repeat(64));
+        let pins_root = f.1.state_root.join("artifacts/service-image-pins");
+        assert!(!pins_root.exists());
+        assert!(!image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
+        // Read-only warm probe must not create the pins directory or any pin entry.
+        assert!(!pins_root.exists());
+        image_tag_store::protect_service_image(&f.1, &id).unwrap();
+        assert!(image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
+    }
+    #[test]
+    fn warm_ensure_creates_no_image_build_lock_files() {
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        assert!(!builds_dir.exists());
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            !builds_dir.exists(),
+            "warm image probe must not create run/image-builds or active.lock"
+        );
+    }
+    #[test]
+    fn warm_ensure_promptly_declines_fifo_image_build_lock() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        state::private_directory(&builds_dir).unwrap();
+        let fifo = builds_dir.join("active.lock");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path in our private test directory.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let started = std::time::Instant::now();
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "warm image probe must not block on a FIFO active.lock"
+        );
     }
 }

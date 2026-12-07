@@ -51,7 +51,10 @@ async function createDoctorTestProject(opts: {
   return root;
 }
 
-test("doctor refuses native input before probing or repairing global runtime", async () => {
+// HACK-2923: a native-format project alone is a supported project (see
+// doctor-native-format.test.ts); a native file next to Compose inputs is a
+// conflict, which doctor still refuses before touching the global runtime.
+test("doctor refuses conflicting native input before probing or repairing global runtime", async () => {
   const root = await mkdtemp(join(tmpdir(), "hack-doctor-native-"));
   try {
     const project = join(root, "project");
@@ -63,6 +66,10 @@ test("doctor refuses native input before probing or repairing global runtime", a
     await writeFile(
       join(project, ".hack", "hack.project.json"),
       "{invalid-native"
+    );
+    await writeFile(
+      join(project, ".hack", "docker-compose.yml"),
+      "services: {}\n"
     );
     const sentinel = join(root, "runtime-called");
     await writeFile(
@@ -99,11 +106,11 @@ test("doctor refuses native input before probing or repairing global runtime", a
         new Response(child.stderr).text(),
       ]);
       expect(exit).not.toBe(0);
-      expect(stdout + stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
+      expect(stdout + stderr).toContain("E_NATIVE_PROJECT_CONFLICT");
       if (flags.includes("--json")) {
         expect(JSON.parse(stdout)).toMatchObject({
           ok: false,
-          error: { code: "E_NATIVE_PROJECT_UNSUPPORTED" },
+          error: { code: "E_NATIVE_PROJECT_CONFLICT" },
         });
       }
       expect(await Bun.file(sentinel).exists()).toBe(false);
@@ -114,7 +121,8 @@ test("doctor refuses native input before probing or repairing global runtime", a
         "project",
         "tools",
       ]);
-      expect(await readdir(join(project, ".hack"))).toEqual([
+      expect((await readdir(join(project, ".hack"))).sort()).toEqual([
+        "docker-compose.yml",
         "hack.project.json",
       ]);
     }

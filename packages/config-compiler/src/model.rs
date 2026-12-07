@@ -617,6 +617,11 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "string")]
     pub dev_host: Option<String>,
+    /// The project's `oauth` setting: derives the v4 OAuth alias host
+    /// (HACK-2854). Absent when unset, so other plans keep their shape and hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "OauthSettings")]
+    pub oauth: Option<crate::settings::OauthSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "{ [key in string]: HostBindingTarget }")]
     pub host_bindings: Option<BTreeMap<String, crate::endpoint::HostBindingTarget>>,

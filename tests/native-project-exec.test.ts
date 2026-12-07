@@ -104,6 +104,9 @@ test("native exec preserves literal argv, binary output and nonzero completion",
       }
       expect(request.args.slice(-4)).toEqual(["--", ...argv]);
       expect(request.args).toContain("/app");
+      expect(request.args).toContain("--expect-plan");
+      expect(request.args).toContain("--expect-container");
+      expect(request.args).toContain("--expect-generation");
       return {
         exit_code: 23,
         stdout_base64: Buffer.from([0, 255, 10]).toString("base64"),
@@ -112,9 +115,9 @@ test("native exec preserves literal argv, binary output and nonzero completion",
       };
     },
   });
-  // One lease-free status read first (reused as pre-exec when refresh rebinds
-  // no slots), refresh-dependencies, exec, and post-exec status verification.
-  expect(count).toBe(4);
+  // Ready-wait status, refresh-dependencies, fresh post-refresh status, exec,
+  // and post-exec status verification.
+  expect(count).toBe(5);
   expect(result).toEqual({
     exitCode: 23,
     stdout: Buffer.from([0, 255, 10]),
@@ -371,6 +374,12 @@ test("empty managed environment uses ordinary exec without a private launcher", 
       }
       expect(request.privateInput).toBeUndefined();
       expect(request.args).not.toContain("--environment-stdin");
+      expect(request.args).toContain("--expect-plan");
+      expect(request.args).toContain("--expect-container");
+      expect(request.args).toContain("--expect-generation");
+      expect(request.args[request.args.indexOf("--expect-container") + 1]).toBe(
+        id
+      );
       return {
         exit_code: 0,
         stdout_base64: "",
@@ -529,7 +538,13 @@ test("HACK-2729: an exec that waits out another project's stop prints one progre
     process.stderr.write = originalWrite;
   }
   expect(result.exitCode).toBe(0);
-  expect(calls).toEqual(["status", "refresh-dependencies", "exec", "status"]);
+  expect(calls).toEqual([
+    "status",
+    "refresh-dependencies",
+    "status",
+    "exec",
+    "status",
+  ]);
   expect(lines).toEqual([
     "Waiting for the native runtime lock, held by a project stop. This command continues once it is released (up to 35 s).\n",
   ]);
@@ -590,7 +605,7 @@ test("HACK-2729: a lock held past the bound refuses clearly before anything ran,
   } catch (error) {
     failure = error;
   }
-  expect(calls).toEqual(["status", "refresh-dependencies", "exec"]);
+  expect(calls).toEqual(["status", "refresh-dependencies", "status", "exec"]);
   // The refresh already ran, so only the command did not.
   expect((failure as Error).message).toBe(
     expected.replace("nothing ran.", "the command did not run.")
@@ -708,4 +723,56 @@ test("HACK-2729 review: an exec that did not run releases a background command's
   } finally {
     restoreEnv(NATIVE_EXIT_CONFIRMED_ENV, previous);
   }
+});
+
+test("ordinary exec observes and pins a same-run container replacement completing during refresh with empty changed_slots", async () => {
+  const opts = await freshFixture({});
+  const replacementContainer = "9".repeat(64);
+  let activeContainer = id;
+  let execContainerArg: string | undefined;
+  let execPlanArg: string | undefined;
+  let execGenerationArg: string | undefined;
+
+  const result = await nativeProjectExec({
+    ...opts,
+    service: "web",
+    argv: ["/bin/echo", "ok"],
+    invoke: async (request) => {
+      if (request.args[1] === "refresh-dependencies") {
+        // Retained restart completes during dependency refresh, replacing the
+        // container within the same run/mapping while reporting no changed slots.
+        activeContainer = replacementContainer;
+        return { ...refreshed(), changed_slots: [] };
+      }
+      if (request.args[1] === "status") {
+        const value = snapshot();
+        value.receipt.resources["container:web"].id = activeContainer;
+        return value;
+      }
+      expect(request.args[1]).toBe("exec");
+      expect(request.privateInput).toBeUndefined();
+      expect(request.args).not.toContain("--environment-stdin");
+      execPlanArg = request.args[request.args.indexOf("--expect-plan") + 1];
+      execContainerArg =
+        request.args[request.args.indexOf("--expect-container") + 1];
+      execGenerationArg =
+        request.args[request.args.indexOf("--expect-generation") + 1];
+      return {
+        exit_code: 17,
+        stdout_base64: Buffer.from("from-replacement\n").toString("base64"),
+        stderr_base64: "",
+        truncated: false,
+      };
+    },
+  });
+
+  expect(execPlanArg).toBe(run.planId);
+  expect(execContainerArg).toBe(replacementContainer);
+  expect(execGenerationArg).toBe(refreshed().generation);
+  expect(result).toEqual({
+    exitCode: 17,
+    stdout: Buffer.from("from-replacement\n"),
+    stderr: Buffer.alloc(0),
+    truncated: false,
+  });
 });

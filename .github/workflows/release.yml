@@ -38,6 +38,7 @@ jobs:
     uses: ./.github/workflows/prerelease.yml
     permissions:
       contents: write
+      packages: write
       actions: read
       checks: read
       statuses: read
@@ -52,6 +53,8 @@ jobs:
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   desktop-dry-run:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'desktop-dry-run' && github.ref_protected && (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main') }}
@@ -139,16 +142,12 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            upload_install: true
             skip_tests: true
           - os: ubuntu-24.04-arm
-            upload_install: false
             skip_tests: true
           - os: macos-15
-            upload_install: false
             skip_tests: true
           - os: macos-15-intel
-            upload_install: false
             skip_tests: true
     steps:
       - name: Checkout
@@ -234,25 +233,50 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Stage qualified CLI downloads
-        if: ${{ inputs.channel != 'stable-dry-run' }}
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
-          INCLUDE_INSTALLERS: ${{ matrix.upload_install }}
         run: |
+          # The installers are rendered once, in create-release, from all four archives.
           mkdir "$RUNNER_TEMP/cli"
-          cd dist/release
-          cp hack-"$RELEASE_VERSION"-*.tar.gz "$RUNNER_TEMP/cli/"
-          if [[ $INCLUDE_INSTALLERS == true ]]; then
-            cp "hack-$RELEASE_VERSION-install.sh" hack-install.sh \
-              "hack-$RELEASE_VERSION-codex-install.sh" hack-codex-install.sh "$RUNNER_TEMP/cli/"
-          fi
+          cp dist/release/hack-"$RELEASE_VERSION"-*.tar.gz "$RUNNER_TEMP/cli/"
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.channel != 'stable-dry-run' }}
         with:
           name: stable-cli-${{ matrix.os }}
           path: ${{ runner.temp }}/cli/
           if-no-files-found: error
           compression-level: 0
+          # 0 keeps the repository default for a real release.
+          retention-days: ${{ inputs.channel == 'stable-dry-run' && 7 || 0 }}
+
+  dry-run-release-assets:
+    # The same download, render and check steps as create-release, on the
+    # dry-run archives. Nothing is published and no write permission is held.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'stable-dry-run' }}
+    needs: [plan-stable, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan-stable.outputs.revision }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stable-cli-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/cli
+      - name: Pin every archive digest in the installers and the checksum asset
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/stable-download.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
+      - name: Check the folder a release would publish
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/check-stable-release-assets.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
 
   create-release:
     if: ${{ github.event_name == 'push' || inputs.channel == 'stable' }}
@@ -281,6 +305,14 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: bun scripts/desktop-release-assets.ts verify "$RUNNER_TEMP/desktop" "$RELEASE_VERSION"
+      - name: Pin every archive digest in the installers and the checksum asset
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/stable-download.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
+      - name: Check the folder this release publishes
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/check-stable-release-assets.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan-stable.outputs.tag }}
@@ -344,3 +376,30 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "build(hack): update formula to $RELEASE_TAG"
           git push origin HEAD:main
+
+  publish-images:
+    if: ${{ github.event_name == 'push' || inputs.channel == 'stable' }}
+    needs: [plan-stable, create-release]
+    uses: ./.github/workflows/publish-runtime-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      channel: stable
+      version: ${{ needs.plan-stable.outputs.version }}
+      revision: ${{ needs.plan-stable.outputs.revision }}
+      push: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  publish-devcontainer-feature:
+    if: ${{ github.event_name == 'push' || inputs.channel == 'stable' }}
+    needs: [plan-stable, create-release]
+    uses: ./.github/workflows/publish-devcontainer-feature.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      revision: ${{ needs.plan-stable.outputs.revision }}
+      push: true

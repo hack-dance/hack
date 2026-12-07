@@ -506,7 +506,7 @@ fn inspect(
     let verifier = &work.candidate;
     let admission = super::super::admission::probe_for(&verifier.checkout, profile)?;
     if !admission.admitted {
-        return Err(error("admission_rejected", admission.reasons.join(" ")));
+        return Err(super::super::admission::rejected(&admission));
     }
     artifact::verify(verifier)?;
     let mut owner = Owner::create_with_project_share(

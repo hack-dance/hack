@@ -1646,11 +1646,25 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
         // Holding the provider lease causes report_lease_wait reads to refuse with
         // E_LEASE_WAIT_FALLBACK without closing the session.
         let test_candidate = crate::Candidate::discover(&home.0).unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let _alias_dir = crate::provider::state::LinuxTestAliasDir::new();
+        #[cfg(target_os = "macos")]
         let mut owner = crate::provider::state::Owner::create(
             &test_candidate,
             crate::provider::Profile::Research,
             None,
             crate::provider::NetworkIntent::Isolated,
+        )
+        .unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let mut owner = crate::provider::state::Owner::create_in_alias_dir_for_test(
+            &test_candidate,
+            crate::provider::Profile::Research,
+            None,
+            crate::provider::NetworkIntent::Isolated,
+            None,
+            None,
+            &_alias_dir,
         )
         .unwrap();
         owner.phase = "running".into();

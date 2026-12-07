@@ -1,0 +1,46 @@
+---
+title: Foreground up · Compose backend
+---
+stateDiagram-v2
+    direction TB
+    [*] --> Starting : hack up
+    Starting --> StartEnded : start fails
+    Starting --> StartEnded : signal cancels start
+    Starting --> Following : started line
+    Starting --> Stopping : signal as start ends
+    Following --> Stopping : Ctrl-C or SIGTERM
+    Following --> LeftRunning : logs end, no signal
+    Stopping --> Stopped : stopped line
+    Stopping --> StopEnded : stop fails
+    Stopping --> StopEnded : signal cancels stop
+    StartEnded --> [*]
+    LeftRunning --> [*]
+    Stopped --> [*]
+    StopEnded --> [*]
+    note right of Starting
+      Same start as hack up --detach
+      Exit: the start's own code
+    end note
+    note right of Following
+      Same as hack logs --follow
+      Signal ends the follower
+    end note
+    note right of Stopping
+      Same stop as hack down
+      Hooks run, volumes kept
+    end note
+    note right of Stopped
+      Exit 130, or 143 for SIGTERM
+    end note
+    note right of LeftRunning
+      Exit: the follower's code
+      Project left as it is
+    end note
+    classDef live stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+    classDef ok stroke-width:1.6px
+    class Starting,Following,Stopping live
+    class StartEnded,StopEnded fail
+    class LeftRunning wait
+    class Stopped ok

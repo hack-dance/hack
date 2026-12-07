@@ -495,3 +495,205 @@ fn dev_host_must_be_a_domain() {
         assert_eq!(out["diagnostics"][0]["pointer"], "/dev_host", "{value}");
     }
 }
+#[test]
+fn oauth_derives_the_v4_alias_from_the_project_host() {
+    // HACK-2854: the same mapping v4 uses: <p>.hack and <p>.hack.local map
+    // to <p>.hack.<tld> (default gy); other hosts get no alias.
+    let mut p = project();
+    p["oauth"] = json!({"enabled": true});
+    p["routes"] = json!({"http":{"web":route("web","project"),"api":route("web","api")}});
+    let out = result(&request(&p));
+    let r = &out["routing_resolution"];
+    assert_eq!(r["project_origin"], "https://example.hack.local");
+    assert_eq!(r["derived_oauth_alias"], "https://example.hack.gy");
+    assert_eq!(r["aliases"]["oauth"], "https://example.hack.gy");
+    assert_eq!(r["oauth_alias"], "oauth");
+    // auto open prefers the alias, as v4 does.
+    assert_eq!(r["open_origin"], "https://example.hack.gy");
+    assert_eq!(
+        r["routes"]["api"]["aliases"]["oauth"],
+        "https://api.example.hack.gy"
+    );
+    // A branch instance qualifies the alias like its other hosts.
+    let mut b = request(&p);
+    b["branch"] = json!("feature");
+    let out = result(&b);
+    assert_eq!(
+        out["routing_resolution"]["aliases"]["oauth"],
+        "https://feature.example.hack.gy"
+    );
+    for (dev_host, alias) in [
+        ("acme.hack", Some("https://acme.hack.gy")),
+        ("acme.hack.local", Some("https://acme.hack.gy")),
+        ("acme.example.test", None),
+    ] {
+        let mut d = p.clone();
+        d["dev_host"] = json!(dev_host);
+        let r = result(&request(&d))["routing_resolution"].clone();
+        match alias {
+            Some(alias) => assert_eq!(r["derived_oauth_alias"], alias, "{dev_host}"),
+            None => {
+                assert!(r.get("derived_oauth_alias").is_none(), "{dev_host}");
+                assert_eq!(r["oauth_alias"], Value::Null, "{dev_host}");
+            }
+        }
+    }
+    for (tld, alias) in [
+        (json!(" Dev "), "https://example.hack.dev"),
+        (json!("a.b"), "https://example.hack.gy"),
+    ] {
+        let mut t = p.clone();
+        t["oauth"]["tld"] = tld;
+        assert_eq!(
+            result(&request(&t))["routing_resolution"]["derived_oauth_alias"],
+            alias
+        );
+    }
+}
+#[test]
+fn a_declared_alias_wins_and_oauth_off_or_absent_changes_nothing() {
+    let mut p = project();
+    p["routes"] = json!({"http":{"web":route("web","project")}});
+    let plain = result(&request(&p));
+    assert!(
+        plain["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none()
+    );
+    let before = compile_value(&p);
+    assert!(before["plan"].get("oauth").is_none());
+    let mut off = p.clone();
+    off["oauth"] = json!({"enabled": false});
+    let out = result(&request(&off));
+    assert!(
+        out["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none()
+    );
+    assert_eq!(out["routing_resolution"]["aliases"], json!({}));
+    let mut declared = p.clone();
+    declared["oauth"] = json!({"enabled": true});
+    declared["routes"]["aliases"] = json!({"login":{"origin":"https://login.example.test"}});
+    declared["routes"]["oauth_alias"] = json!("login");
+    let out = result(&request(&declared));
+    assert!(
+        out["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none()
+    );
+    assert_eq!(out["routing_resolution"]["oauth_alias"], "login");
+    // A declared alias with the derived origin collides, as two routes would.
+    let mut clash = p.clone();
+    clash["oauth"] = json!({"enabled": true});
+    clash["routes"]["aliases"] = json!({"twin":{"origin":"https://example.hack.gy"}});
+    assert_eq!(
+        result(&request(&clash))["diagnostics"][0]["code"],
+        "route_collision"
+    );
+}
+#[test]
+fn oauth_follows_v4_for_domains_tlds_branch_suffixes_and_a_declared_oauth_alias() {
+    let mut p = project();
+    p["oauth"] = json!({"enabled": true});
+    p["routes"] = json!({"http":{"web":route("web","project")}});
+    // v4 derives from <checkout>.hack whatever the routing domain.
+    let mut r = request(&p);
+    r["explicit_domain"] = json!("example.test");
+    assert_eq!(
+        result(&r)["routing_resolution"]["derived_oauth_alias"],
+        "https://example.hack.gy"
+    );
+    // Labels v4 accepts but that cannot form an origin give no alias.
+    for tld in ["dev-", "123"] {
+        let mut t = p.clone();
+        t["oauth"]["tld"] = json!(tld);
+        let out = result(&request(&t));
+        assert!(
+            out["routing_resolution"]
+                .get("derived_oauth_alias")
+                .is_none(),
+            "{tld}"
+        );
+    }
+    // Unicode lowercasing, as v4's toLowerCase (KELVIN SIGN becomes k).
+    let mut k = p.clone();
+    k["oauth"]["tld"] = json!("\u{212A}");
+    assert_eq!(
+        result(&request(&k))["routing_resolution"]["derived_oauth_alias"],
+        "https://example.hack.k"
+    );
+    // A route already ending in .<branch> keeps one branch on its alias too.
+    let mut b = p.clone();
+    b["dev_host"] = json!("acme.hack");
+    b["routes"]["http"] = json!({"api":route("web","api.feature")});
+    let mut br = request(&b);
+    br["branch"] = json!("feature");
+    let api = result(&br)["routing_resolution"]["routes"]["api"].clone();
+    assert_eq!(api["origin"], "https://api.feature.acme.hack");
+    assert_eq!(api["aliases"]["oauth"], "https://api.feature.acme.hack.gy");
+    // A declared alias named oauth is the OAuth alias when oauth is enabled.
+    let mut d = p.clone();
+    d["routes"]["aliases"] = json!({"oauth":{"origin":"https://login.example.test"}});
+    let out = result(&request(&d));
+    assert!(
+        out["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none()
+    );
+    assert_eq!(out["routing_resolution"]["oauth_alias"], "oauth");
+    assert_eq!(
+        out["routing_resolution"]["open_origin"],
+        "https://login.example.test"
+    );
+}
+#[test]
+fn oauth_round_two_edges_same_host_js_trim_and_branch_length() {
+    let mut p = project();
+    p["oauth"] = json!({"enabled": true});
+    p["routes"] = json!({"http":{"web":route("web","project")}});
+    // An alias equal to the project origin is the same host: no collision,
+    // no second alias, but it is still the OAuth origin (open prefer alias).
+    let mut r = request(&p);
+    r["explicit_domain"] = json!("hack.gy");
+    let out = result(&r);
+    let resolution = &out["routing_resolution"];
+    assert_eq!(resolution["project_origin"], "https://example.hack.gy");
+    assert_eq!(resolution["derived_oauth_alias"], "https://example.hack.gy");
+    assert_eq!(resolution["aliases"], json!({}));
+    assert_eq!(resolution["oauth_alias"], Value::Null);
+    let mut alias_pref = p.clone();
+    alias_pref["open"] = json!({"prefer": "alias"});
+    let mut ar = request(&alias_pref);
+    ar["explicit_domain"] = json!("hack.gy");
+    let out = result(&ar);
+    assert_eq!(
+        out["routing_resolution"]["open_origin"], "https://example.hack.gy",
+        "{out}"
+    );
+    // ECMAScript trim: U+FEFF is trimmed, U+0085 is not (so it falls back).
+    for (tld, alias) in [
+        ("\u{FEFF}dev", "https://example.hack.dev"),
+        ("\u{85}dev", "https://example.hack.gy"),
+    ] {
+        let mut t = p.clone();
+        t["oauth"]["tld"] = json!(tld);
+        assert_eq!(
+            result(&request(&t))["routing_resolution"]["derived_oauth_alias"],
+            alias
+        );
+    }
+    // A dev_host whose branch-qualified alias is too long gives no alias.
+    let mut long = p.clone();
+    let host = format!("{0}.{0}.{0}.{1}.hack", "a".repeat(63), "b".repeat(50));
+    assert_eq!(host.len(), 247);
+    long["dev_host"] = json!(host);
+    let mut lr = request(&long);
+    lr["branch"] = json!("abcde");
+    let out = result(&lr);
+    assert!(
+        out["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none(),
+        "{out}"
+    );
+}

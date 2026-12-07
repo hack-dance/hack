@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { tmpdir } from "node:os";
 import {
   nativeCacheInitializers,
   nativeSharedSourceFlags,
@@ -29,6 +30,11 @@ import { nativeSourceSizeReceipt } from "./helpers/native-source-size.ts";
  * returns synthetic receipts; nothing here starts a runtime, Docker or a VM.
  */
 const runtime = { binary: "/candidate/hack-native", home: "/candidate/home" };
+/**
+ * Doctor first checks that the native runtime is set up (HACK-2883), so its
+ * checks run with a native home that exists; the runtime itself stays fake.
+ */
+const setUpRuntime = { ...runtime, home: tmpdir() };
 const MIB = 1024 * 1024;
 
 test("the source size request is a metadata-only runtime command on the exact root", async () => {
@@ -137,7 +143,7 @@ test("byte sizes print in the closest binary unit", () => {
 
 test("doctor reports the size within the limit and warns over it", async () => {
   const ok = await checkNativeSourceSize({
-    runtime,
+    runtime: setUpRuntime,
     projectRoot: "/work/app",
     invoke: async () => nativeSourceSizeReceipt(),
   });
@@ -147,7 +153,7 @@ test("doctor reports the size within the limit and warns over it", async () => {
   expect(ok.nativeSource?.totalBytes).toBe(4096);
 
   const over = await checkNativeSourceSize({
-    runtime,
+    runtime: setUpRuntime,
     projectRoot: "/work/app",
     invoke: async () => nativeSourceSizeReceipt({ totalBytes: 140 * MIB }),
   });
@@ -160,7 +166,7 @@ test("doctor reports the size within the limit and warns over it", async () => {
 
 test("doctor warns when the runtime cannot measure the source", async () => {
   const failed = await checkNativeSourceSize({
-    runtime,
+    runtime: setUpRuntime,
     projectRoot: "/work/app",
     invoke: async () => {
       throw new NativeRuntimeRequestError({

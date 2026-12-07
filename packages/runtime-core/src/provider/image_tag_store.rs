@@ -224,6 +224,28 @@ pub(super) fn protect_service_image(candidate: &Candidate, id: &str) -> Result<(
     state::private_directory(&service_pins(candidate).join(id))
 }
 
+/// Read-only check for whether an immutable service image ID is already pinned.
+/// Warm service probes use this instead of [`protect_service_image`] so they
+/// remain strictly effect-free before returning.
+pub(super) fn is_service_image_protected(
+    candidate: &Candidate,
+    id: &str,
+) -> Result<bool, CandidateError> {
+    if !matches!(normalize(id), Ok(ImageReference::ImageId(_))) {
+        return Err(invalid());
+    }
+    let path = service_pins(candidate).join(id);
+    crate::reject_aliased_state(&path)?;
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(state::io(error)),
+        Ok(_) => {
+            state::check_private_directory(&path)?;
+            Ok(true)
+        }
+    }
+}
+
 /// Current selections are retained even after their registry freshness expires.
 pub(super) fn protected_image_ids(
     candidate: &Candidate,

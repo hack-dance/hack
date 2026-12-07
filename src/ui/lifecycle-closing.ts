@@ -16,12 +16,14 @@ export function writeLifecycleStarted(opts: {
   readonly backend: "compose" | "native";
   readonly durationMs: number;
   readonly warming?: number;
+  /** `restarted` after a restart; the default reads `up in`. */
+  readonly verb?: "up" | "restarted";
 }): void {
   const warming = opts.warming
     ? ` · ${opts.warming} ${opts.warming === 1 ? "route" : "routes"} warming`
     : "";
   createTextOutput().line(
-    `${opts.url ?? "no address"}  up in ${formatDuration(opts.durationMs)} · ${opts.backend}${warming}`
+    `${opts.url ?? "no address"}  ${opts.verb ?? "up"} in ${formatDuration(opts.durationMs)} · ${opts.backend}${warming}`
   );
 }
 

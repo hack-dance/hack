@@ -837,6 +837,7 @@ impl Identity {
         })
     }
     fn public(&self) -> Value {
+        let _ = std::hint::black_box(&crate::HACK_RUNTIME_BUILD_ID_MARKER);
         json!({
             "pid": self.pid,
             "epoch": self.epoch,

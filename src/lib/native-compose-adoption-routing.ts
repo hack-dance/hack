@@ -5,7 +5,7 @@ import type { LegacyComposeVerifiedBinding } from "./native-compose-adoption-bin
 import { inspectNativeComposeContainers } from "./native-compose-batch-inspect.ts";
 import {
   type NativeComposeIngressBinding,
-  observeNativeComposeIngress,
+  observeNativeComposeIngressBirths,
 } from "./native-compose-ingress.ts";
 import { createNativeComposeProbe } from "./native-compose-ownership.ts";
 import {
@@ -21,8 +21,6 @@ const SITE_SEPARATOR = /[\s,]+/;
 const CREATED = /^\d{4}-\d\d-\d\dT/;
 const CONTAINER =
   '{"id":{{json .Id}},"created":{{json .Created}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"native":{{json (index .Config.Labels "io.hack.native-config.owner")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"number":{{json (index .Config.Labels "com.docker.compose.container-number")}},"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"running":{{json .State.Running}},"paused":{{json .State.Paused}},"sites":[{{range $key,$value := .Config.Labels}}{{if or (eq $key "caddy") (and (ge (len $key) 6) (eq (slice $key 0 6) "caddy_")) (and (ge (len $key) 6) (eq (slice $key 0 6) "caddy."))}}{"key":{{json $key}},"value":{{json $value}}},{{end}}{{end}}null],"networks":[{{range $key,$value := .NetworkSettings.Networks}}{"name":{{json $key}},"id":{{json $value.NetworkID}},"ip":{{json $value.IPAddress}}},{{end}}null]}';
-const BIRTH = '{"id":{{json .Id}},"created":{{json .Created}}}';
-const NETWORK_BIRTH = '{"id":{{json .Id}},"created":{{json .Created}}}';
 const SITES =
   '{"id":{{json .Id}},"sites":[{{range $key,$value := .Config.Labels}}{{if or (eq $key "caddy") (and (ge (len $key) 7) (eq (slice $key 0 6) "caddy_") (eq (len (split $key ".")) 1) (ne $key "caddy_ingress_network"))}}{{json $value}},{{end}}{{end}}null]}';
 
@@ -64,24 +62,6 @@ function rows(text: string): Record<string, unknown>[] {
     return refuse();
   }
   return values;
-}
-function birth(text: string, id: string): string {
-  const values = rows(text),
-    value = values[0];
-  if (
-    !(
-      values.length === 1 &&
-      value &&
-      keys(value, "created,id") &&
-      value.id === id &&
-      typeof value.created === "string" &&
-      CREATED.test(value.created) &&
-      Number.isFinite(Date.parse(value.created))
-    )
-  ) {
-    return refuse();
-  }
-  return value.created;
 }
 function labels(value: unknown): Readonly<Record<string, string>> {
   if (!(Array.isArray(value) && value.at(-1) === null)) {
@@ -251,24 +231,14 @@ async function observe(opts: {
   const { binding, routing } = snapshot(opts.binding, opts.routing);
   const signal = opts.signal;
   const probe = createNativeComposeProbe({ signal, timeoutMs: opts.timeoutMs });
-  const ingress = await observeNativeComposeIngress({ signal });
+  // One read returns each identity with its creation time. This first
+  // observation is read twice; the closing one below compares a single read
+  // of every field with it, after the originals and the inventory.
+  const entry = await observeNativeComposeIngressBirths({ signal });
+  const { binding: ingress, proxyCreatedAt, networkCreatedAt } = entry;
   if (ingress.engineId !== binding.engineId) {
     return refuse();
   }
-  const proxyCreatedAt = birth(
-    await probe(["container", "inspect", "--format", BIRTH, ingress.proxyId]),
-    ingress.proxyId
-  );
-  const networkCreatedAt = birth(
-    await probe([
-      "network",
-      "inspect",
-      "--format",
-      NETWORK_BIRTH,
-      ingress.networkId,
-    ]),
-    ingress.networkId
-  );
   const originals: LegacyComposeRetainedRoutingProof["originals"][number][] =
     [];
   const expected: BoundNativeComposeProxyRoute[] = [];
@@ -376,25 +346,7 @@ async function observe(opts: {
     }
   }
   await inventory(probe, binding, routing);
-  await observeNativeComposeIngress({ expected: ingress, signal });
-  if (
-    birth(
-      await probe(["container", "inspect", "--format", BIRTH, ingress.proxyId]),
-      ingress.proxyId
-    ) !== proxyCreatedAt ||
-    birth(
-      await probe([
-        "network",
-        "inspect",
-        "--format",
-        NETWORK_BIRTH,
-        ingress.networkId,
-      ]),
-      ingress.networkId
-    ) !== networkCreatedAt
-  ) {
-    return refuse();
-  }
+  await observeNativeComposeIngressBirths({ expected: entry, signal });
   return {
     proof: Object.freeze({
       routing_version: 14,

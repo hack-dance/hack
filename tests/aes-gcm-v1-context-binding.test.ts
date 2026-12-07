@@ -733,6 +733,13 @@ test("cross-context (accepted): a v1 value moved from the primary checkout to a 
     projectRoot: fixture.linkedRoot,
     projectDir: join(fixture.linkedRoot, ".hack"),
   };
+  // This pins v1 behaviour, so the project gets a legacy key. A first key
+  // created by this version is a v2 key, which binds a value to its layer.
+  await writeFile(
+    join(fixture.primaryRoot, ".hack.secret.key"),
+    `${ENV_KEY}\n`,
+    { mode: 0o600 }
+  );
   const { secure } = await sealThroughWriter({ project: primary });
   await plantSecure({
     filePath: resolve(linked.projectDir, "hack.env.default.yaml"),

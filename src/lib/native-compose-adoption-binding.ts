@@ -5,6 +5,7 @@ import {
   isEquivalentRetainedComposeEnvOverride,
 } from "./compose-env-at-rest.ts";
 import { isRecord } from "./guards.ts";
+import { resolveHackInternalTrustMounts } from "./local-ca.ts";
 import {
   acquireLegacyComposeBranch,
   type LegacyComposeBranchProof,
@@ -39,6 +40,7 @@ import {
 import {
   hasLegacyComposeGeneratedSources,
   LegacyComposeAdoptionProjection,
+  legacyAdoptionInternalOverridePath,
 } from "./native-compose-adoption-projection.ts";
 import { legacyComposeRetainedPlan } from "./native-compose-adoption-readiness.ts";
 import {
@@ -436,15 +438,18 @@ function canonicalComposeFiles(
     requireValue(JSON.stringify(files) === JSON.stringify([base, selected]));
     return [...files];
   }
+  // `hack up` passes Hack's internal override (kept in Hack's home) between
+  // the project's file and the generated runtime override.
   const allowed = [
     base,
+    legacyAdoptionInternalOverridePath(root),
     resolve(root, ".hack/.internal/compose.runtime.override.yml"),
     resolve(root, ".hack/.internal/compose.env.override.yml"),
   ];
   requireValue(
     Array.isArray(files) &&
       files.length > 0 &&
-      files.length <= 3 &&
+      files.length <= allowed.length &&
       files[0] === base
   );
   requireValue(
@@ -494,6 +499,55 @@ function volumeRows(
     })
     .sort((a, b) => a.storage.localeCompare(b.storage));
 }
+type TrustMounts = ReturnType<typeof resolveHackInternalTrustMounts>;
+/** Which of Hack's own trust mounts a container carries. */
+type CarriedTrustMounts = "none" | "ca" | "ca+bundle";
+/**
+ * Splits off the mounts `hack up` adds through its internal override once the
+ * local CA is exported (HACK-2982): the CA, and the trust bundle only together
+ * with it, each a read-only bind of the file in Hack's home at its one fixed
+ * target. `trust` is set only when the verified file list holds that override.
+ * A mount at one of the two targets with another source, type or write access
+ * refuses; a mount anywhere else stays with the project's own mounts, where an
+ * unexpected one refuses as before.
+ */
+function splitTrustMounts(
+  mounts: readonly unknown[],
+  trust: TrustMounts | undefined
+): { readonly rest: readonly unknown[]; readonly carried: CarriedTrustMounts } {
+  if (!trust) {
+    return { rest: mounts, carried: "none" };
+  }
+  const rest: unknown[] = [];
+  const carried = new Set<"ca" | "bundle">();
+  for (const item of mounts) {
+    requireValue(isRecord(item));
+    let kind: "ca" | "bundle" | null = null;
+    if (item.target === trust.ca.target) {
+      kind = "ca";
+    } else if (item.target === trust.bundle.target) {
+      kind = "bundle";
+    }
+    if (kind === null) {
+      rest.push(item);
+      continue;
+    }
+    keys(item, ["type", "name", "source", "target", "rw"]);
+    requireValue(
+      item.type === "bind" &&
+        emptyNative(item.name) &&
+        item.source === trust[kind].source &&
+        item.rw === false &&
+        !carried.has(kind)
+    );
+    carried.add(kind);
+  }
+  requireValue(carried.has("ca") || !carried.has("bundle"));
+  if (!carried.has("ca")) {
+    return { rest, carried: "none" };
+  }
+  return { rest, carried: carried.has("bundle") ? "ca+bundle" : "ca" };
+}
 function containerMounts(
   row: Record<string, unknown>,
   opts: {
@@ -503,9 +557,11 @@ function containerMounts(
     readonly root: string;
     readonly fileCandidate?: unknown;
     readonly sourceBinds?: LegacyComposeSourceBindIntent["sourceBinds"];
+    readonly trust?: TrustMounts;
   }
-) {
+): CarriedTrustMounts {
   requireValue(Array.isArray(row.mounts));
+  const { rest: mounts, carried } = splitTrustMounts(row.mounts, opts.trust);
   const expected = opts.intent.mounts.filter(
     (mount) => mount.service === opts.service
   );
@@ -519,10 +575,10 @@ function containerMounts(
         );
   requireValue(!(sources.length && files.length));
   requireValue(
-    row.mounts.length === expected.length + sources.length + files.length
+    mounts.length === expected.length + sources.length + files.length
   );
   const targets = new Set<string>();
-  for (const item of row.mounts) {
+  for (const item of mounts) {
     requireValue(isRecord(item));
     keys(item, ["type", "name", "source", "target", "rw"]);
     const source = sources.find((entry) => entry.target === item.target);
@@ -568,6 +624,7 @@ function containerMounts(
     );
     targets.add(item.target);
   }
+  return carried;
 }
 function containerRows(
   rows: readonly Record<string, unknown>[],
@@ -580,10 +637,18 @@ function containerRows(
     readonly fileCandidate?: unknown;
     readonly ingress?: NativeComposeIngressBinding;
     readonly sourceBinds?: LegacyComposeSourceBindIntent["sourceBinds"];
+    readonly trust?: TrustMounts;
   }
 ): LegacyComposeVerifiedContainer[] {
   requireValue(rows.length === opts.intent.services.length);
   const services = new Set<string>();
+  // `hack up` writes the same trust mounts for every service, so one service
+  // carrying them while another does not is not a state it leaves.
+  const trustMounts = new Set<CarriedTrustMounts>();
+  const uniformTrustMounts = (carried: CarriedTrustMounts) => {
+    trustMounts.add(carried);
+    requireValue(trustMounts.size === 1);
+  };
   return rows
     .map((row) => {
       keys(row, [
@@ -618,16 +683,19 @@ function containerRows(
         );
       }
       services.add(row.service);
-      containerMounts(row, {
-        root: opts.root,
-        sourceBinds: opts.sourceBinds,
-        service: row.service,
-        intent: opts.intent,
-        volumes: opts.volumes,
-        ...(opts.fileCandidate === undefined
-          ? {}
-          : { fileCandidate: opts.fileCandidate }),
-      });
+      uniformTrustMounts(
+        containerMounts(row, {
+          root: opts.root,
+          sourceBinds: opts.sourceBinds,
+          service: row.service,
+          intent: opts.intent,
+          volumes: opts.volumes,
+          trust: opts.trust,
+          ...(opts.fileCandidate === undefined
+            ? {}
+            : { fileCandidate: opts.fileCandidate }),
+        })
+      );
       if (opts.intent.ownedNetworks) {
         const verifiedNetworks = opts.networks;
         const configured = opts.intent.ownedNetworks.attachments.find(
@@ -1018,6 +1086,13 @@ async function inspectResources(
     )
   );
   requireValue(!(opts.intent.ownedNetwork && opts.intent.ownedNetworks));
+  // Hack's trust mounts come from its internal override, so only a verified
+  // file list that holds that override admits them.
+  const trust = composeFiles.includes(
+    legacyAdoptionInternalOverridePath(opts.root)
+  )
+    ? resolveHackInternalTrustMounts()
+    : undefined;
   const probe = createNativeComposeProbe(opts);
   const engineId = await engine(probe);
   const selected = {
@@ -1115,6 +1190,7 @@ async function inspectResources(
       networks: plural?.networks,
       ingress,
       sourceBinds,
+      trust,
     });
     return { facts, containers };
   };
@@ -1302,12 +1378,26 @@ export type LegacyComposeAdoptionBinding = {
     readonly projectRoot: string;
     readonly signal?: AbortSignal;
   }) => Promise<void>;
+  /**
+   * The source, layout and projection part of `assertFresh`, with no engine
+   * read. Only between two `assertFresh` calls (or one and a complete read of
+   * the saved generation) with nothing but the caller's private writes between.
+   */
+  readonly assertSourceFresh: (opts: {
+    readonly projectRoot: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<void>;
   /** Private identity facts for a future explicit generation transition. Never report/log. */
   readonly resolveBinding: (opts: {
     readonly projectRoot: string;
     readonly signal?: AbortSignal;
   }) => Promise<LegacyComposeVerifiedBinding>;
-  /** Same bounded raw-source acquisition and binding, exclusively for private durable preparation. */
+  /**
+   * Same bounded raw-source acquisition and binding, exclusively for private
+   * durable preparation. A routed binding rechecks its sources here and takes
+   * no second engine read: nothing ran since the baseline, and every caller
+   * holds `assertFresh` before its first write or its verdict.
+   */
   readonly resolvePreparationInputs: (opts: {
     readonly projectRoot: string;
     readonly signal?: AbortSignal;
@@ -1727,10 +1817,18 @@ async function acquireBinding(
         })
       : undefined;
     freezeImportValue(baseline);
-    const assertFresh = async (current: {
-      readonly projectRoot: string;
-      readonly signal?: AbortSignal;
-    }) => {
+    // A routed binding's engine facts are read once here and again by every
+    // `assertFresh`. The rechecks with nothing but read-only work since the
+    // read before them keep the source, layout and projection checks only
+    // (HACK-2986).
+    const routedBaseline = baseline.binding_version === 14;
+    const assertFresh = async (
+      current: {
+        readonly projectRoot: string;
+        readonly signal?: AbortSignal;
+      },
+      depth: "engine" | "sources" = "engine"
+    ) => {
       let currentSignal = signal;
       try {
         const selectedCurrent = selection(current);
@@ -1747,6 +1845,10 @@ async function acquireBinding(
         }
         await source.assertFresh({ signal: currentSignal });
         await layoutSupported(currentSignal);
+        if (depth === "sources") {
+          cancelled(signal);
+          return;
+        }
         const inspectCurrent = () => inspectBinding(currentSignal);
         const observed = sourceBind
           ? await sourceBind.withFresh(
@@ -1825,13 +1927,14 @@ async function acquireBinding(
         containers: baseline.containers.length,
         volumes: baseline.volumes.length,
       },
-      assertFresh,
+      assertFresh: (current) => assertFresh(current),
+      assertSourceFresh: (current) => assertFresh(current, "sources"),
       resolveBinding: async (current) => {
         await assertFresh(current);
         return baseline;
       },
       resolvePreparationInputs: async (current) => {
-        await assertFresh(current);
+        await assertFresh(current, routedBaseline ? "sources" : "engine");
         const result = {
           configText: source.configText,
           composeText: source.composeText,
@@ -1869,12 +1972,16 @@ async function acquireBinding(
     freezeImportValue(result.report);
     for (const key of [
       "assertFresh",
+      "assertSourceFresh",
       "resolveBinding",
       "resolvePreparationInputs",
     ]) {
       Object.defineProperty(result, key, { enumerable: false });
     }
-    await assertFresh({ projectRoot: root, signal });
+    await assertFresh(
+      { projectRoot: root, signal },
+      routedBaseline ? "sources" : "engine"
+    );
     return Object.freeze(result);
   } catch (error: unknown) {
     translate(error, signal);

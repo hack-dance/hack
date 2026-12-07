@@ -60,10 +60,21 @@ export type PendingOperation = {
   readonly operation: AdoptionOperation;
   readonly services: readonly string[];
 };
+/**
+ * The exact edited `.hack/hack.project.json` rollback archives (HACK-2905):
+ * journaled before the archive rename, so recovery accepts only this file as
+ * the preserved edit. `mode` is the full `st_mode`; `nlink` is always 1.
+ */
+export type EditedArtifact = Artifact & {
+  readonly mode: number;
+  readonly nlink: 1;
+};
 export type Publication = {
   readonly generation: Anchor;
   readonly phase: "switching" | "active" | "rolling-back" | "rolled-back";
   readonly native: Artifact | null;
+  /** Only on `rolling-back`/`rolled-back`; absent when no edit was archived. */
+  readonly edited?: EditedArtifact;
 };
 
 function identity(
@@ -83,6 +94,17 @@ function artifact(value: unknown): value is Artifact {
     keys(value, "dev,hash,ino") &&
     typeof value.hash === "string" &&
     HASH.test(value.hash)
+  );
+}
+function editedArtifact(value: unknown): value is EditedArtifact {
+  return (
+    identity(value) &&
+    keys(value, "dev,hash,ino,mode,nlink") &&
+    typeof value.hash === "string" &&
+    HASH.test(value.hash) &&
+    Number.isSafeInteger(value.mode) &&
+    Number(value.mode) > 0 &&
+    value.nlink === 1
   );
 }
 function anchor(value: unknown): value is Anchor {
@@ -293,7 +315,11 @@ function pendingOperation(value: unknown): value is PendingOperation {
 function publication(value: unknown): value is Publication {
   return (
     isRecord(value) &&
-    keys(value, "generation,native,phase") &&
+    (keys(value, "generation,native,phase") ||
+      (keys(value, "edited,generation,native,phase") &&
+        (value.phase === "rolling-back" || value.phase === "rolled-back") &&
+        value.native !== null &&
+        editedArtifact(value.edited))) &&
     anchor(value.generation) &&
     typeof value.phase === "string" &&
     ["switching", "active", "rolling-back", "rolled-back"].includes(

@@ -557,9 +557,11 @@ const defaultIO = {
     opts: Parameters<typeof observeNativeComposeIngress>[0] = {}
   ) => {
     const selected = await observeNativeComposeIngress(opts);
+    // The observation above is the access check's opening read of the binding.
     await assertNativeComposeProxyAccess({
       binding: selected,
       signal: opts.signal,
+      opening: "caller",
     });
     return selected;
   },
@@ -587,7 +589,13 @@ function claimScope(owner: Owner, ingress: NativeComposeIngressBinding) {
 export type NativeComposeRoutingOwner = {
   readonly document: Document;
   assertBeforeEffects(): Promise<void>;
-  markEffectsPossible(): Promise<void>;
+  /**
+   * Check the ingress and the inventory, then record that effects may follow.
+   * `guarded: true` says the caller's last step was `assertBeforeEffects` and
+   * that only reads ran since: that check is then the one before this record,
+   * and it is not made a second time.
+   */
+  markEffectsPossible(opts?: { readonly guarded?: boolean }): Promise<void>;
   verifyTransition(opts: { readonly deadline: number }): Promise<void>;
   complete(opts?: { readonly deadline: number }): Promise<void>;
   close(): Promise<void>;
@@ -816,8 +824,10 @@ export async function prepareNativeComposeRouteOwner(input: {
     return {
       document: Object.freeze({ ...opts.document, [EXTENSION]: metadata }),
       assertBeforeEffects,
-      markEffectsPossible: async () => {
-        await assertBeforeEffects();
+      markEffectsPossible: async (options) => {
+        if (options?.guarded !== true) {
+          await assertBeforeEffects();
+        }
         await claims.markEffectsPossible(liveAttempt);
         armed = true;
       },

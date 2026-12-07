@@ -186,6 +186,36 @@ impl ExecutionContext {
         values.push(("HACK_RUNTIME_BACKEND".into(), backend.into()));
         Self::from_values(&values)
     }
+    /// The same context with `key` set to `value` (an allowed key, checked
+    /// like any other).
+    ///
+    /// # Errors
+    /// The key isn't allowed or the value fails its check.
+    pub fn with_value(&self, key: &str, value: &str) -> Result<Self, String> {
+        let mut values = self.entries.clone();
+        values.retain(|(k, _)| k != key);
+        values.push((key.to_owned(), value.to_owned()));
+        Self::from_values(&values)
+    }
+    /// The context `hack config adopt` runs in from the app: the Compose
+    /// backend the converter needs, and only controlled `PATH` directories,
+    /// so a directory another account can write never chooses the `docker`
+    /// it runs (the preview's checked reads already drop them).
+    pub fn for_conversion(&self) -> Result<Self, String> {
+        self.with_controlled_path()?.with_backend("compose")
+    }
+    /// `hack init` for the terminal drawer, bound like the other commands the
+    /// drawer runs later: only controlled `PATH` directories, so a directory
+    /// another account can write never chooses a tool `init` runs.
+    ///
+    /// # Errors
+    /// `program` isn't absolute, or the context fails its checks.
+    pub fn init_command(&self, program: &str) -> Result<CommandSpec, String> {
+        self.with_controlled_path()?.bind(&CommandSpec {
+            program: program.into(),
+            args: vec!["init".into()],
+        })
+    }
     /// The same context with `PATH` reduced to directories no other user can
     /// change; with none left, the context's system default PATH applies.
     pub fn with_controlled_path(&self) -> Result<Self, String> {
@@ -199,6 +229,24 @@ impl ExecutionContext {
             values.push(("PATH".into(), kept));
         }
         Self::from_values(&values)
+    }
+    /// The global config file the CLI reads and writes
+    /// (`resolveGlobalConfigPath`): `HACK_GLOBAL_CONFIG_PATH` as given, else
+    /// `hack.config.json` in the Hack home (`HACK_HOME`, else `~/.hack`).
+    /// Both overrides were checked absolute when the context was built.
+    pub fn global_config_path(&self) -> PathBuf {
+        if let Some(path) = self.value("HACK_GLOBAL_CONFIG_PATH") {
+            return PathBuf::from(path);
+        }
+        self.hack_home().join("hack.config.json")
+    }
+    /// The Hack home the CLI uses with this context: `HACK_HOME`, else
+    /// `~/.hack`.
+    pub fn hack_home(&self) -> PathBuf {
+        self.value("HACK_HOME").map_or_else(
+            || Path::new(self.value("HOME").unwrap_or("/")).join(".hack"),
+            PathBuf::from,
+        )
     }
     pub fn value(&self, key: &str) -> Option<&str> {
         self.entries
@@ -249,6 +297,34 @@ impl ExecutionContext {
             runner = runner.with_env(k, v);
         }
         Ok(runner)
+    }
+}
+/// The global config file of the CLI that reported `socket` (its
+/// `hack daemon status --json` `socket_path`, `<home>/daemon/hackd.sock`).
+/// When that home is the one `context` gives, the context's rule applies
+/// (including `HACK_GLOBAL_CONFIG_PATH`). When the CLI's launcher chose
+/// another home, it also dropped that override (`scripts/installer/
+/// channel.ts`), so the file is the one in that home. A socket that isn't
+/// `<home>/daemon/hackd.sock` names no home: `None`.
+pub fn global_config_path_for(
+    context: &ExecutionContext,
+    socket: Option<&Path>,
+) -> Option<PathBuf> {
+    let Some(socket) = socket else {
+        return Some(context.global_config_path());
+    };
+    let daemon = socket.parent()?;
+    if !socket.is_absolute()
+        || socket.file_name()? != "hackd.sock"
+        || daemon.file_name()? != "daemon"
+    {
+        return None;
+    }
+    let home = normalized(daemon.parent()?);
+    if home == context.hack_home() {
+        Some(context.global_config_path())
+    } else {
+        Some(home.join("hack.config.json"))
     }
 }
 fn normalized(path: &Path) -> PathBuf {

@@ -1032,6 +1032,56 @@ fn open_verified(
     Ok(archive)
 }
 
+/// Reopen a private, caller-owned archive file and verify its type, ownership, mode,
+/// single link count, optional `(dev, ino)` identity, exact byte length, and on-disk
+/// SHA-256 without repeating compressed layer decompression.
+pub(super) fn verify_owned_file_digest(
+    path: &Path,
+    expected_sha: &str,
+    expected_len: u64,
+    expected_id: Option<(u64, u64)>,
+    policy: &ImagePolicy,
+) -> Result<File, CandidateError> {
+    if !hex(expected_sha) || expected_len == 0 || expected_len > policy.archive_limit {
+        return Err(error("Invalid image identity or archive size."));
+    }
+    let mut archive = open_archive(path, policy)?;
+    let meta = archive
+        .file
+        .metadata()
+        .map_err(|_| error("Cannot inspect the image archive."))?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != euid
+        || meta.mode() & 0o077 != 0
+        || meta.len() != expected_len
+        || expected_id.is_some_and(|id| (meta.dev(), meta.ino()) != id)
+    {
+        return Err(error(
+            "The assembled image archive changed before publication.",
+        ));
+    }
+    check_digest(&mut archive, expected_sha, policy)?;
+    let after = archive
+        .file
+        .metadata()
+        .map_err(|_| error("Cannot inspect the image archive."))?;
+    if !after.is_file()
+        || after.nlink() != 1
+        || after.uid() != euid
+        || after.mode() & 0o077 != 0
+        || after.len() != expected_len
+        || (after.dev(), after.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(error(
+            "The assembled image archive changed during verification.",
+        ));
+    }
+    Ok(archive.file)
+}
+
 fn load_waiting(
     candidate: &Candidate,
     path: &Path,

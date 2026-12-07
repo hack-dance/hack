@@ -56,7 +56,12 @@ const WAKE_MAX_SERVICES = 32;
 
 /**
  * Whether opt-in project sleep is enabled via environment (`HACK_NATIVE_SLEEP=1`).
- * Ordinary `hack down` keeps its default stop/remove behavior unless explicitly opted in.
+ *
+ * Ordinary `hack down` keeps its default stop/remove behavior unless explicitly
+ * opted in. When opt-in sleep runs on `hack down`, containers are frozen via
+ * cgroups and `down` returns before lifecycle `down` hooks and frontend
+ * finalization, intentionally retaining the foreground owner, routes/ports, and
+ * pool capacity so a subsequent `hack up` can wake in place.
  */
 export function isNativeSleepOptInEnabled(
   env: Readonly<Record<string, string | undefined>> = process.env
@@ -259,4 +264,171 @@ export async function wakeNativeProjectRun(opts: {
     signal: opts.signal,
   });
   return parseWakeResult(reply, opts.run);
+}
+
+export type WokenServicesState =
+  | {
+      readonly kind: "running";
+      readonly started: string[];
+      readonly completed: string[];
+      readonly warming: string[];
+      readonly readiness: "warming" | "ready";
+    }
+  | {
+      readonly kind: "partial";
+      readonly down: string[];
+      readonly resumable: boolean;
+    };
+
+export type WokenReadinessWaitResult =
+  | Extract<WokenServicesState, { readonly kind: "running" }>
+  | Extract<WokenServicesState, { readonly kind: "partial" }>
+  | { readonly kind: "unconfirmed"; readonly reason: string }
+  | { readonly kind: "timeout"; readonly warming: readonly string[] };
+
+function byCodePoint(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  return a < b ? -1 : 1;
+}
+
+function wokeItemReady(item: NativeProjectWakeService): boolean {
+  if (item.state !== "running" || item.readiness === "completed") {
+    return false;
+  }
+  return item.readiness === "healthy"
+    ? item.health === "healthy"
+    : item.health === null ||
+        item.health === "none" ||
+        item.health === "healthy";
+}
+
+/**
+ * Classify per-service observations immediately after `graph wake`.
+ *
+ * Non-completed services that are `state === "running"` with a stale
+ * healthcheck (`unhealthy` or `starting`) are reported as `warming`; any
+ * non-completed service that exited, died, or stayed paused is reported as
+ * `partial`/`down` so callers never falsely declare the run ready.
+ */
+export function classifyWokenServices(
+  services: readonly NativeProjectWakeService[],
+  opts?: { readonly phase?: string | null }
+): WokenServicesState {
+  const by = { started: [], completed: [], warming: [], down: [] } as Record<
+    "started" | "completed" | "warming" | "down",
+    string[]
+  >;
+  let resumable = (opts?.phase ?? "ready-observed") === "ready-observed";
+  for (const item of services) {
+    let status: "started" | "completed" | "warming" | "down";
+    if (wokeItemReady(item)) {
+      status = "started";
+    } else if (item.state === "running" && item.readiness !== "completed") {
+      status = "warming";
+    } else if (
+      item.readiness === "completed" &&
+      item.state === "exited" &&
+      item.exitCode === 0
+    ) {
+      status = "completed";
+    } else {
+      status = "down";
+    }
+    by[status].push(item.service);
+    if (status === "down" && item.state !== "exited") {
+      resumable = false;
+    }
+  }
+  return by.down.length > 0
+    ? { kind: "partial", down: by.down.sort(byCodePoint), resumable }
+    : {
+        kind: "running",
+        started: by.started.sort(byCodePoint),
+        completed: by.completed.sort(byCodePoint),
+        warming: by.warming.sort(byCodePoint),
+        readiness: by.warming.length > 0 ? "warming" : "ready",
+      };
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * When `up --wait` wakes a sleeping project whose healthchecks are still
+ * refreshing (`readiness === "warming"`), poll read-only `ps` until every
+ * running service refreshes to `ready`, or fail closed if any service exits,
+ * owner confirmation is lost, or the deadline expires.
+ */
+export async function waitForWokenReadiness(opts: {
+  readonly initial: Extract<WokenServicesState, { readonly kind: "running" }>;
+  readonly observe: () => Promise<{
+    readonly status: string;
+    readonly phase: string | null;
+    readonly items: readonly NativeProjectWakeService[];
+  }>;
+  readonly timeoutMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly signal?: AbortSignal;
+}): Promise<WokenReadinessWaitResult> {
+  if (opts.initial.readiness === "ready") {
+    return opts.initial;
+  }
+  const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
+  const pollMs = opts.pollIntervalMs ?? 250;
+  let latest = opts.initial;
+  while (Date.now() < deadline) {
+    if (opts.signal?.aborted) {
+      return { kind: "unconfirmed", reason: "canceled" };
+    }
+    await sleepAbortable(
+      Math.min(pollMs, Math.max(0, deadline - Date.now())),
+      opts.signal
+    );
+    if (opts.signal?.aborted) {
+      return { kind: "unconfirmed", reason: "canceled" };
+    }
+    const polled = await opts.observe();
+    if (polled.status === "runtime_busy") {
+      continue;
+    }
+    if (polled.status !== "observed") {
+      return { kind: "unconfirmed", reason: polled.status };
+    }
+    if (
+      !(
+        polled.phase === "ready-observed" || polled.phase === "started-observed"
+      ) ||
+      polled.items.length === 0
+    ) {
+      return { kind: "unconfirmed", reason: polled.phase ?? "unobserved" };
+    }
+    const classified = classifyWokenServices(polled.items, {
+      phase: polled.phase,
+    });
+    if (classified.kind === "partial") {
+      return classified;
+    }
+    latest = classified;
+    if (classified.readiness === "ready") {
+      return classified;
+    }
+  }
+  return { kind: "timeout", warming: latest.warming };
 }

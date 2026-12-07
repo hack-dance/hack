@@ -1053,6 +1053,26 @@ export async function invokeNativeRuntime(opts: {
       signal: opts.signal,
     });
     if (serviceResult.handled) {
+      if (serviceResult.uncertain) {
+        const runId =
+          typeof serviceRequest.args.run_id === "string"
+            ? serviceRequest.args.run_id
+            : undefined;
+        const observedPhase =
+          runId !== undefined && isGraphMutationServiceOp(serviceRequest.op)
+            ? await inspectUncertainGraphRunPhase({
+                runtime: opts.runtime,
+                cwd: opts.cwd,
+                runId,
+                signal: opts.signal,
+              })
+            : undefined;
+        throw serviceReplyUncertainError({
+          op: serviceRequest.op,
+          runId,
+          observedPhase,
+        });
+      }
       return serviceResult.value;
     }
   }
@@ -1972,7 +1992,12 @@ interface NativeServiceRpcRequest {
 }
 
 type NativeServiceAttempt =
-  | { readonly handled: true; readonly value: unknown }
+  | {
+      readonly handled: true;
+      readonly uncertain?: false;
+      readonly value: unknown;
+    }
+  | { readonly handled: true; readonly uncertain: true }
   | { readonly handled: false };
 
 interface VerifiedServiceSocket {
@@ -3505,11 +3530,62 @@ function parseServiceHello(reply: unknown): ParsedServiceHello | undefined {
   };
 }
 
-function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
-  return op === "runtime.up_warm" || op === "image.ensure_warm";
+function isGraphMutationServiceOp(op: NativeServiceOp): boolean {
+  return op === "graph.sleep" || op === "graph.wake" || op === "graph.cleanup";
 }
 
-function serviceReplyUncertainError(): NativeRuntimeRequestError {
+function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
+  return (
+    op === "runtime.up_warm" ||
+    op === "image.ensure_warm" ||
+    isGraphMutationServiceOp(op)
+  );
+}
+
+async function inspectUncertainGraphRunPhase(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly cwd: string;
+  readonly runId: string;
+  readonly signal?: AbortSignal;
+}): Promise<string | undefined> {
+  try {
+    const status = await invokeNativeRuntime({
+      runtime: opts.runtime,
+      cwd: opts.cwd,
+      args: ["graph", "status", "--run-id", opts.runId, "--json"],
+      timeoutMs: 5000,
+      signal: opts.signal,
+    });
+    if (
+      isRecord(status) &&
+      isRecord(status.receipt) &&
+      typeof status.receipt.phase === "string"
+    ) {
+      return status.receipt.phase;
+    }
+    if (isRecord(status) && typeof status.phase === "string") {
+      return status.phase;
+    }
+  } catch {
+    // Best-effort read-only observation; still fail closed as uncertain.
+  }
+  return undefined;
+}
+
+function serviceReplyUncertainError(opts?: {
+  readonly op?: NativeServiceOp;
+  readonly runId?: string;
+  readonly observedPhase?: string;
+}): NativeRuntimeRequestError {
+  if (opts?.op && opts.runId) {
+    const phaseNote = opts.observedPhase
+      ? ` (observed phase: ${opts.observedPhase})`
+      : "";
+    return new NativeRuntimeRequestError({
+      message: `Native runtime service connection closed before confirming ${opts.op} for run ${opts.runId}${phaseNote}; its outcome is uncertain. No request was replayed.`,
+      nativeCode: "service_reply_uncertain",
+    });
+  }
   return new NativeRuntimeRequestError({
     message:
       "Native runtime service connection closed before a reply was confirmed; its outcome may be uncertain. No request was replayed.",
@@ -3881,6 +3957,14 @@ async function sendSessionRequest(opts: {
   if (!requestFrame) {
     return { kind: "protocol_fallback", keepSession: false };
   }
+  if (
+    session.closed ||
+    session.socket.destroyed ||
+    !session.socket.writable ||
+    session.reader.isDead()
+  ) {
+    return { kind: "transport_fallback", keepSession: false };
+  }
   const uncertainOnDisconnect = isUncertainOnPostWriteDisconnect(request.op);
   try {
     session.socket.write(requestFrame);
@@ -3976,12 +4060,12 @@ async function tryInvokeNativeService(opts: {
       throw result.error;
     }
     if (result.kind === "uncertain_disconnect") {
-      throw serviceReplyUncertainError();
+      return { handled: true, uncertain: true };
     }
     if (result.kind === "protocol_fallback") {
       return { handled: false };
     }
-    // Reused idle socket closed/errored (e.g., server retired or idle-exited):
+    // Reused idle socket closed/errored before dispatch (or on a read-only op):
     // re-verify the socket once before attempting a fresh connection.
     verified = resolveVerifiedServiceSocket(opts.home);
     if (!verified) {
@@ -4024,7 +4108,7 @@ async function tryInvokeNativeService(opts: {
     throw result.error;
   }
   if (result.kind === "uncertain_disconnect") {
-    throw serviceReplyUncertainError();
+    return { handled: true, uncertain: true };
   }
   return { handled: false };
 }

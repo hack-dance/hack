@@ -875,6 +875,10 @@ impl<'a> Engine<'a> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn connect_cleanup_wait(candidate: &'a Candidate) -> Result<Self, CandidateError> {
+        #[cfg(test)]
+        if fixture::active(candidate) {
+            return Self::connect_mode(candidate, true);
+        }
         Self::from_guest(OwnedGuest::connect_cleanup_wait(candidate)?, true)
     }
 
@@ -949,7 +953,7 @@ impl<'a> Engine<'a> {
         Ok(engine)
     }
 
-    pub(super) fn is_fixture_active(&self) -> bool {
+    pub(in crate::provider) fn is_fixture_active(&self) -> bool {
         #[cfg(test)]
         {
             fixture::active(self.guest.candidate())

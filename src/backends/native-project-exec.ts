@@ -17,7 +17,10 @@ import {
   nativeInteractiveRequested,
 } from "./native-interactive-exec.ts";
 import { refreshNativeProjectDependencies } from "./native-project-dependency-refresh.ts";
-import { nativeProjectPs } from "./native-project-observe.ts";
+import {
+  type NativeProjectPsResult,
+  nativeProjectPs,
+} from "./native-project-observe.ts";
 import {
   loadNativeProjectRun,
   type NativeProjectRun,
@@ -188,8 +191,16 @@ async function nativeProjectExecAttempt(opts: {
   }
   // `up` may have returned at started: wait for ready first, as scripts
   // written for `up -d && hack exec` expect (bounded by the start budget).
+  let readyPs: NativeProjectPsResult | undefined;
   await waitForNativeProjectReady({
-    ps: () => nativeProjectPs({ ...opts, includeReadiness: true }),
+    ps: async () => {
+      const snapshot = await nativeProjectPs({
+        ...opts,
+        includeReadiness: true,
+      });
+      readyPs = snapshot;
+      return snapshot;
+    },
     budgetMs:
       resolveNativeStartTimeoutSeconds({
         env: process.env,
@@ -207,32 +218,12 @@ async function nativeProjectExecAttempt(opts: {
     isSleepingReceiptPhase(readyPs.phase) &&
     readyPs.run
   ) {
-    const woken = await wakeNativeProjectRun({
+    await wakeNativeProjectRun({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
       run: readyPs.run,
       invoke: opts.invoke,
     });
-    readyPs =
-      woken.services && woken.services.length > 0
-        ? {
-            backend: "native",
-            status: "observed",
-            run: woken.run,
-            phase: woken.phase,
-            items: woken.services.map((svc) => ({
-              service: svc.service,
-              container: svc.container,
-              phase: "started",
-              state: svc.state,
-              health: svc.health,
-              exitCode: svc.exitCode,
-              ...(svc.readiness !== undefined
-                ? { readiness: svc.readiness }
-                : {}),
-            })),
-          }
-        : undefined;
   }
   // Both requests that may wait for the lock (the refresh, then the exec) share
   // one progress line (HACK-2729).

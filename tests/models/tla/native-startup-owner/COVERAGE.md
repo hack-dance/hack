@@ -105,13 +105,13 @@ PR B plan.
 | `Notify`, `Accept`, `OwnerAccept`, `Return` | `onStarted` step 9: the detached release in `src/lib/native-detached-up.ts` (a `started` message to the launcher, then acceptance), and step 10, the closing line. Foreground `up` returns its prompt at the same point |
 | `LauncherLoss` | the launcher's channel closing before acceptance (`native-detached-up.ts`) |
 | `BeginPublish`, `CommitPublish`, `WithdrawPublish` | per-service publication under the lease (#1090): the service's port and HTTPS route are staged, then committed with the owner's record in one step, or withdrawn |
-| `Ready` | `onReady`: only `verifyHttpsRoutes` and the foreground per-service ready lines. Under `--wait`, bookkeeping and the release run here instead |
+| `Ready` | `onReady`: only `verifyHttpsRoutes` and the foreground per-service ready lines. Under `--wait`, bookkeeping and the release run here instead. After `Ready`, an opt-in Compose sleep (`HACK_NATIVE_SLEEP=1` or `sleep: true`) transitions the run through `sleep-intent`/`sleeping`/`wake-intent` while keeping the live foreground owner; waking via `up`, `up --wait`, or `exec` binds to the live owner, generation, and boot and (under `--wait`) qualifies refreshed readiness before returning |
 | `Fail` | a failure after started (PR C) or before it; `recordFailedStartupOwner` |
 | `OwnerCleanup`, `Inspect`, `Confirm`, `ExitConfirmed`, `ExitUnconfirmed` | the failed-startup path in `native-project-start.ts` (HACK-1917) |
-| `DownRequest` | `nativeProjectDown` in `src/backends/native-project-down.ts` finds the run through its mapping, and `requestOwnedStop` sends the stop through the owner. The stop is queued on the owner's socket, including during a publication; the frontend's started chain may still be running |
+| `DownRequest` | `nativeProjectDown` in `src/backends/native-project-down.ts` finds the run through its mapping, and `requestOwnedStop` sends the stop through the owner. The stop is queued on the owner's socket, including during a publication; the frontend's started chain may still be running. When `HACK_NATIVE_SLEEP=1` (or `sleep: true`) is explicitly enabled for a ready Compose run, `nativeProjectDown` instead invokes `graph sleep` and returns early before down hooks and finalization while retaining the owner, routes, and capacity |
 | `AcceptStop` | the Rust owner's cancellation checks in its start loop (`packages/runtime-core/src/project/execution.rs`) and foreground owner (`packages/runtime-core/src/provider/graph/foreground.rs`): between engine operations, between final verification's listener-exit polls and per-service inspections, between deferred-publication settlement rounds, and between whole service publications. Taking the stop there ends the wait for ready (`DownCancelsWait`), and never inside a publication (the `AcceptStop` guard). This table names the files only |
 | `FrontendCancel` | the TypeScript frontend's `controller.abort()` on the controller from `nativeForegroundStopSignals` (`src/backends/native-project-foreground-stop.ts`) used by `src/backends/native-project-start.ts`: down reaching it (the stop sent by `requestOwnedStop` in `native-project-down.ts`) or a SIGINT/SIGTERM/SIGHUP. Its `requireActiveStartup` checks then end the started chain, and `stop.owe(() => controller.signal.aborted)` refuses new debt |
-| `DownStop` | the owner's stop, after both the owner's acceptance and the frontend's cancel; it withdraws every recorded publication, and `down.before` runs from the committed `stop.owe` debt. Because the fence is the frontend's controller, `Bookkeep` is not enabled after `FrontendCancel`, which `DownStop` requires |
+| `DownStop` | the owner's stop, after both the owner's acceptance and the frontend's cancel; for any Compose run in a sleep phase (`sleep-intent`, `sleeping`, `wake-intent`) or with unsettled `sleep_pending` entries, `HostRelayRuntime::cleanup` thaws containers under the held provider lease before stopping host-dependency relays or writing `cleanup-intent`; it then withdraws every recorded publication, and `down.before` runs from the committed `stop.owe` debt. Because the fence is the frontend's controller, `Bookkeep` is not enabled after `FrontendCancel`, which `DownStop` requires |
 
 **Stop delay.** The model separates the queued request from the owner's
 acceptance, and both from the frontend's cancel, but does not measure the gaps.
@@ -133,15 +133,18 @@ and `foreground/tests.rs` supplies its own cleanup reply. Only the VM scenario
 exercises a stop against a real publication.
 
 Regressions: `tests/native-project-start.test.ts` (journal delay, failure and
-cancellation before the release; failed-owner recording) and
+cancellation before the release; failed-owner recording),
 `tests/native-detached-up.test.ts` (post-launcher control, pre-acceptance loss,
-timeout, child failure). PR B adds the started-point regressions next to them.
+timeout, child failure), `tests/native-project-sleep.test.ts` (opt-in sleep/wake,
+post-wake `--wait` qualification, owner-status checks), and `provider::graph::sleep::tests` /
+`provider::graph::startup::runtime::sleep_cleanup_tests`. PR B adds the started-point regressions next to them.
 
 ## Not covered
 
 - Crashes inside `onStarted` between its steps, and crashes between finalization registration and mapping publication.
 - A `down` before the mapping exists. That goes through `awaitPendingStartup` (HACK-2351), outside this model; `DownRequest` requires a published mapping.
 - More than one `down`, a restart as its own action, concurrent starts, and the later dead-owner recovery.
+- Opt-in Compose sleep/wake phases (`sleep-intent`, `sleeping`, `wake-intent`), unsettled `sleep_pending` pause fencing, early return of `HACK_NATIVE_SLEEP=1` down before hooks/finalization, and thaw-before-stop in `HostRelayRuntime::cleanup`. Those transitions are outside the 1720-state model and covered by Rust (`sleep::tests`, `sleep_cleanup_tests`, `pause::tests`, `private_child::tests`) and Bun (`native-project-sleep.test.ts`, `native-runtime-client.test.ts`) regressions.
 - Liveness of the owner's wait: no fairness is assumed.
 - More than one service, per-service warming and route states, and the lease's own phases (#1090's `per-service-publication` model). Only one publication is modeled, and it is not republished after a withdraw.
 - The time between a queued stop and the owner's acceptance (bounded only in code; see the stop delay above).

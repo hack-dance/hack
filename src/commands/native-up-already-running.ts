@@ -20,6 +20,7 @@ import {
 } from "../backends/native-project-run.ts";
 import {
   isSleepingReceiptPhase,
+  waitForWokenReadiness,
   wakeNativeProjectRun,
 } from "../backends/native-project-sleep.ts";
 import type { NativeRuntimeSelection } from "../backends/native-runtime-client.ts";
@@ -462,6 +463,12 @@ export async function explainUnconfirmedNativeDetachedStart(opts: {
 export async function answerNativeAlreadyRunning(opts: {
   readonly native: NativeRuntimeSelection;
   readonly json: boolean;
+  /** When true (`up --wait`), wait for refreshed post-wake readiness before returning. */
+  readonly wait?: boolean;
+  /** Test seam for `--wait` post-wake readiness polling timeout. */
+  readonly waitTimeoutMs?: number;
+  /** Test seam for `--wait` post-wake readiness polling interval. */
+  readonly waitPollIntervalMs?: number;
   readonly selection: NativeUpSelection;
   readonly resolveProject: () => Promise<ProjectContext>;
   readonly resolveBranch: (project: ProjectContext) => Promise<string | null>;
@@ -621,7 +628,7 @@ export async function answerNativeAlreadyRunning(opts: {
             scope: observed.scope,
             includeReadiness: true,
           });
-    const postState = classifyPostWake(afterWake);
+    let postState = classifyPostWake(afterWake);
     if (postState.kind === "partial") {
       if (postState.resumable) {
         return null;
@@ -630,6 +637,38 @@ export async function answerNativeAlreadyRunning(opts: {
     }
     if (postState.kind !== "running") {
       return null;
+    }
+    if (opts.wait === true && postState.readiness === "warming") {
+      const waited = await waitForWokenReadiness({
+        initial: postState,
+        observe: () =>
+          observePs({
+            runtime: opts.native,
+            scope: observed.scope,
+            includeReadiness: true,
+          }),
+        timeoutMs: opts.waitTimeoutMs,
+        pollIntervalMs: opts.waitPollIntervalMs,
+      });
+      if (waited.kind === "partial") {
+        if (waited.resumable) {
+          return null;
+        }
+        throw nativePartiallyRunningRefusal(waited.down, selection);
+      }
+      if (waited.kind === "timeout") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but these services did not become ready before the --wait deadline: ${waited.warming.join(", ")}.`,
+        });
+      }
+      if (waited.kind === "unconfirmed") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but readiness could not be confirmed (${waited.reason}).`,
+        });
+      }
+      postState = waited;
     }
     await opts.notifyRunning?.(observed.saved, observed.project);
     reportNativeWoken({

@@ -786,6 +786,7 @@ mod tests {
         let receipt = Receipt {
             started_from: None,
             extending: BTreeSet::new(),
+            sleep_pending: BTreeSet::new(),
             normalized_input: None,
             input_plan_id: None,
             version: 1,
@@ -884,6 +885,7 @@ mod tests {
         let mut receipt = Receipt {
             started_from: None,
             extending: BTreeSet::new(),
+            sleep_pending: BTreeSet::new(),
             normalized_input: None,
             input_plan_id: None,
             version: 1,

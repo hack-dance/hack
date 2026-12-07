@@ -1131,6 +1131,12 @@ async function nativeProjectDownOnce(opts: {
       return await leased();
     }
   };
+  // Opt-in sleep (`HACK_NATIVE_SLEEP=1` or `opts.sleep === true`) freezes live
+  // containers via cgroups and returns BEFORE `down` lifecycle hooks and
+  // frontend finalization, intentionally retaining the foreground owner,
+  // host routes/publishers, and VM slot capacity for fast in-place wake.
+  // Ordinary `hack down` (flag off) or `hack down --recover` skips this path,
+  // thaws any paused containers first, and runs full teardown and hooks.
   const sleepOptIn =
     opts.sleep === true ||
     (opts.sleep !== false && isNativeSleepOptInEnabled());

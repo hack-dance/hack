@@ -20,40 +20,74 @@ fn validate_container_id(id: &str) -> Result<(), CandidateError> {
     Ok(())
 }
 
+/// Settlement classification for `POST /v1.53/containers/{id}/pause`.
+///
+/// Only a confirmed HTTP response (`SettledOk` or `SettledRejected` — an HTTP
+/// 4xx/5xx status returned by `dockerd`) proves that the pause handler
+/// completed and is no longer queued in flight. Transport/timeout/EOF errors
+/// are `Uncertain`: the engine may have accepted the POST and still apply
+/// `Paused = true` after this call returns.
+pub(in crate::provider) enum PauseOutcome {
+    SettledOk,
+    SettledRejected(CandidateError),
+    Uncertain(CandidateError),
+}
+
+fn classify_pause_result(result: Result<Value, CandidateError>) -> PauseOutcome {
+    match result {
+        Ok(_) => PauseOutcome::SettledOk,
+        Err(error) if matches!(error.code, "engine_rejected" | "engine_not_found") => {
+            PauseOutcome::SettledRejected(error)
+        }
+        Err(error) => PauseOutcome::Uncertain(error),
+    }
+}
+
 impl Engine<'_> {
-    /// Whether the thread-local provider test fixture is active for this engine.
-    /// Parallel graph helpers run chunks on the calling thread when active so the
-    /// thread-local fixture intercepts every request deterministically.
-    pub(in crate::provider) fn is_fixture_active(&self) -> bool {
-        #[cfg(all(test, target_os = "macos"))]
-        {
-            fixture::active(self.guest.candidate())
+    /// Freeze an owned container via `POST /v1.53/containers/{id}/pause` and
+    /// return whether the engine reply settled or remained uncertain.
+    ///
+    /// Requires an allocation-capable connection (refused on `cleanup_only`
+    /// connections) and verifies guest ownership before and after dispatch.
+    pub(in crate::provider) fn pause_container_settled(&self, id: &str) -> PauseOutcome {
+        if let Err(error) = validate_container_id(id) {
+            return PauseOutcome::SettledRejected(error);
         }
-        #[cfg(not(all(test, target_os = "macos")))]
-        {
-            false
+        if let Err(error) = ConnectionMode::from_cleanup(self.cleanup_only).admit(&Method::POST) {
+            return PauseOutcome::SettledRejected(error);
         }
+        if let Err(error) = self.guest.verify() {
+            return PauseOutcome::SettledRejected(error);
+        }
+        if let Err(error) = self.guest.before_effect() {
+            return PauseOutcome::SettledRejected(error);
+        }
+        let path = format!("/v1.53/containers/{id}/pause");
+        #[cfg(test)]
+        if fixture::active(self.guest.candidate()) {
+            let result = fixture::request(self.guest.candidate(), Method::POST, &path, None);
+            if let Err(error) = self.guest.verify() {
+                return PauseOutcome::Uncertain(error);
+            }
+            return classify_pause_result(result);
+        }
+        let result = self.transport.request(Method::POST, &path, None);
+        if let Err(error) = self.guest.verify() {
+            return PauseOutcome::Uncertain(error);
+        }
+        classify_pause_result(result)
     }
 
     /// Freeze an owned container via `POST /v1.53/containers/{id}/pause`.
     ///
     /// Requires an allocation-capable connection (refused on `cleanup_only`
     /// connections) and verifies guest ownership before and after dispatch.
+    #[cfg(all(test, target_os = "macos"))]
     pub(in crate::provider) fn pause_container(&self, id: &str) -> Result<(), CandidateError> {
-        validate_container_id(id)?;
-        ConnectionMode::from_cleanup(self.cleanup_only).admit(&Method::POST)?;
-        self.guest.verify()?;
-        self.guest.before_effect()?;
-        let path = format!("/v1.53/containers/{id}/pause");
-        #[cfg(all(test, target_os = "macos"))]
-        if fixture::active(self.guest.candidate()) {
-            let result = fixture::request(Method::POST, &path, None);
-            self.guest.verify()?;
-            return result.map(|_| ());
+        match self.pause_container_settled(id) {
+            PauseOutcome::SettledOk => Ok(()),
+            PauseOutcome::SettledRejected(error) | PauseOutcome::Uncertain(error) => Err(error),
         }
-        let result = self.transport.request(Method::POST, &path, None);
-        self.guest.verify()?;
-        result.map(|_| ())
     }
 
     /// Thaw a paused owned container via `POST /v1.53/containers/{id}/unpause`.
@@ -70,9 +104,9 @@ impl Engine<'_> {
             self.guest.before_effect()?;
         }
         let path = format!("/v1.53/containers/{id}/unpause");
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if fixture::active(self.guest.candidate()) {
-            let result = fixture::request(Method::POST, &path, None);
+            let result = fixture::request(self.guest.candidate(), Method::POST, &path, None);
             self.guest.verify()?;
             return result.map(|_| ());
         }
@@ -91,7 +125,7 @@ mod tests {
     };
 
     fn socket_path(label: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
+        std::path::PathBuf::from("/tmp").join(format!(
             "hp-{label}-{}-{}.sock",
             std::process::id(),
             crate::node::now()
@@ -140,7 +174,10 @@ mod tests {
             &"A".repeat(64),
             &format!("{}g", "a".repeat(63)),
         ] {
-            assert_eq!(validate_container_id(bad).unwrap_err().code, "engine_protocol");
+            assert_eq!(
+                validate_container_id(bad).unwrap_err().code,
+                "engine_protocol"
+            );
         }
         assert!(validate_container_id(&"a".repeat(64)).is_ok());
         assert!(validate_container_id(&"0123456789abcdef".repeat(4)).is_ok());
@@ -161,7 +198,11 @@ mod tests {
                 if lines.len() < 2 {
                     reply(&mut stream, "204 No Content", "");
                 } else {
-                    reply(&mut stream, "500 Internal Server Error", "cgroup freezer error");
+                    reply(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "cgroup freezer error",
+                    );
                 }
                 lines.push(line);
             }
@@ -198,6 +239,62 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn pause_outcome_classifies_held_timeout_eof_and_http_status_accurately() {
+        let id = "c".repeat(64);
+        let pause_path = format!("/v1.53/containers/{id}/pause");
+        let path = socket_path("pause-settle");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            // 1. Accepted POST held on barrier until after the client times out.
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = read_request_line(&mut s1);
+            accepted_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(s1);
+
+            // 2. Accepted POST whose connection drops immediately (EOF).
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = read_request_line(&mut s2);
+            drop(s2);
+
+            // 3. Settled HTTP 409 Conflict.
+            let (mut s3, _) = listener.accept().unwrap();
+            let _ = read_request_line(&mut s3);
+            reply(&mut s3, "409 Conflict", "container is already paused");
+
+            // 4. Settled HTTP 204 No Content.
+            let (mut s4, _) = listener.accept().unwrap();
+            let _ = read_request_line(&mut s4);
+            reply(&mut s4, "204 No Content", "");
+        });
+
+        let short_transport = Transport::new(&path, Duration::from_millis(80)).unwrap();
+        let held_outcome =
+            classify_pause_result(short_transport.request(Method::POST, &pause_path, None));
+        accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server must have accepted the POST /pause before client timeout");
+        assert!(matches!(held_outcome, PauseOutcome::Uncertain(_)));
+        release_tx.send(()).unwrap();
+
+        let transport = Transport::new(&path, Duration::from_secs(5)).unwrap();
+        let eof_outcome = classify_pause_result(transport.request(Method::POST, &pause_path, None));
+        assert!(matches!(eof_outcome, PauseOutcome::Uncertain(_)));
+
+        let rejected_outcome =
+            classify_pause_result(transport.request(Method::POST, &pause_path, None));
+        assert!(matches!(rejected_outcome, PauseOutcome::SettledRejected(_)));
+
+        let ok_outcome = classify_pause_result(transport.request(Method::POST, &pause_path, None));
+        assert!(matches!(ok_outcome, PauseOutcome::SettledOk));
+
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn cleanup_connection_refuses_pause_but_permits_unpause_through_fixture() {
@@ -210,7 +307,10 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         let home = std::fs::canonicalize(&home).unwrap();
-        struct Cleanup(std::path::PathBuf, Option<(std::path::PathBuf, std::path::PathBuf)>);
+        struct Cleanup(
+            std::path::PathBuf,
+            Option<(std::path::PathBuf, std::path::PathBuf)>,
+        );
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 if let Some((link, target)) = &self.1
@@ -239,7 +339,10 @@ mod tests {
         owner.phase = "running".into();
         owner.guest_boot_id = Some("a1234567-1234-4123-8123-a12345678901".into());
         owner.save(&candidate).unwrap();
-        drop(crate::provider::state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap());
+        drop(
+            crate::provider::state::Lock::acquire(&candidate.state_root.join("run/smolvm"))
+                .unwrap(),
+        );
 
         let id = "b".repeat(64);
         let pause_path = format!("/v1.53/containers/{id}/pause");
@@ -250,7 +353,9 @@ mod tests {
             &candidate,
             candidate.state_root.join("unused.json"),
             move |method, path, _| {
-                seen_req.borrow_mut().push((method.clone(), path.to_owned()));
+                seen_req
+                    .borrow_mut()
+                    .push((method.clone(), path.to_owned()));
                 match (method, path) {
                     (Method::GET, "/version") => Ok(serde_json::json!({
                         "Version": artifact::ENGINE_VERSION,

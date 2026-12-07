@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { nativeProjectDown } from "../src/backends/native-project-down.ts";
 import { nativeProjectExec } from "../src/backends/native-project-exec.ts";
 import { beginNativeProjectFinalization } from "../src/backends/native-project-finalization.ts";
+import { nativeProjectPs } from "../src/backends/native-project-observe.ts";
 import {
   type NativeProjectRun,
   type NativeProjectRunScope,
@@ -532,6 +533,7 @@ test("startNativeProject foreground path wakes a sleeping run when retained pref
   );
   const calls: string[][] = [];
   const progressPhases: string[] = [];
+  const generation = "f".repeat(64);
   const invoke = (async (opts: { readonly args: readonly string[] }) => {
     calls.push([...opts.args]);
     if (opts.args[1] === "retained-preflight") {
@@ -543,6 +545,17 @@ test("startNativeProject foreground path wakes a sleeping run when retained pref
     if (opts.args[1] === "inspect") {
       return makeSnapshot("sleeping", "paused");
     }
+    if (opts.args[1] === "owner-status") {
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        phase: "sleeping",
+        generation,
+        foreground_alive: true,
+        runtime_verified: true,
+      };
+    }
     if (opts.args[1] === "wake") {
       return {
         run: run.run,
@@ -550,6 +563,16 @@ test("startNativeProject foreground path wakes a sleeping run when retained pref
         containers_unpaused: 1,
         already_awake: false,
         elapsed_ms: 11,
+        services: [
+          {
+            service: "web",
+            container: containerId,
+            state: "running",
+            health: "none",
+            readiness: "started",
+            exit_code: null,
+          },
+        ],
       };
     }
     throw new Error(`unexpected args: ${opts.args.join(" ")}`);
@@ -576,6 +599,7 @@ test("startNativeProject foreground path wakes a sleeping run when retained pref
   expect(calls).toEqual([
     ["graph", "retained-preflight", "--run-id", run.run, "--json"],
     ["graph", "inspect", "--run-id", run.run, "--json"],
+    ["graph", "owner-status", "--run-id", run.run, "--json"],
     ["graph", "wake", "--run-id", run.run, "--json"],
   ]);
 });
@@ -968,7 +992,378 @@ test("nativeProjectExec automatically wakes a sleeping project before refreshing
     ["graph", "status"],
     ["graph", "wake"],
     ["graph", "refresh-dependencies"],
+    ["graph", "status"],
     ["graph", "exec"],
     ["graph", "status"],
   ]);
+});
+
+test("nativeProjectPs cross-checks foreground owner on sleeping runs so dead owner routes to recovery", async () => {
+  const { runtime, scope } = await makeScope();
+  const calls: string[][] = [];
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    calls.push([...opts.args]);
+    if (opts.args[1] === "status") {
+      return {
+        receipt: {
+          ...run,
+          plan_id: run.planId,
+          phase: "sleeping",
+          relay_startup: { control_only: true },
+          resources: {
+            "container:web": {
+              kind: "container",
+              key: "web",
+              id: containerId,
+              phase: "started",
+            },
+          },
+        },
+        journal_incomplete: false,
+        observations: {
+          "container:web": { state: "paused" },
+        },
+      };
+    }
+    if (opts.args[1] === "owner-status") {
+      throw new NativeRuntimeRequestError({
+        message: "owner gone",
+        nativeCode: "graph_owner_recovery",
+      });
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const ps = await nativeProjectPs({ runtime, scope, invoke });
+  expect(ps.status).toBe("owner_unconfirmed");
+  expect(ps.phase).toBe("sleeping");
+  expect(calls).toEqual([
+    ["graph", "status", "--run-id", run.run, "--json"],
+    ["graph", "owner-status", "--run-id", run.run, "--json"],
+  ]);
+  // Detached `up` MUST route through recovery/launch, never wake a dead-owner sleeping receipt.
+  expect(classifyNativeAlreadyRunning(ps)).toEqual({ kind: "launch" });
+});
+
+test("nativeProjectPs distinguishes paused from running services and does not mark paused ports observed", async () => {
+  const { runtime, scope } = await makeScope();
+  const dbId = "f".repeat(64);
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    if (opts.args[1] === "status") {
+      return {
+        receipt: {
+          ...run,
+          plan_id: run.planId,
+          phase: "sleep-intent",
+          readiness: { web: "started", db: "started" },
+          resources: {
+            "container:web": {
+              kind: "container",
+              key: "web",
+              id: containerId,
+              phase: "started",
+              loopback_ports: [
+                {
+                  host_ip: "127.0.0.1",
+                  host_port: 18_080,
+                  target: 8080,
+                  protocol: "tcp",
+                },
+              ],
+            },
+            "container:db": {
+              kind: "container",
+              key: "db",
+              id: dbId,
+              phase: "started",
+              loopback_ports: [
+                {
+                  host_ip: "127.0.0.1",
+                  host_port: 15_432,
+                  target: 5432,
+                  protocol: "tcp",
+                },
+              ],
+            },
+          },
+        },
+        journal_incomplete: false,
+        observations: {
+          "container:web": { state: "paused" },
+          "container:db": { state: "running", health: "none" },
+        },
+        port_endpoints: {
+          "db:5432": {
+            ip: "10.88.0.2",
+            port: 5432,
+          },
+        },
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const ps = await nativeProjectPs({ runtime, scope, invoke });
+  expect(ps.status).toBe("observed");
+  expect(ps.phase).toBe("sleep-intent");
+  const web = ps.items.find((item) => item.service === "web");
+  const db = ps.items.find((item) => item.service === "db");
+  expect(web?.state).toBe("paused");
+  expect(db?.state).toBe("running");
+  const webPort = ps.ports?.find((p) => p.service === "web");
+  const dbPort = ps.ports?.find((p) => p.service === "db");
+  expect(webPort?.state).toBe("unconfirmed");
+  expect(dbPort?.state).toBe("unconfirmed");
+});
+
+test("startNativeProject foreground wake refuses unverified owner-status and refuses exited service after wake", async () => {
+  const { runtime, scope } = await makeScope({
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+    aws: null,
+  });
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  await writeFile(
+    composeFile,
+    "services:\n  web:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+
+  // Case 1: owner-status reports runtime_verified: false -> must refuse BEFORE calling graph wake.
+  const calls1: string[][] = [];
+  const invokeUnverified = (async (opts: {
+    readonly args: readonly string[];
+  }) => {
+    calls1.push([...opts.args]);
+    if (opts.args[1] === "retained-preflight") {
+      throw new NativeRuntimeRequestError({
+        message: "owner running",
+        nativeCode: "graph_foreground_owner_running",
+      });
+    }
+    if (opts.args[1] === "inspect") {
+      return makeSnapshot("sleeping", "paused");
+    }
+    if (opts.args[1] === "owner-status") {
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        phase: "sleeping",
+        generation: "f".repeat(64),
+        foreground_alive: true,
+        runtime_verified: false,
+        runtime_error: "graph_startup",
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expect(
+    startNativeProject({
+      runtime,
+      scope,
+      composeFile,
+      sharedSource: true,
+      watchPool: false,
+      before: async () => ({ cleanup: async () => {} }),
+      dependencies: { invoke: invokeUnverified },
+    })
+  ).rejects.toThrow("owner running");
+  expect(calls1.some((args) => args[1] === "owner-status")).toBe(true);
+  expect(calls1.some((args) => args[1] === "wake")).toBe(false);
+
+  // Case 2: owner-status verified, wake returns an exited non-completed service -> must refuse E_STARTUP_INCOMPLETE.
+  const progressPhases: string[] = [];
+  const invokeExitedAfterWake = (async (opts: {
+    readonly args: readonly string[];
+  }) => {
+    if (opts.args[1] === "retained-preflight") {
+      throw new NativeRuntimeRequestError({
+        message: "owner running",
+        nativeCode: "graph_foreground_owner_running",
+      });
+    }
+    if (opts.args[1] === "inspect") {
+      return makeSnapshot("sleeping", "paused");
+    }
+    if (opts.args[1] === "owner-status") {
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        phase: "sleeping",
+        generation: "f".repeat(64),
+        foreground_alive: true,
+        runtime_verified: true,
+      };
+    }
+    if (opts.args[1] === "wake") {
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 1,
+        already_awake: false,
+        elapsed_ms: 9,
+        services: [
+          {
+            service: "web",
+            container: containerId,
+            state: "exited",
+            health: null,
+            readiness: "started",
+            exit_code: 1,
+          },
+        ],
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expect(
+    startNativeProject({
+      runtime,
+      scope,
+      composeFile,
+      sharedSource: true,
+      watchPool: false,
+      before: async () => ({ cleanup: async () => {} }),
+      onProgress: (event) => {
+        progressPhases.push(event.phase);
+      },
+      dependencies: { invoke: invokeExitedAfterWake },
+    })
+  ).rejects.toThrow("these services are not running: web");
+  expect(progressPhases).toEqual([]);
+});
+
+test("answerNativeAlreadyRunning with wait: true qualifies warming healthchecks after wake before returning", async () => {
+  const { runtime, scope } = await makeScope();
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  const configFile = join(scope.projectDir, "hack.config.json");
+  await writeFile(
+    composeFile,
+    "services:\n  db:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+  await writeFile(
+    configFile,
+    JSON.stringify({
+      name: "sleep-wait-demo",
+      dev_host: "sleep-wait-demo.hack",
+    }),
+    "utf8"
+  );
+  const project: ProjectContext = {
+    projectRoot: scope.projectRoot,
+    projectDirName: ".hack",
+    projectDir: scope.projectDir,
+    composeFile,
+    envFile: join(scope.projectDir, ".env"),
+    configFile,
+  };
+  const savedRun: NativeProjectRun = {
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+  };
+
+  let psCalls = 0;
+  let stdout = "";
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    stdout +=
+      typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stdout.write;
+
+  try {
+    const code = await answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      wait: true,
+      waitTimeoutMs: 2000,
+      waitPollIntervalMs: 10,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => {
+        psCalls += 1;
+        if (psCalls === 1) {
+          return {
+            backend: "native",
+            status: "observed",
+            run: run.run,
+            phase: "sleeping",
+            items: [
+              {
+                service: "db",
+                container: containerId,
+                phase: "started",
+                state: "paused",
+                health: "unhealthy",
+                exitCode: null,
+                readiness: "healthy",
+              },
+            ],
+          };
+        }
+        // First poll after wake: still warming (stale unhealthy from pause window).
+        // Second poll after wake: refreshed to healthy!
+        return {
+          backend: "native",
+          status: "observed",
+          run: run.run,
+          phase: "ready-observed",
+          items: [
+            {
+              service: "db",
+              container: containerId,
+              phase: "started",
+              state: "running",
+              health: psCalls === 2 ? "unhealthy" : "healthy",
+              exitCode: null,
+              readiness: "healthy",
+            },
+          ],
+        };
+      },
+      wake: async () => ({
+        run: run.run,
+        phase: "ready-observed",
+        containersUnpaused: 1,
+        alreadyAwake: false,
+        elapsedMs: 12,
+        services: [
+          {
+            service: "db",
+            container: containerId,
+            state: "running",
+            health: "unhealthy",
+            readiness: "healthy",
+            exitCode: null,
+          },
+        ],
+      }),
+    });
+    expect(code).toBe(0);
+    expect(psCalls).toBe(3);
+    const parsed = JSON.parse(stdout) as {
+      ok: boolean;
+      data: {
+        woken: boolean;
+        readiness: string;
+        services: { started: string[]; warming?: string[] };
+      };
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data.woken).toBe(true);
+    expect(parsed.data.readiness).toBe("ready");
+    expect(parsed.data.services.started).toEqual(["db"]);
+    expect(parsed.data.services.warming).toEqual([]);
+  } finally {
+    process.stdout.write = originalWrite;
+  }
 });

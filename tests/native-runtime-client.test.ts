@@ -4304,3 +4304,209 @@ bunTest(
     }
   }
 );
+
+bunTest(
+  "graph.sleep, graph.wake, and graph.cleanup never replay after post-write disconnect, inspect selected run, and preserve concurrent wake",
+  async () => {
+    const { access, mkdir, writeFile } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+    const home = await mkdtemp(join("/tmp", "hsvc-grph-"));
+    roots.push(home);
+    const serviceDir = join(home, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+
+    const cliInvokedMarker = join(home, "cli-invoked");
+    const cliBinary = join(home, "cli-marker.sh");
+    await writeFile(
+      cliBinary,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\necho '{"via":"cli","phase":"sleeping"}'\n`,
+      { mode: 0o700 }
+    );
+    await chmod(cliBinary, 0o700);
+
+    const runId = "a".repeat(32);
+    let currentPhase = "ready-observed";
+    let mode: "drop_after_effect" | "pre_effect_refusal" = "drop_after_effect";
+    const opCounts: Record<string, number> = {};
+
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+
+    const server = createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.byteLength < 4 + len) {
+            return;
+          }
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as {
+            id: string;
+            op: string;
+          };
+          buf = buf.subarray(4 + len);
+          opCounts[req.op] = (opCounts[req.op] ?? 0) + 1;
+          if (req.op === "hello") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
+                  ops: [
+                    { name: "hello", versions: [1] },
+                    { name: "graph.status", versions: [1] },
+                    { name: "graph.sleep", versions: [1] },
+                    { name: "graph.wake", versions: [1] },
+                    { name: "graph.cleanup", versions: [1] },
+                  ],
+                },
+              })
+            );
+            continue;
+          }
+          if (req.op === "graph.status") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ok: true,
+                  value: {
+                    receipt: {
+                      run: runId,
+                      phase: currentPhase,
+                    },
+                  },
+                },
+              })
+            );
+            continue;
+          }
+          if (mode === "pre_effect_refusal") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: false,
+                error: {
+                  code: "E_PRE_EFFECT_REFUSED",
+                  message: "Refused before admission.",
+                  admitted: false,
+                },
+              })
+            );
+            continue;
+          }
+          // Apply the requested mutation, then drop the frame without replying.
+          if (req.op === "graph.sleep") {
+            // Peer commits sleep, then a concurrent wake wins BEFORE the caller can reconnect.
+            currentPhase = "sleeping";
+            currentPhase = "ready-observed";
+            socket.destroy();
+            return;
+          }
+          if (req.op === "graph.cleanup") {
+            currentPhase = "stopped-data-retained";
+            socket.destroy();
+            return;
+          }
+          if (req.op === "graph.wake") {
+            currentPhase = "ready-observed";
+            socket.destroy();
+            return;
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    await chmod(socketPath, 0o600);
+    const runtime = { binary: cliBinary, home };
+    try {
+      // 1. Peer applies graph.sleep, concurrent wake wins, peer drops reply:
+      //    MUST NOT replay graph.sleep or call CLI; MUST inspect selected run and preserve wake.
+      const sleepErr = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["graph", "sleep", "--run-id", runId, "--json"],
+      }).catch((error: unknown) => error);
+      expect(sleepErr).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((sleepErr as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect((sleepErr as NativeRuntimeRequestError).message).toContain(
+        "graph.sleep"
+      );
+      expect((sleepErr as NativeRuntimeRequestError).message).toContain(runId);
+      expect((sleepErr as NativeRuntimeRequestError).message).toContain(
+        "observed phase: ready-observed"
+      );
+      expect(opCounts["graph.sleep"]).toBe(1);
+      expect(opCounts["graph.status"]).toBe(1);
+      expect(currentPhase).toBe("ready-observed");
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 2. Peer applies graph.cleanup and drops reply: MUST NOT replay or call CLI.
+      const cleanupErr = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["graph", "cleanup", "--run-id", runId, "--json"],
+      }).catch((error: unknown) => error);
+      expect(cleanupErr).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((cleanupErr as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect((cleanupErr as NativeRuntimeRequestError).message).toContain(
+        "graph.cleanup"
+      );
+      expect((cleanupErr as NativeRuntimeRequestError).message).toContain(
+        "observed phase: stopped-data-retained"
+      );
+      expect(opCounts["graph.cleanup"]).toBe(1);
+      expect(opCounts["graph.status"]).toBe(2);
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 3. Peer applies graph.wake and drops reply: MUST NOT replay or call CLI.
+      const wakeErr = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["graph", "wake", "--run-id", runId, "--json"],
+      }).catch((error: unknown) => error);
+      expect(wakeErr).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((wakeErr as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect((wakeErr as NativeRuntimeRequestError).message).toContain(
+        "graph.wake"
+      );
+      expect((wakeErr as NativeRuntimeRequestError).message).toContain(
+        "observed phase: ready-observed"
+      );
+      expect(opCounts["graph.wake"]).toBe(1);
+      expect(opCounts["graph.status"]).toBe(3);
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 4. Proven pre-effect refusal (`admitted: false`) falls back cleanly to CLI.
+      mode = "pre_effect_refusal";
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "sleep", "--run-id", runId, "--json"],
+        })
+      ).toEqual({ via: "cli", phase: "sleeping" });
+      await expect(access(cliInvokedMarker)).resolves.toBeNull();
+    } finally {
+      closeNativeServicePool(home);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+);

@@ -194,6 +194,7 @@ import {
   nativeFailedServicesLabel,
   nativeFailureAfterStarted,
   nativeFailureRetryNotice,
+  nativeProjectPs,
 } from "./native-project-observe.ts";
 import {
   ensuredPlatformAccepted,
@@ -257,7 +258,9 @@ import {
 } from "./native-project-runtime-up.ts";
 import { selectNativeEnvFile } from "./native-project-selection.ts";
 import {
+  classifyWokenServices,
   isSleepingReceiptPhase,
+  waitForWokenReadiness,
   wakeNativeProjectRun,
 } from "./native-project-sleep.ts";
 import { preflightNativeProjectSource } from "./native-project-source-preflight.ts";
@@ -2437,6 +2440,23 @@ async function selectNativeGraphExtension(opts: {
     throw nativeGraphStillStarting();
   }
   if (isSleepingReceiptPhase(snapshot.receipt.phase)) {
+    const owner = await askOwner(15_000);
+    rejectStarting(owner);
+    if (
+      !(
+        isRecord(owner) &&
+        owner.ok === true &&
+        owner.run === run &&
+        owner.plan === planId &&
+        owner.phase === snapshot.receipt.phase &&
+        owner.foreground_alive === true &&
+        owner.runtime_verified === true &&
+        typeof owner.generation === "string" &&
+        SHA.test(owner.generation)
+      )
+    ) {
+      throw unconfirmed("a live foreground owner for the sleeping graph");
+    }
     if (opts.onSleeping) {
       const services: string[] = [];
       if (isRecord(snapshot.receipt.resources)) {
@@ -3775,16 +3795,88 @@ async function startNativeProjectAttempt(
   });
   requireActiveStartup(opts.signal);
   if (wakeSleeping) {
-    await wakeNativeProjectRun({
+    const woken = await wakeNativeProjectRun({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
       run: wakeSleeping.run.run,
       invoke: deps.invoke,
       signal: opts.signal,
     });
+    const observeWoken = () =>
+      nativeProjectPs({
+        runtime: opts.runtime,
+        scope: opts.scope,
+        includeReadiness: true,
+        invoke: deps.invoke,
+        signal: opts.signal,
+      });
+    let initialItems = woken.services;
+    let initialPhase: string | null = woken.phase;
+    if (!initialItems || initialItems.length === 0) {
+      const observed = await observeWoken();
+      if (
+        observed.status !== "observed" ||
+        !(
+          observed.phase === "ready-observed" ||
+          observed.phase === "started-observed"
+        ) ||
+        observed.items.length === 0
+      ) {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but live service states could not be confirmed (${observed.status}). Inspect with hack ps.`,
+        });
+      }
+      initialItems = observed.items;
+      initialPhase = observed.phase;
+    }
+    let postState = classifyWokenServices(initialItems, {
+      phase: initialPhase,
+    });
+    if (postState.kind === "partial") {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message: `Native project woke from sleep, but these services are not running: ${postState.down.join(", ")}. Inspect with hack ps and run hack restart.`,
+      });
+    }
+    if (opts.waitForReady === true && postState.readiness === "warming") {
+      const waited = await waitForWokenReadiness({
+        initial: postState,
+        observe: observeWoken,
+        signal: opts.signal,
+      });
+      if (waited.kind === "partial") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but these services stopped before becoming ready: ${waited.down.join(", ")}. Inspect with hack ps and run hack restart.`,
+        });
+      }
+      if (waited.kind === "timeout") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but these services did not become ready before the --wait deadline: ${waited.warming.join(", ")}.`,
+        });
+      }
+      if (waited.kind === "unconfirmed") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but readiness could not be confirmed (${waited.reason}).`,
+        });
+      }
+      postState = waited;
+    }
     overlayTiming?.();
     graph.onSelected?.(true, wakeSleeping.run);
     graph.onReady?.(wakeSleeping.run);
+    await opts.onReady?.(
+      {
+        started: postState.started,
+        completed: postState.completed,
+        readiness: postState.readiness,
+        warming: postState.warming,
+      },
+      []
+    );
     progress({
       phase: "ready",
       services: wakeSleeping.services,

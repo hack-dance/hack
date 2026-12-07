@@ -882,6 +882,21 @@ impl HostRelayRuntime {
         }
         let engine = Engine::connect_cleanup_wait(candidate)?;
         let (before, root) = crate::provider::graph::load(candidate, &engine, &run)?;
+        // Thaw paused containers under this same held lease BEFORE any
+        // `stop_relay_listener` (`docker exec`) or guest cleanup effect.
+        // Keep `before` untouched for `rebind::archive_after_cleanup`.
+        if crate::provider::graph::sleep::is_sleep_phase(&before.phase)
+            || !before.sleep_pending.is_empty()
+        {
+            let mut thawed = before.clone();
+            crate::provider::graph::sleep::thaw_for_cleanup(
+                &engine,
+                &mut thawed,
+                &root,
+                false,
+                &|| self.managed.verify_alive(),
+            )?;
+        }
         // Capture before stopping any listener. The next required cleanup
         // journal commit retains the evidence; there is no advisory disk write
         // that could strand state.pending and prevent stopping.
@@ -969,10 +984,13 @@ impl HostRelayRuntime {
         self.check(engine, receipt)?;
         // `started-observed` is checked as the start it belongs to.
         let phase = super::super::start_phase(receipt);
-        if matches!(phase, "preparing" | "restoring" | "ready-observed") {
+        if matches!(phase, "preparing" | "restoring" | "ready-observed")
+            || super::super::sleep::is_sleep_phase(phase)
+        {
             rebind::require_complete(root, receipt)?;
         }
-        if matches!(phase, "preparing" | "restoring" | "ready-observed")
+        if (matches!(phase, "preparing" | "restoring" | "ready-observed")
+            || super::super::sleep::is_sleep_phase(phase))
             && !self.dependencies.is_empty()
         {
             verify_endpoint_generations(
@@ -2335,5 +2353,500 @@ mod startup_request_tests {
             startup_cancelled(Some(|| true), None).unwrap_err().code,
             "graph_cancelled"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod sleep_cleanup_tests {
+    use super::*;
+    use crate::provider::{
+        Profile, artifact, engine::fixture::with_provider, lifecycle::RelayChild,
+        state as provider_state,
+    };
+    use base64::engine::general_purpose::STANDARD;
+    use std::{
+        io::{Read, Write},
+        net::Ipv4Addr,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    const TEST_BOOT: &str = "a1234567-1234-4123-8123-a12345678901";
+
+    struct TestEnv {
+        home: PathBuf,
+        alias: (PathBuf, PathBuf),
+        agent_sock: PathBuf,
+        candidate: Candidate,
+        owner: String,
+    }
+
+    impl TestEnv {
+        fn new(label: &str) -> Self {
+            let home = std::env::temp_dir().join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                crate::node::now()
+            ));
+            fs::create_dir_all(&home).unwrap();
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+            let home = fs::canonicalize(&home).unwrap();
+            let candidate = Candidate::discover(&home).unwrap();
+            let mut owner = provider_state::Owner::create_with_project_share(
+                &candidate,
+                Profile::Research,
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            let short_home = owner.short_home.clone();
+            let alias = (short_home, candidate.state_root.join("run/smolvm/home"));
+            owner.phase = "running".into();
+            owner.guest_boot_id = Some(TEST_BOOT.into());
+            owner.save(&candidate).unwrap();
+            let data_dir = owner.data_dir();
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let agent_sock = data_dir.join("agent.sock");
+            drop(provider_state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap());
+            let token = owner.token.clone();
+            Self {
+                home,
+                alias,
+                agent_sock,
+                candidate,
+                owner: token,
+            }
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            if fs::read_link(&self.alias.0).is_ok_and(|target| target == self.alias.1) {
+                let _ = fs::remove_file(&self.alias.0);
+            }
+            let _ = fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn version_reply() -> Value {
+        json!({
+            "Version": artifact::ENGINE_VERSION,
+            "Os": "linux",
+            "Arch": "arm64",
+            "ApiVersion": "1.53",
+        })
+    }
+
+    fn make_sleeping_relay_setup(
+        env: &TestEnv,
+        run: &str,
+        container_id: &str,
+    ) -> (HostRelayRuntime, Receipt, PathBuf) {
+        let mut runtime = HostRelayRuntime::new_for_run_in_boot(
+            &env.candidate,
+            Path::new("/unused-relay-artifact"),
+            &"0".repeat(64),
+            vec![],
+            run,
+            false,
+            Some(TEST_BOOT),
+        )
+        .unwrap();
+        runtime.run = Some(run.to_owned());
+        runtime.children.insert(
+            ("web".into(), "host-db".into()),
+            RelayChild::test_attached(
+                container_id,
+                &env.owner,
+                TEST_BOOT,
+                0,
+                Ipv4Addr::LOCALHOST,
+                5432,
+            ),
+        );
+
+        let image = format!("sha256:{}", "9".repeat(64));
+        let mut resources = BTreeMap::new();
+        resources.insert(
+            "container:web".into(),
+            Resource {
+                kind: Kind::Container,
+                key: "web".into(),
+                name: format!("hkg-{run}-container-0"),
+                phase: "started".into(),
+                id: Some(container_id.to_owned()),
+                image: Some(image),
+                cache: None,
+                cache_provenance: None,
+                disposable_caches: Vec::new(),
+                outbound: false,
+                networks: None,
+                routing: None,
+                loopback_ports: Vec::new(),
+                restart_policy: None,
+                cleanup_observed_create: false,
+                amd64_emulation: None,
+            },
+        );
+        let control_root = control_root_generation(
+            &env.candidate.state_root,
+            &env.owner,
+            Some(TEST_BOOT),
+            Some(run),
+            Some(&runtime.control_generation),
+        )
+        .unwrap();
+        let receipt = Receipt {
+            started_from: None,
+            extending: BTreeSet::new(),
+            sleep_pending: BTreeSet::new(),
+            startup_failure: None,
+            normalized_input: None,
+            input_plan_id: None,
+            relay_startup: Some(Startup {
+                control_only: true,
+                guest_root: None,
+                control_root,
+                control_generation: Some(runtime.control_generation.clone()),
+                artifact: "0".repeat(64),
+                services: BTreeMap::new(),
+            }),
+            relay_cleanup: None,
+            probes: BTreeMap::new(),
+            version: 1,
+            run: run.to_owned(),
+            owner: env.owner.clone(),
+            namespace: "a".repeat(64),
+            plan_id: "b".repeat(64),
+            phase: "sleeping".into(),
+            environment_attached: false,
+            initializer_cache_release: BTreeMap::new(),
+            source: None,
+            readiness: BTreeMap::from([("web".into(), Condition::Started)]),
+            resources,
+        };
+        let root = env.candidate.state_root.join("run/graphs").join(run);
+        state::private_directory(&env.candidate.state_root.join("run")).unwrap();
+        state::private_directory(&env.candidate.state_root.join("run/graphs")).unwrap();
+        state::private_directory(&root).unwrap();
+        state::write(&root.join("state.json"), &receipt).unwrap();
+        (runtime, receipt, root)
+    }
+
+    fn container_json(receipt: &Receipt, running: bool, paused: bool) -> Value {
+        let resource = &receipt.resources["container:web"];
+        let id = resource.id.as_deref().unwrap();
+        let lbls = super::super::super::expected_labels(receipt, resource);
+        let status = if paused {
+            "paused"
+        } else if running {
+            "running"
+        } else {
+            "exited"
+        };
+        json!({
+            "Id": id,
+            "Name": format!("/{}", resource.name),
+            "Image": resource.image,
+            "Config": {
+                "Labels": lbls,
+                "StopTimeout": 10,
+                "StopSignal": "SIGTERM",
+            },
+            "HostConfig": {
+                "Memory": 0,
+                "NanoCpus": 0,
+                "RestartPolicy": { "Name": "no", "MaximumRetryCount": 0 },
+            },
+            "State": {
+                "Status": status,
+                "Running": running,
+                "Paused": paused,
+                "Restarting": false,
+                "OOMKilled": false,
+                "Dead": false,
+                "Pid": if running { 42 } else { 0 },
+                "ExitCode": 0,
+            }
+        })
+    }
+
+    fn spawn_mock_agent_server(
+        sock_path: PathBuf,
+        events: Arc<Mutex<Vec<String>>>,
+        paused_flag: Arc<AtomicBool>,
+        receipt_path: PathBuf,
+        expected_calls: usize,
+    ) -> std::thread::JoinHandle<()> {
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..expected_calls {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut header = [0u8; 4];
+                stream.read_exact(&mut header).unwrap();
+                let len = u32::from_be_bytes(header) as usize;
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).unwrap();
+                assert!(
+                    !paused_flag.load(Ordering::SeqCst),
+                    "stop_relay_listener must NEVER execute while container is still paused"
+                );
+                let on_disk: Receipt = state::read(&receipt_path).unwrap();
+                assert_eq!(
+                    on_disk.phase, "wake-intent",
+                    "wake-intent must already be durable before stop_relay_listener"
+                );
+                events.lock().unwrap().push("stop_relay_listener".into());
+                let response = json!({
+                    "status": "completed",
+                    "exit_code": 0,
+                    "stdout": STANDARD.encode("relay-guest-absent-v1\n"),
+                    "stderr": "",
+                });
+                let encoded = serde_json::to_vec(&response).unwrap();
+                stream
+                    .write_all(&(encoded.len() as u32).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&encoded).unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn sleeping_host_relay_cleanup_thaws_before_stopping_relay_listener_and_containers() {
+        let env = TestEnv::new("hack-relay-sleep-clean");
+        let run = "11223344556677889900aabbccddeeff";
+        let web_id = "e".repeat(64);
+        let root = env.candidate.state_root.join("run/graphs").join(run);
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paused = Arc::new(AtomicBool::new(true));
+        let present = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let sock_path = env.agent_sock.clone();
+        let agent = spawn_mock_agent_server(
+            sock_path,
+            Arc::clone(&events),
+            Arc::clone(&paused),
+            root.join("state.json"),
+            1,
+        );
+
+        let events_req = Arc::clone(&events);
+        let paused_req = Arc::clone(&paused);
+        let present_req = Arc::clone(&present);
+        let running_req = Arc::clone(&running);
+        let web_id_req = web_id.clone();
+        let web_name_req = format!("hkg-{run}-container-0");
+        let root_req = root.clone();
+
+        let ((cleaned, remaining_children), _writes) = with_provider(
+            &env.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                if method == Method::GET
+                    && (path == format!("/v1.53/containers/{web_id_req}/json")
+                        || path == format!("/v1.53/containers/{web_name_req}/json"))
+                {
+                    if !present_req.load(Ordering::SeqCst) {
+                        return Err(CandidateError::new("engine_not_found", "removed"));
+                    }
+                    let receipt_req: Receipt = state::read(&root_req.join("state.json")).unwrap();
+                    return Ok(container_json(
+                        &receipt_req,
+                        running_req.load(Ordering::SeqCst),
+                        paused_req.load(Ordering::SeqCst),
+                    ));
+                }
+                if method == Method::POST
+                    && path == format!("/v1.53/containers/{web_id_req}/unpause")
+                {
+                    let on_disk: Receipt = state::read(&root_req.join("state.json")).unwrap();
+                    assert_eq!(on_disk.phase, "wake-intent");
+                    events_req.lock().unwrap().push("unpause".into());
+                    paused_req.store(false, Ordering::SeqCst);
+                    running_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::DELETE
+                    && path == format!("/v1.53/containers/{web_id_req}?v=true")
+                {
+                    let on_disk: Receipt = state::read(&root_req.join("state.json")).unwrap();
+                    assert_eq!(on_disk.phase, "cleanup-intent");
+                    events_req.lock().unwrap().push("delete".into());
+                    present_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected request {method} {path}");
+            },
+            |script, _, _| {
+                if script.contains("startup-absent-v1") {
+                    "startup-absent-v1\n".into()
+                } else {
+                    super::super::super::STORAGE_BARRIER_DONE.into()
+                }
+            },
+            || {
+                let (mut runtime, _receipt, _root) = make_sleeping_relay_setup(&env, run, &web_id);
+                let cleaned = runtime.cleanup(&env.candidate, false).unwrap();
+                (cleaned, runtime.children.len())
+            },
+        );
+
+        agent.join().unwrap();
+        assert_eq!(cleaned.phase, "stopped-data-retained");
+        assert_eq!(remaining_children, 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["unpause", "stop_relay_listener", "delete"]
+        );
+    }
+
+    #[test]
+    fn sleeping_host_relay_cleanup_survives_kill_during_thaw_without_stopping_relay_on_paused_container()
+     {
+        let env = TestEnv::new("hack-relay-sleep-kill");
+        let run = "ffeeddccbbaa00998877665544332211";
+        let web_id = "f".repeat(64);
+        let root = env.candidate.state_root.join("run/graphs").join(run);
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paused = Arc::new(AtomicBool::new(true));
+        let present = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let fail_first_unpause = Arc::new(AtomicBool::new(true));
+        let sock_path = env.agent_sock.clone();
+        // Expect exactly 1 agent.sock call across BOTH attempts (only the second succeeds).
+        let agent = spawn_mock_agent_server(
+            sock_path,
+            Arc::clone(&events),
+            Arc::clone(&paused),
+            root.join("state.json"),
+            1,
+        );
+
+        let events_req = Arc::clone(&events);
+        let paused_req = Arc::clone(&paused);
+        let present_req = Arc::clone(&present);
+        let running_req = Arc::clone(&running);
+        let fail_first_req = Arc::clone(&fail_first_unpause);
+        let web_id_req = web_id.clone();
+        let web_name_req = format!("hkg-{run}-container-0");
+        let root_req = root.clone();
+
+        let (cleaned, _writes) = with_provider(
+            &env.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                if method == Method::GET
+                    && (path == format!("/v1.53/containers/{web_id_req}/json")
+                        || path == format!("/v1.53/containers/{web_name_req}/json"))
+                {
+                    if !present_req.load(Ordering::SeqCst) {
+                        return Err(CandidateError::new("engine_not_found", "removed"));
+                    }
+                    let receipt_req: Receipt = state::read(&root_req.join("state.json")).unwrap();
+                    return Ok(container_json(
+                        &receipt_req,
+                        running_req.load(Ordering::SeqCst),
+                        paused_req.load(Ordering::SeqCst),
+                    ));
+                }
+                if method == Method::POST
+                    && path == format!("/v1.53/containers/{web_id_req}/unpause")
+                {
+                    if fail_first_req.swap(false, Ordering::SeqCst) {
+                        return Err(CandidateError::new("engine_transport", "killed mid-thaw"));
+                    }
+                    events_req.lock().unwrap().push("unpause".into());
+                    paused_req.store(false, Ordering::SeqCst);
+                    running_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::DELETE
+                    && path == format!("/v1.53/containers/{web_id_req}?v=true")
+                {
+                    events_req.lock().unwrap().push("delete".into());
+                    present_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected request {method} {path}");
+            },
+            |script, _, _| {
+                if script.contains("startup-absent-v1") {
+                    "startup-absent-v1\n".into()
+                } else {
+                    super::super::super::STORAGE_BARRIER_DONE.into()
+                }
+            },
+            || {
+                let (mut runtime, _receipt, root_dir) =
+                    make_sleeping_relay_setup(&env, run, &web_id);
+                // Attempt 1: transport disconnect during POST /unpause (simulates kill during thaw).
+                let err = runtime.cleanup(&env.candidate, false).unwrap_err();
+                assert_eq!(err.code, "engine_transport");
+                assert!(
+                    events.lock().unwrap().is_empty(),
+                    "stop_relay_listener must not run when thaw fails"
+                );
+                let retained: Receipt = state::read(&root_dir.join("state.json")).unwrap();
+                assert_eq!(retained.phase, "wake-intent");
+                assert_eq!(runtime.children.len(), 1);
+
+                // Attempt 2: recovery resumes from wake-intent, thaws, then stops relay and deletes.
+                runtime.cleanup(&env.candidate, false).unwrap()
+            },
+        );
+        agent.join().unwrap();
+        assert_eq!(cleaned.phase, "stopped-data-retained");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["unpause", "stop_relay_listener", "delete"]
+        );
+
+        // Also verify that if the managed owner dies before thaw, thaw_for_cleanup's fence
+        // stops cleanup BEFORE any unpause or stop_relay_listener runs.
+        let run2 = "00112233445566778899aabbccddeeff";
+        let dead_root = env.candidate.state_root.join("run/graphs").join(run2);
+        let (dead_err, _writes) = with_provider(
+            &env.candidate,
+            dead_root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                panic!(
+                    "dead managed owner must refuse before engine inspect/unpause: {method} {path}"
+                );
+            },
+            |_, _, _| panic!("dead managed owner must not execute guest work"),
+            || {
+                let (mut dead_runtime, dead_receipt, dead_dir) =
+                    make_sleeping_relay_setup(&env, run2, &web_id);
+                dead_runtime.managed.shutdown().unwrap();
+                let err = dead_runtime.cleanup(&env.candidate, false).unwrap_err();
+                let untouched: Receipt = state::read(&dead_dir.join("state.json")).unwrap();
+                assert_eq!(untouched.phase, dead_receipt.phase);
+                err
+            },
+        );
+        assert_ne!(dead_err.code, "");
     }
 }

@@ -1430,10 +1430,11 @@ fn execute(candidate: &Candidate, run: &str, expected: &str) -> Result<Value, Ca
         Ok(())
     };
     crate::provider::publication::retire_run(candidate, &receipt.owner, run, &fence)?;
-    let cleaned = cleanup_owned_fenced(candidate, &engine, receipt, &root, false, false, || {
-        fence()?;
-        crate::provider::publication::require_run_absent(candidate, &intent.original.owner, run)
-    })?;
+    let cleaned =
+        cleanup_owned_fenced_cross_boot(candidate, &engine, receipt, &root, false, false, || {
+            fence()?;
+            crate::provider::publication::require_run_absent(candidate, &intent.original.owner, run)
+        })?;
     #[cfg(test)]
     fault_pause(&root, run, "dead-owner-after-stop")?;
     host_relay::inspect_cleanup_recovery(

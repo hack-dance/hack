@@ -131,25 +131,18 @@ fn current(
         &BTreeSet::from([selected.previous.service.as_str()]),
         None,
     )?;
-    if sleep::is_sleep_phase(&targets.receipt.phase) {
+    let receipt = targets.receipt.as_ref().ok_or_else(refused)?;
+    if sleep::is_sleep_phase(&receipt.phase) {
         return Err(refused());
     }
-    let resource = targets
-        .receipt
-        .as_ref()
-        .ok_or_else(refused)?
+    let resource = receipt
         .resources
         .get(&format!("container:{}", selected.previous.service))
         .ok_or_else(refused)?;
     let endpoint = targets.endpoint(&selected.previous).ok_or_else(refused)?;
     restart_policy::verify_admitted(
         resource,
-        &inspect_resource(
-            engine,
-            targets.receipt.as_ref().ok_or_else(refused)?,
-            resource,
-        )?
-        .ok_or_else(refused)?,
+        &inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?,
     )?;
     if !eligible(
         &selected.previous,

@@ -94,11 +94,14 @@ import { selectRegisteredProjectByName } from "./projects-registry.ts";
 import {
   countRunningServices,
   type RuntimeProject,
+  type RuntimeService,
   serializeRuntimeProject,
 } from "./runtime-projects.ts";
 import { exec, findExecutableInPath } from "./shell.ts";
 
 const NATIVE_OBSERVATION_CONCURRENCY = 4;
+/** The role the native renderer records on each container: `service` or `job`. */
+const NATIVE_WORKLOAD_LABEL = "io.hack.native-config.workload";
 
 export type BranchRuntime = {
   readonly branch: string;
@@ -1305,9 +1308,7 @@ async function buildNativeFormatProjectView(opts: {
     : null;
   const jobs = new Set(opts.listing.jobs);
   const runtime =
-    instance?.status === "owned"
-      ? withoutServices(instance.runtime, jobs)
-      : null;
+    instance?.status === "owned" ? withoutJobs(instance.runtime, jobs) : null;
   // The native engine's state arrives with its observation.
   let status: "running" | "stopped" | "missing" | "unknown" = "unknown";
   if (!opts.catalog.projectDirOk) {
@@ -1351,16 +1352,27 @@ async function buildNativeFormatProjectView(opts: {
   };
 }
 
-function withoutServices(
+/**
+ * Leaves out job containers by the role the renderer recorded on them
+ * (`io.hack.native-config.workload`), so a job removed or renamed in the file
+ * since it ran is still not a service. The file's job names apply only to a
+ * container without that label.
+ */
+function withoutJobs(
   runtime: RuntimeProject,
-  names: ReadonlySet<string>
+  jobNames: ReadonlySet<string>
 ): RuntimeProject {
-  return {
-    ...runtime,
-    services: new Map(
-      [...runtime.services].filter(([name]) => !names.has(name))
-    ),
-  };
+  const services = new Map<string, RuntimeService>();
+  for (const [name, service] of runtime.services) {
+    const containers = service.containers.filter((container) => {
+      const role = container.labels?.[NATIVE_WORKLOAD_LABEL];
+      return role === undefined ? !jobNames.has(name) : role !== "job";
+    });
+    if (containers.length > 0) {
+      services.set(name, { ...service, containers });
+    }
+  }
+  return { ...runtime, services };
 }
 
 /**

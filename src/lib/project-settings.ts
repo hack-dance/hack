@@ -166,8 +166,36 @@ export async function readNativeProjectListing(
     settings: nativeSettingsFromDocument(value, path),
     services: Object.keys(services).sort(),
     jobs: Object.keys(jobs).sort(),
-    activation: composeServiceActivation({ services }),
+    activation: composeServiceActivation({
+      services: nativeActivationServices(services),
+    }),
   };
+}
+
+/**
+ * The activation reader takes Compose shapes. A native `depends_on` entry is
+ * `{ service, condition }` or `{ job, condition }`, always required; only the
+ * service entries are dependencies of a listed service.
+ */
+function nativeActivationServices(
+  services: Record<string, unknown>
+): Record<string, unknown> {
+  const translated: Record<string, unknown> = Object.create(null);
+  for (const [name, service] of Object.entries(services)) {
+    translated[name] = isRecord(service)
+      ? {
+          profiles: service.profiles,
+          depends_on: Array.isArray(service.depends_on)
+            ? service.depends_on.flatMap((dependency) =>
+                isRecord(dependency) && typeof dependency.service === "string"
+                  ? [dependency.service]
+                  : []
+              )
+            : [],
+        }
+      : service;
+  }
+  return translated;
 }
 
 /**

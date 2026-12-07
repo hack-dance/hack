@@ -1118,6 +1118,7 @@ function nativeComposeContainer(opts: {
   readonly service: string;
   readonly name: string;
   readonly state: string;
+  readonly workload?: "service" | "job";
 }): RuntimeContainer {
   const container = makeContainer({
     project: opts.composeProject,
@@ -1130,6 +1131,7 @@ function nativeComposeContainer(opts: {
     labels: {
       ...container.labels,
       "io.hack.native-config.owner": opts.ownerToken,
+      "io.hack.native-config.workload": opts.workload ?? "service",
     },
   };
 }
@@ -1150,8 +1152,12 @@ async function withEngine<T>(
 test("a native-format project on the Compose engine lists its owned instance, not same-name containers (HACK-3022)", async () => {
   const registration = await createNativeFormatProject("native-compose");
   const identity = await savedIdentity(registration.repoRoot);
-  const owned = (service: string, name: string, state = "running") =>
-    nativeComposeContainer({ ...identity, service, name, state });
+  const owned = (
+    service: string,
+    name: string,
+    state = "running",
+    workload: "service" | "job" = "service"
+  ) => nativeComposeContainer({ ...identity, service, name, state, workload });
   const runtime = [
     makeRuntimeProject({
       name: identity.composeProject,
@@ -1171,7 +1177,9 @@ test("a native-format project on the Compose engine lists its owned instance, no
           }),
         ],
         worker: [owned("worker", "worker-1")],
-        migrate: [owned("migrate", "migrate-1", "exited")],
+        migrate: [owned("migrate", "migrate-1", "exited", "job")],
+        // A job since removed from the file is still a job by its label.
+        seed: [owned("seed", "seed-1", "running", "job")],
       },
     }),
     // The project's own name is not its runtime on this path.

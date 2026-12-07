@@ -605,6 +605,8 @@ export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
     "portable open --json subprocess contract must gate light PRs; macOS hint behavior still needs macOS",
   "tests/env-desktop-requests.test.ts":
     "portable env list/overlay refusal contracts must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only because it sets HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK",
+  "tests/native-compose-engine-reads.test.ts":
+    "direct Engine API reads on a Unix socket and the Docker-context trust rule must hold on Linux and on macOS, where a context is the usual selection",
   "tests/native-compose-up-usage.test.ts":
     "portable up/restart/down/ps usage-error contracts of a native-format project on Compose must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only through the private CLI environment helper",
   "tests/native-compose-storage-docker-client.test.ts":

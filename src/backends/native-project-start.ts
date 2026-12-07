@@ -259,7 +259,10 @@ import {
 import { selectNativeEnvFile } from "./native-project-selection.ts";
 import {
   classifyWokenServices,
+  extractWokenContainerIdentity,
   isSleepingReceiptPhase,
+  matchesWokenContainerIdentity,
+  type WokenContainerIdentity,
   waitForWokenReadiness,
   wakeNativeProjectRun,
 } from "./native-project-sleep.ts";
@@ -2261,7 +2264,10 @@ async function selectNativeStartup(opts: {
         };
   const extend = async (
     run: NativeProjectRun,
-    onSleeping?: (services: string[]) => void
+    onSleeping?: (sleeping: {
+      readonly services: string[];
+      readonly containers: WokenContainerIdentity | null;
+    }) => void
   ) => {
     const extension = await selectNativeGraphExtension({
       ...opts,
@@ -2315,23 +2321,32 @@ async function selectNativeStartup(opts: {
         error instanceof NativeRuntimeRequestError &&
         error.nativeCode === "graph_foreground_owner_running"
       ) {
-        let sleepingServices: string[] | undefined;
-        const selected = await extend(retained, (services) => {
-          sleepingServices = services;
+        let sleepingInfo:
+          | {
+              readonly services: string[];
+              readonly containers: WokenContainerIdentity | null;
+            }
+          | undefined;
+        const selected = await extend(retained, (sleeping) => {
+          sleepingInfo = sleeping;
         }).catch((refusal: unknown) => {
           if (refusal instanceof HackCliError) {
             throw refusal;
           }
           return undefined;
         });
-        if (sleepingServices !== undefined) {
+        if (sleepingInfo !== undefined) {
           return {
             retained,
             restore: undefined,
             selection,
             retainedFlags: [] as string[],
             extension: undefined,
-            wakeSleeping: { run: retained, services: sleepingServices },
+            wakeSleeping: {
+              run: retained,
+              services: sleepingInfo.services,
+              containers: sleepingInfo.containers,
+            },
           };
         }
         if (selected) {
@@ -2381,7 +2396,10 @@ async function selectNativeGraphExtension(opts: {
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
   readonly signal?: AbortSignal;
-  readonly onSleeping?: (services: string[]) => void;
+  readonly onSleeping?: (sleeping: {
+    readonly services: string[];
+    readonly containers: WokenContainerIdentity | null;
+  }) => void;
 }) {
   const { run, planId, namespace } = opts.run;
   const askOwner = (timeoutMs: number) =>
@@ -2459,6 +2477,8 @@ async function selectNativeGraphExtension(opts: {
     }
     if (opts.onSleeping) {
       const services: string[] = [];
+      const containerItems: { service: string; container: string | null }[] =
+        [];
       if (isRecord(snapshot.receipt.resources)) {
         for (const resource of Object.values(snapshot.receipt.resources)) {
           if (
@@ -2467,11 +2487,18 @@ async function selectNativeGraphExtension(opts: {
             typeof resource.key === "string"
           ) {
             services.push(resource.key);
+            containerItems.push({
+              service: resource.key,
+              container: typeof resource.id === "string" ? resource.id : null,
+            });
           }
         }
       }
       services.sort();
-      opts.onSleeping(services);
+      opts.onSleeping({
+        services,
+        containers: extractWokenContainerIdentity(containerItems),
+      });
     }
     return undefined;
   }
@@ -3795,6 +3822,14 @@ async function startNativeProjectAttempt(
   });
   requireActiveStartup(opts.signal);
   if (wakeSleeping) {
+    const expectedContainers = wakeSleeping.containers;
+    if (!expectedContainers) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (containers_changed).",
+      });
+    }
     const woken = await wakeNativeProjectRun({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
@@ -3844,6 +3879,13 @@ async function startNativeProjectAttempt(
       initialItems = observed.items;
       initialPhase = observed.phase;
     }
+    if (!matchesWokenContainerIdentity(initialItems, expectedContainers)) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but live service states could not be confirmed (containers_changed). Inspect with hack ps.",
+      });
+    }
     let postState = classifyWokenServices(initialItems, {
       phase: initialPhase,
     });
@@ -3856,6 +3898,7 @@ async function startNativeProjectAttempt(
     if (opts.waitForReady === true && postState.readiness === "warming") {
       const waited = await waitForWokenReadiness({
         expectedRun: woken.run,
+        expectedContainers,
         initial: postState,
         observe: observeWoken,
         signal: opts.signal,

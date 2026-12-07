@@ -2590,6 +2590,7 @@ mod sleep_cleanup_tests {
                 "Dead": false,
                 "Pid": if running { 42 } else { 0 },
                 "ExitCode": 0,
+                "StartedAt": "2026-01-01T00:00:00Z",
             }
         })
     }
@@ -2621,8 +2622,11 @@ mod sleep_cleanup_tests {
                 );
                 let on_disk: Receipt = state::read(&receipt_path).unwrap();
                 assert!(
-                    matches!(on_disk.phase.as_str(), "wake-intent" | "cleanup-intent"),
-                    "wake-intent or cleanup-intent must already be durable before stop_relay_listener (saw {})",
+                    matches!(
+                        on_disk.phase.as_str(),
+                        "wake-intent" | "reconciled-cleanup-only" | "cleanup-intent"
+                    ),
+                    "wake-intent, reconciled-cleanup-only, or cleanup-intent must already be durable before stop_relay_listener (saw {})",
                     on_disk.phase
                 );
                 events.lock().unwrap().push("stop_relay_listener".into());
@@ -2866,5 +2870,370 @@ mod sleep_cleanup_tests {
             },
         );
         assert_ne!(dead_err.code, "");
+    }
+
+    fn make_dead_owner_identity() -> crate::provider::identity::ProcessIdentity {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("0.05")
+            .spawn()
+            .unwrap();
+        let identity = crate::provider::identity::observe(child.id() as i32).unwrap();
+        child.wait().unwrap();
+        identity
+    }
+
+    fn attach_host_dependency_service(receipt: &mut Receipt) {
+        let startup = receipt.relay_startup.as_mut().unwrap();
+        startup.control_only = false;
+        startup.guest_root = None;
+        startup.services.insert(
+            "web".into(),
+            serde_json::from_value(json!({
+                "generation": "6".repeat(32),
+                "phase": "released",
+                "started_at": "2026-01-01T00:00:00Z",
+                "bindings": {
+                    "host-api": {
+                        "slot": 0,
+                        "port": 8080,
+                        "aliases": [],
+                        "process": {
+                            "pid": 4242,
+                            "start": 999,
+                            "address": "127.0.0.1",
+                            "port": 8080
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        assert!(
+            receipt.relay_startup.as_ref().unwrap().valid(receipt),
+            "host-dependency relay_startup fixture must validate"
+        );
+    }
+
+    fn kill_foreground_and_relay_owner(
+        candidate: &Candidate,
+        run: &str,
+        _control_root: &Path,
+        runtime: HostRelayRuntime,
+    ) {
+        let published =
+            crate::provider::graph::foreground::transport::Publication::bind(candidate, run)
+                .unwrap();
+        drop(published);
+        let dead = make_dead_owner_identity();
+        let fg_root = crate::provider::graph::foreground::transport::root(candidate, run).unwrap();
+        let fg_owner_path = fg_root.join("owner.json");
+        let mut fg_record: Value = state::read(&fg_owner_path).unwrap();
+        fg_record["process"] = serde_json::to_value(&dead).unwrap();
+        state::write(&fg_owner_path, &fg_record).unwrap();
+
+        // Dropping HostRelayRuntime cleanly retires the managed relay control
+        // publication while preserving the scoped control_root/relay-control
+        // lock directory, matching an exited relay owner observed as Absent.
+        drop(runtime);
+    }
+
+    #[test]
+    fn ambiguous_pause_cleanup_crash_before_enrollment_recovers_while_peer_stays_up() {
+        let env = TestEnv::new("hack-relay-ambig-crash");
+        let run = "1234567890abcdef1234567890abcdef";
+        let peer_run = "fedcba0987654321fedcba0987654321";
+        let web_id = "1".repeat(64);
+        let peer_id = "2".repeat(64);
+        let root = env.candidate.state_root.join("run/graphs").join(run);
+        let peer_root = env.candidate.state_root.join("run/graphs").join(peer_run);
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        // Start with paused=false while web_id is in sleep_pending to trigger the
+        // ambiguous in-flight pause branch in thaw_for_cleanup.
+        let paused = Arc::new(AtomicBool::new(false));
+        let present = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let peer_touched = Arc::new(AtomicBool::new(false));
+        let agent = spawn_mock_agent_server(
+            env.agent_sock.clone(),
+            Arc::clone(&events),
+            Arc::clone(&paused),
+            root.join("state.json"),
+            1,
+        );
+
+        let events_req = Arc::clone(&events);
+        let paused_req = Arc::clone(&paused);
+        let present_req = Arc::clone(&present);
+        let running_req = Arc::clone(&running);
+        let peer_touched_req = Arc::clone(&peer_touched);
+        let web_id_req = web_id.clone();
+        let peer_id_req = peer_id.clone();
+        let web_name_req = format!("hkg-{run}-container-0");
+        let root_req = root.clone();
+
+        let (recovered, _writes) = with_provider(
+            &env.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                if path.contains(&peer_id_req) || path.contains(peer_run) {
+                    peer_touched_req.store(true, Ordering::SeqCst);
+                    panic!("peer container/run must never be mutated: {method} {path}");
+                }
+                if method == Method::GET
+                    && (path == format!("/v1.53/containers/{web_id_req}/json")
+                        || path == format!("/v1.53/containers/{web_name_req}/json"))
+                {
+                    if !present_req.load(Ordering::SeqCst) {
+                        return Err(CandidateError::new("engine_not_found", "removed"));
+                    }
+                    let receipt_req: Receipt = state::read(&root_req.join("state.json")).unwrap();
+                    return Ok(container_json(
+                        &receipt_req,
+                        running_req.load(Ordering::SeqCst),
+                        paused_req.load(Ordering::SeqCst),
+                    ));
+                }
+                if method == Method::POST
+                    && path == format!("/v1.53/containers/{web_id_req}/unpause")
+                {
+                    events_req.lock().unwrap().push("unpause".into());
+                    paused_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::POST
+                    && path.starts_with(&format!("/v1.53/containers/{web_id_req}/stop"))
+                {
+                    assert!(
+                        !paused_req.load(Ordering::SeqCst),
+                        "stop must not run while container is paused"
+                    );
+                    events_req.lock().unwrap().push("stop".into());
+                    running_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::DELETE
+                    && path == format!("/v1.53/containers/{web_id_req}?v=true")
+                {
+                    events_req.lock().unwrap().push("delete".into());
+                    present_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected request {method} {path}");
+            },
+            |script, _, _| {
+                if script.contains("startup-absent-v1") {
+                    "startup-absent-v1\n".into()
+                } else if script.contains("startup-cleanup-v1") {
+                    "startup-cleanup-v1\n".into()
+                } else {
+                    super::super::super::STORAGE_BARRIER_DONE.into()
+                }
+            },
+            || {
+                // Set up a live peer run on the exact same shared VM.
+                let (_peer_runtime, mut peer_receipt, _) =
+                    make_sleeping_relay_setup(&env, peer_run, &peer_id);
+                peer_receipt.phase = "ready-observed".into();
+                state::write(&peer_root.join("state.json"), &peer_receipt).unwrap();
+                let _peer_publication =
+                    crate::provider::graph::foreground::transport::Publication::bind(
+                        &env.candidate,
+                        peer_run,
+                    )
+                    .unwrap();
+
+                // Set up target run in sleep-intent with an ambiguous sleep_pending entry
+                // and a host-dependency relay binding.
+                let (mut runtime, mut receipt, _) = make_sleeping_relay_setup(&env, run, &web_id);
+                let control_root = runtime.endpoint().runtime_root().to_path_buf();
+                receipt.phase = "sleep-intent".into();
+                receipt.sleep_pending.insert(web_id.clone());
+                attach_host_dependency_service(&mut receipt);
+                state::write(&root.join("state.json"), &receipt).unwrap();
+
+                // Step 1: foreground owner begins cleanup on ambiguous sleep_pending and
+                // crashes right after committing the lockout phase, BEFORE relay cleanup enrollment.
+                let err = crate::provider::graph::sleep::with_sleep_fault(
+                    "thaw-after-ambiguous-lockout",
+                    || runtime.cleanup(&env.candidate, false),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "graph_fault_injected");
+
+                let after_crash: Receipt = state::read(&root.join("state.json")).unwrap();
+                assert_eq!(after_crash.phase, "reconciled-cleanup-only");
+                assert!(after_crash.relay_cleanup.is_none());
+                assert!(after_crash.sleep_pending.contains(&web_id));
+
+                // Sleep and wake must remain permanently locked out for this generation.
+                assert!(crate::provider::graph::sleep(&env.candidate, run).is_err());
+                assert!(crate::provider::graph::wake(&env.candidate, run).is_err());
+
+                // Simulate the delayed in-flight pause settling while the owner dies,
+                // while the peer stays up.
+                paused.store(true, Ordering::SeqCst);
+                kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
+
+                let selection =
+                    crate::provider::graph::foreground_owner(&env.candidate, run).unwrap();
+                assert_eq!(selection["phase"], "reconciled-cleanup-only");
+                assert_eq!(selection["foreground"], "exited");
+                assert_eq!(selection["cross_boot_relay"], true);
+                let expected_sha = selection["receipt_sha256"].as_str().unwrap().to_owned();
+
+                // Step 3: same-boot dead-owner recovery cleanly thaws, stops orphan relay,
+                // removes containers, clears sleep_pending, and retires the run while the peer stays up.
+                crate::provider::graph::recover_live_owner(&env.candidate, run, &expected_sha)
+                    .unwrap()
+            },
+        );
+
+        agent.join().unwrap();
+        assert_eq!(recovered["recovered"], true);
+        assert_eq!(recovered["same_boot"], true);
+        assert_eq!(recovered["publisher_retired"], true);
+        assert_eq!(recovered["phase"], "stopped-data-retained");
+        assert!(
+            !peer_touched.load(Ordering::SeqCst),
+            "peer container must remain completely untouched"
+        );
+        let peer_after: Receipt = state::read(&peer_root.join("state.json")).unwrap();
+        assert_eq!(peer_after.phase, "ready-observed");
+        let final_receipt: Receipt = state::read(&root.join("state.json")).unwrap();
+        assert_eq!(final_receipt.phase, "stopped-data-retained");
+        assert!(final_receipt.sleep_pending.is_empty());
+        assert!(final_receipt.wake_pending.is_empty());
+        let recorded = events.lock().unwrap();
+        let unpause_idx = recorded.iter().position(|e| e == "unpause").unwrap();
+        let relay_idx = recorded
+            .iter()
+            .position(|e| e == "stop_relay_listener")
+            .unwrap();
+        let delete_idx = recorded.iter().position(|e| e == "delete").unwrap();
+        assert!(
+            unpause_idx < relay_idx && relay_idx < delete_idx,
+            "expected unpause -> stop_relay_listener -> delete, got {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn same_boot_dead_owner_recovery_of_sleeping_run_with_host_dependency_thaws_before_orphan_relay_stop()
+     {
+        let env = TestEnv::new("hack-relay-sleep-dead");
+        let run = "abcdef1234567890abcdef1234567890";
+        let web_id = "3".repeat(64);
+        let root = env.candidate.state_root.join("run/graphs").join(run);
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paused = Arc::new(AtomicBool::new(true));
+        let present = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let agent = spawn_mock_agent_server(
+            env.agent_sock.clone(),
+            Arc::clone(&events),
+            Arc::clone(&paused),
+            root.join("state.json"),
+            1,
+        );
+
+        let events_req = Arc::clone(&events);
+        let paused_req = Arc::clone(&paused);
+        let present_req = Arc::clone(&present);
+        let running_req = Arc::clone(&running);
+        let web_id_req = web_id.clone();
+        let web_name_req = format!("hkg-{run}-container-0");
+        let root_req = root.clone();
+
+        let (recovered, _writes) = with_provider(
+            &env.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                if method == Method::GET
+                    && (path == format!("/v1.53/containers/{web_id_req}/json")
+                        || path == format!("/v1.53/containers/{web_name_req}/json"))
+                {
+                    if !present_req.load(Ordering::SeqCst) {
+                        return Err(CandidateError::new("engine_not_found", "removed"));
+                    }
+                    let receipt_req: Receipt = state::read(&root_req.join("state.json")).unwrap();
+                    return Ok(container_json(
+                        &receipt_req,
+                        running_req.load(Ordering::SeqCst),
+                        paused_req.load(Ordering::SeqCst),
+                    ));
+                }
+                if method == Method::POST
+                    && path == format!("/v1.53/containers/{web_id_req}/unpause")
+                {
+                    events_req.lock().unwrap().push("unpause".into());
+                    paused_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::POST
+                    && path.starts_with(&format!("/v1.53/containers/{web_id_req}/stop"))
+                {
+                    assert!(
+                        !paused_req.load(Ordering::SeqCst),
+                        "stop must not run while container is paused"
+                    );
+                    events_req.lock().unwrap().push("stop".into());
+                    running_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                if method == Method::DELETE
+                    && path == format!("/v1.53/containers/{web_id_req}?v=true")
+                {
+                    events_req.lock().unwrap().push("delete".into());
+                    present_req.store(false, Ordering::SeqCst);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected request {method} {path}");
+            },
+            |script, _, _| {
+                if script.contains("startup-absent-v1") {
+                    "startup-absent-v1\n".into()
+                } else if script.contains("startup-cleanup-v1") {
+                    "startup-cleanup-v1\n".into()
+                } else {
+                    super::super::super::STORAGE_BARRIER_DONE.into()
+                }
+            },
+            || {
+                let (runtime, mut receipt, _) = make_sleeping_relay_setup(&env, run, &web_id);
+                let control_root = runtime.endpoint().runtime_root().to_path_buf();
+                receipt.phase = "sleeping".into();
+                attach_host_dependency_service(&mut receipt);
+                state::write(&root.join("state.json"), &receipt).unwrap();
+                kill_foreground_and_relay_owner(&env.candidate, run, &control_root, runtime);
+
+                let selection =
+                    crate::provider::graph::foreground_owner(&env.candidate, run).unwrap();
+                assert_eq!(selection["phase"], "sleeping");
+                assert_eq!(selection["foreground"], "exited");
+                assert_eq!(selection["cross_boot_relay"], true);
+                let expected_sha = selection["receipt_sha256"].as_str().unwrap().to_owned();
+
+                crate::provider::graph::recover_live_owner(&env.candidate, run, &expected_sha)
+                    .unwrap()
+            },
+        );
+
+        agent.join().unwrap();
+        assert_eq!(recovered["recovered"], true);
+        assert_eq!(recovered["same_boot"], true);
+        assert_eq!(recovered["publisher_retired"], true);
+        assert_eq!(recovered["phase"], "stopped-data-retained");
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            *recorded,
+            vec!["unpause", "stop_relay_listener", "stop", "delete"]
+        );
     }
 }

@@ -19,7 +19,10 @@ import {
   normalizeNativeProfiles,
 } from "../backends/native-project-run.ts";
 import {
+  extractWokenContainerIdentity,
   isSleepingReceiptPhase,
+  matchesWokenContainerIdentity,
+  type WokenContainerIdentity,
   waitForWokenReadiness,
   wakeNativeProjectRun,
 } from "../backends/native-project-sleep.ts";
@@ -512,6 +515,7 @@ export async function answerNativeAlreadyRunning(opts: {
   const loadRun = opts.loadRun ?? loadNativeProjectRun;
   let observed: {
     state: NativeAlreadyRunning;
+    sleepingContainers: WokenContainerIdentity | null;
     projectName: string;
     branch: string | null;
     matches: boolean;
@@ -562,6 +566,10 @@ export async function answerNativeAlreadyRunning(opts: {
     }
     observed = {
       state,
+      sleepingContainers:
+        state.kind === "sleeping"
+          ? extractWokenContainerIdentity(result.items)
+          : null,
       branch,
       saved,
       project,
@@ -599,6 +607,14 @@ export async function answerNativeAlreadyRunning(opts: {
     throw nativeSelectionMismatchRefusal(selection, opts.selection);
   }
   if (observed.state.kind === "sleeping") {
+    const expectedContainers = observed.sleepingContainers;
+    if (!expectedContainers) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (containers_changed).",
+      });
+    }
     const woken = await (opts.wake ?? wakeNativeProjectRun)({
       runtime: opts.native,
       projectRoot: observed.project.projectRoot,
@@ -642,6 +658,16 @@ export async function answerNativeAlreadyRunning(opts: {
           "Native project woke from sleep, but readiness could not be confirmed (run_changed).",
       });
     }
+    if (
+      afterWake.status === "observed" &&
+      !matchesWokenContainerIdentity(afterWake.items, expectedContainers)
+    ) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (containers_changed).",
+      });
+    }
     let postState = classifyPostWake(afterWake);
     if (postState.kind === "partial") {
       if (postState.resumable) {
@@ -655,6 +681,7 @@ export async function answerNativeAlreadyRunning(opts: {
     if (opts.wait === true && postState.readiness === "warming") {
       const waited = await waitForWokenReadiness({
         expectedRun: woken.run,
+        expectedContainers,
         initial: postState,
         observe: () =>
           observePs({

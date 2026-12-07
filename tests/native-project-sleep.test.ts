@@ -1376,6 +1376,7 @@ test("waitForWokenReadiness fails closed with run_changed when observed run chan
   let observeCalls = 0;
   const result = await waitForWokenReadiness({
     expectedRun: run.run,
+    expectedContainers: new Map([["db", containerId]]),
     initial: {
       kind: "running",
       started: [],
@@ -1406,6 +1407,44 @@ test("waitForWokenReadiness fails closed with run_changed when observed run chan
   });
   expect(observeCalls).toBe(1);
   expect(result).toEqual({ kind: "unconfirmed", reason: "run_changed" });
+});
+
+test("waitForWokenReadiness fails closed with containers_changed when container IDs change under the same run ID", async () => {
+  const replacementContainer = "9".repeat(64);
+  let observeCalls = 0;
+  const result = await waitForWokenReadiness({
+    expectedRun: run.run,
+    expectedContainers: new Map([["db", containerId]]),
+    initial: {
+      kind: "running",
+      started: [],
+      completed: [],
+      warming: ["db"],
+      readiness: "warming",
+    },
+    timeoutMs: 2000,
+    pollIntervalMs: 5,
+    observe: async () => {
+      observeCalls += 1;
+      return {
+        status: "observed",
+        run: run.run,
+        phase: "ready-observed",
+        items: [
+          {
+            service: "db",
+            container: replacementContainer,
+            state: "running",
+            health: "healthy",
+            readiness: "healthy",
+            exitCode: null,
+          },
+        ],
+      };
+    },
+  });
+  expect(observeCalls).toBe(1);
+  expect(result).toEqual({ kind: "unconfirmed", reason: "containers_changed" });
 });
 
 test("answerNativeAlreadyRunning fails closed when run changes during --wait polling or fallback ps", async () => {
@@ -1575,7 +1614,186 @@ test("answerNativeAlreadyRunning fails closed when run changes during --wait pol
   expect(fallbackPsCalls).toBe(2);
 });
 
-test("startNativeProject foreground wake fails closed when saved run changes during --wait or fallback ps", async () => {
+test("answerNativeAlreadyRunning fails closed with containers_changed when containers are replaced under the same run ID", async () => {
+  const { runtime, scope } = await makeScope();
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  const configFile = join(scope.projectDir, "hack.config.json");
+  await writeFile(
+    composeFile,
+    "services:\n  db:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+  await writeFile(
+    configFile,
+    JSON.stringify({
+      name: "sleep-container-change",
+      dev_host: "sleep-container-change.hack",
+    }),
+    "utf8"
+  );
+  const project: ProjectContext = {
+    projectRoot: scope.projectRoot,
+    projectDirName: ".hack",
+    projectDir: scope.projectDir,
+    composeFile,
+    envFile: join(scope.projectDir, ".env"),
+    configFile,
+  };
+  const savedRun: NativeProjectRun = {
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+  };
+  const replacementContainer = "5".repeat(64);
+  const sleepingPs = {
+    backend: "native" as const,
+    status: "observed" as const,
+    run: run.run,
+    phase: "sleeping",
+    items: [
+      {
+        service: "db",
+        container: containerId,
+        phase: "started",
+        state: "paused",
+        health: "unhealthy",
+        exitCode: null,
+        readiness: "healthy" as const,
+      },
+    ],
+  };
+
+  // Case 1: wake.services reports a replacement container ID under the same run ID.
+  await expect(
+    answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      wait: false,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => sleepingPs,
+      wake: async () => ({
+        run: run.run,
+        phase: "ready-observed",
+        containersUnpaused: 1,
+        alreadyAwake: false,
+        elapsedMs: 10,
+        services: [
+          {
+            service: "db",
+            container: replacementContainer,
+            state: "running",
+            health: "healthy",
+            readiness: "healthy",
+            exitCode: null,
+          },
+        ],
+      }),
+    })
+  ).rejects.toThrow("containers_changed");
+
+  // Case 2: wake omits services and fallback observePs returns a replacement container under the same run ID.
+  let fallbackCalls = 0;
+  await expect(
+    answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      wait: false,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => {
+        fallbackCalls += 1;
+        if (fallbackCalls === 1) {
+          return sleepingPs;
+        }
+        return {
+          ...sleepingPs,
+          phase: "ready-observed",
+          items: [
+            {
+              service: "db",
+              container: replacementContainer,
+              phase: "started",
+              state: "running",
+              health: "healthy",
+              exitCode: null,
+              readiness: "healthy" as const,
+            },
+          ],
+        };
+      },
+      wake: async () => ({
+        run: run.run,
+        phase: "ready-observed",
+        containersUnpaused: 1,
+        alreadyAwake: false,
+        elapsedMs: 10,
+      }),
+    })
+  ).rejects.toThrow("containers_changed");
+  expect(fallbackCalls).toBe(2);
+
+  // Case 3: --wait poll observes a replacement container ID under the same run ID (same-run restore/recreate).
+  let waitCalls = 0;
+  await expect(
+    answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      wait: true,
+      waitTimeoutMs: 2000,
+      waitPollIntervalMs: 5,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => {
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          return sleepingPs;
+        }
+        return {
+          ...sleepingPs,
+          phase: "ready-observed",
+          items: [
+            {
+              service: "db",
+              container: replacementContainer,
+              phase: "started",
+              state: "running",
+              health: "healthy",
+              exitCode: null,
+              readiness: "healthy" as const,
+            },
+          ],
+        };
+      },
+      wake: async () => ({
+        run: run.run,
+        phase: "ready-observed",
+        containersUnpaused: 1,
+        alreadyAwake: false,
+        elapsedMs: 10,
+        services: [
+          {
+            service: "db",
+            container: containerId,
+            state: "running",
+            health: "unhealthy",
+            readiness: "healthy",
+            exitCode: null,
+          },
+        ],
+      }),
+    })
+  ).rejects.toThrow("containers_changed");
+  expect(waitCalls).toBe(2);
+});
+
+test("startNativeProject foreground wake fails closed when saved run or container generation changes", async () => {
   const initialRun: NativeProjectRun = {
     ...run,
     effectiveEnvName: null,
@@ -1596,16 +1814,22 @@ test("startNativeProject foreground wake fails closed when saved run changes dur
   const generation = "f".repeat(64);
   const replacementContainer = "6".repeat(64);
 
-  const makeReplacementSnapshot = () => ({
+  const makeDbSnapshot = (opts: {
+    readonly targetRun: NativeProjectRun;
+    readonly phase: string;
+    readonly container: string;
+    readonly state: string;
+    readonly health: string;
+  }) => ({
     receipt: {
-      ...replacementRun,
-      plan_id: replacementRun.planId,
-      phase: "ready-observed",
+      ...opts.targetRun,
+      plan_id: opts.targetRun.planId,
+      phase: opts.phase,
       resources: {
         "container:db": {
           kind: "container",
           key: "db",
-          id: replacementContainer,
+          id: opts.container,
           phase: "started",
           readiness: "healthy",
         },
@@ -1614,11 +1838,29 @@ test("startNativeProject foreground wake fails closed when saved run changes dur
     journal_incomplete: false,
     observations: {
       "container:db": {
-        state: "running",
-        health: "healthy",
+        state: opts.state,
+        health: opts.health,
       },
     },
   });
+
+  const makeSleepingDbSnapshot = () =>
+    makeDbSnapshot({
+      targetRun: initialRun,
+      phase: "sleeping",
+      container: containerId,
+      state: "paused",
+      health: "unhealthy",
+    });
+
+  const makeReplacementSnapshot = () =>
+    makeDbSnapshot({
+      targetRun: replacementRun,
+      phase: "ready-observed",
+      container: replacementContainer,
+      state: "running",
+      health: "healthy",
+    });
 
   const replaceSavedRun = async (next: NativeProjectRun) => {
     const current = await loadNativeProjectRun(scope);
@@ -1650,7 +1892,7 @@ test("startNativeProject foreground wake fails closed when saved run changes dur
       if (wakeReplacedMapping) {
         return makeReplacementSnapshot();
       }
-      return makeSnapshot("sleeping", "paused");
+      return makeSleepingDbSnapshot();
     }
     if (opts.args[1] === "owner-status") {
       return {
@@ -1722,7 +1964,7 @@ test("startNativeProject foreground wake fails closed when saved run changes dur
       if (fallbackReplaced) {
         return makeReplacementSnapshot();
       }
-      return makeSnapshot("sleeping", "paused");
+      return makeSleepingDbSnapshot();
     }
     if (opts.args[1] === "owner-status") {
       return {
@@ -1761,4 +2003,277 @@ test("startNativeProject foreground wake fails closed when saved run changes dur
       dependencies: { invoke: invokeFallbackChange },
     })
   ).rejects.toThrow("run_changed");
+
+  // Reset saved mapping to the original sleeping run for Case 3 & Case 4 (same run ID, recreated container).
+  await replaceSavedRun(initialRun);
+
+  // Case 3: same run ID is restored/recreated with a new container ID before the first --wait poll -> containers_changed.
+  let sameRunRecreated = false;
+  const invokeSameRunWaitChange = (async (opts: {
+    readonly args: readonly string[];
+  }) => {
+    if (opts.args[1] === "retained-preflight") {
+      throw new NativeRuntimeRequestError({
+        message: "owner running",
+        nativeCode: "graph_foreground_owner_running",
+      });
+    }
+    if (opts.args[1] === "inspect" || opts.args[1] === "status") {
+      if (sameRunRecreated) {
+        return makeDbSnapshot({
+          targetRun: initialRun,
+          phase: "ready-observed",
+          container: replacementContainer,
+          state: "running",
+          health: "healthy",
+        });
+      }
+      return makeSleepingDbSnapshot();
+    }
+    if (opts.args[1] === "owner-status") {
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        phase: "sleeping",
+        generation,
+        foreground_alive: true,
+        runtime_verified: true,
+      };
+    }
+    if (opts.args[1] === "wake") {
+      sameRunRecreated = true;
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 1,
+        already_awake: false,
+        elapsed_ms: 8,
+        services: [
+          {
+            service: "db",
+            container: containerId,
+            state: "running",
+            health: "unhealthy",
+            readiness: "healthy",
+            exit_code: null,
+          },
+        ],
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expect(
+    startNativeProject({
+      runtime,
+      scope,
+      composeFile,
+      sharedSource: true,
+      watchPool: false,
+      waitForReady: true,
+      before: async () => ({ cleanup: async () => {} }),
+      dependencies: { invoke: invokeSameRunWaitChange },
+    })
+  ).rejects.toThrow("containers_changed");
+
+  // Case 4: wake omits services and fallback observeWoken reads a recreated container under the same run ID -> containers_changed.
+  let sameRunFallbackRecreated = false;
+  const invokeSameRunFallbackChange = (async (opts: {
+    readonly args: readonly string[];
+  }) => {
+    if (opts.args[1] === "retained-preflight") {
+      throw new NativeRuntimeRequestError({
+        message: "owner running",
+        nativeCode: "graph_foreground_owner_running",
+      });
+    }
+    if (opts.args[1] === "inspect" || opts.args[1] === "status") {
+      if (sameRunFallbackRecreated) {
+        return makeDbSnapshot({
+          targetRun: initialRun,
+          phase: "ready-observed",
+          container: replacementContainer,
+          state: "running",
+          health: "healthy",
+        });
+      }
+      return makeSleepingDbSnapshot();
+    }
+    if (opts.args[1] === "owner-status") {
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        phase: "sleeping",
+        generation,
+        foreground_alive: true,
+        runtime_verified: true,
+      };
+    }
+    if (opts.args[1] === "wake") {
+      sameRunFallbackRecreated = true;
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 1,
+        already_awake: false,
+        elapsed_ms: 8,
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expect(
+    startNativeProject({
+      runtime,
+      scope,
+      composeFile,
+      sharedSource: true,
+      watchPool: false,
+      waitForReady: false,
+      before: async () => ({ cleanup: async () => {} }),
+      dependencies: { invoke: invokeSameRunFallbackChange },
+    })
+  ).rejects.toThrow("containers_changed");
+});
+
+test("nativeProjectDown recovers sleeping, sleep-intent, and wake-intent runs with dead owners on the same boot and after pool stop", async () => {
+  for (const sleepPhase of [
+    "sleeping",
+    "sleep-intent",
+    "wake-intent",
+  ] as const) {
+    // Same-boot recovery (plain `hack down` and `hack down --recover`) when foreground owner exited.
+    for (const recover of [false, true]) {
+      const { runtime, scope } = await makeScope();
+      const calls: string[] = [];
+      let recovered = false;
+      const result = await nativeProjectDown({
+        runtime,
+        scope,
+        recover,
+        invoke: async (request) => {
+          const command = request.args[1] ?? "";
+          calls.push(command);
+          if (command === "cleanup") {
+            throw new NativeRuntimeRequestError({
+              message: "foreground owner recovery required",
+              nativeCode: "graph_owner_recovery",
+            });
+          }
+          if (command === "foreground-owner") {
+            return {
+              version: 1,
+              run: run.run,
+              owner: run.owner,
+              phase: sleepPhase,
+              foreground: "exited",
+              receipt_sha256: "f".repeat(64),
+              cross_boot_relay: true,
+              cross_boot_start: false,
+              cross_boot_stop: false,
+              live_owner_recovery: null,
+              dead_owner_recovery: null,
+            };
+          }
+          if (command === "recover-live-owner") {
+            recovered = true;
+            return {
+              run: run.run,
+              phase: "stopped-data-retained",
+              recovered: true,
+              data_retained: true,
+              publisher_retired: true,
+              same_boot: true,
+            };
+          }
+          if (command === "managed-hostname-authority") {
+            return { authority: { present: false } };
+          }
+          expect(command).toBe("inspect");
+          return makeSnapshot(
+            recovered ? "stopped-data-retained" : sleepPhase,
+            recovered ? "absent" : "paused"
+          );
+        },
+      });
+      expect(result).toMatchObject({ status: "stopped", dataPreserved: true });
+      expect(calls).toContain("recover-live-owner");
+    }
+
+    // Cross-boot recovery (`hack down --recover`) after the VM pool stopped.
+    const { runtime, scope } = await makeScope();
+    const calls: string[] = [];
+    let poolUp = false;
+    let recovered = false;
+    const result = await nativeProjectDown({
+      runtime,
+      scope,
+      recover: true,
+      invoke: async (request) => {
+        const command = request.args[1] ?? "";
+        calls.push(command);
+        if (command === "inspect") {
+          if (!poolUp) {
+            throw new NativeRuntimeRequestError({
+              message: "runtime not running",
+              nativeCode: "runtime_not_running",
+            });
+          }
+          return makeSnapshot(
+            recovered ? "stopped-data-retained" : sleepPhase,
+            recovered ? "absent" : "paused"
+          );
+        }
+        if (command === "foreground-owner") {
+          return {
+            version: 1,
+            run: run.run,
+            owner: run.owner,
+            phase: sleepPhase,
+            foreground: "exited",
+            receipt_sha256: "f".repeat(64),
+            cross_boot_relay: true,
+            cross_boot_start: false,
+            cross_boot_stop: false,
+            live_owner_recovery: null,
+            dead_owner_recovery: poolUp ? "f".repeat(64) : null,
+          };
+        }
+        if (command === "up") {
+          poolUp = true;
+          return { ok: true };
+        }
+        if (command === "recover-cleanup") {
+          recovered = true;
+          return {
+            run: run.run,
+            phase: "stopped-data-retained",
+            recovered: true,
+            data_retained: true,
+            publisher_retired: true,
+          };
+        }
+        if (command === "retire-recovered-publisher") {
+          return {
+            run: run.run,
+            publisher_retired: true,
+            data_retained: true,
+          };
+        }
+        if (command === "managed-hostname-authority") {
+          return { authority: { present: false } };
+        }
+        throw new Error(`unexpected command: ${request.args.join(" ")}`);
+      },
+    });
+    expect(result).toMatchObject({
+      status: "stopped",
+      dataPreserved: true,
+      runtimeStarted: true,
+    });
+    expect(calls).toContain("up");
+    expect(calls).toContain("recover-cleanup");
+  }
 });

@@ -370,14 +370,70 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export type WokenContainerIdentity = ReadonlyMap<string, string>;
+
+/**
+ * Extract the exact `(service -> containerId)` generation identity from a
+ * service list. Returns `null` when the list is empty, has duplicate services,
+ * or any service lacks a valid 64-hex container ID so callers fail closed
+ * rather than accepting unpinned replacement containers.
+ */
+export function extractWokenContainerIdentity(
+  items: readonly Pick<NativeProjectWakeService, "service" | "container">[]
+): WokenContainerIdentity | null {
+  if (items.length === 0) {
+    return null;
+  }
+  const map = new Map<string, string>();
+  for (const item of items) {
+    if (
+      typeof item.container !== "string" ||
+      !WAKE_CONTAINER_ID.test(item.container) ||
+      map.has(item.service)
+    ) {
+      return null;
+    }
+    map.set(item.service, item.container);
+  }
+  return map;
+}
+
+/**
+ * True iff `items` represents the exact same service set and per-service
+ * 64-hex container IDs as `expected` (blocking a retained restore that reuses
+ * the run ID while replacing containers).
+ */
+export function matchesWokenContainerIdentity(
+  items: readonly Pick<NativeProjectWakeService, "service" | "container">[],
+  expected: WokenContainerIdentity
+): boolean {
+  if (expected.size === 0 || items.length !== expected.size) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (seen.has(item.service)) {
+      return false;
+    }
+    const expectedId = expected.get(item.service);
+    if (expectedId === undefined || item.container !== expectedId) {
+      return false;
+    }
+    seen.add(item.service);
+  }
+  return seen.size === expected.size;
+}
+
 /**
  * When `up --wait` wakes a sleeping project whose healthchecks are still
  * refreshing (`readiness === "warming"`), poll read-only `ps` until every
- * running service refreshes to `ready`, or fail closed if any service exits,
- * owner confirmation is lost, or the deadline expires.
+ * running service of that exact woken container generation refreshes to
+ * `ready`, or fail closed if any service exits, container/run identity
+ * changes, owner confirmation is lost, or the deadline expires.
  */
 export async function waitForWokenReadiness(opts: {
   readonly expectedRun: string;
+  readonly expectedContainers: WokenContainerIdentity;
   readonly initial: Extract<WokenServicesState, { readonly kind: "running" }>;
   readonly observe: () => Promise<{
     readonly status: string;
@@ -389,6 +445,9 @@ export async function waitForWokenReadiness(opts: {
   readonly pollIntervalMs?: number;
   readonly signal?: AbortSignal;
 }): Promise<WokenReadinessWaitResult> {
+  if (opts.expectedContainers.size === 0) {
+    return { kind: "unconfirmed", reason: "containers_changed" };
+  }
   if (opts.initial.readiness === "ready") {
     return opts.initial;
   }
@@ -426,6 +485,9 @@ export async function waitForWokenReadiness(opts: {
       polled.items.length === 0
     ) {
       return { kind: "unconfirmed", reason: polled.phase ?? "unobserved" };
+    }
+    if (!matchesWokenContainerIdentity(polled.items, opts.expectedContainers)) {
+      return { kind: "unconfirmed", reason: "containers_changed" };
     }
     const classified = classifyWokenServices(polled.items, {
       phase: polled.phase,

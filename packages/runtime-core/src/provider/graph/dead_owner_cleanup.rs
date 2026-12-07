@@ -62,7 +62,12 @@ fn selected(receipt: &Receipt) -> Result<String, CandidateError> {
 fn live(phase: &str) -> bool {
     matches!(
         phase,
-        "ready-observed" | STARTED_OBSERVED | SLEEP_INTENT | SLEEPING | WAKE_INTENT
+        "ready-observed"
+            | STARTED_OBSERVED
+            | SLEEP_INTENT
+            | SLEEPING
+            | WAKE_INTENT
+            | "reconciled-cleanup-only"
     )
 }
 

@@ -131,7 +131,13 @@ pub(super) fn verify_receipt(root: &Path, original: &Receipt) -> Result<(), Cand
             && !matches!(
                 current.phase.as_str(),
                 "cleanup-intent" | "stopped-data-retained"
-            ))
+            )
+            && !(matches!(
+                current.phase.as_str(),
+                "wake-intent" | "reconciled-cleanup-only"
+            ) && (super::sleep::is_sleep_phase(&original.phase)
+                || !original.sleep_pending.is_empty()
+                || !original.wake_pending.is_empty())))
     {
         return Err(refused());
     }

@@ -22,12 +22,12 @@ pub(super) const SLEEP_INTENT: &str = "sleep-intent";
 pub(super) const SLEEPING: &str = "sleeping";
 pub(super) const WAKE_INTENT: &str = "wake-intent";
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 std::thread_local! {
     static SLEEP_FAULT_POINT: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) fn with_sleep_fault<T>(point: &'static str, f: impl FnOnce() -> T) -> T {
     struct Guard(Option<&'static str>);
     impl Drop for Guard {
@@ -40,7 +40,7 @@ pub(super) fn with_sleep_fault<T>(point: &'static str, f: impl FnOnce() -> T) ->
     f()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn maybe_fault(point: &str) -> Result<(), CandidateError> {
     let triggered = SLEEP_FAULT_POINT.with(|slot| slot.borrow().as_deref() == Some(point));
     if triggered {
@@ -838,7 +838,7 @@ pub fn sleep(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> 
             if needs_write {
                 state::write(&root.join("state.json"), &receipt)?;
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             maybe_fault("sleep-after-arm")?;
 
             let outcomes = dispatch_pause_chunk(&engine, chunk);
@@ -1052,7 +1052,7 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
             if needs_write {
                 state::write(&root.join("state.json"), &receipt)?;
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "macos"))]
             maybe_fault("wake-after-arm")?;
 
             let outcomes = dispatch_unpause_chunk(&engine, chunk);
@@ -1188,10 +1188,13 @@ fn verify_none_paused(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), Cand
 ///   gone, so `sleep_pending` and `wake_pending` are cleared immediately.
 /// - On the same boot, entries already proven settled by inspection are
 ///   removed. If any crash-ambiguous `sleep_pending` or `wake_pending` entry
-///   remains, cleanup commits `cleanup-intent` durably first (permanently
-///   locking out `sleep` and `wake` for this container generation), thaws any
-///   currently paused containers, and retains the ambiguous pending IDs on disk
-///   until `cleanup_owned_impl` removes the containers and proves absence.
+///   remains, cleanup commits `reconciled-cleanup-only` durably first (unless
+///   `cleanup-intent` is already active), permanently locking out `sleep` and
+///   `wake` for this container generation while keeping pre-enrollment
+///   foreground-owner crashes recoverable on the same boot (with peers running)
+///   and across a pool stop. It then thaws any currently paused containers and
+///   retains the ambiguous pending IDs on disk until `cleanup_owned_impl`
+///   commits `cleanup-intent`, removes the containers, and proves absence.
 /// - When no ambiguous pending entry exists, cleanup records `wake-intent` and
 ///   fences its own unpause wave with `wake_pending` before `stop_relay_listener`,
 ///   `cleanup-intent`, or `shutdown::stop_owned` runs.
@@ -1226,7 +1229,7 @@ pub(super) fn thaw_for_cleanup(
         if changed {
             state::write(&root.join("state.json"), receipt)?;
         }
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "macos"))]
         maybe_fault("thaw-after-cross-boot-clear")?;
     } else {
         let mut changed = false;
@@ -1272,12 +1275,20 @@ pub(super) fn thaw_for_cleanup(
 
     if has_ambiguous_pending {
         // Permanently lock out `sleep` and `wake` for this container generation
-        // before overriding any crash-ambiguous pending entry. Pending IDs stay
-        // recorded until `cleanup_owned_impl` proves container absence.
-        if receipt.phase != "cleanup-intent" {
+        // before overriding any crash-ambiguous pending entry. Commit
+        // `reconciled-cleanup-only` (unless `cleanup-intent` is already active)
+        // so a foreground-owner crash before relay cleanup enrollment remains
+        // selectable by same-boot and cross-boot dead-owner recovery. Pending
+        // IDs stay recorded until `cleanup_owned_impl` proves container absence.
+        if !matches!(
+            receipt.phase.as_str(),
+            "cleanup-intent" | "reconciled-cleanup-only"
+        ) {
             fence()?;
-            receipt.set_phase("cleanup-intent");
+            receipt.set_phase("reconciled-cleanup-only");
             state::write(&root.join("state.json"), receipt)?;
+            #[cfg(all(test, target_os = "macos"))]
+            maybe_fault("thaw-after-ambiguous-lockout")?;
         }
         for chunk in to_unpause.chunks(execution::MAX_WAVE_CONCURRENCY) {
             fence()?;

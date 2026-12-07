@@ -256,18 +256,32 @@ fn stop_listeners(
         for binding in service.bindings.values() {
             let process = binding.process.ok_or_else(refused)?;
             verify()?;
-            engine.guest().stop_orphan_relay_listener(
-                crate::provider::lifecycle::RelayLaunch {
-                    container: resource.id.as_deref().ok_or_else(refused)?,
-                    uid,
-                    gid,
-                    slot: binding.slot,
-                    port: binding.port,
-                    address: dependency_address(binding.slot, &binding.aliases)?,
-                },
-                process,
-                Duration::from_secs(15),
-            )?;
+            let address = dependency_address(binding.slot, &binding.aliases)?;
+            let container = resource.id.as_deref().ok_or_else(refused)?;
+            let stop = || {
+                engine.guest().stop_orphan_relay_listener(
+                    crate::provider::lifecycle::RelayLaunch {
+                        container,
+                        uid,
+                        gid,
+                        slot: binding.slot,
+                        port: binding.port,
+                        address,
+                    },
+                    process,
+                    Duration::from_secs(15),
+                )
+            };
+            if let Err(err) = stop() {
+                if !receipt.sleep_pending.is_empty()
+                    && super::sleep::thaw_paused_for_cleanup_retry(engine, receipt, &verify)?
+                {
+                    verify()?;
+                    stop()?;
+                } else {
+                    return Err(err);
+                }
+            }
         }
     }
     Ok(())
@@ -523,6 +537,13 @@ pub fn recover_live_owner(
         Ok(())
     };
     if !intent.listeners_retired {
+        if super::sleep::is_sleep_phase(&receipt.phase)
+            || !receipt.sleep_pending.is_empty()
+            || !receipt.wake_pending.is_empty()
+        {
+            super::sleep::thaw_for_cleanup(&engine, &mut receipt, &root, false, &verify)?;
+            verify()?;
+        }
         stop_listeners(&engine, &receipt, &verify)?;
         verify()?;
         intent.listeners_retired = true;

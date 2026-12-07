@@ -130,7 +130,7 @@ fn sleep_pending_progress_allowed(original: &Receipt, current: &Receipt) -> bool
         return false;
     }
     match current.phase.as_str() {
-        "sleep-intent" | "wake-intent" | "cleanup-intent" => true,
+        "sleep-intent" | "wake-intent" | "reconciled-cleanup-only" | "cleanup-intent" => true,
         "stopped-data-retained" | "removed" => current.sleep_pending.is_empty(),
         _ => false,
     }
@@ -143,7 +143,7 @@ fn wake_pending_progress_allowed(original: &Receipt, current: &Receipt) -> bool 
     }
     match current.phase.as_str() {
         "sleep-intent" => current.wake_pending.is_subset(&original.wake_pending),
-        "wake-intent" | "cleanup-intent" => current
+        "wake-intent" | "reconciled-cleanup-only" | "cleanup-intent" => current
             .wake_pending
             .iter()
             .all(|id| original.wake_pending.contains(id) || owned_container_id(original, id)),

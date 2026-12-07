@@ -1,0 +1,203 @@
+# Linux KVM development runtime
+
+The owned v5.1 `hack-vmm` and `hack-vm-agent` can run EROFS-backed containers on
+Linux x86_64 with KVM, without SmolVM or dockerd in the guest. This is a development
+component path, **not full Linux qualification of the native project CLI**.
+The installed preview workflow still targets Apple Silicon macOS.
+
+## Prerequisites and build
+
+Use the repository-pinned Rust, Zig and Bun versions. The host must provide a
+writable `/dev/kvm`; the worker opens it read/write and requires KVM API version
+12 before invoking libkrun. It never changes device permissions.
+
+```sh
+cargo build --release --manifest-path packages/hack-vm-agent/Cargo.toml \
+  --target x86_64-unknown-linux-musl
+cargo build --release --manifest-path packages/hack-vmm/Cargo.toml
+cargo build --release --manifest-path packages/hack-image-store/Cargo.toml
+```
+
+Provide a Linux libkrun built with block-device and network support and the
+**matching libkrunfw ABI**. The qualified build used smol-machines/libkrun commit
+`cc8bb9001f0c055cb9d0157680f06cafa6984640` with `BLK=1 NET=1`, and
+libkrunfw 5.6.2 (guest Linux 6.12.109). That fork loads `libkrunfw.so.5`;
+an ABI-6 firmware is not a substitute and must not be renamed to ABI 5.
+These are source development dependencies, not new release pins.
+
+An explicit `--libkrun` path takes precedence over `HACK_LIBKRUN_PATH`, absolute
+`LD_LIBRARY_PATH` directories and conventional installation directories. Discovery
+does not interpret the ld.so cache or custom ld.so.conf. Set `LD_LIBRARY_PATH`
+to the matching firmware's directory before launching; discovery of libkrun alone
+does not guarantee its firmware dependencies can load.
+
+Build an amd64 Alpine rootfs, ingest it with `hack-image-store ingest` using
+`--block-size=4k`, then stage the agent using `hack-vmm stage-rootfs`. The stager
+installs the agent at `/init`; configure `agent_launch.exec_path` as `/init` and
+`agent_launch.argv` as `["--init"]`, not `/sbin/hack-vm-agent`. Use the VMM configuration schema and
+`validate-config` before running. For OCI ingestion the default selector is
+`linux/amd64` on x86_64 and `linux/arm64` on aarch64; an explicit selector overrides
+it. Digest-pinned manifests still have their configuration architecture verified.
+This is a behavior change for single-architecture images too: ingesting amd64 on
+an arm64 Mac now needs explicit `--platform=linux/amd64`. A variant-qualified
+selector must be confirmed by the image configuration; use `linux/arm64` for
+configurations that omit an ARM variant.
+
+Configure unique, task-owned Unix sockets for the control vsock port 5000 and HTTP
+forward port 8080, and attach the 4 KiB EROFS image as `/dev/vda`. Start with two
+vCPUs and 256 MiB. Run `run-container` for a one-container smoke test, then
+`bench-stack` for HTTP, exec, freeze/thaw and two-container shutdown. Use `--help`
+for the complete command options. Linux workers are bound to their launcher with
+`PR_SET_PDEATHSIG`; the spawning thread must outlive the worker, including when
+using the library API. Do not launch from a short-lived thread or an expiring
+blocking-task pool thread. Normal shutdown still waits for and reaps the worker.
+
+For example, after staging and ingestion, use absolute paths in this minimal
+configuration (replace every placeholder and keep sockets inside your workspace):
+
+```json
+{
+  "initial_vcpus": 2,
+  "max_vcpus": 2,
+  "initial_memory_mib": 256,
+  "max_memory_mib": 256,
+  "root_dir": "/absolute/workspace/staged-rootfs",
+  "disable_implicit_init": true,
+  "agent_launch": { "exec_path": "/init", "argv": ["--init"] },
+  "disks": [
+    { "id": "alpine", "path": "/absolute/workspace/alpine.4k.erofs", "read_only": true }
+  ],
+  "vsock_bridges": [
+    { "port": 5000, "host_socket_path": "/absolute/workspace/control.sock" },
+    { "port": 8080, "host_socket_path": "/absolute/workspace/http.sock" }
+  ]
+}
+```
+
+```sh
+hack-vmm stage-rootfs --agent /absolute/path/to/hack-vm-agent \
+  --out-dir /absolute/workspace/staged-rootfs --json
+hack-image-store ingest --tar /absolute/workspace/alpine-amd64.tar \
+  --store /absolute/workspace/image-store --block-size=4k --json
+hack-vmm validate-config --config /absolute/workspace/vm.json
+hack-vmm run-container --config /absolute/workspace/vm.json \
+  --libkrun /absolute/path/to/libkrun.so.2.0.0 \
+  --erofs-device /dev/vda --json -- /bin/sh -c 'uname -m; cat /etc/alpine-release'
+```
+
+Use the ingest result's `erofs_path` in `disks[0].path`, rather than assuming its
+content-addressed filename. Acquire an amd64 rootfs tar from a trusted source;
+when exporting a task-owned Docker container, remove that container after export.
+The harness does not independently establish that the native EROFS image came
+from the Docker `--image` digest: the operator must preserve that provenance.
+
+## Reproducible comparison
+
+The repository harness requires a prepared VMM configuration and locally cached,
+digest-pinned amd64 Alpine image. Use a new output directory for each run:
+
+```sh
+LD_LIBRARY_PATH=/absolute/path/to/firmware-directory \
+  bun scripts/bench-owned-vmm-linux.ts \
+    --vmm /absolute/path/to/hack-vmm \
+    --config /absolute/path/to/vm.json \
+    --libkrun /absolute/path/to/libkrun.so.2.0.0 \
+    --image alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab \
+    --out .tmp/owned-vmm-linux-bench --trials 5
+```
+
+The harness alternates Compose and KVM order and verifies HTTP status/body, exec,
+native worker exit, exact Docker command preservation, graceful Docker exits and
+Compose cleanup. It writes each native report and accumulated `samples.json`.
+Docker must already be running; no system service, DNS or trust changes are made.
+
+### December 4, 2026 observations
+
+Base source `27da85820` plus the Linux development patch; Linux 7.2.15 x86_64,
+Intel i9-10850K (20 logical CPUs), approximately 32 GiB RAM; Rust 1.97.1,
+Zig 0.15.2, Bun 1.4.4 and Docker 29.9.2. Five trials per runtime; images/rootfs
+were already cached. Numbers are medians, with min–max in parentheses:
+The table uses the corrected five-trial cohort. Subsequent three-trial harness
+verification is separate and is not combined with these samples.
+
+| Measurement | Owned KVM runtime | Docker Compose |
+| --- | --- | --- |
+| VM spawn to agent ready | 113.23 ms (105.34–115.73) | Not applicable |
+| VM-ready plus first-container RPC, summed intervals | 127.44 ms (124.99–146.88) | Not applicable |
+| Two-service start to HTTP | 43.19 ms (36.42–47.84), VM already ready | 413.50 ms (393.75–1073.59), prewarmed engine |
+| HTTP request | 0.90 ms (0.89–1.02), AF_VSOCK | 0.81 ms (0.78–0.84), published TCP |
+| Exec | 10.77 ms (10.76–10.79), agent protocol | 69.69 ms (67.47–70.98), Compose client |
+| Two-container stop | 11.08 ms (10.86–11.22), summed guest RPCs | 223.09 ms (195.81–617.95), Compose client |
+| Memory observation | 85.66 MiB (85.20–86.18), VM worker RSS | 3.96 MiB (3.93–4.04), container process-tree RSS sum |
+
+Native freeze/thaw medians were 1.286/0.101 ms. One-second idle CPU measurements
+were median 0%, range 0–1% for the VM worker plus parent, and median/range 0% for
+Docker container processes. Kernel tick resolution is 10 ms: this is **not proof
+of zero CPU use**. Builds/tests were not run concurrently by this task during
+the corrected cohort; unrelated shared-host activity was not controlled.
+
+For context, the supplied M5 Max Wave 7 observations were 83–88 ms VM boot,
+32.0 ms warm two-service start, 0.96 ms HTTP and 11.4 ms exec. This older x86_64
+host did **not** beat those boot/start observations; its exec and HTTP observations
+were slightly lower. Different CPUs, kernels and measurement cohorts prevent a
+platform-efficiency conclusion. macOS physical footprint and Linux RSS are not
+interchangeable memory measures.
+
+These boundaries differ: native start excludes VM boot, native stop excludes VM
+shutdown, and Compose includes client startup. The VM has 2 vCPUs/256 MiB; each
+Docker service has 1 CPU/64 MiB. Docker's shared dockerd/containerd overhead is
+excluded from RSS/CPU, shared pages may be counted twice, and Linux RSS is not
+macOS physical footprint. Do not infer engine-level memory savings or a matched
+end-to-end CLI speedup. Earlier trial data with Compose dollar interpolation is
+invalid; the harness now preserves and verifies shell commands before accepting
+results. Cross-host M5 numbers are context, not a controlled hardware comparison.
+
+## Remaining integration work
+
+- Runtime-core can observe Linux process birth, executable, UID, RSS, zombies and
+  host memory telemetry. Its supported-host admission and graph execution remain
+  macOS-specific. Authoring fixture tests on Linux do not prove live project up.
+  Linux birth uses monotonic start ticks plus a persisted boot UUID, never wall
+  clock btime. Legacy Linux records without a boot UUID remain uncertain while
+  their PID is alive. An executable replaced on disk is deliberately refused
+  (`/proc/PID/exe` reports ` (deleted)`); this fails closed and may require the
+  existing process to exit before recovery. A root-run executable census is not
+  supported, because kernel threads do not expose an executable.
+  Legacy recovery paths that compare process birth to an epoch-valued host boot
+  timestamp do not accept Linux monotonic identities; those paths still need
+  UUID-based host-boot integration.
+  SmolVM network-update `pid_start_time` and relay/dependency ancestor start
+  selections likewise need explicit Linux monotonic/boot-UUID contracts before
+  their macOS execution gates can open. Linux termination uses a pidfd, then
+  revalidates the full retained identity before signalling that pinned target.
+  Kernels or seccomp profiles without pidfd support fail with `stop_uncertain`;
+  there is no fallback to a PID-only signal.
+- Opening host-endpoint discovery or graph rebind requires
+  a Linux original-parent/subreaper ownership contract, such as retained
+  spawn-time supervisor identity. Procfs current-parent snapshots alone cannot
+  distinguish original parents from adoption by a same-user subreaper.
+  Foreground ownership still needs Linux ancestry/listener identity, peer
+  credentials, event notifications and host boot identity implementations in
+  place of libproc, getpeereid, kqueue and sysctl. Opening graph CLI cfg gates
+  without those implementations is not a port.
+- Runtime-core's lifecycle still constructs SmolVM and its graph speaks the
+  existing engine API. Replacing that with owned-agent protocol operations needs
+  an adapter and lifecycle integration, not removal of platform checks alone.
+  `provider/lifecycle/backend/mod.rs` is intentionally unchanged for coordination.
+- The TypeScript project platform policy still assumes native arm64, and installed
+  Linux selection, routing, DNS and HTTPS trust are not qualified by these trials.
+- The Linux PSI/meminfo sampler is observed by the live benchmark. This does not
+  qualify an automatic pressure-driven resize loop. It samples host-wide signals,
+  not a containing cgroup's memory.pressure/current/max; missing/malformed VMM
+  signals retain the existing Normal fallback, while admission telemetry can
+  report Unknown. Do not use it as cgroup OOM protection.
+
+### Direct host containers
+
+Do not run the PID-1 guest agent directly on the host. Its container implementation
+performs privileged EROFS/OverlayFS mounts and cgroup operations, including
+`cgroup.subtree_control`. A VM-less mode would require dedicated mount/user/PID
+namespaces, delegated cgroups, explicit ownership, privilege boundaries and crash
+cleanup. It may avoid VM overhead, but is not a safe shortcut to the missing
+runtime-core adapter. KVM is the exercised isolation boundary here.
+

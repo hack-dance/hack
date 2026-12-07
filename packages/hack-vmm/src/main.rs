@@ -14,6 +14,7 @@ use hack_vmm::{
         DEFAULT_STACK_HTTP_REQUESTS, DEFAULT_STACK_VSOCK_PORT, ErofsVerifySpec, LiveBootOptions,
         LiveBootRunner, LiveContainerOptions, run_vmm_worker, stage_minimal_rootfs,
     },
+    preflight::discover_libkrun,
 };
 use serde::Serialize;
 use std::{
@@ -163,9 +164,9 @@ where
                 let mount_point = iter
                     .next()
                     .ok_or_else(|| "missing <mount_point> after '--verify-erofs'".to_owned())?;
-                let rel_path = iter
-                    .next()
-                    .ok_or_else(|| "missing <rel_path> after '--verify-erofs <mount_point>'".to_owned())?;
+                let rel_path = iter.next().ok_or_else(|| {
+                    "missing <rel_path> after '--verify-erofs <mount_point>'".to_owned()
+                })?;
                 verify_erofs_args = Some((mount_point, rel_path));
             }
             "--erofs-device" => {
@@ -206,8 +207,8 @@ where
 
     let config =
         config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
-    let libkrun =
-        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    let libkrun = discover_libkrun(libkrun)
+        .ok_or_else(|| "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned())?;
     let verify_erofs = verify_erofs_args.map(|(mount_point, rel_path)| {
         ErofsVerifySpec::new(mount_point, rel_path).with_device(erofs_device)
     });
@@ -258,8 +259,9 @@ where
                     other => return Err(format!("unknown flag for 'inspect-abi': {other}")),
                 }
             }
-            let libkrun = libkrun
-                .ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+            let libkrun = discover_libkrun(libkrun).ok_or_else(|| {
+                "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned()
+            })?;
             Ok(Command::InspectAbi { libkrun })
         }
         "validate-config" => {
@@ -527,10 +529,12 @@ where
 
     let config =
         config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
-    let libkrun =
-        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    let libkrun = discover_libkrun(libkrun)
+        .ok_or_else(|| "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned())?;
     if erofs_devices.is_empty() {
-        return Err("at least one '--erofs-device <dev>' is required for 'run-container'".to_owned());
+        return Err(
+            "at least one '--erofs-device <dev>' is required for 'run-container'".to_owned(),
+        );
     }
     if argv.is_empty() {
         return Err("missing container command after '--'".to_owned());
@@ -672,8 +676,8 @@ where
 
     let config =
         config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
-    let libkrun =
-        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    let libkrun = discover_libkrun(libkrun)
+        .ok_or_else(|| "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned())?;
     if erofs_devices.is_empty() {
         return Err("at least one '--erofs-device <dev>' is required for 'bench-stack'".to_owned());
     }
@@ -976,11 +980,10 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
             };
             let report = LiveBootRunner::new().run_container(&options)?;
             if json {
-                let text =
-                    serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
-                        context: "serializing live container report",
-                        reason: err.to_string(),
-                    })?;
+                let text = serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
+                    context: "serializing live container report",
+                    reason: err.to_string(),
+                })?;
                 return Ok((format!("{text}\n"), ExitCode::SUCCESS));
             }
             let warm_line = report
@@ -1073,11 +1076,10 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
             };
             let report = LiveBootRunner::new().bench_stack(&options)?;
             if json {
-                let text =
-                    serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
-                        context: "serializing bench-stack report",
-                        reason: err.to_string(),
-                    })?;
+                let text = serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
+                    context: "serializing bench-stack report",
+                    reason: err.to_string(),
+                })?;
                 return Ok((format!("{text}\n"), ExitCode::SUCCESS));
             }
             let trim_line = report

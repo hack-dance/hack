@@ -427,6 +427,8 @@ fn cli_ingest_oci_parallel_multi_layer_and_dedup() {
             "4k",
             "--ref",
             "img:cli-oci",
+            "--platform",
+            "linux/arm64",
             "--json",
         ])
         .output()
@@ -473,6 +475,7 @@ fn cli_ingest_oci_parallel_multi_layer_and_dedup() {
             store_dir.to_str().unwrap(),
             "--block-size=4k",
             "--ref=img:cli-oci-2",
+            "--platform=linux/arm64",
         ])
         .output()
         .expect("run ingest-oci dedup");

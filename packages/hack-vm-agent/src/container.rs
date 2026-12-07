@@ -17,8 +17,7 @@ use hack_vm_protocol::{ContainerSummary, MAX_CONTAINER_OUTPUT_BYTES, Response};
 use std::{io, path::Path};
 
 /// Default `PATH` injected inside a container when the caller omits `PATH=...`.
-const DEFAULT_CONTAINER_PATH: &str =
-    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const DEFAULT_CONTAINER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Maximum combined stdout + stderr bytes packed into one container response frame,
 /// leaving headroom below `MAX_FRAME` for the header, container ID, and timing fields.
 const MAX_COMBINED_OUTPUT_BYTES: usize = MAX_CONTAINER_OUTPUT_BYTES - 1024;
@@ -346,7 +345,8 @@ pub fn bound_container_outputs(
         } else {
             half_budget
         };
-        let stderr_budget = MAX_COMBINED_OUTPUT_BYTES.saturating_sub(stdout_budget.min(stdout.len()));
+        let stderr_budget =
+            MAX_COMBINED_OUTPUT_BYTES.saturating_sub(stdout_budget.min(stdout.len()));
         stdout = sanitize_and_truncate_output(stdout.as_bytes(), stdout_budget);
         stderr = sanitize_and_truncate_output(stderr.as_bytes(), stderr_budget);
     }
@@ -373,7 +373,8 @@ pub fn bound_container_output_bytes(
         } else {
             half_budget
         };
-        let stderr_budget = MAX_COMBINED_OUTPUT_BYTES.saturating_sub(stdout_budget.min(stdout.len()));
+        let stderr_budget =
+            MAX_COMBINED_OUTPUT_BYTES.saturating_sub(stdout_budget.min(stdout.len()));
         stdout.truncate(stdout_budget);
         stderr.truncate(stderr_budget);
     }
@@ -796,9 +797,8 @@ mod linux_runtime {
 
     fn open_readonly_cloexec(path: &Path, directory: bool) -> io::Result<OwnedFd> {
         let cpath = path_to_cstring(path)?;
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | if directory { libc::O_DIRECTORY } else { 0 };
+        let flags =
+            libc::O_RDONLY | libc::O_CLOEXEC | if directory { libc::O_DIRECTORY } else { 0 };
         // SAFETY: `cpath` is a valid NUL-terminated C string.
         let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
         if fd < 0 {
@@ -897,8 +897,8 @@ mod linux_runtime {
             upper_dir.display(),
             work_dir.display()
         );
-        let overlay_opts_cstr = CString::new(overlay_opts)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let overlay_opts_cstr =
+            CString::new(overlay_opts).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let merged_cstr = path_to_cstring(&merged_dir)?;
         // SAFETY: All CString pointers remain live for the duration of `mount(2)`.
         let ov_rc = unsafe {
@@ -918,7 +918,10 @@ mod linux_runtime {
         // Ensure /proc and /dev mount points exist inside the merged rootfs before fork().
         let _ = fs::create_dir_all(merged_dir.join("dev"));
         let _ = fs::create_dir_all(merged_dir.join("proc"));
-        let overlay_mount_us = overlay_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let overlay_mount_us = overlay_start
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
 
         Ok((merged_dir, merged_cstr, erofs_mount_us, overlay_mount_us))
     }
@@ -1145,7 +1148,11 @@ mod linux_runtime {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: if err_stream_closed { -1 } else { err_stream_r_fd },
+                    fd: if err_stream_closed {
+                        -1
+                    } else {
+                        err_stream_r_fd
+                    },
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -1156,7 +1163,8 @@ mod linux_runtime {
                 },
             ];
             // SAFETY: `pfds` is a valid 3-element array with owned/negative fds.
-            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
+            let ready =
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
             if ready == 0 && child_status.is_some() {
                 break;
             }
@@ -1196,7 +1204,11 @@ mod linux_runtime {
         Ok((exit_code, stdout_buf, stderr_buf, exec_us))
     }
 
-    fn wait_cgroup_frozen_state(cgroup_dir: &Path, expected: bool, timeout: Duration) -> io::Result<bool> {
+    fn wait_cgroup_frozen_state(
+        cgroup_dir: &Path,
+        expected: bool,
+        timeout: Duration,
+    ) -> io::Result<bool> {
         let events_path = cgroup_dir.join("cgroup.events");
         let deadline = Instant::now() + timeout;
         loop {
@@ -1306,7 +1318,11 @@ mod linux_runtime {
     }
 
     impl OsContainerRuntime {
-        fn set_cgroup_frozen(&self, id: &str, target_frozen: bool) -> io::Result<ContainerFreezeOutcome> {
+        fn set_cgroup_frozen(
+            &self,
+            id: &str,
+            target_frozen: bool,
+        ) -> io::Result<ContainerFreezeOutcome> {
             let start = Instant::now();
             let cgroup_dir = {
                 let mut slots = self
@@ -1333,7 +1349,8 @@ mod linux_runtime {
 
             let val = if target_frozen { b"1\n" } else { b"0\n" };
             fs::write(cgroup_dir.join("cgroup.freeze"), val)?;
-            let actual = wait_cgroup_frozen_state(&cgroup_dir, target_frozen, Duration::from_secs(2))?;
+            let actual =
+                wait_cgroup_frozen_state(&cgroup_dir, target_frozen, Duration::from_secs(2))?;
 
             {
                 let mut slots = self
@@ -1380,7 +1397,8 @@ mod linux_runtime {
 
             // Prepare all C strings and pointer arrays BEFORE fork() so post-fork code
             // calls strictly async-signal-safe syscalls with zero heap allocations.
-            let resolved_exec = resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
+            let resolved_exec =
+                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
             let exec_cstr = CString::new(resolved_exec)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             let argv_cstrings: Vec<CString> = input
@@ -1612,7 +1630,10 @@ mod linux_runtime {
             })
         }
 
-        fn start_container(&self, input: &ContainerStartInput) -> io::Result<ContainerStartOutcome> {
+        fn start_container(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartOutcome> {
             let start_time = Instant::now();
             {
                 let mut slots = self
@@ -1641,15 +1662,17 @@ mod linux_runtime {
             // memory.current accounting work even when memory_max_mib == 0.
             let mem_limit = (input.memory_max_mib > 0)
                 .then(|| u64::from(input.memory_max_mib).saturating_mul(1024 * 1024));
-            let cgroup_procs_cstr =
-                if let Some((leaf, procs_cstr)) = setup_cgroup_leaf("hack-ctr", &input.id, seq, mem_limit) {
-                    guard.set_cgroup_dir(leaf);
-                    Some(procs_cstr)
-                } else {
-                    None
-                };
+            let cgroup_procs_cstr = if let Some((leaf, procs_cstr)) =
+                setup_cgroup_leaf("hack-ctr", &input.id, seq, mem_limit)
+            {
+                guard.set_cgroup_dir(leaf);
+                Some(procs_cstr)
+            } else {
+                None
+            };
 
-            let resolved_exec = resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
+            let resolved_exec =
+                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
             let exec_cstr = CString::new(resolved_exec)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             let argv_cstrings: Vec<CString> = input
@@ -1773,7 +1796,8 @@ mod linux_runtime {
                         // Attach ONLY grandchild B (container PID 1) to the container cgroup so
                         // freezing the cgroup never freezes monitor Child A.
                         if let Some(ref cg_procs) = cgroup_procs_cstr {
-                            let fd = libc::open(cg_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                            let fd =
+                                libc::open(cg_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
                             if fd >= 0 {
                                 let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
                                 let _ = libc::close(fd);
@@ -1849,8 +1873,10 @@ mod linux_runtime {
             drop(pid_w);
             drop(err_w);
 
-            let pid_bytes = read_fd_until_eof_bounded(pid_r.as_raw_fd(), 4, Duration::from_secs(10));
-            let err_bytes = read_fd_until_eof_bounded(err_r.as_raw_fd(), 8, Duration::from_secs(10));
+            let pid_bytes =
+                read_fd_until_eof_bounded(pid_r.as_raw_fd(), 4, Duration::from_secs(10));
+            let err_bytes =
+                read_fd_until_eof_bounded(err_r.as_raw_fd(), 8, Duration::from_secs(10));
 
             if pid_bytes.len() != 4 || !err_bytes.is_empty() {
                 // SAFETY: Reap failed monitor child before returning error.
@@ -1962,7 +1988,8 @@ mod linux_runtime {
                 .as_ref()
                 .and_then(|cg| path_to_cstring(&cg.join("cgroup.procs")).ok());
 
-            let resolved_exec = resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
+            let resolved_exec =
+                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
             let exec_cstr = CString::new(resolved_exec)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             let argv_cstrings: Vec<CString> = input
@@ -2325,10 +2352,7 @@ mod tests {
             resolve_container_exec_path(&dir, "mytool", &[]),
             "/usr/bin/mytool"
         );
-        assert_eq!(
-            resolve_container_exec_path(&dir, "/bin/sh", &[]),
-            "/bin/sh"
-        );
+        assert_eq!(resolve_container_exec_path(&dir, "/bin/sh", &[]), "/bin/sh");
         assert_eq!(
             resolve_container_exec_path(&dir, "missing-bin", &[]),
             "missing-bin"

@@ -145,8 +145,8 @@ jobs:
                     relocated_cli=true ;;
                 esac
                 case "$path" in
-                  packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md) ;;
-                  packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|tests/models/tla/guest-execution/*)
+                  packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md|packages/hack-vmm/*.md|packages/hack-image-store/*.md) ;;
+                  packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|packages/hack-vmm/*|packages/hack-image-store/*|tests/models/tla/guest-execution/*)
                     linux_rust=true ;;
                 esac
                 case "$path" in
@@ -1199,6 +1199,18 @@ jobs:
             cargo build --locked --release --target aarch64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl
           cargo test --locked --target x86_64-unknown-linux-musl
+
+      - name: Test hack-vmm crate
+        run: |
+          cargo fmt --check --manifest-path packages/hack-vmm/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/hack-vmm/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path packages/hack-vmm/Cargo.toml
+
+      - name: Test hack-image-store crate
+        run: |
+          cargo fmt --check --manifest-path packages/hack-image-store/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/hack-image-store/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path packages/hack-image-store/Cargo.toml
 
   test:
     # The required `test` check (repository ruleset) for `next` and `main`. It

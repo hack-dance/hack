@@ -232,7 +232,8 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
 
   `tests/missing-project-error-code.test.ts` pins each command that takes `--path`.
 - Known Hack errors and closed native runtime refusals print their message only, never a stack
-  trace; set `HACK_DEBUG=1` to add the stack. Unexpected exceptions always print their stack.
+  trace; set `HACK_DEBUG=1` to add the stack's frames after the message (the message is not
+  printed again). Unexpected exceptions always print their stack.
 - `--no-interactive` (or `HACK_NO_INTERACTIVE=1`) is a global flag: commands never prompt — they
   apply documented defaults or fail fast with `E_INTERACTIVE_REQUIRED`.
 - A run whose stdin or stdout is not a TTY (piped input, an agent harness, CI) is treated the same

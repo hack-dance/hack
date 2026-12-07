@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-state" viewBox="0 0 1046 652" width="1046" height="652" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_tw:var(--pele-title-weight,bold);--_fm:var(--pele-font-mono,Geist Mono);font:15px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,Geist)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="state" data-theme="light"><style><![CDATA[/* Hack Dance house theme for Pele 1.9.x: ink on cream (fleet palette B). Light by default; dark via [data-theme=dark].
+   Colour only for meaning (house classes). Never resize label text: Pele sized label boxes for its own font size. */
+.pele {
+  --pele-font: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --pele-font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, monospace;
+  --pele-bg: #F3EFE3;
+  --pele-fg: #1D1D1B;
+  --pele-muted: #3D3C37;
+  --pele-line: #3D3C37;
+  --pele-surface: #FBF9F1;
+  --pele-surface-alt: #E8E4D8;
+  --pele-border: #66625A;
+  --pele-accent: #1D1D1B;
+  --pele-critical: #C2461F;
+  --pele-error: #C2461F;
+  --pele-radius: 8px;
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: #5b3df5; --pele-series-2: #0e9f8a; --pele-series-3: #e08a00; --pele-series-4: #d6345a;
+  --pele-series-5: #2f7de1; --pele-series-6: #8a5cf6; --pele-series-7: #4f9d2d; --pele-series-8: #a0674b;
+  /* semantic state tints (house classes) */
+  --hd-live: #4B4790;  --hd-live-bg: #E6E4F0;
+  --hd-wait: #34506E;  --hd-wait-bg: #D3DBE5;
+  --hd-ok:   #3A7A2E;  --hd-ok-bg:   #E2EBD9;
+  --hd-fail: #C2461F;  --hd-fail-bg: #F5E0D6;
+  --hd-idle: #8A8576;  --hd-idle-bg: #E8E4D8;
+  background: var(--pele-bg);
+}
+.pele[data-theme="dark"], [data-theme="dark"] .pele {
+  --pele-bg: #11100E;
+  --pele-fg: #EDE8D9;
+  --pele-muted: #C9C3B2;
+  --pele-line: #C9C3B2;
+  --pele-surface: #191815;
+  --pele-surface-alt: #1B1A17;
+  --pele-border: #8F897A;
+  --pele-accent: #EDE8D9;
+  --pele-critical: #FF7A52;
+  --pele-error: #FF7A52;
+  --pele-series-1: #9a86ff; --pele-series-2: #3fd1b8; --pele-series-3: #ffb547; --pele-series-4: #ff6b8b;
+  --pele-series-5: #6aa8ff; --pele-series-6: #c4a5ff; --pele-series-7: #8fd16a; --pele-series-8: #d29b7f;
+  --hd-live: #A39CE0;  --hd-live-bg: #24223A;
+  --hd-wait: #9DB4CF;  --hd-wait-bg: #22303D;
+  --hd-ok:   #7CC25E;  --hd-ok-bg:   #1C2A17;
+  --hd-fail: #FF7A52;  --hd-fail-bg: #33190F;
+  --hd-idle: #7A7466;  --hd-idle-bg: #1B1A17;
+}
+/* polish */
+.pele .pele-edge path { stroke-width: 1.4px; stroke-linecap: round; }
+.pele .pele-edge-label rect { fill: var(--pele-bg); }
+.pele .pele-edge-label text { fill: var(--pele-muted); }
+.pele .pele-cluster-label, .pele .pele-title { letter-spacing: .01em; }
+.pele .pele-node > rect, .pele .pele-node > path, .pele .pele-node > polygon, .pele .pele-node > circle, .pele .pele-node > ellipse { stroke-width: 1.2px; }
+/* house semantic classes: in Mermaid write `classDef live stroke-width:1.6px` + `class X live` */
+.pele .live > rect, .pele .live > path, .pele .live > polygon, .pele .live > circle, .pele .live > ellipse { fill: var(--hd-live-bg) !important; stroke: var(--hd-live) !important; }
+.pele .wait > rect, .pele .wait > path, .pele .wait > polygon, .pele .wait > circle, .pele .wait > ellipse { fill: var(--hd-wait-bg) !important; stroke: var(--hd-wait) !important; }
+.pele .ok   > rect, .pele .ok   > path, .pele .ok   > polygon, .pele .ok > circle, .pele .ok > ellipse { fill: var(--hd-ok-bg)   !important; stroke: var(--hd-ok)   !important; }
+.pele .fail > rect, .pele .fail > path, .pele .fail > polygon, .pele .fail > circle, .pele .fail > ellipse { fill: var(--hd-fail-bg) !important; stroke: var(--hd-fail) !important; }
+.pele .idle > rect, .pele .idle > path, .pele .idle > polygon, .pele .idle > circle, .pele .idle > ellipse { fill: var(--hd-idle-bg) !important; stroke: var(--hd-idle) !important; stroke-dasharray: 4 3; }
+.pele .live .pele-label { fill: var(--hd-live); font-weight: 600; }
+.pele .wait .pele-label { fill: var(--hd-wait); font-weight: 600; }
+.pele .ok   .pele-label { fill: var(--hd-ok);   font-weight: 600; }
+.pele .fail .pele-label { fill: var(--hd-fail); font-weight: 600; }
+.pele .idle .pele-label { fill: var(--hd-idle); }
+]]></style><text class="pele-title" font-weight="var(--_tw)" text-anchor="middle" xml:space="preserve"><tspan x="523" y="40.75">EngineReads · one binding</tspan></text><g transform="translate(0,35)"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-transition" data-id="edge0"><path d="M388.38,38C388.38,48.75 612.94,51.82 612.94,62.57L612.94,134.07"/><path class="pele-marker" d="M612.94,141.07L609.58,133.07L616.3,133.07Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge1"><path d="M388.38,38C388.38,75.04 78.76,75.04 78.76,112.07L78.76,251.26C78.76,282.77 802.5,295.26 802.5,326.76L802.5,331.76"/><path class="pele-marker" d="M802.5,338.76L799.14,330.76L805.86,330.76Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge2"><path d="M665.21,154.57C691.21,146.57 691.21,178.57 671.9,172.63"/><path class="pele-marker" d="M665.21,170.57L673.85,169.71L671.87,176.13Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge3"><path d="M612.94,184.07L612.94,213.07C612.94,221.68 802.5,224.66 802.5,233.26L802.5,331.76"/><path class="pele-marker" d="M802.5,338.76L799.14,330.76L805.86,330.76Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge4"><path d="M612.94,184.07L612.94,213.07C612.94,269.92 311.33,269.92 311.33,326.76L311.33,393.76C311.33,451.09 349.24,451.09 349.24,508.42L349.24,504.92"/><path class="pele-marker" d="M349.24,511.92L345.88,503.92L352.6,503.92Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge5"><path d="M802.5,381.76L802.5,393.76C802.5,408.5 876.65,408.5 876.65,423.23L876.65,504.92"/><path class="pele-marker" d="M876.65,511.92L873.29,503.92L880.01,503.92Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge6"><path d="M802.5,381.76L802.5,393.76C802.5,406.93 538.8,410.06 538.8,423.23L538.8,447.23C538.8,477.83 349.24,477.83 349.24,508.42L349.24,504.92"/><path class="pele-marker" d="M349.24,511.92L345.88,503.92L352.6,503.92Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge7"><path d="M910.99,525.42C936.99,517.42 936.99,549.42 917.68,543.48"/><path class="pele-marker" d="M910.99,541.42L919.62,540.56L917.64,546.99Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge8"><path d="M377.24,525.42C403.24,517.42 403.24,549.42 383.93,543.48"/><path class="pele-marker" d="M377.24,541.42L385.87,540.56L383.9,546.99Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="unchecked----note-9-unchecked"><path d="M440.4,162.57L560.67,162.57"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="trusted----note-10-trusted"><path d="M719.57,360.26L763.57,360.26"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="direct----note-11-direct"><path d="M688.06,533.42L842.31,533.42"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="cli----note-12-cli"><path d="M200.97,533.42L321.24,533.42"/></g></g><g class="pele-edge-labels" font-size="13"><g class="pele-edge-label" data-id="edge0"><rect x="565.6" y="64.57" width="94.7" height="20" rx="3" fill="var(--_bg)"/><text x="612.94" y="79.12" text-anchor="middle">Docker context</text></g><g class="pele-edge-label" data-id="edge1"><rect x="26" y="152.57" width="105.53" height="20" rx="3" fill="var(--_bg)"/><text x="78.76" y="167.12" text-anchor="middle">explicit Unix host</text></g><g class="pele-edge-label" data-id="edge2"><rect x="697.21" y="152.57" width="46.27" height="20" rx="3" fill="var(--_bg)"/><text x="720.35" y="167.12" text-anchor="middle">UseCli</text></g><g class="pele-edge-label" data-id="edge3"><rect x="747.56" y="235.26" width="109.88" height="20" rx="3" fill="var(--_bg)"/><text x="802.5" y="249.81" text-anchor="middle">Fence [IDs equal]</text></g><g class="pele-edge-label" data-id="edge4"><rect x="257.83" y="350.26" width="106.98" height="20" rx="3" fill="var(--_bg)"/><text x="311.33" y="364.81" text-anchor="middle">Fence [IDs differ]</text></g><g class="pele-edge-label" data-id="edge5"><rect x="806.18" y="425.23" width="140.94" height="20" rx="3" fill="var(--_bg)"/><text x="876.65" y="439.78" text-anchor="middle">AskVersion [answered]</text></g><g class="pele-edge-label" data-id="edge6"><rect x="480.97" y="425.23" width="115.65" height="20" rx="3" fill="var(--_bg)"/><text x="538.8" y="439.78" text-anchor="middle">AskVersion [failed]</text></g><g class="pele-edge-label" data-id="edge7"><rect x="942.99" y="523.42" width="80.25" height="20" rx="3" fill="var(--_bg)"/><text x="983.11" y="537.97" text-anchor="middle">Send, Finish</text></g><g class="pele-edge-label" data-id="edge8"><rect x="409.24" y="523.42" width="46.27" height="20" rx="3" fill="var(--_bg)"/><text x="432.37" y="537.97" text-anchor="middle">UseCli</text></g></g><g class="pele-nodes"><g class="pele-node pele-state-start" data-id="root_start" transform="translate(388.38,31)"><circle r="7" fill="var(--_l)"/></g><g class="pele-node pele-state live" data-id="unchecked" transform="translate(612.94,162.57)"><rect x="-52.27" y="-21.5" width="104.54" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">unchecked</text></g><g class="pele-node pele-state live" data-id="trusted" transform="translate(802.5,360.26)"><rect x="-38.93" y="-21.5" width="77.85" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">trusted</text></g><g class="pele-node pele-state idle" data-id="cli" transform="translate(349.24,533.42)"><rect x="-28" y="-21.5" width="56" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">cli</text></g><g class="pele-node pele-state ok" data-id="direct" transform="translate(876.65,533.42)"><rect x="-34.34" y="-21.5" width="68.68" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">direct</text></g><g class="pele-note" data-id="unchecked----note-9" transform="translate(343.49,162.57)"><path d="M-96.91,-50.5H88.91L96.91,-42.5V50.5H-96.91Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M88.91,-50.5V-42.5H96.91" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-29.45">A binding is the selection,</tspan><tspan x="0" y="-12.45">the docker executable, the</tspan><tspan x="0" y="4.55">client config, the context</tspan><tspan x="0" y="21.55">entry and the socket. Change</tspan><tspan x="0" y="38.55">starts a new binding here.</tspan></text></g><g class="pele-note" data-id="trusted----note-10" transform="translate(628.81,360.26)"><path d="M-90.77,-33.5H82.77L90.77,-25.5V33.5H-90.77Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M82.77,-33.5V-25.5H90.77" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-12.45">INV SameEngine: a direct</tspan><tspan x="0" y="4.55">request reaches the engine</tspan><tspan x="0" y="21.55">the Docker CLI dials.</tspan></text></g><g class="pele-note" data-id="cli----note-12" transform="translate(117.8,533.42)"><path d="M-83.16,-25H75.16L83.16,-17V25H-83.16Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M75.16,-25V-17H83.16" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-3.95">Every read is the Docker</tspan><tspan x="0" y="13.05">CLI's, as before.</tspan></text></g><g class="pele-note" data-id="direct----note-11" transform="translate(590.78,533.42)"><path d="M-97.27,-59H89.27L97.27,-51V59H-97.27Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M89.27,-59V-51H97.27" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-37.95">INV VersionCurrent: the API</tspan><tspan x="0" y="-20.95">version is the one the CLI</tspan><tspan x="0" y="-3.95">negotiated under this binding.</tspan><tspan x="0" y="13.05">INV NoFallback: a sent read</tspan><tspan x="0" y="30.05">ends in rows or a refusal,</tspan><tspan x="0" y="47.05">never in a CLI rerun.</tspan></text></g></g></g></svg>

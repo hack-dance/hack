@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   nativeComposeEffectReason,
   nativeComposeEffectRefusal,
+  nativeComposeEffectRefusalSummary,
   retainNativeComposeEffectRefusal,
 } from "../src/lib/native-compose-effect-diagnostics.ts";
 import {
@@ -30,6 +31,7 @@ import {
 } from "../src/lib/native-compose-storage-witness-docker-artifact.ts";
 import {
   assertNativeComposeStorageDockerCarrierVolume,
+  NATIVE_COMPOSE_STORAGE_INVENTORY_ATTEMPTS,
   nativeComposeStorageDockerPathsOverlap,
   observeNativeComposeStorageDockerTarget,
 } from "../src/lib/native-compose-storage-witness-docker-inventory.ts";
@@ -539,6 +541,300 @@ test("complete holder inventory keeps a similarly named foreign sibling independ
       "/var/lib/docker/volumes/owned_data/_data"
     )
   ).toBe(false);
+});
+const OWNED = "c".repeat(64);
+const OTHER = "e".repeat(64);
+const HOLDER_ROW = {
+  createdAt,
+  mounts: [] as unknown[],
+  running: true,
+  project: null,
+  instance: null,
+  owner: null,
+  version: null,
+  generation: null,
+  carrier: null,
+  carrierOwner: null,
+  carrierGeneration: null,
+};
+/**
+ * The quiet synthetic engine plus other activity on it. `containers` and
+ * `volumes` name what else the Nth list of that kind shows; `inspect` answers
+ * for another container, or null when it was removed after it was listed.
+ */
+function withEngineActivity(
+  fake: ReturnType<typeof inventory>,
+  activity: {
+    readonly containers?: (list: number) => readonly string[];
+    readonly volumes?: (list: number) => readonly string[];
+    readonly inspect?: (id: string) => Record<string, unknown> | null;
+  }
+) {
+  const counts = { containers: 0, volumes: 0, attempts: 0 };
+  const inspected: string[] = [];
+  let previous = "";
+  const lines = (own: string, others: readonly string[]) =>
+    [own, ...others.map((value) => JSON.stringify(value))]
+      .filter((line) => line !== "")
+      .join("\n");
+  const probe = async (args: readonly string[]): Promise<string> => {
+    // Every attempt opens with the engine identity and then the volume list.
+    const opening = previous === "info" && args[0] === "volume";
+    previous = args[0] ?? "";
+    if (opening) {
+      counts.attempts++;
+    }
+    if (args[0] === "container" && args[1] === "ls") {
+      counts.containers++;
+      return lines(
+        await fake.probe(args),
+        activity.containers?.(counts.containers) ?? []
+      );
+    }
+    if (args[0] === "volume" && args[1] === "ls") {
+      counts.volumes++;
+      return lines(
+        await fake.probe(args),
+        activity.volumes?.(counts.volumes) ?? []
+      );
+    }
+    if (args[0] === "container" && args[1] === "inspect") {
+      const output: string[] = [];
+      for (const id of args.slice(4)) {
+        if (id === OWNED) {
+          output.push(await fake.probe([...args.slice(0, 4), id]));
+          continue;
+        }
+        const row = activity.inspect
+          ? activity.inspect(id)
+          : { ...HOLDER_ROW, id };
+        if (row === null) {
+          throw new Error("synthetic inspect: no such container");
+        }
+        inspected.push(id);
+        output.push(JSON.stringify(row));
+      }
+      return output.join("\n");
+    }
+    return await fake.probe(args);
+  };
+  return { probe, counts, inspected };
+}
+const noEffects = (calls: readonly string[][]) =>
+  calls.every(
+    (args) =>
+      !(
+        args.includes("create") ||
+        args.includes("start") ||
+        args.includes("rm")
+      )
+  );
+
+test("another container that appears during the holder read starts the read again and is not a refusal", async () => {
+  await withBinding(async (current) => {
+    const quiet = await observeNativeComposeStorageDockerTarget({
+      current,
+      engineId,
+      selection,
+      stopped: false,
+      probe: inventory(current).probe,
+    });
+    const fake = inventory(current);
+    // Lists 1 and 2 belong to the first attempt: the other container appears
+    // between them and stays.
+    const engine = withEngineActivity(fake, {
+      containers: (list) => (list >= 2 ? [OTHER] : []),
+    });
+    const target = await observeNativeComposeStorageDockerTarget({
+      current,
+      engineId,
+      selection,
+      stopped: false,
+      probe: engine.probe,
+    });
+    expect(target).toEqual(quiet);
+    expect(engine.counts).toEqual({ containers: 4, volumes: 4, attempts: 2 });
+    // The second attempt read the other container before it was passed over.
+    expect(engine.inspected).toEqual([OTHER]);
+    expect(noEffects(fake.calls)).toBe(true);
+  });
+});
+
+test("another container removed between the list and its inspect starts the read again", async () => {
+  await withBinding(async (current) => {
+    const fake = inventory(current);
+    const engine = withEngineActivity(fake, {
+      containers: (list) => (list === 1 ? [OTHER] : []),
+      inspect: () => null,
+    });
+    const target = await observeNativeComposeStorageDockerTarget({
+      current,
+      engineId,
+      selection,
+      stopped: false,
+      probe: engine.probe,
+    });
+    expect(target.holders).toHaveLength(1);
+    // List 1, the list that confirmed the removal, then one quiet attempt.
+    expect(engine.counts).toEqual({ containers: 4, volumes: 3, attempts: 2 });
+  });
+});
+
+test("an inspect that fails while the container list is unchanged keeps its own failure", async () => {
+  await withBinding(async (current) => {
+    const fake = inventory(current);
+    const engine = withEngineActivity(fake, {
+      containers: () => [OTHER],
+      inspect: () => null,
+    });
+    await expect(
+      observeNativeComposeStorageDockerTarget({
+        current,
+        engineId,
+        selection,
+        stopped: false,
+        probe: engine.probe,
+      })
+    ).rejects.toThrow("synthetic inspect: no such container");
+    expect(engine.counts.attempts).toBe(1);
+  });
+});
+
+test("another volume created during the holder read starts the read again", async () => {
+  await withBinding(async (current) => {
+    const fake = inventory(current);
+    const engine = withEngineActivity(fake, {
+      volumes: (list) => (list >= 2 ? ["other_cache"] : []),
+    });
+    const target = await observeNativeComposeStorageDockerTarget({
+      current,
+      engineId,
+      selection,
+      stopped: false,
+      probe: engine.probe,
+    });
+    expect(target.volume).toEqual({ ...selection, createdAt });
+    expect(engine.counts.attempts).toBe(2);
+  });
+});
+
+test.each([
+  { name: "a foreign holder", foreign: true },
+  { name: "another owned holder", foreign: false },
+] as const)("$name of the selected volume that appears during the read is read and judged, never skipped", async ({
+  foreign,
+}) => {
+  await withBinding(async (current) => {
+    const fake = inventory(current);
+    const engine = withEngineActivity(fake, {
+      containers: (list) => (list >= 2 ? [OTHER] : []),
+      inspect: (id) => ({
+        ...HOLDER_ROW,
+        id,
+        mounts: [
+          {
+            Type: "volume",
+            Name: selection.name,
+            Source: `/var/lib/docker/volumes/${selection.name}/_data`,
+            Destination: "/data",
+            RW: true,
+          },
+        ],
+        project: current.identity.composeProject,
+        instance: current.identity.composeProject,
+        owner: foreign ? "f".repeat(32) : current.identity.ownerToken,
+        version: "1",
+        generation: current.generationId,
+      }),
+    });
+    const observed = observeNativeComposeStorageDockerTarget({
+      current,
+      engineId,
+      selection,
+      stopped: false,
+      probe: engine.probe,
+    });
+    if (foreign) {
+      await expect(observed).rejects.toThrow("values omitted");
+    } else {
+      // The caller compares this target with the one it admitted: two holders
+      // where it admitted one is its refusal.
+      expect((await observed).holders.map((holder) => holder.id)).toEqual([
+        OWNED,
+        OTHER,
+      ]);
+    }
+    expect(engine.counts.attempts).toBe(2);
+    expect(noEffects(fake.calls)).toBe(true);
+  });
+});
+
+test("a selected volume that changes during the read refuses on the first attempt", async () => {
+  await withBinding(async (current) => {
+    const fake = inventory(current);
+    fake.state.drift = true;
+    const engine = withEngineActivity(fake, {
+      containers: (list) => (list >= 2 ? [OTHER] : []),
+    });
+    await expect(
+      observeNativeComposeStorageDockerTarget({
+        current,
+        engineId,
+        selection,
+        stopped: false,
+        probe: engine.probe,
+      })
+    ).rejects.toThrow("values omitted");
+    expect(engine.counts.attempts).toBe(1);
+  });
+});
+
+test("an engine whose containers change through every attempt refuses and names that cause", async () => {
+  await withBinding(async (current) => {
+    const fake = inventory(current);
+    const engine = withEngineActivity(fake, {
+      containers: (list) => (list % 2 === 0 ? [OTHER] : []),
+    });
+    let refusal: unknown;
+    try {
+      await observeNativeComposeStorageDockerTarget({
+        current,
+        engineId,
+        selection,
+        stopped: false,
+        probe: engine.probe,
+      });
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toBeInstanceOf(Error);
+    expect(engine.counts.attempts).toBe(
+      NATIVE_COMPOSE_STORAGE_INVENTORY_ATTEMPTS
+    );
+    expect(engine.counts.containers).toBe(
+      2 * NATIVE_COMPOSE_STORAGE_INVENTORY_ATTEMPTS
+    );
+    expect(nativeComposeEffectReason(refusal)).toBe("engine-inventory-changed");
+    // An observed cause: an expired carrier deadline does not rename it.
+    expect(
+      nativeComposeStorageCarrierBudgetReason({
+        error: refusal,
+        signal: new AbortController().signal,
+        deadline: 0,
+      })
+    ).toBe("engine-inventory-changed");
+    expect(
+      nativeComposeEffectRefusalSummary({
+        native_compose_effect_refusal: {
+          stage: "storage-target",
+          reason: "engine-inventory-changed",
+        },
+      })
+    ).toBe(
+      "Refusal boundary: storage-target (engine-inventory-changed); other containers or volumes on this Docker engine kept changing during the storage check, so retry when that activity settles; values omitted."
+    );
+    expect(noEffects(fake.calls)).toBe(true);
+  });
 });
 function input(): NativeComposeStorageXattrInvocation {
   return {

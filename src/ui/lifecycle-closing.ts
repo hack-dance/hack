@@ -16,12 +16,14 @@ export function writeLifecycleStarted(opts: {
   readonly backend: "compose" | "native";
   readonly durationMs: number;
   readonly warming?: number;
+  /** `restarted` after a restart; the default reads `up in`. */
+  readonly verb?: "up" | "restarted";
 }): void {
   const warming = opts.warming
     ? ` · ${opts.warming} ${opts.warming === 1 ? "route" : "routes"} warming`
     : "";
   createTextOutput().line(
-    `${opts.url ?? "no address"}  up in ${formatDuration(opts.durationMs)} · ${opts.backend}${warming}`
+    `${opts.url ?? "no address"}  ${opts.verb ?? "up"} in ${formatDuration(opts.durationMs)} · ${opts.backend}${warming}`
   );
 }
 
@@ -36,5 +38,20 @@ export function writeLifecycleStopped(
     result: opts?.unchanged
       ? duration
       : `stopped · ${opts?.retained ? "data retained · " : ""}${duration}`,
+  });
+}
+
+/**
+ * The line after the stopped line of `hack down --remove-data`: how many data
+ * volumes it removed, or that the project had none.
+ */
+export function writeLifecycleDataRemoved(count: number): void {
+  createTextOutput().stepRows([])({
+    status: "ok",
+    name: "data",
+    result:
+      count === 0
+        ? "no data volumes"
+        : `removed · ${count} ${count === 1 ? "volume" : "volumes"}`,
   });
 }

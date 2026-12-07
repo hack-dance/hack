@@ -86,6 +86,12 @@ edit PATH, and ends with:
 Installed the Compose backend. The native backend is Apple Silicon macOS only.
 ```
 
+Install at run time, not during a container image build. The channel root
+records its directory's identity, and a root built into an image layer, copied,
+or restored from a filesystem snapshot has a new one; the manager then refuses
+it and says so. In a Dockerfile-based environment, run the installer in the
+environment's setup or start step instead.
+
 Running projects needs a Docker-compatible engine and Docker Compose, as on any
 Compose install. For everyday Linux use, install stable `hack` instead; see
 [Install](../versions/v5/install.md).
@@ -313,9 +319,9 @@ See [ignore rules](../env.md#ignore-rules-committed-hackgitignore).
 ### Printed commands name your launcher
 
 Stable `hack` stays on your PATH, so a candidate never tells you to run a
-bare `hack`. Commands it prints, such as the next steps of `upgrade check` and
-`upgrade apply`, the `native setup` fix and the Compose-backend hint, name the
-launcher the command ran through:
+bare `hack`. Commands it prints, such as the next steps of `init`,
+`global install`, `upgrade check` and `upgrade apply`, the `native setup` fix and
+the Compose-backend hint, name the launcher the command ran through:
 
 | You ran | Printed commands start with |
 | --- | --- |

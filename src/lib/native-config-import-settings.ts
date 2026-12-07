@@ -37,6 +37,8 @@ const APPLIED: ReadonlySet<string> = new Set([
   "requires",
   // Sets the project origin and HACK_DEV_HOST like legacy (HACK-2854).
   "dev_host",
+  // Derives the v4 OAuth alias host (HACK-2854).
+  "oauth",
 ]);
 const APPLICATION_PENDING: ReadonlySet<string> = new Set(
   Object.keys(SETTINGS).filter((key) => !APPLIED.has(key))

@@ -467,7 +467,7 @@ mod tests {
     fn without_follow_the_existing_output_is_the_whole_read() {
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
-        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let tmp = crate::socket_test_parent();
         for follow in [false, true] {
             let root = crate::test_root::private_test_root(&tmp, "hack-log-no-follow");
             let socket = root.join("engine.sock");

@@ -3,6 +3,7 @@ import { CliUsageError } from "../cli/command.ts";
 import { childEnvironment } from "../lib/child-environment.ts";
 import { HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { parseTimeInput } from "../lib/time.ts";
 import { type LogJsonEntry, parseComposeLogLine } from "../ui/log-json.ts";
 import {
@@ -78,10 +79,13 @@ export function assertNativeLogFlags(options: {
   if (options.follow && options.noFollow) {
     throw new CliUsageError("Cannot combine --follow and --no-follow.");
   }
-  if (options.noFollow && options.timestamps) {
+  // The resolved decision, not only an explicit --no-follow: without a
+  // terminal, logs do not follow unless --follow is given (HACK-2938).
+  const follow = resolveLogsFollow(options);
+  if (!follow && options.timestamps) {
     throw new CliUsageError("Native --timestamps currently requires --follow.");
   }
-  if (options.noFollow && options.since !== undefined) {
+  if (!follow && options.since !== undefined) {
     throw new CliUsageError("Native --since currently requires --follow.");
   }
 }

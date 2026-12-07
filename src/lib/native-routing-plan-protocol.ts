@@ -35,6 +35,8 @@ export type NativeRoutingResolution = {
   readonly project_origin_source?: "route_origin" | "dev_host" | "generated";
   /** The `dev_host` that `routes.origin` overrode, when both are set. */
   readonly overridden_dev_host?: string;
+  /** The v4 OAuth alias origin derived from `oauth` (alias name `oauth`). */
+  readonly derived_oauth_alias?: string;
   readonly aliases: Readonly<Record<string, string>>;
   readonly oauth_alias: string | null;
   readonly open_preference: OpenPreference;
@@ -250,12 +252,15 @@ function originSourceFields(value: Record<string, unknown>): value is Record<
 > & {
   readonly project_origin_source?: NativeRoutingResolution["project_origin_source"];
   readonly overridden_dev_host?: string;
+  readonly derived_oauth_alias?: string;
 } {
   return (
     (value.project_origin_source === undefined ||
       projectOriginSource(value.project_origin_source)) &&
     (value.overridden_dev_host === undefined ||
-      domain(value.overridden_dev_host))
+      domain(value.overridden_dev_host)) &&
+    (value.derived_oauth_alias === undefined ||
+      origin(value.derived_oauth_alias))
   );
 }
 
@@ -271,6 +276,7 @@ export function parseNativeRoutingResolution(
         "project_origin",
         "project_origin_source",
         "overridden_dev_host",
+        "derived_oauth_alias",
         "aliases",
         "oauth_alias",
         "open_preference",
@@ -355,6 +361,9 @@ export function parseNativeRoutingResolution(
     ...(typeof value.overridden_dev_host === "string"
       ? { overridden_dev_host: value.overridden_dev_host }
       : {}),
+    ...(typeof value.derived_oauth_alias === "string"
+      ? { derived_oauth_alias: value.derived_oauth_alias }
+      : {}),
     aliases,
     oauth_alias: value.oauth_alias,
     open_preference: value.open_preference,
@@ -414,10 +423,16 @@ export function nativeRoutingSelectionMatches(opts: {
   const routes = opts.plan.routes;
   const declaredRoutes =
     isRecord(routes) && isRecord(routes.http) ? routes.http : {};
-  const aliases =
-    isRecord(routes) && isRecord(routes.aliases) ? routes.aliases : {};
+  const aliases = expectedAliases({ routes, resolution });
   const selected = opts.plan.services;
-  if (!(isRecord(selected) && sameNames(aliases, resolution.aliases))) {
+  if (
+    !(
+      isRecord(selected) &&
+      sameNames(aliases, resolution.aliases) &&
+      resolution.derived_oauth_alias ===
+        derivedOauthAlias({ plan: opts.plan, resolution })
+    )
+  ) {
     return false;
   }
   return (
@@ -429,6 +444,7 @@ export function nativeRoutingSelectionMatches(opts: {
       devHost: opts.plan.dev_host,
     }) &&
     routingOriginsMatch({
+      plan: opts.plan,
       routes,
       aliases,
       resolution,
@@ -501,7 +517,19 @@ function scopedOriginsMatch(opts: {
     return false;
   }
   for (const [name, base] of Object.entries(opts.resolution.aliases)) {
-    if (opts.item.aliases[name] !== scopedOrigin(opts.route.hostname, base)) {
+    if (
+      opts.item.aliases[name] !==
+      scopedOrigin(
+        opts.route.hostname,
+        aliasBase({
+          name,
+          base,
+          hostname: opts.route.hostname,
+          resolution: opts.resolution,
+          devHost: opts.devHost,
+        })
+      )
+    ) {
       return false;
     }
   }
@@ -535,6 +563,34 @@ function routeBase(opts: {
   return resolution.project_origin;
 }
 
+/**
+ * As for the primary route: under dev_host, a hostname already ending in
+ * `.<branch>` expands under the unbranched derived OAuth alias.
+ */
+function aliasBase(opts: {
+  readonly name: string;
+  readonly base: string;
+  readonly hostname: string;
+  readonly resolution: NativeRoutingResolution;
+  readonly devHost: unknown;
+}): string {
+  const { resolution } = opts;
+  const branch = resolution.branch;
+  const prefix = `https://${branch}.`;
+  if (
+    opts.name === DERIVED_OAUTH_ALIAS &&
+    resolution.derived_oauth_alias === opts.base &&
+    resolution.project_origin_source === "dev_host" &&
+    typeof opts.devHost === "string" &&
+    branch !== undefined &&
+    opts.hostname.endsWith(`.${branch}`) &&
+    opts.base.startsWith(prefix)
+  ) {
+    return `https://${opts.base.slice(prefix.length)}`;
+  }
+  return opts.base;
+}
+
 /** Verify the fixed wire relation only; Rust owns route admission and domain precedence. */
 function scopedOrigin(hostname: string, base: string): string | null {
   if (hostname === "project") {
@@ -549,6 +605,7 @@ function scopedOrigin(hostname: string, base: string): string | null {
 }
 
 function routingOriginsMatch(opts: {
+  readonly plan: Readonly<Record<string, unknown>>;
   readonly routes: unknown;
   readonly aliases: Record<string, unknown>;
   readonly resolution: NativeRoutingResolution;
@@ -556,7 +613,9 @@ function routingOriginsMatch(opts: {
   readonly devHost: unknown;
 }): boolean {
   const { routes, aliases, resolution } = opts;
-  const oauthAlias = isRecord(routes) ? (routes.oauth_alias ?? null) : null;
+  const oauthAlias = isRecord(routes)
+    ? (routes.oauth_alias ?? derivedOauthName(resolution, opts.plan))
+    : derivedOauthName(resolution, opts.plan);
   if (
     oauthAlias !== resolution.oauth_alias ||
     (isRecord(routes) &&
@@ -602,6 +661,148 @@ function routingOriginsMatch(opts: {
     }
   }
   return true;
+}
+
+/**
+ * The OAuth origin a resolution selects: its `oauth_alias`, or a derived
+ * OAuth origin that is the project origin itself (one host serving both).
+ */
+export function nativeOauthOrigin(
+  resolution: NativeRoutingResolution
+): string | undefined {
+  if (resolution.oauth_alias !== null) {
+    return resolution.aliases[resolution.oauth_alias];
+  }
+  return resolution.derived_oauth_alias === resolution.project_origin
+    ? resolution.derived_oauth_alias
+    : undefined;
+}
+
+/** The alias name a derived OAuth alias takes, as in v4. */
+const DERIVED_OAUTH_ALIAS = "oauth";
+const DEFAULT_OAUTH_TLD = "gy";
+const OAUTH_TLD_LABEL = /^[a-z0-9][a-z0-9-]*$/;
+
+/**
+ * The OAuth alias name the compiler selects without routes.oauth_alias: the
+ * derived alias, or a declared alias named `oauth` when oauth is enabled.
+ */
+function derivedOauthName(
+  resolution: NativeRoutingResolution,
+  plan?: Readonly<Record<string, unknown>>
+): string | null {
+  if (
+    resolution.derived_oauth_alias !== undefined &&
+    resolution.derived_oauth_alias !== resolution.project_origin
+  ) {
+    return DERIVED_OAUTH_ALIAS;
+  }
+  const routes = plan?.routes;
+  return isRecord(plan?.oauth) &&
+    plan.oauth.enabled === true &&
+    isRecord(routes) &&
+    isRecord(routes.aliases) &&
+    Object.hasOwn(routes.aliases, DERIVED_OAUTH_ALIAS)
+    ? DERIVED_OAUTH_ALIAS
+    : null;
+}
+
+/** Declared aliases, plus the derived OAuth alias when the compiler added one. */
+function expectedAliases(opts: {
+  readonly routes: unknown;
+  readonly resolution: NativeRoutingResolution;
+}): Record<string, unknown> {
+  const declared =
+    isRecord(opts.routes) && isRecord(opts.routes.aliases)
+      ? opts.routes.aliases
+      : {};
+  // A derived origin equal to the project origin adds no second alias.
+  return opts.resolution.derived_oauth_alias === undefined ||
+    opts.resolution.derived_oauth_alias === opts.resolution.project_origin
+    ? declared
+    : {
+        ...declared,
+        [DERIVED_OAUTH_ALIAS]: { origin: opts.resolution.derived_oauth_alias },
+      };
+}
+
+/** v4's OAuth alias host: `<p>.hack` and `<p>.hack.local` map to `<p>.hack.<tld>`. */
+export function oauthAliasHost(host: string, tld: string): string | null {
+  let alias: string | null = null;
+  if (host.endsWith(".hack.local")) {
+    alias = `${host.slice(0, -"local".length)}${tld}`;
+  } else if (host.endsWith(".hack")) {
+    alias = `${host}.${tld}`;
+  }
+  // As the compiler: a label v4 accepts but that cannot form an origin (a
+  // trailing hyphen, an all-numeric last label) gives no alias.
+  return alias !== null && aliasHostIsValid(alias) ? alias : null;
+}
+
+/** The compiler's host checks for a derived alias, branch prefix included. */
+export function aliasHostIsValid(host: string): boolean {
+  const labels = host.split(".");
+  return (
+    host.length <= 253 &&
+    labels.every((label) => DNS_LABEL.test(label)) &&
+    !NUMERIC_LABEL.test(labels.at(-1) ?? "")
+  );
+}
+
+/** The OAuth tld as v4 reads it; anything but one label falls back to `gy`. */
+export function oauthTld(raw: unknown): string {
+  const label = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return OAUTH_TLD_LABEL.test(label) ? label : DEFAULT_OAUTH_TLD;
+}
+
+/** The derived OAuth alias the compiler must report for this plan (HACK-2854). */
+function derivedOauthAlias(opts: {
+  readonly plan: Readonly<Record<string, unknown>>;
+  readonly resolution: NativeRoutingResolution;
+}): string | undefined {
+  const { plan, resolution } = opts;
+  const oauth = plan.oauth;
+  const routes = plan.routes;
+  if (
+    !(isRecord(oauth) && oauth.enabled === true) ||
+    (isRecord(routes) &&
+      (routes.oauth_alias !== undefined ||
+        (isRecord(routes.aliases) &&
+          Object.hasOwn(routes.aliases, DERIVED_OAUTH_ALIAS))))
+  ) {
+    return;
+  }
+  const pinned = isRecord(routes) && typeof routes.origin === "string";
+  const base = oauthBaseHost({ plan, resolution, pinned });
+  const alias =
+    base === null ? null : oauthAliasHost(base, oauthTld(oauth.tld));
+  if (alias === null) {
+    return;
+  }
+  const branch =
+    !pinned && resolution.branch !== undefined ? `${resolution.branch}.` : "";
+  const host = `${branch}${alias}`;
+  const value = `https://${host}`;
+  // As the compiler: the final host must be valid. An alias equal to the
+  // project origin is still reported; it adds no second alias.
+  return aliasHostIsValid(host) ? value : undefined;
+}
+
+function oauthBaseHost(opts: {
+  readonly plan: Readonly<Record<string, unknown>>;
+  readonly resolution: NativeRoutingResolution;
+  readonly pinned: boolean;
+}): string | null {
+  if (opts.pinned) {
+    const host = new URL(opts.resolution.project_origin).host;
+    return host.includes(":") || host.includes("[") ? null : host;
+  }
+  if (typeof opts.plan.dev_host === "string") {
+    return opts.plan.dev_host;
+  }
+  // v4 derives from <checkout>.hack whatever the routing domain; native uses
+  // `name` in place of the checkout directory name.
+  return typeof opts.plan.name === "string" ? `${opts.plan.name}.hack` : null;
 }
 
 function legacyOriginSource(
@@ -670,10 +871,7 @@ function openSelectionMatches(
   ) {
     return false;
   }
-  const aliasOrigin =
-    resolution.oauth_alias === null
-      ? undefined
-      : resolution.aliases[resolution.oauth_alias];
+  const aliasOrigin = nativeOauthOrigin(resolution);
   const expectedOpen =
     resolution.open_preference === "dev"
       ? resolution.project_origin
@@ -693,14 +891,19 @@ export function projectOriginSourceLine(routing: {
   readonly project_origin: string;
   readonly project_origin_source?: string;
   readonly overridden_dev_host?: string;
+  readonly derived_oauth_alias?: string;
 }): string | null {
+  const oauth =
+    routing.derived_oauth_alias === undefined
+      ? ""
+      : ` OAuth alias: ${routing.derived_oauth_alias} from oauth, as in v4.`;
   if (routing.overridden_dev_host !== undefined) {
-    return `Project origin: ${routing.project_origin} from routes.origin, which wins over dev_host ${routing.overridden_dev_host}.`;
+    return `Project origin: ${routing.project_origin} from routes.origin, which wins over dev_host ${routing.overridden_dev_host}.${oauth}`;
   }
   if (routing.project_origin_source === "dev_host") {
-    return `Project origin: ${routing.project_origin} from dev_host.`;
+    return `Project origin: ${routing.project_origin} from dev_host.${oauth}`;
   }
-  return null;
+  return oauth === "" ? null : oauth.trimStart();
 }
 
 /**

@@ -28,6 +28,23 @@ pub(crate) fn unique_test_root(parent: &Path, prefix: &str) -> PathBuf {
     create(parent, prefix, 0o777)
 }
 
+/// The parent folder for a fixture that binds a Unix socket (HACK-3000).
+///
+/// A socket address holds 104 bytes on macOS and 108 on Linux, and the whole pathname has to
+/// fit. The test temp folder (`TMPDIR`) can use most of that by itself: a CI workspace or a
+/// nested scratch folder is enough, and the bind then fails with "path must be shorter than
+/// SUN_LEN". A fixture under this folder has the same short path whatever `TMPDIR` is.
+///
+/// On macOS this is `/private/tmp`, the canonical spelling of `/tmp`, for fixtures that
+/// compare canonical paths.
+pub(crate) fn socket_test_parent() -> PathBuf {
+    PathBuf::from(if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    })
+}
+
 /// Create a fresh root in `parent` with mode 0700 (less umask).
 pub(crate) fn private_test_root(parent: &Path, prefix: &str) -> PathBuf {
     create(parent, prefix, 0o700)

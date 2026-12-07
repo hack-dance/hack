@@ -104,6 +104,20 @@ impl HackApp {
             return;
         }
         let saving = revision.is_some();
+        // A converted project's hack.project.json is pinned by the CLI: any
+        // change makes `hack up` and Undo refuse (HACK-2905), so the
+        // catalog never writes it. The preview still runs.
+        if saving && hack_desktop_core::config_edit::convert::converted(&target.root) {
+            self.catalog.edit = Some((
+                target,
+                EditState::finished(
+                    true,
+                    Err("Hack doesn't change hack.project.json after converting, because any change to it makes hack up and Undo refuse; undo the conversion to add a service.".into()),
+                ),
+            ));
+            cx.notify();
+            return;
+        }
         self.catalog.edit = Some((target.clone(), EditState::Pending { saving }));
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
         cx.spawn(async move |this, cx| {

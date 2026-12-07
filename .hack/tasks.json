@@ -55,7 +55,7 @@
           },
           {
             "path": "scripts/check-tla-models.ts",
-            "sha256": "10f78371e78a54e9c327396225bfe187b6a660eb11ba336c6463d6ae36fbc18c"
+            "sha256": "542fb092c6cdbb6e77c4f094cc9085671ab48f789f6f2e80f01df314c2480c79"
           }
         ],
         "review": "HACK-1157"

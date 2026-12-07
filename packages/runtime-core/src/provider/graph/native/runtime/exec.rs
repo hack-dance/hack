@@ -103,8 +103,10 @@ pub(super) const OWNER_RUN_LEASE_BUSY: &str = "graph_authored_run_lease_busy";
 pub(in crate::provider::graph::native) const OWNER_COMMAND_NOT_STARTED: &str =
     "graph_authored_command_not_started";
 
-/// The owner's pre-effect wait code that `code` names, if it is one. Only the
-/// macOS interactive requester reads it.
+/// The owner's pre-effect code that `code` names, if it is one. Only the macOS
+/// interactive requester reads it. Besides the wait codes, an exec with fresh
+/// values refuses before its session when its member started without private
+/// delivery or mounts an older launcher (HACK-2944); those keep their own codes.
 #[cfg(target_os = "macos")]
 pub(in crate::provider::graph::native) fn owner_pre_effect_code(
     code: &str,
@@ -113,6 +115,8 @@ pub(in crate::provider::graph::native) fn owner_pre_effect_code(
         OWNER_EXEC_LEASE_BUSY,
         OWNER_RUN_LEASE_BUSY,
         OWNER_COMMAND_NOT_STARTED,
+        "graph_service_exec_environment_changed",
+        "graph_service_exec_launcher",
     ]
     .into_iter()
     .find(|known| *known == code)
@@ -187,22 +191,62 @@ pub(super) fn owner_exec_engine<'a>(
     owner_command_engine(candidate, deadline, guard, OwnerCommand::Exec)
 }
 
+/// A finite exec's fresh values for its one service (HACK-2944): the launcher
+/// reads them from the exec's own stdin, within their own delivery deadline.
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct FreshValues<'a> {
+    pub values: &'a BTreeMap<String, String>,
+    pub deadline: Instant,
+    /// The current verified launcher's source, which the member must mount.
+    pub launcher: &'a str,
+}
+
+/// The current verified launcher's source, where this build carries one.
+#[cfg(target_os = "macos")]
+pub(super) fn current_launcher() -> Result<String, CandidateError> {
+    #[cfg(feature = "environment-launcher")]
+    {
+        Ok(crate::provider::graph::launcher::current_source())
+    }
+    #[cfg(not(feature = "environment-launcher"))]
+    {
+        Err(refused())
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(in crate::provider::graph::native) fn execute(
     candidate: &Candidate,
     expected: &Receipt,
     selected: &ExecSelection,
+    managed: Option<&managed_environment::Managed>,
     guard: &dyn Fn() -> Result<(), CandidateError>,
 ) -> Result<ServiceExec, CandidateError> {
     if !selected.valid() {
         return Err(refused());
     }
+    // Only the selected service's own nonempty values, before any lease or engine.
+    let values = managed
+        .map(|managed| {
+            crate::provider::graph::service_exec::selected_fresh_values(managed, &selected.service)
+        })
+        .transpose()?;
+    let launcher = values.map(|_| current_launcher()).transpose()?;
     let deadline = Instant::now() + Duration::from_secs(30);
+    // The values' delivery deadline also ends the lease wait: nothing is admitted
+    // once they can no longer be delivered, as for the Compose-format exec.
+    let guard = || {
+        guard()?;
+        if let Some(managed) = managed {
+            managed_environment::remaining_until(managed.deadline())?;
+        }
+        Ok(())
+    };
     // The owner loop's guard (signals, publication, pin) runs before every lease
     // attempt, and the wait counts against this 30 s budget (HACK-2669). The
     // requester already waited out a longer holder before it sent this
     // (HACK-2739), so this wait only covers a holder that took the lease since.
-    let engine = owner_exec_engine(candidate, deadline, guard)?;
+    let engine = owner_exec_engine(candidate, deadline, &guard)?;
     let (receipt, _) = journal::load(
         candidate,
         expected.review.scope().run,
@@ -217,9 +261,18 @@ pub(in crate::provider::graph::native) fn execute(
     };
     let backend = GuardedBackend {
         backend: &owned,
-        guard: Some(guard),
+        guard: Some(&guard),
     };
-    let result = execute_with(&backend, receipt, selected, deadline)?;
+    let fresh = match (values, managed, launcher.as_deref()) {
+        (Some(values), Some(managed), Some(launcher)) => Some(FreshValues {
+            values,
+            deadline: managed.deadline(),
+            launcher,
+        }),
+        (None, None, None) => None,
+        _ => return Err(refused()),
+    };
+    let result = execute_with_environment(&backend, receipt, selected, deadline, fresh.as_ref())?;
     journal::read_control(candidate, &expected.review)?.check_binding(expected)?;
     guard()?;
     managed_environment::remaining_until(deadline)?;
@@ -246,11 +299,24 @@ pub(super) fn member<B: Backend>(
 ) -> Result<String, CandidateError> {
     generation(&inspected(backend, receipt, resource)?.ok_or_else(refused)?)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn execute_with<B: Backend>(
     backend: &B,
     receipt: Receipt,
     selected: &ExecSelection,
     deadline: Instant,
+) -> Result<ServiceExec, CandidateError> {
+    execute_with_environment(backend, receipt, selected, deadline, None)
+}
+/// [`execute_with`], with the selected service's fresh values when present: the
+/// command is wrapped by the member's current launcher and runs through the
+/// private exec, so the values reach only that exec's stdin (HACK-2944).
+pub(super) fn execute_with_environment<B: Backend>(
+    backend: &B,
+    receipt: Receipt,
+    selected: &ExecSelection,
+    deadline: Instant,
+    environment: Option<&FreshValues<'_>>,
 ) -> Result<ServiceExec, CandidateError> {
     managed_environment::remaining_until(deadline)?;
     if !selected.valid()
@@ -268,7 +334,19 @@ pub(super) fn execute_with<B: Backend>(
     // The persistent-data witness is proven once before the first transport and
     // once after the last response (HACK-2752); see `snapshot_unwitnessed_until`.
     snapshot_until(backend, receipt.clone(), Some(deadline))?;
-    let generation = member(backend, &receipt, resource)?;
+    let observed = inspected(backend, &receipt, resource)?.ok_or_else(refused)?;
+    let generation = generation(&observed)?;
+    // The wrapped command, decided from the same inspection as the generation.
+    let wrapped = environment
+        .map(|fresh| {
+            crate::provider::graph::service_exec::fresh_environment_argv(
+                &observed,
+                fresh.launcher,
+                &selected.argv,
+                crate::provider::graph::service_exec::FreshDelivery::Stdin,
+            )
+        })
+        .transpose()?;
     // Recheck the complete current selection immediately before each create/start
     // transport, and after each response. A failed post-effect proof withholds output.
     let fresh = || {
@@ -280,8 +358,21 @@ pub(super) fn execute_with<B: Backend>(
         Ok(())
     };
     fresh()?;
-    let (exit_code, stdout, stderr, dropped) =
-        backend.exec(&container, selected, deadline, &fresh)?;
+    let (exit_code, stdout, stderr, dropped) = match (environment, wrapped.as_deref()) {
+        (Some(values), Some(argv)) => backend.exec_private(
+            &container,
+            &PrivateCommand {
+                argv,
+                workdir: selected.workdir.as_deref(),
+                values: values.values,
+                values_deadline: values.deadline,
+            },
+            deadline,
+            &fresh,
+        )?,
+        (None, None) => backend.exec(&container, selected, deadline, &fresh)?,
+        _ => return Err(refused()),
+    };
     managed_environment::remaining_until(deadline)?;
     snapshot_until(backend, receipt.clone(), Some(deadline))?;
     if member(backend, &receipt, resource)? != generation {
@@ -311,12 +402,16 @@ pub(in crate::provider::graph::native) fn interactive(
     selected: &ExecSelection,
     console_size: [u16; 2],
     session: &str,
+    terminal_environment: bool,
     guard: &dyn Fn() -> Result<(), CandidateError>,
 ) -> Result<crate::provider::engine::interactive_exec::Attached, CandidateError> {
     use crate::provider::interactive_session::{Backend as SessionBackend, Binding};
     if !selected.valid() {
         return Err(refused());
     }
+    // With fresh values the requester writes them to the attached stream; the
+    // owner only wraps the command behind the member's current launcher.
+    let launcher = terminal_environment.then(current_launcher).transpose()?;
     let deadline = Instant::now() + Duration::from_secs(30);
     // The owner loop's guard (signals, publication, pin, client disconnect) runs
     // before every lease attempt, and the wait counts against this 30 s budget
@@ -348,7 +443,17 @@ pub(in crate::provider::graph::native) fn interactive(
         .filter(|r| r.kind == Kind::Container)
         .ok_or_else(refused)?;
     let container = resource.id.clone().ok_or_else(refused)?;
-    let generation = member(&backend, &receipt, resource)?;
+    let observed = inspected(&backend, &receipt, resource)?.ok_or_else(refused)?;
+    let generation = generation(&observed)?;
+    let argv = match launcher.as_deref() {
+        Some(launcher) => crate::provider::graph::service_exec::fresh_environment_argv(
+            &observed,
+            launcher,
+            &selected.argv,
+            crate::provider::graph::service_exec::FreshDelivery::Terminal,
+        )?,
+        None => selected.argv.clone(),
+    };
     // The persistent-data witness is proven once before the session's first
     // transport; each transport rechecks the rest (HACK-2752).
     let checked = |witness: bool| {
@@ -380,7 +485,7 @@ pub(in crate::provider::graph::native) fn interactive(
             service: selected.service.clone(),
         },
         crate::provider::engine::interactive_exec::Command {
-            argv: &selected.argv,
+            argv: &argv,
             workdir: selected.workdir.as_deref(),
             console_size,
             session,

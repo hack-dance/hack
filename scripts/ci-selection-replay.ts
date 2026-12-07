@@ -17,6 +17,11 @@ import {
 } from "./ci-test-selection.ts";
 import { requiresWorkflowFull } from "./ci-workflow-guard.ts";
 import {
+  readTestPoolTable,
+  TEST_POOL_TABLE_PATH,
+  type TestPoolTable,
+} from "./test-pools.ts";
+import {
   classifyTestPools,
   isTestFilePath,
   TEST_SUITES,
@@ -509,6 +514,24 @@ export function parseGitSources(opts: {
   }
   return sources;
 }
+/** Paths of a revision the replay reads: code, package files, the pool table. */
+const SNAPSHOT_ROW =
+  /^100[0-7]+ blob ([0-9a-f]{40})\t(.+(?:\.[cm]?[jt]sx?|package\.json|bunfig\.toml)|package\.json|bunfig\.toml|scripts\/test-pools\.json)$/;
+
+/**
+ * The pool table a revision's selection is split with: its own, or `current`
+ * for a revision from before the table existed (HACK-3043). The planner of
+ * that time read test sources instead; the replay does not rebuild it.
+ */
+export function replayPoolTable(opts: {
+  readonly sources: Readonly<Record<string, string>>;
+  readonly current: TestPoolTable;
+}): TestPoolTable | undefined {
+  return Object.hasOwn(opts.sources, TEST_POOL_TABLE_PATH)
+    ? undefined
+    : opts.current;
+}
+
 function snapshot(sha: string): {
   sources: Record<string, string>;
   tests: string[];
@@ -535,10 +558,7 @@ function snapshot(sha: string): {
     "bunfig.toml",
   ]);
   const entries = tree.split("\0").flatMap((row) => {
-    const match =
-      /^100[0-7]+ blob ([0-9a-f]{40})\t(.+(?:\.[cm]?[jt]sx?|package\.json|bunfig\.toml)|package\.json|bunfig\.toml)$/.exec(
-        row
-      );
+    const match = SNAPSHOT_ROW.exec(row);
     return match?.[1] && match[2] ? [{ oid: match[1], path: match[2] }] : [];
   });
   const result = Bun.spawnSync(["git", "cat-file", "--batch"], {
@@ -734,6 +754,9 @@ export async function main(args: readonly string[]): Promise<number> {
     throw new Error("use --repository=owner/repo and --count=1..30");
   }
   const merged = recentMergedPullRequests({ repository, count });
+  const currentPools = await readTestPoolTable({
+    repoRoot: posix.resolve(import.meta.dir, ".."),
+  });
   let bugs = 0;
   let inconclusive = 0;
   for (const pr of merged) {
@@ -776,6 +799,7 @@ export async function main(args: readonly string[]): Promise<number> {
       repoRoot: "/snapshot",
       files: selection.files,
       sources: state.sources,
+      pools: replayPoolTable({ sources: state.sources, current: currentPools }),
     });
     const runs = list(
       `repos/${repository}/actions/workflows/ci.yml/runs?event=pull_request&branch=${encodeURIComponent(field(pr, "headRefName"))}`,

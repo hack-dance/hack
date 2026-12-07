@@ -19,6 +19,7 @@ import {
 import { mapLegacyComposeRouting } from "./native-config-import-routing.ts";
 import { acquireManagedProjectEnvFile } from "./native-project-inputs.ts";
 import type { NativeProjectEnvSelectionOptions } from "./project-env-config.ts";
+import { isProjectEnvLayerId } from "./project-env-envelope.ts";
 import {
   resolveVerifiedPrimaryWorktreeRoot,
   shouldInheritPrimaryLocalInputs,
@@ -320,9 +321,17 @@ export function assertLegacyAdoptionManagedDocument(opts: {
     !parsed ||
     Object.keys(parsed).some(
       (key) =>
-        !["version", "environment", "secretsprovider", "values"].includes(key)
+        !(
+          ["version", "environment", "secretsprovider", "values"].includes(
+            key
+          ) ||
+          (key === "id" && parsed.version === 2)
+        )
     ) ||
-    parsed.version !== 1 ||
+    !(
+      parsed.version === 1 ||
+      (parsed.version === 2 && isProjectEnvLayerId(parsed.id))
+    ) ||
     parsed.secretsprovider !== "project_key" ||
     (parsed.environment !== undefined &&
       parsed.environment !== environment &&

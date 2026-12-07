@@ -190,7 +190,10 @@ else if (kind === "exec") {
  const servers = f.activeSnapshots?.[Math.min(index, f.activeSnapshots.length - 1)] ?? f.active ?? ${JSON.stringify(active())};
  process.stdout.write(f.rawOutput ?? JSON.stringify(servers) + String.fromCharCode(10) + (f.status ?? "200"));
 } else if (action === "ls" && args.includes("label=com.docker.compose.project=hack-dev-proxy")) {
- const replaced = f.mode === "replacement" && count("proxy-lists") >= 2;
+ // An observation that is given the caller's binding lists the proxy once,
+ // so the second listing is the first one after the entry observation.
+ // "replaceFrom" moves the replacement to an earlier listing.
+ const replaced = f.mode === "replacement" && count("proxy-lists") >= (f.replaceFrom ?? 1);
  console.log(JSON.stringify(replaced ? ${JSON.stringify(REPLACEMENT)} : ${JSON.stringify(PROXY)}));
 } else if (action === "ls") {
  const index = count("workload-lists");
@@ -451,11 +454,41 @@ test("proxy access preflight reads the exact live API without workload queries o
   expect(observed.filter((args) => args[0] === "exec")).toEqual([
     [...ADMIN_COMMAND],
   ]);
-  expect(observed.filter((args) => args[0] === "info")).toHaveLength(4);
+  // One read before the API read and one after it, each compared with the
+  // caller's binding.
+  expect(observed.filter((args) => args[0] === "info")).toHaveLength(2);
   for (const args of observed.filter((args) => args[1] === "ls")) {
     expect(args).toContain("label=com.docker.compose.project=hack-dev-proxy");
     expect(args).not.toContain(`label=com.docker.compose.project=${PROJECT}`);
   }
+});
+test("proxy access after the caller's own binding read keeps the API read and the closing read", async () => {
+  await prepare({});
+  expect(
+    await assertNativeComposeProxyAccess({
+      binding: BINDING,
+      opening: "caller",
+    })
+  ).toBeUndefined();
+  const observed = await readOnlyCommands();
+  // The caller's read is the opening one: the API read comes first here and
+  // one read of the binding follows it.
+  expect(observed[0]).toEqual([...ADMIN_COMMAND]);
+  expect(observed.filter((args) => args[0] === "exec")).toHaveLength(1);
+  expect(observed.filter((args) => args[0] === "info")).toHaveLength(1);
+  expect(observed.findIndex((args) => args[0] === "info")).toBe(1);
+  // A proxy replaced after the caller's read is refused by the closing read,
+  // and a failed or malformed API read is refused as before.
+  for (const fixture of [
+    { mode: "replacement", replaceFrom: 0 },
+    { mode: "active-fail" },
+    { mode: "active-malformed" },
+    { status: "403" },
+  ]) {
+    await prepare(fixture);
+    await accessRefusal({ binding: BINDING, opening: "caller" });
+  }
+  await readOnlyCommands();
 });
 test("proxy access failures stay fixed and redacted before the caller can perform project effects", async () => {
   for (const fixture of [

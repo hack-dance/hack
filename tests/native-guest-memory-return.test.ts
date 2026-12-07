@@ -18,14 +18,22 @@ type Paths = {
 };
 
 /**
- * Runs the guest script against stand-in files: no sleep between windows, at most
- * three windows, and `quietTicks` busy ticks allowed per window.
+ * Runs the guest script against stand-in files. By default runs one cycle with zero-second
+ * sleeps, at most three windows, and `quietTicks` busy ticks allowed per window. When
+ * `statSteps` is supplied, installs a fake `sleep` on PATH that advances `/proc/stat`
+ * through each busy-tick total and logs every sleep duration and compaction cycle.
  */
 async function run(opts: {
   readonly paths: Paths;
   readonly quietTicks: number;
+  readonly rearmTicks?: number;
+  readonly maxWindows?: number;
+  readonly maxCycles?: number;
   readonly identity?: readonly [string, string];
-}): Promise<{ exitCode: number; stdout: string }> {
+  readonly shell?: string;
+  readonly statSteps?: readonly number[];
+}): Promise<{ exitCode: number; stdout: string; events: readonly string[] }> {
+  const realTimings = opts.statSteps !== undefined;
   // Every stand-in must replace exactly one place in the script. A target that is no
   // longer there would leave the script pointing at the real system file.
   const swaps: readonly (readonly [string, string])[] = [
@@ -48,27 +56,96 @@ async function run(opts: {
     ],
     ["/storage/.hack-local-owner", opts.paths.owner],
     ["/proc/sys/kernel/random/boot_id", opts.paths.boot],
-    ["window_seconds=15", "window_seconds=0"],
-    ["max_windows=60", "max_windows=3"],
+    [
+      "window_seconds=15",
+      realTimings ? "window_seconds=15" : "window_seconds=0",
+    ],
+    ["max_windows=60", `max_windows=${opts.maxWindows ?? 3}`],
     ["quiet_windows=6", "quiet_windows=2"],
     ["quiet_ticks=$((window_seconds * 15))", `quiet_ticks=${opts.quietTicks}`],
+    [
+      "idle_watch_seconds=60",
+      realTimings ? "idle_watch_seconds=60" : "idle_watch_seconds=0",
+    ],
+    [
+      "rearm_ticks=$((idle_watch_seconds * 15))",
+      `rearm_ticks=${opts.rearmTicks ?? opts.quietTicks}`,
+    ],
+    ["max_cycles=0", `max_cycles=${opts.maxCycles ?? 1}`],
   ];
   let script = await Bun.file(SCRIPT).text();
   for (const [from, to] of swaps) {
     expect(script.split(from).length, from).toBe(2);
     script = script.replace(from, to);
   }
-  const result = spawnSyncBounded(
-    [
-      "sh",
-      "-c",
-      script,
-      "guest-memory-return",
-      ...(opts.identity ?? ["owner-token", "boot-id"]),
-    ],
-    { timeout: 10_000 }
-  );
-  return { exitCode: result.exitCode, stdout: result.stdout.toString() };
+
+  let env: Record<string, string | undefined> | undefined;
+  let eventLogPath: string | undefined;
+  let fakeBinRoot: string | undefined;
+  if (opts.statSteps !== undefined) {
+    fakeBinRoot = await mkdtemp(join(tmpdir(), "hack-guest-memory-bin-"));
+    const sleepPath = join(fakeBinRoot, "sleep");
+    const stepsPath = join(fakeBinRoot, "steps");
+    const indexPath = join(fakeBinRoot, "index");
+    eventLogPath = join(fakeBinRoot, "events");
+    await writeFile(stepsPath, `${opts.statSteps.join("\n")}\n`);
+    await writeFile(indexPath, "0\n");
+    await writeFile(eventLogPath, "");
+    await writeFile(
+      sleepPath,
+      [
+        "#!/bin/sh",
+        'if test -s "$HACK_TEST_COMPACT"; then',
+        '  printf "compacted\\n" >> "$HACK_TEST_EVENTS"',
+        '  : > "$HACK_TEST_COMPACT"',
+        "fi",
+        'printf "%s\\n" "$1" >> "$HACK_TEST_EVENTS"',
+        'idx=$(cat "$HACK_TEST_INDEX")',
+        "idx=$((idx + 1))",
+        'printf "%s\\n" "$idx" > "$HACK_TEST_INDEX"',
+        'next=$(sed -n "${idx}p" "$HACK_TEST_STEPS")',
+        'if test -n "$next"; then',
+        '  printf "cpu  %s 0 0 100000 0 0 0 0 0 0\\n" "$next" > "$HACK_TEST_STAT"',
+        "fi",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+    env = {
+      ...process.env,
+      PATH: `${fakeBinRoot}:${process.env.PATH ?? ""}`,
+      HACK_TEST_COMPACT: opts.paths.compact,
+      HACK_TEST_EVENTS: eventLogPath,
+      HACK_TEST_INDEX: indexPath,
+      HACK_TEST_STEPS: stepsPath,
+      HACK_TEST_STAT: opts.paths.stat,
+    };
+  }
+
+  try {
+    const result = spawnSyncBounded(
+      [
+        opts.shell ?? "sh",
+        "-c",
+        script,
+        "guest-memory-return",
+        ...(opts.identity ?? ["owner-token", "boot-id"]),
+      ],
+      { timeout: 10_000, ...(env ? { env } : {}) }
+    );
+    const rawEvents = eventLogPath
+      ? (await readFile(eventLogPath, "utf8")).trim()
+      : "";
+    return {
+      exitCode: result.exitCode,
+      stdout: result.stdout.toString(),
+      events: rawEvents ? rawEvents.split("\n") : [],
+    };
+  } finally {
+    if (fakeBinRoot) {
+      await rm(fakeBinRoot, { recursive: true, force: true });
+    }
+  }
 }
 
 async function fixture(): Promise<{ root: string; paths: Paths }> {
@@ -201,5 +278,96 @@ test("a second start in the same boot does nothing", async () => {
     expect(await readFile(paths.compact, "utf8")).toBe("");
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("re-arms compaction after post-boot activity settles and sleeps 60 s while idle", async () => {
+  const { root, paths } = await fixture();
+  try {
+    // Initial busy total from IDLE_STAT is 200 (100 user + 100 sys).
+    // Cycle 1: 205 (d=5, quiet=1), 208 (d=3, quiet=2 -> compact!).
+    // Idle watch (60 s): 210 (d=2 < 20, stay idle), 250 (d=40 >= 20, re-arm!).
+    // Cycle 2: 252 (d=2, quiet=1), 254 (d=2, quiet=2 -> compact again!).
+    const result = await run({
+      paths,
+      quietTicks: 10,
+      rearmTicks: 20,
+      maxCycles: 2,
+      statSteps: [205, 208, 210, 250, 252, 254],
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(
+      [
+        "memory-return-v1 order=2 compaction=done windows=2",
+        "memory-return-v1 order=2 compaction=done windows=2",
+        "",
+      ].join("\n")
+    );
+    expect(result.events).toEqual([
+      "15",
+      "15",
+      "compacted",
+      "60",
+      "60",
+      "15",
+      "15",
+    ]);
+    expect(await readFile(paths.compact, "utf8")).toBe("1\n");
+    expect(await readFile(paths.status, "utf8")).toBe(
+      "memory-return-v1 order=2 compaction=done windows=2\n"
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("re-arms compaction after a gave-up busy burst settles back down", async () => {
+  const { root, paths } = await fixture();
+  try {
+    // Initial busy total is 200.
+    // Cycle 1 (max_windows=2): 220 (d=20 >= 10), 240 (d=20 >= 10) -> gave-up.
+    // Busy watch (60 s): 280 (d=40 >= 20, still busy), 285 (d=5 < 20, re-arm!).
+    // Cycle 2: 287 (d=2, quiet=1), 289 (d=2, quiet=2 -> compact!).
+    const result = await run({
+      paths,
+      quietTicks: 10,
+      rearmTicks: 20,
+      maxWindows: 2,
+      maxCycles: 2,
+      statSteps: [220, 240, 280, 285, 287, 289],
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe(
+      [
+        "memory-return-v1 order=2 compaction=gave-up windows=2",
+        "memory-return-v1 order=2 compaction=done windows=2",
+        "",
+      ].join("\n")
+    );
+    expect(result.events).toEqual(["15", "15", "60", "60", "15", "15"]);
+    expect(await readFile(paths.compact, "utf8")).toBe("1\n");
+    expect(await readFile(paths.status, "utf8")).toBe(
+      "memory-return-v1 order=2 compaction=done windows=2\n"
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("reads /proc/stat with shell builtins and works across POSIX shells", async () => {
+  const script = await Bun.file(SCRIPT).text();
+  expect(script).not.toContain("awk");
+
+  for (const shell of ["sh", "bash"]) {
+    const { root, paths } = await fixture();
+    try {
+      const result = await run({ paths, quietTicks: 10, shell });
+      expect(result.exitCode, shell).toBe(0);
+      expect(result.stdout, shell).toBe(
+        "memory-return-v1 order=2 compaction=done windows=2\n"
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   }
 });

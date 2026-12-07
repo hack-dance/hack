@@ -34,14 +34,17 @@ fn with_available_lease<L, T>(
 /// Idle observation never asks for allocation admission. Drop that lease before
 /// admitting a changed generation; pressure/busy refusals there preserve the graph.
 /// The mutation callback must revalidate and return false for pre-effect drift.
-fn probe_tick<L>(
+/// Returns `true` when restart activity or lease deferral occurred on a
+/// non-initial tick so the caller resets its adaptive poll interval to 1 s.
+#[cfg_attr(test, allow(dead_code))]
+pub(in crate::provider::graph) fn probe_tick<L>(
     initialize: bool,
     generations: &mut BTreeMap<String, String>,
     excluded: &BTreeSet<String>,
     mut acquire: impl FnMut(ConnectionMode) -> Result<L, CandidateError>,
     observe: impl FnOnce(&L) -> Result<BTreeMap<String, String>, CandidateError>,
     mut rearm: impl FnMut(&L, &str, &str) -> Result<bool, CandidateError>,
-) -> Result<(), CandidateError> {
+) -> Result<bool, CandidateError> {
     let observed = if initialize {
         acquire(ConnectionMode::Cleanup)
             .and_then(|lease| observe(&lease))
@@ -50,12 +53,13 @@ fn probe_tick<L>(
         with_available_lease(|| acquire(ConnectionMode::Cleanup), |lease| observe(&lease))
     }?;
     let Some(observed) = observed else {
-        return Ok(());
+        return Ok(!initialize);
     };
     if initialize {
         *generations = observed;
-        return Ok(());
+        return Ok(false);
     }
+    let mut activity = false;
     for (name, expected) in observed {
         if !supervised_service(excluded, &name) {
             continue;
@@ -68,6 +72,7 @@ fn probe_tick<L>(
         {
             continue;
         }
+        activity = true;
         let lease = match acquire(ConnectionMode::Allocation) {
             Err(error) if matches!(error.code, "provider_busy" | "runtime_pressure") => continue,
             result => result?,
@@ -77,7 +82,7 @@ fn probe_tick<L>(
             generations.insert(name, expected);
         }
     }
-    Ok(())
+    Ok(activity)
 }
 
 /// An engine generation never authorizes resurrecting an exited host publisher.
@@ -128,13 +133,20 @@ fn current(
     )?;
     let resource = targets
         .receipt
+        .as_ref()
+        .ok_or_else(refused)?
         .resources
         .get(&format!("container:{}", selected.previous.service))
         .ok_or_else(refused)?;
     let endpoint = targets.endpoint(&selected.previous).ok_or_else(refused)?;
     restart_policy::verify_admitted(
         resource,
-        &inspect_resource(engine, &targets.receipt, resource)?.ok_or_else(refused)?,
+        &inspect_resource(
+            engine,
+            targets.receipt.as_ref().ok_or_else(refused)?,
+            resource,
+        )?
+        .ok_or_else(refused)?,
     )?;
     if !eligible(
         &selected.previous,
@@ -155,7 +167,7 @@ fn current(
 pub(in crate::provider::graph) fn changed_publications(
     candidate: &Candidate,
     run: &str,
-) -> Result<Vec<Rebind>, CandidateError> {
+) -> Result<(Vec<Rebind>, bool), CandidateError> {
     with_available_lease(
         || Engine::connect_cleanup(candidate),
         |engine| {
@@ -193,6 +205,8 @@ pub(in crate::provider::graph) fn changed_publications(
             for (&slot, assignment) in assignments {
                 let resource = targets
                     .receipt
+                    .as_ref()
+                    .ok_or_else(refused)?
                     .resources
                     .get(&format!("container:{}", assignment.service))
                     .ok_or_else(refused)?;
@@ -210,7 +224,10 @@ pub(in crate::provider::graph) fn changed_publications(
             Ok(changed)
         },
     )
-    .map(Option::unwrap_or_default)
+    .map(|outcome| match outcome {
+        Some(changed) => (changed, false),
+        None => (Vec::new(), true),
+    })
 }
 
 /// Fully retire exactly the selected old reservation before the owner reaps its
@@ -318,6 +335,7 @@ fn route_endpoint(
 
 /// Seed only after original healthy publication; subsequent ticks can rearm a
 /// dead route exec once for each new, ownership-verified endpoint generation.
+/// Returns `true` when restart activity or lease deferral occurred.
 #[cfg(target_os = "macos")]
 pub(in crate::provider::graph) fn supervise_probes(
     candidate: &Candidate,
@@ -326,7 +344,7 @@ pub(in crate::provider::graph) fn supervise_probes(
     startup_deadline: Option<std::time::Instant>,
     excluded: &BTreeSet<String>,
     check: &dyn Fn() -> Result<(), CandidateError>,
-) -> Result<(), CandidateError> {
+) -> Result<bool, CandidateError> {
     check()?;
     probe_tick(
         startup_deadline.is_some(),
@@ -763,5 +781,65 @@ mod tests {
             );
         }
         assert!(eligible(&assignment, &resource, &endpoint, "other-boot").is_err());
+    }
+
+    #[test]
+    fn probe_tick_reports_activity_on_restart_probe_recovery_and_lease_deferral() {
+        let mut generations = BTreeMap::from([("web".into(), "gen-1".into())]);
+        let excluded = BTreeSet::new();
+
+        // Steady tick reports no activity.
+        let steady = probe_tick(
+            false,
+            &mut generations,
+            &excluded,
+            |_| Ok(()),
+            |_| Ok(BTreeMap::from([("web".into(), "gen-1".into())])),
+            |_, _, _| panic!("steady tick must not rearm"),
+        )
+        .unwrap();
+        assert!(!steady);
+
+        // Busy cleanup lease defers observation and reports activity so the
+        // adaptive restart poll stays at 1 s instead of backing off.
+        let busy_observe = probe_tick(
+            false,
+            &mut generations,
+            &excluded,
+            |_| Err::<(), _>(error("provider_busy", "Busy lease.")),
+            |_| panic!("busy observe must not run"),
+            |_, _, _| panic!("busy observe must not rearm"),
+        )
+        .unwrap();
+        assert!(busy_observe);
+
+        // Changed generation deferred by allocation contention reports activity.
+        let busy_alloc = probe_tick(
+            false,
+            &mut generations,
+            &excluded,
+            |mode| match mode {
+                ConnectionMode::Cleanup => Ok(()),
+                ConnectionMode::Allocation => Err(error("provider_busy", "Busy lease.")),
+            },
+            |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+            |_, _, _| panic!("busy allocation must not rearm"),
+        )
+        .unwrap();
+        assert!(busy_alloc);
+        assert_eq!(generations["web"], "gen-1");
+
+        // Probe recovery reports activity and updates tracked generation.
+        let recovered = probe_tick(
+            false,
+            &mut generations,
+            &excluded,
+            |_| Ok(()),
+            |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+            |_, _, _| Ok(true),
+        )
+        .unwrap();
+        assert!(recovered);
+        assert_eq!(generations["web"], "gen-2");
     }
 }

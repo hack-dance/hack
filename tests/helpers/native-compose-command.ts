@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativeComposeStorageDockerFixtureScript } from "./native-compose-storage-docker.ts";
+import { writeStorageDockerClient } from "./native-compose-storage-docker-client.ts";
 import { mkdirOwnedFixture, writeOwnedFixture } from "./owned-fixture.ts";
 import { privateCliEnv } from "./private-cli-env.ts";
 
@@ -202,6 +203,8 @@ if(args[0]==="compose") {
   await Bun.write(engine,JSON.stringify(doc));${opts.storage ? 'await appendFile(root+"/storage-events","workload\\n");' : ""}await appendFile(root+"/order","engine-ready\\n");process.exit(0);
  }
  if(oneoff && args.includes("run")) {const doc=await Bun.file(args[args.indexOf("-f")+1]).json();await Bun.write(engine,JSON.stringify(doc));await Bun.write(root+"/oneoff-name",args[args.indexOf("--name")+1]);process.exit(0);}
+ // Fault: the engine stop fails, so the stop cannot be confirmed.
+ if(args.includes("down") && await Bun.file(root+"/fault-compose-down").exists()) process.exit(1);
  if(args.includes("down")) {await rm(engine,{force:true});await appendFile(root+"/order","engine-stopped\\n");process.exit(0);}
  if(args.includes("exec") && await Bun.file(engine).exists()) {${opts.storage ? 'await appendFile(root+"/storage-events","exec\\n");' : ""}process.exit(0);}
  process.exit(99);
@@ -290,7 +293,7 @@ ${dockerBody
       // Closing the connection does not cancel handler file operations.
       await Promise.allSettled(pending);
     });
-    await Bun.write(docker, dockerClientScript(server.url.href));
+    await writeStorageDockerClient({ file: docker, url: server.url });
   } else {
     await Bun.write(
       docker,
@@ -304,41 +307,6 @@ ${dockerBody}`
   await chmod(compiler, 0o700);
   await chmod(docker, 0o700);
   return root;
-}
-
-/**
- * Keep a real executable and its inherited file descriptors at the CLI boundary.
- * The server replies with HTTP status 400 + the fake Docker exit code. Curl
- * appends the three status digits to the body, preserving trailing newlines
- * in the shell capture. Strip those digits before writing the original body.
- */
-function dockerClientScript(url: string): string {
-  return `#!/bin/sh
-read_stdin=
-if [ "$1" = start ]; then
-  read_stdin=1
-fi
-count=$#
-while [ "$count" -gt 0 ]; do
-  arg=$1
-  shift
-  set -- "$@" --data-urlencode "arg=$arg"
-  count=$((count - 1))
-done
-if [ -n "$read_stdin" ]; then
-  set -- "$@" --data-urlencode 'stdin@-'
-fi
-response=$(/usr/bin/curl -q --noproxy '*' --silent --show-error \
-  --write-out '%{http_code}' --request POST "$@" ${url}) || exit 98
-body=\${response%???}
-status=\${response#"$body"}
-case "$status" in
-  4[0-9][0-9]) ;;
-  *) exit 98 ;;
-esac
-printf '%s' "$body" || exit 98
-exit "$((status - 400))"
-`;
 }
 
 export async function invoke(

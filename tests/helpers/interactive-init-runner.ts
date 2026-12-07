@@ -3,6 +3,7 @@ import {
   handleInit,
   type InitInteractiveIo,
 } from "../../src/commands/project.ts";
+import { renderNativeProjectConfigJson } from "../../src/init/native-config.ts";
 
 /**
  * Child-process entry for the interactive `hack init` path with scripted
@@ -12,23 +13,26 @@ import {
  * the overwrite confirm defaults to "no". No agent files are exported. Spawn it with `privateCliEnv` and a PATH without agent CLIs, so
  * the interactive handoff prints its copy-paste fallback instead of launching.
  *
- * Usage: bun tests/helpers/interactive-init-runner.ts <repo> <claude|codex|none> [overwrite]
+ * Usage: bun tests/helpers/interactive-init-runner.ts <repo> <claude|codex|none> [overwrite|native]
  *
  * `none` runs without `--with`. `overwrite` answers "yes" to the
- * "Overwrite scaffold files?" confirm for an existing `.hack/`.
+ * "Overwrite scaffold files?" confirm for an existing `.hack/`. `native` runs
+ * `hack init --native`: the service wizard must be asked for the native
+ * format and answers with one routed service.
  */
 
-const [repo, withArg, overwriteArg] = process.argv.slice(2);
+const [repo, withArg, modeArg] = process.argv.slice(2);
 if (
   !(repo && withArg) ||
-  (overwriteArg !== undefined && overwriteArg !== "overwrite")
+  (modeArg !== undefined && modeArg !== "overwrite" && modeArg !== "native")
 ) {
   throw new Error(
-    "usage: interactive-init-runner.ts <repo> <claude|codex|none> [overwrite]"
+    "usage: interactive-init-runner.ts <repo> <claude|codex|none> [overwrite|native]"
   );
 }
 const withValue = withArg === "none" ? undefined : withArg;
-const overwrite = overwriteArg === "overwrite";
+const overwrite = modeArg === "overwrite";
+const native = modeArg === "native";
 
 const io: InitInteractiveIo = {
   canPrompt: () => true,
@@ -38,8 +42,29 @@ const io: InitInteractiveIo = {
       ? true
       : initialValue,
   // The service wizard is out of scope here; a fixed compose keeps it inert.
-  composeWizard: async ({ input }) =>
-    `name: ${input.projectSlug}\nservices: {}\n`,
+  composeWizard: async ({ input }) => {
+    if (!native) {
+      return `name: ${input.projectSlug}\nservices: {}\n`;
+    }
+    if (input.format !== "native") {
+      throw new Error("init --native must ask the wizard for the native file");
+    }
+    return renderNativeProjectConfigJson({
+      name: input.projectSlug,
+      devHost: input.devHost,
+      oauth: input.oauth,
+      services: [
+        {
+          name: "app",
+          role: "http",
+          port: 3000,
+          subdomain: "",
+          workingDir: "/app",
+          command: "bun run dev",
+        },
+      ],
+    });
+  },
   agentPrompts: {
     note: () => undefined,
   },
@@ -57,6 +82,7 @@ const args = {
     oauth: false,
     oauthTld: undefined,
     noDiscovery: false,
+    native,
     with: withValue,
   },
   positionals: {},
@@ -65,6 +91,7 @@ const args = {
       "init",
       "--path",
       repo,
+      ...(native ? ["--native"] : []),
       ...(withValue === undefined ? [] : ["--with", withValue]),
     ],
     positionals: [],

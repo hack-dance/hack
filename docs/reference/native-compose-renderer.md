@@ -48,7 +48,8 @@ portable semantic hashes, or write it into the authored configuration directory.
 | Explicit shell command | Ordered `/bin/sh`, `-c`, shell-source argv; a compatible Linux image must provide `/bin/sh`. No image shell is guessed. |
 | Explicit shell entrypoint | Add fixed fourth argv `hack-native-entrypoint` as shell `$0`, preserving all appended command arguments in `$@`. |
 | Explicit entrypoint with explicit command | Ordered argv, with an empty entrypoint array retained to clear the image entrypoint. |
-| Init, shutdown, restart | Preserve explicit false, canonical signal, exact duration, and restart mode/retry count; omitted settings remain omitted. |
+| Init, shutdown, restart | Preserve explicit false, canonical signal, exact duration, and restart mode/retry count; omitted settings remain omitted, except `init` for a shell command or shell entrypoint (below). |
+| Shell command or shell entrypoint without an authored `init` | Add `init: true`. An authored `init`, true or false, is kept as written. `stop_signal` and `stop_grace_period` are never added or changed. |
 | Working directory | Preserve the normalized absolute container path. |
 | Profiles | Preserve workload profiles; return the exact selected profiles separately for the execution owner. |
 | Bind mounts | Long syntax with absolute checkout-anchored source, explicit access, and `create_host_path: false`; missing sources must not cause implicit directory creation. |
@@ -63,6 +64,34 @@ portable semantic hashes, or write it into the authored configuration directory.
 | Generated runtime host metadata | Public `runtime` bindings render as plain environment values. The renderer refuses one for a key outside the reserved `HACK_*` metadata set, or where an authored directive or a supplied managed value owns the key. |
 | HTTP/HTTPS service endpoint | Explicit `protocol://service-name:port` using project-scoped Compose service DNS. |
 | HTTP/HTTPS external binding | Explicit `protocol://hostname:port`; external loopback retains its container-context meaning and is not translated into a host gateway. |
+
+### Stopping a shell command
+
+`/bin/sh -c` as process 1 of a container neither passes the stop signal to the
+program it started nor exits on it, so Docker waits the whole grace period (10
+seconds unless `shutdown.grace` says otherwise) and then kills the container. A
+workload or job whose `command` or `entrypoint` is in `shell` form therefore gets
+`init: true` unless the configuration sets `init` itself. Docker's init process
+becomes process 1, receives the stop signal and passes it to the shell, which
+exits at once; the container then stops and its remaining processes are killed.
+
+![Stopping a shell-form service on the Compose backend](native-compose-shell-stop.svg)
+
+Diagram source: [native-compose-shell-stop.mmd](native-compose-shell-stop.mmd).
+
+- The generated `command` and `entrypoint` argv are unchanged.
+- `shutdown.signal` and `shutdown.grace` render as `stop_signal` and
+  `stop_grace_period` exactly as before, and neither is added when omitted.
+- `"init": false` keeps the shell as process 1 and the old stop behaviour.
+- An `exec` command, or no command, never gets an inferred `init`.
+- The program behind the shell still does not receive the stop signal. It is
+  killed as soon as the shell exits, where before it was killed when the grace
+  period ran out. For a graceful stop, use the `exec` form or start the program
+  with `exec` inside the shell source so that it replaces the shell.
+
+The engine must provide its init binary (`docker-init`); Docker Engine and Docker
+Desktop do. The first `up` after upgrading recreates a running shell-form
+workload once, because its generated service changed.
 
 `source.root` is reported as a lexically anchored `sourceRoot` for the execution
 owner. It does not create an implicit source mount. Authored bind and build paths

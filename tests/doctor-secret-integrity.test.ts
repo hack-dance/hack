@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import {
   chmod,
   mkdir,
@@ -107,11 +108,19 @@ async function createRepo(config: Record<string, unknown> = {}): Promise<Repo> {
     resolve(projectRoot, ".gitignore"),
     `${PROJECT_ENV_KEY_FILENAME}\n`
   );
+  // These cases build mixed-key layers by copying ciphertext between
+  // projects, which is the v1 behaviour of a project on a legacy key. A v2
+  // key binds each value to its layer; tests/project-env-envelope-v2.test.ts
+  // covers that.
+  const keyFile = resolve(projectRoot, PROJECT_ENV_KEY_FILENAME);
+  await writeFile(keyFile, `${randomBytes(32).toString("base64url")}\n`, {
+    mode: 0o600,
+  });
   return {
     projectRoot,
     projectDir,
     envFile: resolveProjectEnvConfigPath({ projectDir, envName: null }),
-    keyFile: resolve(projectRoot, PROJECT_ENV_KEY_FILENAME),
+    keyFile,
   };
 }
 

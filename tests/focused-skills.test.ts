@@ -144,6 +144,8 @@ test("every focused skill section id exists in the canonical source", () => {
     "hack-branches",
     "hack-env",
     "hack-diagnose",
+    "hack-config",
+    "hack-native",
   ]);
   for (const skill of FOCUSED_SKILLS) {
     expect(skill.sections.length, skill.name).toBeGreaterThan(0);
@@ -397,6 +399,8 @@ test("rendered descriptions are the routing sentences and parse as YAML", () => 
     "hack-branches",
     "hack-env",
     "hack-diagnose",
+    "hack-config",
+    "hack-native",
     "hack-feedback",
   ]) {
     expect(cli).toContain(name);
@@ -405,7 +409,7 @@ test("rendered descriptions are the routing sentences and parse as YAML", () => 
 
 test("no trigger phrase is shared between plugin skill descriptions", () => {
   const skills = pluginRouting();
-  expect(skills.map((skill) => skill.name)).toHaveLength(8);
+  expect(skills.map((skill) => skill.name)).toHaveLength(10);
   const owned = skills.flatMap((skill) => skill.triggers);
   expect(owned.length).toBeGreaterThan(0);
   expect(new Set(owned.map((trigger) => trigger.toLowerCase())).size).toBe(

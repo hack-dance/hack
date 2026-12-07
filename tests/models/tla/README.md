@@ -2710,3 +2710,37 @@ takeover and a settled recovery.
 [native-route-hooks/COVERAGE.md](native-route-hooks/COVERAGE.md) has the source
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
+
+## Opt-in Compose project sleep, wake and cleanup thaw
+
+`native-project-sleep/ProjectSleep.tla` bounds the opt-in Compose-format
+project sleep/wake protocol (`HACK_NATIVE_SLEEP=1`) and its cleanup thaw gate.
+A sleeping run keeps its foreground graph owner alive, its HTTPS routes
+published, and its containers paused in guest memory. Durable `sleep-intent`
+and `sleep_pending` markers precede `POST /pause`, durable `wake-intent` and
+`wake_pending` markers precede `POST /unpause`, and `sleeping` or
+`ready-observed` is committed only after independent post-effect container
+inspection. Any cleanup (`hack down`, dead-owner recovery, or cross-boot
+recovery) enters `thaw_for_cleanup` whenever the receipt is in a sleep phase,
+`reconciled-cleanup-only`, or holds unsettled pending markers; crash-ambiguous
+pending state locks out future sleep/wake via `reconciled-cleanup-only`, and
+non-sleep cleanup phases such as `cleanup-intent` defer clearing settled
+pending markers until `verify_none_paused` succeeds.
+
+![Project sleep, wake and cleanup thaw state chart](../../../docs/diagrams/native-project-sleep.png)
+[SVG](../../../docs/diagrams/native-project-sleep.svg) ·
+[Source](../../../docs/diagrams/native-project-sleep.mmd)
+
+The positive configuration explores 226 states and checks `TypeOK`,
+`NoStopWhilePaused`, `SleepingImpliesPaused`, `ReadyImpliesNotPaused`,
+`IntentBeforeEffect`, `CleanupOnlyLocksOutSleepWake`, and
+`DeadOwnerBlocksSleepWake`. `negative.cfg` skips `thaw_for_cleanup` before
+stopping and violates `NoStopWhilePaused`; four more negative controls
+(`no-pending-fence`, `early-cleanup-clear`, `no-ambiguous-lockout`,
+`dead-owner-wake`) each break one guard, and three reachability controls
+(`reach-sleep-wake`, `reach-ambiguous-cleanup`, `reach-cross-boot-cleanup`)
+witness a full sleep/wake cycle, same-boot ambiguous cleanup recovery, and
+cross-boot cleanup from `sleeping`.
+[native-project-sleep/COVERAGE.md](native-project-sleep/COVERAGE.md) has the
+source mapping, controls, regressions, bounds, and omissions.
+

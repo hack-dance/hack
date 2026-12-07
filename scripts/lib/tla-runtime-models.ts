@@ -5865,6 +5865,121 @@ const contracts: readonly ModelContract[] = [
       },
     ],
   },
+  {
+    // Opt-in Compose project sleep/wake and cleanup thaw protocol
+    // (provider/graph/sleep.rs and provider/graph/startup/runtime.rs).
+    name: "native-project-sleep",
+    module: "ProjectSleep",
+    states: 226,
+    invariant: "NoStopWhilePaused",
+    negativeWorkers: 1,
+    fields: [
+      'phase = "stopped"',
+      'container = "absent"',
+      "lockedOut = FALSE",
+      "thawed = FALSE",
+      "stoppedWhilePaused = TRUE",
+    ],
+    additionalControls: [
+      {
+        // Wake commits ready-observed without settling sleep_pending first.
+        name: "no-pending-fence",
+        negative: true,
+        workers: 1,
+        invariant: "ReadyImpliesNotPaused",
+        fields: [
+          'phase = "ready-observed"',
+          "sleepPending = TRUE",
+          "wokeOnce = TRUE",
+        ],
+      },
+      {
+        // Clearing settled sleep_pending in cleanup-intent before
+        // verify_none_paused, then crashing while the container is still
+        // paused, lets the next retry skip thaw_for_cleanup and stop it.
+        name: "early-cleanup-clear",
+        negative: true,
+        workers: 1,
+        invariant: "NoStopWhilePaused",
+        fields: [
+          'phase = "stopped"',
+          "lockedOut = TRUE",
+          "sleepPending = FALSE",
+          "thawed = FALSE",
+          "stoppedWhilePaused = TRUE",
+        ],
+      },
+      {
+        // Cleanup overrides ambiguous pending without committing
+        // reconciled-cleanup-only, letting sleep/wake resume later.
+        name: "no-ambiguous-lockout",
+        negative: true,
+        workers: 1,
+        invariant: "CleanupOnlyLocksOutSleepWake",
+        fields: [
+          'phase = "wake-intent"',
+          "lockedOut = TRUE",
+          "unsafeLockoutReuse = TRUE",
+        ],
+      },
+      {
+        // Sleep/wake allowed after the foreground owner exited.
+        name: "dead-owner-wake",
+        negative: true,
+        workers: 1,
+        invariant: "DeadOwnerBlocksSleepWake",
+        fields: [
+          'owner = "dead"',
+          'phase = "sleep-intent"',
+          "unsafeDeadOwnerOp = TRUE",
+        ],
+      },
+      {
+        // Reachability: full sleep -> wake cycle returns to ready-observed.
+        name: "reach-sleep-wake",
+        negative: true,
+        workers: 1,
+        invariant: "NeverSleptAndWoke",
+        fields: [
+          'phase = "ready-observed"',
+          'container = "running"',
+          "sleptOnce = TRUE",
+          "wokeOnce = TRUE",
+          "thawed = FALSE",
+        ],
+      },
+      {
+        // Reachability: crash-ambiguous sleep-intent recovers cleanly via
+        // reconciled-cleanup-only -> cleanup-intent -> stopped.
+        name: "reach-ambiguous-cleanup",
+        negative: true,
+        workers: 1,
+        invariant: "NeverRecoveredAmbiguousCleanup",
+        fields: [
+          'phase = "stopped"',
+          "lockedOut = TRUE",
+          "recoveredAmbiguous = TRUE",
+          "stoppedWhilePaused = FALSE",
+        ],
+      },
+      {
+        // Reachability: sleeping run whose VM boot ended settles pending
+        // markers and reaches stopped on the replacement boot.
+        name: "reach-cross-boot-cleanup",
+        negative: true,
+        workers: 1,
+        invariant: "NeverCrossBootCleaned",
+        fields: [
+          "boot = 2",
+          'owner = "dead"',
+          'phase = "stopped"',
+          "sleptOnce = TRUE",
+          "sleepPending = FALSE",
+          "wakePending = FALSE",
+        ],
+      },
+    ],
+  },
 ];
 
 /** A first parallel-import violation has two importers among four jobs. */

@@ -53,6 +53,33 @@ async function failure(operation: Promise<unknown>, code = "E_CONFIG_INPUT") {
   expect(String(error)).not.toContain(root);
   expect(error).not.toHaveProperty("cause");
 }
+/**
+ * HACK-2932: a global policy refusal names its cause and the configured path,
+ * and still never file contents or the system error.
+ */
+async function policyFailure(opts: {
+  readonly path: string;
+  readonly cause: string;
+}) {
+  const error: unknown = await acquireNativeGlobalDomain().catch(
+    (value: unknown) => value
+  );
+  expect(error).toMatchObject({ code: "E_CONFIG_INPUT" });
+  expect(error).not.toHaveProperty("cause");
+  const text = String(error);
+  const quoted = JSON.stringify(opts.path);
+  expect(text).toContain(
+    `Cannot read the global Hack configuration at ${quoted} for native routing: ${opts.cause}`
+  );
+  expect(text.replaceAll(quoted, "")).not.toContain(SENTINEL);
+  expect(text.replaceAll(quoted, "")).not.toContain(root);
+  // One line, whatever the path holds.
+  expect(text).not.toContain("\n");
+}
+const FILE_CAUSE =
+  "it must be a regular readable file of at most 1048576 bytes";
+const CONTENT_CAUSE =
+  "it must be a JSON object, and default_domain must be a string when set; values omitted.";
 async function policy(text: string | Uint8Array) {
   await mkdir(join(root, "home"), { recursive: true });
   const path = join(root, "home/hack.config.json");
@@ -165,14 +192,102 @@ for (const kind of [
         await symlink(target, path);
       }
     }
-    await failure(acquireNativeGlobalDomain());
+    await policyFailure({
+      path,
+      cause: [
+        "unreadable",
+        "oversized",
+        "directory",
+        "symlink",
+        "dangling",
+      ].includes(kind)
+        ? FILE_CAUSE
+        : CONTENT_CAUSE,
+    });
   });
 }
 
-test("redirected global parent and cancellation refuse without values", async () => {
+test("HACK-2932: a global directory behind a symbolic link is read, with and without a policy file", async () => {
   await mkdir(join(root, "target"));
   await symlink(join(root, "target"), join(root, "home"));
-  await failure(acquireNativeGlobalDomain());
+  // No global file at all: absent policy, not a refusal.
+  expect(await acquireNativeGlobalDomain()).toBeUndefined();
+  await writeFile(
+    join(root, "target/hack.config.json"),
+    JSON.stringify({ default_domain: "linked.invalid" })
+  );
+  expect(await acquireNativeGlobalDomain()).toBe("linked.invalid");
+  // An explicit path through the link, and a link higher up the path.
+  process.env.HACK_GLOBAL_CONFIG_PATH = join(root, "home/hack.config.json");
+  expect(await acquireNativeGlobalDomain()).toBe("linked.invalid");
+  await mkdir(join(root, "real/nested"), { recursive: true });
+  await symlink(join(root, "real"), join(root, "outer"));
+  process.env.HACK_GLOBAL_CONFIG_PATH = join(root, "outer/nested/policy.json");
+  expect(await acquireNativeGlobalDomain()).toBeUndefined();
+  await writeFile(
+    join(root, "real/nested/policy.json"),
+    JSON.stringify({ default_domain: "outer.invalid" })
+  );
+  expect(await acquireNativeGlobalDomain()).toBe("outer.invalid");
+  // A global directory that does not exist yet under a linked parent.
+  process.env.HACK_GLOBAL_CONFIG_PATH = join(root, "outer/missing/policy.json");
+  expect(await acquireNativeGlobalDomain()).toBeUndefined();
+});
+
+test("HACK-2932: a linked policy file, a file as parent and a dangling parent link still refuse by cause", async () => {
+  // The file name is never resolved, even behind a linked directory.
+  await mkdir(join(root, "target"));
+  await symlink(join(root, "target"), join(root, "home"));
+  await writeFile(join(root, "target/real.json"), "{}");
+  await symlink(
+    join(root, "target/real.json"),
+    join(root, "target/hack.config.json")
+  );
+  await policyFailure({
+    path: join(root, "home/hack.config.json"),
+    cause: FILE_CAUSE,
+  });
+  // A parent that is a file, or a link to nothing, is not a directory.
+  await writeFile(join(root, "plain"), "{}");
+  await symlink(join(root, SENTINEL), join(root, "dangling"));
+  for (const parent of ["plain", "plain/nested", "dangling"]) {
+    process.env.HACK_GLOBAL_CONFIG_PATH = join(root, parent, "policy.json");
+    await policyFailure({
+      path: join(root, parent, "policy.json"),
+      cause: FILE_CAUSE,
+    });
+  }
+});
+
+test("HACK-2932: a path with control characters is printed escaped on one line", async () => {
+  await writeFile(join(root, "plain"), "{}");
+  const path = join(root, "plain/\nERROR: forged\u001b[2J/policy.json");
+  process.env.HACK_GLOBAL_CONFIG_PATH = path;
+  await policyFailure({ path, cause: FILE_CAUSE });
+  const error: unknown = await acquireNativeGlobalDomain().catch(
+    (value: unknown) => value
+  );
+  expect(String(error)).not.toContain("\u001b");
+});
+
+test("HACK-2932: a global path that cannot be determined refuses closed, and cancellation still wins", async () => {
+  // A relative HACK_HOME makes the path resolver itself throw.
+  process.env.HACK_HOME = "relative-policy-home";
+  const error: unknown = await acquireNativeGlobalDomain().catch(
+    (value: unknown) => value
+  );
+  expect(error).toMatchObject({ code: "E_CONFIG_INPUT" });
+  expect(String(error)).toContain(
+    "Cannot read the global Hack configuration for native routing: the file or a directory on its path could not be inspected"
+  );
+  expect(String(error)).not.toContain("relative-policy-home");
+  await failure(
+    acquireNativeGlobalDomain({ signal: AbortSignal.abort(SENTINEL) }),
+    "E_COMPILER_CANCELLED"
+  );
+});
+
+test("cancellation refuses without values", async () => {
   await failure(
     acquireNativeGlobalDomain({ signal: AbortSignal.abort(SENTINEL) }),
     "E_COMPILER_CANCELLED"

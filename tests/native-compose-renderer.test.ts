@@ -168,6 +168,7 @@ test("independent Compose representation preserves process, mount and dependency
       target: "check",
     },
     command: ["/bin/sh", "-c", "test -f /app/ready"],
+    init: true,
     restart: "no",
     environment: {},
   });
@@ -212,6 +213,56 @@ test("shell commands and shell entrypoints are explicit argv and never guessed C
       retries: 1,
     },
   });
+});
+
+test("a shell command or entrypoint without an authored init runs under an init process", () => {
+  const input = composeFixture({
+    services: {
+      shell: { image: "fixture/web:1", command: { shell: "serve" } },
+      "shell-entry": {
+        image: "fixture/web:1",
+        command: { exec: ["serve"] },
+        entrypoint: { shell: 'exec "$@"' },
+      },
+      "shell-shutdown": {
+        image: "fixture/web:1",
+        command: { shell: "serve" },
+        shutdown: { signal: "SIGINT", grace: "2000ms" },
+      },
+      "shell-no-init": {
+        image: "fixture/web:1",
+        command: { shell: "serve" },
+        init: false,
+      },
+      exec: { image: "fixture/web:1", command: { exec: ["serve"] } },
+      image: { image: "fixture/web:1" },
+    },
+    jobs: {
+      seed: { image: "fixture/web:1", command: { shell: "seed" } },
+    },
+  });
+  const services = renderNativeCompose(input).document.services;
+  expect(services.shell).toMatchObject({
+    command: ["/bin/sh", "-c", "serve"],
+    init: true,
+  });
+  expect(services["shell-entry"]).toMatchObject({
+    command: ["serve"],
+    init: true,
+  });
+  expect(services.seed).toMatchObject({ init: true });
+  // Authored stop settings pass through unchanged; only the missing init is filled in.
+  expect(services["shell-shutdown"]).toMatchObject({
+    init: true,
+    stop_signal: "SIGINT",
+    stop_grace_period: "2000ms",
+  });
+  expect(services.shell).not.toHaveProperty("stop_signal");
+  expect(services.shell).not.toHaveProperty("stop_grace_period");
+  // An authored init is never replaced, and argv commands keep the image's process tree.
+  expect(services["shell-no-init"]).toMatchObject({ init: false });
+  expect(services.exec).not.toHaveProperty("init");
+  expect(services.image).not.toHaveProperty("init");
 });
 
 test("explicit entrypoint with omitted image command refuses until image defaults are qualified", () => {

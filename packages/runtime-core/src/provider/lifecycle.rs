@@ -675,7 +675,7 @@ fn operating_observation(
 impl<'a> OwnedGuest<'a> {
     /// A receipt-only test guest. Any attempt to inspect or mutate the engine
     /// fails verification because the fixture carries no provider process.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(super) fn receipt_only_fixture(candidate: &'a Candidate) -> Result<Self, CandidateError> {
         let root = root(candidate);
         let lock = state::Lock::acquire_existing(&root)?;
@@ -722,7 +722,7 @@ impl<'a> OwnedGuest<'a> {
                 "Provider mutation root changed.",
             ));
         }
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if self.allocation_allowed
             && self.owner.process.is_none()
             && super::engine::fixture::active(self.candidate)
@@ -732,7 +732,7 @@ impl<'a> OwnedGuest<'a> {
         verify_live(self.candidate, &self.owner)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(super) fn enable_fixture_allocation(&mut self) {
         assert!(self.owner.process.is_none());
         self.allocation_allowed = true;
@@ -936,6 +936,10 @@ impl<'a> OwnedGuest<'a> {
         if allocation {
             self.before_effect()?;
         }
+        #[cfg(test)]
+        if super::engine::fixture::active(self.candidate) {
+            return super::engine::fixture::execute(self.candidate, script, arguments, input);
+        }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
         );
@@ -969,9 +973,9 @@ impl<'a> OwnedGuest<'a> {
         deadline: Instant,
     ) -> Result<String, CandidateError> {
         self.verify()?;
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if super::engine::fixture::active(self.candidate) {
-            return Ok(super::engine::fixture::execute(script, arguments, None));
+            return super::engine::fixture::execute(self.candidate, script, arguments, None);
         }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
@@ -995,9 +999,9 @@ impl<'a> OwnedGuest<'a> {
         if allocation {
             self.before_effect()?;
         }
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if super::engine::fixture::active(self.candidate) {
-            return Ok(super::engine::fixture::execute(script, arguments, input));
+            return super::engine::fixture::execute(self.candidate, script, arguments, input);
         }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
@@ -1195,6 +1199,8 @@ fn audit_with(
     if repair == Repair::Allowed {
         // The provider's own sockets share the bridge sockets' umask exposure.
         super::bridge::secure_provider_sockets(&owner.real_data_dir(candidate)?, repaired)?;
+    } else {
+        super::bridge::observe_provider_sockets(&owner.real_data_dir(candidate)?)?;
     }
     if let Some(bridge) = owner.application_bridge {
         let directory = owner.real_data_dir(candidate)?;
@@ -1775,7 +1781,7 @@ pub fn up_warm(
         return Ok(WarmUpOutcome::NeedsFullUp);
     }
     let resumed = crate::timings::measure(crate::timings::Step::VmReattach, None, |_| {
-        running_start::resume(candidate, running, &request, |_lease| {
+        running_start::resume_read_only(candidate, running, &request, |_lease| {
             #[cfg(target_os = "macos")]
             if let Some(guard) = &retained_guard {
                 guard.verify(candidate, _lease)?;
@@ -1974,10 +1980,7 @@ fn start_pool_observed(
         .inspect_err(|_| forget_record())?;
     if !admission.admitted {
         forget_record();
-        return Err(CandidateError::new(
-            "admission_rejected",
-            admission.reasons.join(" "),
-        ));
+        return Err(admission::rejected(&admission));
     }
     // Development qualifies on two chained samples at least the admission window apart:
     // this one, and one under the startup lease. The checks between them fill the window,

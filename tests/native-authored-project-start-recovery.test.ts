@@ -157,6 +157,69 @@ for (const cleanup of ["live", "missing", "foreign-id"] as const) {
   );
 }
 
+// HACK-2962: with the command line's `exitOnOwnerLost`, a settled owner whose
+// run a fresh inspection still shows ends the frontend as a crash would, with
+// its records and admission lock in place. An inspection that refuses (no
+// journal) or returns a foreign receipt proves nothing about the run: the hook
+// is not called and the start refuses with "retained", as the tests above
+// (which pass no hook) show for all three.
+for (const cleanup of ["live", "missing", "foreign-id"] as const) {
+  macTest(
+    `native frontend ${cleanup} cleanup with the owner-lost exit: ${
+      cleanup === "live" ? "exits as a crash would" : "still refuses, no exit"
+    }`,
+    async () => {
+      const selected = await fixture({ cleanup });
+      const runs = join(
+        selected.scope.projectDir,
+        ".internal",
+        "native-authored-runs"
+      );
+      let kept: string[] | undefined;
+      await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run,
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+          exitOnOwnerLost: async () => {
+            kept = (await readdir(runs)).sort();
+            // The real exit never returns; the seam throws instead.
+            throw new Error("ended as a crash would");
+          },
+        }),
+        "retained"
+      );
+      if (cleanup === "live") {
+        const names = kept ?? [];
+        for (const suffix of [
+          ".admission.lock",
+          ".start.json",
+          ".live-stop.json",
+        ]) {
+          expect(names.some((name) => name.endsWith(suffix))).toBe(true);
+        }
+      } else {
+        expect(kept).toBeUndefined();
+      }
+      // Either way the run's records are kept and a second start refuses.
+      expect(await loadNativeAuthoredProjectRun(selected.scope)).not.toBeNull();
+      const retained = await artifacts(selected.scope);
+      expect(retained).toHaveLength(4);
+      expect(retained.some((name) => name.endsWith(".live-stop.json"))).toBe(
+        true
+      );
+      await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run: "9".repeat(32),
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        }),
+        "retained"
+      );
+    }
+  );
+}
+
 macTest(
   "native frontend admission blocks a second consumer across the ready callback",
   async () => {

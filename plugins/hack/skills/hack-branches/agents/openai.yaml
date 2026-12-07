@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Branches"
+  short_description: "Run parallel branch instances and aliases"
+  default_prompt: "Use $hack-branches to start an isolated branch instance for this branch and show its routed URLs."
+
+policy:
+  allow_implicit_invocation: true

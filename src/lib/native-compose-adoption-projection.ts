@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, opendir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DEFAULT_PROJECT_TLD } from "../constants.ts";
+import { internalOverrideStorePath } from "./compose-internal-override-store.ts";
 import {
   classifyComposeEnvOverrideText,
   EMPTY_COMPOSE_ENV_REFERENCE_OVERRIDE,
   renderComposeEnvReferenceOverride,
   renderManagedComposeEnvOverride,
 } from "./compose-managed-env.ts";
+import { resolveGlobalHackDir } from "./config-paths.ts";
 import { isRecord } from "./guards.ts";
 import {
   legacyComposeAdoptionCandidateSupported,
@@ -80,7 +82,41 @@ type GeneratedFile = {
 type Generated = {
   readonly directory: { readonly dev: number; readonly ino: number } | null;
   readonly files: readonly (GeneratedFile | null)[];
+  /**
+   * Hack's internal Compose override for the base instance (DNS, `*.hack`
+   * host entries, local CA trust), which `hack up` keeps in Hack's home
+   * (`compose-internal-override-store.ts`) and passes between the project's
+   * Compose file and the runtime override. `undefined`: not considered, the
+   * shape of a proof saved before Hack bound it, or rollback's release.
+   */
+  readonly internal?: GeneratedFile | null;
 };
+
+/**
+ * The internal override no longer matches the entry a saved proof bound, while
+ * every other generated input still does. Unlike the generic refusal it names
+ * the file, so the user knows what changed; it carries no values. The saved
+ * generation store turns it into its own code and adds the way out.
+ */
+export class LegacyAdoptionInternalOverrideChangedError extends Error {
+  constructor() {
+    super(
+      "Hack's internal Compose override for this project (compose-overrides/<project>/@base.yml in Hack's home) changed since adoption; values omitted."
+    );
+    this.name = "LegacyAdoptionInternalOverrideChangedError";
+  }
+}
+
+/** Where `hack up` keeps the base instance's internal override. */
+export function legacyAdoptionInternalOverridePath(
+  projectRoot: string
+): string {
+  return internalOverrideStorePath({
+    hackHome: resolveGlobalHackDir(),
+    projectDir: join(projectRoot, ".hack"),
+    branch: null,
+  });
+}
 function refuse(): never {
   throw new Error(
     "Legacy generated-source projection refused: sources are unsupported, unsafe or changed; values omitted."
@@ -96,6 +132,9 @@ function check(signal?: AbortSignal) {
 }
 function redact(error: unknown): never {
   retainLegacyAdoptionLocalRefusal(error);
+  if (error instanceof LegacyAdoptionInternalOverrideChangedError) {
+    throw error;
+  }
   if (
     error instanceof NativeConfigCompilerError &&
     error.code === "E_COMPILER_CANCELLED"
@@ -126,35 +165,87 @@ function revision(generated: Generated): string {
   return JSON.stringify({
     directory: generated.directory,
     files: generated.files.map(fileRevision),
+    ...(generated.internal === undefined
+      ? {}
+      : { internal: fileRevision(generated.internal) }),
   });
 }
 
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
+function fileProof(file: GeneratedFile) {
+  const info = file.info;
+  return {
+    hash: digest(file.text),
+    info: {
+      dev: info.dev,
+      ino: info.ino,
+      mode: info.mode,
+      nlink: info.nlink,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
+      uid: info.uid,
+    },
+  };
+}
 function generatedProof(generated: Generated) {
   return {
     directory: generated.directory,
-    files: generated.files.map((file) => {
-      if (!file) {
-        return null;
-      }
-      const info = file.info;
-      return {
-        hash: digest(file.text),
-        info: {
-          dev: info.dev,
-          ino: info.ino,
-          mode: info.mode,
-          nlink: info.nlink,
-          size: info.size,
-          mtimeMs: info.mtimeMs,
-          ctimeMs: info.ctimeMs,
-          uid: info.uid,
-        },
-      };
-    }),
+    files: generated.files.map((file) => (file ? fileProof(file) : null)),
+    // Absent from proofs saved before Hack bound the internal override, so
+    // those keep comparing exactly; `null` binds its absence.
+    ...(generated.internal === undefined
+      ? {}
+      : {
+          internal: generated.internal
+            ? {
+                path: generated.internal.path,
+                ...fileProof(generated.internal),
+              }
+            : null,
+        }),
   };
+}
+/**
+ * How a saved proof treats the internal override: `bound` when preparation
+ * recorded it (present or absent), `legacy` for a proof saved before Hack
+ * bound it, which keeps that proof's exact shape.
+ */
+function savedInternalMode(generated: unknown): "bound" | "legacy" {
+  if (!(isRecord(generated) && Object.hasOwn(generated, "internal"))) {
+    return "legacy";
+  }
+  const internal = generated.internal;
+  if (
+    !(
+      internal === null ||
+      (isRecord(internal) &&
+        typeof internal.path === "string" &&
+        typeof internal.hash === "string" &&
+        SHA256_DIGEST.test(internal.hash))
+    )
+  ) {
+    refuse();
+  }
+  return "bound";
+}
+/** A proof without its internal override entry, for reads that release it. */
+function withoutInternal(proof: unknown): unknown {
+  if (!isRecord(proof)) {
+    refuse();
+  }
+  const { internal: _released, ...rest } = proof;
+  return rest;
+}
+/** The saved internal override path, for the containers' `config_files`. */
+function savedInternalPath(generated: unknown): string | null {
+  return isRecord(generated) &&
+    isRecord(generated.internal) &&
+    typeof generated.internal.path === "string"
+    ? generated.internal.path
+    : null;
 }
 /**
  * A saved generated proof with its env override entry released, for rollback
@@ -461,21 +552,37 @@ export async function readSavedLegacyComposeAdoptionProjection(opts: {
         },
       },
     });
+    // Rollback never reads, executes or rewrites the internal override, so it
+    // is released with the env override; a changed one never blocks rollback.
+    const internalMode = savedInternalMode(proof.generated);
     const generated = await acquireGenerated({
       projectRoot,
       assertFresh: checkOwner,
       signal,
       ...(released ? { releaseEnvOverride: true as const } : {}),
+      internal: !released && internalMode === "bound" ? "bind" : "skip",
     });
     const releasedEnv = released
       ? releasedEnvOverrideProof(proof.generated)
       : undefined;
-    if (
-      JSON.stringify(generatedProof(generated)) !==
-      JSON.stringify(releasedEnv ? releasedEnv.proof : proof.generated)
-    ) {
+    const expected = releasedEnv
+      ? withoutInternal(releasedEnv.proof)
+      : proof.generated;
+    const observed = generatedProof(generated);
+    if (JSON.stringify(observed) !== JSON.stringify(expected)) {
+      if (
+        internalMode === "bound" &&
+        !releasedEnv &&
+        JSON.stringify(withoutInternal(observed)) ===
+          JSON.stringify(withoutInternal(expected))
+      ) {
+        throw new LegacyAdoptionInternalOverrideChangedError();
+      }
       refuse();
     }
+    const internalPath = releasedEnv
+      ? savedInternalPath(proof.generated)
+      : (generated.internal?.path ?? null);
     const runtime = generated.files[0];
     const runtimeText = buildRuntimeHostMetadataOverride({
       composeYamls: [composeText],
@@ -509,6 +616,7 @@ export async function readSavedLegacyComposeAdoptionProjection(opts: {
       // `config_files` label records, without reading the file.
       composeFiles: [
         join(projectRoot, ".hack/docker-compose.yml"),
+        ...(internalPath ? [internalPath] : []),
         ...generated.files.flatMap((file, index) => {
           if (file) {
             return [file.path];
@@ -530,6 +638,48 @@ export async function readSavedLegacyComposeAdoptionProjection(opts: {
     redact(error);
   }
 }
+/**
+ * Hack's internal override for the base instance, read like the generated
+ * files: a private regular file the user owns, or absent. It lives in Hack's
+ * home, outside the project, at the one path `hack up` writes.
+ */
+async function acquireInternalOverride(opts: {
+  readonly projectRoot: string;
+  readonly signal?: AbortSignal;
+}): Promise<GeneratedFile | null> {
+  check(opts.signal);
+  const selected = legacyAdoptionInternalOverridePath(opts.projectRoot);
+  const info = await lstat(selected).catch((error: unknown) => {
+    if (hasCode(error, "ENOENT")) {
+      return null;
+    }
+    refuse();
+  });
+  if (info === null) {
+    return null;
+  }
+  const parent = await lstat(dirname(selected));
+  if (
+    !(info.isFile() && parent.isDirectory()) ||
+    parent.uid !== process.getuid?.() ||
+    (parent.mode & 0o022) !== 0
+  ) {
+    refuse();
+  }
+  const read = await readNativeConfigImportSourceFile({
+    path: selected,
+    signal: opts.signal,
+  });
+  if (read.info.uid !== process.getuid?.() || (read.info.mode & 0o022) !== 0) {
+    refuse();
+  }
+  return {
+    path: selected,
+    text: new TextDecoder("utf-8", { fatal: true }).decode(read.bytes),
+    info: read.info,
+  };
+}
+
 /** Acquire known generated inputs through existing descriptor owners; no writer or key lookup. */
 async function acquireGenerated(opts: {
   readonly projectRoot: string;
@@ -539,10 +689,16 @@ async function acquireGenerated(opts: {
   readonly signal?: AbortSignal;
   /** Leaves the env override unread and unobserved (a null entry). */
   readonly releaseEnvOverride?: true;
+  /** Reads and binds Hack's internal override (`bind`), or leaves it out. */
+  readonly internal?: "bind" | "skip";
 }): Promise<Generated> {
   check(opts.signal);
   await opts.assertFresh(opts);
   await hasLegacyComposeGeneratedSources(opts.projectRoot, opts.signal);
+  const internal =
+    opts.internal === "bind"
+      ? { internal: await acquireInternalOverride(opts) }
+      : {};
   const path = join(opts.projectRoot, ".hack/.internal");
   const named = await lstat(path).catch((error: unknown) => {
     if (hasCode(error, "ENOENT")) {
@@ -552,7 +708,7 @@ async function acquireGenerated(opts: {
   });
   if (named === null) {
     await opts.assertFresh(opts);
-    return { directory: null, files: FILES.map(() => null) };
+    return { directory: null, files: FILES.map(() => null), ...internal };
   }
   const directory = await holdDirectory(path, false);
   try {
@@ -596,6 +752,7 @@ async function acquireGenerated(opts: {
     return {
       directory: { dev: directory.info.dev, ino: directory.info.ino },
       files,
+      ...internal,
     };
   } finally {
     await directory.file.close();
@@ -630,7 +787,8 @@ export async function savedLegacyComposeEnvOverrideChanged(opts: {
       releaseEnvOverride: true,
     });
     if (
-      JSON.stringify(generatedProof(others)) !== JSON.stringify(saved.proof)
+      JSON.stringify(generatedProof(others)) !==
+      JSON.stringify(withoutInternal(saved.proof))
     ) {
       refuse();
     }
@@ -819,6 +977,7 @@ export class LegacyComposeAdoptionProjection {
         projectRoot: source.projectRoot,
         assertFresh: source.assertFresh,
         signal,
+        internal: "bind",
       });
       const projection = new LegacyComposeAdoptionProjection(
         {
@@ -890,6 +1049,7 @@ export class LegacyComposeAdoptionProjection {
         projectRoot: context.source.projectRoot,
         assertFresh: context.source.assertFresh,
         signal,
+        internal: "bind",
       });
       if (revision(current) !== revision(context.generated)) {
         refuse();
@@ -969,6 +1129,9 @@ export class LegacyComposeAdoptionProjection {
         candidate,
         composeFiles: Object.freeze([
           join(context.source.projectRoot, ".hack/docker-compose.yml"),
+          ...(context.generated.internal
+            ? [context.generated.internal.path]
+            : []),
           ...context.generated.files.flatMap((file) =>
             file ? [file.path] : []
           ),

@@ -1182,7 +1182,7 @@ describe("hosted test CI fan-in", () => {
       GITHUB_STEP_SUMMARY: join(root, "summary"),
     };
     const files: string[] = [];
-    for (let index = 4; index <= 8; index++) {
+    for (let index = POOLED_MACOS_SHARDS + 1; index <= 8; index++) {
       const child = Bun.spawnSync(
         [
           process.execPath,
@@ -1307,7 +1307,13 @@ describe("hosted test CI fan-in", () => {
     expect(always[3]?.run).toBe(
       "bun test --config /dev/null tests/doctor-desktop-check-ids.test.ts"
     );
-    for (const step of steps.slice(always.length)) {
+    const validatePlugins = steps[4];
+    expect(validatePlugins?.name).toBe("Validate Claude plugins");
+    expect(validatePlugins?.if).toBe(
+      "${{ needs.changes.outputs.claude_plugins != 'false' }}"
+    );
+    expect(validatePlugins?.run).toBe("bun run validate:claude-plugins");
+    for (const step of steps.slice(5)) {
       expect(step.if).toBe("${{ needs.changes.outputs.test_focus != '' }}");
     }
     const run = steps.find((step) => step.name === "Focused tests");

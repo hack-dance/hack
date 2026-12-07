@@ -467,8 +467,14 @@ export type NativeComposeRouteClaims = {
   reopen(
     reference: NativeComposeRouteReference
   ): Promise<NativeComposeRouteAttempt>;
-  /** Read-only: the referenced original claim tokens and inodes remain active. */
-  assertHeld(reference: NativeComposeRouteReference): Promise<void>;
+  /**
+   * Read-only: the referenced original claim tokens and inodes remain active.
+   * Returns the attempt read by the same scan, so a caller that needs both the
+   * attempt and the held proof reads the journals once.
+   */
+  assertHeld(
+    reference: NativeComposeRouteReference
+  ): Promise<NativeComposeRouteAttempt>;
   /** Synchronize uncertain intent before invoking any engine child/effect. */
   markEffectsPossible(attempt: NativeComposeRouteAttempt): Promise<void>;
   /** Only the live armed attempt can complete; reopened uncertainty cannot. */
@@ -537,6 +543,12 @@ export type NativeComposeRouteClaims = {
  * are never reclaimed by age or PID. Root may have a non-0700 existing parent;
  * all created children are user-owned 0700. Same-UID hostile edits remain outside
  * this cooperative filesystem boundary, as with the generation store.
+ *
+ * Opening an existing store writes nothing: no mkdir and no sync. The first
+ * write of an instance first syncs the directories it found. Every held
+ * directory is checked at each scan boundary, directly before every effect and
+ * caller proof and at the end of every operation; each file read checks the
+ * file's own directory before and after.
  */
 export async function openNativeComposeRouteClaims(opts: {
   readonly root: string;
@@ -582,27 +594,78 @@ export async function openNativeComposeRouteClaims(opts: {
     if (!parentInfo || parentInfo.uid !== process.getuid?.()) {
       refuse();
     }
+    /** One held directory: its descriptor and its name still agree and are safe. */
+    const checkHeld = async (directory: HeldDirectory, canonical: boolean) => {
+      const fd = await directory.handle.stat();
+      const named = await lstat(directory.path);
+      if (
+        !(
+          directorySafe(fd, directory.private) &&
+          directorySafe(named, directory.private) &&
+          sameFile(fd, directory.info) &&
+          sameFile(fd, named)
+        ) ||
+        (canonical && (await realpath(directory.path)) !== directory.path)
+      ) {
+        refuse();
+      }
+    };
+    /**
+     * Every held directory, from the filesystem root down. The canonical-path
+     * test runs on the deepest held directories only: a path that resolves to
+     * itself has no symlink in any component, so its parents resolve to
+     * themselves too.
+     */
     const check = async () => {
       if (closed) {
         refuse();
       }
+      const parents = new Set<string>();
       for (const directory of directories) {
-        const fd = await directory.handle.stat();
-        const named = await lstat(directory.path);
-        if (
-          !(
-            directorySafe(fd, directory.private) &&
-            directorySafe(named, directory.private) &&
-            sameFile(fd, directory.info) &&
-            sameFile(fd, named)
-          ) ||
-          (await realpath(directory.path)) !== directory.path
-        ) {
-          refuse();
+        const parent = dirname(directory.path);
+        if (parent !== directory.path) {
+          parents.add(parent);
         }
+      }
+      for (const directory of directories) {
+        await checkHeld(directory, !parents.has(directory.path));
+      }
+    };
+    /**
+     * The held directory of one file, with the same tests. A read runs this
+     * before and after each file, so its cost follows the number of files and
+     * not the depth of the home. `check` still covers every held directory at
+     * each scan boundary, directly before every effect and caller proof, and
+     * at the end of every operation.
+     */
+    const checkNear = async (path: string) => {
+      if (closed) {
+        refuse();
+      }
+      const directory = directories.find((item) => item.path === dirname(path));
+      if (!directory) {
+        refuse();
+      }
+      await checkHeld(directory, true);
+    };
+    const unsynced: HeldDirectory[] = [];
+    /**
+     * A directory found existing may come from a writer that stopped before
+     * its sync. Opening does not sync it, so a caller that only reads never
+     * syncs. Every write path calls this first.
+     */
+    const ensureDurable = async () => {
+      for (let held = unsynced[0]; held; held = unsynced[0]) {
+        const path = held.path;
+        await held.handle.sync();
+        await directories
+          .find((item) => item.path === dirname(path))
+          ?.handle.sync();
+        unsynced.shift();
       }
     };
     const make = async (path: string) => {
+      await ensureDurable();
       await check();
       await mkdir(path, { mode: 0o700 }).catch((error: unknown) => {
         if (!hasCode(error, "EEXIST")) {
@@ -617,25 +680,39 @@ export async function openNativeComposeRouteClaims(opts: {
         ?.handle.sync();
       return held;
     };
-    await make(root);
+    /** Hold an existing store directory without a write; create a missing one. */
+    const hold = async (path: string) => {
+      try {
+        const held = await holdDirectory(path, true);
+        directories.push(held);
+        unsynced.push(held);
+      } catch (error) {
+        if (!hasCode(error, "ENOENT")) {
+          throw error;
+        }
+        await make(path);
+      }
+    };
+    await hold(root);
     const namespace = join(root, hash(binding.engineId));
-    await make(namespace);
+    await hold(namespace);
     const claimsRoot = join(namespace, "claims");
-    await make(claimsRoot);
+    await hold(claimsRoot);
     const ownersRoot = join(namespace, "owners");
-    await make(ownersRoot);
+    await hold(ownersRoot);
     const ownerRoot = join(ownersRoot, hash(JSON.stringify(owner)));
-    await make(ownerRoot);
+    await hold(ownerRoot);
     const attemptsRoot = join(ownerRoot, "attempts");
-    await make(attemptsRoot);
+    await hold(attemptsRoot);
     const retiredRoot = join(ownerRoot, "retired");
-    await make(retiredRoot);
+    await hold(retiredRoot);
     const releasesRoot = join(ownerRoot, "releases");
-    await make(releasesRoot);
+    await hold(releasesRoot);
+    await check();
     const claimPath = (hostname: string) =>
       join(claimsRoot, `${hash(hostname)}.json`);
     const read = async (path: string): Promise<Read> => {
-      await check();
+      await checkNear(path);
       const value = await readPrivate(path);
       const expected = immutable.get(path);
       if (expected && !equal(expected, value.anchor)) {
@@ -644,7 +721,7 @@ export async function openNativeComposeRouteClaims(opts: {
       if (!path.startsWith(`${claimsRoot}/`)) {
         immutable.set(path, value.anchor);
       }
-      await check();
+      await checkNear(path);
       return value;
     };
     const optional = async (path: string): Promise<Read | null> => {
@@ -658,6 +735,7 @@ export async function openNativeComposeRouteClaims(opts: {
       }
     };
     const exactUnlink = async (path: string, expected: Read) => {
+      await ensureDurable();
       await check();
       const current = await read(path);
       if (!equal(current, expected)) {
@@ -670,6 +748,7 @@ export async function openNativeComposeRouteClaims(opts: {
         ?.handle.sync();
     };
     const unlinkTemporary = async (path: string) => {
+      await ensureDurable();
       await check();
       const initial = await lstat(path);
       const safe = (info: Stats) =>
@@ -704,6 +783,7 @@ export async function openNativeComposeRouteClaims(opts: {
         refuse();
       }
       const temporary = join(dirname(path), `${token()}.tmp`);
+      await ensureDurable();
       await check();
       const handle = await open(
         temporary,
@@ -1009,7 +1089,9 @@ export async function openNativeComposeRouteClaims(opts: {
     };
     const guard = async <T>(run: () => Promise<T>): Promise<T> => {
       try {
-        return await run();
+        const result = await run();
+        await check();
+        return result;
       } catch (error) {
         if (error instanceof NativeComposeRouteClaimError) {
           throw error;
@@ -1166,6 +1248,7 @@ export async function openNativeComposeRouteClaims(opts: {
           entries.push(entry);
         }
       }
+      await check();
       await assertAbsent({
         hostnames: Object.freeze(entries.map((entry) => entry.claim.hostname)),
         binding,
@@ -1250,6 +1333,7 @@ export async function openNativeComposeRouteClaims(opts: {
           const selected = join(path, file);
           await exactUnlink(selected, await read(selected));
         }
+        await ensureDurable();
         await check();
         await rmdir(path);
         await forgetDirectory(path);
@@ -1269,6 +1353,7 @@ export async function openNativeComposeRouteClaims(opts: {
               continue;
             }
             const path = join(attemptsRoot, name);
+            await ensureDurable();
             await check();
             for (const file of await readdir(path)) {
               if (!TEMPORARY.test(file)) {
@@ -1311,6 +1396,7 @@ export async function openNativeComposeRouteClaims(opts: {
               continue;
             }
             const path = join(attemptsRoot, record.intent.attemptId);
+            await ensureDurable();
             await check();
             // Atomic namespace removal precedes file deletion. Interrupted cleanup
             // never exposes a partial journal to the authoritative attempts scan.
@@ -1414,7 +1500,9 @@ export async function openNativeComposeRouteClaims(opts: {
           ) {
             refuse();
           }
+          const result = asAttempt(record);
           await check();
+          return result;
         });
       },
       markEffectsPossible: (attempt) =>
@@ -1453,6 +1541,7 @@ export async function openNativeComposeRouteClaims(opts: {
             refuse("E_NATIVE_COMPOSE_ROUTE_RETAINED");
           }
           await activeEntries(records);
+          await check();
           await assertTransition();
           await mark(attempt, "complete");
         }),

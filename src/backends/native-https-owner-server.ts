@@ -56,7 +56,13 @@ import {
   INSPECT_BUSY_WAIT_MS,
   withNativeProviderBusyWait,
 } from "./native-project-inspect.ts";
-import { invokeNativeRuntime } from "./native-runtime-client.ts";
+import {
+  invokeNativeRuntime,
+  NativeRuntimeRequestError,
+} from "./native-runtime-client.ts";
+
+/** `graph inspect`'s refusal for a run that keeps a native-format journal. */
+const NATIVE_GRAPH_IS_NATIVE_RUN = "graph_native_run";
 
 type ReleaseProgress = { stage: NativeHttpsReleaseStage };
 function markReleaseStage(
@@ -146,6 +152,57 @@ function verifyCleanGraphObservations(
 }
 
 /**
+ * The acquire and release conditions for a native-format run, read from
+ * `graph native inspect`: the pool owner, the review's namespace and id as
+ * the lease's namespace and plan id, `ready-observed` to acquire, and to
+ * release a `removed` run whose every resource is removed and unobserved.
+ */
+function verifyNativeGraphSnapshot(opts: {
+  readonly value: unknown;
+  readonly binding: NativeHttpsOwnerBinding;
+  readonly lease: NativeHttpsLeaseRequest;
+  readonly phase: "acquire" | "release";
+}): void {
+  const { value, binding, lease } = opts;
+  const receipt = isRecord(value) ? value.receipt : undefined;
+  const review = isRecord(receipt) ? receipt.review : undefined;
+  const provenance = isRecord(review) ? review.provenance : undefined;
+  if (
+    !(
+      isRecord(value) &&
+      isRecord(receipt) &&
+      isRecord(review) &&
+      isRecord(provenance) &&
+      isRecord(receipt.resources) &&
+      isRecord(value.observations) &&
+      receipt.kind === "native-graph-runtime" &&
+      receipt.owner === binding.pool.owner &&
+      receipt.boot === binding.pool.bootId &&
+      provenance.run === lease.run &&
+      provenance.namespace === lease.namespace &&
+      review.review_id === lease.planId
+    )
+  ) {
+    throw nativeHttpsOwnerRefused();
+  }
+  if (opts.phase === "acquire") {
+    if (receipt.phase !== "ready-observed") {
+      throw nativeHttpsOwnerRefused();
+    }
+    return;
+  }
+  if (
+    receipt.phase !== "removed" ||
+    Object.values(receipt.resources).some(
+      (resource) => !isRecord(resource) || resource.phase !== "removed"
+    ) ||
+    Object.values(value.observations).some((observed) => observed !== null)
+  ) {
+    throw nativeHttpsOwnerRefused();
+  }
+}
+
+/**
  * Binds release to fresh native graph and publication observations, not a disconnected client.
  *
  * `graph inspect`, `graph bridges` and `runtime publication-hostnames` read
@@ -167,7 +224,19 @@ export async function verifyNativeHttpsLeaseGraph(
   lease: NativeHttpsLeaseRequest,
   phase: "acquire" | "release",
   invoke: typeof invokeNativeRuntime = invokeNativeRuntime,
-  opts: { readonly signal?: AbortSignal; readonly busyWaitMs?: number } = {}
+  opts: {
+    readonly signal?: AbortSignal;
+    readonly busyWaitMs?: number;
+    /**
+     * HACK-2966: verify the release of a native-format run whose pool boot
+     * has ended, for a lease of an owner that is already retired. The pool
+     * must be running a *different* boot than the lease's; the run's own
+     * journal must be of the lease's boot and `removed`, with nothing of it
+     * observed in the current boot, no bridge slot and no hostname claim.
+     * Only a native-format run qualifies: a Compose-format receipt refuses.
+     */
+    readonly endedBoot?: true;
+  } = {}
 ): Promise<void> {
   const deadline =
     performance.now() + (opts.busyWaitMs ?? INSPECT_BUSY_WAIT_MS);
@@ -190,20 +259,50 @@ export async function verifyNativeHttpsLeaseGraph(
       !isRecord(status) ||
       status.phase !== "running" ||
       status.process_alive !== true ||
-      status.guest_boot_id !== binding.pool.bootId
+      typeof status.guest_boot_id !== "string" ||
+      // The pool runs one boot at a time: another boot means the lease's ended.
+      (status.guest_boot_id === binding.pool.bootId) ===
+        (opts.endedBoot === true)
     ) {
       throw nativeHttpsOwnerRefused();
     }
   };
-  const inspect = async () => {
+  // HACK-2908: a native-format run keeps its own journal, which `graph inspect`
+  // does not read; it answers `graph_native_run` for one. Run ids are unique
+  // across the two journals, so that run is verified through the native-format
+  // inspection, under the same conditions. A Compose-format run is verified
+  // exactly as before.
+  const inspectNative = async () => {
     const value = await call([
       "graph",
+      "native",
       "inspect",
       "--run-id",
       lease.run,
       "--json",
     ]);
+    verifyNativeGraphSnapshot({ value, binding, lease, phase });
+  };
+  const inspect = async () => {
+    let value: unknown;
+    try {
+      value = await call(["graph", "inspect", "--run-id", lease.run, "--json"]);
+    } catch (refusal) {
+      // Only the runtime's own "this is a native-format run" answer selects
+      // the other inspection; every other refusal stands and is never retried.
+      if (
+        !(
+          refusal instanceof NativeRuntimeRequestError &&
+          refusal.nativeCode === NATIVE_GRAPH_IS_NATIVE_RUN
+        )
+      ) {
+        throw refusal;
+      }
+      await inspectNative();
+      return;
+    }
     if (
+      opts.endedBoot === true ||
       !isRecord(value) ||
       value.journal_incomplete !== false ||
       !isRecord(value.receipt) ||

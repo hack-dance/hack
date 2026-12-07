@@ -157,7 +157,6 @@ impl Lock {
     }
 
     /// Retry acquisition without creating the lock file.
-    #[cfg(target_os = "macos")]
     pub fn acquire_existing_waiting(root: &Path, wait: Duration) -> Result<Self, CandidateError> {
         wait_for_acquisition(
             Instant::now() + wait,
@@ -215,25 +214,7 @@ pub(super) fn wait_for_acquisition<T>(
     acquire: impl FnMut() -> Result<T, CandidateError>,
     expired: impl FnOnce() -> CandidateError,
 ) -> Result<T, CandidateError> {
-    if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
-        wait_reporting(
-            deadline,
-            before_attempt,
-            acquire,
-            expired,
-            LEASE_WAIT_REPORT_AFTER,
-            &mut |line| eprintln!("{line}"),
-        )
-    } else if let Some(sink) = LEASE_WAIT_SINK.get() {
-        wait_reporting(
-            deadline,
-            before_attempt,
-            acquire,
-            expired,
-            LEASE_WAIT_REPORT_AFTER,
-            &mut |line| sink(line),
-        )
-    } else if let Some(fallback_after) = LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get) {
+    if let Some(fallback_after) = LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get) {
         let mut acquire = acquire;
         let mut contended: Option<Instant> = None;
         wait_quietly(
@@ -255,6 +236,24 @@ pub(super) fn wait_for_acquisition<T>(
                 result
             },
             expired,
+        )
+    } else if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
+        wait_reporting(
+            deadline,
+            before_attempt,
+            acquire,
+            expired,
+            LEASE_WAIT_REPORT_AFTER,
+            &mut |line| eprintln!("{line}"),
+        )
+    } else if let Some(sink) = LEASE_WAIT_SINK.get() {
+        wait_reporting(
+            deadline,
+            before_attempt,
+            acquire,
+            expired,
+            LEASE_WAIT_REPORT_AFTER,
+            &mut |line| sink(line),
         )
     } else {
         wait_quietly(deadline, before_attempt, acquire, expired)
@@ -653,6 +652,52 @@ pub(crate) fn write_before_rename(
     write_with_pending(path, &path.with_extension("pending"), value, before_rename)
 }
 
+#[cfg(test)]
+struct PendingWriteFault {
+    target: PathBuf,
+    match_substring: String,
+    error: CandidateError,
+}
+
+#[cfg(test)]
+static PENDING_WRITE_FAULT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+static PENDING_WRITE_FAULT: std::sync::Mutex<Option<PendingWriteFault>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only hook: inject a durability error on the first write to `temporary`
+/// whose serialized bytes contain `match_substring`, immediately after
+/// `temporary` has been created with `O_EXCL` and written, before `rename`.
+#[cfg(test)]
+pub(crate) fn with_pending_write_failure<T>(
+    temporary: PathBuf,
+    match_substring: impl Into<String>,
+    error: CandidateError,
+    action: impl FnOnce() -> T,
+) -> T {
+    let _serial = PENDING_WRITE_FAULT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *PENDING_WRITE_FAULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    *PENDING_WRITE_FAULT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(PendingWriteFault {
+        target: temporary,
+        match_substring: match_substring.into(),
+        error,
+    });
+    let _reset = Reset;
+    action()
+}
+
 /// Atomically publish state using a caller-owned pending sibling. Use a separate
 /// name only when the caller has a distinct recovery rule for interrupted bytes.
 pub(crate) fn write_with_pending(
@@ -670,6 +715,27 @@ pub(crate) fn write_with_pending(
         .open(temporary)
         .map_err(io)?;
     file.write_all(&bytes).map_err(io)?;
+    #[cfg(test)]
+    {
+        let injected = {
+            let mut guard = PENDING_WRITE_FAULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(fault) = guard.as_ref()
+                && fault.target == temporary
+                && (fault.match_substring.is_empty()
+                    || std::str::from_utf8(&bytes)
+                        .is_ok_and(|text| text.contains(&fault.match_substring)))
+            {
+                guard.take().map(|fault| fault.error)
+            } else {
+                None
+            }
+        };
+        if let Some(err) = injected {
+            return Err(err);
+        }
+    }
     file.sync_all().map_err(io)?;
     before_rename()?;
     fs::rename(temporary, path).map_err(io)?;
@@ -805,10 +871,77 @@ enum Alias {
     Foreign,
 }
 
+#[cfg(all(test, not(target_os = "macos")))]
+static LINUX_TEST_ALIAS_DIRS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+
+/// Test-only short alias parent directory for Linux candidate tests, where macOS's
+/// `/private/tmp` does not exist. Kept under `/tmp/ht-<pid>-<seq>` so `short_home`
+/// plus `Library/Caches/smolvm/vms/<16hex>/agent.sock` stays under 104 bytes.
+#[cfg(all(test, not(target_os = "macos")))]
+pub(crate) struct LinuxTestAliasDir(PathBuf);
+
+#[cfg(all(test, not(target_os = "macos")))]
+impl LinuxTestAliasDir {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = PathBuf::from(format!("/tmp/ht-{pid}-{seq}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    LINUX_TEST_ALIAS_DIRS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(path.clone());
+                    return Self(path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!(
+                    "failed to create Linux test alias dir {}: {err}",
+                    path.display()
+                ),
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+impl Drop for LinuxTestAliasDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+        LINUX_TEST_ALIAS_DIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn valid_short_home_parent(parent: Option<&Path>) -> bool {
+    if parent == Some(Path::new("/private/tmp")) {
+        return true;
+    }
+    #[cfg(all(test, not(target_os = "macos")))]
+    if let Some(parent) = parent {
+        return LINUX_TEST_ALIAS_DIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(parent);
+    }
+    false
+}
+
 /// The only accepted alias shape: `/private/tmp/hkl-` and 12 lowercase hex digits. Pool
 /// creation derives the name from the token; a squatted name is replaced by a fresh one.
 fn valid_short_home(path: &Path) -> bool {
-    path.parent() == Some(Path::new("/private/tmp"))
+    valid_short_home_parent(path.parent())
         && path
             .file_name()
             .and_then(|name| name.to_str())
@@ -1122,6 +1255,47 @@ impl Owner {
         dependency_sockets: Option<super::DependencySocketIntent>,
         project_share: Option<super::ProjectShareIntent>,
     ) -> Result<Self, CandidateError> {
+        Self::create_with_project_share_in_alias_dir(
+            candidate,
+            profile,
+            application_bridge,
+            network,
+            dependency_sockets,
+            project_share,
+            Path::new("/private/tmp"),
+        )
+    }
+
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn create_in_alias_dir_for_test(
+        candidate: &Candidate,
+        profile: super::Profile,
+        application_bridge: Option<super::BridgeIntent>,
+        network: super::NetworkIntent,
+        dependency_sockets: Option<super::DependencySocketIntent>,
+        project_share: Option<super::ProjectShareIntent>,
+        alias_dir: &LinuxTestAliasDir,
+    ) -> Result<Self, CandidateError> {
+        Self::create_with_project_share_in_alias_dir(
+            candidate,
+            profile,
+            application_bridge,
+            network,
+            dependency_sockets,
+            project_share,
+            alias_dir.path(),
+        )
+    }
+
+    fn create_with_project_share_in_alias_dir(
+        candidate: &Candidate,
+        profile: super::Profile,
+        application_bridge: Option<super::BridgeIntent>,
+        network: super::NetworkIntent,
+        dependency_sockets: Option<super::DependencySocketIntent>,
+        project_share: Option<super::ProjectShareIntent>,
+        alias_parent: &Path,
+    ) -> Result<Self, CandidateError> {
         super::dependency_socket::check_capacity(application_bridge, dependency_sockets)?;
         let root = candidate.state_root.join("run/smolvm");
         let owner_path = root.join("owner.json");
@@ -1169,7 +1343,7 @@ impl Owner {
             version: 1,
             checkout: candidate.checkout.clone(),
             machine: format!("hack-{}", &token[..12]),
-            short_home: Path::new("/private/tmp").join(format!("hkl-{}", &token[..12])),
+            short_home: alias_parent.join(format!("hkl-{}", &token[..12])),
             token,
             created: false,
             phase: "initializing".into(),

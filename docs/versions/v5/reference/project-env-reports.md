@@ -191,9 +191,10 @@ The legacy contract and managed YAML contract are separate variants. Both use va
 | services | string[] or null | winning non-global scope as one-element array, otherwise null |
 | resolved_from | dotenv/process/keychain/portable_backend or null | project_env_config |
 | storage | HackEnvValueStorageJson | kind/plaintext-or-secret, backend/project_env_config, location:string, mode/yaml, trust_model:string, classification |
-| value | Omitted unless requested | Omitted unless requested |
+| value | Omitted unless requested | Omitted unless requested; never present for an external secret reference |
+| external | Absent | Present only for an external secret reference: provider:string. The reference text is not listed |
 
-The source field is a compatibility label: keychain on a managed YAML record marks a secret; it does not mean that YAML ciphertext moved to OS keychain storage. Files and scopes are selected by the matching version parser. YAML null is a removal marker.
+The source field is a compatibility label: keychain on a managed YAML record marks a secret; it does not mean that YAML ciphertext moved to OS keychain storage. An external secret reference is a secret too, so it has source keychain and storage kind secret; its external field and its classification tell it apart. Files and scopes are selected by the matching version parser. YAML null is a removal marker.
 
 ### Legacy storage and classification types
 
@@ -291,7 +292,7 @@ Warnings contain kind:overlay_plaintext_ignored_for_secret_contract, key:string,
 
 `hack env apply` is a service restart wrapper. It does not return the env-list report above: it forwards restart, a concrete service, --path and selected env/JSON arguments, then returns the child exit code/output. Service/JSON forms remain subject to that version and backend admission. This is not an atomic multi-service env transaction.
 
-`hack env apply` validates the service and env selection before forwarding. A selected base/default form becomes the validated base argument; raw invalid input is not forwarded. The native preview does not gain subset/JSON restart support from this wrapper.
+`hack env apply` validates the service and env selection before forwarding. A selected base/default form becomes the validated base argument; raw invalid input is not forwarded. The native preview does not gain service-subset restart support from this wrapper.
 
 ## Listing field types
 
@@ -328,5 +329,6 @@ Managed YAML does not use the legacy classification enum above. The exact classi
 | --- | --- | --- | --- | --- |
 | YAML aggregate/portable state | repo_managed_env_config | repo_tracked_env_config | portable_with_out_of_band_key | repo_managed_overlay |
 | Compatibility plaintext | compatibility_output | local_plaintext_file | local_only | compatibility_only |
+| External secret reference | external_secret_reference | external_secret_provider | portable_with_provider_access | repo_managed_overlay |
 | Local project key | local_secret_key | local_secret_key | local_only | local_only |
 

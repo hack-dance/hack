@@ -1,0 +1,72 @@
+---
+title: ImageResolve · resolve images
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    state "static check" as static
+    state "form check" as admit
+    state "VM check" as vm
+    state "pull" as pull
+    state "plan" as plan
+    state "serve" as serve
+    state "started" as started
+    state "refused, nothing started" as refused
+
+    [*] --> static : hack up, image references
+    static --> refused : pull_policy or bad form
+    static --> admit : forms accepted here
+    admit --> refused : runtime refuses a form
+    admit --> vm : every form admitted
+    vm --> pull : VM running or started
+    vm --> refused : VM cannot start
+    pull --> pull : next reference pinned
+    pull --> refused : a reference fails
+    pull --> plan : every reference pinned
+    plan --> serve : review bound to the pins
+    serve --> started : pins match the review
+    serve --> refused : other pins, stale
+
+    note right of static
+        nativeAuthoredImageReferences.
+        No runtime request.
+        INV FormsBeforeEffects.
+    end note
+    note right of admit
+        runtime admit-image, once per
+        reference: no VM, no registry.
+    end note
+    note right of vm
+        A pull needs the running VM.
+        INV PullsNeedRunningPool.
+    end note
+    note left of pull
+        runtime ensure-image, once per
+        image, in the order of the
+        reference text. A loaded image
+        is not pulled again.
+        INV StopsAtFirstFailure.
+    end note
+    note right of plan
+        image_pins in the source;
+        image_pins_hash in the review.
+        INV PlanHasEveryPin.
+    end note
+    note right of started
+        Each workload runs the content
+        ID that was reviewed.
+        INV RunsWhatWasReviewed.
+    end note
+    note left of refused
+        Each cause is named by service,
+        reference and code.
+        INV RefusedStartsNothing.
+    end note
+
+    class started ok
+    class pull wait
+    class vm wait
+    class refused fail

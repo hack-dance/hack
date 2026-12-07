@@ -7,7 +7,7 @@ import {
 } from "./ci-change-scope.ts";
 import { selectTests, type TestSelection } from "./ci-test-selection.ts";
 import { requiresWorkflowFull } from "./ci-workflow-guard.ts";
-import { classifyTestPools } from "./test-shard-plan.ts";
+import { classifyTestPools, POOLED_MACOS_SHARDS } from "./test-shard-plan.ts";
 
 export type PullRequestPlan = ReturnType<typeof scopeOutputs> & {
   readonly draft: boolean;
@@ -54,6 +54,15 @@ function selectedCompilerHosts(opts: {
   );
 }
 
+/** Hosted `test shard i/8` jobs: the macOS pool's shards, then the Linux pool's. */
+const TEST_SHARDS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
+const MACOS_TEST_SHARDS = TEST_SHARDS.filter(
+  (shard) => shard <= POOLED_MACOS_SHARDS
+);
+const LINUX_TEST_SHARDS = TEST_SHARDS.filter(
+  (shard) => shard > POOLED_MACOS_SHARDS
+);
+
 /** Main and explicit release qualification retain every compiler architecture. */
 export function fullPushPlan(
   opts: { readonly releaseHosts?: boolean } = {}
@@ -63,7 +72,7 @@ export function fullPushPlan(
     compiler_hosts: JSON.stringify(compilerHosts(opts.releaseHosts !== false)),
     draft: false,
     test_files: "",
-    test_shards: "[1,2,3,4,5,6,7,8]",
+    test_shards: JSON.stringify(TEST_SHARDS),
     selection_mode: "full",
     docker_suite: true,
     resource_e2e: true,
@@ -172,8 +181,8 @@ export async function planPullRequest(opts: {
   const e2e =
     !opts.draft &&
     (integration || (full && !dockerExempt) || opts.e2e === true);
-  const macos = mac && pools.macos.length > 0 ? [1, 2, 3] : [];
-  const linux = [4, 5, 6, 7, 8];
+  const macos = mac && pools.macos.length > 0 ? MACOS_TEST_SHARDS : [];
+  const linux = LINUX_TEST_SHARDS;
   const allJobs = full;
   const compiler = selectedCompilerHosts({
     draft: opts.draft,

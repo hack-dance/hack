@@ -119,6 +119,7 @@ pub(super) fn restore_normalized_foreground_compiled(
 ) -> Result<Receipt, CandidateError> {
     startup::Driver::check_cancelled(runtime)?;
     check_environment_deadline(deadline)?;
+    project::inputs::verify_normalized_inputs(candidate, options.compose, &compiled)?;
     let identity = NormalizedInputIdentity {
         namespace: compiled.executable.review.plan.namespace.clone(),
         original_compose_sha256: options.compose.expected_compose_sha256.into(),
@@ -868,6 +869,9 @@ pub(super) fn retain_restore_failure(
     admitted: bool,
 ) -> Result<(), CandidateError> {
     if fresh && !admitted {
+        return Ok(());
+    }
+    if super::has_pending_journal(root)? {
         return Ok(());
     }
     receipt.set_phase("failed-retained");

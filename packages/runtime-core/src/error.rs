@@ -251,9 +251,53 @@ pub struct ExecStageDiagnostic {
     pub command_may_have_run: bool,
 }
 
+/// Why a pool start was refused before boot (HACK-3001): one entry per failed startup
+/// predicate, in the order the host probe judges them. Each is a closed kind with the host
+/// observation it was judged on: byte counts, a budget basis and a pressure level from
+/// fixed vocabularies. Never a path, a name or runtime text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AdmissionDiagnostic {
+    pub version: u8,
+    pub reasons: Vec<AdmissionReason>,
+}
+
+/// One failed startup predicate of [`AdmissionDiagnostic`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdmissionReason {
+    /// The host is not an Apple Silicon Mac.
+    Host,
+    /// Memory the profile counts as available is under its budget. `basis` names what was
+    /// counted (`raw-free-pages` or `free-plus-file-cache-estimate`).
+    Memory {
+        available_bytes: u64,
+        required_bytes: u64,
+        basis: &'static str,
+    },
+    /// macOS memory pressure is at a level the profile does not admit (`warning`,
+    /// `critical` or `unknown`).
+    MemoryPressure { state: &'static str },
+    /// The one-minute load is at or above the profile's ceiling.
+    Load,
+    /// Free disk is under the budget of this start. `basis` is the sample's
+    /// `disk_budget_basis`. A start that would create the pool also carries what a start
+    /// with an existing pool needs.
+    Disk {
+        free_bytes: u64,
+        required_bytes: u64,
+        basis: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        existing_pool_required_bytes: Option<u64>,
+    },
+    /// A thermal or performance warning is recorded.
+    Thermal,
+    /// The swapout count changed between two samples of one start.
+    Swap,
+}
+
 /// Value-free refusal locations, boxed together so every
 /// `Result<_, CandidateError>` stays small; serialized flat as
-/// `process_refusals`, `plan_change` and `route_probe`.
+/// `process_refusals`, `plan_change`, `route_probe` and `admission`.
 #[derive(Debug, Default, Serialize)]
 pub struct RefusalDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,6 +331,9 @@ pub struct RefusalDiagnostics {
     pub provider_line: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_probe: Option<RouteProbeDiagnostic>,
+    /// Why a pool start was refused before boot; see [`AdmissionDiagnostic`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<AdmissionDiagnostic>,
     /// Graph run ids (32 lowercase hex) whose receipt is live, sorted: what a refused
     /// `runtime down` would have stopped (HACK-2477). Ids only, never project data.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -629,6 +676,22 @@ impl CandidateError {
         self
     }
 
+    /// Carry why a pool start was refused (see [`AdmissionDiagnostic`]). An empty list
+    /// names nothing and is not carried.
+    pub fn with_admission(mut self, reasons: Vec<AdmissionReason>) -> Self {
+        if !reasons.is_empty() {
+            self.refusals.get_or_insert_default().admission = Some(AdmissionDiagnostic {
+                version: 1,
+                reasons,
+            });
+        }
+        self
+    }
+
+    pub fn admission(&self) -> Option<&AdmissionDiagnostic> {
+        self.refusals.as_ref()?.admission.as_ref()
+    }
+
     pub fn process_refusals(&self) -> Option<&ProcessRefusalsDiagnostic> {
         self.refusals.as_ref()?.process_refusals.as_ref()
     }
@@ -737,6 +800,86 @@ mod tests {
             let error = CandidateError::new("graph_image", "Fixed text.").with_service(invalid);
             assert!(error.service.is_none(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn an_admission_refusal_serializes_flat_as_closed_kinds_and_numbers() {
+        use super::AdmissionReason;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let plain = CandidateError::new("admission_rejected", String::from("Not fixed."));
+        // An empty list names nothing: the error serializes as it always has.
+        let empty = serde_json::to_string(
+            &CandidateError::new("admission_rejected", String::from("Not fixed."))
+                .with_admission(Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(empty, serde_json::to_string(&plain).unwrap());
+        let carried = serde_json::to_value(
+            CandidateError::new("admission_rejected", String::from("Not fixed.")).with_admission(
+                vec![
+                    AdmissionReason::Host,
+                    AdmissionReason::Memory {
+                        available_bytes: 7 * GIB,
+                        required_bytes: 10 * GIB,
+                        basis: "free-plus-file-cache-estimate",
+                    },
+                    AdmissionReason::MemoryPressure { state: "critical" },
+                    AdmissionReason::Load,
+                    AdmissionReason::Disk {
+                        free_bytes: 55 * GIB,
+                        required_bytes: 58 * GIB,
+                        basis: "new-pool-storage-overlay-host-reserve",
+                        existing_pool_required_bytes: Some(16 * GIB),
+                    },
+                    AdmissionReason::Disk {
+                        free_bytes: 15 * GIB,
+                        required_bytes: 16 * GIB,
+                        basis: "verified-stopped-owned-pool-host-reserve",
+                        existing_pool_required_bytes: None,
+                    },
+                    AdmissionReason::Thermal,
+                    AdmissionReason::Swap,
+                ],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            carried,
+            serde_json::json!({
+                "code": "admission_rejected",
+                "message": "Not fixed.",
+                "admission": {
+                    "version": 1,
+                    "reasons": [
+                        {"kind": "host"},
+                        {
+                            "kind": "memory",
+                            "available_bytes": 7 * GIB,
+                            "required_bytes": 10 * GIB,
+                            "basis": "free-plus-file-cache-estimate"
+                        },
+                        {"kind": "memory_pressure", "state": "critical"},
+                        {"kind": "load"},
+                        {
+                            "kind": "disk",
+                            "free_bytes": 55 * GIB,
+                            "required_bytes": 58 * GIB,
+                            "basis": "new-pool-storage-overlay-host-reserve",
+                            "existing_pool_required_bytes": 16 * GIB
+                        },
+                        {
+                            "kind": "disk",
+                            "free_bytes": 15 * GIB,
+                            "required_bytes": 16 * GIB,
+                            "basis": "verified-stopped-owned-pool-host-reserve"
+                        },
+                        {"kind": "thermal"},
+                        {"kind": "swap"}
+                    ]
+                }
+            })
+        );
+        assert!(std::mem::size_of::<CandidateError>() <= 104);
     }
 
     #[test]

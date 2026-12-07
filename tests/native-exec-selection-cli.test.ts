@@ -185,9 +185,9 @@ test("fresh native exec reports a service removed since startup as a changed sel
   expect(result.output).not.toMatch(STACK_FRAME);
   // Refused before any exec request reached the runtime.
   expect(await nativeCalls(f.root)).toEqual([
-    // The ready-wait's one look (the run is not warming here) supplies the generation pin.
     "status",
     "refresh-dependencies",
+    "status",
   ]);
 }, 30_000);
 
@@ -206,8 +206,8 @@ test("fresh native exec reports unresolvable values apart from a changed selecti
   expect(result.output).not.toContain("synthetic-unparseable");
   expect(result.output).not.toMatch(STACK_FRAME);
   expect(await nativeCalls(f.root)).toEqual([
-    // The ready-wait's one look (the run is not warming here) supplies the generation pin.
     "status",
     "refresh-dependencies",
+    "status",
   ]);
 }, 30_000);

@@ -273,12 +273,15 @@ test("native exec makes exactly these runtime requests", async () => {
   expect(result.exitCode).toBe(0);
   expect(runtime.calls).toEqual([
     // `up` may have returned at started: one look whether the run is warming
-    // (it is ready here, so nothing waits); reused as the pre-exec snapshot
-    // because refresh-dependencies rebound no slots, and its generation
-    // replaces a separate `graph exec-selection` call.
+    // (it is ready here, so nothing waits), then dependency refresh, then a
+    // fresh post-refresh observation before `graph exec` so same-run container
+    // replacements completing during refresh are observed and pinned.
+    // Refresh's generation still replaces a separate `graph exec-selection` call.
     "graph status",
     "graph owner-status",
     "graph refresh-dependencies",
+    "graph status",
+    "graph owner-status",
     "graph exec",
     // After: the same run and container still serve the service, and the
     // owner still verifies its runtime (publishers, host dependencies).

@@ -28,7 +28,6 @@ mod clipboard;
 #[cfg(hack_terminal)]
 mod command_control;
 mod config_view;
-mod configuration_view;
 mod copies_view;
 #[cfg(target_os = "macos")]
 pub(crate) mod dock_icon;

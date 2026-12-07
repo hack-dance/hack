@@ -150,12 +150,10 @@ pub(super) fn now() -> Result<u64, CandidateError> {
         .map_err(|_| error("probe_clock", "Invalid observation clock."))?
         .as_millis() as u64)
 }
-/// Extracts the 64-hex SHA-256 digest from either the current boot-local probe
-/// binary path (`/run/hack-local/bin/hack-http-probe-<sha256>`) or the legacy
-/// persistent path (`/storage/hack-native-http-probe/<sha256>`).
+/// Extracts the 64-hex SHA-256 digest from the persistent v1 probe binary path
+/// (`/storage/hack-native-http-probe/<sha256>`).
 pub(super) fn binary_hash(path: &str) -> Option<&str> {
-    path.strip_prefix("/run/hack-local/bin/hack-http-probe-")
-        .or_else(|| path.strip_prefix("/storage/hack-native-http-probe/"))
+    path.strip_prefix("/storage/hack-native-http-probe/")
         .filter(|s| hex(s, 64))
 }
 pub(super) fn fresh(
@@ -189,18 +187,45 @@ pub(super) fn fresh(
         })
         .collect()
 }
-/// Ensure boot-local probe binaries referenced by an existing receipt (e.g.
-/// during `graph::restart` after a VM reboot cleared tmpfs) are staged in the
-/// current guest boot before starting containers.
+/// Verify every exact probe binary path referenced by an existing receipt
+/// before `graph::restart` mutates restart state.
+///
+/// If a receipt references the current build's digest and the file was removed,
+/// re-stage it into `/storage/hack-native-http-probe/<sha256>`. If a receipt
+/// references a prior build's digest whose binary is absent on guest storage,
+/// or if any staged binary fails integrity checks, refuse cleanly before the
+/// first restart receipt write.
 pub(super) fn ensure_published(
     engine: &Engine<'_>,
     probes: &BTreeMap<String, Probe>,
 ) -> Result<(), CandidateError> {
-    if probes
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let unique_hashes: std::collections::BTreeSet<&str> = probes
         .values()
-        .any(|p| p.binary.starts_with("/run/hack-local/bin/hack-http-probe-"))
-    {
-        let _ = publish(engine)?;
+        .map(|p| {
+            binary_hash(&p.binary).ok_or_else(|| {
+                error(
+                    "graph_probe_receipt",
+                    "Invalid graph probe binary identity.",
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let current = current_probe_hash()?;
+    for hash in unique_hashes {
+        if check_published_hash(engine, hash)? {
+            continue;
+        }
+        if current == Some(hash) {
+            let _ = publish(engine)?;
+        } else {
+            return Err(error(
+                "graph_probe_binary_missing",
+                "Retained probe helper binary is absent on guest storage; stop and recreate the project to stage the current helper.",
+            ));
+        }
     }
     Ok(())
 }
@@ -887,14 +912,21 @@ pub(super) fn cleanup(engine: &Engine<'_>, receipt: &mut Receipt) -> Result<(), 
         let resource = &receipt.resources[&format!("container:{name}")];
         let (container_res, exec_res) = if parallel && receipt.probes[name].exec_id.is_some() {
             std::thread::scope(|scope| {
-                let exec_handle = scope.spawn(|| exec(engine, receipt, name));
+                let exec_handle =
+                    std::thread::Builder::new().spawn_scoped(scope, || exec(engine, receipt, name));
                 let container_res = inspect_resource(engine, receipt, resource);
-                let exec_res = exec_handle.join().unwrap_or_else(|_| {
-                    Err(error(
+                let exec_res = match exec_handle {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "graph_probe_storage",
+                            "Probe cleanup observation worker terminated unexpectedly.",
+                        ))
+                    }),
+                    Err(err) => Err(error(
                         "graph_probe_storage",
-                        "Probe cleanup observation worker terminated unexpectedly.",
-                    ))
-                });
+                        format!("Probe cleanup observation worker spawn failed: {err}"),
+                    )),
+                };
                 (container_res, exec_res)
             })
         } else {
@@ -916,26 +948,26 @@ pub(super) fn cleanup(engine: &Engine<'_>, receipt: &mut Receipt) -> Result<(), 
     };
     let mut retired = Vec::with_capacity(names.len());
     for chunk in names.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
-        let results: Vec<Result<(), CandidateError>> = if chunk.len() == 1 || !parallel {
+        let results: Vec<Result<(), CandidateError>> = if !parallel {
             chunk.iter().map(|name| cleanup_one(name)).collect()
         } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|name| scope.spawn(|| cleanup_one(name)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err(error(
-                                "graph_probe_storage",
-                                "Probe cleanup worker terminated unexpectedly.",
-                            ))
-                        })
-                    })
-                    .collect()
-            })
+            super::run_scoped_batch(
+                "probe_cleanup",
+                chunk,
+                |err| {
+                    Err(error(
+                        "graph_probe_storage",
+                        format!("Probe cleanup worker spawn failed: {err}"),
+                    ))
+                },
+                || {
+                    Err(error(
+                        "graph_probe_storage",
+                        "Probe cleanup worker terminated unexpectedly.",
+                    ))
+                },
+                |name| cleanup_one(name),
+            )
         };
         let mut first_error = None;
         for (name, result) in chunk.iter().zip(results) {
@@ -1416,16 +1448,14 @@ if test "$action" = remove; then
  rmdir "$root"
 else
  test "$(stat -c %u:%g:%a "$root/state")" = 0:0:700
+ test ! -L /storage/hack-native-http-probe
+ test -d /storage/hack-native-http-probe
+ test "$(stat -c %u:%g:%a /storage/hack-native-http-probe)" = 0:0:755
  test ! -L "$binary"
  test -f "$binary"
  test -x "$binary"
  test "$(stat -c %u:%g:%a:%h "$binary")" = 0:0:555:1
  case "$binary" in
-  /run/hack-local/bin/hack-http-probe-*)
-   test "$(findmnt -n -o FSTYPE --target /run/hack-local)" = tmpfs
-   test ! -L /run/hack-local/bin && test -d /run/hack-local/bin
-   test "$(stat -c %u:%g:%a /run/hack-local/bin)" = 0:0:700
-   ;;
   /storage/hack-native-http-probe/*)
    test "$(sha256sum "$binary" | cut -d' ' -f1)" = "${binary##*/}"
    ;;
@@ -1439,72 +1469,45 @@ printf 'probe-storage-ready
 '
 "#;
 const REARM_SAMPLES: &str = include_str!("probe-rearm-samples.sh");
-#[cfg(any(test, feature = "native-http-probe"))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StagedProbeMarker {
-    version: u8,
-    owner: String,
-    boot_id: String,
-    binary_sha256: String,
-}
-
-#[cfg(any(test, feature = "native-http-probe"))]
-fn staged_probe_marker_dir(state_root: &std::path::Path) -> std::path::PathBuf {
-    state_root.join("run/http-probe-cache")
-}
-
-/// Advisory per-boot cache recording that this exact `(owner, boot_id, binary_sha256)`
-/// was already confirmed staged in guest tmpfs by `PUBLISH`. Any missing, mismatched,
-/// symlinked, or unreadable marker is treated as a cache miss.
-#[cfg(any(test, feature = "native-http-probe"))]
-fn read_staged_marker(
-    state_root: &std::path::Path,
-    owner: &str,
-    boot_id: &str,
-    binary_sha256: &str,
-) -> bool {
-    if owner.is_empty() || boot_id.is_empty() || !hex(binary_sha256, 64) {
-        return false;
+pub(super) const CHECK_PUBLISHED: &str = r#"
+set -eu
+root=/storage/hack-native-http-probe
+if test ! -e "$root" && test ! -L "$root"; then
+ printf 'missing\n'
+ exit 0
+fi
+test ! -L "$root"
+test -d "$root"
+test "$(stat -c %u:%g:%a "$root")" = 0:0:755
+file="$root/$1"
+if test ! -e "$file" && test ! -L "$file"; then
+ printf 'missing\n'
+ exit 0
+fi
+test ! -L "$file"
+test -f "$file"
+test -x "$file"
+test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
+test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
+printf 'present\n'
+"#;
+fn check_published_hash(engine: &Engine<'_>, hash: &str) -> Result<bool, CandidateError> {
+    if !hex(hash, 64) {
+        return Err(error(
+            "graph_probe_receipt",
+            "Invalid graph probe binary identity.",
+        ));
     }
-    let dir = staged_probe_marker_dir(state_root);
-    if !dir.try_exists().unwrap_or(false) || dir.is_symlink() {
-        return false;
+    let output = engine.guest().execute(CHECK_PUBLISHED, &[hash], None)?;
+    match output.as_str() {
+        "present\n" => Ok(true),
+        "missing\n" => Ok(false),
+        _ => Err(error(
+            "native_http_probe",
+            "Launcher integrity check returned an unexpected response.",
+        )),
     }
-    if state::check_private_directory(&dir).is_err() {
-        return false;
-    }
-    let path = dir.join("staged.json");
-    if path.is_symlink() {
-        return false;
-    }
-    let Ok(marker) = state::read_bounded::<StagedProbeMarker>(&path, 4096) else {
-        return false;
-    };
-    marker.version == 1
-        && marker.owner == owner
-        && marker.boot_id == boot_id
-        && marker.binary_sha256 == binary_sha256
 }
-
-#[cfg(any(test, feature = "native-http-probe"))]
-fn write_staged_marker(
-    state_root: &std::path::Path,
-    owner: &str,
-    boot_id: &str,
-    binary_sha256: &str,
-) -> Result<(), CandidateError> {
-    let dir = staged_probe_marker_dir(state_root);
-    state::private_directory(&dir)?;
-    let marker = StagedProbeMarker {
-        version: 1,
-        owner: owner.to_owned(),
-        boot_id: boot_id.to_owned(),
-        binary_sha256: binary_sha256.to_owned(),
-    };
-    state::write(&dir.join("staged.json"), &marker)
-}
-
 #[cfg(feature = "native-http-probe")]
 fn probe_hash() -> &'static str {
     static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1536,35 +1539,21 @@ fn probe_input() -> Result<&'static str, CandidateError> {
 }
 
 #[cfg(feature = "native-http-probe")]
-fn staged_probes() -> &'static std::sync::Mutex<std::collections::BTreeSet<(String, String, String)>>
-{
-    static STAGED: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeSet<(String, String, String)>>,
-    > = std::sync::OnceLock::new();
-    STAGED.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+fn current_probe_hash() -> Result<Option<&'static str>, CandidateError> {
+    Ok(Some(probe_hash()))
+}
+#[cfg(not(feature = "native-http-probe"))]
+fn current_probe_hash() -> Result<Option<&'static str>, CandidateError> {
+    Ok(None)
 }
 
 #[cfg(feature = "native-http-probe")]
 pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
     let hash = probe_hash();
-    let owner = engine.guest().incarnation();
-    let boot_id = engine.guest().boot_id();
-    let cache_key = (owner.to_owned(), boot_id.to_owned(), hash.to_owned());
-    let path = format!("/run/hack-local/bin/hack-http-probe-{hash}");
-    if staged_probes()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .contains(&cache_key)
-    {
-        return Ok(path);
-    }
-    let state_root = &engine.guest().candidate().state_root;
-    let use_host_cache = !engine.is_fixture_active();
-    if use_host_cache && read_staged_marker(state_root, owner, boot_id, hash) {
-        staged_probes()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(cache_key);
+    let path = format!("/storage/hack-native-http-probe/{hash}");
+    // Verify on-guest presence and content digest without uploading the
+    // 56 KiB payload on warm starts; never trust an unverified host or process cache.
+    if check_published_hash(engine, hash)? {
         return Ok(path);
     }
     let input = probe_input()?;
@@ -1575,32 +1564,23 @@ pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
             "Launcher publication was not confirmed.",
         ));
     }
-    staged_probes()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .insert(cache_key);
-    if use_host_cache {
-        let _ = write_staged_marker(state_root, owner, boot_id, hash);
-    }
     Ok(path)
 }
 #[cfg(feature = "native-http-probe")]
 const PUBLISH: &str = r#"
+set -eu
 (
 set -eu
 umask 077
-test "$(findmnt -n -o FSTYPE --target /run/hack-local)" = tmpfs
-root=/run/hack-local/bin
+root=/storage/hack-native-http-probe
 test ! -L "$root"
-test -e "$root" || mkdir -m 700 "$root" 2>/dev/null || test -d "$root"
-test -d "$root" && test "$(stat -c %u:%g:%a "$root")" = 0:0:700
-file="$root/hack-http-probe-$1"
-if test ! -L "$file" && test -f "$file" && test -x "$file" &&
-   test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1; then
- cat >/dev/null
-else
- test ! -L "$file"
- tmp="$root/hack-http-probe-$1.tmp.$$"
+test -e "$root" || mkdir -m 755 "$root" 2>/dev/null || test -d "$root"
+test -d "$root"
+test "$(stat -c %u:%g:%a "$root")" = 0:0:755
+file="$root/$1"
+test ! -L "$file"
+if test ! -e "$file"; then
+ tmp="$root/$1.tmp.$$"
  if ! { base64 -d | gzip -d > "$tmp"; } ||
     test ! -f "$tmp" ||
     test "$(stat -c %u:%g:%h "$tmp")" != 0:0:1 ||
@@ -1609,10 +1589,15 @@ else
   exit 1
  fi
  chmod 555 "$tmp"
- mv -f "$tmp" "$file"
- test ! -L "$file" && test -f "$file" && test -x "$file"
- test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
+ mv "$tmp" "$file"
+else
+ cat >/dev/null
 fi
+test ! -L "$file"
+test -f "$file"
+test -x "$file"
+test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
+test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
 ) >/dev/null 2>&1
 printf 'launcher-ready-v1\n'
 "#;
@@ -1959,6 +1944,154 @@ printf 'tmpfs\n'
         // ownership and mount identity before reset can touch an existing allocation.
         fs::remove_dir_all(parent).unwrap();
     }
+
+    #[test]
+    fn probe_storage_same_metadata_tampered_bytes_refuses_before_mount() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::unique_test_root(&std::env::temp_dir(), "probe-tamper");
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _remove = Remove(dir.clone());
+        let storage_dir = dir.join("storage-probe");
+        let probe_parent = dir.join("probe-parent");
+        let tools = dir.join("tools");
+        let mount_log = dir.join("mount-log");
+        fs::create_dir_all(&storage_dir).unwrap();
+        fs::create_dir_all(&tools).unwrap();
+        fs::set_permissions(&storage_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stat_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" \"$(/usr/bin/stat -f %l \"$path\")\" ;;\n *) exit 1 ;;\nesac\n"
+        } else {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" \"$(/usr/bin/stat -c %h \"$path\")\" ;;\n *) exit 1 ;;\nesac\n"
+        };
+        let sha_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nexec /usr/bin/shasum -a 256 \"$@\"\n"
+        } else {
+            "#!/bin/sh\nexec /usr/bin/sha256sum \"$@\"\n"
+        };
+        let mount_shim = format!(
+            "#!/bin/sh\nprintf 'mounted %s\\n' \"$*\" >> '{}'\n",
+            mount_log.display()
+        );
+        for (name, body) in [
+            ("stat", stat_shim),
+            ("sha256sum", sha_shim),
+            ("findmnt", "#!/bin/sh\nexit 1\n"),
+            ("mount", mount_shim.as_str()),
+        ] {
+            let p = tools.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let genuine = b"genuine-http-probe-launcher";
+        let hash = format!("{:x}", crate::Hex(Sha256::digest(genuine)));
+        let binary = storage_dir.join(&hash);
+        fs::write(&binary, b"tampered-http-probe-launche").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let check_script = super::CHECK_PUBLISHED.replace(
+            "/storage/hack-native-http-probe",
+            storage_dir.to_str().unwrap(),
+        );
+        let storage_script = STORAGE
+            .replace(
+                "parent=/run/hack-local/http-probes",
+                &format!("parent='{}'", probe_parent.display()),
+            )
+            .replace(
+                "/storage/hack-native-http-probe",
+                storage_dir.to_str().unwrap(),
+            );
+        let path_env = format!("{}:/usr/bin:/bin", tools.display());
+
+        // 1. CHECK_PUBLISHED must fail (non-zero, neither present nor missing) on tampered bytes
+        //    with exact 0:0:555:1 metadata.
+        let check_tampered = Command::new("/bin/sh")
+            .args(["-eu", "-c", &check_script, "check-published", &hash])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            !check_tampered.status.success(),
+            "CHECK_PUBLISHED accepted tampered probe: {:?}",
+            String::from_utf8_lossy(&check_tampered.stdout)
+        );
+        assert!(check_tampered.stdout.is_empty());
+
+        // 2. STORAGE create must refuse BEFORE calling mount when binary bytes fail SHA-256.
+        let root1 = probe_parent.join("alloc-tampered");
+        let storage_tampered = Command::new("/bin/sh")
+            .args([
+                "-eu",
+                "-c",
+                &storage_script,
+                "probe-storage",
+                "create",
+                root1.to_str().unwrap(),
+                "marker-1",
+                "1000",
+                "1000",
+                binary.to_str().unwrap(),
+            ])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(!storage_tampered.status.success());
+        assert!(storage_tampered.stdout.is_empty());
+        assert!(!mount_log.exists(), "mount ran for tampered probe binary");
+
+        // 3. Genuine bytes matching the digest pass both CHECK_PUBLISHED and STORAGE create.
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&binary, genuine).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+        let check_ok = Command::new("/bin/sh")
+            .args(["-eu", "-c", &check_script, "check-published", &hash])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            check_ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check_ok.stderr)
+        );
+        assert_eq!(check_ok.stdout, b"present\n");
+
+        let root2 = probe_parent.join("alloc-genuine");
+        let storage_ok = Command::new("/bin/sh")
+            .args([
+                "-eu",
+                "-c",
+                &storage_script,
+                "probe-storage",
+                "create",
+                root2.to_str().unwrap(),
+                "marker-2",
+                "1000",
+                "1000",
+                binary.to_str().unwrap(),
+            ])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            storage_ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&storage_ok.stderr)
+        );
+        assert_eq!(storage_ok.stdout, b"probe-storage-ready\n");
+        assert!(
+            mount_log.exists(),
+            "mount did not run for genuine probe binary"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2170,70 +2303,5 @@ mod parallel_probe_tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "graph_state");
-    }
-
-    #[test]
-    fn staged_probe_marker_hits_exact_identity_and_misses_on_mismatch_or_tampering() {
-        use std::os::unix::fs::symlink;
-
-        let fixture = super::super::tests::Fixture::new();
-        let root = Candidate::discover(&fixture.0).unwrap().state_root;
-        let owner = "owner-a";
-        let boot_id = "boot-a";
-        let hash = "f".repeat(64);
-
-        // Missing directory misses cleanly without creating anything.
-        assert!(!read_staged_marker(&root, owner, boot_id, &hash));
-        assert!(!staged_probe_marker_dir(&root).exists());
-
-        // Exact (owner, boot_id, binary_sha256) hits after write.
-        write_staged_marker(&root, owner, boot_id, &hash).unwrap();
-        assert!(read_staged_marker(&root, owner, boot_id, &hash));
-
-        // Any identity change misses.
-        assert!(!read_staged_marker(&root, "owner-b", boot_id, &hash));
-        assert!(!read_staged_marker(&root, owner, "boot-b", &hash));
-        assert!(!read_staged_marker(&root, owner, boot_id, &"e".repeat(64)));
-        assert!(!read_staged_marker(&root, owner, boot_id, "not-a-hash"));
-
-        // Corrupt JSON misses.
-        let marker_path = staged_probe_marker_dir(&root).join("staged.json");
-        std::fs::write(&marker_path, b"{not valid json").unwrap();
-        assert!(!read_staged_marker(&root, owner, boot_id, &hash));
-
-        // Symlinked marker file misses.
-        std::fs::remove_file(&marker_path).unwrap();
-        let target = root.join("outside.json");
-        std::fs::write(
-            &target,
-            serde_json::to_vec(&StagedProbeMarker {
-                version: 1,
-                owner: owner.into(),
-                boot_id: boot_id.into(),
-                binary_sha256: hash.clone(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        symlink(&target, &marker_path).unwrap();
-        assert!(!read_staged_marker(&root, owner, boot_id, &hash));
-
-        // Symlinked cache directory misses.
-        let dir = staged_probe_marker_dir(&root);
-        std::fs::remove_dir_all(&dir).unwrap();
-        let other_dir = root.join("other-dir");
-        state::private_directory(&other_dir).unwrap();
-        state::write(
-            &other_dir.join("staged.json"),
-            &StagedProbeMarker {
-                version: 1,
-                owner: owner.into(),
-                boot_id: boot_id.into(),
-                binary_sha256: hash.clone(),
-            },
-        )
-        .unwrap();
-        symlink(&other_dir, &dir).unwrap();
-        assert!(!read_staged_marker(&root, owner, boot_id, &hash));
     }
 }

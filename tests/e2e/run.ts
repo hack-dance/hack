@@ -31,6 +31,7 @@ import { composeConfigHashDriftScenario } from "./scenarios/compose-config-hash-
 import { composeForegroundSignalScenario } from "./scenarios/compose-foreground-signal.ts";
 import { composeLongOneshotScenario } from "./scenarios/compose-long-oneshot.ts";
 import { composeShortOneshotScenario } from "./scenarios/compose-short-oneshot.ts";
+import { configAdoptRoutedScenario } from "./scenarios/config-adopt-routed.ts";
 import { dataExportScenario } from "./scenarios/data-export.ts";
 import { dataImportScenario } from "./scenarios/data-import.ts";
 import { dependencyCacheScenario } from "./scenarios/dependency-cache.ts";
@@ -44,6 +45,7 @@ import { downProfilesScenario } from "./scenarios/down-profiles.ts";
 import { envSecretsScenario } from "./scenarios/env-secrets.ts";
 import { execStaleEnvScenario } from "./scenarios/exec-stale-env.ts";
 import { initScenario } from "./scenarios/init.ts";
+import { initNativeComposeBackendScenario } from "./scenarios/init-native.ts";
 import { lifecycleHostProcessScenario } from "./scenarios/lifecycle-host-process.ts";
 import { lifecycleSessionRecoveryScenario } from "./scenarios/lifecycle-session-recovery.ts";
 import { mcpLogsComposeScenario } from "./scenarios/mcp-logs-compose.ts";
@@ -78,6 +80,7 @@ import {
   nativeFormatComposeBackendConfigScenario,
   nativeFormatComposeBackendScenario,
 } from "./scenarios/native-format-compose-backend.ts";
+import { nativeFormatComposeForegroundScenario } from "./scenarios/native-format-compose-foreground.ts";
 import { patternP01DependencyBootstrapScenario } from "./scenarios/pattern-p01-dependency-bootstrap.ts";
 import { patternP02PortableToolchainScenario } from "./scenarios/pattern-p02-portable-toolchain.ts";
 import { patternP07CapabilityOverlaysScenario } from "./scenarios/pattern-p07-capability-overlays.ts";
@@ -150,6 +153,8 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   backgroundCommandComposeScenario,
   nativeFormatComposeBackendScenario,
   nativeFormatComposeBackendConfigScenario,
+  nativeFormatComposeForegroundScenario,
+  initNativeComposeBackendScenario,
   nativeConfigComposeScenario,
   nativeConfigBuildScenario,
   nativeConfigDownHooksScenario,
@@ -175,6 +180,7 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   nativeComposeAdoptionJobWorktreesScenario,
   nativeComposeAdoptionRoutingWorktreesScenario,
   nativeComposeAdoptionSourceBindWorktreesScenario,
+  configAdoptRoutedScenario,
   lifecycleHostProcessScenario,
   worktreeParallelUpScenario,
   composeBranchScaleScenario,

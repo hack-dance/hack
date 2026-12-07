@@ -37,7 +37,12 @@ import {
   testBudgetMs,
   withinCaseCeilingMs,
 } from "./test-budget.ts";
+
 /** Each file owns an independent case context; importing this helper registers no tests. */
+/** The `web` service's image: the content ID of the stand-in's receipt unless a case names one. */
+const fixtureImage = (image: string | undefined): string =>
+  image ?? `sha256:${"3".repeat(64)}`;
+
 export function createNativeAuthoredStartHarness() {
   const run = "a".repeat(32);
 
@@ -283,21 +288,72 @@ export function createNativeAuthoredStartHarness() {
     readonly stoppedDuringServe?: boolean;
     /** Native startup code for failBeforeReceipt; defaults to graph_network_intent. */
     readonly failBeforeReceiptCode?: string;
+    /**
+     * HACK-3012: what failBeforeReceipt says besides its code. The stand-in
+     * marks this sentence as one of the runtime's fixed ones and names the
+     * service; without it the failure carries only a sentence that is not
+     * marked fixed, which no frontend may repeat.
+     */
+    readonly failBeforeReceiptReport?: {
+      readonly message: string;
+      readonly service?: string;
+    };
     /** Inspection after failBeforeReceipt proves the journal was never reserved. */
     readonly unreservedInspection?: boolean;
     readonly foreignPlan?: boolean;
     readonly foreignNamespace?: boolean;
     readonly branch?: string | null;
+    /**
+     * HACK-2947: the project declares the one route the native engine serves
+     * (`routes.http.web` on the project hostname, to port 80 of `web`). The
+     * stand-in compiler asks for routing inputs on the probe and resolves the
+     * route on the machine domain; the stand-in owner reports the route on
+     * its ready receipt when its source asks it to publish, and every planning
+     * and serving source's route fields are recorded in `routeSources`. The
+     * scope has no branch unless `branch` says otherwise: a branch instance is
+     * not the served shape.
+     */
+    readonly route?: boolean;
     readonly failedStatus?: boolean;
     readonly changeDuringStatus?: boolean;
     readonly changeDuringPlan?: boolean;
     readonly noManaged?: boolean;
     /**
-     * `runtime status --json` reports a stopped candidate runtime. Otherwise the
-     * status request fails like any unknown action, which the start treats as
+     * `runtime status --json` reports a stopped candidate runtime, until a
+     * `runtime up` request started it (see `runtimeUp`). Otherwise the status
+     * request fails like any unknown action, which the start treats as
      * inconclusive.
      */
     readonly runtimeStopped?: boolean;
+    /**
+     * HACK-3007: what `runtime up --json` does on the stopped runtime. `starts`
+     * answers with a running runtime, and `runtime status` reports it running
+     * from then on; `refused` fails with the closed code `recovery_required`.
+     * Unset, the request fails like any unknown action.
+     */
+    readonly runtimeUp?: "starts" | "refused";
+    /**
+     * HACK-3007: the first `runtime status --json` fails like any unknown
+     * action (inconclusive) and every later one reports a stopped runtime: a
+     * runtime whose state the start could not read at first.
+     */
+    readonly runtimeStoppedOnRecheck?: boolean;
+    /**
+     * HACK-3008: the image the `web` service names; a content ID unless set.
+     * A reference makes the start resolve it. The stand-in runtime admits
+     * every reference except one that starts with `Refused` (`runtime
+     * admit-image`, refused as `registry_image`) and answers `runtime
+     * ensure-image` as `imagePull` says. Every planning and serving source's
+     * `image_pins` are recorded in `imageSources`, and the stand-in's review
+     * of a source with pins carries their hash, as the runtime's does.
+     */
+    readonly image?: string;
+    /**
+     * HACK-3008: `resolves` (the default) answers `runtime ensure-image` with
+     * the content ID of the fixture's receipt; `not-found` refuses it with the
+     * closed code `registry_image_not_found`.
+     */
+    readonly imagePull?: "resolves" | "not-found";
     /**
      * HACK-2715 review round 2: once the test writes `pool-ended` in the fixture
      * root, the ready live-stop graph owner exits the way it does when its pool
@@ -305,6 +361,12 @@ export function createNativeAuthoredStartHarness() {
      * ready-observed and no cleanup effect.
      */
     readonly poolEndsAfterReady?: boolean;
+    /**
+     * HACK-2908 (seen on a real VM): once the test writes `owner-killed` in the
+     * fixture root, the ready live-stop graph owner is killed outright. Its
+     * receipt stays ready-observed, it writes nothing and stops nothing.
+     */
+    readonly ownerKilledAfterReady?: boolean;
     /**
      * With `poolEndsAfterReady`: the exiting graph owner leaves one member in
      * its process group (`group-member.pid` in the fixture root), so the graph
@@ -328,6 +390,25 @@ export function createNativeAuthoredStartHarness() {
   };
 
   let compilerFixtureNode: Promise<string | null> | undefined;
+
+  /**
+   * What the stand-in's serve prints when `failBeforeReceipt` ends it: a code
+   * and a sentence it does not mark as fixed, or (HACK-3012) the report a
+   * case gives, marked as one of the runtime's fixed sentences.
+   */
+  function serveFailure(options: FixtureOptions): Record<string, unknown> {
+    const code = options.failBeforeReceiptCode ?? "graph_network_intent";
+    const report = options.failBeforeReceiptReport;
+    if (report === undefined) {
+      return { code, message: CANARY };
+    }
+    return {
+      code,
+      message: report.message,
+      message_fixed: true,
+      ...(report.service === undefined ? {} : { service: report.service }),
+    };
+  }
 
   /** Fake compiler/engine transport; real managed inputs, admission, process and storage owners. */
   async function fixture(options: FixtureOptions = {}) {
@@ -404,6 +485,13 @@ export function createNativeAuthoredStartHarness() {
       ...(options.storage
         ? { storage: { data: { kind: "persistent", scope: "worktree" } } }
         : {}),
+      ...(options.route
+        ? {
+            routes: {
+              http: { web: { service: "web", port: 80, hostname: "project" } },
+            },
+          }
+        : {}),
       ...(options.finiteHooks
         ? {
             host: {
@@ -443,7 +531,7 @@ export function createNativeAuthoredStartHarness() {
         : {}),
       services: {
         web: {
-          image: `sha256:${"3".repeat(64)}`,
+          image: fixtureImage(options.image),
           ...(options.storage
             ? {
                 mounts: [
@@ -489,12 +577,14 @@ const protocol={transport_version:1,authored_version:1,plan_version:1,resolve_ve
 if(process.argv[2]==='--protocol'){console.log(${options.compilerFailure === true ? JSON.stringify(CANARY) : "JSON.stringify(protocol)"});process.exit(0)}
 const operation=process.argv[2];const raw=await Bun.stdin.text();const request=operation==='compile'?{}:JSON.parse(raw);
 const source=${JSON.stringify(source)};
-const plan={plan_version:1,name:'fixture',selected_profiles:[],services:{web:source.services.web},jobs:{},worktree:{inherit_local:true,auto_branch:false},...(source.host?{host:source.host}:{})};
+const plan={plan_version:1,name:'fixture',selected_profiles:[],services:{web:source.services.web},jobs:{},worktree:{inherit_local:true,auto_branch:false},...(source.host?{host:source.host}:{}),...(source.routes?{routes:{aliases:{},http:{web:{...source.routes.http.web,protocol:'http'}}}}:{})};
 const result={transport_version:1,ok:true,semantic_hash:'c'.repeat(64),declared_workloads:{web:'service',off:'service'},plan,...(source.host?{host_env_targets:{include_default:true,workloads:[]}}:{})};
 if(${options.semanticAfterHook === true} && await Bun.file(${JSON.stringify(join(projectRoot, "hook-order"))}).exists())result.semantic_hash='e'.repeat(64);
 if(operation!=='compile'){
  result.local_resolution={overlay:request.explicit_overlay??null,origin:request.explicit_overlay===undefined?'project':'explicit',auto_branch:false,inherit_local:true,resolution_hash:'d'.repeat(64)};
  if(request.branch!==undefined)result.routing_resolution={domain:'hack.local',domain_origin:'default',branch:request.branch,project_origin:'https://'+request.branch+'.fixture.hack.local',aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:'https://'+request.branch+'.fixture.hack.local',routes:{}};
+ else if(source.routes&&request.routing_probe===true)result.routing_inputs_required=true;
+ else if(source.routes){const domain=request.global_domain??'hack.local';const origin='https://fixture.'+domain;result.routing_resolution={domain,domain_origin:request.global_domain===undefined?'default':'global',project_origin:origin,aliases:{},oauth_alias:null,open_preference:'auto',open_preference_origin:'default',open_origin:origin,routes:{web:{service:'web',port:80,protocol:'http',origin,aliases:{}}}};}
 }
 if(operation==='plan')result.environment_plan={plan_version:1,overlay:request.env_metadata.overlay,overlay_exists:request.env_metadata.overlay_exists,complete:true,workloads:{web:${options.noManaged === true ? "{PUBLIC:{kind:'literal',value:'$EXACT'}}" : "{RENAMED:{kind:'managed',key:'TOKEN',scope:'global',secret:false}}"}},warnings:[],diagnostics:[]};
 if(operation==='plan'&&source.host)result.environment_plan.host=Object.fromEntries(['up','down'].flatMap(phase=>['before','after'].flatMap(order=>source.host[phase][order].map(hook=>[hook.name,{env_target:hook.env_target,bindings:{}}]))));
@@ -530,6 +620,8 @@ console.log(JSON.stringify(result));
     const calls = join(root, "calls.jsonl");
     const delivery = join(root, "delivery.json");
     const sources = join(root, "sources.jsonl");
+    const routeSources = join(root, "route-sources.jsonl");
+    const imageSources = join(root, "image-sources.jsonl");
     const ownerPid = join(root, "owner.pid");
     // Each stand-in owner appends its PID; a detached owner leads its own group.
     owner.settlement.record({
@@ -542,6 +634,9 @@ console.log(JSON.stringify(result));
     // The stand-in publishes its PID by rename, so the file is either absent or
     // complete: a cancel that lands mid-write must not leave an empty record that
     // settlement reads as a write still in progress.
+    // HACK-3007: markers of the stand-in runtime's own state.
+    const poolUp = join(root, "pool-up");
+    const statusSeen = join(root, "status-seen");
     const statusPid = join(root, "status.pid");
     owner.settlement.record({
       kind: "pid-file",
@@ -556,9 +651,16 @@ console.log(JSON.stringify(result));
 import {appendFile,readFile,readdir,rename,unlink,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';import {join} from 'node:path';
 const args=process.argv.slice(2);const action=args[4];await appendFile(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');
-if(${options.runtimeStopped === true}&&args[2]==='runtime'&&args[3]==='status'){console.log(JSON.stringify({phase:'stopped',process_alive:false}));process.exit(0)}
+const exists=async(path)=>{try{await readFile(path);return true}catch{return false}};
+if(${options.runtimeStopped === true}&&args[2]==='runtime'&&args[3]==='status'){console.log(JSON.stringify(await exists(${JSON.stringify(poolUp)})?{phase:'running',process_alive:true}:{phase:'stopped',process_alive:false}));process.exit(0)}
+if(${options.runtimeUp === "starts"}&&args[2]==='runtime'&&args[3]==='up'){await writeFile(${JSON.stringify(poolUp)},'');console.log(JSON.stringify({phase:'running',process_alive:true}));process.exit(0)}
+if(${options.runtimeUp === "refused"}&&args[2]==='runtime'&&args[3]==='up'){console.error(JSON.stringify({code:'recovery_required',message:${JSON.stringify(CANARY)}}));process.exit(2)}
+if(${options.runtimeStoppedOnRecheck === true}&&args[2]==='runtime'&&args[3]==='status'){if(await exists(${JSON.stringify(statusSeen)})){console.log(JSON.stringify({phase:'stopped',process_alive:false}));process.exit(0)}await writeFile(${JSON.stringify(statusSeen)},'')}
 if(${options.runtimeStatusHangs === true}&&args[2]==='runtime'&&args[3]==='status'){const staged=${JSON.stringify(statusPid)}+'.'+process.pid;await writeFile(staged,process.pid+'\\n');await rename(staged,${JSON.stringify(statusPid)});await new Promise((resolve)=>setTimeout(resolve,${STAND_IN_CAP_MS}));process.exit(0)}
 if(${options.runtimeStatusWrappedStop === true}&&args[2]==='runtime'&&args[3]==='status'){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
+if(args[2]==='runtime'&&args[3]==='admit-image'){const reference=args[args.indexOf('--reference')+1];if(reference.startsWith('Refused')){console.error(JSON.stringify({code:'registry_image',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({reference:'docker.io/library/'+reference,kind:'docker_hub'}));process.exit(0)}
+if(args[2]==='runtime'&&args[3]==='ensure-image'){if(${options.imagePull === "not-found"}){console.error(JSON.stringify({code:'registry_image_not_found',message:${JSON.stringify(CANARY)}}));process.exit(2)}console.log(JSON.stringify({image_id:'sha256:'+'3'.repeat(64),platform:'linux/arm64'}));process.exit(0)}
+const pinsHash=(pins)=>createHash('sha256').update('hack.native-image-pins/v1\\0').update('{'+Object.keys(pins).sort().map((reference)=>JSON.stringify(reference)+':'+JSON.stringify(pins[reference])).join(',')+'}').digest('hex');
 const journal=${JSON.stringify(journal)};
 const root=${JSON.stringify(join(projectDir, ".internal", "native-authored-runs"))};
 if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
@@ -566,10 +668,12 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
  if(!planning)await appendFile(${JSON.stringify(ownerPid)},process.pid+'\\n');
  const path=args[args.indexOf('--source-file')+1];const input=JSON.parse(await readFile(path,'utf8'));
  if(planning)await appendFile(${JSON.stringify(sources)},JSON.stringify(input.env_metadata)+'\\n');
+ await appendFile(${JSON.stringify(routeSources)},JSON.stringify({action,version:input.version,publish_route:input.publish_route??null,global_domain:input.global_domain??null})+'\\n');
+ await appendFile(${JSON.stringify(imageSources)},JSON.stringify({action,image_pins:input.image_pins??null})+'\\n');
  const digest=createHash('sha256');
  if(input.branch!==null)digest.update('hack-native-branch-namespace-v1\\0');
  digest.update(input.project);if(input.branch!==null)digest.update('\\0').update(input.branch);
- const provenance={version:1,kind:'native',namespace:digest.digest('hex'),run:input.run,input:{semantic_hash:'c'.repeat(64),local_resolution_hash:'d'.repeat(64),environment_policy_hash:'e'.repeat(64),selected_profiles:[]}};
+ const provenance={version:1,kind:'native',namespace:digest.digest('hex'),run:input.run,input:{semantic_hash:'c'.repeat(64),local_resolution_hash:'d'.repeat(64),environment_policy_hash:'e'.repeat(64),selected_profiles:[],...(input.image_pins===undefined?{}:{image_pins_hash:pinsHash(input.image_pins)})}};
  const review={provenance,review_id:createHash('sha256').update('hack.native-graph-review/v1\\0').update(JSON.stringify(provenance)).digest('hex')};
  const planner=${JSON.stringify(realPlanner)};
  if(planner!==undefined){
@@ -602,9 +706,10 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
   const digests=Object.fromEntries(Object.entries(services).map(([name,values])=>[name,Object.fromEntries(Object.entries(values).map(([key,value])=>[key,createHash('sha256').update(value).digest('hex')]))]));
   await writeFile(${JSON.stringify(delivery)},JSON.stringify({version:input.version,kind:input.kind,review:input.review,run:input.run,lifetime_seconds:input.lifetime_seconds,keys,digests,expectedDigest:${JSON.stringify(digest)}}));
  }
- if(${options.failBeforeReceipt === true}){console.error(JSON.stringify({code:${JSON.stringify(options.failBeforeReceiptCode ?? "graph_network_intent")},message:${JSON.stringify(CANARY)}}));process.exit(2)}
+ if(${options.failBeforeReceipt === true}){console.error(JSON.stringify(${JSON.stringify(serveFailure(options))}));process.exit(2)}
  if(${options.stoppedDuringServe === true}){console.error(JSON.stringify({code:'native_graph_foreground',cause_code:'runtime_not_running',message:${JSON.stringify(CANARY)}}));process.exit(2)}
  const receipt={version:2,kind:'native-graph-runtime',owner:'f'.repeat(32),boot:'00000000-0000-0000-0000-000000000001',review,phase:'ready-observed',readiness:{web:'started'},resources:{'network:default':{kind:'network',key:'default',name:'hkn-'+input.run+'-network-0',id:'1'.repeat(64),image:null,phase:'created',outbound:true},'container:web':{kind:'container',key:'web',name:'hkn-'+input.run+'-container-0',id:'2'.repeat(64),image:'sha256:'+ '3'.repeat(64),phase:'started',networks:['default']}}};
+ if(input.publish_route===true)receipt.resources['container:web'].routing={hostnames:['fixture.'+(input.global_domain??'hack.local')],port:80};
  if(${options.removedBeforeReady === true}){
   if(${JSON.stringify(options.cleanup ?? "removed")}!=='live'){
    receipt.phase='removed';for(const resource of Object.values(receipt.resources))resource.phase='removed';
@@ -639,6 +744,12 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
   if(${options.poolEndLeavesGroupMember === true}){const member=Bun.spawn(['/bin/sleep','30'],{stdin:'ignore',stdout:'ignore',stderr:'ignore'});await writeFile(${JSON.stringify(join(root, "group-member.pid"))},String(member.pid));member.unref();}
   console.error(JSON.stringify({code:'native_graph_pool_ended',message:${JSON.stringify(CANARY)}}));process.exit(2);
  }
+ if(${options.ownerKilledAfterReady === true}){
+  const killed=${JSON.stringify(join(root, "owner-killed"))};
+  const cap=performance.now()+${STAND_IN_CAP_MS};
+  while(!(await Bun.file(killed).exists())&&performance.now()<cap)await Bun.sleep(10);
+  process.kill(process.pid,'SIGKILL');
+ }
  if(${options.finiteHooks === true || options.liveStop === true}){ while(true)await Bun.sleep(50); }
  // Handshake, not a wall-clock window: retire only once the frontend has
  // finished ready publication and the test released this run (or on SIGTERM).
@@ -661,11 +772,12 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
 `
     );
     await chmod(binary, 0o700);
+    const defaultBranch = options.route ? null : "main";
     const scope = {
       projectRoot,
       projectDir,
       nativeHome,
-      branch: options.branch === undefined ? "main" : options.branch,
+      branch: options.branch === undefined ? defaultBranch : options.branch,
     };
     return {
       root,
@@ -674,6 +786,8 @@ if(['plan','serve','frontend-plan','frontend-serve'].includes(action)){
       calls,
       delivery,
       sources,
+      routeSources,
+      imageSources,
       statusPid,
     };
   }

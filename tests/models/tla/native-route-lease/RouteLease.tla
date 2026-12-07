@@ -1,0 +1,213 @@
+------------------------------- MODULE RouteLease -------------------------------
+(* The frontend of one routed native-format run and its shared HTTPS lease     *)
+(* (HACK-2908). The graph owner has published the route and reported ready    *)
+(* (see native-route-publication). The frontend records the lease identity,   *)
+(* takes the lease, reports the project ready, and releases the lease only    *)
+(* after the run is removed. A frontend lost at any point leaves the record   *)
+(* for `hack down`, which releases by identity before it retires the records. *)
+(* A live frontend whose release is refused retires its other records and     *)
+(* keeps only the lease record; `hack down` (HACK-2959) or the next start     *)
+(* then releases by that record, and a refused retry keeps it.                *)
+(* See COVERAGE.md beside this file for the source mapping.                   *)
+EXTENDS Naturals
+
+CONSTANTS RecordBeforeRequest,  \* the identity is durable before the lease request
+          LeaseBeforeReady,     \* the project is reported ready only with the lease held
+          ReleaseAfterRemoval,  \* the lease is released only once the run is removed
+          RetireAfterRelease,   \* the frontend's records are retired only after the release
+          KeepRecordOnRefusal,  \* a refused `hack down` release keeps the lease record
+          MaxDownRefusals       \* bound on refused `hack down` releases of one record
+
+VARIABLES run,        \* "ready" | "removed"
+          record,     \* the lease identity file exists
+          lease,      \* "none" | "requested" | "held" | "released"
+          front,      \* "alive" | "dead"
+          announced,  \* the project was reported ready
+          retired,    \* the frontend's records are retired
+          unsafeReady,\* ready was reported without the lease held
+          leaseKept,  \* a refused release left only the lease record behind
+          downRefused,\* refused `hack down` releases of that record so far
+          via         \* who released: "none" | "frontend" | "recovery" | "down" | "start"
+
+vars == <<run, record, lease, front, announced, retired, unsafeReady,
+          leaseKept, downRefused, via>>
+
+\* Unchanged by every step before a release is refused.
+leftoverVars == <<leaseKept, downRefused, via>>
+
+TypeOK ==
+    /\ run \in {"ready", "removed"}
+    /\ record \in BOOLEAN
+    /\ lease \in {"none", "requested", "held", "released"}
+    /\ front \in {"alive", "dead"}
+    /\ announced \in BOOLEAN
+    /\ retired \in BOOLEAN
+    /\ unsafeReady \in BOOLEAN
+    /\ leaseKept \in BOOLEAN
+    /\ downRefused \in 0..MaxDownRefusals
+    /\ via \in {"none", "frontend", "recovery", "down", "start"}
+
+Init ==
+    /\ run = "ready"
+    /\ record = FALSE
+    /\ lease = "none"
+    /\ front = "alive"
+    /\ announced = FALSE
+    /\ retired = FALSE
+    /\ unsafeReady = FALSE
+    /\ leaseKept = FALSE
+    /\ downRefused = 0
+    /\ via = "none"
+
+Starting == front = "alive" /\ run = "ready" /\ ~announced /\ ~retired
+
+\* onIntent: admission.httpsLease.record, before the request is delivered.
+Record ==
+    /\ Starting /\ lease = "none" /\ ~record
+    /\ record' = TRUE
+    /\ UNCHANGED <<run, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+\* acquireNativeHttpsLease delivers the request to the shared owner.
+Request ==
+    /\ Starting /\ lease = "none"
+    /\ RecordBeforeRequest => record
+    /\ lease' = "requested"
+    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+\* The shared owner verified the ready run and admitted the lease.
+Grant ==
+    /\ lease = "requested" /\ run = "ready"
+    /\ lease' = "held"
+    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+\* publishAuthoredReady, after the host answered through the lease.
+Announce ==
+    /\ Starting
+    /\ LeaseBeforeReady => lease = "held"
+    /\ announced' = TRUE
+    /\ unsafeReady' = (lease # "held")
+    /\ UNCHANGED <<run, record, lease, front, retired>>
+    /\ UNCHANGED leftoverVars
+
+\* The frontend process is killed; its records and the lease stay.
+FrontLost ==
+    /\ front = "alive"
+    /\ front' = "dead"
+    /\ UNCHANGED <<run, record, lease, announced, retired, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+\* The run is stopped and proven removed, by its frontend or by `hack down`.
+Remove ==
+    /\ run = "ready"
+    /\ run' = "removed"
+    /\ UNCHANGED <<record, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+\* releaseAfterCleanup by the live frontend, or recoverNativeHttpsLease by the
+\* recorded identity in the dead frontend's recovery, both before the records
+\* retire. A dead frontend's lease is reachable only through its record.
+Release ==
+    /\ lease \in {"requested", "held"} /\ ~retired
+    /\ ReleaseAfterRemoval => run = "removed"
+    /\ front = "alive" \/ record
+    /\ lease' = "released"
+    /\ via' = IF front = "alive" THEN "frontend" ELSE "recovery"
+    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<leaseKept, downRefused>>
+
+\* The live frontend's release was refused, or outlasted its bound
+\* (`beforeRetire`): it retires its other records and keeps the lease record.
+KeepLease ==
+    /\ front = "alive" /\ run = "removed" /\ ~retired
+    /\ lease \in {"requested", "held"} /\ record
+    /\ retired' = TRUE
+    /\ leaseKept' = TRUE
+    /\ UNCHANGED <<run, record, lease, front, announced, unsafeReady>>
+    /\ UNCHANGED <<downRefused, via>>
+
+\* Only a lease record is left of the run: nothing else is retained.
+Leftover == retired /\ record /\ lease \in {"requested", "held"}
+
+\* `hack down` with nothing else retained releases the recorded lease
+\* (releaseLeftoverLeases, HACK-2959).
+DownRelease ==
+    /\ Leftover
+    /\ ReleaseAfterRemoval => run = "removed"
+    /\ lease' = "released"
+    /\ via' = "down"
+    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<leaseKept, downRefused>>
+
+\* That release was refused: the command fails and the record stays, so the
+\* same step can be tried again.
+DownRefused ==
+    /\ Leftover /\ downRefused < MaxDownRefusals
+    /\ downRefused' = downRefused + 1
+    /\ record' = KeepRecordOnRefusal
+    /\ UNCHANGED <<run, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<leaseKept, via>>
+
+\* The next start's sweep releases the recorded lease before anything else
+\* (releasePendingRouteLeases). Its refusal changes nothing and is a stutter.
+StartRelease ==
+    /\ Leftover
+    /\ ReleaseAfterRemoval => run = "removed"
+    /\ lease' = "released"
+    /\ via' = "start"
+    /\ UNCHANGED <<run, record, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED <<leaseKept, downRefused>>
+
+\* The record is cleared only after the release is confirmed.
+Clear ==
+    /\ record /\ lease = "released"
+    /\ record' = FALSE
+    /\ UNCHANGED <<run, lease, front, announced, retired, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+\* admission.retire (frontend) or retireAdmission (recovery).
+Retire ==
+    /\ run = "removed" /\ ~retired
+    /\ RetireAfterRelease => lease \in {"none", "released"} /\ ~record
+    /\ retired' = TRUE
+    /\ UNCHANGED <<run, record, lease, front, announced, unsafeReady>>
+    /\ UNCHANGED leftoverVars
+
+Next ==
+    \/ Record \/ Request \/ Grant \/ Announce \/ FrontLost
+    \/ Remove \/ Release \/ Clear \/ Retire
+    \/ KeepLease \/ DownRelease \/ DownRefused \/ StartRelease
+
+Spec == Init /\ [][Next]_vars
+
+\* A project reported ready is served through a held lease.
+NoReadyWithoutLease == ~unsafeReady
+
+\* The shared owner never loses a lease while its run still exists.
+NoReleaseBeforeRemoval == lease = "released" => run = "removed"
+
+\* A lease whose frontend is gone, or has retired its other records, can
+\* always be found again by its record.
+NoStrandedLease ==
+    (lease \in {"requested", "held"} /\ (front = "dead" \/ retired)) => record
+
+\* The frontend's records retire over an unreleased lease only after a
+\* refused release, which keeps the lease record.
+NoRetireOverLease == retired => (lease \in {"none", "released"} \/ leaseKept)
+
+\* Only a refused release leaves a lease record behind, and `hack down` or
+\* the next start releases only such a record.
+LeftoverOnlyAfterRefusal ==
+    /\ leaseKept => retired
+    /\ via \in {"down", "start"} => leaseKept
+
+\* Reachability control: a complete settlement exists.
+NeverSettled == ~(retired /\ lease = "released" /\ ~record)
+
+\* Reachability control: after a refused `hack down` kept the record, a later
+\* `hack down` releases the lease and the record is cleared.
+NeverDownRetry ==
+    ~(via = "down" /\ downRefused > 0 /\ lease = "released" /\ ~record)
+=============================================================================

@@ -811,6 +811,35 @@ mod unix_helpers {
             io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
         }
     }
+
+    /// Async-signal-safe helper that attaches the calling process (`"0\n"`) to a cgroup v2
+    /// `cgroup.procs` file. Returns `Ok(())` only if `open`, full 2-byte `write`, and `close`
+    /// all succeed; otherwise returns the raw errno so the post-fork child can fail closed before
+    /// `execve`.
+    pub(super) unsafe fn write_self_to_cgroup_procs(cg_procs: &CStr) -> Result<(), libc::c_int> {
+        // SAFETY: `cg_procs` is a pre-allocated NUL-terminated path and only async-signal-safe
+        // POSIX syscalls are invoked here.
+        let fd = unsafe { libc::open(cg_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        let written = unsafe { libc::write(fd, b"0\n".as_ptr().cast(), 2) };
+        if written != 2 {
+            let saved = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            let _ = unsafe { libc::close(fd) };
+            return Err(saved);
+        }
+        if unsafe { libc::close(fd) } != 0 {
+            return Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        Ok(())
+    }
 }
 
 /// Production Linux container runtime executing directly on EROFS + OverlayFS + namespaces.
@@ -836,6 +865,7 @@ mod linux_runtime {
     use super::unix_helpers::{
         PipeReadOutcome, child_exited_without_reap, drain_fd_bounded, ensure_pinned_subdir,
         open_dir_nofollow_cloexec, parse_proc_ppid, read_fd_until_eof_outcome,
+        write_self_to_cgroup_procs,
     };
     use super::*;
     use std::{
@@ -866,6 +896,7 @@ mod linux_runtime {
     const STAGE_EXEC: u8 = 9;
     const STAGE_SETNS: u8 = 10;
     const STAGE_PRIVILEGES: u8 = 11;
+    const STAGE_CGROUP: u8 = 12;
 
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
@@ -1282,22 +1313,19 @@ mod linux_runtime {
         id: &str,
         seq: u64,
         max_bytes: Option<u64>,
-    ) -> Option<(PathBuf, CString)> {
-        let root = Path::new("/sys/fs/cgroup");
-        if !root.join("cgroup.controllers").exists() {
-            return None;
-        }
-        // Best-effort enable memory controller in root subtree_control.
-        let _ = fs::write(root.join("cgroup.subtree_control"), b"+memory\n");
-        let leaf = root.join(format!("{prefix}-{id}-{seq}"));
-        if fs::create_dir_all(&leaf).is_err() {
-            return None;
-        }
-        if let Some(limit) = max_bytes {
-            let _ = fs::write(leaf.join("memory.max"), format!("{limit}\n"));
-        }
-        let procs = path_to_cstring(&leaf.join("cgroup.procs")).ok()?;
-        Some((leaf, procs))
+    ) -> io::Result<Option<(PathBuf, CString)>> {
+        let Some((leaf, procs_path)) = super::setup_cgroup_leaf_under(
+            Path::new("/sys/fs/cgroup"),
+            prefix,
+            id,
+            seq,
+            max_bytes,
+        )?
+        else {
+            return Ok(None);
+        };
+        let procs = path_to_cstring(&procs_path)?;
+        Ok(Some((leaf, procs)))
     }
 
     /// Create a parent container cgroup (`hack-ctr-<id>-<seq>`) that owns the aggregate
@@ -1308,27 +1336,18 @@ mod linux_runtime {
         id: &str,
         seq: u64,
         max_bytes: Option<u64>,
-    ) -> Option<(PathBuf, CString)> {
-        let root = Path::new("/sys/fs/cgroup");
-        if !root.join("cgroup.controllers").exists() {
-            return None;
-        }
-        let _ = fs::write(root.join("cgroup.subtree_control"), b"+memory\n");
-        let (container_dir, init_leaf) = super::persistent_container_cgroup_layout(root, id, seq);
-        if fs::create_dir_all(&container_dir).is_err() {
-            return None;
-        }
-        if let Some(limit) = max_bytes {
-            let _ = fs::write(container_dir.join("memory.max"), format!("{limit}\n"));
-        }
-        // Best-effort delegate memory accounting to child leaves (`init`, `exec-*`).
-        let _ = fs::write(container_dir.join("cgroup.subtree_control"), b"+memory\n");
-        if fs::create_dir_all(&init_leaf).is_err() {
-            let _ = fs::remove_dir(&container_dir);
-            return None;
-        }
-        let procs = path_to_cstring(&init_leaf.join("cgroup.procs")).ok()?;
-        Some((container_dir, procs))
+    ) -> io::Result<Option<(PathBuf, CString)>> {
+        let Some((container_dir, procs_path)) = super::setup_persistent_container_cgroup_under(
+            Path::new("/sys/fs/cgroup"),
+            id,
+            seq,
+            max_bytes,
+        )?
+        else {
+            return Ok(None);
+        };
+        let procs = path_to_cstring(&procs_path)?;
+        Ok(Some((container_dir, procs)))
     }
 
     /// Create an isolated child leaf beneath a persistent container's parent cgroup so exec
@@ -1337,13 +1356,19 @@ mod linux_runtime {
     fn setup_exec_child_cgroup_leaf(
         container_cgroup: &Path,
         exec_seq: u64,
-    ) -> Option<(PathBuf, CString)> {
-        let leaf = super::exec_cgroup_leaf_path(container_cgroup, exec_seq);
-        if fs::create_dir_all(&leaf).is_err() {
-            return None;
+    ) -> io::Result<(PathBuf, CString)> {
+        let (leaf, procs_path) =
+            super::setup_exec_child_cgroup_leaf_under(container_cgroup, exec_seq)?;
+        let procs = path_to_cstring(&procs_path)?;
+        Ok((leaf, procs))
+    }
+
+    /// Attach the post-fork child process to its assigned cgroup leaf or report `STAGE_CGROUP`
+    /// and exit immediately so no workload ever executes outside its assigned cgroup.
+    unsafe fn attach_self_to_cgroup(cg_procs: &CStr, err_w: libc::c_int) {
+        if let Err(errno) = unsafe { write_self_to_cgroup_procs(cg_procs) } {
+            unsafe { report_raw_errno_and_exit(err_w, STAGE_CGROUP, errno) };
         }
-        let procs = path_to_cstring(&leaf.join("cgroup.procs")).ok()?;
-        Some((leaf, procs))
     }
 
     /// Pinned non-symlink rootfs mount targets opened relative to `merged_dir`.
@@ -1723,6 +1748,7 @@ mod linux_runtime {
             STAGE_EXEC => "execve",
             STAGE_SETNS => "setns",
             STAGE_PRIVILEGES => "privileges",
+            STAGE_CGROUP => "cgroup",
             _ => "setup",
         }
     }
@@ -2235,10 +2261,11 @@ mod linux_runtime {
             let (pinned_root, erofs_mount_us, overlay_mount_us) =
                 mount_erofs_and_overlay(&base_dir, &input.erofs_devices, &mut guard)?;
 
-            // Optional cgroup v2 memory.max leaf.
+            // Optional cgroup v2 memory.max leaf — fail closed if a memory limit was requested
+            // and cannot be configured.
             let cgroup_procs_cstr = if let Some(max_bytes) = input.memory_max_bytes {
                 if let Some((leaf, procs_cstr)) =
-                    setup_cgroup_leaf("hack", &input.id, seq, Some(max_bytes))
+                    setup_cgroup_leaf("hack", &input.id, seq, Some(max_bytes))?
                 {
                     guard.set_cgroup_dir(leaf);
                     Some(procs_cstr)
@@ -2308,11 +2335,7 @@ mod linux_runtime {
                     let _ = libc::close(err_r.as_raw_fd());
 
                     if let Some(ref cg_procs) = cgroup_procs_cstr {
-                        let fd = libc::open(cg_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                        if fd >= 0 {
-                            let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                            let _ = libc::close(fd);
-                        }
+                        attach_self_to_cgroup(cg_procs, err_pipe_w_fd);
                     }
 
                     if libc::unshare(
@@ -2503,7 +2526,7 @@ mod linux_runtime {
             let mem_limit = (input.memory_max_mib > 0)
                 .then(|| u64::from(input.memory_max_mib).saturating_mul(1024 * 1024));
             let cgroup_procs_cstr = if let Some((container_cg, procs_cstr)) =
-                setup_persistent_container_cgroup(&input.id, seq, mem_limit)
+                setup_persistent_container_cgroup(&input.id, seq, mem_limit)?
             {
                 guard.set_cgroup_dir(container_cg);
                 Some(procs_cstr)
@@ -2607,14 +2630,10 @@ mod linux_runtime {
                         );
 
                         // Attach ONLY grandchild B (container PID 1) to the container cgroup so
-                        // freezing the cgroup never freezes monitor Child A.
+                        // freezing the cgroup never freezes monitor Child A. Fail closed if the
+                        // cgroup join fails so PID 1 never runs outside its resource controls.
                         if let Some(ref cg_procs) = cgroup_procs_cstr {
-                            let fd =
-                                libc::open(cg_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                            if fd >= 0 {
-                                let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                                let _ = libc::close(fd);
-                            }
+                            attach_self_to_cgroup(cg_procs, err_w_fd);
                         }
 
                         if libc::fchdir(merged_fd_raw) != 0 {
@@ -2859,12 +2878,13 @@ mod linux_runtime {
             // exec processes stay subject to the container's aggregate `memory.max`,
             // `memory.current`, and `cgroup.freeze`, while exec timeout/error `cgroup.kill` only
             // targets this exec leaf and can NEVER kill PID 1 or sibling concurrent execs.
+            // Fail closed if creating the required child leaf fails.
             let exec_seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let (exec_cgroup_guard, cgroup_procs_cstr) = match container_cgroup
-                .as_deref()
-                .and_then(|parent_cg| setup_exec_child_cgroup_leaf(parent_cg, exec_seq))
-            {
-                Some((leaf, procs_cstr)) => (ExecCgroupGuard::new(Some(leaf)), Some(procs_cstr)),
+            let (exec_cgroup_guard, cgroup_procs_cstr) = match container_cgroup.as_deref() {
+                Some(parent_cg) => {
+                    let (leaf, procs_cstr) = setup_exec_child_cgroup_leaf(parent_cg, exec_seq)?;
+                    (ExecCgroupGuard::new(Some(leaf)), Some(procs_cstr))
+                }
                 None => (ExecCgroupGuard::new(None), None),
             };
 
@@ -2920,11 +2940,7 @@ mod linux_runtime {
                     let _ = libc::close(err_r.as_raw_fd());
 
                     if let Some(ref cg_procs) = cgroup_procs_cstr {
-                        let fd = libc::open(cg_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                        if fd >= 0 {
-                            let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                            let _ = libc::close(fd);
-                        }
+                        attach_self_to_cgroup(cg_procs, err_pipe_w_fd);
                     }
 
                     if libc::setns(ipc_fd.as_raw_fd(), libc::CLONE_NEWIPC) != 0
@@ -3215,6 +3231,91 @@ fn persistent_container_cgroup_layout(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn exec_cgroup_leaf_path(container_cgroup: &Path, exec_seq: u64) -> std::path::PathBuf {
     container_cgroup.join(format!("exec-{exec_seq}"))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn write_existing_cgroup_file(path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(content.as_bytes())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn setup_cgroup_leaf_under(
+    root: &Path,
+    prefix: &str,
+    id: &str,
+    seq: u64,
+    max_bytes: Option<u64>,
+) -> io::Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+    if !root.join("cgroup.controllers").exists() {
+        if max_bytes.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cgroup v2 is unavailable to enforce requested memory limit",
+            ));
+        }
+        return Ok(None);
+    }
+    let _ = write_existing_cgroup_file(&root.join("cgroup.subtree_control"), "+memory\n");
+    let leaf = root.join(format!("{prefix}-{id}-{seq}"));
+    std::fs::create_dir_all(&leaf)?;
+    if let Some(limit) = max_bytes
+        && let Err(err) =
+            write_existing_cgroup_file(&leaf.join("memory.max"), &format!("{limit}\n"))
+    {
+        let _ = std::fs::remove_dir(&leaf);
+        return Err(err);
+    }
+    let procs = leaf.join("cgroup.procs");
+    Ok(Some((leaf, procs)))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn setup_persistent_container_cgroup_under(
+    root: &Path,
+    id: &str,
+    seq: u64,
+    max_bytes: Option<u64>,
+) -> io::Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+    if !root.join("cgroup.controllers").exists() {
+        if max_bytes.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cgroup v2 is unavailable to enforce requested memory limit",
+            ));
+        }
+        return Ok(None);
+    }
+    let _ = write_existing_cgroup_file(&root.join("cgroup.subtree_control"), "+memory\n");
+    let (container_dir, init_leaf) = persistent_container_cgroup_layout(root, id, seq);
+    std::fs::create_dir_all(&container_dir)?;
+    if let Some(limit) = max_bytes
+        && let Err(err) =
+            write_existing_cgroup_file(&container_dir.join("memory.max"), &format!("{limit}\n"))
+    {
+        let _ = std::fs::remove_dir(&container_dir);
+        return Err(err);
+    }
+    // Best-effort delegate memory accounting to child leaves (`init`, `exec-*`).
+    let _ = write_existing_cgroup_file(&container_dir.join("cgroup.subtree_control"), "+memory\n");
+    if let Err(err) = std::fs::create_dir_all(&init_leaf) {
+        let _ = std::fs::remove_dir(&container_dir);
+        return Err(err);
+    }
+    let procs = init_leaf.join("cgroup.procs");
+    Ok(Some((container_dir, procs)))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn setup_exec_child_cgroup_leaf_under(
+    container_cgroup: &Path,
+    exec_seq: u64,
+) -> io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let leaf = exec_cgroup_leaf_path(container_cgroup, exec_seq);
+    std::fs::create_dir_all(&leaf)?;
+    let procs = leaf.join("cgroup.procs");
+    Ok((leaf, procs))
 }
 
 #[cfg(test)]
@@ -3730,5 +3831,132 @@ mod tests {
         assert_eq!(exec_2.parent(), Some(container_cg.as_path()));
         assert_ne!(exec_1, init_leaf);
         assert_ne!(exec_1, exec_2);
+    }
+
+    #[test]
+    fn cgroup_setup_fails_closed_when_memory_limit_or_exec_leaf_cannot_be_applied() {
+        let base = std::env::temp_dir().join(format!(
+            "hack-agent-cgroup-fail-closed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Missing cgroup v2 (`cgroup.controllers` absent) with an explicit memory limit must fail closed.
+        let no_cg = base.join("no-cgroup");
+        fs::create_dir_all(&no_cg).unwrap();
+        let err = setup_persistent_container_cgroup_under(&no_cg, "api", 1, Some(64 * 1024 * 1024))
+            .expect_err("requested memory limit must fail when cgroup v2 is unavailable");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let err_run = setup_cgroup_leaf_under(&no_cg, "hack", "api", 2, Some(64 * 1024 * 1024))
+            .expect_err("one-shot memory limit must fail when cgroup v2 is unavailable");
+        assert_eq!(err_run.kind(), io::ErrorKind::Unsupported);
+
+        // 2. Present cgroup v2 root where `memory.max` cannot be written (absent/unwritable) must
+        //    propagate the error and remove the partial container cgroup directory.
+        let fake_cg = base.join("fake-cgroup");
+        fs::create_dir_all(&fake_cg).unwrap();
+        fs::write(fake_cg.join("cgroup.controllers"), b"memory\n").unwrap();
+        let err =
+            setup_persistent_container_cgroup_under(&fake_cg, "api", 3, Some(64 * 1024 * 1024))
+                .expect_err("unwritable/missing memory.max must fail persistent container setup");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !fake_cg.join("hack-ctr-api-3").exists(),
+            "failed persistent cgroup setup must clean up its directory"
+        );
+
+        let err_run = setup_cgroup_leaf_under(&fake_cg, "hack", "api", 4, Some(64 * 1024 * 1024))
+            .expect_err("unwritable/missing memory.max must fail one-shot container setup");
+        assert_eq!(err_run.kind(), io::ErrorKind::NotFound);
+        assert!(!fake_cg.join("hack-api-4").exists());
+
+        // 3. When a persistent container has a cgroup directory, failure to create the exec child
+        //    leaf must propagate an error rather than falling back to running outside a cgroup.
+        let (container_cg, _) = setup_persistent_container_cgroup_under(&fake_cg, "api", 5, None)
+            .unwrap()
+            .expect("cgroup v2 root creates container parent + init leaf");
+        let blocked_exec_leaf = exec_cgroup_leaf_path(&container_cg, 6);
+        fs::write(&blocked_exec_leaf, b"not-a-dir").unwrap();
+        let exec_err = setup_exec_child_cgroup_leaf_under(&container_cg, 6)
+            .expect_err("blocked exec child leaf creation must fail closed");
+        assert!(
+            exec_err.kind() == io::ErrorKind::AlreadyExists
+                || exec_err.kind() == io::ErrorKind::NotADirectory
+                || exec_err.raw_os_error() == Some(libc::EEXIST)
+                || exec_err.raw_os_error() == Some(libc::ENOTDIR),
+            "unexpected exec leaf error: {exec_err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_cgroup_join_failure_aborts_before_workload_execution() {
+        use std::ffi::CString;
+
+        let base = std::env::temp_dir().join(format!(
+            "hack-agent-cgroup-join-fail-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let missing_procs = base.join("missing/cgroup.procs");
+        let missing_procs_c =
+            CString::new(missing_procs.as_os_str().as_encoded_bytes()).expect("valid CString");
+        let marker = base.join("workload-must-not-run");
+        let marker_c = CString::new(marker.as_os_str().as_encoded_bytes()).expect("valid CString");
+
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                let _ = libc::close(pipe_fds[0]);
+                if let Err(errno) = unix_helpers::write_self_to_cgroup_procs(&missing_procs_c) {
+                    let buf = errno.to_le_bytes();
+                    let _ = libc::write(pipe_fds[1], buf.as_ptr().cast(), buf.len());
+                    let _ = libc::close(pipe_fds[1]);
+                    libc::_exit(126);
+                }
+                // Would only run if cgroup join failed to abort the child before workload exec.
+                let fd = libc::open(
+                    marker_c.as_ptr(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o600,
+                );
+                if fd >= 0 {
+                    let _ = libc::close(fd);
+                }
+                let _ = libc::close(pipe_fds[1]);
+                libc::_exit(0);
+            }
+        }
+
+        unsafe {
+            let _ = libc::close(pipe_fds[1]);
+        }
+        let mut buf = [0u8; 4];
+        let n = unsafe { libc::read(pipe_fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+        unsafe {
+            let _ = libc::close(pipe_fds[0]);
+        }
+        let mut status: libc::c_int = 0;
+        let reaped = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(reaped, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 126);
+        assert_eq!(n, 4);
+        assert_eq!(i32::from_le_bytes(buf), libc::ENOENT);
+        assert!(
+            !marker.exists(),
+            "workload must never execute after cgroup join failure"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

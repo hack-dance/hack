@@ -24,18 +24,19 @@ use crate::containerd::{
     ContainerdErofsPlan, ContainerdPlanOptions, GuestErofsMount, MAX_PLAN_LAYERS,
     OverlayfsMountSpec, VirtioBlkAttachment,
 };
-use crate::erofs::{ErofsBlockSize, verify_erofs_header};
-use crate::error::RuntimeError;
+use crate::erofs::ErofsBlockSize;
+use crate::error::{RuntimeError, StoreError};
 use crate::index::{format_sha256_digest, validate_sha256_digest};
 use crate::runtime::{
     BuildSpec, ContainerId, ContainerInspection, ContainerRuntime, ContainerSpec, ContainerState,
-    ContainerStats, ExecResult, ExecSpec, ImageDigest, ImageLayerSpec, PreparedImage, RuntimeKind,
-    compute_snapshot_key,
+    ContainerStats, ErofsLayerInput, ExecResult, ExecSpec, ImageDigest, ImageLayerSpec,
+    PreparedImage, RuntimeKind, compute_snapshot_key,
 };
 use crate::store::ErofsLayerStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +54,16 @@ pub struct GuestContainerStatus {
 pub trait GuestRuntimeTransport: Send + Sync {
     /// Attach/mount immutable read-only EROFS layers inside the guest VM.
     fn mount_erofs_layers(
+        &self,
+        attachments: &[VirtioBlkAttachment],
+        mounts: &[GuestErofsMount],
+    ) -> Result<(), RuntimeError>;
+
+    /// Unmount read-only EROFS layers and detach their `virtio-blk` devices inside the guest VM.
+    ///
+    /// Implementations should treat already-unmounted or already-detached layers as a no-op
+    /// so partial cleanup can be retried idempotently.
+    fn unmount_erofs_layers(
         &self,
         attachments: &[VirtioBlkAttachment],
         mounts: &[GuestErofsMount],
@@ -105,6 +116,9 @@ pub trait GuestRuntimeTransport: Send + Sync {
     ) -> Result<ContainerStats, RuntimeError>;
 
     /// Unmount `overlayfs` and remove the per-container writable upper/work directories.
+    ///
+    /// Implementations should treat an already-torn-down overlay as a no-op so partial
+    /// cleanup can be retried idempotently.
     fn teardown_overlay(
         &self,
         container_id: &ContainerId,
@@ -118,12 +132,16 @@ pub trait GuestRuntimeTransport: Send + Sync {
 /// Native `containerd 2.2+` EROFS + `crun` implementation of [`ContainerRuntime`].
 ///
 /// Enforces Linux `erofs` page-size compatibility (`block_size <= guest_page_size`),
-/// pins and releases layer references in [`ErofsLayerStore`], produces verified
-/// [`ContainerdErofsPlan`] specs, and delegates guest operations to `T`.
+/// resolves and cryptographically verifies canonical layer blobs directly from
+/// [`ErofsLayerStore`], tracks guest lower-layer mount ownership, serializes per-container
+/// lifecycle transitions, and delegates guest operations to `T`.
 pub struct ContainerdErofsRuntime<T: GuestRuntimeTransport> {
     store: Arc<ErofsLayerStore>,
     transport: T,
     plan_options: ContainerdPlanOptions,
+    /// Serializes guest lower-layer mount/unmount operations against `layer_mount_claims`.
+    /// Lock ordering: `per-container lifecycle_lock` -> `layer_ops_lock` -> `state`.
+    layer_ops_lock: Mutex<()>,
     state: Mutex<RuntimeRegistry>,
 }
 
@@ -134,13 +152,32 @@ struct RuntimeRegistry {
     containers: BTreeMap<ContainerId, ManagedContainer>,
     names: BTreeMap<String, ContainerId>,
     reserved_names: BTreeSet<String>,
+    /// Active guest EROFS lowerdir mount point -> set of containers claiming it.
+    layer_mount_claims: BTreeMap<String, BTreeSet<ContainerId>>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedImageLayer {
+    diff_id: String,
+    block_size: ErofsBlockSize,
+    erofs_sha256: String,
+    erofs_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
 struct PreparedImageRecord {
     prepared: PreparedImage,
-    layers: Vec<(String, ErofsBlockSize)>,
+    layers: Vec<PreparedImageLayer>,
     image_owner_ref: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ContainerCleanupProgress {
+    removing: bool,
+    crun_deleted: bool,
+    overlay_torn_down: bool,
+    layers_unmounted: bool,
+    store_refs_released: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +190,8 @@ struct ManagedContainer {
     labels: BTreeMap<String, String>,
     plan: ContainerdErofsPlan,
     container_owner_ref: String,
+    lifecycle_lock: Arc<Mutex<()>>,
+    cleanup: ContainerCleanupProgress,
 }
 
 impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
@@ -166,6 +205,7 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
             store,
             transport,
             plan_options,
+            layer_ops_lock: Mutex::new(()),
             state: Mutex::new(RuntimeRegistry {
                 next_container_seq: 1,
                 ..RuntimeRegistry::default()
@@ -251,6 +291,203 @@ impl<T: GuestRuntimeTransport> ContainerdErofsRuntime<T> {
                 .release_ref_with_block_size(diff_id, *block_size, owner_ref);
         }
     }
+
+    fn get_lifecycle_lock(
+        &self,
+        id: &ContainerId,
+        operation: &'static str,
+    ) -> Result<Arc<Mutex<()>>, RuntimeError> {
+        let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+            operation,
+            detail: "containerd runtime state lock poisoned".to_owned(),
+        })?;
+        guard
+            .containers
+            .get(id)
+            .map(|c| Arc::clone(&c.lifecycle_lock))
+            .ok_or_else(|| RuntimeError::ContainerNotFound {
+                container_id: id.to_string(),
+            })
+    }
+
+    /// Resolve a caller-supplied [`ErofsLayerInput`] directly against the canonical
+    /// [`ErofsLayerStore`] entry, validating exact `erofs_sha256`, `erofs_bytes`, guest
+    /// `PAGE_SIZE` compatibility, and rejecting any spoofed or external `erofs_path`.
+    fn resolve_canonical_layer(
+        &self,
+        layer: &ErofsLayerInput,
+    ) -> Result<(PreparedImageLayer, PathBuf), RuntimeError> {
+        validate_sha256_digest(&layer.diff_id).map_err(|e| RuntimeError::InvalidSpec {
+            detail: format!("invalid layer diff_id: {e}"),
+        })?;
+        validate_sha256_digest(&layer.compressed_digest).map_err(|e| {
+            RuntimeError::InvalidSpec {
+                detail: format!("invalid layer compressed_digest: {e}"),
+            }
+        })?;
+        validate_sha256_digest(&layer.erofs_sha256).map_err(|e| RuntimeError::InvalidSpec {
+            detail: format!("invalid layer erofs_sha256: {e}"),
+        })?;
+
+        let mut candidates = Vec::new();
+        for block_size in [ErofsBlockSize::Kib4, ErofsBlockSize::Kib16] {
+            if let Some((record, path)) = self
+                .store
+                .get_layer_with_block_size(&layer.diff_id, block_size)
+                .map_err(|source| RuntimeError::InvalidLayer {
+                    path: layer.erofs_path.clone(),
+                    source,
+                })?
+            {
+                candidates.push((record, path));
+            }
+        }
+
+        if candidates.is_empty() {
+            return Err(RuntimeError::InvalidLayer {
+                path: layer.erofs_path.clone(),
+                source: StoreError::LayerNotFound {
+                    diff_id: layer.diff_id.clone(),
+                },
+            });
+        }
+
+        let matched = candidates
+            .iter()
+            .find(|(rec, _)| rec.erofs_sha256 == layer.erofs_sha256)
+            .cloned();
+
+        let (record, canonical_path) = match matched {
+            Some(found) => found,
+            None => {
+                // Report exact SHA-256 mismatch against the canonical store record.
+                let (first_rec, first_path) = &candidates[0];
+                return Err(RuntimeError::InvalidLayer {
+                    path: first_path.clone(),
+                    source: StoreError::DigestMismatch {
+                        kind: "erofs_sha256",
+                        expected: layer.erofs_sha256.clone(),
+                        actual: first_rec.erofs_sha256.clone(),
+                    },
+                });
+            }
+        };
+
+        if record.erofs_bytes != layer.erofs_bytes {
+            return Err(RuntimeError::InvalidSpec {
+                detail: format!(
+                    "layer {} erofs_bytes mismatch: spec={}, store={}",
+                    layer.diff_id, layer.erofs_bytes, record.erofs_bytes
+                ),
+            });
+        }
+
+        if !record
+            .block_size
+            .is_compatible_with_guest_page_size(self.plan_options.guest_page_size)
+        {
+            return Err(RuntimeError::InvalidSpec {
+                detail: format!(
+                    "EROFS layer {} has {} blocks, incompatible with guest kernel page size {} (Linux erofs requires block_size <= PAGE_SIZE)",
+                    canonical_path.display(),
+                    record.block_size.human_label(),
+                    self.plan_options.guest_page_size.human_label()
+                ),
+            });
+        }
+
+        let canonical_store_path =
+            fs::canonicalize(&canonical_path).map_err(|e| RuntimeError::InvalidLayer {
+                path: canonical_path.clone(),
+                source: StoreError::io(
+                    "failed to canonicalize stored EROFS blob path",
+                    Some(canonical_path.clone()),
+                    e,
+                ),
+            })?;
+        let caller_canonical_path =
+            fs::canonicalize(&layer.erofs_path).map_err(|_| RuntimeError::InvalidSpec {
+                detail: format!(
+                    "layer {} erofs_path '{}' does not match canonical store blob '{}'",
+                    layer.diff_id,
+                    layer.erofs_path.display(),
+                    canonical_path.display()
+                ),
+            })?;
+        if caller_canonical_path != canonical_store_path {
+            return Err(RuntimeError::InvalidSpec {
+                detail: format!(
+                    "layer {} erofs_path '{}' does not match canonical store blob '{}'",
+                    layer.diff_id,
+                    layer.erofs_path.display(),
+                    canonical_path.display()
+                ),
+            });
+        }
+
+        Ok((
+            PreparedImageLayer {
+                diff_id: record.diff_id,
+                block_size: record.block_size,
+                erofs_sha256: record.erofs_sha256,
+                erofs_bytes: record.erofs_bytes,
+            },
+            canonical_path,
+        ))
+    }
+
+    /// Compute the unshared subset of `plan`'s lower layers owned exclusively by `container_id`,
+    /// unmount/detach them via the transport, and release `container_id`'s mount claims.
+    ///
+    /// Caller MUST hold `self.layer_ops_lock`.
+    fn unmount_and_unclaim_unused_layers(
+        &self,
+        container_id: &ContainerId,
+        plan: &ContainerdErofsPlan,
+    ) -> Result<(), RuntimeError> {
+        let (unshared_attachments, unshared_mounts) = {
+            let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+                operation: "unmount_erofs_layers",
+                detail: "containerd runtime state lock poisoned".to_owned(),
+            })?;
+            let mut mounts = Vec::new();
+            let mut attachments = Vec::new();
+            for (idx, mount) in plan.guest_erofs_mounts.iter().enumerate() {
+                let is_unshared = match guard.layer_mount_claims.get(&mount.mount_point) {
+                    None => true,
+                    Some(holders) => {
+                        holders.is_empty() || (holders.len() == 1 && holders.contains(container_id))
+                    }
+                };
+                if is_unshared {
+                    mounts.push(mount.clone());
+                    if let Some(att) = plan.virtio_blk_attachments.get(idx) {
+                        attachments.push(att.clone());
+                    }
+                }
+            }
+            (attachments, mounts)
+        };
+
+        if !unshared_mounts.is_empty() || !unshared_attachments.is_empty() {
+            self.transport
+                .unmount_erofs_layers(&unshared_attachments, &unshared_mounts)?;
+        }
+
+        let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+            operation: "unmount_erofs_layers",
+            detail: "containerd runtime state lock poisoned".to_owned(),
+        })?;
+        for mount in &plan.guest_erofs_mounts {
+            if let Some(holders) = guard.layer_mount_claims.get_mut(&mount.mount_point) {
+                holders.remove(container_id);
+                if holders.is_empty() {
+                    guard.layer_mount_claims.remove(&mount.mount_point);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
@@ -287,88 +524,56 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             guard.images.contains_key(&spec.image_digest)
         };
 
-        // Validate every EROFS blob header and check guest page-size compatibility
-        // BEFORE pinning any store references.
-        let mut validated_layers: Vec<(String, ErofsBlockSize, PathBuf)> =
+        // Resolve every layer directly against canonical `ErofsLayerStore` metadata,
+        // checking exact `erofs_sha256`, `erofs_bytes`, guest `PAGE_SIZE` compatibility,
+        // and rejecting spoofed external `erofs_path`s BEFORE pinning any store refs.
+        let mut resolved_layers: Vec<(PreparedImageLayer, PathBuf, String)> =
             Vec::with_capacity(spec.layers.len());
         for layer in &spec.layers {
-            validate_sha256_digest(&layer.diff_id).map_err(|e| RuntimeError::InvalidSpec {
-                detail: format!("invalid layer diff_id: {e}"),
-            })?;
-            validate_sha256_digest(&layer.compressed_digest).map_err(|e| {
-                RuntimeError::InvalidSpec {
-                    detail: format!("invalid layer compressed_digest: {e}"),
-                }
-            })?;
-            validate_sha256_digest(&layer.erofs_sha256).map_err(|e| RuntimeError::InvalidSpec {
-                detail: format!("invalid layer erofs_sha256: {e}"),
-            })?;
+            let (resolved, canonical_path) = self.resolve_canonical_layer(layer)?;
+            resolved_layers.push((resolved, canonical_path, layer.compressed_digest.clone()));
+        }
 
-            let header = verify_erofs_header(&layer.erofs_path).map_err(|source| {
-                RuntimeError::InvalidLayer {
-                    path: layer.erofs_path.clone(),
-                    source,
+        // Verify on-disk canonical blob SHA-256 + header under the store lock and pin
+        // `runtime:image:<digest>` in `ErofsLayerStore`.
+        let mut pinned_keys: Vec<(String, ErofsBlockSize)> =
+            Vec::with_capacity(resolved_layers.len());
+        let mut pinned_layers: Vec<PreparedImageLayer> = Vec::with_capacity(resolved_layers.len());
+        let mut erofs_layers: Vec<PathBuf> = Vec::with_capacity(resolved_layers.len());
+        let mut canonical_inputs: Vec<ErofsLayerInput> = Vec::with_capacity(resolved_layers.len());
+
+        for (layer, canonical_path, compressed_digest) in resolved_layers {
+            let (_, verified_path) = match self.store.pin_verified_layer(
+                &layer.diff_id,
+                layer.block_size,
+                &layer.erofs_sha256,
+                layer.erofs_bytes,
+                &image_owner_ref,
+            ) {
+                Ok(pair) => pair,
+                Err(source) => {
+                    if !already_prepared {
+                        self.rollback_layer_refs(&pinned_keys, &image_owner_ref);
+                    }
+                    return Err(RuntimeError::InvalidLayer {
+                        path: canonical_path,
+                        source,
+                    });
                 }
-            })?;
-            if header.image_bytes != layer.erofs_bytes {
-                return Err(RuntimeError::InvalidSpec {
-                    detail: format!(
-                        "layer {} erofs_bytes mismatch: spec={}, disk={}",
-                        layer.diff_id, layer.erofs_bytes, header.image_bytes
-                    ),
-                });
-            }
-            let Some(layer_block_size) = header.block_size_enum() else {
-                return Err(RuntimeError::InvalidSpec {
-                    detail: format!(
-                        "unsupported EROFS block size {} bytes in {}",
-                        header.block_size,
-                        layer.erofs_path.display()
-                    ),
-                });
             };
-            if !layer_block_size
-                .is_compatible_with_guest_page_size(self.plan_options.guest_page_size)
-            {
-                return Err(RuntimeError::InvalidSpec {
-                    detail: format!(
-                        "EROFS layer {} has {} blocks, incompatible with guest kernel page size {} (Linux erofs requires block_size <= PAGE_SIZE)",
-                        layer.erofs_path.display(),
-                        layer_block_size.human_label(),
-                        self.plan_options.guest_page_size.human_label()
-                    ),
-                });
-            }
-
-            validated_layers.push((
-                layer.diff_id.clone(),
-                layer_block_size,
-                layer.erofs_path.clone(),
-            ));
+            pinned_keys.push((layer.diff_id.clone(), layer.block_size));
+            canonical_inputs.push(ErofsLayerInput {
+                diff_id: layer.diff_id.clone(),
+                compressed_digest,
+                erofs_path: verified_path.clone(),
+                erofs_sha256: layer.erofs_sha256.clone(),
+                erofs_bytes: layer.erofs_bytes,
+            });
+            erofs_layers.push(verified_path);
+            pinned_layers.push(layer);
         }
 
-        // Pin every layer in `ErofsLayerStore` so GC cannot reclaim blobs backing this prepared image.
-        let mut pinned_layers: Vec<(String, ErofsBlockSize)> =
-            Vec::with_capacity(validated_layers.len());
-        let mut erofs_layers: Vec<PathBuf> = Vec::with_capacity(validated_layers.len());
-        for (diff_id, block_size, erofs_path) in &validated_layers {
-            if let Err(source) =
-                self.store
-                    .add_ref_with_block_size(diff_id, *block_size, &image_owner_ref)
-            {
-                if !already_prepared {
-                    self.rollback_layer_refs(&pinned_layers, &image_owner_ref);
-                }
-                return Err(RuntimeError::InvalidLayer {
-                    path: erofs_path.clone(),
-                    source,
-                });
-            }
-            pinned_layers.push((diff_id.clone(), *block_size));
-            erofs_layers.push(erofs_path.clone());
-        }
-
-        let snapshot_key = compute_snapshot_key(&spec.platform, &spec.layers);
+        let snapshot_key = compute_snapshot_key(&spec.platform, &canonical_inputs);
         let prepared = PreparedImage {
             image_digest: spec.image_digest.clone(),
             image_ref: spec.image_ref.clone(),
@@ -433,57 +638,99 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             }
         };
 
-        // Phase 2: build verified `ContainerdErofsPlan` (virtio-blk + EROFS mounts + overlayfs + OCI 1.1).
+        // Phase 2: pin verified canonical layer blobs in `ErofsLayerStore` under this container's
+        // ownership claim and collect their canonical paths before planning mounts.
+        let container_owner_ref = format!("runtime:container:{container_id}");
+        let mut pinned_container_layers: Vec<(String, ErofsBlockSize)> =
+            Vec::with_capacity(image_record.layers.len());
+        let mut canonical_erofs_paths: Vec<PathBuf> = Vec::with_capacity(image_record.layers.len());
+        for (layer, fallback_path) in image_record
+            .layers
+            .iter()
+            .zip(image_record.prepared.erofs_layers.iter())
+        {
+            let (_, verified_path) = match self.store.pin_verified_layer(
+                &layer.diff_id,
+                layer.block_size,
+                &layer.erofs_sha256,
+                layer.erofs_bytes,
+                &container_owner_ref,
+            ) {
+                Ok(pair) => pair,
+                Err(source) => {
+                    self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                    release_reservation(&self.state, &spec.name);
+                    return Err(RuntimeError::InvalidLayer {
+                        path: fallback_path.clone(),
+                        source,
+                    });
+                }
+            };
+            pinned_container_layers.push((layer.diff_id.clone(), layer.block_size));
+            canonical_erofs_paths.push(verified_path);
+        }
+
+        // Phase 3: build verified `ContainerdErofsPlan` using ONLY the verified canonical paths.
+        let mut canonical_prepared = image_record.prepared.clone();
+        canonical_prepared.erofs_layers = canonical_erofs_paths;
         let plan = match ContainerdErofsPlan::plan_verified(
-            &image_record.prepared,
+            &canonical_prepared,
             &container_id,
             spec,
             &self.plan_options,
         ) {
             Ok(plan) => plan,
             Err(err) => {
+                self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
                 release_reservation(&self.state, &spec.name);
                 return Err(err);
             }
         };
 
-        // Phase 3: pin per-container layer references in `ErofsLayerStore`.
-        let container_owner_ref = format!("runtime:container:{container_id}");
-        let mut pinned_container_layers: Vec<(String, ErofsBlockSize)> =
-            Vec::with_capacity(image_record.layers.len());
-        for ((diff_id, block_size), layer_path) in image_record
-            .layers
-            .iter()
-            .zip(image_record.prepared.erofs_layers.iter())
+        // Phase 4a: mount EROFS lower layers and record lower-layer mount ownership claims under
+        // `layer_ops_lock` so concurrent removals cannot unmount a shared lower layer.
         {
-            if let Err(source) =
-                self.store
-                    .add_ref_with_block_size(diff_id, *block_size, &container_owner_ref)
+            let _layer_guard = self.layer_ops_lock.lock().map_err(|_| {
+                self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                release_reservation(&self.state, &spec.name);
+                RuntimeError::Backend {
+                    operation: "create_container",
+                    detail: "containerd runtime layer ops lock poisoned".to_owned(),
+                }
+            })?;
+            if let Err(err) = self
+                .transport
+                .mount_erofs_layers(&plan.virtio_blk_attachments, &plan.guest_erofs_mounts)
             {
                 self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
                 release_reservation(&self.state, &spec.name);
-                return Err(RuntimeError::InvalidLayer {
-                    path: layer_path.clone(),
-                    source,
-                });
+                return Err(err);
             }
-            pinned_container_layers.push((diff_id.clone(), *block_size));
+            let mut guard = self.state.lock().map_err(|_| {
+                self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
+                release_reservation(&self.state, &spec.name);
+                RuntimeError::Backend {
+                    operation: "create_container",
+                    detail: "containerd runtime state lock poisoned".to_owned(),
+                }
+            })?;
+            for mount in &plan.guest_erofs_mounts {
+                guard
+                    .layer_mount_claims
+                    .entry(mount.mount_point.clone())
+                    .or_default()
+                    .insert(container_id.clone());
+            }
         }
 
-        // Phase 4: submit EROFS layer mounts, overlayfs setup, and `crun create` to transport.
-        if let Err(err) = self
-            .transport
-            .mount_erofs_layers(&plan.virtio_blk_attachments, &plan.guest_erofs_mounts)
-        {
-            self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
-            release_reservation(&self.state, &spec.name);
-            return Err(err);
-        }
-
+        // Phase 4b: setup per-container overlayfs and `crun create`.
         if let Err(err) = self
             .transport
             .setup_overlay(&container_id, &plan.overlayfs_mount)
         {
+            if let Ok(_layer_guard) = self.layer_ops_lock.lock() {
+                let _ = self.unmount_and_unclaim_unused_layers(&container_id, &plan);
+            }
             self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
             release_reservation(&self.state, &spec.name);
             return Err(err);
@@ -493,6 +740,9 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
             let _ = self
                 .transport
                 .teardown_overlay(&container_id, &plan.overlayfs_mount);
+            if let Ok(_layer_guard) = self.layer_ops_lock.lock() {
+                let _ = self.unmount_and_unclaim_unused_layers(&container_id, &plan);
+            }
             self.rollback_layer_refs(&pinned_container_layers, &container_owner_ref);
             release_reservation(&self.state, &spec.name);
             return Err(err);
@@ -516,12 +766,20 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                 labels: spec.labels.clone(),
                 plan,
                 container_owner_ref,
+                lifecycle_lock: Arc::new(Mutex::new(())),
+                cleanup: ContainerCleanupProgress::default(),
             },
         );
         Ok(container_id)
     }
 
     fn start_container(&self, id: &ContainerId) -> Result<(), RuntimeError> {
+        let lifecycle_lock = self.get_lifecycle_lock(id, "start_container")?;
+        let _lifecycle_guard = lifecycle_lock.lock().map_err(|_| RuntimeError::Backend {
+            operation: "start_container",
+            detail: "container lifecycle lock poisoned".to_owned(),
+        })?;
+
         {
             let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "start_container",
@@ -532,6 +790,12 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     container_id: id.to_string(),
                 });
             };
+            if ctr.cleanup.removing {
+                return Err(RuntimeError::InvalidState {
+                    container_id: id.to_string(),
+                    detail: "cannot start a container while removal is in progress".to_owned(),
+                });
+            }
             if ctr.state == ContainerState::Running {
                 return Err(RuntimeError::InvalidState {
                     container_id: id.to_string(),
@@ -557,6 +821,12 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
     }
 
     fn stop_container(&self, id: &ContainerId, timeout_secs: u32) -> Result<(), RuntimeError> {
+        let lifecycle_lock = self.get_lifecycle_lock(id, "stop_container")?;
+        let _lifecycle_guard = lifecycle_lock.lock().map_err(|_| RuntimeError::Backend {
+            operation: "stop_container",
+            detail: "container lifecycle lock poisoned".to_owned(),
+        })?;
+
         {
             let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "stop_container",
@@ -567,6 +837,12 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     container_id: id.to_string(),
                 });
             };
+            if ctr.cleanup.removing {
+                return Err(RuntimeError::InvalidState {
+                    container_id: id.to_string(),
+                    detail: "cannot stop a container while removal is in progress".to_owned(),
+                });
+            }
             if ctr.state != ContainerState::Running {
                 return Err(RuntimeError::InvalidState {
                     container_id: id.to_string(),
@@ -592,40 +868,122 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
     }
 
     fn remove_container(&self, id: &ContainerId, force: bool) -> Result<(), RuntimeError> {
-        let (overlay_spec, container_owner_ref, container_name) = {
-            let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+        let lifecycle_lock = self.get_lifecycle_lock(id, "remove_container")?;
+        let _lifecycle_guard = lifecycle_lock.lock().map_err(|_| RuntimeError::Backend {
+            operation: "remove_container",
+            detail: "container lifecycle lock poisoned".to_owned(),
+        })?;
+
+        let (plan, container_owner_ref, container_name, mut progress) = {
+            let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "remove_container",
                 detail: "containerd runtime state lock poisoned".to_owned(),
             })?;
-            let Some(ctr) = guard.containers.get(id) else {
+            let Some(ctr) = guard.containers.get_mut(id) else {
                 return Err(RuntimeError::ContainerNotFound {
                     container_id: id.to_string(),
                 });
             };
-            if ctr.state == ContainerState::Running && !force {
+            if !ctr.cleanup.crun_deleted
+                && !ctr.cleanup.removing
+                && ctr.state == ContainerState::Running
+                && !force
+            {
                 return Err(RuntimeError::InvalidState {
                     container_id: id.to_string(),
                     detail: "cannot remove running container without force=true".to_owned(),
                 });
             }
+            ctr.cleanup.removing = true;
             (
-                ctr.plan.overlayfs_mount.clone(),
+                ctr.plan.clone(),
                 ctr.container_owner_ref.clone(),
                 ctr.name.clone(),
+                ctr.cleanup.clone(),
             )
         };
 
-        self.transport.remove_crun_container(id, force)?;
-        self.transport.teardown_overlay(id, &overlay_spec)?;
+        // Step 1: delete the `crun` container (treating `ContainerNotFound` as already deleted
+        // so partial cleanup retries never deadlock on a missing guest container).
+        if !progress.crun_deleted {
+            match self.transport.remove_crun_container(id, force) {
+                Ok(()) | Err(RuntimeError::ContainerNotFound { .. }) => {
+                    progress.crun_deleted = true;
+                    let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+                        operation: "remove_container",
+                        detail: "containerd runtime state lock poisoned".to_owned(),
+                    })?;
+                    if let Some(ctr) = guard.containers.get_mut(id) {
+                        ctr.cleanup.crun_deleted = true;
+                        ctr.state = ContainerState::Stopped { exit_code: 0 };
+                        ctr.pid = None;
+                    }
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = self.state.lock()
+                        && let Some(ctr) = guard.containers.get_mut(id)
+                        && !ctr.cleanup.crun_deleted
+                    {
+                        ctr.cleanup.removing = false;
+                    }
+                    return Err(err);
+                }
+            }
+        }
 
-        // Release per-container layer refs in the shared EROFS store.
-        self.store
-            .release_owner_refs(&container_owner_ref)
-            .map_err(|e| RuntimeError::Backend {
+        // Step 2: tear down per-container `overlayfs` (idempotent on retries).
+        if !progress.overlay_torn_down {
+            self.transport.teardown_overlay(id, &plan.overlayfs_mount)?;
+            progress.overlay_torn_down = true;
+            let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
                 operation: "remove_container",
-                detail: format!("failed to release store refs for '{container_owner_ref}': {e}"),
+                detail: "containerd runtime state lock poisoned".to_owned(),
             })?;
+            if let Some(ctr) = guard.containers.get_mut(id) {
+                ctr.cleanup.overlay_torn_down = true;
+            }
+        }
 
+        // Step 3: unmount & detach any unshared lower-layer EROFS mounts owned by this container.
+        if !progress.layers_unmounted {
+            let _layer_guard = self
+                .layer_ops_lock
+                .lock()
+                .map_err(|_| RuntimeError::Backend {
+                    operation: "remove_container",
+                    detail: "containerd runtime layer ops lock poisoned".to_owned(),
+                })?;
+            self.unmount_and_unclaim_unused_layers(id, &plan)?;
+            progress.layers_unmounted = true;
+            let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+                operation: "remove_container",
+                detail: "containerd runtime state lock poisoned".to_owned(),
+            })?;
+            if let Some(ctr) = guard.containers.get_mut(id) {
+                ctr.cleanup.layers_unmounted = true;
+            }
+        }
+
+        // Step 4: release per-container layer refs in the shared EROFS store.
+        if !progress.store_refs_released {
+            self.store
+                .release_owner_refs(&container_owner_ref)
+                .map_err(|e| RuntimeError::Backend {
+                    operation: "remove_container",
+                    detail: format!(
+                        "failed to release store refs for '{container_owner_ref}': {e}"
+                    ),
+                })?;
+            let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+                operation: "remove_container",
+                detail: "containerd runtime state lock poisoned".to_owned(),
+            })?;
+            if let Some(ctr) = guard.containers.get_mut(id) {
+                ctr.cleanup.store_refs_released = true;
+            }
+        }
+
+        // Step 5: remove container and name binding from runtime registry.
         let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
             operation: "remove_container",
             detail: "containerd runtime state lock poisoned".to_owned(),
@@ -717,6 +1075,12 @@ impl<T: GuestRuntimeTransport> ContainerRuntime for ContainerdErofsRuntime<T> {
                     container_id: id.to_string(),
                 });
             };
+            if ctr.cleanup.removing {
+                return Err(RuntimeError::InvalidState {
+                    container_id: id.to_string(),
+                    detail: "cannot exec in a container while removal is in progress".to_owned(),
+                });
+            }
             if ctr.state != ContainerState::Running {
                 return Err(RuntimeError::InvalidState {
                     container_id: id.to_string(),
@@ -838,6 +1202,15 @@ impl InMemoryGuestTransport {
         Ok(guard.operations.clone())
     }
 
+    /// Return a snapshot of currently attached read-only `virtio-blk` EROFS devices.
+    pub fn attached_virtio_blk(&self) -> Result<Vec<VirtioBlkAttachment>, RuntimeError> {
+        let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+            operation: "attached_virtio_blk",
+            detail: "in-memory transport lock poisoned".to_owned(),
+        })?;
+        Ok(guard.attachments.values().cloned().collect())
+    }
+
     /// Return a snapshot of currently mounted guest EROFS mountpoints.
     pub fn mounted_erofs_mounts(&self) -> Result<Vec<GuestErofsMount>, RuntimeError> {
         let guard = self.state.lock().map_err(|_| RuntimeError::Backend {
@@ -909,6 +1282,45 @@ impl GuestRuntimeTransport for InMemoryGuestTransport {
         guard
             .operations
             .push(format!("mount_erofs_layers:{}", mounts.len()));
+        Ok(())
+    }
+
+    fn unmount_erofs_layers(
+        &self,
+        attachments: &[VirtioBlkAttachment],
+        mounts: &[GuestErofsMount],
+    ) -> Result<(), RuntimeError> {
+        let mut guard = self.state.lock().map_err(|_| RuntimeError::Backend {
+            operation: "unmount_erofs_layers",
+            detail: "in-memory transport lock poisoned".to_owned(),
+        })?;
+        Self::take_injected_failure(&mut guard, "unmount_erofs_layers")?;
+
+        for mount in mounts {
+            if let Some((active_cid, _)) = guard
+                .active_overlays
+                .iter()
+                .find(|(_, overlay)| overlay.lowerdirs.iter().any(|l| l == &mount.mount_point))
+            {
+                return Err(RuntimeError::Backend {
+                    operation: "unmount_erofs_layers",
+                    detail: format!(
+                        "cannot unmount EROFS lowerdir '{}' while overlay for '{}' is still active",
+                        mount.mount_point, active_cid
+                    ),
+                });
+            }
+        }
+
+        for mount in mounts {
+            guard.mounted_erofs.remove(&mount.mount_point);
+        }
+        for att in attachments {
+            guard.attachments.remove(&att.layer_id);
+        }
+        guard
+            .operations
+            .push(format!("unmount_erofs_layers:{}", mounts.len()));
         Ok(())
     }
 
@@ -1170,12 +1582,7 @@ impl GuestRuntimeTransport for InMemoryGuestTransport {
         })?;
         Self::take_injected_failure(&mut guard, "teardown_overlay")?;
 
-        if guard.active_overlays.remove(container_id).is_none() {
-            return Err(RuntimeError::Backend {
-                operation: "teardown_overlay",
-                detail: format!("overlayfs for container '{container_id}' is not active"),
-            });
-        }
+        guard.active_overlays.remove(container_id);
         guard
             .operations
             .push(format!("teardown_overlay:{container_id}"));

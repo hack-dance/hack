@@ -49,13 +49,17 @@ pub use containerd_runtime::{
     ContainerdErofsRuntime, GuestContainerStatus, GuestRuntimeTransport, InMemoryGuestTransport,
 };
 pub use erofs::{
+    DEFAULT_MAX_DECODED_TAR_BYTES, DEFAULT_MAX_EROFS_OUTPUT_BYTES, DEFAULT_MAX_INLINE_XATTR_BYTES,
+    DEFAULT_MAX_READ_DIR_BYTES, DEFAULT_MAX_READ_DIR_ENTRIES, DEFAULT_MAX_READ_FILE_BYTES,
+    DEFAULT_MAX_TAR_EXTENSION_BYTES, DEFAULT_MAX_VERIFY_DIR_DEPTH, DEFAULT_MAX_VERIFY_INODES,
     EROFS_BLKSZBITS_4K, EROFS_BLKSZBITS_16K, EROFS_BLOCK_SIZE, EROFS_BLOCK_SIZE_4K,
     EROFS_BLOCK_SIZE_16K, EROFS_FEATURE_COMPAT_SB_CHKSUM, EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET,
     EROFS_SUPER_SIZE, ErofsBlockSize, ErofsBuildLimits, ErofsBuildOptions, ErofsBuildReport,
-    ErofsDirEntry, ErofsHeaderInfo, ErofsStreamWriter, ErofsSummary, ErofsTreeBuilder,
-    WhiteoutMode, build_erofs_from_tar_reader, erofs_crc32c, format_erofs_uuid, list_erofs_dir,
-    read_erofs_file, sanitize_tar_path, verify_erofs_header, verify_erofs_header_with_block_size,
-    verify_erofs_image,
+    ErofsDirEntry, ErofsHeaderInfo, ErofsReadLimits, ErofsStreamWriter, ErofsSummary,
+    ErofsTreeBuilder, WhiteoutMode, build_erofs_from_tar_reader, erofs_crc32c, format_erofs_uuid,
+    list_erofs_dir, list_erofs_dir_with_limits, read_erofs_file, read_erofs_file_with_limits,
+    sanitize_tar_path, verify_erofs_header, verify_erofs_header_with_block_size,
+    verify_erofs_image, verify_erofs_image_with_limits,
 };
 pub use error::{RuntimeError, StoreError};
 pub use index::{
@@ -81,7 +85,7 @@ pub use runtime::{
 };
 pub use store::{
     ErofsLayerStore, GcReport, IngestLayerRequest, IngestLayerResult, InspectedLayer,
-    LayerCompression, StoreInspection,
+    LayerCompression, StoreInspection, StoreTransaction,
 };
 pub use vmm_plan::{
     MAX_VMM_ROOTFS_LAYERS, VMM_DISK_FORMAT_RAW, VmmDiskAttachment, VmmOverlayLayerEntry,

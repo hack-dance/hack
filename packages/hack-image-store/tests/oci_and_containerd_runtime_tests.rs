@@ -4,11 +4,12 @@ use hack_image_store::{
     BuildSpec, ContainerRuntime, ContainerSpec, ContainerState, ContainerdErofsRuntime,
     ContainerdPlanOptions, DOCKER_IMAGE_CONFIG_MEDIA_TYPE, DOCKER_LAYER_TAR_GZIP_MEDIA_TYPE,
     DOCKER_MANIFEST_V2_MEDIA_TYPE, ErofsBlockSize, ErofsLayerStore, ExecResult, ExecSpec,
-    InMemoryGuestTransport, MAX_LAYER_CONCURRENCY, MountSpec, OCI_IMAGE_CONFIG_MEDIA_TYPE,
-    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_LAYER_TAR_GZIP_MEDIA_TYPE,
-    OCI_LAYER_TAR_MEDIA_TYPE, OCI_LAYER_TAR_ZSTD_MEDIA_TYPE, OCI_RUNTIME_SPEC_VERSION,
-    OciIngestOptions, RuntimeError, RuntimeKind, StoreError, format_sha256_digest,
-    ingest_oci_layout, read_erofs_file, verify_erofs_image,
+    GuestRuntimeTransport, InMemoryGuestTransport, IngestLayerRequest, LayerCompression,
+    MAX_LAYER_CONCURRENCY, MountSpec, OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_LAYER_TAR_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE,
+    OCI_LAYER_TAR_ZSTD_MEDIA_TYPE, OCI_RUNTIME_SPEC_VERSION, OciIngestOptions, RuntimeError,
+    RuntimeKind, StoreError, format_sha256_digest, ingest_oci_layout, layer_index_key,
+    read_erofs_file, verify_erofs_image,
 };
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde_json::json;
@@ -957,6 +958,593 @@ fn containerd_erofs_runtime_rolls_back_overlay_and_store_refs_on_transport_failu
     // Force-remove running container cleans up overlay and refs.
     runtime.remove_container(&cid, true).unwrap();
     assert!(runtime.transport().active_overlays().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn oci_warm_cache_rejects_same_length_corrupted_blob_without_attaching_refs_or_images() {
+    let root = temp_dir("b31-oci-warm-corrupt");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layer0 = make_layer(&[("etc/base.txt", b"base-v1\n")], TestCodec::Gzip);
+    let layer1 = make_layer(&[("app/bin.txt", b"app-v1\n")], TestCodec::Zstd);
+    let layers = vec![layer0, layer1];
+    let diff_ids: Vec<String> = layers.iter().map(|l| l.diff_id.clone()).collect();
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/warm:1",
+        &layers,
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": diff_ids }
+        }),
+    );
+
+    let store = ErofsLayerStore::open(&store_dir).unwrap();
+    ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("owner:initial", ErofsBlockSize::Kib16),
+    )
+    .expect("cold OCI ingest succeeds");
+
+    // Corrupt layer 1's compressed blob on disk WITHOUT changing its byte length.
+    let layer1_blob = layout_dir
+        .join("blobs")
+        .join("sha256")
+        .join(digest_hex(&layers[1].compressed_digest));
+    let mut corrupted = fs::read(&layer1_blob).unwrap();
+    corrupted[0] ^= 0xFF;
+    assert_eq!(corrupted.len(), layers[1].compressed_bytes.len());
+    fs::write(&layer1_blob, &corrupted).unwrap();
+
+    let mut second_opts = OciIngestOptions::with_block_size("owner:corrupt", ErofsBlockSize::Kib16);
+    second_opts.image_ref = Some("ghcr.io/hack/warm-corrupt:1".to_owned());
+    let err = ingest_oci_layout(&store, &layout_dir, second_opts)
+        .expect_err("corrupted warm-cache OCI blob must be rejected");
+    assert!(
+        matches!(
+            err,
+            StoreError::DigestMismatch {
+                kind: "compressed_digest",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // Neither layer may receive `owner:corrupt` or leaked `txn:` refs, and no image alias published.
+    for diff_id in &diff_ids {
+        let (rec, _) = store.get_layer(diff_id).unwrap().unwrap();
+        assert!(rec.refs.contains("owner:initial"));
+        assert!(!rec.refs.contains("owner:corrupt"));
+        assert!(!rec.refs.iter().any(|r| r.starts_with("txn:")));
+    }
+    assert!(
+        store
+            .get_image("ghcr.io/hack/warm-corrupt:1", ErofsBlockSize::Kib16)
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn oci_ingest_transaction_preserves_preexisting_owner_refs_and_recovers_abandoned_txns_on_gc() {
+    let root = temp_dir("b33-txn-rollback-and-gc");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layer0 = make_layer(&[("base.txt", b"shared-base")], TestCodec::Gzip);
+    let layer1 = make_layer(&[("mid.txt", b"new-middle-layer")], TestCodec::Zstd);
+    let layer2 = make_layer(&[("top.txt", b"corrupt-top-layer")], TestCodec::Plain);
+    let layers = vec![layer0, layer1, layer2];
+    let diff_ids: Vec<String> = layers.iter().map(|l| l.diff_id.clone()).collect();
+
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/txn:fail",
+        &layers,
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": diff_ids }
+        }),
+    );
+
+    let store = ErofsLayerStore::open(&store_dir).unwrap();
+
+    // Pre-pin layer 0 under `owner:shared` BEFORE ingesting the failing layout under the SAME owner.
+    let mut pre_req = IngestLayerRequest::new("owner:shared");
+    pre_req.compression = LayerCompression::Gzip;
+    pre_req.expected_diff_id = Some(layers[0].diff_id.clone());
+    pre_req.expected_compressed_digest = Some(layers[0].compressed_digest.clone());
+    pre_req.expected_compressed_bytes = Some(layers[0].compressed_bytes.len() as u64);
+    store
+        .ingest_layer_stream(&layers[0].compressed_bytes[..], &pre_req)
+        .expect("pre-pin shared base layer");
+
+    // Corrupt layer 2 payload byte (past the 512-byte tar header) on disk so OCI ingest fails
+    // with DigestMismatch partway through.
+    let layer2_blob = layout_dir
+        .join("blobs")
+        .join("sha256")
+        .join(digest_hex(&layers[2].compressed_digest));
+    let mut bad_top = fs::read(&layer2_blob).unwrap();
+    bad_top[512] ^= 0xFF;
+    fs::write(&layer2_blob, &bad_top).unwrap();
+
+    let err = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("owner:shared", ErofsBlockSize::Kib16),
+    )
+    .expect_err("failing 3-layer ingest must return error");
+    assert!(
+        matches!(err, StoreError::DigestMismatch { .. }),
+        "unexpected error: {err}"
+    );
+
+    // 1. Pre-existing `owner:shared` ref on layer 0 MUST be preserved!
+    let (rec0, _) = store.get_layer(&layers[0].diff_id).unwrap().unwrap();
+    assert!(
+        rec0.refs.contains("owner:shared"),
+        "pre-existing owner ref must NOT be stripped on failed ingest"
+    );
+    assert!(!rec0.refs.iter().any(|r| r.starts_with("txn:")));
+
+    // 2. If layer 1 was ingested by a concurrent worker before layer 2 failed, it MUST have
+    //    zero `owner:shared` and zero `txn:` refs so GC reclaims it completely.
+    if let Some((rec1, _)) = store.get_layer(&layers[1].diff_id).unwrap() {
+        assert!(
+            rec1.refs.is_empty(),
+            "rolled-back new layer must have no remaining refs, got {:?}",
+            rec1.refs
+        );
+    }
+    assert!(
+        store
+            .get_image("ghcr.io/hack/txn:fail", ErofsBlockSize::Kib16)
+            .unwrap()
+            .is_none(),
+        "no image record may be published on failed transactional ingest"
+    );
+
+    let gc_after_rollback = store.gc_unreferenced().unwrap();
+    assert!(
+        store.get_layer(&layers[1].diff_id).unwrap().is_none(),
+        "GC must reclaim rolled-back layer 1"
+    );
+    assert!(
+        store.get_layer(&layers[0].diff_id).unwrap().is_some(),
+        "pre-owned layer 0 must survive GC"
+    );
+    let _ = gc_after_rollback;
+
+    // 3. Abandoned txn recovery on GC:
+    //    - Create a LIVE transaction holding a new layer (must NOT be reclaimed by GC).
+    //    - Simulate a crashed/abandoned txn (`txn:orphan-crash-1` with an unlocked lock file)
+    //      holding both a pre-owned layer and an orphan-only layer.
+    let live_txn = store.begin_transaction("live").unwrap();
+    let live_layer = make_layer(&[("live.txt", b"live-txn-data")], TestCodec::Plain);
+    let mut live_req = IngestLayerRequest::new(live_txn.owner_ref());
+    live_req.compression = LayerCompression::Plain;
+    store
+        .ingest_layer_stream(&live_layer.compressed_bytes[..], &live_req)
+        .expect("ingest under live txn");
+
+    let orphan_layer = make_layer(&[("orphan.txt", b"crashed-txn-data")], TestCodec::Plain);
+    let orphan_txn_ref = "txn:orphan-crash-1";
+    let orphan_lock = store_dir.join("txns").join("orphan-crash-1.lock");
+    fs::create_dir_all(orphan_lock.parent().unwrap()).unwrap();
+    fs::write(&orphan_lock, b"abandoned").unwrap();
+
+    let mut orphan_req = IngestLayerRequest::new(orphan_txn_ref);
+    orphan_req.compression = LayerCompression::Plain;
+    store
+        .ingest_layer_stream(&orphan_layer.compressed_bytes[..], &orphan_req)
+        .expect("ingest under simulated crashed txn");
+    store
+        .add_ref(&layers[0].diff_id, orphan_txn_ref)
+        .expect("attach simulated crashed txn ref to pre-owned layer");
+
+    // Run GC from another handle while `live_txn` is still active.
+    let gc_store = ErofsLayerStore::open(&store_dir).unwrap();
+    let gc_report = gc_store.gc_unreferenced().unwrap();
+
+    // Abandoned `orphan_layer` is reclaimed and its lock file removed.
+    assert!(
+        gc_report.removed_layer_keys.contains(&layer_index_key(
+            &orphan_layer.diff_id,
+            ErofsBlockSize::Kib16
+        )),
+        "GC must reclaim layer held only by an abandoned transaction"
+    );
+    assert!(
+        !orphan_lock.exists(),
+        "GC must remove abandoned txn lock file"
+    );
+    // Pre-owned layer 0 keeps `owner:shared` and loses `txn:orphan-crash-1`.
+    let (rec0_after, _) = gc_store.get_layer(&layers[0].diff_id).unwrap().unwrap();
+    assert!(rec0_after.refs.contains("owner:shared"));
+    assert!(!rec0_after.refs.contains(orphan_txn_ref));
+
+    // Live transaction's layer and ref MUST survive GC untouched!
+    let (live_rec, _) = gc_store
+        .get_layer(&live_layer.diff_id)
+        .unwrap()
+        .expect("live txn layer must NOT be reclaimed by GC");
+    assert!(live_rec.refs.contains(live_txn.owner_ref()));
+
+    // Dropping `live_txn` rolls back its ref cleanly so a follow-up GC reclaims it.
+    drop(live_txn);
+    let gc_after_live_drop = gc_store.gc_unreferenced().unwrap();
+    assert!(
+        gc_after_live_drop
+            .removed_layer_keys
+            .contains(&layer_index_key(&live_layer.diff_id, ErofsBlockSize::Kib16))
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn containerd_runtime_removal_is_resumable_idempotent_unmounts_shared_layers_and_serializes_ops() {
+    let root = temp_dir("b36-removal-and-shared-layers");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layers = vec![
+        make_layer(&[("base.txt", b"base\n")], TestCodec::Gzip),
+        make_layer(&[("app.txt", b"app\n")], TestCodec::Zstd),
+    ];
+    let diff_ids: Vec<String> = layers.iter().map(|l| l.diff_id.clone()).collect();
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/b36:1",
+        &layers,
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": diff_ids }
+        }),
+    );
+
+    let store = Arc::new(ErofsLayerStore::open(&store_dir).unwrap());
+    let ingested = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("ingest:b36", ErofsBlockSize::Kib16),
+    )
+    .unwrap();
+
+    let runtime = Arc::new(ContainerdErofsRuntime::new(
+        Arc::clone(&store),
+        InMemoryGuestTransport::new(),
+        ContainerdPlanOptions::guest_16k(),
+    ));
+    let prepared = runtime.prepare_image(&ingested.image_layer_spec).unwrap();
+
+    let make_spec = |name: &str| ContainerSpec {
+        name: name.to_owned(),
+        image_digest: prepared.image_digest.clone(),
+        command: vec!["/bin/sh".to_owned()],
+        args: vec!["-c".to_owned(), "sleep 1".to_owned()],
+        env: BTreeMap::new(),
+        working_dir: Some("/".to_owned()),
+        mounts: Vec::new(),
+        labels: BTreeMap::new(),
+        memory_limit_bytes: None,
+        cpu_quota_micros: None,
+    };
+
+    // 1. Partial failure during `teardown_overlay` leaves removal resumable and blocks `start_container`.
+    let cid1 = runtime
+        .create_container(&make_spec("resumable-overlay"))
+        .unwrap();
+    assert_eq!(runtime.transport().attached_virtio_blk().unwrap().len(), 2);
+    assert_eq!(runtime.transport().mounted_erofs_mounts().unwrap().len(), 2);
+
+    runtime
+        .transport()
+        .fail_next_operation("teardown_overlay", "transient EBUSY")
+        .unwrap();
+    let err = runtime
+        .remove_container(&cid1, false)
+        .expect_err("injected teardown_overlay error must surface");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend {
+            operation: "teardown_overlay",
+            ..
+        }
+    ));
+
+    // Container must still be tracked for retry, and `start_container` must fail closed.
+    let start_err = runtime
+        .start_container(&cid1)
+        .expect_err("partially removed container must not be startable");
+    assert!(matches!(start_err, RuntimeError::InvalidState { .. }));
+
+    // Retrying `remove_container` succeeds (already-deleted crun skipped, overlay torn down,
+    // lower layers unmounted, virtio-blk detached, and store refs released).
+    runtime
+        .remove_container(&cid1, false)
+        .expect("retry remove_container after teardown_overlay failure must succeed");
+    assert!(runtime.transport().active_overlays().unwrap().is_empty());
+    assert!(
+        runtime
+            .transport()
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .attached_virtio_blk()
+            .unwrap()
+            .is_empty()
+    );
+    for diff_id in &diff_ids {
+        let (rec, _) = store.get_layer(diff_id).unwrap().unwrap();
+        assert!(!rec.refs.contains(&format!("runtime:container:{cid1}")));
+    }
+
+    // 2. Partial failure during `unmount_erofs_layers` is also cleanly resumable.
+    let cid2 = runtime
+        .create_container(&make_spec("resumable-unmount"))
+        .unwrap();
+    runtime
+        .transport()
+        .fail_next_operation("unmount_erofs_layers", "transient unmount error")
+        .unwrap();
+    let err = runtime
+        .remove_container(&cid2, false)
+        .expect_err("injected unmount_erofs_layers error must surface");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend {
+            operation: "unmount_erofs_layers",
+            ..
+        }
+    ));
+    runtime
+        .remove_container(&cid2, false)
+        .expect("retry remove_container after unmount failure must succeed");
+    assert!(
+        runtime
+            .transport()
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .attached_virtio_blk()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. External `ContainerNotFound` from `remove_crun_container` still completes full cleanup.
+    let cid3 = runtime
+        .create_container(&make_spec("external-delete"))
+        .unwrap();
+    runtime
+        .transport()
+        .remove_crun_container(&cid3, false)
+        .expect("simulate out-of-band crun delete");
+    runtime
+        .remove_container(&cid3, false)
+        .expect("remove_container must treat already-deleted crun as idempotent");
+    assert!(runtime.transport().active_overlays().unwrap().is_empty());
+    assert!(
+        runtime
+            .transport()
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .attached_virtio_blk()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Shared lower layers across two containers: removing container A keeps lower layers
+    //    mounted for container B; removing container B unmounts and detaches everything.
+    let shared_a = runtime.create_container(&make_spec("shared-a")).unwrap();
+    let shared_b = runtime.create_container(&make_spec("shared-b")).unwrap();
+    assert_eq!(runtime.transport().mounted_erofs_mounts().unwrap().len(), 2);
+    assert_eq!(runtime.transport().attached_virtio_blk().unwrap().len(), 2);
+
+    runtime.remove_container(&shared_a, false).unwrap();
+    assert_eq!(
+        runtime.transport().mounted_erofs_mounts().unwrap().len(),
+        2,
+        "shared lower layers must stay mounted while shared-b is still alive"
+    );
+    assert_eq!(
+        runtime.transport().attached_virtio_blk().unwrap().len(),
+        2,
+        "shared virtio-blk devices must stay attached while shared-b is still alive"
+    );
+
+    runtime.remove_container(&shared_b, false).unwrap();
+    assert!(
+        runtime
+            .transport()
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .attached_virtio_blk()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 5. Concurrent start/stop/remove serialization on the same container never corrupts state.
+    let race_cid = runtime
+        .create_container(&make_spec("concurrent-ops"))
+        .unwrap();
+    let r_start = Arc::clone(&runtime);
+    let c_start = race_cid.clone();
+    let r_stop = Arc::clone(&runtime);
+    let c_stop = race_cid.clone();
+    let r_rm = Arc::clone(&runtime);
+    let c_rm = race_cid.clone();
+
+    let t1 = std::thread::spawn(move || r_start.start_container(&c_start));
+    let t2 = std::thread::spawn(move || r_stop.stop_container(&c_stop, 5));
+    let t3 = std::thread::spawn(move || r_rm.remove_container(&c_rm, true));
+
+    let _ = t1.join().expect("start thread panicked");
+    let _ = t2.join().expect("stop thread panicked");
+    t3.join()
+        .expect("remove thread panicked")
+        .expect("force remove must succeed cleanly");
+    assert!(runtime.transport().active_overlays().unwrap().is_empty());
+    assert!(
+        runtime
+            .transport()
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .attached_virtio_blk()
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prepare_image_verifies_canonical_store_blob_and_rejects_tampered_hash_or_spoofed_path() {
+    let root = temp_dir("b37-canonical-store-verification");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layers = vec![make_layer(
+        &[("etc/hello.txt", b"canonical\n")],
+        TestCodec::Gzip,
+    )];
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/b37:1",
+        &layers,
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [layers[0].diff_id] }
+        }),
+    );
+
+    let store = Arc::new(ErofsLayerStore::open(&store_dir).unwrap());
+    let ingested = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("ingest:b37", ErofsBlockSize::Kib16),
+    )
+    .unwrap();
+
+    let runtime = ContainerdErofsRuntime::new(
+        Arc::clone(&store),
+        InMemoryGuestTransport::new(),
+        ContainerdPlanOptions::guest_16k(),
+    );
+
+    // 1. Tampered `erofs_sha256` must be rejected and pin ZERO runtime refs.
+    let mut bad_hash_spec = ingested.image_layer_spec.clone();
+    bad_hash_spec.layers[0].erofs_sha256 = format!("sha256:{}", "0".repeat(64));
+    let err = runtime
+        .prepare_image(&bad_hash_spec)
+        .expect_err("tampered erofs_sha256 must be rejected");
+    assert!(
+        matches!(
+            err,
+            RuntimeError::InvalidLayer {
+                source: StoreError::DigestMismatch {
+                    kind: "erofs_sha256",
+                    ..
+                },
+                ..
+            }
+        ),
+        "unexpected error for tampered hash: {err}"
+    );
+    let (rec_after_hash, _) = store.get_layer(&layers[0].diff_id).unwrap().unwrap();
+    assert!(
+        !rec_after_hash
+            .refs
+            .iter()
+            .any(|r| r.starts_with("runtime:"))
+    );
+
+    // 2. Spoofed external `erofs_path` (even with byte-for-byte identical valid EROFS content!)
+    //    must be rejected and pin ZERO runtime refs.
+    let external_copy = root.join("spoofed-outside-store.erofs");
+    fs::copy(
+        &ingested.image_layer_spec.layers[0].erofs_path,
+        &external_copy,
+    )
+    .unwrap();
+    let mut spoofed_path_spec = ingested.image_layer_spec.clone();
+    spoofed_path_spec.layers[0].erofs_path = external_copy.clone();
+    let err = runtime
+        .prepare_image(&spoofed_path_spec)
+        .expect_err("external spoofed erofs_path must be rejected");
+    assert!(
+        matches!(err, RuntimeError::InvalidSpec { ref detail } if detail.contains("canonical")),
+        "unexpected error for spoofed path: {err}"
+    );
+    let (rec_after_spoof, _) = store.get_layer(&layers[0].diff_id).unwrap().unwrap();
+    assert!(
+        !rec_after_spoof
+            .refs
+            .iter()
+            .any(|r| r.starts_with("runtime:"))
+    );
+
+    // 3. Valid canonical ImageLayerSpec pins verified canonical store blob and mounts ONLY it.
+    let canonical_blob_path =
+        fs::canonicalize(&ingested.image_layer_spec.layers[0].erofs_path).unwrap();
+    let prepared = runtime
+        .prepare_image(&ingested.image_layer_spec)
+        .expect("canonical image spec must succeed");
+    assert_eq!(prepared.erofs_layers, vec![canonical_blob_path.clone()]);
+
+    let cid = runtime
+        .create_container(&ContainerSpec {
+            name: "canonical-ctr".to_owned(),
+            image_digest: prepared.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect("create container with canonical blob");
+    let plan = runtime.container_plan(&cid).unwrap();
+    assert_eq!(plan.virtio_blk_attachments.len(), 1);
+    assert_eq!(plan.virtio_blk_attachments[0].path, canonical_blob_path);
+    assert_ne!(plan.virtio_blk_attachments[0].path, external_copy);
 
     let _ = fs::remove_dir_all(&root);
 }

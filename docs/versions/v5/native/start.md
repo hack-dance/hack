@@ -413,6 +413,14 @@ owner already made, or recovers an owner that died before or after its stop, and
 it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.
 
+
+A plain `hack down` takes over such a stop too, in the lost frontend's order:
+`down.before`, the stop with data retained, then `down.after`. If `down.after`
+fails there, `hack down` exits 1 with `E_LIFECYCLE_FAILED` and "The project is
+stopped and its data is kept, but its down.after hook failed". The project is
+stopped and nothing is pending, so no `hack down --recover` is needed: fix the
+hook before the next stop, and run `hack up` to start the project again.
+
 If a native-authored project's recovery was interrupted and its pool stopped,
 `hack ps` reports the stopped pool and pending recovery. In JSON,
 `status` is `runtime_not_running`, `recovery_pending` is true, and `items`

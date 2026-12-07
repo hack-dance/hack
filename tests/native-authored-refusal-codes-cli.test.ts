@@ -61,9 +61,9 @@ beforeAll(async () => {
   );
   project = join(root, "project");
   await mkdir(join(project, ".hack"), { recursive: true });
-  // A machine whose native home exists, as after `hack native setup`; the
-  // supported `down --json` rows read it and find nothing retained.
-  await mkdir(join(root, "native-home"), { recursive: true });
+  // HACK-3034: no native home folder, as on a machine that selected the native
+  // engine but never ran `hack native setup`. The supported `down` rows find
+  // nothing retained without creating it.
   await writeFile(
     join(project, ".hack", "hack.project.json"),
     JSON.stringify({ name: "refusal-codes" })
@@ -306,9 +306,29 @@ test.each(
     expect(await readdir(join(project, ".hack"))).toEqual([
       "hack.project.json",
     ]);
+    expect(await readdir(root)).not.toContain("native-home");
   },
   45_000
 );
+
+// HACK-3034: the plain `hack down` and `hack down --recover` of a never-started
+// project on a machine without a native home print the nothing-retained line
+// and exit 0, as with an existing empty home (HACK-2997), instead of the
+// unconfirmed-stop refusal. Neither creates the home or writes to the project.
+test.each([
+  "down",
+  "down --recover",
+])("authored %s with no native home reports nothing retained on darwin", async (form) => {
+  const { stdout, stderr, exitCode } = await runCli(form.split(" "), "darwin");
+  const output = Bun.stripANSI(stdout + stderr);
+  expect(output).not.toContain("E_LIFECYCLE_FAILED");
+  expect(output).toContain(
+    "Nothing to recover: no native project state is retained for this selection; nothing was changed."
+  );
+  expect(exitCode).toBe(0);
+  expect(await readdir(join(project, ".hack"))).toEqual(["hack.project.json"]);
+  expect(await readdir(root)).not.toContain("native-home");
+}, 45_000);
 
 // HACK-3003: a refused form names the flag that is not supported.
 test.each([

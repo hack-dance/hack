@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   composeUpUsageRefusal,
   composeUpWaitRefusal,
+  DOWN_RECOVER_REMOVE_DATA_REFUSAL,
   givenOptionNames,
   nativeComposeOptionRefusal,
   UP_WAIT_ON_COMPOSE_REFUSAL,
@@ -43,6 +44,56 @@ test("names every refused flag once", () => {
   });
   expect(line).toBe(
     "hack down: --timeout, --yes and --prune-caches are not supported for a native-format project on the Compose backend yet."
+  );
+});
+
+test("down --remove-data takes --remove-data and --yes and still refuses the rest (HACK-3019)", () => {
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      removeData: true,
+      unsupportedOptions: true,
+      refusedOptions: ["--remove-data", "--yes"],
+    })
+  ).toBeNull();
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      removeData: true,
+      unsupportedOptions: true,
+      refusedOptions: ["--remove-data", "--timeout", "--yes"],
+    })
+  ).toBe(
+    "hack down: --timeout is not supported for a native-format project on the Compose backend yet."
+  );
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      removeData: true,
+      recover: true,
+      refusedOptions: ["--remove-data"],
+    })
+  ).toBe(DOWN_RECOVER_REMOVE_DATA_REFUSAL);
+  expect(DOWN_RECOVER_REMOVE_DATA_REFUSAL).not.toMatch(INTERNAL_WORDS);
+  // --yes alone confirms nothing, and other commands never take the flags.
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      unsupportedOptions: true,
+      refusedOptions: ["--yes"],
+    })
+  ).toBe(
+    "hack down: --yes is not supported for a native-format project on the Compose backend yet."
+  );
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "up",
+      removeData: true,
+      unsupportedOptions: true,
+      refusedOptions: ["--remove-data"],
+    })
+  ).toBe(
+    "hack up: --remove-data is not supported for a native-format project on the Compose backend yet."
   );
 });
 

@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
+import { missingGlobalProxyError } from "./compose-engine-preflight.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { isRecord } from "./guards.ts";
 import {
@@ -7,6 +8,7 @@ import {
   observeNativeComposeIngress,
 } from "./native-compose-ingress.ts";
 import { readNativeComposeNetworkTopology } from "./native-compose-network-topology.ts";
+import { createNativeComposeProbe } from "./native-compose-ownership.ts";
 import {
   assertNativeComposeProxyAccess,
   assertNativeComposeProxyRoutes,
@@ -568,8 +570,47 @@ const defaultIO = {
   inventory: assertNativeComposeRouteInventory,
   proxy: assertNativeComposeProxyRoutes,
   claims: openNativeComposeRouteClaims,
+  missingProxy: async (opts: { readonly signal?: AbortSignal }) => {
+    const probe = createNativeComposeProbe({ signal: opts.signal });
+    return await missingGlobalProxyError({
+      run: async (argv) => {
+        try {
+          return {
+            exitCode: 0,
+            stdout: await probe(argv.slice(1)),
+            stderr: "",
+          };
+        } catch {
+          return { exitCode: 1, stdout: "", stderr: "" };
+        }
+      },
+    });
+  },
 };
-type IO = typeof defaultIO;
+type IO = Omit<typeof defaultIO, "missingProxy"> &
+  Partial<Pick<typeof defaultIO, "missingProxy">>;
+
+/**
+ * The first ingress read of a routed admission. When it fails, a missing or
+ * stopped global proxy or network is reported as that machine condition
+ * (`E_GLOBAL_INFRA_DOWN`, naming `hack global install` or `hack global up`)
+ * rather than as a routing refusal (HACK-3016). The extra reads run only after
+ * the failure, start or repair nothing, and keep the original error whenever
+ * the proxy is present or the engine could not be read.
+ */
+async function admissionIngress(
+  io: IO,
+  opts: Parameters<IO["ingress"]>[0]
+): Promise<unknown> {
+  try {
+    return await io.ingress(opts);
+  } catch (error: unknown) {
+    const missing = await io
+      .missingProxy?.({ signal: opts?.signal })
+      .catch(() => null);
+    throw missing ?? error;
+  }
+}
 
 function claimScope(owner: Owner, ingress: NativeComposeIngressBinding) {
   return {
@@ -715,7 +756,7 @@ export async function prepareNativeComposeRouteOwner(input: {
     return null;
   }
   const ingress = binding(
-    await io.ingress({
+    await admissionIngress(io, {
       ...(saved[0] ? { expected: saved[0].binding } : {}),
       signal: opts.signal,
     })

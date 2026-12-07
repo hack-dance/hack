@@ -26,7 +26,22 @@ export type NativeComposeOptionRefusalInput = {
   readonly overlay?: string | null;
   readonly profiles?: readonly string[];
   readonly recover?: boolean;
+  /**
+   * `hack down --remove-data` (HACK-3019). `down` takes it, with `--yes` to
+   * confirm, so neither is refused there; `--yes` without it still is.
+   */
+  readonly removeData?: boolean;
 };
+
+/** The flags `hack down --remove-data` takes on the Compose backend. */
+const DOWN_REMOVE_DATA_FLAGS: ReadonlySet<string> = new Set([
+  "--remove-data",
+  "--yes",
+]);
+
+/** `hack down --recover --remove-data`: a recovery stop keeps data. */
+export const DOWN_RECOVER_REMOVE_DATA_REFUSAL =
+  "hack down: --recover keeps the project's data; it cannot be combined with --remove-data.";
 
 const NOT_YET =
   "not supported for a native-format project on the Compose backend yet";
@@ -74,8 +89,22 @@ function savedSelectionLine(
  * `--profile`; the other operations act on the started project.
  */
 export function nativeComposeOptionRefusal(
-  input: NativeComposeOptionRefusalInput
+  given: NativeComposeOptionRefusalInput
 ): string | null {
+  let input = given;
+  if (input.operation === "down" && input.removeData) {
+    if (input.recover) {
+      return DOWN_RECOVER_REMOVE_DATA_REFUSAL;
+    }
+    const refusedOptions = (input.refusedOptions ?? []).filter(
+      (name) => !DOWN_REMOVE_DATA_FLAGS.has(name)
+    );
+    input = {
+      ...input,
+      refusedOptions,
+      unsupportedOptions: refusedOptions.length > 0,
+    };
+  }
   if (input.unsupportedOptions || input.refusedOptions?.length) {
     return refusedOptionsLine(input);
   }

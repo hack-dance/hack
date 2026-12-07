@@ -968,3 +968,65 @@ fn persistent_container_and_tcp_forward_session_methods() {
     assert_eq!(session.tcp_forward_stop(5000), Err(Error::Invalid));
     server.join().unwrap();
 }
+
+#[test]
+fn negotiate_rejects_v1_welcome_with_v2_capabilities_and_invalid_max_frame() {
+    // 1. v1 Welcome carrying a v2 capability bit must be rejected even though the client offered it.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 1, CAP_MEMORY);
+        });
+        assert_eq!(
+            Session::negotiate(&host, Duration::from_secs(2)).err(),
+            Some(Error::Invalid)
+        );
+        server.join().unwrap();
+    }
+
+    // Helper to synthesize a raw Welcome frame with an arbitrary max_frame u32 value.
+    let send_raw_welcome = |mut guest: UnixStream, max_frame: u32| {
+        let _ = read_frame::<Request>(&mut guest).unwrap();
+        let mut body = Vec::new();
+        // Header: channel 0 (u32), flags END=1 (u8), opcode Welcome=1 (u16).
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.push(1u8);
+        body.extend_from_slice(&1u16.to_be_bytes());
+        // Welcome fields: version=2, capabilities=CAP_MEMORY, max_frame, max_jobs=16, retention=65536, boot, incarnation.
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&CAP_MEMORY.to_be_bytes());
+        body.extend_from_slice(&max_frame.to_be_bytes());
+        body.extend_from_slice(&16u16.to_be_bytes());
+        body.extend_from_slice(&65536u32.to_be_bytes());
+        body.extend_from_slice(&(UUID.len() as u16).to_be_bytes());
+        body.extend_from_slice(UUID.as_bytes());
+        body.extend_from_slice(&(UUID.len() as u16).to_be_bytes());
+        body.extend_from_slice(UUID.as_bytes());
+        guest.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        guest.write_all(&body).unwrap();
+    };
+
+    // 2. max_frame below MIN_USABLE_FRAME is rejected.
+    {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || send_raw_welcome(guest, 64));
+        assert_eq!(
+            Session::negotiate(&host, Duration::from_secs(2)).err(),
+            Some(Error::Invalid)
+        );
+        server.join().unwrap();
+    }
+
+    // 3. max_frame above MAX_FRAME is rejected.
+    {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            send_raw_welcome(guest, (hack_vm_protocol::MAX_FRAME as u32) + 1)
+        });
+        assert_eq!(
+            Session::negotiate(&host, Duration::from_secs(2)).err(),
+            Some(Error::Invalid)
+        );
+        server.join().unwrap();
+    }
+}

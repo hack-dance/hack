@@ -132,10 +132,16 @@ struct ManagedBridge {
     owns_socket_file: bool,
 }
 
+#[derive(Default)]
+struct SocketRegistry {
+    closed: bool,
+    bridges: HashMap<PathBuf, ManagedBridge>,
+}
+
 /// Thread-safe registry of active guest socket bridges.
 pub struct SocketManager {
     ops: Arc<dyn SocketOps>,
-    bridges: Mutex<HashMap<PathBuf, ManagedBridge>>,
+    registry: Mutex<SocketRegistry>,
 }
 
 impl SocketManager {
@@ -143,8 +149,17 @@ impl SocketManager {
     pub fn new(ops: Arc<dyn SocketOps>) -> Self {
         Self {
             ops,
-            bridges: Mutex::default(),
+            registry: Mutex::default(),
         }
+    }
+
+    /// Close socket bridge admission immediately so no new bridges can be registered.
+    pub fn close_admission(&self) {
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reg.closed = true;
     }
 
     /// Handle `Request::ExposeUnixSocket`.
@@ -157,13 +172,16 @@ impl SocketManager {
             return Response::Invalid {};
         }
         let path = PathBuf::from(guest_path);
-        let mut bridges = self.bridges.lock().unwrap();
-        if bridges.contains_key(&path) {
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reg.closed || reg.bridges.contains_key(&path) {
             return Response::Conflict {};
         }
         match self.ops.expose_unix_socket(&path, vsock_port, mode) {
             Ok(bridge) => {
-                bridges.insert(
+                reg.bridges.insert(
                     path,
                     ManagedBridge {
                         bridge,
@@ -191,13 +209,16 @@ impl SocketManager {
             return Response::Invalid {};
         }
         let path = PathBuf::from(guest_path);
-        let mut bridges = self.bridges.lock().unwrap();
-        if bridges.contains_key(&path) {
+        let mut reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reg.closed || reg.bridges.contains_key(&path) {
             return Response::Conflict {};
         }
         match self.ops.mount_unix_socket(&path, vsock_port, mode) {
             Ok(bridge) => {
-                bridges.insert(
+                reg.bridges.insert(
                     path,
                     ManagedBridge {
                         bridge,
@@ -221,7 +242,12 @@ impl SocketManager {
             return Response::Invalid {};
         }
         let path = PathBuf::from(guest_path);
-        let removed = self.bridges.lock().unwrap().remove(&path);
+        let removed = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .bridges
+            .remove(&path);
         if let Some(mut managed) = removed {
             managed.bridge.stop();
             if managed.owns_socket_file {
@@ -242,8 +268,14 @@ impl SocketManager {
 
     /// Stop all active socket bridges and clean up agent-owned mounted socket files on shutdown.
     pub fn stop_all(&self) {
-        let mut drained: Vec<(PathBuf, ManagedBridge)> =
-            self.bridges.lock().unwrap().drain().collect();
+        let mut drained: Vec<(PathBuf, ManagedBridge)> = {
+            let mut reg = self
+                .registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reg.closed = true;
+            reg.bridges.drain().collect()
+        };
         for (path, mut managed) in drained.drain(..) {
             managed.bridge.stop();
             if managed.owns_socket_file {

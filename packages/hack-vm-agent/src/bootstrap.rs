@@ -20,8 +20,16 @@ use std::{
 const MAX_CONTROL_FILE_BYTES: u64 = 64 * 1024;
 /// Upper bound for the owner token file (protocol max token is 128 bytes).
 const MAX_OWNER_FILE_BYTES: u64 = 512;
-/// Default guest owner token path written during pool storage initialization.
+/// Default guest owner token path written during pool storage initialization (persistent storage mode).
+///
+/// Checked first by [`OsBootstrap::read_owner_token`]; falls back to [`INITRAMFS_OWNER_TOKEN_PATH`]
+/// only when this file is absent (`io::ErrorKind::NotFound`).
 pub const DEFAULT_OWNER_TOKEN_PATH: &str = "/storage/.hack-local-owner";
+/// Fallback guest owner token path embedded in initramfs-only guest images.
+///
+/// Consulted by [`OsBootstrap::read_owner_token`] only when [`DEFAULT_OWNER_TOKEN_PATH`] does not
+/// exist (`io::ErrorKind::NotFound`).
+pub const INITRAMFS_OWNER_TOKEN_PATH: &str = "/etc/hack-owner";
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -574,8 +582,29 @@ impl BootstrapOps for OsBootstrap {
     }
 
     fn read_owner_token(&self) -> io::Result<String> {
-        let raw = read_bounded(Path::new(DEFAULT_OWNER_TOKEN_PATH), MAX_OWNER_FILE_BYTES)?;
-        Ok(raw.trim().to_owned())
+        read_owner_token_with_precedence(
+            Path::new(DEFAULT_OWNER_TOKEN_PATH),
+            Path::new(INITRAMFS_OWNER_TOKEN_PATH),
+        )
+    }
+}
+
+/// Read the guest owner token following the shared owner-token precedence contract:
+///
+/// 1. Check `primary` (production: [`DEFAULT_OWNER_TOKEN_PATH`], `/storage/.hack-local-owner`)
+///    first for persistent-storage guests.
+/// 2. Fall back to `fallback` (production: [`INITRAMFS_OWNER_TOKEN_PATH`], `/etc/hack-owner`)
+///    **only** when `primary` is absent (`io::ErrorKind::NotFound`).
+/// 3. Any non-`NotFound` error reading `primary` (for example, directory/permission/UTF-8 error)
+///    is propagated directly instead of silently falling back.
+pub fn read_owner_token_with_precedence(primary: &Path, fallback: &Path) -> io::Result<String> {
+    match read_bounded(primary, MAX_OWNER_FILE_BYTES) {
+        Ok(raw) => Ok(raw.trim().to_owned()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let raw = read_bounded(fallback, MAX_OWNER_FILE_BYTES)?;
+            Ok(raw.trim().to_owned())
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -758,5 +787,49 @@ space\\040tag /mnt/my\\040share virtiofs rw 0 0
             Path::new("/mnt/erofs"),
             "erofs"
         ));
+    }
+
+    #[test]
+    fn owner_token_reads_persistent_path_first_and_falls_back_to_initramfs_only_when_absent() {
+        let dir = std::env::temp_dir().join(format!(
+            "hack-vm-agent-owner-precedence-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let primary = dir.join("storage/.hack-local-owner");
+        let fallback = dir.join("etc/hack-owner");
+
+        // 1. Neither exists -> NotFound.
+        let err = read_owner_token_with_precedence(&primary, &fallback).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 2. Initramfs-only mode: primary absent, fallback present -> reads fallback.
+        fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        fs::write(&fallback, "initramfs-token-123\n").unwrap();
+        assert_eq!(
+            read_owner_token_with_precedence(&primary, &fallback).unwrap(),
+            "initramfs-token-123"
+        );
+
+        // 3. Both present: persistent storage path takes strict precedence over initramfs path.
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        fs::write(&primary, "storage-token-456\n").unwrap();
+        assert_eq!(
+            read_owner_token_with_precedence(&primary, &fallback).unwrap(),
+            "storage-token-456"
+        );
+
+        // 4. Non-NotFound error on primary (e.g. primary is a directory) must NOT silently fall back.
+        fs::remove_file(&primary).unwrap();
+        fs::create_dir(&primary).unwrap();
+        let err = read_owner_token_with_precedence(&primary, &fallback).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+
+        // 5. Verify production constants match the shared guest contract.
+        assert_eq!(DEFAULT_OWNER_TOKEN_PATH, "/storage/.hack-local-owner");
+        assert_eq!(INITRAMFS_OWNER_TOKEN_PATH, "/etc/hack-owner");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

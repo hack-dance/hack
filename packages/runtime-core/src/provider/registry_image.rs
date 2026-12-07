@@ -49,7 +49,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -1239,10 +1239,6 @@ impl<'a> Fetch<'a> {
                     .filter(|r| realm_allowed(&self.registry, r))
                     .ok_or_else(|| error("The registry token endpoint is not supported."))?;
                 if credentialed && !credential_realm_allowed(&self.registry, &realm) {
-                    self.auth
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .stage = Stage::Credentialed;
                     return Err(CandidateError::new(
                         "registry_realm_refused",
                         "The registry token endpoint is not on the registry's own host or a parent domain, so Docker credentials are not sent to it.",
@@ -1258,10 +1254,6 @@ impl<'a> Fetch<'a> {
                 Stage::AnonymousToken
             };
             let credential = if credentialed {
-                self.auth
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .stage = Stage::Credentialed;
                 Some(
                     registry_credentials::lookup(self.policy, &self.registry.domain)?.ok_or_else(
                         || {
@@ -1302,10 +1294,6 @@ impl<'a> Fetch<'a> {
                 {
                     // An endpoint that refuses anonymous tokens needs credentials.
                     current_stage = Stage::AnonymousToken;
-                    self.auth
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .stage = Stage::AnonymousToken;
                     continue;
                 }
                 other => other?,
@@ -2841,19 +2829,11 @@ pub(super) fn acquire_with_disk_admission<T>(
             )?;
             Ok((archive_sha256, total, validated))
         },
-        |temporary, (_sha, total, _validated)| {
+        |temporary, written_id, (sha, total, _validated)| {
             if Instant::now() >= deadline {
                 return Err(error("Registry acquisition deadline exceeded."));
             }
-            let actual_len = fs::symlink_metadata(temporary)
-                .map_err(|_| error("The assembled image archive changed before publication."))?
-                .len();
-            if actual_len != *total {
-                return Err(error(
-                    "The assembled image archive changed before publication.",
-                ));
-            }
-            Ok(())
+            image_load::verify_owned_file_digest(temporary, sha, *total, Some(written_id), policy)
         },
     )?;
     Ok(AcquiredImage {
@@ -2878,10 +2858,44 @@ fn output_directory(output: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+#[cfg(test)]
+type PathFault = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_ASSEMBLY_FAULT: std::cell::RefCell<Option<PathFault>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_after_assembly_fault<T>(
+    fault: impl FnMut(&Path) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<PathFault>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AFTER_ASSEMBLY_FAULT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = AFTER_ASSEMBLY_FAULT.with(|slot| slot.borrow_mut().replace(Box::new(fault)));
+    let _reset = Reset(previous);
+    run()
+}
+
+#[cfg(test)]
+fn run_after_assembly_fault(path: &Path) {
+    AFTER_ASSEMBLY_FAULT.with(|slot| {
+        if let Some(fault) = slot.borrow_mut().as_mut() {
+            fault(path);
+        }
+    });
+}
+
 fn publish<T>(
     output: &Path,
     write: impl FnOnce(&mut File) -> Result<T, CandidateError>,
-    verify: impl FnOnce(&Path, &T) -> Result<(), CandidateError>,
+    verify: impl FnOnce(&Path, (u64, u64), &T) -> Result<File, CandidateError>,
 ) -> Result<T, CandidateError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = output_directory(output);
@@ -2901,13 +2915,50 @@ fn publish<T>(
         let value = write(&mut file)?;
         file.sync_all()
             .map_err(|_| error("Image archive write failed before publication."))?;
-        verify(&temporary, &value)?;
+        let written_meta = file
+            .metadata()
+            .map_err(|_| error("Cannot inspect the assembled image archive."))?;
+        let written_id = (written_meta.dev(), written_meta.ino());
+        let written_len = written_meta.len();
+        drop(file);
+        #[cfg(test)]
+        run_after_assembly_fault(&temporary);
+        let verified_file = verify(&temporary, written_id, &value)?;
         fs::hard_link(&temporary, output).map_err(|_| {
             error("Cannot publish the image archive without replacing an existing output.")
         })?;
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let published_meta = fs::symlink_metadata(output)
+            .map_err(|_| error("The assembled image archive changed during publication."))?;
+        if !published_meta.is_file()
+            || published_meta.nlink() != 2
+            || published_meta.uid() != euid
+            || published_meta.mode() & 0o077 != 0
+            || published_meta.len() != written_len
+            || (published_meta.dev(), published_meta.ino()) != written_id
+        {
+            return Err(error(
+                "The assembled image archive changed during publication.",
+            ));
+        }
         fs::remove_file(&temporary).map_err(|_| {
             error("Complete image archive published; temporary link cleanup failed.")
         })?;
+        let final_meta = verified_file
+            .metadata()
+            .map_err(|_| error("The assembled image archive changed during publication."))?;
+        if !final_meta.is_file()
+            || final_meta.nlink() != 1
+            || final_meta.uid() != euid
+            || final_meta.mode() & 0o077 != 0
+            || final_meta.len() != written_len
+            || (final_meta.dev(), final_meta.ino()) != written_id
+        {
+            return Err(error(
+                "The assembled image archive changed during publication.",
+            ));
+        }
         File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|_| error("Complete image archive published; directory sync failed."))?;

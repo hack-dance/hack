@@ -1309,13 +1309,22 @@ fn confirm_selection(
                 };
                 let Some(observer) = observer else {
                     config()?;
+                    #[cfg(test)]
+                    run_before_cache_confirm_fault(path);
                     if prevalidated_matches_cached_file(
                         path,
                         receipt,
                         policy,
                         prevalidated.as_ref(),
                     ) {
-                        return Ok(());
+                        return image_load::verify_owned_file_digest(
+                            path,
+                            &receipt.archive_sha256,
+                            receipt.archive_bytes,
+                            None,
+                            policy,
+                        )
+                        .map(|_| ());
                     }
                     return image_load::validate_file_for(
                         path,
@@ -1523,6 +1532,41 @@ fn ensure_pinned_coordinated(
         phase: "content-id-verified",
         platform: receipt.platform,
     })
+}
+
+#[cfg(test)]
+type PathFault = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_CACHE_CONFIRM_FAULT: std::cell::RefCell<Option<PathFault>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_before_cache_confirm_fault<T>(
+    fault: impl FnMut(&Path) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<PathFault>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_CACHE_CONFIRM_FAULT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous =
+        BEFORE_CACHE_CONFIRM_FAULT.with(|slot| slot.borrow_mut().replace(Box::new(fault)));
+    let _reset = Reset(previous);
+    run()
+}
+
+#[cfg(test)]
+fn run_before_cache_confirm_fault(path: &Path) {
+    BEFORE_CACHE_CONFIRM_FAULT.with(|slot| {
+        if let Some(fault) = slot.borrow_mut().as_mut() {
+            fault(path);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2517,7 +2561,14 @@ mod tests {
                             &policy,
                             prevalidated.as_ref(),
                         ) {
-                            return Ok(());
+                            return image_load::verify_owned_file_digest(
+                                path,
+                                &receipt.archive_sha256,
+                                receipt.archive_bytes,
+                                None,
+                                &policy,
+                            )
+                            .map(|_| ());
                         }
                         image_load::validate_file_for(
                             path,
@@ -2532,17 +2583,18 @@ mod tests {
             })
         };
 
-        // Cold miss: acquire runs once (1 pass inside the fake acquire closure), and the
-        // load closure skips duplicate validation because `!reused && prevalidated.matches`.
-        let (cold, cold_passes, _cold_decodes) = run(false);
+        // Cold miss: acquire validates once and the cache-only confirmation verifies the
+        // on-disk SHA-256 without repeating layer decompression.
+        let (cold, cold_passes, cold_decodes) = run(false);
         assert!(!cold.unwrap().archive_reused);
-        assert_eq!(cold_passes, 1);
+        assert_eq!(cold_passes, 2);
 
         // Warm hit: acquire does not run, `reused == true`, and `load` revalidates the
         // on-disk cached archive (1 full validation pass).
-        let (warm, warm_passes, _warm_decodes) = run(true);
+        let (warm, warm_passes, warm_decodes) = run(true);
         assert!(warm.unwrap().archive_reused);
         assert_eq!(warm_passes, 1);
+        assert_eq!(cold_decodes, warm_decodes);
     }
     #[test]
     fn warm_service_pin_check_is_read_only() {

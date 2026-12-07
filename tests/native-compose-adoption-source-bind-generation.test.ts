@@ -19,6 +19,12 @@ import {
   SOURCE_BIND_CANARY,
 } from "./helpers/retained-source-bind-adoption.ts";
 
+// Per-case budget (HACK-3053). Measured on Linux x64 with a symlinked TMPDIR,
+// as CI's shard 8 runs this file: the file takes about 52 s and no case takes
+// more than 9 s. The slowest cases (the expired clock, the version12
+// prepare-to-rollback path, the two directory replacement cases) take 4.5-9 s,
+// and at most 12.5 s with every core oversubscribed two to one. Each case gets
+// 30 s; do not raise the budget for the whole file.
 const test = (name: string, action: () => Promise<void>) =>
   boundedTest(name, action, 30_000);
 let h: Awaited<ReturnType<typeof retainedSourceBindFixture>>;
@@ -134,7 +140,10 @@ test("expired mutation clock retains pending proof but permits a fresh bounded s
     if (!active) {
       throw new Error("Synthetic active generation missing");
     }
-    const deadline = Date.now() + 10_000;
+    // The callback is reached within about 1 s even with every core
+    // oversubscribed two to one, and then waits out the deadline, so this
+    // deadline is wall time the case always spends (HACK-3053).
+    const deadline = Date.now() + 5000;
     let callbackReached = false;
     await red(
       store.withMutation({

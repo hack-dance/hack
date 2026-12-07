@@ -977,7 +977,6 @@ macTest(
       { profiles: [] },
       { profiles: ["dev"] },
       { services: [] },
-      { json: true },
       { detach: true },
       { unsupportedOptions: true },
     ]) {
@@ -1408,7 +1407,7 @@ macTest.each([
   {
     setting: "routes" as const,
     reason:
-      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
+      "it is a branch instance, and a branch instance with a route is not served yet",
   },
   {
     setting: "routes" as const,
@@ -2280,7 +2279,7 @@ if (process.platform !== "darwin") {
         env: { HACK_RUNTIME_BACKEND: "native" },
       })
     ).rejects.toThrow(
-      "requires whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS"
+      "hack up: a native-format project runs on the native engine on macOS only. This request ran no input or runtime operation."
     );
     expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
   });

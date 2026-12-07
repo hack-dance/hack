@@ -8,21 +8,12 @@ import {
   parseLifecycleLogRecord,
 } from "../lib/lifecycle-runtime.ts";
 import { parseTimeInput } from "../lib/time.ts";
+import { createComposeLogRecordWriter } from "./compose-log-records.ts";
 import { readLinesFromStream } from "./lines.ts";
 import { formatPrettyLogLine } from "./log-format.ts";
 import { createStructuredLogGrouper } from "./log-group.ts";
-import {
-  type LogJsonEntry,
-  parseComposeLogLine,
-  writeJsonLogLine,
-} from "./log-json.ts";
+import { type LogJsonEntry, parseComposeLogLine } from "./log-json.ts";
 import type { LogStreamContext } from "./log-stream.ts";
-import {
-  buildLogStreamEndEvent,
-  buildLogStreamLogEvent,
-  buildLogStreamStartEvent,
-  writeLogStreamEvent,
-} from "./log-stream.ts";
 
 const SERVICE_INSTANCE_REGEX = /^(.*?)-(\d+)$/;
 
@@ -305,42 +296,11 @@ export async function dockerComposeLogsJson(
     composeDisabled: opts.lifecycle?.composeDisabled === true,
   });
 
-  if (opts.streamContext) {
-    writeLogStreamEvent({
-      event: buildLogStreamStartEvent({ context: opts.streamContext }),
-    });
-  }
-
-  const writeEntry = (entry: LogJsonEntry) => {
-    if (opts.streamContext) {
-      writeLogStreamEvent({
-        event: buildLogStreamLogEvent({
-          context: opts.streamContext,
-          entry,
-        }),
-      });
-      return;
-    }
-    writeJsonLogLine(entry);
-  };
-
-  const stdoutWriter = createJsonLogWriter({
-    stream: "stdout",
+  const records = createComposeLogRecordWriter({
     projectName: opts.projectName,
-    writeEntry,
+    streamContext: opts.streamContext,
   });
-  const stderrWriter = createJsonLogWriter({
-    stream: "stderr",
-    projectName: opts.projectName,
-    writeEntry,
-  });
-
-  const stdoutGrouper = createStructuredLogGrouper({
-    write: stdoutWriter,
-  });
-  const stderrGrouper = createStructuredLogGrouper({
-    write: stderrWriter,
-  });
+  records.start();
 
   const window = lifecycleTimeWindow(opts);
   const lifecycleHandle = await startLifecycleTail({
@@ -360,11 +320,12 @@ export async function dockerComposeLogsJson(
       ) {
         return;
       }
-      const entry = lifecycleRecordToJsonEntry({
-        record,
-        projectName: opts.projectName,
-      });
-      writeEntry(entry);
+      records.entry(
+        lifecycleRecordToJsonEntry({
+          record,
+          projectName: opts.projectName,
+        })
+      );
     },
   });
 
@@ -372,54 +333,25 @@ export async function dockerComposeLogsJson(
     ? consumeComposeStream({
         stream: composeProc.stdout ?? null,
         output: "stdout",
-        onLine: (line) => stdoutGrouper.handleLine(line),
-      }).then(() => stdoutGrouper.flush())
+        onLine: (line) => records.line("stdout", line),
+      }).then(() => records.flush("stdout"))
     : Promise.resolve();
   const composeStderrTask = composeProc
     ? consumeComposeStream({
         stream: composeProc.stderr ?? null,
         output: "stderr",
         onLine: (line) =>
-          failure.stderr(line, (value) => stderrGrouper.handleLine(value)),
-      }).then(() => stderrGrouper.flush())
+          failure.stderr(line, (value) => records.line("stderr", value)),
+      }).then(() => records.flush("stderr"))
     : Promise.resolve();
 
   const composeExitCode = composeProc ? await composeProc.exited : null;
   await Promise.all([composeStdoutTask, composeStderrTask]);
 
   const exitCode = await failure.finish(composeExitCode, lifecycleHandle);
-  if (opts.streamContext) {
-    writeLogStreamEvent({
-      event: buildLogStreamEndEvent({
-        context: opts.streamContext,
-        reason: exitCode === 0 ? "eof" : `exit:${exitCode}`,
-      }),
-    });
-  }
+  records.end(exitCode);
 
   return exitCode;
-}
-
-function createJsonLogWriter(opts: {
-  readonly stream: "stdout" | "stderr";
-  readonly projectName?: string;
-  readonly writeEntry: (entry: LogJsonEntry) => void;
-}): (text: string) => void {
-  return (text) => {
-    const lines = text.split("\n");
-    for (const line of lines) {
-      if (line.trim().length === 0) {
-        continue;
-      }
-      opts.writeEntry(
-        parseComposeLogLine({
-          line,
-          stream: opts.stream,
-          projectName: opts.projectName,
-        })
-      );
-    }
-  };
 }
 
 async function spawnComposeLogs(opts: {

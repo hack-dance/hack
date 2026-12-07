@@ -2693,3 +2693,31 @@ takeover and a settled recovery.
 [native-route-hooks/COVERAGE.md](native-route-hooks/COVERAGE.md) has the source
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
+
+## Removing a native-format project's data on Compose
+
+`native-compose-remove-data/RemoveData.tla` checks HACK-3019: `hack down --remove-data` for a native-format project on the Compose backend. The model covers the user's answer (confirmed or declined), the owned stop (confirmed or not), each retained volume (present, removed, or replaced by another owner at the same name), a foreign volume with a similar name, the receipt's retained facts, each volume's private witness slot, an interruption between a target's two writes, and what the command reports.
+
+`OnlyOwned` says the command never removes a volume the project does not own. `NoRemovalWithoutStop` says nothing is removed unless the stop was confirmed. `KeptWhenNotConfirmed` says a declined prompt, an unconfirmed stop or a refused check removes nothing. `ReportExact` says the report names exactly what was removed. `ReceiptMatches` says the receipt keeps the fact of every volume not removed and none of a removed one. `WitnessHasSlot` says every witness the receipt records keeps its slot, even when interrupted: a recorded v3 witness with no slot reads as pending carrier work, so the stop would never settle and a retry could neither forget nor remove the volume. `DoneIsEmpty` says a finished removal leaves no fact and no slot behind. `Safe` is all of them with `TypeOK`.
+
+| Control | Switches | Result |
+| --- | --- | --- |
+| `positive` | the change: targets are the receipt's facts, each is checked before any removal and again at its own removal, removal starts only after a confirmed stop, and the receipt is saved before the slot is retired | 69 states; `Safe` holds |
+| `negative` | no label or birth check | `OnlyOwned` fails: a replaced volume is removed |
+| `by-name` | targets also selected by name prefix | `OnlyOwned` fails: the similar foreign volume is removed |
+| `no-stop` | removal after an unconfirmed stop | `NoRemovalWithoutStop` fails |
+| `slot-first` | the slot retired before the receipt save (the order before the fix) | `WitnessHasSlot` fails: the receipt still records a witness whose slot is gone |
+| `done-reachable` | positive switches, `NeverDone` | fails: a full removal is reachable |
+| `partial-reachable` | positive switches, `NeverPartial` | fails: a partial removal with something removed is reachable |
+
+| Model action | Implementation boundary |
+| --- | --- |
+| `Confirm`, `Decline` | `confirmRemoveData` and `validateNativeOptions` in `src/lib/native-compose-command.ts` (`--yes`, the prompt, `--json` without `--yes` refused) |
+| `StopComplete`, `StopUncertain` | the saved `down` branch of `savedCommand`: removal runs only when the owned stop's outcome is `complete` |
+| `Verify` | `removeNativeComposeStoppedData` in `src/lib/native-compose-remove-data.ts`: every target checked by `dockerNativeComposeDataVolumes.check` before the first removal |
+| `RemoveOne`, `RemoveFails` | `removeRetainedData` in `src/lib/native-compose-generation.ts`: the receipt is rechecked, the volume checked again and removed without force, then the receipt saved without its fact and witness |
+| `RetireSlot`, `SaveRecord`, `Interrupt` | `retireSlots` after the save (`SaveRecord` is the broken order's late save); `Interrupt` is a crash or a failed store write between them. `forgetAbsentRetainedData` uses the same order |
+| `Finish` | `removeRetainedData` saves a fresh receipt, so the next `up` seeds new volumes |
+| `Replace` | another Docker client replacing a volume at an owned name; the mutation lock serializes Hack commands only |
+
+Regressions: `tests/native-compose-down-remove-data-command.test.ts` (running, stopped, never started, a branch instance, a similar foreign volume, a container still using a volume, an unconfirmed stop, a partial removal and its retry, a lost removal response, a volume removed before its record was dropped, a receipt save that fails after a removal, a slot left after its record was saved) and `tests/native-compose-option-refusal.test.ts`, on the fake Docker engine. Bounds: two owned volumes and one similar foreign volume. A removal whose outcome is lost (a failed or cancelled `volume rm`, or a crash before the receipt save) is not modelled; the source reads the volume back after a failed removal, and a retry drops the facts of recorded volumes the engine no longer lists before its stop (`forgetAbsentRetainedData`). The retry is not modelled either: it retires every slot the receipt no longer records (`retireUnrecordedSlots`) before removing, so a slot left by an interruption after the save cannot refuse the next seed. Regressions cover all three. **Uncovered:** a container created between the check and `volume rm` (Docker itself refuses to remove a volume in use); fsync ordering; a real Docker engine. Nothing here ran against real Docker.

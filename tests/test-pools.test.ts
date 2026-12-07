@@ -277,6 +277,45 @@ describe("test pool scan (HACK-3043)", () => {
     });
   });
 
+  test("a named statement's initializer runs on import: it counts for an importer of another name, a function body does not", () => {
+    const sources = {
+      "tests/helpers/setup.ts": lines(
+        "function configure(value: string) { return value; }",
+        "const setup = configure(process.platform);",
+        "export const plain = 1;"
+      ),
+      "tests/helpers/called.ts": lines(
+        'function pick() { return process.platform === "darwin"; }',
+        "export const picked = pick();",
+        "export const other = 2;"
+      ),
+      "tests/helpers/lazy.ts": lines(
+        "export const later = () => process.platform;",
+        "export class Host { name = process.platform; get os() { return process.platform; } }",
+        "export const unrelated = 3;"
+      ),
+      "tests/helpers/static.ts": lines(
+        "export class Boot { static os = process.platform; }",
+        "export const unrelated = 4;"
+      ),
+      "tests/setup.test.ts": 'import { plain } from "./helpers/setup";\n',
+      "tests/called.test.ts": 'import { other } from "./helpers/called";\n',
+      "tests/lazy.test.ts": 'import { unrelated } from "./helpers/lazy";\n',
+      "tests/static.test.ts": 'import { unrelated } from "./helpers/static";\n',
+    };
+    expect(parts(sources)).toEqual({
+      "tests/called.test.ts": "macos_platform",
+      "tests/lazy.test.ts": null,
+      "tests/setup.test.ts": "macos_platform",
+      "tests/static.test.ts": "macos_platform",
+    });
+    expect(scan(sources).get("tests/setup.test.ts")?.platform).toEqual({
+      file: "tests/helpers/setup.ts",
+      line: 2,
+      through: [],
+    });
+  });
+
   test("an import cycle between helpers terminates", () => {
     const sources = {
       "tests/a.test.ts": 'import { a } from "./helpers/a";\n',

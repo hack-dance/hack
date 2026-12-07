@@ -97,7 +97,66 @@ type Declaration = {
   readonly read: number | null;
   /** One-based line where it first names the CLI entry point, if it does. */
   readonly entry: number | null;
+  /**
+   * The part that runs when the module is imported, outside function bodies
+   * (a variable initializer, a class's static parts); null when there is
+   * none. A named statement runs it even for an importer of another name.
+   */
+  readonly eager: EagerCode | null;
 };
+
+/**
+ * The import-time part of one top-level statement: the names it calls and
+ * the modules it loads outside function bodies, and its first platform read
+ * there. A name it only refers to (`{ run: prepare }`) is not run on import;
+ * naming the CLI entry point is not starting the CLI.
+ */
+type EagerCode = {
+  readonly calls: ReadonlySet<string>;
+  readonly loads: readonly string[];
+  readonly read: number | null;
+};
+
+/**
+ * The local name a call, `new` or tagged template runs: the callee's leftmost
+ * identifier (`f()`, `ns.f()`, `new C()`); null for anything else.
+ */
+function calledName(node: ts.Node): string | null {
+  let callee: ts.Expression;
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+    callee = node.expression;
+  } else if (ts.isTaggedTemplateExpression(node)) {
+    callee = node.tag;
+  } else {
+    return null;
+  }
+  for (;;) {
+    if (
+      ts.isPropertyAccessExpression(callee) ||
+      ts.isElementAccessExpression(callee) ||
+      ts.isParenthesizedExpression(callee) ||
+      ts.isNonNullExpression(callee)
+    ) {
+      callee = callee.expression;
+      continue;
+    }
+    return ts.isIdentifier(callee) ? callee.text : null;
+  }
+}
+
+/**
+ * Whether `node` holds code that runs later rather than when its statement
+ * runs: a function body, or an instance property initializer.
+ */
+function isDeferredCode(node: ts.Node): boolean {
+  if (ts.isFunctionLike(node)) {
+    return true;
+  }
+  return (
+    ts.isPropertyDeclaration(node) &&
+    !(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Static)
+  );
+}
 
 /** What a local name of a module is bound to in another module. */
 type Binding = {
@@ -422,32 +481,80 @@ function loadedModule(
   return module;
 }
 
+function lineOf(draft: ModuleDraft, node: ts.Node): number {
+  return (
+    draft.tree.getLineAndCharacterOfPosition(node.getStart(draft.tree)).line + 1
+  );
+}
+
+/** Whether a statement walk stops at `node`: type-only code. */
+function isTypeOnlyCode(node: ts.Node): boolean {
+  return (
+    ts.isTypeNode(node) ||
+    ts.isInterfaceDeclaration(node) ||
+    ts.isTypeAliasDeclaration(node)
+  );
+}
+
+/** The import-time part of `statement`: its code outside deferred code. */
+function eagerCode(
+  draft: ModuleDraft,
+  statement: ts.Statement
+): EagerCode | null {
+  const calls = new Set<string>();
+  const loads: string[] = [];
+  const reads: number[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isExpressionWithTypeArguments(node)) {
+      visit(node.expression);
+      return;
+    }
+    if (isTypeOnlyCode(node) || isDeferredCode(node)) {
+      return;
+    }
+    if (isPlatformRead(node, draft.os)) {
+      reads.push(lineOf(draft, node));
+    }
+    const callee = calledName(node);
+    if (callee !== null) {
+      calls.add(callee);
+    }
+    const loaded = ts.isCallExpression(node) ? loadedModule(draft, node) : null;
+    if (loaded !== null) {
+      loads.push(loaded);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(statement);
+  if (calls.size === 0 && loads.length === 0 && reads.length === 0) {
+    return null;
+  }
+  return {
+    calls,
+    loads,
+    read: reads.length > 0 ? Math.min(...reads) : null,
+  };
+}
+
 function readStatement(draft: ModuleDraft, statement: ts.Statement): void {
   const references = new Set<string>();
   const loads: string[] = [];
   const reads: number[] = [];
   const entries: number[] = [];
-  const lineOf = (node: ts.Node): number =>
-    draft.tree.getLineAndCharacterOfPosition(node.getStart(draft.tree)).line +
-    1;
   const visit = (node: ts.Node): void => {
     if (ts.isExpressionWithTypeArguments(node)) {
       // `extends Base` is code; its type arguments are not.
       visit(node.expression);
       return;
     }
-    if (
-      ts.isTypeNode(node) ||
-      ts.isInterfaceDeclaration(node) ||
-      ts.isTypeAliasDeclaration(node)
-    ) {
+    if (isTypeOnlyCode(node)) {
       return;
     }
     if (isPlatformRead(node, draft.os)) {
-      reads.push(lineOf(node));
+      reads.push(lineOf(draft, node));
     }
     if (isCliEntry(node)) {
-      entries.push(lineOf(node));
+      entries.push(lineOf(draft, node));
     }
     if (ts.isIdentifier(node) && !isNameOnly(node)) {
       references.add(node.text);
@@ -465,6 +572,7 @@ function readStatement(draft: ModuleDraft, statement: ts.Statement): void {
     loads,
     read: reads.length > 0 ? Math.min(...reads) : null,
     entry: entries.length > 0 ? Math.min(...entries) : null,
+    eager: eagerCode(draft, statement),
   });
 }
 
@@ -526,6 +634,7 @@ function analyzeModule(opts: {
  * - `all:<module>`: every declaration of the module (`import *`, `import()`).
  * - `export:<module>#<name>`: what the exported name stands for.
  * - `code:<module>#<index>`: one top-level statement.
+ * - `code:<module>#eager<index>`: the import-time part of a named statement.
  */
 type Graph = {
   /** Edges reversed: node to the nodes that may run it. */
@@ -607,6 +716,40 @@ function addDeclaration(opts: {
   for (const module of declaration.loads) {
     addEdge(graph, node, `all:${module}`);
   }
+  addEagerCode(opts);
+}
+
+/**
+ * A named statement's import-time part runs for every importer of the
+ * module, whichever name it imports: `const x = f(process.platform)` reads
+ * the platform on import. Unnamed statements are already wholly `init:`.
+ */
+function addEagerCode(opts: {
+  readonly graph: Graph;
+  readonly file: string;
+  readonly index: number;
+  readonly declaration: Declaration;
+  readonly local: (name: string) => string | null;
+}): void {
+  const { graph, file, declaration } = opts;
+  const eager = declaration.eager;
+  if (declaration.names.length === 0 || eager === null) {
+    return;
+  }
+  const node = `code:${file}#eager${opts.index}`;
+  if (eager.read !== null) {
+    graph.reads.set(node, eager.read);
+  }
+  addEdge(graph, `init:${file}`, node);
+  for (const call of eager.calls) {
+    const target = opts.local(call);
+    if (target !== null && target !== `code:${file}#${opts.index}`) {
+      addEdge(graph, node, target);
+    }
+  }
+  for (const module of eager.loads) {
+    addEdge(graph, node, `all:${module}`);
+  }
 }
 
 /** Edges of `export { a as b }` and `export ... from` statements. */
@@ -661,7 +804,7 @@ function addModule(opts: {
 }
 
 const EXPORT_NODE = /^export:(.+)#(.+)$/;
-const CODE_NODE = /^code:(.+)#\d+$/;
+const CODE_NODE = /^code:(.+)#(?:eager)?\d+$/;
 
 /**
  * `export * from` forwards every name the module does not declare itself.

@@ -791,42 +791,24 @@ fn inspect_cleanup_selected(
     }
     let mut observations = BTreeMap::new();
     let entries: Vec<(&String, &Resource)> = receipt.resources.iter().collect();
-    let parallel = !engine.is_fixture_active();
+    let parallel = !engine.is_thread_local_fixture();
     let inspect_one = |resource: &Resource| -> Result<Option<Value>, CandidateError> {
-        let requires_absence = cleanup_requires_absence(resource, remove_data)?;
-        let value = if requires_absence && parallel && resource.id.is_some() {
-            // A missing immutable ID does not prove its reserved name is unused.
-            // Replacements are refused, never adopted or removed by confirmation.
-            let mut by_name = resource.clone();
-            by_name.id = None;
-            let (id_res, name_res) = std::thread::scope(|scope| {
-                let name_handle = scope.spawn(|| inspect_resource(engine, &receipt, &by_name));
-                let id_res = inspect_resource(engine, &receipt, resource);
-                let name_res = name_handle.join().unwrap_or_else(|_| Err(refused()));
-                (id_res, name_res)
-            });
-            let value = id_res?;
-            let by_name_value = name_res?;
-            if value.is_some() || by_name_value.is_some() {
+        let value = inspect_resource(engine, &receipt, resource)?;
+        if cleanup_requires_absence(resource, remove_data)? {
+            if value.is_some() {
                 return Err(refused());
             }
-            value
-        } else {
-            let value = inspect_resource(engine, &receipt, resource)?;
-            if requires_absence {
-                if value.is_some() {
-                    return Err(refused());
-                }
-                // A missing immutable ID does not prove its reserved name is unused.
-                // Replacements are refused, never adopted or removed by confirmation.
-                let mut by_name = resource.clone();
-                by_name.id = None;
-                if inspect_resource(engine, &receipt, &by_name)?.is_some() {
-                    return Err(refused());
-                }
+            // A missing immutable ID does not prove its reserved name is unused.
+            // Replacements are refused, never adopted or removed by confirmation.
+            // Check by name strictly after observing immutable-ID absence so a
+            // replacement appearing under the reserved name cannot race ahead of
+            // the ID lookup.
+            let mut by_name = resource.clone();
+            by_name.id = None;
+            if inspect_resource(engine, &receipt, &by_name)?.is_some() {
+                return Err(refused());
             }
-            value
-        };
+        }
         require_retained_volume(resource, value.is_some(), remove_data)?;
         Ok(value)
     };

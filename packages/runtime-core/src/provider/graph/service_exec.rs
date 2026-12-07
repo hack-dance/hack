@@ -96,6 +96,40 @@ fn validate(options: &ServiceExecOptions<'_>) -> Result<(), CandidateError> {
     Ok(())
 }
 
+/// Validate a non-zero RFC 3339 container `State.StartedAt` timestamp across all targets.
+fn valid_started_at(text: &str) -> bool {
+    if text == "0001-01-01T00:00:00Z" {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let date = if let Some(date) = text.strip_suffix('Z') {
+        date.as_bytes()
+    } else if bytes.len() >= 25 {
+        let offset = &bytes[bytes.len() - 6..];
+        if !matches!(offset[0], b'+' | b'-')
+            || offset[3] != b':'
+            || ![offset[1], offset[2], offset[4], offset[5]]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        &bytes[..bytes.len() - 6]
+    } else {
+        return false;
+    };
+    if !(date.len() == 19 || (21..=29).contains(&date.len())) {
+        return false;
+    }
+    date.iter().enumerate().all(|(i, ch)| match i {
+        4 | 7 => *ch == b'-',
+        10 => *ch == b'T',
+        13 | 16 => *ch == b':',
+        19 => *ch == b'.',
+        _ => ch.is_ascii_digit(),
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn interactive(
     candidate: &Candidate,
@@ -228,7 +262,7 @@ pub fn service_exec(
     candidate: &Candidate,
     options: ServiceExecOptions<'_>,
 ) -> Result<ServiceExecResult, CandidateError> {
-    service_exec_inner(candidate, options, None, None)
+    service_exec_inner(candidate, options, None, None, &|| Ok(()))
 }
 /// Explicit fresh per-command environment; never changes the startup allocation.
 pub fn service_exec_with_environment(
@@ -236,7 +270,7 @@ pub fn service_exec_with_environment(
     options: ServiceExecOptions<'_>,
     managed: &super::super::managed_environment::Managed,
 ) -> Result<ServiceExecResult, CandidateError> {
-    service_exec_inner(candidate, options, None, Some(managed))
+    service_exec_inner(candidate, options, None, Some(managed), &|| Ok(()))
 }
 
 /// Caller-pinned service exec options (plan, container, generation already observed):
@@ -256,7 +290,18 @@ pub fn service_exec_pinned(
     candidate: &Candidate,
     options: PinnedServiceExecOptions<'_>,
 ) -> Result<ServiceExecResult, CandidateError> {
-    service_exec_pinned_inner(candidate, options, None)
+    service_exec_pinned_inner(candidate, options, None, &|| Ok(()))
+}
+
+/// Caller-pinned service exec with a caller-liveness check evaluated before and
+/// during provider lease acquisition and at the final pre-effect boundary before
+/// command dispatch.
+pub fn service_exec_pinned_checked(
+    candidate: &Candidate,
+    options: PinnedServiceExecOptions<'_>,
+    live: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<ServiceExecResult, CandidateError> {
+    service_exec_pinned_inner(candidate, options, None, live)
 }
 
 pub fn service_exec_pinned_with_environment(
@@ -264,13 +309,14 @@ pub fn service_exec_pinned_with_environment(
     options: PinnedServiceExecOptions<'_>,
     managed: &super::super::managed_environment::Managed,
 ) -> Result<ServiceExecResult, CandidateError> {
-    service_exec_pinned_inner(candidate, options, Some(managed))
+    service_exec_pinned_inner(candidate, options, Some(managed), &|| Ok(()))
 }
 
 fn service_exec_pinned_inner(
     candidate: &Candidate,
     options: PinnedServiceExecOptions<'_>,
     managed: Option<&super::super::managed_environment::Managed>,
+    live: &dyn Fn() -> Result<(), CandidateError>,
 ) -> Result<ServiceExecResult, CandidateError> {
     if !hex(options.expected_plan, 64) {
         return Err(refused());
@@ -291,6 +337,7 @@ fn service_exec_pinned_inner(
         exec_options,
         Some(options.expected_plan),
         managed,
+        live,
     )
 }
 
@@ -299,8 +346,10 @@ fn service_exec_inner(
     options: ServiceExecOptions<'_>,
     expected_plan: Option<&str>,
     managed: Option<&super::super::managed_environment::Managed>,
+    live: &dyn Fn() -> Result<(), CandidateError>,
 ) -> Result<ServiceExecResult, CandidateError> {
     validate(&options)?;
+    live()?;
     // Waits out a brief holder, such as the ready owner's restart supervision,
     // instead of refusing `provider_busy` at random (HACK-2669), and another
     // project's stop, for up to `COMMAND_REQUEST_LEASE_WAIT` (HACK-2729): this runs
@@ -311,11 +360,14 @@ fn service_exec_inner(
     // when the CLI received them: the wait stops once it has passed, before
     // admission, rather than admit a command whose values can no longer be
     // delivered.
-    let check = || match managed {
-        Some(managed) => {
-            super::super::managed_environment::remaining_until(managed.deadline()).map(|_| ())
+    let check = || {
+        live()?;
+        match managed {
+            Some(managed) => {
+                super::super::managed_environment::remaining_until(managed.deadline()).map(|_| ())
+            }
+            None => Ok(()),
         }
-        None => Ok(()),
     };
     let engine = Engine::connect_command_request(
         candidate,
@@ -348,6 +400,11 @@ fn service_exec_inner(
     {
         return Err(refused());
     }
+    let started_at = container["State"]["StartedAt"]
+        .as_str()
+        .filter(|s| valid_started_at(s))
+        .ok_or_else(refused)?
+        .to_owned();
     let result = if let Some(managed) = managed {
         #[cfg(all(target_os = "macos", feature = "environment-launcher"))]
         {
@@ -380,6 +437,8 @@ fn service_exec_inner(
                 "--exec-environment-stdin-v1".into(),
             ];
             argv.extend_from_slice(options.argv);
+            // Final pre-effect liveness check before dispatching the command.
+            live()?;
             // The values' lifetime bounds their delivery; the exec's own timeout bounds the
             // command and its output (HACK-2357).
             let deadline = std::time::Instant::now() + options.timeout;
@@ -419,6 +478,8 @@ fn service_exec_inner(
             return Err(refused());
         }
         let argv = managed_exec_argv(&container, selected.as_deref(), options.argv)?;
+        // Final pre-effect liveness check before dispatching the command.
+        live()?;
         engine.service_exec(
             options.expected_container,
             &argv,
@@ -426,12 +487,17 @@ fn service_exec_inner(
             options.timeout,
         )?
     };
-    // An external engine mutation must not be mistaken for a stable completion.
-    if inspect_resource(&engine, &receipt, resource)
+    // An external engine mutation or restart under the same container ID must not
+    // be mistaken for a stable completion.
+    let same_start = inspect_resource(&engine, &receipt, resource)
         .ok()
         .flatten()
-        .is_none()
-    {
+        .is_some_and(|after| {
+            after["State"]["StartedAt"]
+                .as_str()
+                .is_some_and(|after_started| after_started == started_at)
+        });
+    if !same_start {
         return Err(error(
             "graph_service_exec_uncertain",
             "Service identity changed after exec; command effects may have occurred. No request was replayed.",

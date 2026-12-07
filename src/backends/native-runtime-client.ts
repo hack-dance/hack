@@ -1981,7 +1981,6 @@ type NativeServiceOp =
   | "graph.retained_preflight"
   | "graph.restore_selection"
   | "graph.run_selection"
-  | "graph.refresh_dependencies"
   | "graph.exec"
   | "graph.source_compatibility"
   | "graph.sleep"
@@ -2496,7 +2495,11 @@ function validGraphExecArgv(argv: readonly string[]): boolean {
     if (item.includes("\0")) {
       return false;
     }
-    totalBytes += Buffer.byteLength(item);
+    const itemBytes = Buffer.byteLength(item);
+    if (itemBytes > 16_384) {
+      return false;
+    }
+    totalBytes += itemBytes;
     if (totalBytes > 65_536) {
       return false;
     }
@@ -2615,7 +2618,6 @@ function selectGraphServiceRequest(
   const leaseOps: Readonly<Record<string, NativeServiceOp>> = {
     "retained-preflight": "graph.retained_preflight",
     "restore-selection": "graph.restore_selection",
-    "refresh-dependencies": "graph.refresh_dependencies",
   };
   const leaseOp = args[1] !== undefined ? leaseOps[args[1]] : undefined;
   if (leaseOp) {
@@ -3802,7 +3804,6 @@ function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
   return (
     op === "runtime.up_warm" ||
     op === "image.ensure_warm" ||
-    op === "graph.refresh_dependencies" ||
     op === "graph.exec" ||
     isGraphMutationServiceOp(op)
   );

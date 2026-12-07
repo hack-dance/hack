@@ -1954,17 +1954,27 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             .iter()
             .filter_map(|entry| entry["name"].as_str())
             .collect();
-        for expected in [
-            "runtime.probe",
-            "graph.run_selection",
-            "graph.refresh_dependencies",
-            "graph.exec",
-        ] {
+        for expected in ["runtime.probe", "graph.run_selection", "graph.exec"] {
             assert!(
                 op_names.contains(&expected),
                 "missing {expected} in {op_names:?}"
             );
         }
+        assert!(
+            !op_names.contains(&"graph.refresh_dependencies"),
+            "graph.refresh_dependencies must stay on direct subprocess path: {op_names:?}"
+        );
+
+        let refresh_reply = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "refresh-unknown",
+                "op": "graph.refresh_dependencies",
+                "args": { "run_id": "a".repeat(32) }
+            }),
+        );
+        assert_eq!(code(&refresh_reply), "E_UNKNOWN_OP", "{refresh_reply}");
 
         // runtime.probe works with default and explicit profiles.
         for args in [
@@ -1980,7 +1990,7 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             assert!(reply["result"]["ok"].is_boolean(), "{reply}");
         }
 
-        // Strict validation -> E_BAD_REQUEST for all four ops.
+        // Strict validation -> E_BAD_REQUEST for all three ops.
         let run_id = "a".repeat(32);
         let hex64 = "b".repeat(64);
         for (op, args) in [
@@ -1998,11 +2008,7 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
                 "graph.run_selection",
                 json!({ "run_id": run_id, "service": "api", "extra": 1 }),
             ),
-            ("graph.refresh_dependencies", json!({ "run_id": "bad" })),
-            (
-                "graph.refresh_dependencies",
-                json!({ "run_id": run_id, "extra": 1 }),
-            ),
+            ("graph.exec", json!(["non-object-positional-args"])),
             (
                 "graph.exec",
                 json!({
@@ -2044,6 +2050,17 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
                     "expect_plan": hex64,
                     "expect_container": hex64,
                     "expect_generation": hex64,
+                    "argv": ["a".repeat(16 * 1024 + 1)],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
                     "argv": ["true"],
                     "timeout_seconds": 121,
                 }),
@@ -2066,6 +2083,28 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
                 json!({ "v": 1, "id": "bad", "op": op, "args": args }),
             );
             assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
+        }
+
+        // Duplicate JSON keys inside raw wire `graph.exec` args must fail closed
+        // with E_BAD_REQUEST (never silently last-key-wins through serde_json::Value).
+        let other_hex64 = "c".repeat(64);
+        for raw_request in [
+            format!(
+                r#"{{"v":1,"id":"dup-plan","op":"graph.exec","args":{{"run_id":"{run_id}","service":"api","expect_plan":"{hex64}","expect_plan":"{other_hex64}","expect_container":"{hex64}","expect_generation":"{hex64}","argv":["true"]}}}}"#
+            ),
+            format!(
+                r#"{{"v":1,"id":"dup-argv","op":"graph.exec","args":{{"run_id":"{run_id}","service":"api","expect_plan":"{hex64}","expect_container":"{hex64}","expect_generation":"{hex64}","argv":["true"],"argv":["false"]}}}}"#
+            ),
+        ] {
+            frame::write(&mut stream, raw_request.as_bytes(), CONTROL_FRAME_LIMIT).unwrap();
+            let raw_reply = frame::read(
+                &mut stream,
+                Duration::from_secs(2),
+                frame::EXEC_RESPONSE_FRAME_LIMIT,
+            )
+            .unwrap();
+            let reply: Value = serde_json::from_slice(&raw_reply).unwrap();
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "raw={raw_request}: {reply}");
         }
 
         // Response frame limit is raised only for graph.exec.
@@ -2110,5 +2149,117 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
         drop(stream);
         call(&state_root, "service.retire", json!({})).unwrap();
         assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}
+
+#[test]
+fn graph_exec_cancels_on_client_disconnect_while_provider_lease_is_held() {
+    within(move || {
+        // Direct liveness probe check on a UnixStream pair.
+        let (client_pair, server_pair) = UnixStream::pair().unwrap();
+        assert!(!peer_disconnected(&server_pair));
+        drop(client_pair);
+        assert!(peer_disconnected(&server_pair));
+
+        let home = Root::new();
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let _alias_dir = crate::provider::state::LinuxTestAliasDir::new();
+        #[cfg(not(target_os = "macos"))]
+        let mut owner = crate::provider::state::Owner::create_in_alias_dir_for_test(
+            &candidate,
+            crate::provider::Profile::Development,
+            None,
+            Default::default(),
+            None,
+            None,
+            &_alias_dir,
+        )
+        .unwrap();
+        #[cfg(target_os = "macos")]
+        let mut owner = crate::provider::state::Owner::create(
+            &candidate,
+            crate::provider::Profile::Development,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        struct AliasCleanup(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for AliasCleanup {
+            fn drop(&mut self) {
+                if std::fs::read_link(&self.0).is_ok_and(|target| target == self.1) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+        }
+        let _alias_cleanup = AliasCleanup(
+            owner.short_home.clone(),
+            candidate.state_root.join("run/smolvm/home"),
+        );
+        owner.phase = "running".into();
+        owner.guest_boot_id = Some("a1234567-1234-4123-8123-a12345678901".into());
+        owner.save(&candidate).unwrap();
+
+        // Hold the provider lease so graph.exec enters wait_for_acquisition.
+        let held_lease =
+            crate::provider::state::Lock::acquire(&candidate.state_root.join("run/smolvm"))
+                .unwrap();
+
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: Duration::from_secs(10),
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        // Send a valid graph.exec request and immediately disconnect while the
+        // provider lease is held.
+        let mut stream = connect(&state_root);
+        let _ = hello(&mut stream);
+        let req = serde_json::to_vec(&json!({
+            "v": 1,
+            "id": "exec-cancel",
+            "op": "graph.exec",
+            "args": {
+                "run_id": "a".repeat(32),
+                "service": "api",
+                "expect_plan": "b".repeat(64),
+                "expect_container": "c".repeat(64),
+                "expect_generation": "d".repeat(64),
+                "argv": ["true"],
+                "timeout_seconds": 30,
+            }
+        }))
+        .unwrap();
+        frame::write(&mut stream, &req, CONTROL_FRAME_LIMIT).unwrap();
+        // Give the service thread a brief moment to read the frame and enter
+        // provider lease wait, then close the client socket while the lease is
+        // still held.
+        std::thread::sleep(Duration::from_millis(60));
+        drop(stream);
+
+        // Retire the service WHILE the provider lease is still held: because
+        // graph.exec cancels on peer disconnect inside the lease wait loop,
+        // drain completes promptly rather than waiting for COMMAND_REQUEST_LEASE_WAIT.
+        let retire_started = Instant::now();
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+        assert!(
+            retire_started.elapsed() < Duration::from_secs(3),
+            "disconnected graph.exec must cancel during lease wait, took {:?}",
+            retire_started.elapsed()
+        );
+        drop(held_lease);
     });
 }

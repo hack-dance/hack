@@ -4513,9 +4513,9 @@ bunTest(
 );
 
 bunTest(
-  "hack-runtime-service routes runtime.probe, graph.run_selection, graph.refresh_dependencies, graph.exec (including >128 KiB replies and processGroup=own) and refuses replay on disconnect",
+  "hack-runtime-service routes runtime.probe, graph.run_selection, graph.exec (including >128 KiB replies and processGroup=own), keeps graph.refresh_dependencies and >16 KiB argv on direct CLI, and refuses replay on disconnect",
   async () => {
-    const { access, mkdir, writeFile } = await import("node:fs/promises");
+    const { access, mkdir, rm, writeFile } = await import("node:fs/promises");
     const { createServer } = await import("node:net");
     const home = await mkdtemp(join("/tmp", "hsvc-exdn-"));
     roots.push(home);
@@ -4528,7 +4528,7 @@ bunTest(
     const cliBinary = join(home, "hack-local-cli.sh");
     await writeFile(
       cliBinary,
-      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\nprintf '{"via":"cli"}\\n'\n`,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\ncase " $* " in\n  *" graph exec "*) printf '{"exit_code":0,"stdout_base64":"Y2xp","stderr_base64":"","truncated":false}\\n' ;;\n  *) printf '{"via":"cli"}\\n' ;;\nesac\n`,
       { mode: 0o700 }
     );
     await chmod(cliBinary, 0o700);
@@ -4576,7 +4576,6 @@ bunTest(
                     { name: "runtime.probe", versions: [1] },
                     { name: "graph.inspect", versions: [1] },
                     { name: "graph.run_selection", versions: [1] },
-                    { name: "graph.refresh_dependencies", versions: [1] },
                     { name: "graph.exec", versions: [1] },
                   ],
                 },
@@ -4659,7 +4658,7 @@ bunTest(
         args: { run_id: runId },
       });
 
-      // 3. graph.run_selection and graph.refresh_dependencies
+      // 3. graph.run_selection routes over service
       expect(
         await invokeNativeRuntime({
           runtime,
@@ -4678,18 +4677,6 @@ bunTest(
         via: "service",
         op: "graph.run_selection",
         args: { run_id: runId, service: "api" },
-      });
-      expect(
-        await invokeNativeRuntime({
-          runtime,
-          cwd: home,
-          args: ["graph", "refresh-dependencies", "--run-id", runId, "--json"],
-          onLeaseWait: () => undefined,
-        })
-      ).toEqual({
-        via: "service",
-        op: "graph.refresh_dependencies",
-        args: { run_id: runId, report_lease_wait: true },
       });
 
       // 4. graph.exec with >128 KiB reply, nonzero exit code, and serviceExecResponse=true
@@ -4732,16 +4719,68 @@ bunTest(
       expect(execReply.truncated).toBe(false);
       await expect(access(cliInvokedMarker)).rejects.toThrow();
 
-      // 5. Post-write disconnect on graph.exec and graph.refresh_dependencies NEVER replays.
-      for (const [op, args, serviceExecResponse] of [
-        [
-          "graph.refresh_dependencies",
-          ["graph", "refresh-dependencies", "--run-id", runId, "--json"],
-          false,
+      // 5. Post-write disconnect on graph.exec NEVER replays.
+      disconnectOp = "graph.exec";
+      const beforeCount = recorded.filter(
+        (entry) => entry.op === "graph.exec"
+      ).length;
+      const err = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        serviceExecResponse: true,
+        args: [
+          "graph",
+          "exec",
+          "--run-id",
+          runId,
+          "--service",
+          "api",
+          "--timeout-seconds",
+          "30",
+          "--json",
+          "--expect-plan",
+          planId,
+          "--expect-container",
+          containerId,
+          "--expect-generation",
+          generation,
+          "--",
+          "true",
         ],
-        [
-          "graph.exec",
-          [
+      }).catch((failure: unknown) => failure);
+      expect(err).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((err as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect(recorded.filter((entry) => entry.op === "graph.exec").length).toBe(
+        beforeCount + 1
+      );
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 6. graph refresh-dependencies stays on direct CLI subprocess path
+      //    (preserves owner-socket disconnect cancellation).
+      disconnectOp = null;
+      const recordedBeforeDirect = recorded.length;
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "refresh-dependencies", "--run-id", runId, "--json"],
+          onLeaseWait: () => undefined,
+        })
+      ).toEqual({ via: "cli" });
+      await expect(access(cliInvokedMarker)).resolves.toBeNull();
+      expect(recorded.length).toBe(recordedBeforeDirect);
+
+      // 7. graph exec with a single argv item >16 KiB stays on direct CLI
+      //    (aligned with Rust's 16 KiB per-arg limit).
+      await rm(cliInvokedMarker, { force: true });
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          serviceExecResponse: true,
+          args: [
             "graph",
             "exec",
             "--run-id",
@@ -4758,28 +4797,182 @@ bunTest(
             "--expect-generation",
             generation,
             "--",
-            "true",
+            "a".repeat(16 * 1024 + 1),
           ],
-          true,
+        })
+      ).toEqual({
+        exit_code: 0,
+        stdout_base64: "Y2xp",
+        stderr_base64: "",
+        truncated: false,
+      });
+      await expect(access(cliInvokedMarker)).resolves.toBeNull();
+      expect(recorded.length).toBe(recordedBeforeDirect);
+    } finally {
+      closeNativeServicePool(home);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+);
+
+bunTest(
+  "hack-runtime-service accepts >128 KiB graph.exec reply then rejects oversized control reply on the same reused socket session",
+  async () => {
+    const { access, mkdir, writeFile } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+    const home = await mkdtemp(join("/tmp", "hsvc-reuse-"));
+    roots.push(home);
+    const serviceDir = join(home, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+
+    const cliInvokedMarker = join(home, "cli-invoked");
+    const cliBinary = join(home, "hack-local-cli.sh");
+    await writeFile(
+      cliBinary,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\nprintf '{"via":"cli"}\\n'\n`,
+      { mode: 0o700 }
+    );
+    await chmod(cliBinary, 0o700);
+
+    const runId = "f".repeat(32);
+    const planId = "1".repeat(64);
+    const containerId = "2".repeat(64);
+    const generation = "3".repeat(64);
+    const largeStdout = Buffer.alloc(160 * 1024, "x").toString("base64");
+    const oversizedControlBlob = "y".repeat(160 * 1024);
+
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+
+    let connectionCount = 0;
+    const seenOnSession: { conn: number; op: string }[] = [];
+    const server = createServer((socket) => {
+      connectionCount += 1;
+      const connId = connectionCount;
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.byteLength < 4 + len) {
+            return;
+          }
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as {
+            id: string;
+            op: string;
+          };
+          buf = buf.subarray(4 + len);
+          if (req.op === "hello") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
+                  ops: [
+                    { name: "hello", versions: [1] },
+                    { name: "runtime.probe", versions: [1] },
+                    { name: "graph.exec", versions: [1] },
+                  ],
+                },
+              })
+            );
+            continue;
+          }
+          seenOnSession.push({ conn: connId, op: req.op });
+          if (req.op === "graph.exec") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ok: true,
+                  value: {
+                    exit_code: 0,
+                    stdout_base64: largeStdout,
+                    stderr_base64: "",
+                    truncated: false,
+                  },
+                },
+              })
+            );
+            continue;
+          }
+          // Return an oversized (>128 KiB) control reply on the SAME socket session.
+          socket.write(
+            encodeFrame({
+              id: req.id,
+              ok: true,
+              result: {
+                ok: true,
+                value: { via: "service", blob: oversizedControlBlob },
+              },
+            })
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    await chmod(socketPath, 0o600);
+    const runtime = { binary: cliBinary, home };
+    try {
+      // 1. Accept >128 KiB graph.exec reply on connection #1.
+      const execReply = (await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        serviceExecResponse: true,
+        args: [
+          "graph",
+          "exec",
+          "--run-id",
+          runId,
+          "--service",
+          "api",
+          "--timeout-seconds",
+          "30",
+          "--json",
+          "--expect-plan",
+          planId,
+          "--expect-container",
+          containerId,
+          "--expect-generation",
+          generation,
+          "--",
+          "true",
         ],
-      ] as const) {
-        disconnectOp = op;
-        const beforeCount = recorded.filter((entry) => entry.op === op).length;
-        const err = await invokeNativeRuntime({
-          runtime,
-          cwd: home,
-          serviceExecResponse,
-          args,
-        }).catch((failure: unknown) => failure);
-        expect(err).toBeInstanceOf(NativeRuntimeRequestError);
-        expect((err as NativeRuntimeRequestError).nativeCode).toBe(
-          "service_reply_uncertain"
-        );
-        expect(recorded.filter((entry) => entry.op === op).length).toBe(
-          beforeCount + 1
-        );
-        await expect(access(cliInvokedMarker)).rejects.toThrow();
-      }
+      })) as { exit_code: number; stdout_base64: string };
+      expect(execReply.exit_code).toBe(0);
+      expect(execReply.stdout_base64).toBe(largeStdout);
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 2. Immediately send a control op (runtime.probe) on that exact same
+      //    reused socket session: its >128 KiB reply MUST be rejected (not
+      //    accepted under the prior exec limit), falling back to CLI.
+      const probeReply = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["runtime", "probe", "--json"],
+      });
+      expect(probeReply).toEqual({ via: "cli" });
+      await expect(access(cliInvokedMarker)).resolves.toBeNull();
+      // Connection #1 served >128 KiB graph.exec, then reused connection #1 for
+      // runtime.probe and rejected its >128 KiB control reply (destroying #1),
+      // then read-only pooled retry tried fresh connection #2 which also rejected
+      // the >128 KiB control reply before falling back to CLI.
+      expect(connectionCount).toBe(2);
+      expect(seenOnSession).toEqual([
+        { conn: 1, op: "graph.exec" },
+        { conn: 1, op: "runtime.probe" },
+        { conn: 2, op: "runtime.probe" },
+      ]);
     } finally {
       closeNativeServicePool(home);
       await new Promise<void>((resolve) => server.close(() => resolve()));

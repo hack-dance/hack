@@ -107,7 +107,6 @@ const OPS: &[&str] = &[
     "graph.retained_preflight",
     "graph.restore_selection",
     "graph.run_selection",
-    "graph.refresh_dependencies",
     "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
@@ -139,7 +138,6 @@ const OPS: &[&str] = &[
     "graph.retained_preflight",
     "graph.restore_selection",
     "graph.run_selection",
-    "graph.refresh_dependencies",
     "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
@@ -1303,6 +1301,57 @@ fn reserve_reply(shared: &Shared) -> Option<Busy<'_>> {
     Some(Busy(shared))
 }
 
+/// Non-blocking peer disconnect probe for an open client session socket.
+/// Returns `true` when the client has closed or reset its side of the socket.
+fn peer_disconnected(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single initialized `pollfd` for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return true;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            let mut byte = 0u8;
+            // SAFETY: `byte` is valid writable 1-byte storage; `MSG_PEEK | MSG_DONTWAIT` never consumes data or blocks.
+            let peek = unsafe {
+                libc::recv(
+                    fd,
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if peek == 0 {
+                return true;
+            }
+            if peek < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) {
+                    continue;
+                }
+                return !matches!(err, Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK);
+            }
+        }
+        return false;
+    }
+}
+
 fn session(shared: &Shared, mut stream: UnixStream) {
     if crate::node::peer_uid(&stream).ok() != Some(euid()) {
         return;
@@ -1356,7 +1405,7 @@ fn session(shared: &Shared, mut stream: UnixStream) {
         // TIMINGS HOOK (hack.timings/1, HACK-2458): one span per request, step
         // `service.request`, parented on the trace and span ids the client sends.
         // Emits nothing until the HACK-2458 record types land; no local type.
-        let result = answer(shared, &mut greeted, &request);
+        let result = answer(shared, &mut greeted, &request, &body, &stream);
         let written = reply_with_limit(&mut stream, &id, result, response_frame_limit(&request.op));
         drop(busy);
         if written.is_err() {
@@ -1365,7 +1414,13 @@ fn session(shared: &Shared, mut stream: UnixStream) {
     }
 }
 
-fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Value, Refusal> {
+fn answer(
+    shared: &Shared,
+    greeted: &mut bool,
+    request: &Request,
+    raw_body: &[u8],
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
     if request.v != u64::from(FRAME_VERSION) {
         return Err(("E_FRAME_VERSION", "Unsupported frame version."));
     }
@@ -1493,8 +1548,7 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
         "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
         "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
         "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
-        "graph.refresh_dependencies" => graph_refresh_dependencies_rpc(shared, &request.args),
-        "graph.exec" => graph_exec_rpc(shared, &request.args),
+        "graph.exec" => graph_exec_rpc(shared, raw_body, &request.args, stream),
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
         "graph.sleep" => {
             let run_id = parse_run_id(&request.args)?;
@@ -2521,26 +2575,9 @@ fn graph_run_selection_rpc(shared: &Shared, args: &Value) -> Result<Value, Refus
     }
 }
 
-fn graph_refresh_dependencies_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
-    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
-        (
-            "E_BAD_REQUEST",
-            "graph.refresh_dependencies requires run_id with optional report_lease_wait flag.",
-        )
-    })?;
-    let run_id = validate_run_id_str(&parsed.run_id)?;
-    let candidate = require_candidate(shared)?;
-    #[cfg(target_os = "macos")]
-    {
-        encode_lease_read(parsed.report_lease_wait, || {
-            crate::provider::graph::foreground::refresh_dependencies_request(candidate, run_id)
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (candidate, run_id, parsed.report_lease_wait);
-        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
-    }
+#[derive(Deserialize)]
+struct TypedArgsEnvelope<T> {
+    args: T,
 }
 
 #[derive(Deserialize)]
@@ -2560,13 +2597,29 @@ struct GraphExecArgs {
     report_lease_wait: bool,
 }
 
-fn graph_exec_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
-    let parsed: GraphExecArgs = serde_json::from_value(args.clone()).map_err(|_| {
-        (
+fn graph_exec_rpc(
+    shared: &Shared,
+    raw_body: &[u8],
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    if !args.is_object() {
+        return Err((
             "E_BAD_REQUEST",
             "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
-        )
-    })?;
+        ));
+    }
+    // Deserialize `args` directly from the original wire bytes so duplicate keys
+    // inside the args object (such as repeated pins or argv) are rejected before
+    // any serde_json::Value map normalization could collapse them.
+    let parsed: GraphExecArgs = serde_json::from_slice::<TypedArgsEnvelope<GraphExecArgs>>(raw_body)
+        .map(|envelope| envelope.args)
+        .map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+            )
+        })?;
     let run_id = validate_run_id_str(&parsed.run_id)?;
     if !is_valid_service_name(&parsed.service) {
         return Err(("E_BAD_REQUEST", "graph.exec requires a valid service name."));
@@ -2583,7 +2636,10 @@ fn graph_exec_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
     if parsed.argv.is_empty()
         || parsed.argv.len() > 256
         || parsed.argv[0].is_empty()
-        || parsed.argv.iter().any(|value| value.contains('\0'))
+        || parsed
+            .argv
+            .iter()
+            .any(|value| value.contains('\0') || value.len() > 16 * 1024)
         || parsed.argv.iter().map(String::len).sum::<usize>() > 65536
     {
         return Err((
@@ -2607,8 +2663,18 @@ fn graph_exec_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
         ));
     }
     let candidate = require_candidate(shared)?;
+    let client_live = || {
+        if peer_disconnected(stream) {
+            Err(CandidateError::new(
+                "service_client_disconnected",
+                "Service client disconnected before graph.exec began.",
+            ))
+        } else {
+            Ok(())
+        }
+    };
     encode_lease_read(parsed.report_lease_wait, || {
-        crate::provider::graph::service_exec_pinned(
+        crate::provider::graph::service_exec_pinned_checked(
             candidate,
             crate::provider::graph::PinnedServiceExecOptions {
                 run: run_id,
@@ -2620,6 +2686,7 @@ fn graph_exec_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
                 workdir: parsed.workdir.as_deref(),
                 timeout: Duration::from_secs(seconds),
             },
+            &client_live,
         )
     })
 }

@@ -825,21 +825,10 @@ fn serve_input<'a>(
                 let observer = crate::provider::engine::Observer::connect(candidate)?;
                 let root = super::directory(candidate, &receipt.run)?;
                 let (loaded_receipt, checked) = super::status::stable(&root, || {
-                    let (loaded, loaded_root) = super::load_at(
-                        super::inspection_root(candidate, &receipt.run)?,
-                        &receipt.run,
-                        observer.incarnation(),
-                    )?;
-                    if loaded_root.starts_with(candidate.state_root.join("run/graph-archive"))
-                        && loaded.phase != "removed"
-                    {
-                        return Err(super::error(
-                            "graph_confirmation_location",
-                            "An archived graph attempt is inspected only once it is removed.",
-                        ));
-                    }
-                    let checked = runtime.check_readonly(&observer, &loaded, &loaded_root);
-                    Ok((loaded, checked))
+                    let verified = super::verify_graph_using(candidate, &observer, &receipt.run)?;
+                    let checked =
+                        runtime.check_readonly(&observer, &verified.receipt, &verified.root);
+                    Ok((verified.receipt, checked))
                 })?;
                 let images = loaded_receipt
                     .resources

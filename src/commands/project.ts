@@ -267,7 +267,6 @@ import {
   type InitScaffoldFormat,
   initNativeNextSteps,
   nativeInitConfigIsRouted,
-  nativeInitEngineNotice,
   nativeInitPlaceholderNotice,
   nativeInitUncheckedComposeNotice,
   renderNativeHackFolderReadme,
@@ -6030,7 +6029,11 @@ async function finishNativeInit(opts: {
     );
   }
 
-  const next = initNativeNextSteps({ devHost: opts.devHost, routed });
+  const next = initNativeNextSteps({
+    devHost: opts.devHost,
+    routed,
+    backend: opts.backend,
+  });
   const configPath = `${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_CONFIG_FILENAME}`;
   if (opts.report === "note") {
     note(
@@ -6059,9 +6062,6 @@ async function finishNativeInit(opts: {
         : `Next: ${next.autoCommand}`,
     });
     logger.info({ message: next.routing });
-  }
-  if (opts.backend === "native") {
-    logger.warn({ message: nativeInitEngineNotice() });
   }
   return 0;
 }

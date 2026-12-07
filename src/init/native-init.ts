@@ -16,7 +16,10 @@ import {
   discoverProjectInputs,
   inspectProjectInputsAtRoot,
 } from "../lib/project-input-selection.ts";
-import { INIT_DEFAULT_SERVICE_IMAGE } from "./compose.ts";
+import {
+  INIT_DEFAULT_SERVICE_IMAGE,
+  type InitComposeBackend,
+} from "./compose.ts";
 import {
   type BackingServiceDetection,
   findExistingComposeFiles,
@@ -308,14 +311,17 @@ export function buildBackingServiceFindings(opts: {
 }
 
 /**
- * Follow-up commands `hack init` prints. Its routes need the global proxy to
- * be running first. A project with no HTTP route has nothing to open, so its
- * steps end with `hack ps`.
+ * Follow-up commands `hack init` prints. On Compose, routes need the global
+ * proxy to be running first; on the native engine, routes use the native HTTPS
+ * frontend (`hack doctor --browser-url` checks it). A project with no HTTP
+ * route has nothing to open, so its steps end with `hack ps`.
  */
 export function initNativeNextSteps(opts: {
   readonly devHost: string;
   /** Whether the project file has an HTTP route (default true). */
   readonly routed?: boolean;
+  /** Active runtime engine (default `compose`). */
+  readonly backend?: InitComposeBackend;
   /** Renders a command for the launcher the user ran. */
   readonly command?: (args: readonly string[]) => string;
 }): {
@@ -335,21 +341,20 @@ export function initNativeNextSteps(opts: {
       routing: `No service has an HTTP route, so there is nothing to open yet; add one under routes.http in ${NATIVE_CONFIG_PATH} to serve a service at ${opts.devHost}.`,
     };
   }
+  const routing =
+    opts.backend === "native"
+      ? `Routes for ${opts.devHost} use the native HTTPS frontend; check it with ${command(["doctor"])} --browser-url https://${opts.devHost}.`
+      : `Routes for ${opts.devHost} go through the global proxy, which must be running before ${up}; ${command(["global", "install"])} sets it up (needs sudo).`;
   return {
     commands: [validate, up, open],
     autoCommand: `${validate} && ${up} && ${open}`,
-    routing: `Routes for ${opts.devHost} go through the global proxy, which must be running before ${up}; ${command(["global", "install"])} sets it up (needs sudo).`,
+    routing,
   };
 }
 
 /** What a native placeholder scaffold is and what to change, in one sentence. */
 export function nativeInitPlaceholderNotice(): string {
   return `No runnable service was found in this repository, so ${NATIVE_CONFIG_PATH} has a placeholder service "app" (a Bun image running "bun run dev"). Set its image and command to how this project starts before hack up --detach.`;
-}
-
-/** Printed when the native engine is selected: the scaffold targets Compose. */
-export function nativeInitEngineNotice(): string {
-  return `The native engine is selected, and ${NATIVE_CONFIG_PATH} is written for the Compose engine. The native engine starts only images given as sha256: content IDs and does not start a project that sets oauth or open yet; hack config validate reports what it will not start.`;
 }
 
 /** `.hack/README.md` for a native-format project. */
@@ -366,7 +371,7 @@ export function renderNativeHackFolderReadme(opts: {
         image: INIT_DEFAULT_SERVICE_IMAGE,
         working_directory: "/app",
         command: { shell: "bun run dev -- --port 4000 --host 0.0.0.0" },
-        mounts: [{ source: ".", target: "/app", access: "read-write" }],
+        mounts: [{ source: ".", target: "/app", access: "read-only" }],
       },
     },
     routes: {

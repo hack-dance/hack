@@ -19,6 +19,11 @@ import {
   renderNativeHackFolderReadme,
 } from "../src/init/native-init.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
+import { nativeAuthoredImageReferences } from "../src/lib/native-authored-image-references.ts";
+import {
+  nativeStartPreview,
+  nativeStartRefusals,
+} from "../src/lib/native-authored-start-admission.ts";
 import { resolveNativeConfig } from "../src/lib/native-config-compiler.ts";
 import { assertNativeFormatProjectDirectory } from "../src/lib/project-input-selection.ts";
 import { upsertProjectRegistration } from "../src/lib/projects-registry.ts";
@@ -154,7 +159,7 @@ async function expectNothingWritten(fx: Fixture): Promise<void> {
   expect(await registeredNames(fx)).toEqual([]);
 }
 
-const APP_MOUNT = { source: ".", target: "/app", access: "read-write" };
+const APP_MOUNT = { source: ".", target: "/app", access: "read-only" };
 
 test(
   "init --auto writes one native-format project file by default, registers it, and it validates",
@@ -180,8 +185,6 @@ test(
       schema_version: 1,
       name: "acme-web",
       dev_host: "acme-web.hack.local",
-      oauth: { enabled: false, tld: "gy" },
-      open: { prefer: "auto" },
       services: {
         "acme-web": {
           image: "imbios/bun-node:latest",
@@ -361,7 +364,6 @@ test(
       "schema_version",
       "name",
       "dev_host",
-      "oauth",
       "services",
     ]);
     expect(Object.keys(config.services)).toHaveLength(1);
@@ -584,17 +586,115 @@ test(
 );
 
 test(
-  "with the native engine selected init says the file targets the Compose engine",
+  "init --auto for a plain Node project passes native config validate and start admission",
   async () => {
-    const fx = await fixture();
+    const fx = await fixture("node-demo");
+    await writeFile(
+      join(fx.repo, "package.json"),
+      `${JSON.stringify({
+        name: "node-demo",
+        private: true,
+        scripts: { dev: "node index.js" },
+      })}\n`
+    );
+    await writeFile(join(fx.repo, "index.js"), "console.log('ready');\n");
+
     const init = await hack(fx, ["init", "--auto"], {
       HACK_RUNTIME_BACKEND: "native",
     });
     expect(init.exitCode, init.output).toBe(0);
-    expect(init.output).toContain(
-      "The native engine is selected, and .hack/hack.config.json is written for the Compose engine."
-    );
     expect(init.output).toContain(NEXT_STEPS);
+    expect(init.output).toContain(
+      "hack doctor --browser-url https://node-demo.hack.local"
+    );
+    expect(init.output).not.toContain("written for the Compose engine");
+
+    const config = await readConfig(fx);
+    expect(Object.hasOwn(config, "open")).toBe(false);
+    expect(Object.hasOwn(config, "oauth")).toBe(false);
+    expect(config).toMatchObject({
+      schema_version: 1,
+      name: "node-demo",
+      services: {
+        "node-demo": {
+          mounts: [APP_MOUNT],
+        },
+      },
+      routes: {
+        http: {
+          "node-demo": {
+            service: "node-demo",
+            port: 3000,
+            hostname: "project",
+          },
+        },
+      },
+    });
+
+    // Validate through the CLI with the native engine selected, and verify the
+    // plan passes the native start admission and image-reference checks `up` uses.
+    const validate = await hack(fx, ["config", "validate", "--json"], {
+      HACK_RUNTIME_BACKEND: "native",
+    });
+    expect(validate.exitCode, validate.output).toBe(0);
+    const validated = JSON.parse(validate.stdout) as {
+      readonly ok: boolean;
+      readonly plan: unknown;
+      readonly routing_resolution: unknown;
+      readonly native_start?: { readonly unsupported: readonly string[] };
+    };
+    expect(validated.ok).toBe(true);
+    expect(
+      nativeStartRefusals(validated.plan, validated.routing_resolution, {
+        https: true,
+      })
+    ).toEqual([]);
+    expect(
+      nativeStartPreview(validated.plan, validated.routing_resolution, {
+        https: true,
+      })
+    ).toBeUndefined();
+    expect(nativeAuthoredImageReferences(validated.plan).refused).toEqual([]);
+
+    // With --oauth explicitly requested, oauth is emitted and still admitted on native.
+    const oauthFx = await fixture("node-oauth");
+    await writeFile(
+      join(oauthFx.repo, "package.json"),
+      `${JSON.stringify({
+        name: "node-oauth",
+        private: true,
+        scripts: { dev: "node index.js" },
+      })}\n`
+    );
+    const oauthInit = await hack(oauthFx, ["init", "--auto", "--oauth"], {
+      HACK_RUNTIME_BACKEND: "native",
+    });
+    expect(oauthInit.exitCode, oauthInit.output).toBe(0);
+    const oauthConfig = await readConfig(oauthFx);
+    expect(Object.hasOwn(oauthConfig, "open")).toBe(false);
+    expect(oauthConfig.oauth).toEqual({ enabled: true, tld: "gy" });
+    const oauthValidate = await hack(
+      oauthFx,
+      ["config", "validate", "--json"],
+      { HACK_RUNTIME_BACKEND: "native" }
+    );
+    expect(oauthValidate.exitCode, oauthValidate.output).toBe(0);
+    const oauthValidated = JSON.parse(oauthValidate.stdout) as {
+      readonly ok: boolean;
+      readonly plan: unknown;
+      readonly routing_resolution: unknown;
+    };
+    expect(oauthValidated.ok).toBe(true);
+    expect(
+      nativeStartRefusals(
+        oauthValidated.plan,
+        oauthValidated.routing_resolution,
+        { https: true }
+      )
+    ).toEqual([]);
+    expect(nativeAuthoredImageReferences(oauthValidated.plan).refused).toEqual(
+      []
+    );
   },
   SPAWN_TIMEOUT_MS
 );

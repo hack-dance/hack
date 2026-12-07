@@ -495,6 +495,12 @@ Docker removed a volume but before Hack saved the updated record. Dropping a
 record removes no data, and it happens only on a stopped instance with no
 pending operation.
 
+Hack saves the record without a volume before it deletes that volume's private
+storage-witness directory. A run that stops between the two leaves only an
+unrecorded directory, which the next `down --remove-data` deletes before it
+removes anything. If a run is interrupted, run `hack down --remove-data` again
+before the next `hack up`.
+
 ![down --remove-data: asking, stopping, checking, removing](state-charts/native-compose-down-remove-data.svg)
 
 The TLA+ model

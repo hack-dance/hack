@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, rename, rm, unlink } from "node:fs/promises";
+import { lstat, mkdir, readdir, rename, rm, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { isRecord } from "./guards.ts";
 import {
@@ -1420,8 +1420,10 @@ export type NativeComposeMutation = {
    * retained storage facts (name, storage key and engine birth), never a name
    * match. `verify` receives every target before any removal and refuses by
    * throwing; nothing is removed then. `remove` then receives one target at a
-   * time and must leave it absent; after each one the store drops that fact,
-   * and its witness slot, from the receipt. Once every target is gone the
+   * time and must leave it absent; after each one the store saves the receipt
+   * without that fact and witness, and only then retires its witness slot
+   * (a recorded witness with no slot would never settle). Slots an earlier,
+   * interrupted run left unrecorded are retired first. Once every target is gone the
    * receipt is reset to a fresh instance, so the next `up` creates new volumes.
    * A failure part-way keeps the facts of the targets not yet removed. A
    * receipt that never recorded storage is unchanged; one with an empty list
@@ -1439,7 +1441,8 @@ export type NativeComposeMutation = {
    * volumes the engine no longer lists, so the stop's ownership check, which
    * requires every retained volume, can run again after a removal whose
    * outcome was lost (a cancelled probe, or a crash before the receipt save).
-   * Dropping a fact removes no data. Runs only on a settled, stopped receipt;
+   * Dropping a fact removes no data; the witness slots are retired after the
+   * receipt is saved. Runs only on a settled, stopped receipt;
    * otherwise it changes nothing. `absent` returns the names of the given
    * targets that no volume has. Returns the names dropped.
    */
@@ -1561,21 +1564,68 @@ async function requireSettledStop(state: Receipt): Promise<void> {
   }
 }
 
-/**
- * `state` without the facts of `names`, after removing their witness slots
- * (each slot names a volume that no longer exists).
- */
-async function dropRetainedVolumes(opts: {
-  readonly state: Receipt;
-  readonly names: readonly string[];
-  readonly slots: string;
-}): Promise<Receipt> {
-  let next = opts.state;
-  for (const name of opts.names) {
+/** `state` without the facts and witnesses of `names`. */
+function receiptWithoutVolumes(
+  state: Receipt,
+  names: readonly string[]
+): Receipt {
+  let next = state;
+  for (const name of names) {
     next = receiptWithoutVolume(next, name);
-    await rm(join(opts.slots, hash(name)), { recursive: true, force: true });
   }
   return next;
+}
+
+const SLOT_NAME = /^[0-9a-f]{64}$/;
+
+/**
+ * Retire the witness slots of `names`. Call only after a saved receipt no
+ * longer records them: a recorded v3 witness whose slot is gone reads as
+ * pending carrier work, so the stop never settles again and the next retry
+ * cannot forget or remove the volume. A slot left behind by an interruption
+ * here is retired by `retireUnrecordedSlots` on the next removal.
+ */
+async function retireSlots(opts: {
+  readonly slots: string;
+  readonly names: readonly string[];
+}): Promise<void> {
+  for (const name of opts.names) {
+    await rm(join(opts.slots, hash(name)), { recursive: true, force: true });
+  }
+}
+
+/**
+ * Retire every slot of this instance that `state` does not record. Call only
+ * under the mutation lock from a settled stop: no seed is in progress, so an
+ * unrecorded slot names no engine object, and left behind it would refuse
+ * the next seed's exclusive slot creation for the same fixed name.
+ */
+async function retireUnrecordedSlots(opts: {
+  readonly slots: string;
+  readonly state: Receipt;
+}): Promise<void> {
+  const recorded = new Set(
+    [...(opts.state.storage ?? []), ...(opts.state.storageWitnesses ?? [])].map(
+      (entry) => hash(entry.name)
+    )
+  );
+  const entries = await readdir(opts.slots, { withFileTypes: true }).catch(
+    (error: unknown) => {
+      if (hasCode(error, "ENOENT")) {
+        return [];
+      }
+      throw error;
+    }
+  );
+  for (const entry of entries) {
+    if (
+      entry.isDirectory() &&
+      SLOT_NAME.test(entry.name) &&
+      !recorded.has(entry.name)
+    ) {
+      await rm(join(opts.slots, entry.name), { recursive: true, force: true });
+    }
+  }
 }
 
 /** The retained names among `targets` that `absent` reports gone. */
@@ -3167,8 +3217,11 @@ async function openStore(opts: {
                   return 0;
                 }
                 const targets = state.storage;
-                await captured.verify(structuredClone(targets));
                 const slots = join(instanceRoot, "storage-witnesses");
+                // An earlier run may have saved a receipt and stopped before
+                // retiring the slot it no longer records.
+                await retireUnrecordedSlots({ slots, state });
+                await captured.verify(structuredClone(targets));
                 let latest = state;
                 for (const target of targets) {
                   requireActive();
@@ -3180,15 +3233,12 @@ async function openStore(opts: {
                   await captured.remove(structuredClone(target));
                   // The volume is gone: its fact and witness slot no longer
                   // name an engine object. A kept fact would refuse every
-                  // later command, whose ownership check requires it.
-                  const next = receiptWithoutVolume(latest, target.name);
-                  await rm(join(slots, hash(target.name)), {
-                    recursive: true,
-                    force: true,
-                  });
+                  // later command, whose ownership check requires it. The
+                  // receipt is saved first; see `retireSlots`.
                   await check();
-                  await save(next);
+                  await save(receiptWithoutVolume(latest, target.name));
                   latest = await receipt();
+                  await retireSlots({ slots, names: [target.name] });
                 }
                 requireActive();
                 await check();
@@ -3224,13 +3274,12 @@ async function openStore(opts: {
                 if (JSON.stringify(await receipt()) !== JSON.stringify(state)) {
                   return refuse();
                 }
-                const next = await dropRetainedVolumes({
-                  state,
-                  names: gone,
-                  slots: join(instanceRoot, "storage-witnesses"),
-                });
                 await check();
-                await save(next);
+                await save(receiptWithoutVolumes(state, gone));
+                await retireSlots({
+                  slots: join(instanceRoot, "storage-witnesses"),
+                  names: gone,
+                });
                 return gone;
               });
             },

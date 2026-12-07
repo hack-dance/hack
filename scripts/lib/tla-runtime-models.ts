@@ -4797,7 +4797,7 @@ const contracts: readonly ModelContract[] = [
     // controls show a full removal and a reported partial one.
     name: "native-compose-remove-data",
     module: "RemoveData",
-    states: 57,
+    states: 69,
     invariant: "OnlyOwned",
     fields: ['pc = "removing"', "removedForeign = TRUE", "similar = TRUE"],
     negativeWorkers: 1,
@@ -4817,6 +4817,18 @@ const contracts: readonly ModelContract[] = [
           'pc = "removing"',
           "stopConfirmed = FALSE",
           "removedForeign = FALSE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "slot-first",
+        negative: true,
+        invariant: "WitnessHasSlot",
+        fields: [
+          'pc = "removing"',
+          "retained = {a, b}",
+          "removed = {a}",
+          "slots = {b}",
         ],
         workers: 1,
       },

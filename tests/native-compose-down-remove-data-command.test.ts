@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "../src/lib/guards.ts";
 import { openNativeComposeGenerationStore } from "../src/lib/native-compose-generation.ts";
@@ -127,6 +128,26 @@ async function addSimilarForeignVolume(root: string, owned: Row): Promise<Row> {
   );
   return foreign;
 }
+
+/** The base instance's private witness slot for volume `name`. */
+async function witnessSlot(root: string, name: string): Promise<string> {
+  const base = join(root, ".hack", ".internal", "native-compose");
+  const instances = (await readdir(base)).filter((entry) =>
+    /^[0-9a-f]{64}$/.test(entry)
+  );
+  expect(instances).toHaveLength(1);
+  return join(
+    base,
+    instances[0] ?? "",
+    "storage-witnesses",
+    createHash("sha256").update(name).digest("hex")
+  );
+}
+const exists = (path: string) =>
+  stat(path).then(
+    () => true,
+    () => false
+  );
 
 test(
   "a running project stops, then only its owned volume is removed; a similar foreign volume is kept and the next up starts empty",
@@ -474,6 +495,113 @@ test(
       generation: null,
       retainedStorage: null,
     });
+  },
+  WORKFLOW_BUDGET_MS
+);
+
+test(
+  "a receipt save that fails after a removal keeps the enrolled witness slot; a retry forgets the gone volume and the next up starts",
+  async () => {
+    const { root, owned } = await started();
+    const [volume] = owned;
+    if (!volume) {
+      throw new Error("Expected the owned volume");
+    }
+    const stopped = await command(root, ["down", "--json"]);
+    expect(stopped.code, stopped.stdout + stopped.stderr).toBe(0);
+    const slot = await witnessSlot(root, volume.name);
+    expect(await exists(slot)).toBe(true);
+    // The volume goes, then the store's private ignore file changes, so the
+    // store's own check before the receipt save refuses. The file is put
+    // back before the mutation lock is released.
+    const ignore = join(
+      root,
+      ".hack",
+      ".internal",
+      "native-compose",
+      ".gitignore"
+    );
+    const original = await Bun.file(ignore).text();
+    const store = await openNativeComposeGenerationStore({
+      projectRoot: root,
+      instance: null,
+      mode: "saved",
+    });
+    try {
+      await store.withMutation(async (mutation) => {
+        const failed = await mutation
+          .removeRetainedData({
+            verify: async () => undefined,
+            remove: async () => {
+              await Bun.write(join(root, "volumes"), "[]");
+              await appendFile(ignore, "changed\n");
+            },
+          })
+          .then(
+            () => false,
+            () => true
+          );
+        await Bun.write(ignore, original);
+        expect(failed).toBe(true);
+      });
+    } finally {
+      await store.close();
+    }
+    // The receipt still records the volume and its v3 witness, so the slot
+    // must stay: a recorded witness with no slot never settles, and the
+    // retry could neither forget nor remove the volume.
+    expect((await savedState(root)).retainedStorage).toHaveLength(1);
+    expect(await exists(slot)).toBe(true);
+    const retry = await removeData(root);
+    expect(retry.code, retry.stdout + retry.stderr).toBe(0);
+    expect(JSON.parse(retry.stdout).data).toMatchObject({
+      status: "stopped",
+      removedVolumes: [],
+      absentVolumes: [volume.name],
+    });
+    expect(await exists(slot)).toBe(false);
+    expect(await savedState(root)).toMatchObject({
+      generation: null,
+      retainedStorage: null,
+    });
+    const again = await up(root);
+    expect(again.code, again.stdout + again.stderr).toBe(0);
+  },
+  WORKFLOW_BUDGET_MS
+);
+
+test(
+  "a witness slot left after its record was saved away (a crash) is retired by the retry, so the next up can create it again",
+  async () => {
+    const { root, owned } = await started(["cache", "data"]);
+    await Bun.write(join(root, "fault-volume-rm-after"), "1");
+    const partial = await removeData(root);
+    expect(partial.code).toBe(1);
+    const removed = (await volumeRemovals(root))[0]?.[2];
+    const kept = owned.find((row) => row.name !== removed);
+    if (!(removed && kept)) {
+      throw new Error("Expected one removed and one kept volume");
+    }
+    expect(await volumes(root)).toEqual([kept]);
+    const slot = await witnessSlot(root, removed);
+    expect(await exists(slot)).toBe(false);
+    // As if the run died after saving the receipt without the removed volume
+    // and before retiring its slot.
+    await mkdir(slot, { mode: 0o700 });
+    await rm(join(root, "fault-volume-rm-after"));
+    const retry = await removeData(root);
+    expect(retry.code, retry.stdout + retry.stderr).toBe(0);
+    expect(JSON.parse(retry.stdout).data).toMatchObject({
+      status: "stopped",
+      removedVolumes: [kept.name],
+      absentVolumes: [],
+    });
+    expect(await exists(slot)).toBe(false);
+    expect(await exists(await witnessSlot(root, kept.name))).toBe(false);
+    // A slot left behind would refuse this seed's exclusive slot creation.
+    const again = await up(root);
+    expect(again.code, again.stdout + again.stderr).toBe(0);
+    expect(await volumes(root)).toHaveLength(2);
   },
   WORKFLOW_BUDGET_MS
 );

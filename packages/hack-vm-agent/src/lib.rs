@@ -66,6 +66,23 @@ struct Registry {
 struct AdmissionState {
     closed: bool,
     in_flight: usize,
+    shutdown_in_flight: bool,
+    shutdown_completed: bool,
+}
+
+struct ShutdownFlightGuard<'a> {
+    agent: &'a Agent,
+}
+
+impl Drop for ShutdownFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .agent
+            .admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.shutdown_in_flight = false;
+    }
 }
 
 struct AdmissionGuard<'a> {
@@ -384,28 +401,38 @@ impl Agent {
     pub fn dispatch(&self, req: Request) -> Response {
         use Request::*;
         if let Shutdown { sync_first } = req {
-            let first_shutdown = {
+            let admitted_shutdown = {
                 let mut state = self
                     .admission
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.closed {
+                if state.shutdown_completed || state.shutdown_in_flight {
                     false
                 } else {
                     state.closed = true;
+                    state.shutdown_in_flight = true;
                     self.admission_closed.store(true, Ordering::Release);
                     true
                 }
             };
-            if !first_shutdown {
+            if !admitted_shutdown {
                 return Response::Conflict {};
             }
+            let _flight_guard = ShutdownFlightGuard { agent: self };
             // Close sub-registry admission immediately and settle all in-flight workloads
             // before syncing and reporting `ShuttingDown`. If cleanup cannot settle within
-            // budget, fail closed with `Unknown` rather than claiming a clean shutdown.
+            // budget, fail closed with `Unknown` while keeping workload admission closed so
+            // the host can retry `Shutdown` once lingering workloads finish.
             self.close_subregistry_admission();
             if !self.run_shutdown_cleanup_once(false) {
                 return Response::Unknown {};
+            }
+            {
+                let mut state = self
+                    .admission
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.shutdown_completed = true;
             }
             let reply = power::prepare_shutdown(self.system.as_ref(), sync_first);
             self.system.on_shutdown();
@@ -848,13 +875,13 @@ impl Write for FdExchange<'_> {
 /// Serve a single accepted client socket descriptor (`AF_UNIX` or `AF_VSOCK`)
 /// until peer disconnect, protocol violation, or shutdown.
 pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
-    if agent.is_admission_closed() || agent.is_shutting_down() {
+    if agent.is_shutting_down() {
         return;
     }
     let mut io = FdExchange {
         fd,
         deadline: Instant::now() + Duration::from_secs(10),
-        shutdown: Some(&agent.admission_closed),
+        shutdown: Some(&agent.shutdown),
     };
     let Ok(Frame {
         channel: 0,
@@ -869,7 +896,7 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
     else {
         return;
     };
-    if agent.is_admission_closed() || agent.is_shutting_down() {
+    if agent.is_shutting_down() {
         return;
     }
     io.deadline = Instant::now() + Duration::from_secs(10);
@@ -903,11 +930,11 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
     }
     let mut last = 0;
     loop {
-        if agent.is_admission_closed() || agent.is_shutting_down() {
+        if agent.is_shutting_down() {
             return;
         }
         io.deadline = Instant::now() + Duration::from_secs(10);
-        io.shutdown = Some(&agent.admission_closed);
+        io.shutdown = Some(&agent.shutdown);
         let Ok(Frame {
             channel,
             end: true,
@@ -1020,7 +1047,7 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
                 continue;
             }
         };
-        if agent.is_admission_closed() || agent.is_shutting_down() {
+        if agent.is_shutting_down() {
             continue;
         }
         if peers.load(Ordering::Relaxed) >= 16 {
@@ -1131,7 +1158,7 @@ pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
         }
         // SAFETY: `conn_raw` is a newly accepted valid fd owned exclusively by `conn_fd`.
         let conn_fd = unsafe { OwnedFd::from_raw_fd(conn_raw) };
-        if agent.is_admission_closed() || agent.is_shutting_down() {
+        if agent.is_shutting_down() {
             continue;
         }
         if peers.load(Ordering::Relaxed) >= 16 {
@@ -1587,7 +1614,15 @@ mod tests {
     }
 
     struct SettlingContainerOps {
-        settles: bool,
+        remaining_failures: AtomicUsize,
+    }
+
+    impl SettlingContainerOps {
+        fn new(failures_before_settle: usize) -> Self {
+            Self {
+                remaining_failures: AtomicUsize::new(failures_before_settle),
+            }
+        }
     }
 
     impl ContainerOps for SettlingContainerOps {
@@ -1599,7 +1634,19 @@ mod tests {
         }
 
         fn stop_all_containers(&self) -> bool {
-            self.settles
+            let mut cur = self.remaining_failures.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.remaining_failures.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return false,
+                    Err(next) => cur = next,
+                }
+            }
+            true
         }
     }
 
@@ -1615,17 +1662,102 @@ mod tests {
             "6.12.0".into(),
             system.clone(),
         )
-        .with_containers(Arc::new(SettlingContainerOps { settles: false }));
+        .with_containers(Arc::new(SettlingContainerOps::new(1)));
         assert_eq!(
             stuck_agent.dispatch(Request::Shutdown { sync_first: false }),
             Response::Unknown {}
         );
+        // Workload admission remains closed while retryable Shutdown succeeds once settled.
+        assert_eq!(
+            stuck_agent.dispatch(Request::List {}),
+            Response::Conflict {}
+        );
+        assert_eq!(
+            stuck_agent.dispatch(Request::Shutdown { sync_first: false }),
+            Response::ShuttingDown {}
+        );
+        // Subsequent Shutdown after completion is rejected cleanly.
+        assert_eq!(
+            stuck_agent.dispatch(Request::Shutdown { sync_first: false }),
+            Response::Conflict {}
+        );
 
         let clean_agent = Agent::new("boot-1".into(), "inc-2".into(), "6.12.0".into(), system)
-            .with_containers(Arc::new(SettlingContainerOps { settles: true }));
+            .with_containers(Arc::new(SettlingContainerOps::new(0)));
         assert_eq!(
             clean_agent.dispatch(Request::Shutdown { sync_first: false }),
             Response::ShuttingDown {}
         );
+    }
+
+    #[test]
+    fn shutdown_retry_over_listener_succeeds_after_initial_unsettled_cleanup() {
+        let sock_dir = PathBuf::from(format!("/tmp/hva-rs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sock_dir);
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("a.sock");
+
+        let system = Arc::new(TestSystemOps {
+            proc_root: PathBuf::from("/proc"),
+        });
+        let agent = Arc::new(
+            Agent::new(
+                "12345678-0000-4000-a000-000000000011".into(),
+                "12345678-0000-4000-a000-000000000012".into(),
+                "6.12.0".into(),
+                system,
+            )
+            .with_containers(Arc::new(SettlingContainerOps::new(1))),
+        );
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server_agent = agent.clone();
+        let server = thread::spawn(move || serve_listener(listener, server_agent));
+
+        let call_over_new_conn = |requests: &[Request]| -> Vec<Response> {
+            let stream = UnixStream::connect(&sock_path).unwrap();
+            let mut io = FdExchange {
+                fd: stream.as_fd(),
+                deadline: Instant::now() + Duration::from_secs(2),
+                shutdown: None,
+            };
+            write_frame(
+                &mut io,
+                0,
+                true,
+                &Request::Hello {
+                    min: 1,
+                    max: 2,
+                    capabilities: AGENT_CAPABILITIES,
+                },
+            )
+            .unwrap();
+            let welcome: Frame<Response> = read_frame(&mut io).unwrap();
+            assert!(matches!(welcome.message, Response::Welcome { .. }));
+            let mut replies = Vec::with_capacity(requests.len());
+            for (idx, req) in requests.iter().enumerate() {
+                let ch = u32::try_from(idx + 1).unwrap();
+                write_frame(&mut io, ch, true, req).unwrap();
+                let resp: Frame<Response> = read_frame(&mut io).unwrap();
+                replies.push(resp.message);
+            }
+            replies
+        };
+
+        // 1. First Shutdown fails to settle -> returns Unknown, listener stays alive.
+        assert_eq!(
+            call_over_new_conn(&[Request::Shutdown { sync_first: false }]),
+            vec![Response::Unknown {}]
+        );
+
+        // 2. A fresh client connection is accepted; workload requests stay closed (Conflict),
+        //    while retrying Shutdown settles cleanly and shuts down the listener.
+        assert_eq!(
+            call_over_new_conn(&[Request::List {}, Request::Shutdown { sync_first: false }]),
+            vec![Response::Conflict {}, Response::ShuttingDown {}]
+        );
+
+        server.join().unwrap().unwrap();
+        assert!(agent.is_shutting_down());
+        let _ = fs::remove_dir_all(&sock_dir);
     }
 }

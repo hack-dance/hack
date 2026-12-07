@@ -146,7 +146,11 @@ Listening on port 443 alone does not satisfy this check. See
 [Caddy's automatic HTTPS contract](https://caddyserver.com/docs/automatic-https).
 Rendering labels or receiving a successful Compose exit does not prove routing.
 This path does not start or repair global services, change DNS, install trust, or
-open a browser. Arbitrary external Docker writers are outside the cooperative
+open a browser. When the first ingress read of a routed `up` or `restart` fails
+because the `hack-dev` network or the global proxy's `caddy` container is missing,
+or a proxy container is stopped, the command refuses with `E_GLOBAL_INFRA_DOWN`
+naming `hack global install` (or `hack global up` for a stopped proxy) before any
+hostname claim. Any other admission failure keeps its routing refusal. Arbitrary external Docker writers are outside the cooperative
 claim boundary; fresh inventory checks detect observed collisions.
 
 Each inventory check makes two passes. A pass lists every container on the engine

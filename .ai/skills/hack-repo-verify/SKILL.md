@@ -103,6 +103,25 @@ on hosted Linux CI (#1422). State each such row's platform with
 `tests/helpers/native-authored-platform.ts` (`unsupportedEverywhere`, `supportedOnMacos`,
 `refusedOnMacosAs`); they check the row against the source's macOS form checks on any host.
 
+For native lifecycle regressions, choose the boundary the change affects:
+
+- If guest exec can be blocked, exercise ordinary `down` with a foreground owner
+  and live in-container relay, including interrupted cleanup. Direct graph
+  cleanup can miss an earlier exec in the owner path.
+- For guest RPCs that unlock admission, derive terminal and uncertain replies
+  from the pinned provider. Cover both transport failures and timeout replies
+  returned by the guest.
+- When receipts gain mutable progress, interrupt after each new durable write.
+  Retry against the original enrollment and verify that progress is accepted and
+  unrelated identity drift is refused.
+- For generation-bound readiness or mutations, test a different run ID and a
+  restore that reuses the run ID with different container identities. Check the
+  selection at the effect boundary and verify that a stale request leaves the
+  replacement untouched.
+- For receipt-pinned guest helpers, exercise a warm cache after the staged file
+  vanishes, and reboot into a newer bundle with guest tmpfs cleared. Verify exact
+  helper identity or refusal before allocation.
+
 After merging runtime changes, run the whole `bun run test:local` suite on the
 merged tree, not only the previously touched test filters. A clean text merge can
 break source-order/model-binding tests when an entry point becomes a wrapper.
@@ -131,6 +150,12 @@ require the exact pin. The nextest test group preserves
 the admission-pool tests' serialized host-wide disk probes. A manual CI dispatch
 with `rust_repetitions=20` runs 20 consecutive default and 20 all-feature Mac suites,
 stopping at the first failure, and preserves per-pass JUnit counts/timings.
+
+For shared fixture paths, check the final name after any truncation. Preserve
+process and fixture identity, and guard against paths left by earlier runs.
+Use `ci:mac` for macOS-only candidate fixtures. Scope injected faults to the
+launching invocation and verify attribution with two overlapping callers in
+one process. Nextest's process isolation cannot exercise that overlap.
 
 `bun run test:local` does not enable `native-stream-relay`, so
 `stream_relay_contract` reports zero tests. This default pass does not qualify the
@@ -231,6 +256,10 @@ pinned corpus published for that version.
 Read [CI](../../../.github/workflows/ci.yml) for current hosted gates. A local pass
 does not mean CI ran.
 
+When a new PR job is meant to block merges, inspect the target branch's effective
+rules and trace the job into a required check. Verify that the check rejects
+failure, cancellation and missing evidence for a selected job.
+
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
 light PRs run only the four Linux shards and report selected macOS paths as
 deferred to the integration run. `ci:mac`/`ci:e2e` opt into selected tiers;
@@ -268,13 +297,21 @@ slowest files. Each shard first checks that the eight shards cover the files
 `bun scripts/test-shard.ts run --shard=i/8`. To check the split after adding
 or moving tests, run `bun scripts/test-shard.ts verify --count=8`. To refresh the
 durations, download the `test-shard-durations-<i>` artifacts and run
-`bun scripts/test-shard.ts update-durations --source=<run> <files>`. A per-file
+`bun scripts/test-shard.ts update-durations --source=<run> <files>`. If a shard
+starts overrunning, count missing timing entries and compare elapsed times for
+the same planned file prefix. Refresh weights from multiple passing hosted runs
+on the affected platform before raising limits. A per-file
 process does not share module state with other files, unlike one `bun test` run. Existing unsupported remote/gateway/native-app checks are
 not default local-product requirements; use them only for explicitly scoped work.
 
 ## Verify the verifier
 
 Treat unavailable prerequisites, ignored tests, cached results and timeouts explicitly.
+For socket-shutdown tests under nextest, assert actual EOF and let the CI
+watchdog bound hangs. For process-group teardown, use the production census
+to distinguish retired zombies from live members and report the last usable
+process state on failure.
+
 Before an ignored native graph fixture, read its prerequisites in the
 [runtime README](../../../packages/runtime-core/README.md). Some fixtures require
 a caller-prepared pool: use the managed provider, engine and network-tool setup,

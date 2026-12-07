@@ -926,10 +926,13 @@ function commandFailure(options: {
     if (lost) {
       throw lost;
     }
-    if (options.error instanceof NativeAuthoredLeaseReleaseRefusedError) {
+    if (
+      options.error instanceof NativeAuthoredLeaseReleaseRefusedError ||
+      options.error instanceof NativeAuthoredTakeoverDownAfterFailedError
+    ) {
       throw new HackCliError({
         code: "E_LIFECYCLE_FAILED",
-        message: NATIVE_AUTHORED_LEASE_RELEASE_REFUSED,
+        message: options.error.message,
       });
     }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
@@ -1418,6 +1421,26 @@ class NativeAuthoredLeaseReleaseRefusedError extends Error {
   }
 }
 
+/**
+ * What `hack down` says when it took over a lost frontend's stop and the
+ * run's `down.after` hook failed (HACK-2780, HACK-3035). The project is
+ * stopped, so it sends the user to no recovery command.
+ */
+export function nativeAuthoredTakeoverDownAfterFailed(): string {
+  return `The project is stopped and its data is kept, but its down.after hook failed. Nothing else is pending, so ${currentLauncherCommand(["down", "--recover"])} is not needed. Fix the down.after hook in the project file before the next stop; ${currentLauncherCommand(["up"])} starts the project again.`;
+}
+
+/**
+ * A takeover stop whose `down.after` hook failed (HACK-3035). A class of its
+ * own so the stop catch-all, which replaces every other error with the
+ * "stop is unconfirmed" text, reports this one as it is.
+ */
+class NativeAuthoredTakeoverDownAfterFailedError extends Error {
+  constructor() {
+    super(nativeAuthoredTakeoverDownAfterFailed());
+  }
+}
+
 async function runStop(input: LifecycleInput): Promise<number> {
   const context = await downContext(input);
   if (await homeAbsentNothingRetained(input)) {
@@ -1480,11 +1503,7 @@ async function runStop(input: LifecycleInput): Promise<number> {
       );
       if (downAfterFailed) {
         logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
-        throw new HackCliError({
-          code: "E_LIFECYCLE_FAILED",
-          message:
-            "Native project stopped with data retained, but its down.after hook failed. The stopped generation was retired; nothing else is pending.",
-        });
+        throw new NativeAuthoredTakeoverDownAfterFailedError();
       }
       return await reportDown(input, context, outcome);
     }

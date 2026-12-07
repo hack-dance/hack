@@ -5,6 +5,11 @@ import type { RuntimeBaseOptions } from "../backends/runtime-backend.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
 import {
+  type ComposeLogRecordWriter,
+  composeLogRecordSink,
+  createComposeLogRecordWriter,
+} from "../ui/compose-log-records.ts";
+import {
   selectLifecycleAddress,
   writeLifecycleStarted,
   writeLifecycleStopped,
@@ -800,14 +805,73 @@ async function runSavedProcess(opts: {
       }
     );
   }
+  return await runSavedLogs(opts);
+}
+
+/**
+ * The `hack.logs.v1` writer for saved `logs --json`, or null for plain logs:
+ * the records a Compose-format project gets, from the same writer. `project`
+ * is the Compose project, as `ps --json` reports it.
+ */
+function savedLogRecords(opts: {
+  readonly options: NativeComposeCommandOptions;
+  readonly generation: NativeComposeGeneration;
+  readonly follow: boolean;
+}): ComposeLogRecordWriter | null {
+  const { options, generation, follow } = opts;
+  if (options.logFormat !== "json") {
+    return null;
+  }
+  const project = generation.identity.composeProject;
+  return createComposeLogRecordWriter({
+    projectName: project,
+    streamContext: {
+      backend: "compose",
+      project,
+      ...(options.instance ? { branch: options.instance } : {}),
+      ...(options.service ? { services: [options.service] } : {}),
+      follow,
+    },
+  });
+}
+
+async function runSavedLogs(
+  opts: Parameters<typeof runSavedProcess>[0]
+): Promise<number> {
+  const { options, generation, document, base } = opts;
   if (options.service) {
     requireService(document, options.service);
   }
-  return await run(
+  const follow = options.follow ?? true;
+  const records = savedLogRecords({ options, generation, follow });
+  let streaming = false;
+  let interrupted = false;
+  let hooks: Pick<RunOptions, "outputSink" | "onSpawn" | "onExit"> =
+    opts.onLogsCancelled
+      ? { onExit: reportLogsCancelled(opts.onLogsCancelled) }
+      : {};
+  if (records) {
+    const reportCancelled = hooks.onExit;
+    hooks = {
+      outputSink: composeLogRecordSink(records),
+      // The stream starts once the reader runs: a refusal before that stays
+      // one error envelope.
+      onSpawn: () => {
+        streaming = true;
+        records.start();
+        return Promise.resolve();
+      },
+      onExit: async (event) => {
+        interrupted = event.cancelled;
+        await reportCancelled?.(event);
+      },
+    };
+  }
+  const code = await run(
     [
       ...composeArgs(generation),
       "logs",
-      ...((options.follow ?? true) ? ["--follow"] : []),
+      ...(follow ? ["--follow"] : []),
       "--tail",
       String(options.tail ?? 200),
       "--timestamps",
@@ -820,12 +884,16 @@ async function runSavedProcess(opts: {
       stdin: "ignore",
       forwardSignals: true,
       signal: opts.signal,
-      ...((options.follow ?? true) ? {} : { timeoutMs: 15_000 }),
-      ...(opts.onLogsCancelled
-        ? { onExit: reportLogsCancelled(opts.onLogsCancelled) }
-        : {}),
+      ...(follow ? {} : { timeoutMs: 15_000 }),
+      ...hooks,
     }
   );
+  // A signal ends the stream without an `end` line; every line written before
+  // it is a whole record (docs/reference/logs-json.md).
+  if (records && streaming && !interrupted) {
+    records.end(code);
+  }
+  return code;
 }
 
 /**

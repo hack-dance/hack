@@ -33,7 +33,10 @@ fail with `E_LOGGING_OFF`; they are unavailable in slim environments.
 `--services api,worker` reads several services at once. For scripts,
 `hack logs --json` is a stable line-per-event stream; `--max-line-bytes <n>`
 bounds each line. The stream's fields are in the "Logs JSON stream" reference
-page of the current source.
+page of the current source. A native-format project on the Compose backend
+writes the same stream for `hack logs --json`, with its service argument,
+`--follow`, `--no-follow` and `--tail`; `--services`, `--since`, `--until` and
+`--max-line-bytes` are not supported there yet.
 
 ## Stop
 

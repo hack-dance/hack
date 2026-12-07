@@ -97,9 +97,12 @@ With the native engine selected, `hack config validate` also says when a valid
 native-format project will not start there yet. A native-format project with one
 HTTP route on the project hostname starts on the native engine and answers at
 `https://<project>.<domain>` through native HTTPS; `hack up` reports it ready once
-that address answers, and `hack down` stops it answering. Native HTTPS must be
-configured, and the project must have no host processes, host bindings, `oauth`,
-alias, `open` preference or branch instance. Lifecycle hooks work with a route:
+that address answers, and `hack down` stops it answering. With `oauth.enabled`
+the route also answers at the OAuth alias host the configuration derives (for
+example `https://<project>.hack.gy`), and `hack up` waits for both hosts. Native
+HTTPS must be configured, and the project must have no host processes, host
+bindings, authored alias (`routes.aliases`, `routes.oauth_alias`), `open`
+preference or branch instance. Lifecycle hooks work with a route:
 `up.before` runs before anything is published, `up.after` runs once the address
 answers, and the down hooks run as in any other stop. A project that sets `open`,
 has routes of any other shape, or has a route on a machine where native HTTPS is
@@ -113,7 +116,8 @@ and `error.detail.reasons` has one sentence for each cause; read those, not the
 message text. Both are absent when `hack up` cannot name the cause.
 `hack ps` shows the address of a running routed project in the row of its routed
 service. `hack open` opens that address, and `hack open --json` prints it, whether
-or not the project is running.
+or not the project is running. With `oauth.enabled` that address is the OAuth
+alias host; `hack open --prefer dev` gives the project host.
 "Answers" means the service returned a status below 500 to one request made
 through the route. When it does not within 30 seconds, `hack up` stops the
 project and names the route, the service's port and what the last request

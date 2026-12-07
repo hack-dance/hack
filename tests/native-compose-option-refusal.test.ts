@@ -18,6 +18,7 @@ test("accepts plain and detached up, and the saved commands without options", ()
     { operation: "down", recover: true },
     { operation: "ps" },
     { operation: "logs", logFormat: "plain" },
+    { operation: "logs", logFormat: "json" },
     { operation: "exec", refusedOptions: [], unsupportedOptions: false },
   ] as const) {
     expect(nativeComposeOptionRefusal(input)).toBeNull();
@@ -61,15 +62,12 @@ test("a service argument names the whole-project command", () => {
   );
 });
 
-test("a structured log format names its flag and the plain form", () => {
-  expect(
-    nativeComposeOptionRefusal({ operation: "logs", logFormat: "json" })
-  ).toBe(
-    "hack logs: --json is not supported for a native-format project on the Compose backend yet. Run hack logs for plain lines."
-  );
+test("--pretty logs name the flag and the two forms that work", () => {
   expect(
     nativeComposeOptionRefusal({ operation: "logs", logFormat: "pretty" })
-  ).toContain("--pretty");
+  ).toBe(
+    "hack logs: --pretty is not supported for a native-format project on the Compose backend yet. Run hack logs for plain lines or hack logs --json for records."
+  );
 });
 
 test("env and profile on a saved command name the given flags only", () => {
@@ -100,7 +98,7 @@ test("no refusal uses internal words", () => {
   const lines = [
     nativeComposeOptionRefusal({ operation: "up", unsupportedOptions: true }),
     nativeComposeOptionRefusal({ operation: "up", services: ["web"] }),
-    nativeComposeOptionRefusal({ operation: "logs", logFormat: "json" }),
+    nativeComposeOptionRefusal({ operation: "logs", logFormat: "pretty" }),
     nativeComposeOptionRefusal({ operation: "exec", overlay: "x" }),
     nativeComposeOptionRefusal({ operation: "ps", recover: true }),
   ];

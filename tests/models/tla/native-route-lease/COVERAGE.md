@@ -5,6 +5,9 @@ shared HTTPS lease (HACK-2908), after the run's graph owner published the route
 and reported ready (`native-route-publication`). It also covers what happens
 when a release is refused (HACK-2959): the frontend keeps only the lease
 record, and `hack down` or the next start releases the lease by that record.
+The route has the hosts in `Hosts`: the project host and, with
+`oauth.enabled`, the OAuth alias host (HACK-3048). One lease serves all of
+them, and the project is reported ready only after each answered through it.
 
 ![Route lease state chart](../../../../docs/diagrams/native-route-lease.png)
 [SVG](../../../../docs/diagrams/native-route-lease.svg) ·
@@ -17,7 +20,8 @@ projections of the model's variables:
 | --- | --- |
 | `none`, `recorded` | `lease = "none"`, without and with the record |
 | `requested`, `held` | the same values of `lease`, `run = "ready"` |
-| `announced` | `lease = "held"` and `announced` |
+| `held` (`Answer` self-loop) | `lease = "held"`, one more host answered |
+| `announced` | `lease = "held"`, every host answered, and `announced` |
 | `removed` | `run = "removed"`, lease requested or held, `~retired` |
 | `released`, `cleared` | `lease = "released"`, with and without the record, `~retired` |
 | `kept` | `Leftover`: `retired`, `record`, lease requested or held |
@@ -31,7 +35,7 @@ state and changes only `front`, so it has no edge of its own.
 
 | Invariant | Meaning |
 | --- | --- |
-| `NoReadyWithoutLease` | A project reported ready is served through a held lease. |
+| `NoReadyWithoutLease` | A project reported ready is served through a held lease, and every host of its route answered through it. |
 | `NoReleaseBeforeRemoval` | The shared owner never loses a lease while its run still exists. |
 | `NoStrandedLease` | A lease that is still out, whose frontend is dead or has retired its other records, is always found again by its record. |
 | `NoRetireOverLease` | The frontend's records retire over an unreleased lease only after a refused release, which keeps the lease record. |
@@ -44,7 +48,8 @@ state and changes only `front`, so it has no edge of its own.
 | `Record` | starting, no lease, no record | `admission.httpsLease.record`, called from the lease request's `onIntent` in `src/backends/native-authored-route-https.ts` |
 | `Request` | `RecordBeforeRequest => record` | `acquireNativeHttpsLease` delivering the request |
 | `Grant` | lease requested, run ready | the shared owner admitting the lease after `verifyNativeHttpsLeaseGraph` saw the ready run through `graph native inspect` |
-| `Announce` | `LeaseBeforeReady => lease = "held"` | `publishAuthoredReady`, called only after `routeHttps.acquire` returned with the host answering |
+| `Answer(h)` | starting, lease held, `h` not answered yet | `routeHttps.acquire` asks each host of `route.hostnames` in turn through the held lease (`answers`) |
+| `Announce` | `LeaseBeforeReady => lease = "held"` and (`AnswerEveryHost`) every host answered | `publishAuthoredReady`, called only after `routeHttps.acquire` returned with every host answering |
 | `FrontLost` | frontend alive | the frontend process is killed |
 | `Remove` | run ready | the run proven removed (`confirmRemoved`, or the recovery's `inspect`) |
 | `Release` | lease out, `~retired`, run removed, frontend alive or record | `releaseAfterCleanup` in the frontend's `beforeRetire`, or `recoverNativeHttpsLease` by the recorded identity in `src/backends/native-authored-project-recovery.ts` |
@@ -64,9 +69,10 @@ lease record.
 
 | Configuration | Changes | Expected |
 | --- | --- | --- |
-| `positive.cfg` | none | 106 distinct states, every invariant holds |
+| `positive.cfg` | none | 235 distinct states, every invariant holds |
 | `negative.cfg` | the request may precede the record | `NoStrandedLease` fails at `FrontLost` |
 | `ready-without-lease.cfg` | ready without the lease | `NoReadyWithoutLease` fails at `Announce` |
+| `one-host-answered.cfg` | ready once one host answered (`AnswerEveryHost = FALSE`) | `NoReadyWithoutLease` fails at `Announce` with one host unanswered |
 | `release-before-removal.cfg` | release before removal | `NoReleaseBeforeRemoval` fails at `Release` |
 | `retire-over-lease.cfg` | records retire without a release attempt | `NoRetireOverLease` fails at `Retire` |
 | `refused-down-drops-record.cfg` | a refused `hack down` drops the record | `NoStrandedLease` fails at `DownRefused` |
@@ -82,7 +88,9 @@ lease record.
   same file covers the wait between the grant and ready (HACK-2946): one
   request for a serving project, a bounded wait otherwise, and a failure that
   names the route, the port and what the last request showed, with the lease
-  kept for the release.
+  kept for the release. With two hosts (HACK-3048): one lease, ready only after
+  both answered, and an alias host that never answers fails the start, is
+  named, and the one lease is still released.
 - `tests/native-authored-project-run.test.ts` (all platforms): the lease record
   store, written once and cleared only on request.
 - `tests/native-authored-command.test.ts` (macOS only): `hack down` with
@@ -97,8 +105,9 @@ separately.
 
 ## Bounds and assumptions
 
-One run, one lease, one frontend that can be lost once, and at most two
-refused `hack down` releases (`MaxDownRefusals = 2`). Safety only: the model
+One run, one lease, two hosts (`Hosts = {"project", "alias"}`), one frontend
+that can be lost once, and at most two refused `hack down` releases
+(`MaxDownRefusals = 2`). Safety only: the model
 does not claim that a release is eventually admitted. A refusal is a free
 choice of the model; its causes (a stopped runtime, a stalled shared owner, a
 spent budget) are not modelled.
@@ -117,10 +126,10 @@ Not modelled:
   from its own `removed` journal (`verify_removed_ended_boot`).
 - The shared owner's own lifetime and other projects' leases (see
   `shared-https-lifetime`).
-- The host check between the grant and ready (HACK-2946): the frontend waits
-  until the service answered one request through the route. It adds no state.
-  An answer is the guard of `Announce`; a wait that ends without one is
-  `Remove` from `held` with no `Announce`, followed by the usual `Release`,
-  `Clear` and `Retire`. What that failure reports is outside the model.
+- What the host check between the grant and ready (HACK-2946) reports. Each
+  host's answer is `Answer`; a wait that ends without one is `Remove` from
+  `held` with no `Announce`, followed by the usual `Release`, `Clear` and
+  `Retire`. Branch instances, and so more than one run of the project, are
+  not modelled (HACK-3048 slice 2).
 
 The lifecycle wiring runs only on macOS. Nothing here ran on a real VM.

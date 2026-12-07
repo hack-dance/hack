@@ -898,6 +898,10 @@ jobs:
       - name: Verify Docker context endpoint selection against the real Docker CLI
         if: matrix.shard == 4
         run: HACK_TEST_DOCKER_CLI=1 bun test tests/docker-context.test.ts
+      # Real Docker CLI and the planned Engine API reads against one fake Unix engine (no real engine).
+      - name: Verify planned engine reads against the real Docker CLI
+        if: matrix.shard == 4
+        run: HACK_TEST_DOCKER_CLI=1 bun test tests/native-compose-engine-reads-cli.test.ts
       # Real Compose parse of every recipe and config example (no engine; dead DOCKER_HOST).
       - name: Verify recipe and config examples with docker compose config
         if: matrix.shard == 4

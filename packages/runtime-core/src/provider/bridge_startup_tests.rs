@@ -397,6 +397,58 @@ fn provider_sockets_are_repaired_when_present_and_refused_when_not_sockets() {
 }
 
 #[test]
+fn observe_provider_sockets_refuses_non_sockets_and_unrepaired_modes_without_modifying_them() {
+    let fixture = Fixture::new();
+    // Absent sockets are allowed on read-only observation, matching secure_provider_sockets.
+    observe_provider_sockets(&fixture.root).unwrap();
+
+    // Private 0700 required sockets pass.
+    let agent = fixture.root.join("agent.sock");
+    let _agent_listener = UnixListener::bind(&agent).unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let docker = fixture.root.join("docker.sock");
+    let docker_listener = UnixListener::bind(&docker).unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+    observe_provider_sockets(&fixture.root).unwrap();
+
+    // Owned required socket needing mode repair (0777) is refused WITHOUT changing its mode.
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        observe_provider_sockets(&fixture.root).unwrap_err().code,
+        "bridge_socket_identity"
+    );
+    assert_eq!(fs::symlink_metadata(&docker).unwrap().mode() & 0o777, 0o777);
+
+    // Non-socket (regular file) at docker.sock is refused.
+    drop(docker_listener);
+    fs::remove_file(&docker).unwrap();
+    fs::write(&docker, b"not a socket").unwrap();
+    assert_eq!(
+        observe_provider_sockets(&fixture.root).unwrap_err().code,
+        "bridge_socket_identity"
+    );
+    fs::remove_file(&docker).unwrap();
+
+    // Owned optional provider socket needing mode repair is refused WITHOUT changing its mode,
+    // while a non-socket at an optional path is ignored (matching secure_provider_sockets).
+    let forward = fixture.root.join("port-forward.sock");
+    let forward_listener = UnixListener::bind(&forward).unwrap();
+    fs::set_permissions(&forward, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        observe_provider_sockets(&fixture.root).unwrap_err().code,
+        "bridge_socket_identity"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&forward).unwrap().mode() & 0o777,
+        0o777
+    );
+    drop(forward_listener);
+    fs::remove_file(&forward).unwrap();
+    fs::write(&forward, b"not a socket").unwrap();
+    observe_provider_sockets(&fixture.root).unwrap();
+}
+
+#[test]
 fn every_other_provider_socket_is_repaired_and_reported_and_a_non_socket_is_left_alone() {
     let fixture = Fixture::new();
     let mut listeners = Vec::new();

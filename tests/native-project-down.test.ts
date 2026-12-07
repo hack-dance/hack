@@ -176,7 +176,6 @@ test("down waits for the captured frontend after cleanup and lifecycle retiremen
   expect(stopped).toBe(false);
   expect(calls).toEqual([
     "inspect",
-    "inspect",
     "cleanup",
     "inspect",
     "retire-host",
@@ -322,7 +321,7 @@ test("stopped compute cannot borrow a wrong or missing frontend completion", asy
       }),
       "frontend finalization is unconfirmed"
     );
-    expect(calls).toEqual(["inspect", "inspect", "cleanup", "inspect"]);
+    expect(calls).toEqual(["inspect", "cleanup", "inspect"]);
     expect(await loadNativeProjectRun(opts.scope)).toEqual(run);
   }
 });
@@ -557,7 +556,7 @@ test("restart alone may defer its finalization barrier until explicit recovery",
     },
   });
   expect(result.status).toBe("stopped");
-  expect(calls).toEqual(["inspect", "inspect", "cleanup", "inspect"]);
+  expect(calls).toEqual(["inspect", "cleanup", "inspect"]);
   expect(await loadNativeProjectRun(opts.scope)).toEqual(run);
 });
 
@@ -1297,7 +1296,7 @@ test("plain down refuses missing owner recovery proof without replaying cleanup"
     }),
     "cannot confirm this run's foreground owner state"
   );
-  expect(calls).toEqual(["inspect", "inspect", "cleanup", "foreground-owner"]);
+  expect(calls).toEqual(["inspect", "cleanup", "foreground-owner"]);
   expect(await loadNativeProjectRun(opts.scope)).toEqual(run);
 });
 
@@ -1420,13 +1419,7 @@ test.each([
     },
   });
   expect(result.status).toBe("stopped");
-  expect(calls).toEqual([
-    "inspect",
-    "foreground-owner",
-    "inspect",
-    "cleanup",
-    "inspect",
-  ]);
+  expect(calls).toEqual(["inspect", "foreground-owner", "cleanup", "inspect"]);
 });
 
 test.each([
@@ -4016,4 +4009,46 @@ test("retiring a cleaned restart is a no-op without one", async () => {
       stillStopped: async () => true,
     })
   ).toEqual({ status: "none" });
+});
+
+test("down skips redundant pre-cleanup inspect when no before hook runs, and re-inspects when a configured down.before hook runs", async () => {
+  for (const configured of [false, true]) {
+    const opts = await fixture();
+    const events: string[] = [];
+    let cleaned = false;
+    const result = await nativeProjectDown({
+      ...opts,
+      hooks: {
+        configured,
+        run: async ({ phase }) => {
+          events.push(`hook:${phase}`);
+        },
+      },
+      invoke: async (request) => {
+        events.push(request.args[1]!);
+        if (request.args[1] === "foreground-owner") {
+          return ownerSelection("running");
+        }
+        if (request.args[1] === "cleanup") {
+          cleaned = true;
+          return {};
+        }
+        return snapshot(cleaned);
+      },
+    });
+    expect(result.status).toBe("stopped");
+    expect(events).toEqual(
+      configured
+        ? [
+            "inspect",
+            "foreground-owner",
+            "hook:before",
+            "inspect",
+            "cleanup",
+            "inspect",
+            "hook:after",
+          ]
+        : ["inspect", "cleanup", "inspect"]
+    );
+  }
 });

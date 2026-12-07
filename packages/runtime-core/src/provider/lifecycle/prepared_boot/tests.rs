@@ -173,7 +173,7 @@ fn a_receipt_without_its_alias_is_removed_only_before_its_machine_was_created() 
         let owner = serde_json::json!({
             "version": 1, "checkout": work.candidate.checkout, "token": token,
             "machine": format!("hack-{}", &token[..12]),
-            "short_home": format!("/private/tmp/hkl-{}", &token[..12]),
+            "short_home": format!("{}/hkl-{}", state::SHORT_HOME_PARENT, &token[..12]),
             "created": created, "phase": "initializing", "process": null, "storage": null,
             "overlay": null, "guest_boot_id": null, "daemon_pid": null, "daemon_start": null,
             "rootfs_digest": null

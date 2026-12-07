@@ -1,4 +1,15 @@
-import { accessSync, constants, realpathSync } from "node:fs";
+import { spawn as spawnNodeChild } from "node:child_process";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
+import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import {
@@ -9,6 +20,7 @@ import {
 import { childEnvironment } from "../lib/child-environment.ts";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { startupTimingSpawn } from "../lib/command-timings.ts";
+import { nativePoolStopCommand } from "../lib/doctor-native-pool.ts";
 import { isRecord } from "../lib/guards.ts";
 import { normalizeHomeDir, readAbsolutePathOverride } from "../lib/home-dir.ts";
 import { NATIVE_APPEND_DEFAULT_WAIT_MS } from "../lib/native-append-cancellation.ts";
@@ -959,23 +971,116 @@ export async function invokeNativeRuntime(opts: {
       message: REQUEST_BUDGET_REFUSAL,
     });
   }
-  const env: Record<string, string> = {};
+  const baseEnv: Record<string, string> = {};
   for (const key of SYSTEM_ENVIRONMENT) {
     const value = process.env[key];
     if (value !== undefined) {
-      env[key] = value;
+      baseEnv[key] = value;
     }
   }
+  const env: Record<string, string> = { ...baseEnv };
   // The two user settings a runtime request carries in its environment, both
   // for `runtime up` only; an invalid value throws here, before the
   // subprocess exists.
-  Object.assign(env, nativeHotReloadEnvironment(opts.args));
-  Object.assign(env, nativeAdmissionReuseEnvironment(opts.args));
+  const hotReloadEnv = nativeHotReloadEnvironment(opts.args);
+  const admissionReuseEnv = nativeAdmissionReuseEnvironment(opts.args);
+  Object.assign(env, hotReloadEnv);
+  Object.assign(env, admissionReuseEnv);
   if (opts.onImageWait) {
     env.HACK_INTERNAL_REPORT_IMAGE_WAIT = imageBatch ? "batch" : "1";
   }
   if (opts.onLeaseWait) {
     env.HACK_INTERNAL_REPORT_LEASE_WAIT = "1";
+  }
+  if (opts.args[0] === "runtime" && opts.args[1] === "down") {
+    closeNativeServicePool(opts.runtime.home);
+  }
+  const hasRuntimeUpEnv =
+    Object.keys(hotReloadEnv).length > 0 ||
+    Object.keys(admissionReuseEnv).length > 0;
+  const serviceEligible =
+    bound === undefined &&
+    (!opts.serviceExecResponse ||
+      (opts.args[0] === "graph" && opts.args[1] === "exec")) &&
+    stepStoreRuntimeArgs().length === 0 &&
+    process.env.HACK_NATIVE_SERVICE_DISABLE !== "1" &&
+    process.env.HACK_NATIVE_RUNTIME_SERVICE !== "0";
+  const serviceRequest = serviceEligible
+    ? selectNativeServiceRequest({
+        args: opts.args,
+        privateInput: opts.privateInput,
+        reportLeaseWait: opts.onLeaseWait !== undefined,
+        hasImageWait: opts.onImageWait !== undefined,
+        hasRuntimeUpEnv,
+      })
+    : undefined;
+  const expectedBuildId = serviceRequest
+    ? readSelectedBinaryBuildId(opts.runtime.binary)
+    : undefined;
+  let verifiedSocket =
+    serviceRequest && expectedBuildId !== undefined
+      ? resolveVerifiedServiceSocket(opts.runtime.home)
+      : undefined;
+  if (
+    serviceRequest &&
+    expectedBuildId !== undefined &&
+    !verifiedSocket &&
+    canAutoStartNativeService(opts.runtime)
+  ) {
+    await ensureNativeServiceStarted({
+      runtime: opts.runtime,
+      env: baseEnv,
+      timeoutMs,
+      signal: opts.signal,
+    });
+    if (opts.signal?.aborted) {
+      throw new NativeRuntimeRequestError({
+        message:
+          "Native runtime request was canceled before admission; no request was started.",
+      });
+    }
+    verifiedSocket = resolveVerifiedServiceSocket(opts.runtime.home);
+  }
+  if (serviceRequest && expectedBuildId !== undefined && verifiedSocket) {
+    const serviceResult = await tryInvokeNativeService({
+      home: opts.runtime.home,
+      binary: opts.runtime.binary,
+      expectedBuildId,
+      verified: verifiedSocket,
+      request: serviceRequest,
+      args: opts.args,
+      timeoutMs,
+      signal: opts.signal,
+    });
+    if (serviceResult.handled) {
+      if (serviceResult.uncertain) {
+        const runId =
+          typeof serviceRequest.args.run_id === "string"
+            ? serviceRequest.args.run_id
+            : undefined;
+        const observedPhase =
+          runId !== undefined && isGraphMutationServiceOp(serviceRequest.op)
+            ? await inspectUncertainGraphRunPhase({
+                runtime: opts.runtime,
+                cwd: opts.cwd,
+                runId,
+                signal: opts.signal,
+              })
+            : undefined;
+        throw serviceReplyUncertainError({
+          op: serviceRequest.op,
+          runId,
+          observedPhase,
+        });
+      }
+      return serviceResult.value;
+    }
+  }
+  if (opts.signal?.aborted) {
+    throw new NativeRuntimeRequestError({
+      message:
+        "Native runtime request was canceled before admission; no request was started.",
+    });
   }
   const child = startupTimingSpawn(
     [
@@ -1085,7 +1190,8 @@ export async function invokeNativeRuntime(opts: {
       timedOut,
       failure,
       opts.args,
-      opts.serviceExecResponse
+      opts.serviceExecResponse,
+      opts.runtime
     );
   } finally {
     opts.signal?.removeEventListener("abort", cancel);
@@ -1299,13 +1405,37 @@ export function nativeProviderPinMessage(): string {
 export const NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE =
   "Native exec refused (graph_service_exec_environment_changed): the service has env values that this run did not start with, for example after hack env set. Run hack down, then hack up, to start with them. No command was started.";
 
+/**
+ * Home-scoped stop and retry guidance when a previous debounced guest memory-return request
+ * did not confirm completion on the active VM boot (`memory_return_uncertain`).
+ *
+ * `hack native recover` refuses a responsive running VM, so the primary recovery path is
+ * the home-scoped `runtime down --json` command (with `hack native recover` only if the VM
+ * already exited).
+ */
+export function nativeMemoryReturnUncertainMessage(runtime?: {
+  readonly binary: string;
+  readonly home: string;
+}): string {
+  const up = currentLauncherCommand(["up"]);
+  const recover = currentLauncherCommand(["native", "recover"]);
+  const stopHint = runtime
+    ? `Stop the native VM pool with ${nativePoolStopCommand(runtime)} (or run ${recover} if the VM already exited), then retry ${up}.`
+    : `Run ${currentLauncherCommand(["doctor"])} for this home's pool-stop command (or run ${recover} if the VM already exited), then retry ${up}.`;
+  return `Native runtime request refused (memory_return_uncertain): a previous guest memory-return request did not confirm completion on this VM boot. ${stopHint}`;
+}
+
 /** The line a failed runtime request prints; exported for its tests. */
 export function nativeFailureMessage(
   failure: NativeFailure | undefined,
-  args: readonly string[] = []
+  args: readonly string[] = [],
+  runtime?: { readonly binary: string; readonly home: string }
 ): string {
   if (failure?.code === "provider_pin_changed") {
     return `Native runtime request failed (provider_pin_changed); ${nativeProviderPinMessage()}`;
+  }
+  if (failure?.code === "memory_return_uncertain") {
+    return nativeMemoryReturnUncertainMessage(runtime);
   }
   if (failure?.code === "graph_service_exec_environment_changed") {
     return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
@@ -1341,7 +1471,8 @@ function completionResponse(
   timedOut: boolean,
   failure: NativeFailure | undefined,
   args: readonly string[],
-  serviceExecResponse?: boolean
+  serviceExecResponse?: boolean,
+  runtime?: { readonly binary: string; readonly home: string }
 ): unknown {
   if (serviceExecResponse && !timedOut && !failure) {
     return parseExecCompletion(bytes, code);
@@ -1355,7 +1486,7 @@ function completionResponse(
   }
   if (code !== 0 || (serviceExecResponse && failure)) {
     throw new NativeRuntimeRequestError({
-      message: nativeFailureMessage(failure, args),
+      message: nativeFailureMessage(failure, args, runtime),
       nativeCode: failure?.code,
       nativeCauseCode: failure?.causeCode,
       nativeMessage: failure?.message,
@@ -1830,4 +1961,2538 @@ function validNativeAuthoredExecDrainSelection(
     args[json + 1] === "--" &&
     nativeAuthoredExecOptions(args[6], args.slice(json + 2), workdir)
   );
+}
+
+const NATIVE_SERVICE_CONTROL_FRAME_LIMIT = 128 * 1024;
+const NATIVE_SERVICE_EXEC_RESPONSE_FRAME_LIMIT = 4 * 1024 * 1024;
+const NATIVE_SERVICE_SOCKET_PATH_LIMIT = 103;
+const NATIVE_SERVICE_HANDSHAKE_TIMEOUT_MS = 2000;
+const NATIVE_SERVICE_ADMIT_BATCH_LIMIT = 64;
+const NATIVE_SERVICE_BRIDGE_DEMAND_LIMIT = 16 * 1024;
+const NATIVE_SERVICE_AUTOSTART_IDLE_SECONDS = 15;
+const NATIVE_SERVICE_AUTOSTART_TIMEOUT_MS = 500;
+const NATIVE_SERVICE_AUTOSTART_NOTIFY_LIMIT = 4096;
+const NATIVE_SERVICE_AUTOSTART_BACKOFF_MS = 5000;
+const NATIVE_SERVICE_POOL_IDLE_MS = 2000;
+
+type NativeServiceOp =
+  | "runtime.status"
+  | "runtime.probe"
+  | "runtime.up_warm"
+  | "runtime.admit_images"
+  | "image.ensure_warm"
+  | "runtime.setup_inspect"
+  | "runtime.check_project_share"
+  | "runtime.managed_hostname_authority"
+  | "graph.status"
+  | "graph.observe"
+  | "graph.owner_status"
+  | "graph.inspect"
+  | "graph.foreground_owner"
+  | "graph.retained_preflight"
+  | "graph.restore_selection"
+  | "graph.run_selection"
+  | "graph.exec"
+  | "graph.source_compatibility"
+  | "graph.sleep"
+  | "graph.wake"
+  | "graph.cleanup"
+  | "project.plan"
+  | "project.source_size";
+
+interface NativeServiceRpcRequest {
+  readonly op: NativeServiceOp;
+  readonly args: Record<string, unknown>;
+  readonly unwrapSingle: boolean;
+}
+
+type NativeServiceAttempt =
+  | {
+      readonly handled: true;
+      readonly uncertain?: false;
+      readonly value: unknown;
+    }
+  | { readonly handled: true; readonly uncertain: true }
+  | { readonly handled: false };
+
+interface VerifiedServiceSocket {
+  readonly socketPath: string;
+  readonly dev: number | bigint;
+  readonly ino: number | bigint;
+}
+
+interface PooledServiceSession {
+  readonly home: string;
+  readonly binary: string;
+  readonly buildId: string;
+  readonly socketPath: string;
+  readonly dev: number | bigint;
+  readonly ino: number | bigint;
+  readonly socket: Socket;
+  readonly reader: ReturnType<typeof createFramedSocketReader>;
+  readonly supportedOps: ReadonlySet<string>;
+  nextId: number;
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
+  closed: boolean;
+}
+
+const NATIVE_BUILD_ID_MARKER_PREFIX = Buffer.from("HACK_RUNTIME_BUILD_ID_V1=");
+const NATIVE_BUILD_ID_MARKER_LENGTH =
+  NATIVE_BUILD_ID_MARKER_PREFIX.byteLength + 64 + 1;
+const NATIVE_BUILD_ID_SCAN_CHUNK_BYTES = 4 * 1024 * 1024;
+const NATIVE_BUILD_ID_MAX_BINARY_BYTES = 256n * 1024n * 1024n;
+const NATIVE_BUILD_ID_CACHE_CAPACITY = 32;
+const NATIVE_BUILD_ID_CACHE_QUIESCENCE_NS = 2_000_000_000n;
+
+interface CachedBinaryBuildId {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly buildId: string | undefined;
+}
+
+const binaryBuildIdCache = new Map<string, CachedBinaryBuildId>();
+const idleServicePool = new Map<string, PooledServiceSession>();
+const startingServices = new Map<string, Promise<void>>();
+const autoStartBackoffUntil = new Map<string, number>();
+
+function isLowerHexByte(byte: number): boolean {
+  return (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66);
+}
+
+function scanChunkForBuildId(
+  buffer: Buffer,
+  length: number,
+  current: string | undefined
+): { readonly ok: boolean; readonly buildId: string | undefined } {
+  let found = current;
+  let offset = 0;
+  const limit = length - NATIVE_BUILD_ID_MARKER_LENGTH;
+  while (offset <= limit) {
+    const match = buffer.indexOf(NATIVE_BUILD_ID_MARKER_PREFIX, offset);
+    if (match < 0 || match > limit) {
+      break;
+    }
+    const hexStart = match + NATIVE_BUILD_ID_MARKER_PREFIX.byteLength;
+    const hexEnd = hexStart + 64;
+    if (buffer[hexEnd] === 0x0a) {
+      let valid = true;
+      for (let i = hexStart; i < hexEnd; i += 1) {
+        if (!isLowerHexByte(buffer[i] ?? 0)) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) {
+        const candidate = buffer.subarray(hexStart, hexEnd).toString("ascii");
+        if (found !== undefined && found !== candidate) {
+          return { ok: false, buildId: undefined };
+        }
+        found = candidate;
+      }
+    }
+    offset = match + 1;
+  }
+  return { ok: true, buildId: found };
+}
+
+/**
+ * Extract the compile-time `HACK_RUNTIME_BUILD_ID` marker embedded in the selected
+ * runtime executable (`RuntimeService.tla` `SameBuild`). Returns `undefined` if the
+ * file is unreadable, modified during read, lacks a unique valid marker, or exceeds
+ * bounds, causing the caller to fall back cleanly to the selected one-shot binary.
+ */
+function readSelectedBinaryBuildId(binaryPath: string): string | undefined {
+  if (!isAbsolute(binaryPath)) {
+    return undefined;
+  }
+  let resolvedPath: string;
+  try {
+    resolvedPath = realpathSync(binaryPath);
+  } catch {
+    return undefined;
+  }
+  let fd: number | undefined;
+  try {
+    const startedNs = BigInt(Date.now()) * 1_000_000n;
+    fd = openSync(
+      resolvedPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    );
+    const before = fstatSync(fd, { bigint: true });
+    if (
+      !before.isFile() ||
+      (Number(before.mode) & 0o111) === 0 ||
+      before.size <= 0n ||
+      before.size > NATIVE_BUILD_ID_MAX_BINARY_BYTES
+    ) {
+      return undefined;
+    }
+    const cached = binaryBuildIdCache.get(resolvedPath);
+    if (
+      cached &&
+      cached.dev === before.dev &&
+      cached.ino === before.ino &&
+      cached.size === before.size &&
+      cached.mtimeNs === before.mtimeNs &&
+      cached.ctimeNs === before.ctimeNs
+    ) {
+      return cached.buildId;
+    }
+    const overlap = NATIVE_BUILD_ID_MARKER_LENGTH - 1;
+    const buffer = Buffer.allocUnsafe(
+      overlap + NATIVE_BUILD_ID_SCAN_CHUNK_BYTES
+    );
+    let carry = 0;
+    let found: string | undefined;
+    let totalRead = 0n;
+    while (true) {
+      const n = readSync(
+        fd,
+        buffer,
+        carry,
+        NATIVE_BUILD_ID_SCAN_CHUNK_BYTES,
+        null
+      );
+      if (n <= 0) {
+        break;
+      }
+      totalRead += BigInt(n);
+      if (totalRead > NATIVE_BUILD_ID_MAX_BINARY_BYTES) {
+        return undefined;
+      }
+      const total = carry + n;
+      const scanned = scanChunkForBuildId(buffer, total, found);
+      if (!scanned.ok) {
+        return undefined;
+      }
+      found = scanned.buildId;
+      if (total >= overlap) {
+        buffer.copy(buffer, 0, total - overlap, total);
+        carry = overlap;
+      } else {
+        carry = total;
+      }
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.size !== before.size ||
+      after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs
+    ) {
+      return undefined;
+    }
+    if (before.ctimeNs < startedNs - NATIVE_BUILD_ID_CACHE_QUIESCENCE_NS) {
+      if (binaryBuildIdCache.size >= NATIVE_BUILD_ID_CACHE_CAPACITY) {
+        const oldestKey = binaryBuildIdCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          binaryBuildIdCache.delete(oldestKey);
+        }
+      }
+      binaryBuildIdCache.set(resolvedPath, {
+        dev: before.dev,
+        ino: before.ino,
+        size: before.size,
+        mtimeNs: before.mtimeNs,
+        ctimeNs: before.ctimeNs,
+        buildId: found,
+      });
+    }
+    return found;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error on read-only descriptor.
+      }
+    }
+  }
+}
+
+/** Close and release idle pooled native runtime service sockets (all or one home). */
+export function closeNativeServicePool(home?: string): void {
+  if (home !== undefined) {
+    const session = idleServicePool.get(home);
+    if (session) {
+      idleServicePool.delete(home);
+      destroyPooledSession(session);
+    }
+    autoStartBackoffUntil.delete(home);
+    return;
+  }
+  for (const session of idleServicePool.values()) {
+    destroyPooledSession(session);
+  }
+  idleServicePool.clear();
+  autoStartBackoffUntil.clear();
+  binaryBuildIdCache.clear();
+}
+
+function destroyPooledSession(session: PooledServiceSession): void {
+  session.closed = true;
+  if (session.idleTimer !== undefined) {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = undefined;
+  }
+  if (!session.socket.destroyed) {
+    session.socket.destroy();
+  }
+}
+
+function extractUniqueSelectorFlag(
+  current: string | undefined,
+  value: string | undefined,
+  pattern: RegExp
+): string | undefined {
+  if (current !== undefined || value === undefined || !pattern.test(value)) {
+    return undefined;
+  }
+  return value;
+}
+
+function extractGraphSourceCompatibilityFlags(rest: readonly string[]):
+  | {
+      readonly runId: string;
+      readonly expectPlan: string;
+      readonly planArgs: readonly string[];
+    }
+  | undefined {
+  let runId: string | undefined;
+  let expectPlan: string | undefined;
+  const planArgs: string[] = [];
+  for (let index = 0; index < rest.length; ) {
+    const flag = rest[index];
+    if (flag === undefined) {
+      return undefined;
+    }
+    if (flag === "--run-id") {
+      runId = extractUniqueSelectorFlag(runId, rest[index + 1], NATIVE_RUN);
+      if (runId === undefined) {
+        return undefined;
+      }
+      index += 2;
+      continue;
+    }
+    if (flag === "--expect-plan") {
+      expectPlan = extractUniqueSelectorFlag(
+        expectPlan,
+        rest[index + 1],
+        NATIVE_HASH
+      );
+      if (expectPlan === undefined) {
+        return undefined;
+      }
+      index += 2;
+      continue;
+    }
+    planArgs.push(flag);
+    index += 1;
+  }
+  return runId && expectPlan ? { runId, expectPlan, planArgs } : undefined;
+}
+
+function selectGraphSourceCompatibilityServiceRequest(
+  rest: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  const extracted = extractGraphSourceCompatibilityFlags(rest);
+  if (!extracted) {
+    return undefined;
+  }
+  const planReq = selectProjectPlanServiceRequest(extracted.planArgs);
+  if (
+    !planReq ||
+    typeof planReq.args.normalized_file !== "string" ||
+    typeof planReq.args.expect_original !== "string" ||
+    typeof planReq.args.expect_namespace !== "string" ||
+    planReq.args.start_managed_services !== undefined
+  ) {
+    return undefined;
+  }
+  return {
+    op: "graph.source_compatibility",
+    args: {
+      ...planReq.args,
+      run_id: extracted.runId,
+      expect_plan: extracted.expectPlan,
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function selectGraphInspectServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  const runId = args[3];
+  if (args[2] !== "--run-id" || !NATIVE_RUN.test(runId ?? "")) {
+    return undefined;
+  }
+  const plain = args.length === 5 && args[4] === "--json";
+  const startupWait =
+    args.length === 6 &&
+    ((args[4] === "--json" && args[5] === "--startup-wait") ||
+      (args[4] === "--startup-wait" && args[5] === "--json"));
+  if (!(plain || startupWait)) {
+    return undefined;
+  }
+  return {
+    op: "graph.inspect",
+    args: {
+      run_id: runId,
+      ...(startupWait ? { startup_wait: true } : {}),
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+const WAKE_EXPECTED_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
+const WAKE_EXPECTED_CONTAINER = /^[a-f0-9]{64}$/;
+
+function parseWakeExpectedPair(
+  pair: string | undefined
+): readonly [string, string] | undefined {
+  if (pair === undefined) {
+    return undefined;
+  }
+  const sep = pair.indexOf("=");
+  if (sep <= 0) {
+    return undefined;
+  }
+  const service = pair.slice(0, sep);
+  const id = pair.slice(sep + 1);
+  return WAKE_EXPECTED_SERVICE.test(service) && WAKE_EXPECTED_CONTAINER.test(id)
+    ? [service, id]
+    : undefined;
+}
+
+function selectGraphWakeServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  if (reportLeaseWait) {
+    return undefined;
+  }
+  let runId: string | undefined;
+  let jsonFlag = false;
+  const expected: Record<string, string> = {};
+  let expectedCount = 0;
+  for (let idx = 2; idx < args.length; ) {
+    const token = args[idx];
+    if (token === "--run-id") {
+      const value = args[idx + 1];
+      if (runId !== undefined || !NATIVE_RUN.test(value ?? "")) {
+        return undefined;
+      }
+      runId = value;
+      idx += 2;
+    } else if (token === "--expect-container") {
+      const parsed = parseWakeExpectedPair(args[idx + 1]);
+      if (
+        !parsed ||
+        expectedCount >= 32 ||
+        Object.hasOwn(expected, parsed[0])
+      ) {
+        return undefined;
+      }
+      expected[parsed[0]] = parsed[1];
+      expectedCount += 1;
+      idx += 2;
+    } else if (token === "--json" && !jsonFlag) {
+      jsonFlag = true;
+      idx += 1;
+    } else {
+      return undefined;
+    }
+  }
+  if (!(runId && jsonFlag)) {
+    return undefined;
+  }
+  return {
+    op: "graph.wake",
+    args: {
+      run_id: runId,
+      ...(expectedCount > 0 ? { expected_containers: expected } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function selectGraphRunSelectionServiceRequest(
+  args: readonly string[]
+): NativeServiceRpcRequest | undefined {
+  const runId = args[3];
+  const service = args[5];
+  if (
+    args.length !== 7 ||
+    args[2] !== "--run-id" ||
+    !NATIVE_RUN.test(runId ?? "") ||
+    args[4] !== "--service" ||
+    !NATIVE_SERVICE.test(service ?? "") ||
+    args[6] !== "--json"
+  ) {
+    return undefined;
+  }
+  return {
+    op: "graph.run_selection",
+    args: { run_id: runId, service },
+    unwrapSingle: false,
+  };
+}
+
+function parseGraphExecFlags(args: readonly string[]):
+  | {
+      readonly values: ReadonlyMap<string, string>;
+      readonly argv: readonly string[];
+    }
+  | undefined {
+  const values = new Map<string, string>();
+  let json = false;
+  let index = 2;
+  let argv: readonly string[] | undefined;
+  while (index < args.length) {
+    const key = args[index];
+    index += 1;
+    if (key === "--") {
+      argv = args.slice(index);
+      break;
+    }
+    if (key === "--json") {
+      if (json) {
+        return undefined;
+      }
+      json = true;
+      continue;
+    }
+    if (
+      key !== "--run-id" &&
+      key !== "--service" &&
+      key !== "--timeout-seconds" &&
+      key !== "--workdir" &&
+      key !== "--expect-plan" &&
+      key !== "--expect-container" &&
+      key !== "--expect-generation"
+    ) {
+      return undefined;
+    }
+    const value = args[index];
+    index += 1;
+    if (value === undefined || values.has(key)) {
+      return undefined;
+    }
+    values.set(key, value);
+  }
+  if (!json || argv === undefined) {
+    return undefined;
+  }
+  return { values, argv };
+}
+
+function validGraphExecArgv(argv: readonly string[]): boolean {
+  if (argv.length === 0 || argv.length > 256 || argv[0]?.length === 0) {
+    return false;
+  }
+  let totalBytes = 0;
+  for (const item of argv) {
+    if (item.includes("\0")) {
+      return false;
+    }
+    const itemBytes = Buffer.byteLength(item);
+    if (itemBytes > 16_384) {
+      return false;
+    }
+    totalBytes += itemBytes;
+    if (totalBytes > 65_536) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function parseGraphExecTimeout(
+  timeoutRaw: string | undefined
+): { readonly ok: true; readonly seconds?: number } | { readonly ok: false } {
+  if (timeoutRaw === undefined) {
+    return { ok: true };
+  }
+  if (!DIGITS_ONLY_RE.test(timeoutRaw)) {
+    return { ok: false };
+  }
+  const seconds = Number.parseInt(timeoutRaw, 10);
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 120) {
+    return { ok: false };
+  }
+  return { ok: true, seconds };
+}
+
+function selectGraphExecServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  const parsed = parseGraphExecFlags(args);
+  if (!(parsed && validGraphExecArgv(parsed.argv))) {
+    return undefined;
+  }
+  const runId = parsed.values.get("--run-id");
+  const service = parsed.values.get("--service");
+  const expectPlan = parsed.values.get("--expect-plan");
+  const expectContainer = parsed.values.get("--expect-container");
+  const expectGeneration = parsed.values.get("--expect-generation");
+  if (
+    !(
+      NATIVE_RUN.test(runId ?? "") &&
+      NATIVE_SERVICE.test(service ?? "") &&
+      NATIVE_HASH.test(expectPlan ?? "") &&
+      NATIVE_HASH.test(expectContainer ?? "") &&
+      NATIVE_HASH.test(expectGeneration ?? "")
+    )
+  ) {
+    return undefined;
+  }
+  const timeout = parseGraphExecTimeout(parsed.values.get("--timeout-seconds"));
+  if (!timeout.ok) {
+    return undefined;
+  }
+  const workdir = parsed.values.get("--workdir");
+  if (
+    workdir !== undefined &&
+    (!workdir.startsWith("/") ||
+      workdir.includes("\0") ||
+      Buffer.byteLength(workdir) > 4096)
+  ) {
+    return undefined;
+  }
+  return {
+    op: "graph.exec",
+    args: {
+      run_id: runId,
+      service,
+      expect_plan: expectPlan,
+      expect_container: expectContainer,
+      expect_generation: expectGeneration,
+      argv: parsed.argv,
+      ...(workdir !== undefined ? { workdir } : {}),
+      ...(timeout.seconds !== undefined
+        ? { timeout_seconds: timeout.seconds }
+        : {}),
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function selectGraphServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  if (args[0] !== "graph") {
+    return undefined;
+  }
+  if (args[1] === "source-compatibility") {
+    return selectGraphSourceCompatibilityServiceRequest(
+      args.slice(2),
+      reportLeaseWait
+    );
+  }
+  if (args[1] === "inspect") {
+    return selectGraphInspectServiceRequest(args, reportLeaseWait);
+  }
+  if (args[1] === "wake") {
+    return selectGraphWakeServiceRequest(args, reportLeaseWait);
+  }
+  if (args[1] === "exec") {
+    return selectGraphExecServiceRequest(args, reportLeaseWait);
+  }
+  if (args[1] === "run-selection") {
+    return reportLeaseWait
+      ? undefined
+      : selectGraphRunSelectionServiceRequest(args);
+  }
+  const runId = args[3];
+  if (
+    args.length !== 5 ||
+    args[2] !== "--run-id" ||
+    !NATIVE_RUN.test(runId ?? "") ||
+    args[4] !== "--json"
+  ) {
+    return undefined;
+  }
+  const leaseOps: Readonly<Record<string, NativeServiceOp>> = {
+    "retained-preflight": "graph.retained_preflight",
+    "restore-selection": "graph.restore_selection",
+  };
+  const leaseOp = args[1] !== undefined ? leaseOps[args[1]] : undefined;
+  if (leaseOp) {
+    return {
+      op: leaseOp,
+      args: {
+        run_id: runId,
+        ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+      },
+      unwrapSingle: false,
+    };
+  }
+  if (reportLeaseWait) {
+    return undefined;
+  }
+  const graphOps: Readonly<Record<string, NativeServiceOp>> = {
+    status: "graph.status",
+    observe: "graph.observe",
+    "owner-status": "graph.owner_status",
+    "foreground-owner": "graph.foreground_owner",
+    sleep: "graph.sleep",
+    wake: "graph.wake",
+    cleanup: "graph.cleanup",
+  };
+  const op = args[1] !== undefined ? graphOps[args[1]] : undefined;
+  return op ? { op, args: { run_id: runId }, unwrapSingle: false } : undefined;
+}
+
+function selectSetupInspectServiceRequest(
+  args: readonly string[]
+): NativeServiceRpcRequest | undefined {
+  if (args[2] !== "inspect" || args[3] !== "--json") {
+    return undefined;
+  }
+  if (args.length === 4) {
+    return {
+      op: "runtime.setup_inspect",
+      args: { quiescence: false },
+      unwrapSingle: false,
+    };
+  }
+  if (args.length === 5 && args[4] === "--quiescence") {
+    return {
+      op: "runtime.setup_inspect",
+      args: { quiescence: true },
+      unwrapSingle: false,
+    };
+  }
+  return undefined;
+}
+
+function selectAdmitImagesServiceRequest(opts: {
+  readonly args: readonly string[];
+  readonly privateInput?: Uint8Array;
+}): NativeServiceRpcRequest | undefined {
+  const { args, privateInput } = opts;
+  if (
+    !privateInput &&
+    args.length >= 5 &&
+    args[1] === "admit-image" &&
+    args[2] === "--reference" &&
+    args[4] === "--json" &&
+    args[3] !== undefined
+  ) {
+    return {
+      op: "runtime.admit_images",
+      args: {
+        references: [args[3]],
+        policy_flags: args.slice(5),
+      },
+      unwrapSingle: true,
+    };
+  }
+  if (
+    privateInput &&
+    args.length >= 3 &&
+    args[1] === "admit-images" &&
+    args[2] === "--json"
+  ) {
+    const references = parseAdmitBatchInput(privateInput);
+    if (references) {
+      return {
+        op: "runtime.admit_images",
+        args: {
+          references,
+          policy_flags: args.slice(3),
+        },
+        unwrapSingle: false,
+      };
+    }
+  }
+  return undefined;
+}
+
+const NATIVE_SERVICE_IMAGE_REF_LIMIT = 1024;
+const NATIVE_PLATFORM_POLICIES = new Set(["native", "prefer-native", "amd64"]);
+const DIGITS_ONLY_RE = /^\d+$/;
+
+function parsePositiveU8Flag(value: string | undefined): number | undefined {
+  if (value === undefined || !DIGITS_ONLY_RE.test(value)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 255) {
+    return undefined;
+  }
+  return parsed;
+}
+
+interface RuntimeUpWarmState {
+  profile: "research" | "development" | undefined;
+  bridges: number | undefined;
+  minimumBridges: number | undefined;
+  dependencies: number | undefined;
+  minimumDependencies: number | undefined;
+  internet: boolean;
+  readonly allowHosts: string[];
+  projectShare: string | undefined;
+  unfilteredSource: boolean;
+  retainedRun: string | undefined;
+  retainedSelection: string | undefined;
+  preparedBase: "prefer" | "require" | undefined;
+  preparedBaseStore: string | undefined;
+  amd64Emulation: boolean;
+  json: boolean;
+}
+
+function applyRuntimeUpWarmFlag(
+  state: RuntimeUpWarmState,
+  flag: string,
+  args: readonly string[],
+  index: number
+): number | undefined {
+  const next = args[index + 1];
+  switch (flag) {
+    case "--json":
+      if (state.json) {
+        return undefined;
+      }
+      state.json = true;
+      return index + 1;
+    case "--internet":
+      if (state.internet) {
+        return undefined;
+      }
+      state.internet = true;
+      return index + 1;
+    case "--unfiltered-source":
+      if (state.unfilteredSource) {
+        return undefined;
+      }
+      state.unfilteredSource = true;
+      return index + 1;
+    case "--amd64-emulation":
+      if (state.amd64Emulation) {
+        return undefined;
+      }
+      state.amd64Emulation = true;
+      return index + 1;
+    case "--profile":
+      if (
+        state.profile !== undefined ||
+        (next !== "research" && next !== "development")
+      ) {
+        return undefined;
+      }
+      state.profile = next;
+      return index + 2;
+    case "--bridge-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.bridges !== undefined ||
+        state.minimumBridges !== undefined
+      ) {
+        return undefined;
+      }
+      state.bridges = count;
+      return index + 2;
+    }
+    case "--minimum-bridge-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.minimumBridges !== undefined ||
+        state.bridges !== undefined
+      ) {
+        return undefined;
+      }
+      state.minimumBridges = count;
+      return index + 2;
+    }
+    case "--dependency-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.dependencies !== undefined ||
+        state.minimumDependencies !== undefined
+      ) {
+        return undefined;
+      }
+      state.dependencies = count;
+      return index + 2;
+    }
+    case "--minimum-dependency-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.minimumDependencies !== undefined ||
+        state.dependencies !== undefined
+      ) {
+        return undefined;
+      }
+      state.minimumDependencies = count;
+      return index + 2;
+    }
+    case "--allow-host":
+      if (
+        typeof next !== "string" ||
+        next.length === 0 ||
+        !pushBounded(state.allowHosts, next)
+      ) {
+        return undefined;
+      }
+      return index + 2;
+    case "--project-share":
+      if (
+        state.projectShare !== undefined ||
+        typeof next !== "string" ||
+        !isAbsolute(next)
+      ) {
+        return undefined;
+      }
+      state.projectShare = next;
+      return index + 2;
+    case "--expect-retained-run":
+      if (
+        state.retainedRun !== undefined ||
+        typeof next !== "string" ||
+        !NATIVE_RUN.test(next)
+      ) {
+        return undefined;
+      }
+      state.retainedRun = next;
+      return index + 2;
+    case "--expect-retained-selection":
+      if (
+        state.retainedSelection !== undefined ||
+        typeof next !== "string" ||
+        !NATIVE_HASH.test(next)
+      ) {
+        return undefined;
+      }
+      state.retainedSelection = next;
+      return index + 2;
+    case "--prepared-base":
+      if (
+        state.preparedBase !== undefined ||
+        (next !== "prefer" && next !== "require")
+      ) {
+        return undefined;
+      }
+      state.preparedBase = next;
+      return index + 2;
+    case "--prepared-base-store":
+      if (
+        state.preparedBaseStore !== undefined ||
+        typeof next !== "string" ||
+        !isAbsolute(next)
+      ) {
+        return undefined;
+      }
+      state.preparedBaseStore = next;
+      return index + 2;
+    default:
+      return undefined;
+  }
+}
+
+function selectRuntimeUpWarmServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  const state: RuntimeUpWarmState = {
+    profile: undefined,
+    bridges: undefined,
+    minimumBridges: undefined,
+    dependencies: undefined,
+    minimumDependencies: undefined,
+    internet: false,
+    allowHosts: [],
+    projectShare: undefined,
+    unfilteredSource: false,
+    retainedRun: undefined,
+    retainedSelection: undefined,
+    preparedBase: undefined,
+    preparedBaseStore: undefined,
+    amd64Emulation: false,
+    json: false,
+  };
+  for (let index = 2; index < args.length; ) {
+    const flag = args[index];
+    if (flag === undefined) {
+      return undefined;
+    }
+    const nextIndex = applyRuntimeUpWarmFlag(state, flag, args, index);
+    if (nextIndex === undefined) {
+      return undefined;
+    }
+    index = nextIndex;
+  }
+  if (!(state.json && state.profile)) {
+    return undefined;
+  }
+  const hasRetained =
+    state.retainedRun !== undefined || state.retainedSelection !== undefined;
+  if (
+    (state.internet && state.allowHosts.length > 0) ||
+    (state.preparedBaseStore !== undefined &&
+      state.preparedBase === undefined) ||
+    state.unfilteredSource !== (state.projectShare !== undefined) ||
+    (state.projectShare !== undefined && state.profile !== "development") ||
+    (hasRetained &&
+      !(
+        state.retainedRun !== undefined &&
+        state.retainedSelection !== undefined &&
+        state.projectShare !== undefined &&
+        state.profile === "development"
+      ))
+  ) {
+    return undefined;
+  }
+  return {
+    op: "runtime.up_warm",
+    args: {
+      profile: state.profile,
+      ...(state.bridges !== undefined ? { bridges: state.bridges } : {}),
+      ...(state.minimumBridges !== undefined
+        ? { minimum_bridges: state.minimumBridges }
+        : {}),
+      ...(state.dependencies !== undefined
+        ? { dependencies: state.dependencies }
+        : {}),
+      ...(state.minimumDependencies !== undefined
+        ? { minimum_dependencies: state.minimumDependencies }
+        : {}),
+      ...(state.internet ? { internet: true } : {}),
+      ...(state.allowHosts.length > 0 ? { allow_hosts: state.allowHosts } : {}),
+      ...(state.projectShare !== undefined
+        ? { project_share: state.projectShare, unfiltered_source: true }
+        : {}),
+      ...(state.retainedRun !== undefined &&
+      state.retainedSelection !== undefined
+        ? {
+            retained_run: state.retainedRun,
+            retained_selection: state.retainedSelection,
+          }
+        : {}),
+      ...(state.preparedBase !== undefined
+        ? { prepared_base: state.preparedBase }
+        : {}),
+      ...(state.preparedBaseStore !== undefined
+        ? { prepared_base_store: state.preparedBaseStore }
+        : {}),
+      ...(state.amd64Emulation ? { amd64_emulation: true } : {}),
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function parseEnsureBatchInput(
+  input: Uint8Array
+): readonly (readonly [string, string])[] | undefined {
+  if (input.byteLength > 65_536) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(input));
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT
+  ) {
+    return undefined;
+  }
+  const jobs: [string, string][] = [];
+  for (const entry of parsed) {
+    if (
+      !Array.isArray(entry) ||
+      entry.length !== 2 ||
+      typeof entry[0] !== "string" ||
+      typeof entry[1] !== "string" ||
+      entry[0].length === 0 ||
+      entry[0].length > NATIVE_SERVICE_IMAGE_REF_LIMIT ||
+      !NATIVE_PLATFORM_POLICIES.has(entry[1])
+    ) {
+      return undefined;
+    }
+    jobs.push([entry[0], entry[1]]);
+  }
+  return jobs;
+}
+
+function hasRefreshImagePolicyFlag(policyFlags: readonly string[]): boolean {
+  for (let index = 0; index + 1 < policyFlags.length; index += 1) {
+    if (
+      policyFlags[index] === "--image-tag-mode" &&
+      policyFlags[index + 1] === "refresh"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function selectImageEnsureWarmServiceRequest(opts: {
+  readonly args: readonly string[];
+  readonly privateInput?: Uint8Array;
+}): NativeServiceRpcRequest | undefined {
+  const { args, privateInput } = opts;
+  if (
+    privateInput &&
+    args.length >= 3 &&
+    args[1] === "ensure-images" &&
+    args[2] === "--json"
+  ) {
+    const policyFlags = args.slice(3);
+    if (
+      policyFlags.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT ||
+      hasRefreshImagePolicyFlag(policyFlags)
+    ) {
+      return undefined;
+    }
+    const jobs = parseEnsureBatchInput(privateInput);
+    if (!jobs) {
+      return undefined;
+    }
+    return {
+      op: "image.ensure_warm",
+      args: {
+        jobs,
+        policy_flags: policyFlags,
+      },
+      unwrapSingle: false,
+    };
+  }
+  if (
+    !privateInput &&
+    args[1] === "ensure-image" &&
+    args[2] === "--reference"
+  ) {
+    const ref = args[3];
+    if (
+      typeof ref !== "string" ||
+      ref.length === 0 ||
+      ref.length > NATIVE_SERVICE_IMAGE_REF_LIMIT
+    ) {
+      return undefined;
+    }
+    if (args.length >= 5 && args[4] === "--json") {
+      const policyFlags = stripLeadingReportDownloadFlag(args.slice(5));
+      if (
+        policyFlags.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT ||
+        hasRefreshImagePolicyFlag(policyFlags)
+      ) {
+        return undefined;
+      }
+      return {
+        op: "image.ensure_warm",
+        args: {
+          jobs: [[ref, "native"]],
+          policy_flags: policyFlags,
+          single: true,
+        },
+        unwrapSingle: false,
+      };
+    }
+    if (
+      args.length >= 7 &&
+      args[4] === "--emulation" &&
+      typeof args[5] === "string" &&
+      NATIVE_PLATFORM_POLICIES.has(args[5]) &&
+      args[6] === "--json"
+    ) {
+      const policyFlags = stripLeadingReportDownloadFlag(args.slice(7));
+      if (
+        policyFlags.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT ||
+        hasRefreshImagePolicyFlag(policyFlags)
+      ) {
+        return undefined;
+      }
+      return {
+        op: "image.ensure_warm",
+        args: {
+          jobs: [[ref, args[5]]],
+          policy_flags: policyFlags,
+          single: true,
+        },
+        unwrapSingle: false,
+      };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Mirrors runtime-core `image_report_download`: only `ensure-image` accepts a
+ * single leading `--report-download` right after `--json`. Warm guest hits
+ * never download an archive, so `image.ensure_warm` strips that single flag and
+ * cold misses fall back to the full subprocess with the original argv intact.
+ */
+function stripLeadingReportDownloadFlag(
+  flags: readonly string[]
+): readonly string[] {
+  return flags[0] === "--report-download" ? flags.slice(1) : flags;
+}
+
+function selectRuntimeServiceRequest(opts: {
+  readonly args: readonly string[];
+  readonly privateInput?: Uint8Array;
+  readonly reportLeaseWait: boolean;
+  readonly hasImageWait: boolean;
+  readonly hasRuntimeUpEnv: boolean;
+}): NativeServiceRpcRequest | undefined {
+  const { args, privateInput, reportLeaseWait, hasImageWait, hasRuntimeUpEnv } =
+    opts;
+  if (args[0] !== "runtime") {
+    return undefined;
+  }
+  if (args[1] === "ensure-image" || args[1] === "ensure-images") {
+    return reportLeaseWait
+      ? undefined
+      : selectImageEnsureWarmServiceRequest({ args, privateInput });
+  }
+  if (hasImageWait) {
+    return undefined;
+  }
+  if (args[1] === "up") {
+    return privateInput || hasRuntimeUpEnv
+      ? undefined
+      : selectRuntimeUpWarmServiceRequest(args, reportLeaseWait);
+  }
+  if (reportLeaseWait) {
+    return undefined;
+  }
+  if (args[1] === "admit-image" || args[1] === "admit-images") {
+    return selectAdmitImagesServiceRequest(opts);
+  }
+  if (privateInput) {
+    return undefined;
+  }
+  if (args.length === 3 && args[2] === "--json") {
+    if (args[1] === "status") {
+      return { op: "runtime.status", args: {}, unwrapSingle: false };
+    }
+    if (args[1] === "probe") {
+      return { op: "runtime.probe", args: {}, unwrapSingle: false };
+    }
+    if (args[1] === "managed-hostname-authority") {
+      return {
+        op: "runtime.managed_hostname_authority",
+        args: {},
+        unwrapSingle: false,
+      };
+    }
+  }
+  if (
+    args.length === 5 &&
+    args[1] === "probe" &&
+    args[2] === "--profile" &&
+    (args[3] === "research" || args[3] === "development") &&
+    args[4] === "--json"
+  ) {
+    return {
+      op: "runtime.probe",
+      args: { profile: args[3] },
+      unwrapSingle: false,
+    };
+  }
+  if (args[1] === "setup") {
+    return selectSetupInspectServiceRequest(args);
+  }
+  if (args[1] === "check-project-share") {
+    return selectCheckProjectShareServiceRequest(args);
+  }
+  return undefined;
+}
+
+function selectCheckProjectShareServiceRequest(
+  args: readonly string[]
+): NativeServiceRpcRequest | undefined {
+  if (
+    args[2] !== "--project-share" ||
+    typeof args[3] !== "string" ||
+    !isAbsolute(args[3]) ||
+    args[4] !== "--unfiltered-source" ||
+    args.at(-1) !== "--json"
+  ) {
+    return undefined;
+  }
+  if (args.length === 6) {
+    return {
+      op: "runtime.check_project_share",
+      args: { project_share: args[3], unfiltered_source: true },
+      unwrapSingle: false,
+    };
+  }
+  if (
+    args.length === 8 &&
+    args[5] === "--bridge-demand" &&
+    typeof args[6] === "string" &&
+    new TextEncoder().encode(args[6]).byteLength <=
+      NATIVE_SERVICE_BRIDGE_DEMAND_LIMIT
+  ) {
+    try {
+      const bridgeDemand: unknown = JSON.parse(args[6]);
+      return {
+        op: "runtime.check_project_share",
+        args: {
+          project_share: args[3],
+          unfiltered_source: true,
+          bridge_demand: bridgeDemand,
+        },
+        unwrapSingle: false,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function selectProjectServiceRequest(
+  args: readonly string[]
+): NativeServiceRpcRequest | undefined {
+  if (args[0] !== "project") {
+    return undefined;
+  }
+  if (
+    args.length === 5 &&
+    args[1] === "source-size" &&
+    args[2] === "--project" &&
+    typeof args[3] === "string" &&
+    isAbsolute(args[3]) &&
+    args[4] === "--json"
+  ) {
+    return {
+      op: "project.source_size",
+      args: { project: args[3] },
+      unwrapSingle: false,
+    };
+  }
+  if (args[1] === "plan") {
+    return selectProjectPlanServiceRequest(args.slice(2));
+  }
+  return undefined;
+}
+
+interface ProjectPlanFlagState {
+  project: string | undefined;
+  file: string | undefined;
+  branch: string | undefined;
+  normalizedFile: string | undefined;
+  expectOriginal: string | undefined;
+  expectNamespace: string | undefined;
+  readonly profiles: string[];
+  readonly startManagedServices: string[];
+}
+
+function setUniqueProjectPlanField(
+  state: ProjectPlanFlagState,
+  key:
+    | "project"
+    | "file"
+    | "branch"
+    | "normalizedFile"
+    | "expectOriginal"
+    | "expectNamespace",
+  value: string,
+  valid = true
+): boolean {
+  if (!valid || state[key] !== undefined) {
+    return false;
+  }
+  state[key] = value;
+  return true;
+}
+
+function pushBounded(target: string[], value: string): boolean {
+  if (target.length >= NATIVE_SERVICE_ADMIT_BATCH_LIMIT) {
+    return false;
+  }
+  target.push(value);
+  return true;
+}
+
+function applyProjectPlanFlag(
+  state: ProjectPlanFlagState,
+  flag: string | undefined,
+  value: string
+): boolean {
+  switch (flag) {
+    case "--project":
+      return setUniqueProjectPlanField(
+        state,
+        "project",
+        value,
+        isAbsolute(value)
+      );
+    case "--file":
+      return setUniqueProjectPlanField(state, "file", value);
+    case "--branch":
+      return setUniqueProjectPlanField(state, "branch", value);
+    case "--profile":
+      return pushBounded(state.profiles, value);
+    case "--start-managed-service":
+      return pushBounded(state.startManagedServices, value);
+    case "--normalized-file":
+      return setUniqueProjectPlanField(
+        state,
+        "normalizedFile",
+        value,
+        isAbsolute(value)
+      );
+    case "--expect-original":
+      return setUniqueProjectPlanField(
+        state,
+        "expectOriginal",
+        value,
+        NATIVE_HASH.test(value)
+      );
+    case "--expect-namespace":
+      return setUniqueProjectPlanField(
+        state,
+        "expectNamespace",
+        value,
+        NATIVE_HASH.test(value)
+      );
+    default:
+      return false;
+  }
+}
+
+function selectProjectPlanServiceRequest(
+  rest: readonly string[]
+): NativeServiceRpcRequest | undefined {
+  const state: ProjectPlanFlagState = {
+    project: undefined,
+    file: undefined,
+    branch: undefined,
+    normalizedFile: undefined,
+    expectOriginal: undefined,
+    expectNamespace: undefined,
+    profiles: [],
+    startManagedServices: [],
+  };
+  let json = false;
+
+  for (let index = 0; index < rest.length; ) {
+    const flag = rest[index];
+    index += 1;
+    if (flag === "--json" && !json) {
+      json = true;
+      continue;
+    }
+    const value = rest[index];
+    if (typeof value !== "string" || value.length === 0) {
+      return undefined;
+    }
+    index += 1;
+    if (!applyProjectPlanFlag(state, flag, value)) {
+      return undefined;
+    }
+  }
+  if (!(json && state.project && state.file)) {
+    return undefined;
+  }
+  const hasAnyNormalized =
+    state.normalizedFile !== undefined ||
+    state.expectOriginal !== undefined ||
+    state.expectNamespace !== undefined;
+  if (
+    hasAnyNormalized &&
+    !(state.normalizedFile && state.expectOriginal && state.expectNamespace)
+  ) {
+    return undefined;
+  }
+  return {
+    op: "project.plan",
+    args: {
+      project: state.project,
+      file: state.file,
+      ...(state.branch !== undefined ? { branch: state.branch } : {}),
+      ...(state.profiles.length > 0 ? { profiles: state.profiles } : {}),
+      ...(state.startManagedServices.length > 0
+        ? { start_managed_services: state.startManagedServices }
+        : {}),
+      ...(hasAnyNormalized
+        ? {
+            normalized_file: state.normalizedFile,
+            expect_original: state.expectOriginal,
+            expect_namespace: state.expectNamespace,
+          }
+        : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function selectNativeServiceRequest(opts: {
+  readonly args: readonly string[];
+  readonly privateInput?: Uint8Array;
+  readonly reportLeaseWait?: boolean;
+  readonly hasImageWait?: boolean;
+  readonly hasRuntimeUpEnv?: boolean;
+}): NativeServiceRpcRequest | undefined {
+  const reportLeaseWait = opts.reportLeaseWait === true;
+  const hasImageWait = opts.hasImageWait === true;
+  const hasRuntimeUpEnv = opts.hasRuntimeUpEnv === true;
+  if (opts.args[0] === "runtime") {
+    return selectRuntimeServiceRequest({
+      args: opts.args,
+      privateInput: opts.privateInput,
+      reportLeaseWait,
+      hasImageWait,
+      hasRuntimeUpEnv,
+    });
+  }
+  if (opts.privateInput || hasImageWait) {
+    return undefined;
+  }
+  if (opts.args[0] === "graph") {
+    return selectGraphServiceRequest(opts.args, reportLeaseWait);
+  }
+  if (opts.args[0] === "project") {
+    return reportLeaseWait ? undefined : selectProjectServiceRequest(opts.args);
+  }
+  return undefined;
+}
+
+function parseAdmitBatchInput(
+  input: Uint8Array
+): readonly string[] | undefined {
+  if (input.byteLength > 65_536) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(input));
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT ||
+    !parsed.every((entry): entry is string => typeof entry === "string")
+  ) {
+    return undefined;
+  }
+  return parsed;
+}
+
+function resolveVerifiedServiceSocket(
+  home: string
+): VerifiedServiceSocket | undefined {
+  if (!isAbsolute(home)) {
+    return undefined;
+  }
+  const euid =
+    typeof process.geteuid === "function" ? process.geteuid() : undefined;
+  const stateRoot = join(home, ".hack-local");
+  const runDir = join(stateRoot, "run");
+  const serviceDir = join(runDir, "service");
+  const socketPath = join(serviceDir, "hack-runtime.sock");
+  if (
+    new TextEncoder().encode(socketPath).byteLength >
+    NATIVE_SERVICE_SOCKET_PATH_LIMIT
+  ) {
+    return undefined;
+  }
+  try {
+    if (!lstatSync(stateRoot).isDirectory()) {
+      return undefined;
+    }
+    if (!lstatSync(runDir).isDirectory()) {
+      return undefined;
+    }
+    const dirStat = lstatSync(serviceDir);
+    if (
+      !dirStat.isDirectory() ||
+      (dirStat.mode & 0o077) !== 0 ||
+      (euid !== undefined && dirStat.uid !== euid)
+    ) {
+      return undefined;
+    }
+    const sockStat = lstatSync(socketPath);
+    if (
+      !sockStat.isSocket() ||
+      (sockStat.mode & 0o077) !== 0 ||
+      (euid !== undefined && sockStat.uid !== euid)
+    ) {
+      return undefined;
+    }
+    return { socketPath, dev: sockStat.dev, ino: sockStat.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+function isTestProcess(): boolean {
+  if (
+    process.env.NODE_ENV === "test" ||
+    process.env.BUN_ENV === "test" ||
+    process.env.HACK_TEST === "1"
+  ) {
+    return true;
+  }
+  const entry = process.argv[1];
+  return (
+    typeof entry === "string" &&
+    (entry.endsWith(".test.ts") ||
+      entry.endsWith(".test.tsx") ||
+      entry.endsWith(".spec.ts"))
+  );
+}
+
+function isOwnedDirectory(path: string, euid: number | undefined): boolean {
+  try {
+    const stat = lstatSync(path);
+    return stat.isDirectory() && (euid === undefined || stat.uid === euid);
+  } catch {
+    return false;
+  }
+}
+
+function hasInitializedNativePool(runDir: string): boolean {
+  // Preserve `setup_only` homes (`run/` contains only `smolvm/` before pool
+  // initialization): only auto-start once the pool has been initialized
+  // (`run/smolvm/owner.json`) or `run/service` already exists.
+  try {
+    if (lstatSync(join(runDir, "smolvm", "owner.json")).isFile()) {
+      return true;
+    }
+  } catch {
+    // Fall through to check whether `run/service` already exists.
+  }
+  try {
+    return lstatSync(join(runDir, "service")).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function canAutoStartNativeService(runtime: NativeRuntimeSelection): boolean {
+  const mode = process.env.HACK_NATIVE_RUNTIME_SERVICE;
+  if (mode === "0" || process.env.HACK_NATIVE_SERVICE_DISABLE === "1") {
+    return false;
+  }
+  const explicitEnable = mode === "1";
+  if (!explicitEnable && isTestProcess()) {
+    return false;
+  }
+  const backoff = autoStartBackoffUntil.get(runtime.home);
+  if (backoff !== undefined && Date.now() < backoff) {
+    return false;
+  }
+  if (!(isAbsolute(runtime.home) && isAbsolute(runtime.binary))) {
+    return false;
+  }
+  const socketPath = join(
+    runtime.home,
+    ".hack-local",
+    "run",
+    "service",
+    "hack-runtime.sock"
+  );
+  if (
+    new TextEncoder().encode(socketPath).byteLength >
+    NATIVE_SERVICE_SOCKET_PATH_LIMIT
+  ) {
+    return false;
+  }
+  try {
+    accessSync(runtime.binary, constants.X_OK);
+  } catch {
+    return false;
+  }
+  const euid =
+    typeof process.geteuid === "function" ? process.geteuid() : undefined;
+  const stateRoot = join(runtime.home, ".hack-local");
+  const runDir = join(stateRoot, "run");
+  if (!(isOwnedDirectory(stateRoot, euid) && isOwnedDirectory(runDir, euid))) {
+    return false;
+  }
+  return explicitEnable || hasInitializedNativePool(runDir);
+}
+
+async function ensureNativeServiceStarted(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly env: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const { home } = opts.runtime;
+  const existing = startingServices.get(home);
+  if (existing) {
+    await existing;
+    return;
+  }
+  const promise = (async () => {
+    const started = await startNativeServiceOnce(opts);
+    if (!started) {
+      autoStartBackoffUntil.set(
+        home,
+        Date.now() + NATIVE_SERVICE_AUTOSTART_BACKOFF_MS
+      );
+    }
+  })();
+  startingServices.set(home, promise);
+  try {
+    await promise;
+  } finally {
+    if (startingServices.get(home) === promise) {
+      startingServices.delete(home);
+    }
+  }
+}
+
+function parseAutoStartNotifyLine(line: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return (
+      isRecord(parsed) && (isRecord(parsed.listening) || parsed.lost === true)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function startNativeServiceOnce(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly env: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<boolean> {
+  if (opts.signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawnNodeChild>;
+    try {
+      child = spawnNodeChild(
+        opts.runtime.binary,
+        [
+          "--candidate-root",
+          opts.runtime.home,
+          "service",
+          "serve",
+          "--idle-seconds",
+          String(NATIVE_SERVICE_AUTOSTART_IDLE_SECONDS),
+          "--notify-fd",
+          "3",
+        ],
+        {
+          cwd: opts.runtime.home,
+          env: childEnvironment(opts.env),
+          detached: true,
+          stdio: ["ignore", "ignore", "ignore", "pipe"],
+        }
+      );
+    } catch {
+      resolve(false);
+      return;
+    }
+    const notifyPipe = child.stdio[3];
+    if (!notifyPipe || typeof notifyPipe.on !== "function") {
+      child.unref();
+      resolve(false);
+      return;
+    }
+
+    let settled = false;
+    let buffered = "";
+    const finish = (ready: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      notifyPipe.removeListener("data", onData);
+      notifyPipe.removeListener("end", onEnd);
+      notifyPipe.removeListener("close", onEnd);
+      notifyPipe.removeListener("error", onEnd);
+      child.removeListener("error", onEnd);
+      child.removeListener("exit", onEnd);
+      notifyPipe.destroy();
+      child.unref();
+      resolve(ready);
+    };
+
+    const onEnd = () => finish(false);
+    const onAbort = () => finish(false);
+    const onData = (chunk: Buffer | string) => {
+      buffered += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      const newline = buffered.indexOf("\n");
+      if (newline >= 0) {
+        finish(parseAutoStartNotifyLine(buffered.slice(0, newline)));
+        return;
+      }
+      if (buffered.length > NATIVE_SERVICE_AUTOSTART_NOTIFY_LIMIT) {
+        finish(false);
+      }
+    };
+
+    const waitMs = Math.min(
+      opts.timeoutMs,
+      NATIVE_SERVICE_AUTOSTART_TIMEOUT_MS
+    );
+    const timer = setTimeout(() => finish(false), waitMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    notifyPipe.on("data", onData);
+    notifyPipe.once("end", onEnd);
+    notifyPipe.once("close", onEnd);
+    notifyPipe.once("error", onEnd);
+    child.once("error", onEnd);
+    child.once("exit", onEnd);
+  });
+}
+
+function encodeServiceFrame(
+  payload: Record<string, unknown>
+): Uint8Array | undefined {
+  const body = new TextEncoder().encode(JSON.stringify(payload));
+  if (
+    body.byteLength === 0 ||
+    body.byteLength > NATIVE_SERVICE_CONTROL_FRAME_LIMIT
+  ) {
+    return undefined;
+  }
+  const frame = new Uint8Array(4 + body.byteLength);
+  new DataView(frame.buffer).setUint32(0, body.byteLength, false);
+  frame.set(body, 4);
+  return frame;
+}
+
+interface ParsedServiceHello {
+  readonly supportedOps: ReadonlySet<string>;
+  readonly buildId: string;
+}
+
+function parseServiceHello(reply: unknown): ParsedServiceHello | undefined {
+  if (!isRecord(reply) || reply.ok !== true || reply.id !== "1") {
+    return undefined;
+  }
+  if (
+    !(
+      isRecord(reply.result) &&
+      Array.isArray(reply.result.ops) &&
+      isRecord(reply.result.service) &&
+      typeof reply.result.service.build_id === "string" &&
+      NATIVE_HASH.test(reply.result.service.build_id)
+    )
+  ) {
+    return undefined;
+  }
+  const supportedOps = new Set<string>();
+  for (const entry of reply.result.ops) {
+    if (
+      isRecord(entry) &&
+      typeof entry.name === "string" &&
+      Array.isArray(entry.versions) &&
+      entry.versions.includes(1)
+    ) {
+      supportedOps.add(entry.name);
+    }
+  }
+  return {
+    supportedOps,
+    buildId: reply.result.service.build_id,
+  };
+}
+
+function isGraphMutationServiceOp(op: NativeServiceOp): boolean {
+  return op === "graph.sleep" || op === "graph.wake" || op === "graph.cleanup";
+}
+
+function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
+  return (
+    op === "runtime.up_warm" ||
+    op === "image.ensure_warm" ||
+    op === "graph.exec" ||
+    isGraphMutationServiceOp(op)
+  );
+}
+
+async function inspectUncertainGraphRunPhase(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly cwd: string;
+  readonly runId: string;
+  readonly signal?: AbortSignal;
+}): Promise<string | undefined> {
+  try {
+    const status = await invokeNativeRuntime({
+      runtime: opts.runtime,
+      cwd: opts.cwd,
+      args: ["graph", "status", "--run-id", opts.runId, "--json"],
+      timeoutMs: 5000,
+      signal: opts.signal,
+    });
+    if (
+      isRecord(status) &&
+      isRecord(status.receipt) &&
+      typeof status.receipt.phase === "string"
+    ) {
+      return status.receipt.phase;
+    }
+    if (isRecord(status) && typeof status.phase === "string") {
+      return status.phase;
+    }
+  } catch {
+    // Best-effort read-only observation; still fail closed as uncertain.
+  }
+  return undefined;
+}
+
+function serviceReplyUncertainError(opts?: {
+  readonly op?: NativeServiceOp;
+  readonly runId?: string;
+  readonly observedPhase?: string;
+}): NativeRuntimeRequestError {
+  if (opts?.op && opts.runId) {
+    const phaseNote = opts.observedPhase
+      ? ` (observed phase: ${opts.observedPhase})`
+      : "";
+    return new NativeRuntimeRequestError({
+      message: `Native runtime service connection closed before confirming ${opts.op} for run ${opts.runId}${phaseNote}; its outcome is uncertain. No request was replayed.`,
+      nativeCode: "service_reply_uncertain",
+    });
+  }
+  return new NativeRuntimeRequestError({
+    message:
+      "Native runtime service connection closed before a reply was confirmed; its outcome may be uncertain. No request was replayed.",
+    nativeCode: "service_reply_uncertain",
+  });
+}
+
+type FrameReadOutcome =
+  | { readonly kind: "frame"; readonly value: unknown }
+  | { readonly kind: "fallback" }
+  | { readonly kind: "canceled" }
+  | { readonly kind: "timeout" };
+
+function createFramedSocketReader(socket: Socket) {
+  let buffered: Uint8Array = new Uint8Array(0);
+  let closed = false;
+  let failed = false;
+  let waiter: (() => void) | undefined;
+  let activeMaxFrameBytes = NATIVE_SERVICE_CONTROL_FRAME_LIMIT;
+
+  const notify = () => {
+    const wake = waiter;
+    waiter = undefined;
+    wake?.();
+  };
+
+  socket.on("data", (chunk: Buffer | string) => {
+    const bytes =
+      typeof chunk === "string"
+        ? new TextEncoder().encode(chunk)
+        : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (buffered.byteLength + bytes.byteLength > activeMaxFrameBytes + 4) {
+      failed = true;
+      socket.destroy();
+      notify();
+      return;
+    }
+    const merged = new Uint8Array(buffered.byteLength + bytes.byteLength);
+    merged.set(buffered, 0);
+    merged.set(bytes, buffered.byteLength);
+    buffered = merged;
+    notify();
+  });
+  socket.on("error", () => {
+    failed = true;
+    notify();
+  });
+  socket.on("close", () => {
+    closed = true;
+    notify();
+  });
+
+  const tryExtract = ():
+    | { readonly status: "ready"; readonly value: unknown }
+    | { readonly status: "need_more" }
+    | { readonly status: "error" } => {
+    if (buffered.byteLength < 4) {
+      return { status: "need_more" };
+    }
+    const length = new DataView(
+      buffered.buffer,
+      buffered.byteOffset,
+      buffered.byteLength
+    ).getUint32(0, false);
+    if (length === 0 || length > activeMaxFrameBytes) {
+      return { status: "error" };
+    }
+    if (buffered.byteLength < 4 + length) {
+      return { status: "need_more" };
+    }
+    const body = buffered.slice(4, 4 + length);
+    buffered = buffered.slice(4 + length);
+    try {
+      return {
+        status: "ready",
+        value: JSON.parse(new TextDecoder().decode(body)) as unknown,
+      };
+    } catch {
+      return { status: "error" };
+    }
+  };
+
+  return {
+    isDead(): boolean {
+      return closed || failed;
+    },
+    readFrame(opts: {
+      readonly timeoutMs: number;
+      readonly signal?: AbortSignal;
+      readonly fallbackOnTimeout: boolean;
+      readonly maxFrameBytes?: number;
+    }): Promise<FrameReadOutcome> {
+      activeMaxFrameBytes =
+        opts.maxFrameBytes ?? NATIVE_SERVICE_CONTROL_FRAME_LIMIT;
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const finish = (outcome: FrameReadOutcome) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          waiter = undefined;
+          activeMaxFrameBytes = NATIVE_SERVICE_CONTROL_FRAME_LIMIT;
+          clearTimeout(timer);
+          opts.signal?.removeEventListener("abort", onAbort);
+          resolve(outcome);
+        };
+
+        const onAbort = () => {
+          socket.destroy();
+          finish({ kind: "canceled" });
+        };
+
+        const check = () => {
+          if (settled) {
+            return;
+          }
+          if (opts.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          const extracted = tryExtract();
+          if (extracted.status === "ready") {
+            finish({ kind: "frame", value: extracted.value });
+            return;
+          }
+          if (extracted.status === "error" || failed || closed) {
+            finish({ kind: "fallback" });
+            return;
+          }
+          waiter = check;
+        };
+
+        opts.signal?.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => {
+          socket.destroy();
+          finish(
+            opts.fallbackOnTimeout ? { kind: "fallback" } : { kind: "timeout" }
+          );
+        }, opts.timeoutMs);
+        check();
+      });
+    },
+  };
+}
+
+function connectServiceSocket(opts: {
+  readonly socketPath: string;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<
+  | { readonly kind: "connected"; readonly socket: Socket }
+  | { readonly kind: "fallback" }
+  | { readonly kind: "canceled" }
+> {
+  return new Promise((resolve) => {
+    if (opts.signal?.aborted) {
+      resolve({ kind: "canceled" });
+      return;
+    }
+    const socket = createConnection(opts.socketPath);
+    let settled = false;
+    const finish = (
+      result:
+        | { readonly kind: "connected"; readonly socket: Socket }
+        | { readonly kind: "fallback" }
+        | { readonly kind: "canceled" }
+    ) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      socket.removeListener("connect", onConnect);
+      socket.removeListener("error", onError);
+      resolve(result);
+    };
+    const onConnect = () => finish({ kind: "connected", socket });
+    const onError = () => {
+      socket.destroy();
+      finish({ kind: "fallback" });
+    };
+    const onAbort = () => {
+      socket.destroy();
+      finish({ kind: "canceled" });
+    };
+    const timer = setTimeout(() => {
+      socket.destroy();
+      finish({ kind: "fallback" });
+    }, opts.timeoutMs);
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    socket.once("connect", onConnect);
+    socket.once("error", onError);
+  });
+}
+
+function checkoutPooledSession(
+  home: string,
+  verified: VerifiedServiceSocket,
+  binary: string,
+  expectedBuildId: string
+): PooledServiceSession | undefined {
+  const session = idleServicePool.get(home);
+  if (!session) {
+    return undefined;
+  }
+  idleServicePool.delete(home);
+  if (session.idleTimer !== undefined) {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = undefined;
+  }
+  if (
+    session.closed ||
+    session.socket.destroyed ||
+    session.reader.isDead() ||
+    session.binary !== binary ||
+    session.buildId !== expectedBuildId ||
+    session.socketPath !== verified.socketPath ||
+    session.dev !== verified.dev ||
+    session.ino !== verified.ino
+  ) {
+    destroyPooledSession(session);
+    return undefined;
+  }
+  session.socket.ref();
+  return session;
+}
+
+function checkinPooledSession(session: PooledServiceSession): void {
+  if (
+    session.closed ||
+    session.socket.destroyed ||
+    session.reader.isDead() ||
+    idleServicePool.has(session.home)
+  ) {
+    destroyPooledSession(session);
+    return;
+  }
+  session.socket.unref();
+  const timer = setTimeout(() => {
+    if (idleServicePool.get(session.home) === session) {
+      idleServicePool.delete(session.home);
+    }
+    destroyPooledSession(session);
+  }, NATIVE_SERVICE_POOL_IDLE_MS);
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+  session.idleTimer = timer;
+  idleServicePool.set(session.home, session);
+}
+
+async function openServiceSession(opts: {
+  readonly home: string;
+  readonly binary: string;
+  readonly expectedBuildId: string;
+  readonly verified: VerifiedServiceSocket;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<
+  | { readonly kind: "session"; readonly session: PooledServiceSession }
+  | { readonly kind: "fallback" }
+  | { readonly kind: "canceled" }
+> {
+  const helloFrame = encodeServiceFrame({
+    v: 1,
+    id: "1",
+    op: "hello",
+    args: { client: { kind: "cli" } },
+  });
+  if (!helloFrame) {
+    return { kind: "fallback" };
+  }
+  const handshakeMs = Math.min(
+    opts.timeoutMs,
+    NATIVE_SERVICE_HANDSHAKE_TIMEOUT_MS
+  );
+  const connection = await connectServiceSocket({
+    socketPath: opts.verified.socketPath,
+    timeoutMs: handshakeMs,
+    signal: opts.signal,
+  });
+  if (connection.kind !== "connected") {
+    return connection;
+  }
+  const { socket } = connection;
+  const reader = createFramedSocketReader(socket);
+  try {
+    socket.write(helloFrame);
+  } catch {
+    socket.destroy();
+    return { kind: "fallback" };
+  }
+  const greeting = await reader.readFrame({
+    timeoutMs: handshakeMs,
+    signal: opts.signal,
+    fallbackOnTimeout: true,
+  });
+  if (greeting.kind === "canceled") {
+    socket.destroy();
+    return { kind: "canceled" };
+  }
+  if (greeting.kind !== "frame") {
+    socket.destroy();
+    return { kind: "fallback" };
+  }
+  const hello = parseServiceHello(greeting.value);
+  if (!hello || hello.buildId !== opts.expectedBuildId) {
+    socket.destroy();
+    return { kind: "fallback" };
+  }
+  const session: PooledServiceSession = {
+    home: opts.home,
+    binary: opts.binary,
+    buildId: hello.buildId,
+    socketPath: opts.verified.socketPath,
+    dev: opts.verified.dev,
+    ino: opts.verified.ino,
+    socket,
+    reader,
+    supportedOps: hello.supportedOps,
+    nextId: 2,
+    idleTimer: undefined,
+    closed: false,
+  };
+  const onSocketEnd = () => {
+    session.closed = true;
+    if (session.idleTimer !== undefined) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = undefined;
+    }
+    if (idleServicePool.get(session.home) === session) {
+      idleServicePool.delete(session.home);
+    }
+  };
+  socket.once("close", onSocketEnd);
+  socket.once("error", onSocketEnd);
+  return { kind: "session", session };
+}
+
+type SessionCallResult =
+  | { readonly kind: "ok"; readonly value: unknown; readonly keepSession: true }
+  | {
+      readonly kind: "native_error";
+      readonly error: NativeRuntimeRequestError;
+      readonly keepSession: true;
+    }
+  | { readonly kind: "transport_fallback"; readonly keepSession: false }
+  | { readonly kind: "protocol_fallback"; readonly keepSession: boolean }
+  | { readonly kind: "uncertain_disconnect"; readonly keepSession: false };
+
+async function sendSessionRequest(opts: {
+  readonly session: PooledServiceSession;
+  readonly request: NativeServiceRpcRequest;
+  readonly args: readonly string[];
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<SessionCallResult> {
+  const { session, request } = opts;
+  const requestId = String(session.nextId);
+  session.nextId += 1;
+  const requestFrame = encodeServiceFrame({
+    v: 1,
+    id: requestId,
+    op: request.op,
+    args: request.args,
+  });
+  if (!requestFrame) {
+    return { kind: "protocol_fallback", keepSession: false };
+  }
+  if (
+    session.closed ||
+    session.socket.destroyed ||
+    !session.socket.writable ||
+    session.reader.isDead()
+  ) {
+    return { kind: "transport_fallback", keepSession: false };
+  }
+  const uncertainOnDisconnect = isUncertainOnPostWriteDisconnect(request.op);
+  try {
+    session.socket.write(requestFrame);
+  } catch {
+    return uncertainOnDisconnect
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "transport_fallback", keepSession: false };
+  }
+  const reply = await session.reader.readFrame({
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+    fallbackOnTimeout: false,
+    maxFrameBytes:
+      request.op === "graph.exec"
+        ? NATIVE_SERVICE_EXEC_RESPONSE_FRAME_LIMIT
+        : undefined,
+  });
+  if (reply.kind === "canceled") {
+    throw new NativeRuntimeRequestError({
+      message:
+        "Native runtime request was canceled; its outcome may be uncertain. No request was replayed.",
+    });
+  }
+  if (reply.kind === "timeout") {
+    throw new NativeRuntimeRequestError({
+      message:
+        "Native runtime request timed out; inspect owned state before retrying.",
+      nativeCode: "native_request_timeout",
+    });
+  }
+  if (reply.kind !== "frame") {
+    return uncertainOnDisconnect
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "transport_fallback", keepSession: false };
+  }
+  return interpretServiceReply(reply.value, requestId, request, opts.args, {
+    binary: opts.session.binary,
+    home: opts.session.home,
+  });
+}
+
+async function runOnSession(opts: {
+  readonly session: PooledServiceSession;
+  readonly request: NativeServiceRpcRequest;
+  readonly args: readonly string[];
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<SessionCallResult> {
+  let result: SessionCallResult;
+  try {
+    result = await sendSessionRequest(opts);
+  } catch (error) {
+    destroyPooledSession(opts.session);
+    throw error;
+  }
+  if (result.keepSession) {
+    checkinPooledSession(opts.session);
+  } else {
+    destroyPooledSession(opts.session);
+  }
+  return result;
+}
+
+async function tryInvokeNativeService(opts: {
+  readonly home: string;
+  readonly binary: string;
+  readonly expectedBuildId: string;
+  readonly verified: VerifiedServiceSocket;
+  readonly request: NativeServiceRpcRequest;
+  readonly args: readonly string[];
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+}): Promise<NativeServiceAttempt> {
+  let verified: VerifiedServiceSocket | undefined = opts.verified;
+  const pooled = checkoutPooledSession(
+    opts.home,
+    verified,
+    opts.binary,
+    opts.expectedBuildId
+  );
+  if (pooled) {
+    if (!pooled.supportedOps.has(opts.request.op)) {
+      checkinPooledSession(pooled);
+      return { handled: false };
+    }
+    const result = await runOnSession({
+      session: pooled,
+      request: opts.request,
+      args: opts.args,
+      timeoutMs: opts.timeoutMs,
+      signal: opts.signal,
+    });
+    if (result.kind === "ok") {
+      return { handled: true, value: result.value };
+    }
+    if (result.kind === "native_error") {
+      throw result.error;
+    }
+    if (result.kind === "uncertain_disconnect") {
+      return { handled: true, uncertain: true };
+    }
+    if (result.kind === "protocol_fallback") {
+      return { handled: false };
+    }
+    // Reused idle socket closed/errored before dispatch (or on a read-only op):
+    // re-verify the socket once before attempting a fresh connection.
+    verified = resolveVerifiedServiceSocket(opts.home);
+    if (!verified) {
+      return { handled: false };
+    }
+  }
+
+  const opened = await openServiceSession({
+    home: opts.home,
+    binary: opts.binary,
+    expectedBuildId: opts.expectedBuildId,
+    verified,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+  });
+  if (opened.kind === "canceled") {
+    throw new NativeRuntimeRequestError({
+      message:
+        "Native runtime request was canceled before admission; no request was started.",
+    });
+  }
+  if (opened.kind !== "session") {
+    return { handled: false };
+  }
+  if (!opened.session.supportedOps.has(opts.request.op)) {
+    destroyPooledSession(opened.session);
+    return { handled: false };
+  }
+  const result = await runOnSession({
+    session: opened.session,
+    request: opts.request,
+    args: opts.args,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
+  });
+  if (result.kind === "ok") {
+    return { handled: true, value: result.value };
+  }
+  if (result.kind === "native_error") {
+    throw result.error;
+  }
+  if (result.kind === "uncertain_disconnect") {
+    return { handled: true, uncertain: true };
+  }
+  return { handled: false };
+}
+
+function isValidServiceExecReplyValue(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Number.isInteger(value.exit_code) &&
+    typeof value.exit_code === "number" &&
+    value.exit_code >= 0 &&
+    value.exit_code <= 255 &&
+    typeof value.stdout_base64 === "string" &&
+    typeof value.stderr_base64 === "string" &&
+    typeof value.truncated === "boolean"
+  );
+}
+
+function interpretServiceReply(
+  reply: unknown,
+  expectedId: string,
+  request: NativeServiceRpcRequest,
+  args: readonly string[],
+  runtime?: { readonly binary: string; readonly home: string }
+): SessionCallResult {
+  const uncertainOnInvalid = isUncertainOnPostWriteDisconnect(request.op);
+  if (!isRecord(reply) || reply.id !== expectedId || reply.ok !== true) {
+    const replyError =
+      isRecord(reply) &&
+      reply.id === expectedId &&
+      reply.ok === false &&
+      isRecord(reply.error) &&
+      reply.error.admitted === false
+        ? reply.error
+        : null;
+    if (!replyError) {
+      return uncertainOnInvalid
+        ? { kind: "uncertain_disconnect", keepSession: false }
+        : { kind: "protocol_fallback", keepSession: false };
+    }
+    const keepSession =
+      replyError.code === "E_LEASE_WAIT_FALLBACK" ||
+      replyError.code === "E_NEEDS_FULL_UP" ||
+      replyError.code === "E_NEEDS_FULL_IMAGE_ENSURE";
+    // Proven pre-effect refusal (admitted: false) may safely fall back to CLI.
+    return { kind: "protocol_fallback", keepSession };
+  }
+  if (!isRecord(reply.result) || typeof reply.result.ok !== "boolean") {
+    return uncertainOnInvalid
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "protocol_fallback", keepSession: false };
+  }
+  if (reply.result.ok) {
+    if (
+      request.op === "graph.exec" &&
+      !isValidServiceExecReplyValue(reply.result.value)
+    ) {
+      return { kind: "uncertain_disconnect", keepSession: false };
+    }
+    if (request.unwrapSingle) {
+      if (
+        !Array.isArray(reply.result.value) ||
+        reply.result.value.length !== 1
+      ) {
+        return uncertainOnInvalid
+          ? { kind: "uncertain_disconnect", keepSession: false }
+          : { kind: "protocol_fallback", keepSession: false };
+      }
+      return { kind: "ok", value: reply.result.value[0], keepSession: true };
+    }
+    return { kind: "ok", value: reply.result.value, keepSession: true };
+  }
+  const failure = nativeFailureFromReply(reply.result.error, false);
+  if (!failure) {
+    return uncertainOnInvalid
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "protocol_fallback", keepSession: false };
+  }
+  return {
+    kind: "native_error",
+    keepSession: true,
+    error: new NativeRuntimeRequestError({
+      message: nativeFailureMessage(failure, args, runtime),
+      nativeCode: failure.code,
+      nativeCauseCode: failure.causeCode,
+      nativeMessage: failure.message,
+      nativeService: failure.service,
+      nativeStopFailures: failure.stopFailures,
+      nativeConfigurationRefusals: failure.configurationRefusals,
+    }),
+  };
 }

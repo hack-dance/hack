@@ -400,7 +400,7 @@ hack down [options]
 | `--service <name>` | Stop only this local Compose service, keeping its containers and project resources |
 | `--timeout <seconds>` | Compose backend: container stop timeout in seconds (0-600) passed to docker compose down --timeout |
 | `--prune-caches` | After down, remove confirmed Compose-owned disposable cache volumes |
-| `--remove-data` | Native backend: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
+| `--remove-data` | Native backend, or a native-format project on Compose: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
 | `--yes` | Confirm --prune-caches or --remove-data without prompting |
 | `--json` | Output JSON (machine-readable) |
 | `--progress` | With --json: stream ndjson progress lines before the result envelope (Compose backend) |

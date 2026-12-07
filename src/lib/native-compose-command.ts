@@ -11,6 +11,7 @@ import {
 } from "../ui/compose-log-records.ts";
 import {
   selectLifecycleAddress,
+  writeLifecycleDataRemoved,
   writeLifecycleStarted,
   writeLifecycleStopped,
 } from "../ui/lifecycle-closing.ts";
@@ -36,6 +37,7 @@ import {
   runNativeComposeWorkloadPhases,
 } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { confirmSafe } from "./interactivity.ts";
 import { warnLocalDirectoriesNotApplied } from "./local-directories-project.ts";
 import { tryNativeAuthoredCommand } from "./native-authored-command.ts";
 import { nativeComposeRuntimeMetadataSelection } from "./native-authored-runtime-metadata.ts";
@@ -104,6 +106,7 @@ import {
   type NativeComposeReservation,
   type NativeComposeRunProjection,
   openNativeComposeGenerationStore,
+  openSavedNativeComposeGenerationStoreIfPresent,
   readNativeComposeNetworkTopology,
 } from "./native-compose-generation.ts";
 import {
@@ -148,6 +151,10 @@ import {
   type NativeComposeReadTimeout,
   reportNativeComposeReadRetry,
 } from "./native-compose-read-timeout.ts";
+import {
+  NativeComposeDataRemovalError,
+  removeNativeComposeStoppedData,
+} from "./native-compose-remove-data.ts";
 import {
   assertNativeComposeSupported,
   NativeComposeRenderError,
@@ -243,6 +250,13 @@ export type NativeComposeCommandOptions = {
    * authored path raises it at the same point, before prerequisites.
    */
   readonly composeUsageRefusal?: string;
+  /**
+   * `hack down --remove-data` (HACK-3019): after a confirmed stop, remove the
+   * instance's owned data volumes. Asks first unless `yes` is set.
+   */
+  readonly removeData?: boolean;
+  /** `--yes`: confirm `removeData` without a prompt. */
+  readonly yes?: boolean;
 };
 
 type PrivateDocument = Readonly<Record<string, unknown>>;
@@ -980,6 +994,55 @@ function reportNativeComposeStopped(opts: {
   }
 }
 
+/** The terminal prompt of `hack down --remove-data` without `--yes`. */
+async function confirmRemoveData(): Promise<boolean> {
+  return await confirmSafe({
+    message:
+      "Stop the project and delete its data volumes? This cannot be undone.",
+    initialValue: false,
+    nonInteractive: "fail",
+    hint: REMOVE_DATA_CONFIRM_HINT,
+  });
+}
+
+/**
+ * A finished `down --remove-data`: the JSON envelope with the removed volume
+ * names, or the stopped line and a count. `not_started`: no saved generation
+ * and no retained data, so nothing was stopped or removed.
+ */
+function reportNativeComposeDataRemoved(opts: {
+  readonly options: NativeComposeCommandOptions;
+  /** `null` when this instance has no private state at all. */
+  readonly composeProject: string | null;
+  readonly status: "stopped" | "not_started";
+  readonly removed: readonly string[];
+  readonly unchanged: boolean;
+  readonly durationMs: number;
+}): void {
+  if (opts.options.json) {
+    emitCliResult({
+      result: okResult({
+        data: {
+          status: opts.status,
+          composeProject: opts.composeProject,
+          dataRetained: false,
+          removedVolumes: [...opts.removed],
+        },
+      }),
+    });
+    return;
+  }
+  if (opts.status === "not_started") {
+    process.stderr.write(
+      "This project has not been started here; it has no data to remove.\n"
+    );
+    return;
+  }
+  writeLifecycleStopped(opts.durationMs, { unchanged: opts.unchanged });
+  const count = opts.removed.length;
+  writeLifecycleDataRemoved(count);
+}
+
 async function savedCommand(opts: {
   readonly options: NativeComposeCommandOptions;
   readonly store: NativeComposeGenerationStore;
@@ -1002,6 +1065,23 @@ async function savedCommand(opts: {
           ? pending
           : null));
   if (!generation) {
+    if (
+      removesData(options) &&
+      pending === null &&
+      !state.beforeHooksPending &&
+      (state.retainedStorage?.length ?? 0) === 0
+    ) {
+      // Never started (or its data was already removed): nothing to stop or remove.
+      reportNativeComposeDataRemoved({
+        options,
+        composeProject: store.identity.composeProject,
+        status: "not_started",
+        removed: [],
+        unchanged: true,
+        durationMs: performance.now() - startedAt,
+      });
+      return 0;
+    }
     if (state.beforeHooksPending) {
       if (options.operation === "ps") {
         if (!options.json) {
@@ -1051,6 +1131,12 @@ async function savedCommand(opts: {
     routeStdoutToStderr: options.json === true,
   };
   if (options.operation === "down") {
+    if (removesData(options) && !options.yes && !(await confirmRemoveData())) {
+      process.stderr.write(
+        "Nothing was stopped or removed; the project's data is kept.\n"
+      );
+      return 0;
+    }
     return await store.withMutation(async (mutation) => {
       const recoveryState = await store.loadCurrent();
       const saved = await savedRouteDocuments(store);
@@ -1192,7 +1278,27 @@ async function savedCommand(opts: {
           throw finalizationError ?? error;
         });
       if (result.outcome !== "complete") {
-        return reportNativeStopIncomplete(hooks?.code(), options.json === true);
+        return reportNativeStopIncomplete(
+          hooks?.code(),
+          options.json === true,
+          removesData(options)
+        );
+      }
+      if (removesData(options)) {
+        const { removed } = await removeNativeComposeStoppedData({
+          identity: store.identity,
+          mutation,
+          signal,
+        });
+        reportNativeComposeDataRemoved({
+          options,
+          composeProject: generation.identity.composeProject,
+          status: "stopped",
+          removed,
+          unchanged: state.stopped && pending === null && removed.length === 0,
+          durationMs: performance.now() - startedAt,
+        });
+        return result.value;
       }
       reportNativeComposeStopped({
         options,
@@ -1441,19 +1547,24 @@ async function prepareSavedStop(opts: {
   };
 }
 
+/** Appended to every failure of `down --remove-data` before any removal. */
+const NO_DATA_REMOVED =
+  " --remove-data removed nothing: data is removed only after a confirmed stop.";
+
 function reportNativeStopIncomplete(
   code: number | undefined,
-  json: boolean
+  json: boolean,
+  removeData: boolean
 ): number {
   if (code === undefined || code === 0) {
+    // The command's failure handler adds NO_DATA_REMOVED to a thrown error.
     throw new HackCliError({
       code: "E_COMPOSE_FAILED",
       message:
         "Native Compose stop is incomplete; saved ownership and persistent data are retained.",
     });
   }
-  const message =
-    "Native host down hook failed; stop remains incomplete and saved ownership is retained. Values omitted.";
+  const message = `Native host down hook failed; stop remains incomplete and saved ownership is retained. Values omitted.${removeData ? NO_DATA_REMOVED : ""}`;
   if (json) {
     emitCliResult({
       result: errorResult({ code: "E_LIFECYCLE_FAILED", message }),
@@ -2796,7 +2907,21 @@ function validateNativeOptions(options: NativeComposeCommandOptions): boolean {
   if (refusal !== null) {
     throw new CliUsageError(refusal);
   }
+  if (removesData(options) && options.json && !options.yes) {
+    // As on the native backend: before any engine or state work.
+    throw new HackCliError({
+      code: "E_INTERACTIVE_REQUIRED",
+      message: `Removing project data requires confirmation. ${REMOVE_DATA_CONFIRM_HINT}`,
+    });
+  }
   return ["up", "restart", "run"].includes(options.operation);
+}
+
+const REMOVE_DATA_CONFIRM_HINT =
+  "Re-run with --remove-data --yes to confirm non-interactively.";
+
+function removesData(options: NativeComposeCommandOptions): boolean {
+  return options.operation === "down" && options.removeData === true;
 }
 
 /** Plain `hack up`: neither `--detach` nor `--json` asked for a detached start. */
@@ -3127,11 +3252,29 @@ async function dispatchNativeComposeCommand(
         signal: controller.signal,
       });
     }
-    const store = await openNativeComposeGenerationStore({
-      projectRoot: selected.projectRoot,
-      instance: options.instance ?? null,
-      mode: "saved",
-    });
+    const store = removesData(options)
+      ? await openSavedNativeComposeGenerationStoreIfPresent({
+          projectRoot: selected.projectRoot,
+          instance: options.instance ?? null,
+        })
+      : await openNativeComposeGenerationStore({
+          projectRoot: selected.projectRoot,
+          instance: options.instance ?? null,
+          mode: "saved",
+        });
+    if (store === null) {
+      // No private state for this instance: it was never started here, so
+      // it has no owned data. Nothing is stopped or removed.
+      reportNativeComposeDataRemoved({
+        options,
+        composeProject: null,
+        status: "not_started",
+        removed: [],
+        unchanged: true,
+        durationMs: 0,
+      });
+      return 0;
+    }
     try {
       return await savedCommand({ options, store, signal: controller.signal });
     } finally {
@@ -3145,6 +3288,9 @@ async function dispatchNativeComposeCommand(
       !options.json
     ) {
       return signalExit;
+    }
+    if (removesData(options)) {
+      return throwNoDataRemoved(error);
     }
     return throwNativeComposeCommandError(error);
   } finally {
@@ -3170,6 +3316,32 @@ function nativeComposeCommandFailureCode(
       return "E_COMPOSE_FAILED";
     default:
       return "E_CONFIG_INVALID";
+  }
+}
+
+/**
+ * A failed `down --remove-data`: the command's failure, saying that no data
+ * was removed. A failure of the removal itself names what it removed instead.
+ */
+function throwNoDataRemoved(error: unknown): never {
+  if (error instanceof NativeComposeDataRemovalError) {
+    throw error;
+  }
+  try {
+    throwNativeComposeCommandError(error);
+  } catch (converted) {
+    if (
+      converted instanceof HackCliError &&
+      converted.code !== "E_INTERACTIVE_REQUIRED"
+    ) {
+      throw new HackCliError({
+        code: converted.code,
+        message: `${converted.message}${NO_DATA_REMOVED}`,
+        detail: converted.detail,
+        startBlocker: converted.startBlocker,
+      });
+    }
+    throw converted;
   }
 }
 

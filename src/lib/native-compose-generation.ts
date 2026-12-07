@@ -1396,6 +1396,25 @@ export type NativeComposeMutation = {
       readonly targets: readonly NativeComposeStorageWitnessState[];
     }) => Promise<void>;
   }): Promise<void>;
+  /**
+   * Remove a stopped instance's retained data (HACK-3019). Only a receipt whose
+   * stop completed and was saved qualifies: stopped, nothing pending, no host
+   * hook intent and no storage witness work. The targets are the receipt's own
+   * retained storage facts (name, storage key and engine birth), never a name
+   * match. `verify` receives every target before any removal and refuses by
+   * throwing; nothing is removed then. `remove` then receives one target at a
+   * time and must leave it absent; after each one the store drops that fact,
+   * and its witness slot, from the receipt. Once every target is gone the
+   * receipt is reset to a fresh instance, so the next `up` creates new volumes.
+   * A failure part-way keeps the facts of the targets not yet removed. With no
+   * targets the receipt is unchanged. Returns the number of targets.
+   */
+  removeRetainedData(opts: {
+    readonly verify: (
+      targets: readonly NativeComposeRetainedVolume[]
+    ) => Promise<void>;
+    readonly remove: (target: NativeComposeRetainedVolume) => Promise<void>;
+  }): Promise<number>;
 };
 export type NativeComposeGenerationStore = {
   readonly identity: NativeComposeIdentity;
@@ -1443,7 +1462,49 @@ export async function openNativeComposeGenerationStore(opts: {
   readonly instance: string | null;
   readonly mode?: "prepare" | "saved";
 }): Promise<NativeComposeGenerationStore> {
+  const store = await openStore({ ...opts, absentWhenMissing: false });
+  if (store === null) {
+    return refuse();
+  }
+  return store;
+}
+
+/**
+ * Saved mode, for a caller that treats "never started here" as an answer
+ * rather than a refusal: `null` when this instance's private state path stops
+ * at a missing entry (`.hack/.internal`, the store root, the instance
+ * directory or its receipt). Anything present but unsafe still refuses. A
+ * concurrent first `up` can create the state just after this answer; the
+ * caller must only use `null` to report that nothing was done.
+ */
+export async function openSavedNativeComposeGenerationStoreIfPresent(opts: {
+  readonly projectRoot: string;
+  readonly instance: string | null;
+}): Promise<NativeComposeGenerationStore | null> {
+  return await openStore({ ...opts, mode: "saved", absentWhenMissing: true });
+}
+
+class NativeComposeStoreAbsent extends Error {}
+
+async function openStore(opts: {
+  readonly projectRoot: string;
+  readonly instance: string | null;
+  readonly mode?: "prepare" | "saved";
+  readonly absentWhenMissing: boolean;
+}): Promise<NativeComposeGenerationStore | null> {
   const directories: HeldDirectory[] = [];
+  const requirePresent = async (path: string) => {
+    if (!(opts.absentWhenMissing && opts.mode === "saved")) {
+      return;
+    }
+    const missing = await lstat(path).then(
+      () => false,
+      (error: unknown) => hasCode(error, "ENOENT")
+    );
+    if (missing) {
+      throw new NativeComposeStoreAbsent();
+    }
+  };
   try {
     const checkoutRoot = resolve(opts.projectRoot);
     if (
@@ -1510,12 +1571,14 @@ export async function openNativeComposeGenerationStore(opts: {
         }
       }
     }
+    await requirePresent(internal);
     directories.push(await holdDirectory(internal, false));
     const root = join(internal, "native-compose");
     const ownedDirectory = async (path: string) =>
       opts.mode === "saved"
         ? await holdDirectory(path, true)
         : await privateDirectory(path);
+    await requirePresent(root);
     directories.push(await ownedDirectory(root));
     const ignorePath = join(root, ".gitignore");
     const ignore = await privateIgnore(ignorePath, opts.mode !== "saved");
@@ -1526,6 +1589,7 @@ export async function openNativeComposeGenerationStore(opts: {
       instance: opts.instance,
     });
     const instanceRoot = join(root, instanceId);
+    await requirePresent(instanceRoot);
     directories.push(await ownedDirectory(instanceRoot));
     const generationsRoot = join(instanceRoot, "generations");
     const leasesRoot = join(instanceRoot, "leases");
@@ -1581,6 +1645,7 @@ export async function openNativeComposeGenerationStore(opts: {
           throw error;
         }
         if (opts.mode === "saved") {
+          await requirePresent(receiptPath);
           refuse();
         }
         const initialIdentity = {
@@ -2998,6 +3063,79 @@ export async function openNativeComposeGenerationStore(opts: {
                 });
               });
             },
+            async removeRetainedData(options) {
+              const captured = Object.freeze({ ...options });
+              return await runAction(async () => {
+                requireActive();
+                const state = await receipt();
+                if (
+                  !state.stopped ||
+                  state.pending !== null ||
+                  state.beforeHooks !== null ||
+                  (await witnessWorkPending(state))
+                ) {
+                  throw new NativeComposeGenerationError(
+                    "E_NATIVE_COMPOSE_UNCERTAIN"
+                  );
+                }
+                const targets = state.storage ?? [];
+                if (targets.length === 0) {
+                  return 0;
+                }
+                await captured.verify(structuredClone(targets));
+                const slots = join(instanceRoot, "storage-witnesses");
+                let latest = state;
+                for (const target of targets) {
+                  requireActive();
+                  if (
+                    JSON.stringify(await receipt()) !== JSON.stringify(latest)
+                  ) {
+                    return refuse();
+                  }
+                  await captured.remove(structuredClone(target));
+                  // The volume is gone: its fact and witness slot no longer
+                  // name an engine object. A kept fact would refuse every
+                  // later command, whose ownership check requires it.
+                  // A version 3 receipt needs at least one witness, so the
+                  // last witness removed steps the receipt down to version 2.
+                  const { storageWitnesses: _witnesses, ...rest } = latest;
+                  const witnesses = (latest.storageWitnesses ?? []).filter(
+                    (entry) => entry.name !== target.name
+                  );
+                  const storage = (latest.storage ?? []).filter(
+                    (volume) => volume.name !== target.name
+                  );
+                  const next: Receipt =
+                    witnesses.length === 0
+                      ? { ...rest, version: 2, storage }
+                      : {
+                          ...rest,
+                          version: 3,
+                          storage,
+                          storageWitnesses: witnesses,
+                        };
+                  await rm(join(slots, hash(target.name)), {
+                    recursive: true,
+                    force: true,
+                  });
+                  await check();
+                  await save(next);
+                  latest = await receipt();
+                }
+                requireActive();
+                await check();
+                await save({
+                  version: 1,
+                  identity: ownedIdentity,
+                  checkout: checkoutAnchor,
+                  current: null,
+                  stopped: true,
+                  pending: null,
+                  beforeHooks: null,
+                });
+                return targets.length;
+              });
+            },
           };
           Object.defineProperty(mutation, "materialAuthority", {
             enumerable: false,
@@ -3051,6 +3189,9 @@ export async function openNativeComposeGenerationStore(opts: {
     };
   } catch (error) {
     await Promise.all(directories.map((held) => held.file.close()));
+    if (error instanceof NativeComposeStoreAbsent) {
+      return null;
+    }
     if (error instanceof NativeComposeGenerationError) {
       throw error;
     }

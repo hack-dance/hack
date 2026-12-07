@@ -110,6 +110,30 @@ if(storageArgs[0]==="rm"){
  }
  await writeRows(storageCarriers,rows.filter(row=>row.id!==id));console.log(id);process.exit(0);
 }
+// \`down --remove-data\` (HACK-3019): Docker refuses a volume a container uses.
+// Fault: \`fault-volume-rm-after\` holds how many removals succeed before one fails.
+if(storageArgs[0]==="volume"&&storageArgs[1]==="rm"){
+ const name=storageArgs.at(-1),rows=await readRows(storageVolumes);
+ if(storageArgs.length!==3||!rows.some(row=>row.name===name))process.exit(1);
+ const main=await workload(),carriers=await readRows(storageCarriers);
+ if(main||carriers.some(row=>row.mounts.some(mount=>mount.Name===name)))process.exit(1);
+ const limit=storageRoot+"/fault-volume-rm-after";
+ if(await Bun.file(limit).exists()){
+  const left=Number(await Bun.file(limit).text());
+  if(left<=0)process.exit(1);
+  await Bun.write(limit,String(left-1));
+ }
+ await writeRows(storageVolumes,rows.filter(row=>row.name!==name));
+ console.log(name);process.exit(0);
+}
+if(storageArgs[0]==="container"&&storageArgs[1]==="ls"&&argument("--filter")?.startsWith("volume=")){
+ const name=argument("--filter").slice("volume=".length);
+ for(const row of await readRows(storageCarriers))if(row.mounts.some(mount=>mount.Name===name))emit(row.id);
+ const main=await workload();if(main&&main.mounts.some(mount=>mount.Name===name))emit(main.id);
+ // Fault: a container of another project still references every volume.
+ if(await Bun.file(storageRoot+"/fault-volume-holder").exists())emit(otherContainer);
+ process.exit(0);
+}
 if(storageArgs[0]==="container"&&storageArgs[1]==="ls"&&argument("--format")==="{{json .ID}}"){
  if(await Bun.file(storageRoot+"/fault-post-remove").exists()){
   await (await import("node:fs/promises")).rename(storageRoot+"/fault-post-remove",storageRoot+"/fault-removed-evidence");process.exit(97);

@@ -4790,6 +4790,62 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-3019: `hack down --remove-data` for a native-format project on the
+    // Compose backend. `negative` removes without the identity check, so a
+    // volume another owner replaced is removed; `by-name` also selects by name
+    // prefix; `no-stop` removes after an unconfirmed stop. The two reachability
+    // controls show a full removal and a reported partial one.
+    name: "native-compose-remove-data",
+    module: "RemoveData",
+    states: 57,
+    invariant: "OnlyOwned",
+    fields: ['pc = "removing"', "removedForeign = TRUE", "similar = TRUE"],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "by-name",
+        negative: true,
+        invariant: "OnlyOwned",
+        fields: ["similar = FALSE", "removedForeign = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "no-stop",
+        negative: true,
+        invariant: "NoRemovalWithoutStop",
+        fields: [
+          'pc = "removing"',
+          "stopConfirmed = FALSE",
+          "removedForeign = FALSE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "done-reachable",
+        negative: true,
+        invariant: "NeverDone",
+        fields: [
+          'pc = "done"',
+          "retained = {}",
+          "removed = {a, b}",
+          "reported = {a, b}",
+        ],
+        workers: 1,
+      },
+      {
+        name: "partial-reachable",
+        negative: true,
+        invariant: "NeverPartial",
+        fields: [
+          'pc = "partial"',
+          "stopConfirmed = TRUE",
+          "removedForeign = FALSE",
+        ],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "detached-pool-watch",
     module: "DetachedPoolWatch",
     states: 53,

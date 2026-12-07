@@ -296,7 +296,7 @@ impl LayerIndex {
                 }
             }
             for owner_ref in &record.refs {
-                validate_owner_ref(owner_ref)?;
+                validate_any_owner_ref(owner_ref)?;
             }
         }
 
@@ -438,12 +438,30 @@ pub fn format_sha256_digest(bytes: &[u8]) -> String {
     out
 }
 
-/// Validate an owner reference string (non-empty, bounded length, no NUL/control chars).
-pub fn validate_owner_ref(owner_ref: &str) -> Result<(), StoreError> {
+/// Reserved internal owner-reference prefix for in-flight [`crate::StoreTransaction`] claims.
+///
+/// Public store write APIs reject caller-supplied references with this prefix so GC's
+/// abandoned-transaction recovery can never prune a committed caller-owned reference.
+pub(crate) const TXN_OWNER_PREFIX: &str = "txn:";
+
+/// Validate any owner reference string (including internal `txn:` transaction tokens).
+pub(crate) fn validate_any_owner_ref(owner_ref: &str) -> Result<(), StoreError> {
     if owner_ref.is_empty()
         || owner_ref.len() > 256
         || owner_ref.bytes().any(|b| b < 0x20 || b == 0x7F)
     {
+        return Err(StoreError::InvalidOwnerRef {
+            value: owner_ref.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a caller-supplied owner reference string (non-empty, bounded length, no NUL/control
+/// chars, and not using the reserved internal `"txn:"` transaction prefix).
+pub fn validate_owner_ref(owner_ref: &str) -> Result<(), StoreError> {
+    validate_any_owner_ref(owner_ref)?;
+    if owner_ref.starts_with(TXN_OWNER_PREFIX) {
         return Err(StoreError::InvalidOwnerRef {
             value: owner_ref.to_owned(),
         });

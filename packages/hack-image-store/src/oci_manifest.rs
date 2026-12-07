@@ -25,7 +25,9 @@ use crate::index::{
 use crate::runtime::{
     ErofsLayerInput, ImageDigest, ImageLayerSpec, PreparedImage, RuntimeKind, compute_snapshot_key,
 };
-use crate::store::{ErofsLayerStore, IngestLayerRequest, IngestLayerResult, LayerCompression};
+use crate::store::{
+    ErofsLayerStore, IngestLayerRequest, IngestLayerResult, LayerCompression, StoreTransaction,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -806,7 +808,7 @@ pub fn ingest_oci_layout(
     let first_error: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
 
     let jobs_ref = &layer_jobs;
-    let txn_owner_ref = txn.owner_ref();
+    let txn_ref = &txn;
     let build_opts_ref = &effective_build_options;
     let results_ref = &results;
     let first_error_ref = &first_error;
@@ -825,8 +827,7 @@ pub fn ingest_oci_layout(
                         break;
                     };
 
-                    let outcome =
-                        ingest_single_layer_job(store, job, txn_owner_ref, build_opts_ref);
+                    let outcome = ingest_single_layer_job(txn_ref, job, build_opts_ref);
                     match outcome {
                         Ok(res) => match results_ref.lock() {
                             Ok(mut guard) => {
@@ -995,9 +996,8 @@ struct LayerWorkItem {
 }
 
 fn ingest_single_layer_job(
-    store: &ErofsLayerStore,
+    txn: &StoreTransaction<'_>,
     job: &LayerWorkItem,
-    owner_ref: &str,
     build_options: &ErofsBuildOptions,
 ) -> Result<IngestLayerResult, StoreError> {
     let request = IngestLayerRequest {
@@ -1005,7 +1005,7 @@ fn ingest_single_layer_job(
         expected_compressed_digest: Some(job.compressed_digest.clone()),
         expected_compressed_bytes: Some(job.compressed_size),
         compression: job.compression,
-        owner_ref: owner_ref.to_owned(),
+        owner_ref: String::new(),
         build_options: build_options.clone(),
     };
 
@@ -1017,7 +1017,7 @@ fn ingest_single_layer_job(
                 e,
             )
         })?;
-        match store.ingest_layer_stream(file, &request) {
+        match txn.ingest_layer_stream(file, &request) {
             Ok(res) => return Ok(res),
             Err(StoreError::LayerNotFound { .. }) if attempt == 0 => {
                 // Concurrent GC evicted a warm candidate right after compressed-stream

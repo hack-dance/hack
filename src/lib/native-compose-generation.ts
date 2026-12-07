@@ -762,6 +762,23 @@ function requireBeforeHooksAdmission(
     throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
   }
 }
+/**
+ * `state` without the retained fact and witness of one removed volume. A
+ * version 3 receipt needs at least one witness, so removing the last witness
+ * steps the receipt down to version 2.
+ */
+function receiptWithoutVolume(state: Receipt, name: string): Receipt {
+  const { storageWitnesses: _witnesses, ...rest } = state;
+  const witnesses = (state.storageWitnesses ?? []).filter(
+    (entry) => entry.name !== name
+  );
+  const storage = (state.storage ?? []).filter(
+    (volume) => volume.name !== name
+  );
+  return witnesses.length === 0
+    ? { ...rest, version: 2, storage }
+    : { ...rest, version: 3, storage, storageWitnesses: witnesses };
+}
 function parseReceipt(
   value: unknown,
   identity: NativeComposeIdentity,
@@ -1462,11 +1479,7 @@ export async function openNativeComposeGenerationStore(opts: {
   readonly instance: string | null;
   readonly mode?: "prepare" | "saved";
 }): Promise<NativeComposeGenerationStore> {
-  const store = await openStore({ ...opts, absentWhenMissing: false });
-  if (store === null) {
-    return refuse();
-  }
-  return store;
+  return await openStore({ ...opts, absentWhenMissing: false });
 }
 
 /**
@@ -1481,30 +1494,62 @@ export async function openSavedNativeComposeGenerationStoreIfPresent(opts: {
   readonly projectRoot: string;
   readonly instance: string | null;
 }): Promise<NativeComposeGenerationStore | null> {
-  return await openStore({ ...opts, mode: "saved", absentWhenMissing: true });
+  try {
+    return await openStore({ ...opts, mode: "saved", absentWhenMissing: true });
+  } catch (error) {
+    if (error instanceof NativeComposeStoreAbsent) {
+      return null;
+    }
+    throw error;
+  }
 }
 
-class NativeComposeStoreAbsent extends Error {}
+/** Missing saved state: a refusal everywhere except the open that asked. */
+class NativeComposeStoreAbsent extends NativeComposeGenerationError {
+  constructor() {
+    super("E_NATIVE_COMPOSE_STATE");
+  }
+}
+
+/** With `enabled`, a missing `path` ends the open as absent state. */
+async function requireStatePresent(
+  path: string,
+  enabled: boolean
+): Promise<void> {
+  if (!enabled) {
+    return;
+  }
+  const missing = await lstat(path).then(
+    () => false,
+    (error: unknown) => hasCode(error, "ENOENT")
+  );
+  if (missing) {
+    throw new NativeComposeStoreAbsent();
+  }
+}
+
+/** Removal of retained data starts only from a settled, stopped receipt. */
+async function requireSettledStop(state: Receipt): Promise<void> {
+  if (
+    !state.stopped ||
+    state.pending !== null ||
+    state.beforeHooks !== null ||
+    (await witnessWorkPending(state))
+  ) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+}
 
 async function openStore(opts: {
   readonly projectRoot: string;
   readonly instance: string | null;
   readonly mode?: "prepare" | "saved";
+  /** Only with `mode: "saved"`: see `openSavedNativeComposeGenerationStoreIfPresent`. */
   readonly absentWhenMissing: boolean;
-}): Promise<NativeComposeGenerationStore | null> {
+}): Promise<NativeComposeGenerationStore> {
   const directories: HeldDirectory[] = [];
-  const requirePresent = async (path: string) => {
-    if (!(opts.absentWhenMissing && opts.mode === "saved")) {
-      return;
-    }
-    const missing = await lstat(path).then(
-      () => false,
-      (error: unknown) => hasCode(error, "ENOENT")
-    );
-    if (missing) {
-      throw new NativeComposeStoreAbsent();
-    }
-  };
+  const requirePresent = (path: string) =>
+    requireStatePresent(path, opts.absentWhenMissing);
   try {
     const checkoutRoot = resolve(opts.projectRoot);
     if (
@@ -3068,16 +3113,7 @@ async function openStore(opts: {
               return await runAction(async () => {
                 requireActive();
                 const state = await receipt();
-                if (
-                  !state.stopped ||
-                  state.pending !== null ||
-                  state.beforeHooks !== null ||
-                  (await witnessWorkPending(state))
-                ) {
-                  throw new NativeComposeGenerationError(
-                    "E_NATIVE_COMPOSE_UNCERTAIN"
-                  );
-                }
+                await requireSettledStop(state);
                 const targets = state.storage ?? [];
                 if (targets.length === 0) {
                   return 0;
@@ -3096,24 +3132,7 @@ async function openStore(opts: {
                   // The volume is gone: its fact and witness slot no longer
                   // name an engine object. A kept fact would refuse every
                   // later command, whose ownership check requires it.
-                  // A version 3 receipt needs at least one witness, so the
-                  // last witness removed steps the receipt down to version 2.
-                  const { storageWitnesses: _witnesses, ...rest } = latest;
-                  const witnesses = (latest.storageWitnesses ?? []).filter(
-                    (entry) => entry.name !== target.name
-                  );
-                  const storage = (latest.storage ?? []).filter(
-                    (volume) => volume.name !== target.name
-                  );
-                  const next: Receipt =
-                    witnesses.length === 0
-                      ? { ...rest, version: 2, storage }
-                      : {
-                          ...rest,
-                          version: 3,
-                          storage,
-                          storageWitnesses: witnesses,
-                        };
+                  const next = receiptWithoutVolume(latest, target.name);
                   await rm(join(slots, hash(target.name)), {
                     recursive: true,
                     force: true,
@@ -3189,9 +3208,6 @@ async function openStore(opts: {
     };
   } catch (error) {
     await Promise.all(directories.map((held) => held.file.close()));
-    if (error instanceof NativeComposeStoreAbsent) {
-      return null;
-    }
     if (error instanceof NativeComposeGenerationError) {
       throw error;
     }

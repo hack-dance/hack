@@ -62,4 +62,3 @@ cargo run --locked -- inspect-abi --libkrun /path/to/libkrun.dylib
 cargo run --locked -- build-initramfs --agent /path/to/hack-vm-agent --out /tmp/initramfs.cpio.gz --gzip --json
 cargo run --locked -- boot --config /path/to/vm.json --libkrun /path/to/libkrun.dylib --dry-run --json
 ```
-

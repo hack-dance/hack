@@ -101,6 +101,7 @@ import {
   NativeComposeGenerationError,
   type NativeComposeGenerationStore,
   type NativeComposeMutation,
+  NativeComposeNotStartedError,
   type NativeComposeReservation,
   type NativeComposeRunProjection,
   openNativeComposeGenerationStore,
@@ -125,6 +126,7 @@ import {
   type NativeComposeNetworks,
   prepareNativeComposeNetworks,
 } from "./native-compose-networks.ts";
+import { nativeComposeNotStartedError } from "./native-compose-not-started.ts";
 import { nativeComposeOptionRefusal } from "./native-compose-option-refusal.ts";
 import {
   assertNativeComposeOwned,
@@ -148,6 +150,7 @@ import {
   type NativeComposeReadTimeout,
   reportNativeComposeReadRetry,
 } from "./native-compose-read-timeout.ts";
+import { nativeComposeRenderRefusal } from "./native-compose-render-refusal.ts";
 import {
   assertNativeComposeSupported,
   NativeComposeRenderError,
@@ -179,6 +182,7 @@ import {
   selectNativeComposeProject,
 } from "./native-compose-selection.ts";
 import { NativeConfigCompilerError } from "./native-config-compiler.ts";
+import { NativeConfigInvalidError } from "./native-config-diagnostics.ts";
 import { isNativeDetachedOwnerProcess } from "./native-detached-up.ts";
 import { renderNativeEnvironmentNameError } from "./native-environment-name-error.ts";
 import { nativeFilePlanningRequired } from "./native-file-plan-protocol.ts";
@@ -982,6 +986,8 @@ function reportNativeComposeStopped(opts: {
 
 async function savedCommand(opts: {
   readonly options: NativeComposeCommandOptions;
+  /** The selected project's root; names the project file when nothing was started. */
+  readonly projectRoot: string;
   readonly store: NativeComposeGenerationStore;
   readonly signal: AbortSignal;
   /** `logs` only: see `SavedLogsCancelled`. */
@@ -1031,10 +1037,9 @@ async function savedCommand(opts: {
           "Native host hook completion is uncertain; no saved engine generation is available. Hook recovery is not supported in this slice. Values omitted.",
       });
     }
-    throw new HackCliError({
-      code: "E_PROJECT_NOT_FOUND",
-      message:
-        "This native Compose instance has no saved generation. Run hack up first.",
+    throw await nativeComposeNotStartedError({
+      projectRoot: opts.projectRoot,
+      instance: options.instance ?? null,
     });
   }
   const document = await store.readGenerationDocument(generation);
@@ -2924,6 +2929,7 @@ async function foregroundUp(opts: {
       withSavedNativeComposeStore(opts, (store) =>
         savedCommand({
           options: { ...saved, operation: "logs", follow: true },
+          projectRoot,
           store,
           signal,
           onLogsCancelled: cancelled,
@@ -2933,6 +2939,7 @@ async function foregroundUp(opts: {
       withSavedNativeComposeStore(opts, (store) =>
         savedCommand({
           options: { ...saved, operation: "down" },
+          projectRoot,
           store,
           signal,
         })
@@ -3131,9 +3138,24 @@ async function dispatchNativeComposeCommand(
       projectRoot: selected.projectRoot,
       instance: options.instance ?? null,
       mode: "saved",
+    }).catch(async (error: unknown) => {
+      // HACK-3020: no store folder is a project that was never started, not
+      // unsafe state.
+      if (error instanceof NativeComposeNotStartedError) {
+        throw await nativeComposeNotStartedError({
+          projectRoot: selected.projectRoot,
+          instance: options.instance ?? null,
+        });
+      }
+      throw error;
     });
     try {
-      return await savedCommand({ options, store, signal: controller.signal });
+      return await savedCommand({
+        options,
+        projectRoot: selected.projectRoot,
+        store,
+        signal: controller.signal,
+      });
     } finally {
       await store.close();
     }
@@ -3181,6 +3203,10 @@ function throwNativeComposeCommandError(error: unknown): never {
           ? error.code
           : "E_CONFIG_INVALID",
       message: error.message,
+      // HACK-3020: `--json` carries the compiler diagnostics the text prints.
+      ...(error instanceof NativeConfigInvalidError
+        ? { detail: { diagnostics: error.diagnostics } }
+        : {}),
     });
   }
   if (error instanceof NativeComposeProxyAccessError) {
@@ -3215,11 +3241,8 @@ function throwNativeComposeCommandError(error: unknown): never {
     });
   }
   if (error instanceof NativeComposeRenderError) {
-    throw new HackCliError({
-      code: "E_NATIVE_PROJECT_UNSUPPORTED",
-      message:
-        "Native Compose does not yet support this selected workload contract; no engine operation ran. Values omitted.",
-    });
+    // HACK-3015: name the renderer code, the workload and the field.
+    throw nativeComposeRenderRefusal(error);
   }
   if (
     error instanceof NativeComposeRoutingError ||

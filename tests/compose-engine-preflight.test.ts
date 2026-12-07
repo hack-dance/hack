@@ -8,6 +8,7 @@ import { HackCliError } from "../src/lib/cli-result.ts";
 import {
   type ComposeEnginePreflightDeps,
   inspectComposePlugin,
+  missingGlobalProxyError,
   preflightComposeEngine,
   preflightComposePlugin,
   preflightSharedNetworks,
@@ -253,7 +254,10 @@ describe("preflightSharedNetworks", () => {
     });
     expect(error?.code).toBe("E_GLOBAL_INFRA_DOWN");
     expect(error?.message).toContain("hack global install");
-    expect(error?.detail).toEqual({ network: "hack-dev" });
+    expect(error?.detail).toEqual({
+      network: "hack-dev",
+      next: "hack global install",
+    });
   });
 
   test("an existing network passes", async () => {
@@ -501,5 +505,109 @@ test("a stopped global proxy is distinguished from an absent or replaced contain
     message: expect.stringContaining(
       "Global proxy is stopped (caddy, coredns). Run `hack global up`"
     ),
+  });
+});
+
+describe("missingGlobalProxyError (HACK-3016)", () => {
+  /** Answers `network ls` and `ps --all` with fixed output; records argv. */
+  const engine = (opts: {
+    readonly networks: ComposePsProcessResult;
+    readonly proxy?: ComposePsProcessResult;
+  }) => {
+    const calls: string[] = [];
+    return {
+      calls,
+      deps: {
+        run: (argv: readonly string[]) => {
+          calls.push(argv.join(" "));
+          if (argv[1] === "network") {
+            return Promise.resolve(opts.networks);
+          }
+          expect(argv).toContain(
+            "label=com.docker.compose.project=hack-dev-proxy"
+          );
+          return Promise.resolve(
+            opts.proxy ?? { exitCode: 0, stdout: "", stderr: "" }
+          );
+        },
+      },
+    };
+  };
+  const out = (stdout: string): ComposePsProcessResult => ({
+    exitCode: 0,
+    stdout,
+    stderr: "",
+  });
+
+  test("a missing shared network names hack global install in text and detail", async () => {
+    const { deps, calls } = engine({ networks: out("hack-dev-logging\n") });
+    const error = await missingGlobalProxyError(deps);
+    expect(error).toBeInstanceOf(HackCliError);
+    expect(error).toMatchObject({
+      code: "E_GLOBAL_INFRA_DOWN",
+      message: expect.stringContaining("Run `hack global install` once"),
+      detail: { network: "hack-dev", next: "hack global install" },
+    });
+    // The proxy containers are not read once the network is known missing.
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a missing caddy container names hack global install in text and detail", async () => {
+    const error = await missingGlobalProxyError(
+      engine({ networks: out("hack-dev\n"), proxy: out("coredns running\n") })
+        .deps
+    );
+    expect(error).toMatchObject({
+      code: "E_GLOBAL_INFRA_DOWN",
+      message: expect.stringContaining(
+        "Hack's global proxy, which is not installed on this Docker engine. Run `hack global install`"
+      ),
+      detail: { service: "caddy", next: "hack global install" },
+    });
+  });
+
+  test("a stopped proxy names hack global up", async () => {
+    const error = await missingGlobalProxyError(
+      engine({
+        networks: out("hack-dev\n"),
+        proxy: out("caddy exited\ncoredns running\n"),
+      }).deps
+    );
+    expect(error).toMatchObject({
+      code: "E_GLOBAL_INFRA_DOWN",
+      message: expect.stringContaining(
+        "Global proxy is stopped (caddy). Run `hack global up`"
+      ),
+    });
+  });
+
+  test("a present, running proxy or an unreadable engine is not this condition", async () => {
+    expect(
+      await missingGlobalProxyError(
+        engine({
+          networks: out("hack-dev\n"),
+          proxy: out("caddy running\ncoredns running\n"),
+        }).deps
+      )
+    ).toBeNull();
+    expect(
+      await missingGlobalProxyError(
+        engine({ networks: { exitCode: 1, stdout: "", stderr: "denied" } }).deps
+      )
+    ).toBeNull();
+    expect(
+      await missingGlobalProxyError(
+        engine({
+          networks: out("hack-dev\n"),
+          proxy: { exitCode: 1, stdout: "", stderr: "denied" },
+        }).deps
+      )
+    ).toBeNull();
+    // A name that only contains the shared network's is not it.
+    expect(
+      await missingGlobalProxyError(
+        engine({ networks: out("hack-dev-old\n") }).deps
+      )
+    ).toMatchObject({ detail: { network: "hack-dev" } });
   });
 });

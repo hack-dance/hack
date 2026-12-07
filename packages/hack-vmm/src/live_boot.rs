@@ -326,220 +326,179 @@ impl UnixSocketClaim {
 
     /// Bind this ownership lockfile to the exact Unix socket instance currently
     /// present at [`Self::socket_path`] (`dev`, `ino`, `uid`, `ctime`, `ctime_nsec`),
-    /// ONLY after verifying that the current process owns a listening `AF_UNIX`
-    /// socket bound to that pathname.
+    /// ONLY after proving via kernel-authenticated peer credentials on a live
+    /// connection to that exact pathname (`LOCAL_PEERPID` on macOS, `SO_PEERCRED`
+    /// on Linux) that the listening socket currently bound to that vnode belongs
+    /// to THIS process (and that the pathname's inode identity did not change
+    /// across the verification).
     ///
     /// Returns `Ok(true)` once this process's bound socket identity has been
-    /// persisted, or `Ok(false)` if this process has not bound a listening socket
-    /// at that pathname (including when another process bound the path without
-    /// participating in the sibling lock).
+    /// persisted, or `Ok(false)` if this process does not own the socket instance
+    /// currently bound at [`Self::socket_path`] (including when an older local FD
+    /// was unlinked and another process bound a replacement at the same pathname).
     pub fn record_bound_socket(&mut self) -> Result<bool, VmmError> {
         use std::os::unix::fs::MetadataExt as _;
 
         if self.recorded {
             return Ok(true);
         }
-        match fs::symlink_metadata(&self.socket_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_socket() {
-                    return Err(VmmError::invalid_input(
-                        "socket_path",
-                        format!(
-                            "cannot record ownership for non-socket path '{}'",
-                            self.socket_path.display()
-                        ),
-                    ));
-                }
-                // SAFETY: `geteuid` is always safe and side-effect free.
-                let current_uid = unsafe { libc::geteuid() };
-                if meta.uid() != current_uid
-                    || !current_process_owns_listening_unix_socket(&self.socket_path)
-                {
-                    return Ok(false);
-                }
-                let record = SocketOwnershipRecord::from_metadata(&meta);
-                write_lock_ownership_record(&mut self.lock_file, record)?;
-                self.recorded = true;
-                Ok(true)
+        let meta_before = match fs::symlink_metadata(&self.socket_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(source) => {
+                return Err(VmmError::Io {
+                    context: "inspecting bound Unix socket for ownership recording",
+                    source,
+                });
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(VmmError::Io {
-                context: "inspecting bound Unix socket for ownership recording",
-                source,
-            }),
-        }
-    }
-}
-
-fn canonical_socket_key(path: &Path) -> PathBuf {
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let parent_dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
         };
-        if let Ok(canon_parent) = fs::canonicalize(parent_dir) {
-            return canon_parent.join(name);
+        if !meta_before.file_type().is_socket() {
+            return Err(VmmError::invalid_input(
+                "socket_path",
+                format!(
+                    "cannot record ownership for non-socket path '{}'",
+                    self.socket_path.display()
+                ),
+            ));
         }
+        // SAFETY: `geteuid` is always safe and side-effect free.
+        let current_uid = unsafe { libc::geteuid() };
+        if meta_before.uid() != current_uid {
+            return Ok(false);
+        }
+        let record_before = SocketOwnershipRecord::from_metadata(&meta_before);
+
+        // Connect to the exact pathname and verify via kernel peer credentials
+        // that the listener bound to that vnode is THIS process. Hold the probe
+        // socket open while re-checking `symlink_metadata` so any concurrent
+        // unlink+rebind across the probe is rejected.
+        let Some(_verified_probe) = connect_and_verify_peer_is_self(&self.socket_path) else {
+            return Ok(false);
+        };
+        let meta_after = match fs::symlink_metadata(&self.socket_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(source) => {
+                return Err(VmmError::Io {
+                    context: "re-verifying bound Unix socket identity after peer-credential check",
+                    source,
+                });
+            }
+        };
+        if !meta_after.file_type().is_socket()
+            || SocketOwnershipRecord::from_metadata(&meta_after) != record_before
+        {
+            return Ok(false);
+        }
+
+        write_lock_ownership_record(&mut self.lock_file, record_before)?;
+        self.recorded = true;
+        Ok(true)
     }
-    path.to_path_buf()
 }
 
 #[cfg(target_os = "macos")]
-fn list_current_process_socket_fds() -> Vec<std::os::fd::RawFd> {
-    // SAFETY: `getpid` is always safe.
-    let pid = unsafe { libc::getpid() };
-    // SAFETY: Querying required buffer size for `PROC_PIDLISTFDS` with a null buffer is documented.
-    let needed =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if needed <= 0 {
-        return Vec::new();
-    }
-    let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
-    let count = (needed as usize / entry_size).saturating_add(16);
-    let mut infos = vec![
-        libc::proc_fdinfo {
-            proc_fd: -1,
-            proc_fdtype: 0,
-        };
-        count
-    ];
-    let buf_bytes = (count * entry_size) as libc::c_int;
-    // SAFETY: `infos` is properly aligned and sized for `buf_bytes`.
-    let written = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            infos.as_mut_ptr().cast(),
-            buf_bytes,
+fn connected_unix_peer_is_self(fd: std::os::fd::RawFd) -> bool {
+    let mut peer_pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `fd` is a connected AF_UNIX socket owned by the caller; `peer_pid`
+    // is valid output storage for `LOCAL_PEERPID`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut peer_pid as *mut libc::pid_t).cast(),
+            &mut len,
         )
     };
-    if written <= 0 {
-        return Vec::new();
-    }
-    let populated = (written as usize / entry_size).min(infos.len());
-    infos[..populated]
-        .iter()
-        .filter(|info| info.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32 && info.proc_fd >= 0)
-        .map(|info| info.proc_fd)
-        .collect()
+    // SAFETY: `getpid` is always safe.
+    let self_pid = unsafe { libc::getpid() };
+    rc == 0 && len as usize == std::mem::size_of::<libc::pid_t>() && peer_pid == self_pid
 }
 
 #[cfg(target_os = "linux")]
-fn list_current_process_socket_fds() -> Vec<std::os::fd::RawFd> {
-    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
-        return Vec::new();
-    };
-    let mut fds = Vec::new();
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Ok(fd) = name.parse::<std::os::fd::RawFd>() else {
-            continue;
-        };
-        if fd < 0 {
-            continue;
-        }
-        if let Ok(target) = fs::read_link(entry.path())
-            && target.to_string_lossy().starts_with("socket:[")
-        {
-            fds.push(fd);
-        }
-    }
-    fds
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn list_current_process_socket_fds() -> Vec<std::os::fd::RawFd> {
-    Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-fn socket_fd_is_listener(fd: std::os::fd::RawFd) -> bool {
-    let mut acceptconn: libc::c_int = 0;
-    let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: Querying `SO_ACCEPTCONN` on a candidate fd in this process is safe;
-    // concurrently closed or non-socket fds return `-1` (`EBADF`/`ENOTSOCK`).
-    let opt_rc = unsafe {
+fn connected_unix_peer_is_self(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: Zeroed `ucred` is valid output storage for `SO_PEERCRED`.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `fd` is a connected AF_UNIX socket owned by the caller.
+    let rc = unsafe {
         libc::getsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_ACCEPTCONN,
-            (&mut acceptconn as *mut libc::c_int).cast(),
-            &mut optlen,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
         )
     };
-    opt_rc == 0 && acceptconn != 0
+    // SAFETY: `getpid` and `geteuid` are always safe.
+    let self_pid = unsafe { libc::getpid() };
+    let self_uid = unsafe { libc::geteuid() };
+    rc == 0
+        && len as usize == std::mem::size_of::<libc::ucred>()
+        && cred.pid == self_pid
+        && cred.uid == self_uid
 }
 
-#[cfg(not(target_os = "linux"))]
-fn socket_fd_is_listener(fd: std::os::fd::RawFd) -> bool {
-    // macOS/XNU returns `ENOPROTOOPT` for `getsockopt(SO_ACCEPTCONN)` on AF_UNIX sockets.
-    // A listening server socket bound to a pathname is unconnected (`getpeername` fails with
-    // `ENOTCONN`) while still having `getsockname` set to the exact pathname this process bound.
-    // SAFETY: Zeroed `sockaddr_storage` is valid output storage for `getpeername`.
-    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getpeername(
-            fd,
-            (&mut peer as *mut libc::sockaddr_storage).cast::<libc::sockaddr>(),
-            &mut peer_len,
-        )
-    };
-    rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
-}
-
-fn current_process_owns_listening_unix_socket(target: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let target_key = canonical_socket_key(target);
-    let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-
-    for fd in list_current_process_socket_fds() {
-        if !socket_fd_is_listener(fd) {
-            continue;
-        }
-
-        // SAFETY: Zeroed `sockaddr_un` is valid output storage for `getsockname`.
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        let mut addrlen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockname(
-                fd,
-                (&mut addr as *mut libc::sockaddr_un).cast::<libc::sockaddr>(),
-                &mut addrlen,
-            )
-        };
-        if rc != 0
-            || addr.sun_family as libc::c_int != libc::AF_UNIX
-            || (addrlen as usize) <= sun_path_offset
-        {
-            continue;
-        }
-
-        let max_len = (addrlen as usize - sun_path_offset).min(addr.sun_path.len());
-        // SAFETY: `sun_path[..max_len]` is initialized by `getsockname` and has layout `[c_char]`.
-        let raw_bytes =
-            unsafe { std::slice::from_raw_parts(addr.sun_path.as_ptr().cast::<u8>(), max_len) };
-        if raw_bytes.is_empty() || raw_bytes[0] == 0 {
-            continue;
-        }
-        let path_len = raw_bytes
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(raw_bytes.len());
-        if path_len == 0 {
-            continue;
-        }
-        let bound_path = Path::new(std::ffi::OsStr::from_bytes(&raw_bytes[..path_len]));
-        if bound_path == target || canonical_socket_key(bound_path) == target_key {
-            return true;
-        }
-    }
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn connected_unix_peer_is_self(_fd: std::os::fd::RawFd) -> bool {
     false
+}
+
+fn connect_and_verify_peer_is_self(target: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let path_bytes = target.as_os_str().as_encoded_bytes();
+    // SAFETY: Zeroed `sockaddr_un` is valid before populating fields.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.is_empty() || path_bytes.contains(&0) || path_bytes.len() >= addr.sun_path.len() {
+        return None;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (idx, &b) in path_bytes.iter().enumerate() {
+        addr.sun_path[idx] = b as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+
+    // SAFETY: Creating a fresh AF_UNIX stream socket and wrapping it immediately
+    // in `OwnedFd` guarantees no descriptor leak on any return path.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    if fd_flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+    {
+        return None;
+    }
+    let fl_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl_flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0
+    {
+        return None;
+    }
+
+    // Non-blocking connect resolves the exact current pathname vnode in the kernel.
+    // Any failure (including `ECONNREFUSED`/`EAGAIN` on a saturated listener or
+    // `EINPROGRESS`) fails closed without recording ownership.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    if !connected_unix_peer_is_self(fd.as_raw_fd()) {
+        return None;
+    }
+    Some(fd)
 }
 
 fn socket_lock_path(path: &Path) -> Result<PathBuf, VmmError> {
@@ -4347,41 +4306,46 @@ mod tests {
             "listen() failed in helper"
         );
 
+        let saturate = std::env::var("HACK_VMM_TEST_COMPETING_SATURATE")
+            .map(|v| v != "0")
+            .unwrap_or(true);
         let mut fillers = Vec::new();
-        for _ in 0..32 {
-            let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-            assert!(cfd >= 0);
-            let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
-            assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
-            let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
-            let rc = unsafe {
-                libc::connect(
-                    sock.as_raw_fd(),
-                    (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-                    addr_len,
-                )
-            };
-            if rc == 0 {
-                fillers.push(sock);
-                continue;
+        if saturate {
+            for _ in 0..32 {
+                let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+                assert!(cfd >= 0);
+                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
+                assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+                let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let rc = unsafe {
+                    libc::connect(
+                        sock.as_raw_fd(),
+                        (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                        addr_len,
+                    )
+                };
+                if rc == 0 {
+                    fillers.push(sock);
+                    continue;
+                }
+                let err = io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(code)
+                        if code == libc::EINPROGRESS
+                            || code == libc::EAGAIN
+                            || code == libc::EWOULDBLOCK
+                            || code == libc::ECONNREFUSED
+                ) {
+                    fillers.push(sock);
+                    break;
+                }
+                panic!("unexpected connect error in helper: {err}");
             }
-            let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(code)
-                    if code == libc::EINPROGRESS
-                        || code == libc::EAGAIN
-                        || code == libc::EWOULDBLOCK
-                        || code == libc::ECONNREFUSED
-            ) {
-                fillers.push(sock);
-                break;
-            }
-            panic!("unexpected connect error in helper: {err}");
         }
 
         fs::write(&ready_path, b"ready").expect("write ready marker");
-        // Hold the saturated listening socket open until parent closes stdin.
+        // Hold the listening socket open until parent closes stdin.
         let mut buf = [0u8; 16];
         let _ = io::stdin().read(&mut buf);
         drop(fillers);
@@ -4394,7 +4358,6 @@ mod tests {
 
         let dir = temp_test_dir("hack-vmm-compete");
         let sock_path = dir.join("vsock.sock");
-        let ready_path = dir.join("ready");
         let cfg = VmConfig {
             root_dir: Some(dir.clone()),
             vsock_bridges: vec![VsockBridge {
@@ -4411,39 +4374,68 @@ mod tests {
         ));
         let lock_path = claims.lock().unwrap()[0].lock_path().to_path_buf();
 
-        // 2. A competing unrelated process binds a saturated AF_UNIX listener at
-        // the exact same pathname before the worker reaches `krun_start_enter`.
+        // Keep an original process-local listener FD open whose `getsockname`
+        // still reports `sock_path` even after its directory entry is unlinked,
+        // proving `record_bound_socket` cannot be fooled by a stale local FD.
+        let stale_local_listener = UnixListener::bind(&sock_path).expect("bind local listener");
+        fs::remove_file(&sock_path).expect("unlink local listener pathname while keeping FD open");
+
         let exe = std::env::current_exe().expect("current test binary path");
-        let mut child = Command::new(exe)
-            .arg("--exact")
-            .arg("live_boot::tests::competing_listener_helper_child")
-            .arg("--ignored")
-            .arg("--nocapture")
-            .env("HACK_VMM_TEST_COMPETING_SOCK", &sock_path)
-            .env("HACK_VMM_TEST_COMPETING_READY", &ready_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn competing listener helper");
-        let child_stdin = child.stdin.take();
+        let spawn_replacement = |ready_name: &str, saturate: bool| {
+            let ready_path = dir.join(ready_name);
+            let mut child = Command::new(&exe)
+                .arg("--exact")
+                .arg("live_boot::tests::competing_listener_helper_child")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env("HACK_VMM_TEST_COMPETING_SOCK", &sock_path)
+                .env("HACK_VMM_TEST_COMPETING_READY", &ready_path)
+                .env(
+                    "HACK_VMM_TEST_COMPETING_SATURATE",
+                    if saturate { "1" } else { "0" },
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn competing listener helper");
+            let child_stdin = child.stdin.take();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready_path.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for competing listener helper to bind socket"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            (child, child_stdin)
+        };
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready_path.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for competing listener helper to bind socket"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-
-        // 3. `record_bound_socket` must refuse to record a socket owned by another
-        // process, and a failing `run_configured_worker` must leave the lockfile empty.
+        // 2a. An unsaturated replacement listener owned by another process (same UID)
+        // binds `sock_path` while `stale_local_listener` is still open in this process.
+        // Kernel peer-PID verification must reject it because peer PID != self PID.
+        let (mut unsat_child, unsat_stdin) = spawn_replacement("ready-unsat", false);
         assert!(
             !claims.lock().unwrap()[0]
                 .record_bound_socket()
-                .expect("record_bound_socket returns Ok(false) for competing process"),
-            "competing process's listener must NOT be recorded as owned by this worker"
+                .expect("record_bound_socket returns Ok(false) for unsaturated replacement"),
+            "unsaturated replacement listener owned by another process must NOT be recorded even when an unlinked local FD for the same pathname stays open"
+        );
+        drop(unsat_stdin);
+        let _ = unsat_child.wait();
+        let _ = fs::remove_file(&sock_path);
+
+        // 2b. A saturated replacement listener owned by another process binds `sock_path`
+        // while `stale_local_listener` is STILL open, before the worker reaches `krun_start_enter`.
+        let (mut child, child_stdin) = spawn_replacement("ready-sat", true);
+
+        // 3. `record_bound_socket` must refuse to record the replacement, and a failing
+        // `run_configured_worker` must leave the lockfile empty.
+        assert!(
+            !claims.lock().unwrap()[0]
+                .record_bound_socket()
+                .expect("record_bound_socket returns Ok(false) for saturated replacement"),
+            "saturated replacement listener must NOT be recorded as owned by this worker"
         );
 
         let mock = MockKrunApi::new();
@@ -4484,7 +4476,8 @@ mod tests {
             "competing saturated listener pathname must survive subsequent claim_unix_socket"
         );
 
-        // Clean up the helper process.
+        // Clean up the original local FD and helper process.
+        drop(stale_local_listener);
         drop(child_stdin);
         let _ = child.wait();
         let _ = fs::remove_dir_all(&dir);

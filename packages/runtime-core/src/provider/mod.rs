@@ -164,6 +164,12 @@ pub use socket_requests::SocketRequests;
 pub use source_transfer::{
     TransferReceipt, publish as publish_source, reconcile as reconcile_source_publication,
 };
+pub mod vm_backend;
+pub use vm_backend::{
+    HackVmmBackend, SelectedVmBackend, SmolVmBackend, VmBackend, VmBackendIdentity, VmBackendKind,
+    VmCommandSpec, VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport,
+    VmStopRequest,
+};
 
 use crate::{Candidate, CandidateError};
 use serde::Serialize;

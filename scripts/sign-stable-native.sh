@@ -37,13 +37,56 @@ if ! [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
 fi
 sign=(--force --timestamp --options runtime --sign "$identity" --keychain "$keychain")
 
-codesign "${sign[@]}" --entitlements "$scripts/cli.entitlements" "$release/hack"
-for name in assets/native/hack-native hack-config-compiler hack-lifecycle-supervisor; do
+cli_bin=
+if [ -f "$release/hack" ] && [ ! -L "$release/hack" ]; then
+  cli_bin=hack
+elif [ -f "$release/hack-cli" ] && [ ! -L "$release/hack-cli" ]; then
+  cli_bin=hack-cli
+else
+  echo "Missing CLI executable ($release/hack or $release/hack-cli)" >&2
+  exit 1
+fi
+
+native_bin=
+if [ -f "$release/assets/native/hack-native" ] && [ ! -L "$release/assets/native/hack-native" ]; then
+  native_bin=assets/native/hack-native
+elif [ -f "$release/hack-native" ] && [ ! -L "$release/hack-native" ]; then
+  native_bin=hack-native
+else
+  echo "Missing native runtime executable ($release/assets/native/hack-native or $release/hack-native)" >&2
+  exit 1
+fi
+
+codesign "${sign[@]}" --entitlements "$scripts/cli.entitlements" "$release/$cli_bin"
+for name in "$native_bin" hack-config-compiler hack-lifecycle-supervisor; do
   codesign "${sign[@]}" --preserve-metadata=entitlements "$release/$name"
 done
 
+notarized_bins=("$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
+if [ -L "$release/assets/native/hack-vmm" ]; then
+  echo "Refusing symlinked hack-vmm binary: $release/assets/native/hack-vmm" >&2
+  exit 1
+fi
+if [ -f "$release/assets/native/hack-vmm" ]; then
+  codesign "${sign[@]}" --entitlements "$scripts/vmm.entitlements" "$release/assets/native/hack-vmm"
+  codesign --display --entitlements - --xml "$release/assets/native/hack-vmm" > "$work/vmm-entitlements.plist"
+  test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' "$work/vmm-entitlements.plist")" = true
+  notarized_bins+=(assets/native/hack-vmm)
+fi
+
+# Keep hack and hack-native free of the hypervisor entitlement.
+for name in "$cli_bin" "$native_bin"; do
+  entitlements_file="$work/entitlements-$(basename "$name").plist"
+  codesign --display --entitlements - --xml "$release/$name" > "$entitlements_file"
+  if [ -s "$entitlements_file" ] &&
+    /usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' "$entitlements_file" >/dev/null 2>&1; then
+    echo "Unexpected hypervisor entitlement on $name" >&2
+    exit 1
+  fi
+done
+
 mkdir "$work/bin"
-for name in hack assets/native/hack-native hack-config-compiler hack-lifecycle-supervisor; do
+for name in "${notarized_bins[@]}"; do
   codesign --verify --strict "$release/$name"
   cp -p "$release/$name" "$work/bin/"
 done
@@ -58,4 +101,4 @@ test "$status" = Accepted
 # Raw executables cannot be stapled. Keep their hashes with Apple's receipt so
 # the archived bytes can be matched to the submission.
 cp "$work/notary.json" "$release/notarization.json"
-(cd "$release" && shasum -a 256 hack assets/native/hack-native hack-config-compiler hack-lifecycle-supervisor > notarized-binaries.sha256)
+(cd "$release" && shasum -a 256 "${notarized_bins[@]}" > notarized-binaries.sha256)

@@ -1,10 +1,11 @@
 use hack_image_store::{
     EROFS_BLKSZBITS_4K, EROFS_BLKSZBITS_16K, EROFS_BLOCK_SIZE, EROFS_BLOCK_SIZE_4K,
     EROFS_BLOCK_SIZE_16K, EROFS_FEATURE_COMPAT_SB_CHKSUM, EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET,
-    ErofsBlockSize, ErofsBuildLimits, ErofsBuildOptions, ErofsTreeBuilder, StoreError,
-    WhiteoutMode, build_erofs_from_tar_reader, erofs_crc32c, list_erofs_dir, read_erofs_file,
-    sanitize_tar_path, verify_erofs_header, verify_erofs_header_with_block_size,
-    verify_erofs_image,
+    ErofsBlockSize, ErofsBuildLimits, ErofsBuildOptions, ErofsReadLimits, ErofsTreeBuilder,
+    StoreError, WhiteoutMode, build_erofs_from_tar_reader, erofs_crc32c, list_erofs_dir,
+    list_erofs_dir_with_limits, read_erofs_file, read_erofs_file_with_limits, sanitize_tar_path,
+    verify_erofs_header, verify_erofs_header_with_block_size, verify_erofs_image,
+    verify_erofs_image_with_limits,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -727,6 +728,444 @@ fn verifier_detects_4k_superblock_corruption_and_misalignment() {
     assert!(
         err.to_string().contains("unexpected blkszbits"),
         "got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn whiteout_resolution_is_order_independent_for_same_layer_replacements() {
+    let dir = temp_test_dir("whiteout-order");
+    let img_before = dir.join("wh-before.erofs");
+    let img_after = dir.join("wh-after.erofs");
+
+    // Case A: `.wh.<name>` appears BEFORE the same-layer replacement.
+    let tar_before = build_tar_bytes(|b| {
+        append_regular_file(b, "app/.wh.foo", b"", 0o644);
+        append_regular_file(b, "app/foo", b"replacement-before", 0o644);
+        append_regular_file(b, "app/.wh.sub", b"", 0o644);
+        append_regular_file(b, "app/sub/keep.txt", b"sub-kept", 0o644);
+        append_regular_file(b, "app/opq/.wh..wh..opq", b"", 0o644);
+        append_regular_file(b, "app/opq/a.txt", b"a", 0o644);
+        append_regular_file(b, "app/opq/b.txt", b"b", 0o644);
+        append_regular_file(b, "app/.wh.gone", b"", 0o644);
+    });
+
+    // Case B: `.wh.<name>` appears AFTER the same-layer replacement, and `.wh..wh..opq`
+    // appears BETWEEN sibling entries in the same directory.
+    let tar_after = build_tar_bytes(|b| {
+        append_regular_file(b, "app/foo", b"replacement-after", 0o644);
+        append_regular_file(b, "app/.wh.foo", b"", 0o644);
+        append_regular_file(b, "app/sub/keep.txt", b"sub-kept", 0o644);
+        append_regular_file(b, "app/.wh.sub", b"", 0o644);
+        append_regular_file(b, "app/opq/a.txt", b"a", 0o644);
+        append_regular_file(b, "app/opq/.wh..wh..opq", b"", 0o644);
+        append_regular_file(b, "app/opq/b.txt", b"b", 0o644);
+        append_regular_file(b, "app/.wh.gone", b"", 0o644);
+    });
+
+    let opts = ErofsBuildOptions::default();
+    build_erofs_from_tar_reader(&tar_before[..], &img_before, &opts).expect("build before");
+    build_erofs_from_tar_reader(&tar_after[..], &img_after, &opts).expect("build after");
+
+    for (img, expected_foo) in [
+        (&img_before, b"replacement-before".as_slice()),
+        (&img_after, b"replacement-after".as_slice()),
+    ] {
+        let summary = verify_erofs_image(img).expect("verify whiteout image");
+        // Only `.wh.gone` becomes a 0/0 char device whiteout.
+        assert_eq!(summary.whiteouts, 1, "only unmatched whiteout remains");
+        // Both `app/sub` (replaced dir with `.wh.sub`) and `app/opq` (`.wh..wh..opq`) are opaque.
+        assert_eq!(summary.opaque_dirs, 2, "replaced dir + explicit opaque dir");
+
+        assert_eq!(read_erofs_file(img, "app/foo").unwrap(), expected_foo);
+        assert_eq!(
+            read_erofs_file(img, "app/sub/keep.txt").unwrap(),
+            b"sub-kept"
+        );
+        assert_eq!(read_erofs_file(img, "app/opq/a.txt").unwrap(), b"a");
+        assert_eq!(read_erofs_file(img, "app/opq/b.txt").unwrap(), b"b");
+
+        let app_entries = list_erofs_dir(img, "app").unwrap();
+        let gone = app_entries
+            .iter()
+            .find(|e| e.name == "gone")
+            .expect("unmatched whiteout present as char dev `gone`");
+        assert_eq!(gone.file_type, 3, "whiteout must be EROFS_FT_CHRDEV");
+        assert!(
+            !app_entries.iter().any(|e| e.name.starts_with(".wh.")),
+            "no raw .wh.* names should leak in Overlayfs mode"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn append_raw_tar_entry(out: &mut Vec<u8>, entry_type: tar::EntryType, name: &str, payload: &[u8]) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(entry_type);
+    header.set_size(payload.len() as u64);
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_path(name).expect("set tar path");
+    header.set_cksum();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(payload);
+    let rem = payload.len() % 512;
+    if rem != 0 {
+        out.extend(std::iter::repeat_n(0u8, 512 - rem));
+    }
+}
+
+#[test]
+fn tar_ingestion_enforces_extension_implicit_dir_symlink_output_and_decoded_stream_limits() {
+    let dir = temp_test_dir("limits-hardening");
+
+    // 1. Oversized PAX XHeader rejected BEFORE allocation.
+    let mut pax_tar = Vec::new();
+    let pax_payload = vec![b'a'; 2048];
+    append_raw_tar_entry(
+        &mut pax_tar,
+        tar::EntryType::XHeader,
+        "PaxHeaders/foo",
+        &pax_payload,
+    );
+    pax_tar.extend(std::iter::repeat_n(0u8, 1024));
+    let pax_opts = ErofsBuildOptions {
+        limits: ErofsBuildLimits {
+            max_extension_bytes: 512,
+            ..ErofsBuildLimits::default()
+        },
+        ..ErofsBuildOptions::default()
+    };
+    let err = build_erofs_from_tar_reader(&pax_tar[..], &dir.join("pax.erofs"), &pax_opts)
+        .expect_err("oversized PAX extension must be rejected");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_extension_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 2. Oversized GNU GNULongName rejected BEFORE allocation.
+    let mut gnu_tar = Vec::new();
+    let gnu_payload = vec![b'x'; 2048];
+    append_raw_tar_entry(
+        &mut gnu_tar,
+        tar::EntryType::GNULongName,
+        "././@LongLink",
+        &gnu_payload,
+    );
+    gnu_tar.extend(std::iter::repeat_n(0u8, 1024));
+    let err = build_erofs_from_tar_reader(&gnu_tar[..], &dir.join("gnu.erofs"), &pax_opts)
+        .expect_err("oversized GNU long name extension must be rejected");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_extension_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 3. Implicit parent directories count toward `max_entries`.
+    let deep_tar = build_tar_bytes(|b| {
+        append_regular_file(b, "a/b/c/d/e/file.txt", b"hi", 0o644);
+    });
+    let tight_entries_opts = ErofsBuildOptions {
+        limits: ErofsBuildLimits {
+            max_entries: 3,
+            ..ErofsBuildLimits::default()
+        },
+        ..ErofsBuildOptions::default()
+    };
+    let err = build_erofs_from_tar_reader(
+        &deep_tar[..],
+        &dir.join("implicit-dirs.erofs"),
+        &tight_entries_opts,
+    )
+    .expect_err("implicit parent dirs must count against max_entries");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_entries",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 4. Symlink payloads count against `max_total_unpacked_bytes` and padded output
+    //    counts against `max_output_bytes`.
+    let symlink_tar = build_tar_bytes(|b| {
+        let target = "target/".repeat(20);
+        for i in 0..4 {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_mtime(0);
+            h.set_cksum();
+            b.append_link(&mut h, format!("link-{i}"), &target).unwrap();
+        }
+    });
+    let tight_unpacked_opts = ErofsBuildOptions {
+        limits: ErofsBuildLimits {
+            max_total_unpacked_bytes: 200,
+            ..ErofsBuildLimits::default()
+        },
+        ..ErofsBuildOptions::default()
+    };
+    let err = build_erofs_from_tar_reader(
+        &symlink_tar[..],
+        &dir.join("symlink-unpacked.erofs"),
+        &tight_unpacked_opts,
+    )
+    .expect_err("symlink payloads must count against max_total_unpacked_bytes");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_total_unpacked_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // Output budget includes block padding (each 16 KiB block-aligned image >= 32 KiB for 1 file).
+    let single_file_tar = build_tar_bytes(|b| {
+        append_regular_file(b, "f1.bin", &[0x5Au8; 1024], 0o644);
+        append_regular_file(b, "f2.bin", &[0x5Au8; 1024], 0o644);
+    });
+    let tight_output_opts = ErofsBuildOptions {
+        limits: ErofsBuildLimits {
+            max_output_bytes: EROFS_BLOCK_SIZE_16K as u64,
+            ..ErofsBuildLimits::default()
+        },
+        ..ErofsBuildOptions::default()
+    };
+    let err = build_erofs_from_tar_reader(
+        &single_file_tar[..],
+        &dir.join("output-budget.erofs"),
+        &tight_output_opts,
+    )
+    .expect_err("EROFS output size beyond max_output_bytes must be rejected");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_output_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 5. Decoded tar stream byte bomb rejected before consuming unbounded trailing stream.
+    let mut bomb_tar = build_tar_bytes(|b| {
+        append_regular_file(b, "small.txt", b"ok", 0o644);
+    });
+    // Strip the 1024-byte EOF so the tar reader keeps scanning into a large non-EOF stream.
+    bomb_tar.truncate(bomb_tar.len() - 1024);
+    for i in 0..40 {
+        let payload = [0u8; 2048];
+        append_raw_tar_entry(
+            &mut bomb_tar,
+            tar::EntryType::Regular,
+            &format!("pad-{i}.bin"),
+            &payload,
+        );
+    }
+    bomb_tar.extend(std::iter::repeat_n(0u8, 1024));
+    let tight_stream_opts = ErofsBuildOptions {
+        limits: ErofsBuildLimits {
+            max_decoded_tar_bytes: 16 * 1024,
+            ..ErofsBuildLimits::default()
+        },
+        ..ErofsBuildOptions::default()
+    };
+    let err = build_erofs_from_tar_reader(
+        &bomb_tar[..],
+        &dir.join("decoded-bomb.erofs"),
+        &tight_stream_opts,
+    )
+    .expect_err("oversized decoded tar stream must be rejected");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_decoded_tar_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn erofs_readers_and_verifier_enforce_explicit_read_limits() {
+    let dir = temp_test_dir("read-limits");
+    let img = dir.join("bounded.erofs");
+
+    let mut tree = ErofsTreeBuilder::new();
+    tree.add_file("big.bin", vec![0x42u8; 16 * 1024], 0o644, 0, 0)
+        .unwrap();
+    for i in 0..10 {
+        tree.add_file(
+            &format!("many/file-{i:02}.txt"),
+            format!("item-{i}").into_bytes(),
+            0o644,
+            0,
+            0,
+        )
+        .unwrap();
+    }
+    tree.add_file("d1/d2/d3/d4/leaf.txt", b"deep".to_vec(), 0o644, 0, 0)
+        .unwrap();
+    tree.mark_opaque_dir("opaque").unwrap();
+    tree.add_file("opaque/entry.txt", b"x".to_vec(), 0o644, 0, 0)
+        .unwrap();
+    tree.write_to_path(&img, &ErofsBuildOptions::default())
+        .unwrap();
+
+    // Baseline with default limits succeeds.
+    verify_erofs_image(&img).expect("default limits verify");
+
+    // 1. max_file_bytes enforced BEFORE allocating file payload.
+    let err = read_erofs_file_with_limits(
+        &img,
+        "big.bin",
+        &ErofsReadLimits {
+            max_file_bytes: 4096,
+            ..ErofsReadLimits::default()
+        },
+    )
+    .expect_err("file exceeding max_file_bytes must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_file_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 2. max_dir_entries enforced when listing directory.
+    let err = list_erofs_dir_with_limits(
+        &img,
+        "many",
+        &ErofsReadLimits {
+            max_dir_entries: 5,
+            ..ErofsReadLimits::default()
+        },
+    )
+    .expect_err("dir exceeding max_dir_entries must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_dir_entries",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 3. max_dir_bytes enforced when listing directory.
+    let err = list_erofs_dir_with_limits(
+        &img,
+        "many",
+        &ErofsReadLimits {
+            max_dir_bytes: 64,
+            ..ErofsReadLimits::default()
+        },
+    )
+    .expect_err("dir exceeding max_dir_bytes must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_dir_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 4. max_verify_inodes enforced during verification.
+    let err = verify_erofs_image_with_limits(
+        &img,
+        &ErofsReadLimits {
+            max_verify_inodes: 5,
+            ..ErofsReadLimits::default()
+        },
+    )
+    .expect_err("image exceeding max_verify_inodes must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_verify_inodes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 5. max_dir_depth enforced during verification.
+    let err = verify_erofs_image_with_limits(
+        &img,
+        &ErofsReadLimits {
+            max_dir_depth: 2,
+            ..ErofsReadLimits::default()
+        },
+    )
+    .expect_err("image exceeding max_dir_depth must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_dir_depth",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
+    );
+
+    // 6. max_inline_xattr_bytes enforced before allocating inline xattr buffer.
+    let err = verify_erofs_image_with_limits(
+        &img,
+        &ErofsReadLimits {
+            max_inline_xattr_bytes: 16,
+            ..ErofsReadLimits::default()
+        },
+    )
+    .expect_err("opaque dir xattr exceeding max_inline_xattr_bytes must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::LimitExceeded {
+                limit: "max_inline_xattr_bytes",
+                ..
+            }
+        ),
+        "unexpected error: {err}"
     );
 
     let _ = fs::remove_dir_all(&dir);

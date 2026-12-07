@@ -1027,7 +1027,14 @@ fn mount_disk_wire_roundtrip_and_refusals() {
         check(req);
     }
 
-    for bad_dev in ["", "vda", "/dev/", "/etc/passwd", "/dev/../vda", "/dev/vda\0"] {
+    for bad_dev in [
+        "",
+        "vda",
+        "/dev/",
+        "/etc/passwd",
+        "/dev/../vda",
+        "/dev/vda\0",
+    ] {
         let mut out = Vec::new();
         assert_eq!(
             write_frame(
@@ -1562,4 +1569,3 @@ fn persistent_containers_and_tcp_forward_wire_roundtrip_and_refusals() {
         Err(Error::Size)
     );
 }
-

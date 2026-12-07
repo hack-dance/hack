@@ -661,8 +661,7 @@ fn container_run_and_memory_trim_end_to_end() {
             self.runs.lock().unwrap().push(input.clone());
             Ok(ContainerRunOutcome {
                 exit_code: 0,
-                stdout: format!("ran {} in {}\n", input.argv.join(" "), input.workdir)
-                    .into_bytes(),
+                stdout: format!("ran {} in {}\n", input.argv.join(" "), input.workdir).into_bytes(),
                 stderr: Vec::new(),
                 erofs_mount_us: 450,
                 overlay_mount_us: 210,
@@ -1028,4 +1027,3 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
     assert!(runtime.slots.lock().unwrap().is_empty());
     assert_eq!(forwards.stops.load(Ordering::SeqCst), 2);
 }
-

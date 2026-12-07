@@ -28,6 +28,7 @@ const NO_AUTOLOAD_FLAGS = [
 const LINE_COMPILE_SITES = [
   "scripts/build-native-candidate.sh",
   "scripts/build-compose-candidate.sh",
+  "docker/runtime/Dockerfile",
   "docker/slim-runtime/Dockerfile",
   "docker/node-runtime/Dockerfile",
 ] as const;

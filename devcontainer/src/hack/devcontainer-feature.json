@@ -1,0 +1,25 @@
+{
+  "id": "hack",
+  "version": "1.0.0",
+  "name": "Hack CLI",
+  "description": "Installs the Hack CLI using the official checksum-verified installer (next prerelease, latest stable, or a pinned 5.x release).",
+  "documentationURL": "https://hack.foo/docs/v5/guides/cloud-dev-containers",
+  "licenseURL": "https://github.com/hack-dance/hack/blob/next/LICENSE",
+  "keywords": ["hack", "docker", "compose", "dev-env", "local-dev"],
+  "options": {
+    "version": {
+      "type": "string",
+      "proposals": ["next", "latest", "5.x"],
+      "default": "next",
+      "description": "Hack version to install: 'next' (latest v5 prerelease), 'latest' (latest checksummed stable release), a 5.x line (e.g. '5.0'), or an exact version (e.g. '5.0.0' or '5.0.0-next.35')."
+    }
+  },
+  "containerEnv": {
+    "HACK_ASSETS_DIR": "/usr/local/share/hack/assets"
+  },
+  "installsAfter": [
+    "ghcr.io/devcontainers/features/common-utils",
+    "ghcr.io/devcontainers/features/docker-in-docker",
+    "ghcr.io/devcontainers/features/docker-outside-of-docker"
+  ]
+}

@@ -18,9 +18,11 @@ import {
 } from "./native-authored-runtime-binary.ts";
 import {
   NATIVE_AUTHORED_COMMAND_REQUEST_TIMEOUT_MS,
+  NATIVE_COMMAND_LEASE_WAIT_SECONDS,
   nativeAuthoredCommandNotRun,
   nativeCommandLeaseWaitReporter,
 } from "./native-command-lease.ts";
+import { resolveNativeAuthoredExecEnvironment } from "./native-exec-stale-env.ts";
 import {
   nativeInteractiveExec,
   nativeInteractiveRequested,
@@ -32,6 +34,68 @@ import {
 } from "./native-runtime-client.ts";
 
 const CONTAINER = /^[a-f0-9]{64}$/;
+
+/**
+ * The delivery lifetime of an authored exec's fresh values (HACK-2944). The
+ * requesting process starts it when it reads them, before its own lease wait
+ * (35 s); the owner then has its 30 s command budget, which includes its own
+ * wait, to deliver them, and 10 s more covers the send and margin.
+ */
+export const NATIVE_AUTHORED_EXEC_VALUES_LIFETIME_SECONDS =
+  NATIVE_COMMAND_LEASE_WAIT_SECONDS + 40;
+
+type AuthoredExecValues = Awaited<
+  ReturnType<typeof resolveNativeAuthoredExecEnvironment>
+>;
+
+/**
+ * The private stdin envelope of `graph native exec --environment-stdin`: the
+ * Compose-format exec envelope, bound to the owner's exact review (as `plan`)
+ * and run, carrying only the selected service's map.
+ */
+export function nativeAuthoredExecEnvironmentPayload(opts: {
+  readonly review: string;
+  readonly run: string;
+  readonly service: string;
+  readonly values: Readonly<Record<string, string>>;
+}): Buffer {
+  return Buffer.from(
+    JSON.stringify({
+      version: 1,
+      plan: opts.review,
+      run: opts.run,
+      lifetime_seconds: NATIVE_AUTHORED_EXEC_VALUES_LIFETIME_SECONDS,
+      services: { [opts.service]: opts.values },
+    })
+  );
+}
+
+/**
+ * The private delivery of resolved values to the exact admitted receipt, or no
+ * delivery without values. Values resolved for another run or review refuse
+ * with the command's own refusal. An exec (HACK-2944) and a one-off run
+ * (HACK-2948) share the flags and envelope.
+ */
+export function authoredExecDelivery(
+  values: AuthoredExecValues,
+  receipt: NativeAuthoredReceipt,
+  service: string,
+  refusal: () => never = refused
+): { readonly args: readonly string[]; readonly payload?: Buffer } {
+  if (!values) {
+    return { args: [] };
+  }
+  if (
+    values.run !== receipt.review.provenance.run ||
+    values.review !== receipt.review.review_id
+  ) {
+    return refusal();
+  }
+  return {
+    args: ["--expect-review", values.review, "--environment-stdin"],
+    payload: nativeAuthoredExecEnvironmentPayload({ ...values, service }),
+  };
+}
 
 /**
  * The `graph native exec` request's bound: the requesting process's lease wait
@@ -175,7 +239,11 @@ export function parseNativeAuthoredExec(
     dropped: nativeOutputDrops(exec, exec.truncated),
   };
 }
-/** One finite noninteractive command through the live owner; no input acquisition or fallback. */
+/**
+ * One finite noninteractive command through the live owner; no fallback. The
+ * service's managed values, resolved with the run's own selection, reach the
+ * command only as the request's private stdin (HACK-2944).
+ */
 export async function nativeAuthoredProjectExec(input: {
   readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeAuthoredProjectRunScope;
@@ -188,6 +256,8 @@ export async function nativeAuthoredProjectExec(input: {
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
   /** The lease-wait progress line; the CLI prints it once (HACK-2739). */
   readonly onLeaseWait?: (holder: string) => void;
+  /** Value seam; production resolves the run's own selection (HACK-2944). */
+  readonly resolveEnvironment?: typeof resolveNativeAuthoredExecEnvironment;
 }): Promise<NativeAuthoredExec> {
   const runtime = { ...input.runtime },
     scope = { ...input.scope },
@@ -210,6 +280,12 @@ export async function nativeAuthoredProjectExec(input: {
   ) {
     return refused();
   }
+  // Resolved before the held status read, which reports any failure thrown
+  // inside it as unconfirmed: nothing has been sent yet.
+  const values = await (
+    input.resolveEnvironment ?? resolveNativeAuthoredExecEnvironment
+  )({ scope, service, signal });
+  active();
   if (nativeInteractiveRequested()) {
     // Finish the held saved-status observation before attaching. A normal down
     // may advance these records while the terminal session is still open.
@@ -228,6 +304,7 @@ export async function nativeAuthoredProjectExec(input: {
     if (!container) {
       return refused();
     }
+    const { payload } = authoredExecDelivery(values, selected, service);
     const exitCode = await nativeInteractiveExec({
       runtime,
       projectRoot: scope.projectRoot,
@@ -240,8 +317,9 @@ export async function nativeAuthoredProjectExec(input: {
       command,
       workdir,
       native: true,
+      payload,
       signal,
-    });
+    }).finally(() => payload?.fill(0));
     return {
       backend: "native",
       run: selected.review.provenance.run,
@@ -275,6 +353,8 @@ export async function nativeAuthoredProjectExec(input: {
         await check();
         // No await separates this final path/descriptor admission from real spawn.
         pin.checkSync();
+        // Built last and synchronously; the request's `finally` zeroes it.
+        const delivery = authoredExecDelivery(values, receipt, service);
         let value: unknown;
         try {
           value = await invoke({
@@ -289,6 +369,7 @@ export async function nativeAuthoredProjectExec(input: {
               "--service",
               service,
               ...(workdir === undefined ? [] : ["--workdir", workdir]),
+              ...delivery.args,
               "--json",
               "--",
               ...command,
@@ -300,6 +381,7 @@ export async function nativeAuthoredProjectExec(input: {
             signal,
             onLeaseWait,
             boundNativeAuthoredExecDrain: true,
+            privateInput: delivery.payload,
           });
         } catch (error) {
           // Returned, not thrown: the held saved-status owner reports any
@@ -309,6 +391,8 @@ export async function nativeAuthoredProjectExec(input: {
             return notRun;
           }
           throw error;
+        } finally {
+          delivery.payload?.fill(0);
         }
         await check();
         const result = parseNativeAuthoredExec(value, receipt, service);

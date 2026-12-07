@@ -57,7 +57,7 @@ pub(crate) struct UsageTarget {
 }
 
 /// Why CPU and memory show a dash for a row, by the reason.
-pub(crate) const NATIVE_NOTE: &str = "Not reported for native projects yet (DESIGN.md R29)";
+pub(crate) const NATIVE_NOTE: &str = "Not reported for native projects yet";
 pub(crate) const NOT_RUNNING_NOTE: &str = "Not running";
 pub(crate) const NO_VALUE_NOTE: &str = "Docker reported no value in the last sample";
 

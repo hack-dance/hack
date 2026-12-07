@@ -9,6 +9,11 @@ import {
 } from "../lib/native-detached-up.ts";
 import { requireWrappableNativeProcesses } from "../lib/native-process-wrappers.ts";
 import { nativeRuntimeTempDirectory } from "../lib/native-runtime-temp.ts";
+import {
+  nativeAdmissionRefusalText,
+  nativeAdmissionRemedy,
+  readNativeAdmissionRefusal,
+} from "./native-admission-refusal.ts";
 import { adaptNativeAwsEnvironment } from "./native-aws-environment.ts";
 import type { NativeDependencyOwnerResolver } from "./native-dependency-owners.ts";
 import { adaptNativeGcloudEnvironment } from "./native-gcloud-environment.ts";
@@ -423,6 +428,26 @@ async function pinRestartImages(opts: {
   return resolved;
 }
 
+/**
+ * A restart boots nothing new while its pool runs, but a pool that stopped has
+ * to be started again, and the runtime refuses that on a host short of disk or
+ * memory. Refuse here, before anything is stopped, and say why with the
+ * runtime's own numbers when it names its reasons (HACK-3001).
+ */
+function requireNativeRestartAdmission(probe: unknown): void {
+  if (isRecord(probe) && probe.admitted === true) {
+    return;
+  }
+  const refusal = isRecord(probe)
+    ? readNativeAdmissionRefusal(probe.refusal)
+    : undefined;
+  throw new ClosedCliError(
+    refusal
+      ? `Native restart refused before cleanup (admission_rejected): ${nativeAdmissionRefusalText(refusal)} ${nativeAdmissionRemedy(refusal)}, then run the command again. The current graph was not stopped.`
+      : "Native restart admission failed before cleanup; inspect runtime probe --profile development. The current graph was not stopped."
+  );
+}
+
 /** Review the same public graph before stopping anything; never run startup hooks here. */
 export async function preflightNativeRestart(opts: {
   readonly runtime: NativeRuntimeSelection;
@@ -489,11 +514,7 @@ export async function preflightNativeRestart(opts: {
     cwd: opts.scope.projectRoot,
     args: ["runtime", "probe", "--profile", "development", "--json"],
   });
-  if (!isRecord(admission) || admission.admitted !== true) {
-    throw new ClosedCliError(
-      "Native restart admission failed before cleanup; inspect runtime probe --profile development. The current graph was not stopped."
-    );
-  }
+  requireNativeRestartAdmission(admission);
   let input = mergeNativeShellEnvironment(
     await deps.prepare({
       ...opts.scope,

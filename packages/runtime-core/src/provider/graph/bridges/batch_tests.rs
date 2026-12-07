@@ -284,7 +284,7 @@ fn reserved_batch() -> (Batch, Guest) {
         &BTreeMap::from([("web".to_owned(), RouteSlot::Auto)]),
         4,
         &Observed {
-            receipt: &targets.receipt,
+            receipt: targets.receipt.as_ref().expect("compose receipt"),
             endpoints: &targets.endpoints,
             port_endpoints: &targets.port_endpoints,
             observations: &healthy,
@@ -367,7 +367,7 @@ fn routes_and_ports_reserve_from_one_observation_in_one_update() {
         &BTreeMap::from([("web".to_owned(), RouteSlot::Auto)]),
         4,
         &Observed {
-            receipt: &targets.receipt,
+            receipt: targets.receipt.as_ref().expect("compose receipt"),
             endpoints: &targets.endpoints,
             port_endpoints: &BTreeMap::new(),
             observations: &starting,

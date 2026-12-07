@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-state" viewBox="0 0 880 731" width="880" height="731" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_tw:var(--pele-title-weight,bold);--_fm:var(--pele-font-mono,Geist Mono);font:15px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,Geist)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="state" data-theme="light"><style><![CDATA[/* Hack Dance house theme for Pele 1.9.x: ink on cream (fleet palette B). Light by default; dark via [data-theme=dark].
+   Colour only for meaning (house classes). Never resize label text: Pele sized label boxes for its own font size. */
+.pele {
+  --pele-font: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --pele-font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, monospace;
+  --pele-bg: #F3EFE3;
+  --pele-fg: #1D1D1B;
+  --pele-muted: #3D3C37;
+  --pele-line: #3D3C37;
+  --pele-surface: #FBF9F1;
+  --pele-surface-alt: #E8E4D8;
+  --pele-border: #66625A;
+  --pele-accent: #1D1D1B;
+  --pele-critical: #C2461F;
+  --pele-error: #C2461F;
+  --pele-radius: 8px;
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: #5b3df5; --pele-series-2: #0e9f8a; --pele-series-3: #e08a00; --pele-series-4: #d6345a;
+  --pele-series-5: #2f7de1; --pele-series-6: #8a5cf6; --pele-series-7: #4f9d2d; --pele-series-8: #a0674b;
+  /* semantic state tints (house classes) */
+  --hd-live: #4B4790;  --hd-live-bg: #E6E4F0;
+  --hd-wait: #34506E;  --hd-wait-bg: #D3DBE5;
+  --hd-ok:   #3A7A2E;  --hd-ok-bg:   #E2EBD9;
+  --hd-fail: #C2461F;  --hd-fail-bg: #F5E0D6;
+  --hd-idle: #8A8576;  --hd-idle-bg: #E8E4D8;
+  background: var(--pele-bg);
+}
+.pele[data-theme="dark"], [data-theme="dark"] .pele {
+  --pele-bg: #11100E;
+  --pele-fg: #EDE8D9;
+  --pele-muted: #C9C3B2;
+  --pele-line: #C9C3B2;
+  --pele-surface: #191815;
+  --pele-surface-alt: #1B1A17;
+  --pele-border: #8F897A;
+  --pele-accent: #EDE8D9;
+  --pele-critical: #FF7A52;
+  --pele-error: #FF7A52;
+  --pele-series-1: #9a86ff; --pele-series-2: #3fd1b8; --pele-series-3: #ffb547; --pele-series-4: #ff6b8b;
+  --pele-series-5: #6aa8ff; --pele-series-6: #c4a5ff; --pele-series-7: #8fd16a; --pele-series-8: #d29b7f;
+  --hd-live: #A39CE0;  --hd-live-bg: #24223A;
+  --hd-wait: #9DB4CF;  --hd-wait-bg: #22303D;
+  --hd-ok:   #7CC25E;  --hd-ok-bg:   #1C2A17;
+  --hd-fail: #FF7A52;  --hd-fail-bg: #33190F;
+  --hd-idle: #7A7466;  --hd-idle-bg: #1B1A17;
+}
+/* polish */
+.pele .pele-edge path { stroke-width: 1.4px; stroke-linecap: round; }
+.pele .pele-edge-label rect { fill: var(--pele-bg); }
+.pele .pele-edge-label text { fill: var(--pele-muted); }
+.pele .pele-cluster-label, .pele .pele-title { letter-spacing: .01em; }
+.pele .pele-node > rect, .pele .pele-node > path, .pele .pele-node > polygon, .pele .pele-node > circle, .pele .pele-node > ellipse { stroke-width: 1.2px; }
+/* house semantic classes: in Mermaid write `classDef live stroke-width:1.6px` + `class X live` */
+.pele .live > rect, .pele .live > path, .pele .live > polygon, .pele .live > circle, .pele .live > ellipse { fill: var(--hd-live-bg) !important; stroke: var(--hd-live) !important; }
+.pele .wait > rect, .pele .wait > path, .pele .wait > polygon, .pele .wait > circle, .pele .wait > ellipse { fill: var(--hd-wait-bg) !important; stroke: var(--hd-wait) !important; }
+.pele .ok   > rect, .pele .ok   > path, .pele .ok   > polygon, .pele .ok > circle, .pele .ok > ellipse { fill: var(--hd-ok-bg)   !important; stroke: var(--hd-ok)   !important; }
+.pele .fail > rect, .pele .fail > path, .pele .fail > polygon, .pele .fail > circle, .pele .fail > ellipse { fill: var(--hd-fail-bg) !important; stroke: var(--hd-fail) !important; }
+.pele .idle > rect, .pele .idle > path, .pele .idle > polygon, .pele .idle > circle, .pele .idle > ellipse { fill: var(--hd-idle-bg) !important; stroke: var(--hd-idle) !important; stroke-dasharray: 4 3; }
+.pele .live .pele-label { fill: var(--hd-live); font-weight: 600; }
+.pele .wait .pele-label { fill: var(--hd-wait); font-weight: 600; }
+.pele .ok   .pele-label { fill: var(--hd-ok);   font-weight: 600; }
+.pele .fail .pele-label { fill: var(--hd-fail); font-weight: 600; }
+.pele .idle .pele-label { fill: var(--hd-idle); }
+]]></style><text class="pele-title" font-weight="var(--_tw)" text-anchor="middle" xml:space="preserve"><tspan x="440" y="40.75">RouteInventory · two passes</tspan></text><g transform="translate(0,35)"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-transition" data-id="edge0"><path d="M481.56,38L481.56,95.5"/><path class="pele-marker" d="M481.56,102.5L478.2,94.5L484.92,94.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge1"><path d="M481.56,145.5L481.56,166C481.56,177 431.07,177 431.07,188L431.07,212C431.07,217.63 473.56,217.63 473.56,223.25L473.56,227"/><path class="pele-marker" d="M473.56,234L470.2,226L476.92,226Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge2"><path d="M489.56,234L489.56,224.38C489.56,218.19 532.05,218.19 532.05,212L532.05,188C532.05,177 481.56,177 481.56,166L481.56,152.5"/><path class="pele-marker" d="M481.56,145.5L484.92,153.5L478.2,153.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge3"><path d="M457.56,277L457.56,289.25C457.56,299.02 423.01,305 366.64,305C310.27,305 275.71,320.2 275.71,345L275.71,404.5"/><path class="pele-marker" d="M275.71,411.5L272.35,403.5L279.08,403.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge4"><path d="M473.56,277L473.56,290C473.56,306.74 462.64,317 444.82,317C427,317 416.07,327.64 416.07,345L416.07,404.5"/><path class="pele-marker" d="M416.07,411.5L412.71,403.5L419.43,403.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge5"><path d="M489.56,277L489.56,290C489.56,306.74 500.48,317 518.3,317C536.12,317 547.05,327.64 547.05,345L547.05,369C547.05,383.75 603.27,383.75 603.27,398.5L603.27,404.5"/><path class="pele-marker" d="M603.27,411.5L599.91,403.5L606.63,403.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge6"><path d="M619.27,411.5L619.27,398.5C619.27,383.75 675.48,383.75 675.48,369L675.48,345C675.48,320.2 643.2,305 590.52,305C537.85,305 505.56,299.02 505.56,289.25L505.56,284"/><path class="pele-marker" d="M505.56,277L508.92,285L502.2,285Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge7"><path d="M611.27,454.5L611.27,548"/><path class="pele-marker" d="M611.27,555L607.91,547L614.63,547Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge8"><path d="M275.71,454.5L275.71,610C275.71,625.5 416.07,625.5 416.07,641L416.07,647"/><path class="pele-marker" d="M416.07,654L412.71,646L419.43,646Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge9"><path d="M416.07,454.5L416.07,647"/><path class="pele-marker" d="M416.07,654L412.71,646L419.43,646Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge10"><path d="M611.27,598L611.27,610C611.27,625.5 416.07,625.5 416.07,641L416.07,647"/><path class="pele-marker" d="M416.07,654L412.71,646L419.43,646Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="list-list----note-11"><path d="M509.56,124L553.56,124"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="accepted----note-12-accepted"><path d="M185.28,433L229.28,433"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="refused-refused----note-13"><path d="M652.28,576.5L696.28,576.5"/></g></g><g class="pele-edge-labels" font-size="13"><g class="pele-edge-label" data-id="edge1"><rect x="416.96" y="190" width="28.23" height="20" rx="3" fill="var(--_bg)"/><text x="431.07" y="204.55" text-anchor="middle">List</text></g><g class="pele-edge-label" data-id="edge2"><rect x="465.18" y="190" width="133.74" height="20" rx="3" fill="var(--_bg)"/><text x="532.05" y="204.55" text-anchor="middle">Inspect [pass 1 clean]</text></g><g class="pele-edge-label" data-id="edge3"><rect x="208.85" y="347" width="133.74" height="20" rx="3" fill="var(--_bg)"/><text x="275.71" y="361.55" text-anchor="middle">Inspect [pass 2 clean]</text></g><g class="pele-edge-label" data-id="edge4"><rect x="362.58" y="347" width="106.98" height="20" rx="3" fill="var(--_bg)"/><text x="416.07" y="361.55" text-anchor="middle">Inspect [collision]</text></g><g class="pele-edge-label" data-id="edge5"><rect x="489.57" y="347" width="114.96" height="20" rx="3" fill="var(--_bg)"/><text x="547.05" y="361.55" text-anchor="middle">Inspect [one gone]</text></g><g class="pele-edge-label" data-id="edge6"><rect x="624.53" y="347" width="101.91" height="20" rx="3" fill="var(--_bg)"/><text x="675.48" y="361.55" text-anchor="middle">Relist [more left]</text></g><g class="pele-edge-label" data-id="edge7"><rect x="560.66" y="495.5" width="101.21" height="20" rx="3" fill="var(--_bg)"/><text x="611.27" y="510.05" text-anchor="middle">Relist [none left]</text></g></g><g class="pele-nodes"><g class="pele-node pele-state-start" data-id="root_start" transform="translate(481.56,31)"><circle r="7" fill="var(--_l)"/></g><g class="pele-node pele-state live" data-id="inspect" transform="translate(481.56,255.5)"><rect x="-39.76" y="-21.5" width="79.52" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">inspect</text></g><g class="pele-node pele-state fail" data-id="collision" transform="translate(416.07,433)"><rect x="-42.67" y="-21.5" width="85.34" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">collision</text></g><g class="pele-node pele-state live" data-id="relist" transform="translate(611.27,433)"><rect x="-31.83" y="-21.5" width="63.67" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">relist</text></g><g class="pele-node pele-state-end" data-id="root_end" transform="translate(416.07,663)"><circle r="8.5" fill="var(--_bg)" stroke="var(--_l)"/><circle r="5" fill="var(--_l)"/></g><g class="pele-node pele-state live" data-id="list" transform="translate(481.56,124)"><rect x="-28" y="-21.5" width="56" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">list</text></g><g class="pele-node pele-state ok" data-id="accepted" transform="translate(275.71,433)"><rect x="-46.43" y="-21.5" width="92.87" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">accepted</text></g><g class="pele-node pele-state fail" data-id="refused" transform="translate(611.27,576.5)"><rect x="-41.01" y="-21.5" width="82.03" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">refused</text></g><g class="pele-note" data-id="list----note-11" transform="translate(643.24,124)"><path d="M-89.68,-42H81.68L89.68,-34V42H-89.68Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M81.68,-42V-34H89.68" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-20.95">Other containers appear or</tspan><tspan x="0" y="-3.95">vanish at any step. A pass</tspan><tspan x="0" y="13.05">is one whole inspect of</tspan><tspan x="0" y="30.05">one list.</tspan></text></g><g class="pele-note" data-id="accepted----note-12" transform="translate(104.64,433)"><path d="M-80.64,-42H72.64L80.64,-34V42H-80.64Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M72.64,-42V-34H80.64" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-20.95">INV Safe: no foreign</tspan><tspan x="0" y="-3.95">container that claims a</tspan><tspan x="0" y="13.05">hostname since the first</tspan><tspan x="0" y="30.05">list was passed over.</tspan></text></g><g class="pele-note" data-id="refused----note-13" transform="translate(775.83,576.5)"><path d="M-79.55,-33.5H71.55L79.55,-25.5V33.5H-79.55Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M71.55,-33.5V-25.5H79.55" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-12.45">Limit: 8 inspects a pass</tspan><tspan x="0" y="4.55">in the code, 3 in the</tspan><tspan x="0" y="21.55">model.</tspan></text></g></g></g></svg>

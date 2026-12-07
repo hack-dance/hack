@@ -1,10 +1,19 @@
-//! Thread-scoped provider effects for foreground graph tests without a VM.
+//! Test-only provider effects for graph tests without a VM.
 use super::*;
-use std::{cell::RefCell, path::PathBuf};
+#[cfg(target_os = "macos")]
+use std::cell::RefCell;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
+#[cfg(target_os = "macos")]
 type Request = dyn FnMut(Method, &str, Option<&Value>) -> Result<Value, CandidateError>;
+#[cfg(target_os = "macos")]
 type Execute = dyn FnMut(&str, &[&str], Option<&str>) -> String;
 
+#[cfg(target_os = "macos")]
 struct Fixture {
     state_root: PathBuf,
     request: Box<Request>,
@@ -13,10 +22,28 @@ struct Fixture {
     writes: Vec<Vec<u8>>,
 }
 
+#[cfg(target_os = "macos")]
 thread_local! {
     static FIXTURE: RefCell<Option<Fixture>> = const { RefCell::new(None) };
 }
 
+type ConcurrentRequest =
+    dyn FnMut(Method, &str, Option<&Value>) -> Result<Value, CandidateError> + Send;
+type ConcurrentExecute =
+    dyn FnMut(&str, &[&str], Option<&str>) -> Result<String, CandidateError> + Send;
+
+struct ConcurrentFixture {
+    request: Box<ConcurrentRequest>,
+    execute: Box<ConcurrentExecute>,
+}
+
+fn concurrent_fixtures() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<ConcurrentFixture>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<ConcurrentFixture>>>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "macos")]
 pub(in crate::provider) fn with_provider<T>(
     candidate: &Candidate,
     journal: PathBuf,
@@ -49,32 +76,130 @@ pub(in crate::provider) fn with_provider<T>(
     (result, writes)
 }
 
+/// Cross-thread provider fixture keyed by `candidate.state_root` so multi-threaded
+/// wave/shutdown/cleanup tests run identically on macOS and Linux.
+pub(in crate::provider) fn with_concurrent_provider<T>(
+    candidate: &Candidate,
+    request: impl FnMut(Method, &str, Option<&Value>) -> Result<Value, CandidateError> + Send + 'static,
+    execute: impl FnMut(&str, &[&str], Option<&str>) -> Result<String, CandidateError> + Send + 'static,
+    test: impl FnOnce() -> T,
+) -> T {
+    struct Reset(PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            concurrent_fixtures()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.0);
+        }
+    }
+    let key = candidate.state_root.clone();
+    let entry = Arc::new(Mutex::new(ConcurrentFixture {
+        request: Box::new(request),
+        execute: Box::new(execute),
+    }));
+    {
+        let mut map = concurrent_fixtures()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            map.insert(key.clone(), entry).is_none(),
+            "duplicate concurrent fixture for {}",
+            key.display()
+        );
+    }
+    let _reset = Reset(key);
+    test()
+}
+
+pub(in crate::provider) fn thread_local_active(candidate: &Candidate) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        FIXTURE.with(|fixture| {
+            fixture
+                .borrow()
+                .as_ref()
+                .is_some_and(|fixture| fixture.state_root == candidate.state_root)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = candidate;
+        false
+    }
+}
+
 pub(in crate::provider) fn active(candidate: &Candidate) -> bool {
-    FIXTURE.with(|fixture| {
-        fixture
-            .borrow()
-            .as_ref()
-            .is_some_and(|fixture| fixture.state_root == candidate.state_root)
-    })
+    if thread_local_active(candidate) {
+        return true;
+    }
+    concurrent_fixtures()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&candidate.state_root)
 }
 
 pub(super) fn request(
+    candidate: &Candidate,
     method: Method,
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, CandidateError> {
-    FIXTURE.with(|fixture| (fixture.borrow_mut().as_mut().unwrap().request)(method, path, body))
+    #[cfg(target_os = "macos")]
+    {
+        let local = FIXTURE.with(|fixture| {
+            fixture
+                .borrow()
+                .as_ref()
+                .is_some_and(|f| f.state_root == candidate.state_root)
+        });
+        if local {
+            return FIXTURE.with(|fixture| {
+                (fixture.borrow_mut().as_mut().unwrap().request)(method, path, body)
+            });
+        }
+    }
+    let entry = concurrent_fixtures()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&candidate.state_root)
+        .cloned()
+        .expect("active concurrent fixture");
+    let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+    (guard.request)(method, path, body)
 }
 
 pub(in crate::provider) fn execute(
+    candidate: &Candidate,
     script: &str,
     arguments: &[&str],
     input: Option<&str>,
-) -> String {
-    FIXTURE
-        .with(|fixture| (fixture.borrow_mut().as_mut().unwrap().execute)(script, arguments, input))
+) -> Result<String, CandidateError> {
+    #[cfg(target_os = "macos")]
+    {
+        let local = FIXTURE.with(|fixture| {
+            fixture
+                .borrow()
+                .as_ref()
+                .is_some_and(|f| f.state_root == candidate.state_root)
+        });
+        if local {
+            return Ok(FIXTURE.with(|fixture| {
+                (fixture.borrow_mut().as_mut().unwrap().execute)(script, arguments, input)
+            }));
+        }
+    }
+    let entry = concurrent_fixtures()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&candidate.state_root)
+        .cloned()
+        .expect("active concurrent fixture");
+    let mut guard = entry.lock().unwrap_or_else(|p| p.into_inner());
+    (guard.execute)(script, arguments, input)
 }
 
+#[cfg(target_os = "macos")]
 pub(in crate::provider) fn record_write(path: &Path, bytes: Vec<u8>) {
     FIXTURE.with(|fixture| {
         if let Some(fixture) = fixture.borrow_mut().as_mut()

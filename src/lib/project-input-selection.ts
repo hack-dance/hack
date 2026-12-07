@@ -298,6 +298,63 @@ export async function assertLegacyProjectDirectory(opts: {
   });
 }
 
+/**
+ * Guard for the writer of a new native-format project (`hack init --native`):
+ * the directory's root must hold a native `.hack/hack.config.json` and no
+ * other Hack project input. A conflict keeps its own refusal; any other shape
+ * means the file that was just written is gone or no longer native.
+ */
+export async function assertNativeFormatProjectDirectory(opts: {
+  readonly projectDir: string;
+}): Promise<void> {
+  const projectRoot = dirname(resolve(opts.projectDir));
+  const selection = await inspectProjectInputsAtRoot({ projectRoot });
+  if (
+    selection.kind === "native" &&
+    selection.nativeFile ===
+      resolve(projectRoot, HACK_PROJECT_DIR_PRIMARY, NATIVE_CONFIG_FILENAME)
+  ) {
+    return;
+  }
+  if (selection.kind === "conflict") {
+    throw new ProjectInputSelectionError("conflict");
+  }
+  throw new HackCliError({
+    code: "E_CONFIG_INVALID",
+    message: `The native-format project file ${HACK_PROJECT_DIR_PRIMARY}/${NATIVE_CONFIG_FILENAME} is missing or no longer in the native format; the project was not registered.`,
+  });
+}
+
+/**
+ * Env layers (`.hack/hack.env.*.yaml`) are the same for both project formats:
+ * the native engine reads them under `.hack/` (HACK-2904). A native-format
+ * root is admitted for env layer reads and writes; a conflict and every other
+ * shape keep the legacy check.
+ */
+export async function assertEnvLayerProjectInputFamily(opts: {
+  readonly projectRoot: string;
+}): Promise<void> {
+  if ((await inspectProjectInputsAtRoot(opts)).kind === "native") {
+    return;
+  }
+  await assertLegacyProjectInputFamily(opts);
+}
+
+/** {@link assertEnvLayerProjectInputFamily} for a project's `.hack` directory. */
+export async function assertEnvLayerProjectDirectory(opts: {
+  readonly projectDir: string;
+}): Promise<void> {
+  const projectDir = resolve(opts.projectDir);
+  if (
+    basename(projectDir) === HACK_PROJECT_DIR_PRIMARY &&
+    (await inspectProjectInputsAtRoot({ projectRoot: dirname(projectDir) }))
+      .kind === "native"
+  ) {
+    return;
+  }
+  await assertLegacyProjectDirectory(opts);
+}
+
 /** Stop init/discovery before it can choose an ancestor repository or start onboarding. */
 export async function assertLegacyProjectDiscovery(opts: {
   readonly startDir: string;

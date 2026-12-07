@@ -1834,13 +1834,40 @@ originalCase(
   }
 );
 
+/** The shared HTTPS lease identity a routed hook fixture's frontend recorded. */
+function routedLease() {
+  return {
+    version: 1 as const,
+    ownerGeneration: "1".repeat(32),
+    leaseId: "2".repeat(32),
+    owner: "f".repeat(32),
+    run: "a".repeat(32),
+    attempt: "3".repeat(32),
+    namespace: "b".repeat(64),
+    planId: receipt().review.review_id,
+  };
+}
+/** The routed hook fixture's lease records still present in its run store. */
+async function leaseRecords(dir: string): Promise<string[]> {
+  return (await readdir(dir)).filter((name) =>
+    name.endsWith(".https-lease.json")
+  );
+}
+
 /**
  * HACK-2780: a ready hook project whose frontend is killed. The frontend ran
  * up.before and up.after through its hook journal, recorded its graph owner's
  * exact incarnation (version 2 graph child) and published Ready, then exits
  * without stopping the owner, which keeps serving.
  */
-async function hookFixture() {
+async function hookFixture(
+  /**
+   * HACK-2947: the hook project also has a published route. Its execution
+   * source carries the route fields under its hook permit, and its frontend
+   * recorded the shared HTTPS lease identity before it published Ready.
+   */
+  { routed = false } = {}
+) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "native-hook-takeover-"))
   );
@@ -1871,8 +1898,15 @@ async function hookFixture() {
     "const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep',remaining:()=>30000});",
     "await owner.graphChild(native.pid, original);",
     `await owner.phase({phase:'up.after',assertFresh:admission.assertHeld,beforeSpawn:()=>undefined,prepare:${ok}});`,
-    "const source=await admission.prepareSource({run:receipt.review.provenance.run,metadata:{metadata_version:1,overlay:null,overlay_exists:true,workloads:{web:{TOKEN:{scope:'global',secret:true}}},inactive_scopes:[]}});",
+    routed
+      ? "const source=await admission.prepareSource({run:receipt.review.provenance.run,metadata:{metadata_version:1,overlay:null,overlay_exists:true,workloads:{web:{TOKEN:{scope:'global',secret:true}}},inactive_scopes:[]},publishRoute:true,globalDomain:'dev.test',hookPermit:await owner.permit({role:'execution',semanticHash:'c'.repeat(64)})});"
+      : "const source=await admission.prepareSource({run:receipt.review.provenance.run,metadata:{metadata_version:1,overlay:null,overlay_exists:true,workloads:{web:{TOKEN:{scope:'global',secret:true}}},inactive_scopes:[]}});",
     "const start = await admission.reserve({review:receipt.review});",
+    ...(routed
+      ? [
+          `await admission.httpsLease.record(receipt.review.provenance.run, ${JSON.stringify(routedLease())});`,
+        ]
+      : []),
     "await admission.publish({expectedStart:start,record:{version:2,kind:'native-authored-project-run',receipt}});",
     "await owner.publishStop({port:9,token:'c'.repeat(64)});",
     "await Bun.write(scope.projectRoot+'/witness','ready');",
@@ -2288,6 +2322,164 @@ originalCase(
       ).toBe(false);
     } finally {
       killed(refusing.native);
+    }
+  }
+);
+
+// HACK-2947: a project with lifecycle hooks publishes its route like one
+// without. Its frontend holds the shared HTTPS lease, so both ways a stop can
+// reach a run whose frontend is gone must release that lease, and only after
+// the run is proven removed.
+originalCase(
+  "HACK-2947: a takeover of a lost routed hook project releases its HTTPS lease after down.after; a refused release keeps the record and the next down resumes there",
+  async () => {
+    const current = await hookFixture({ routed: true });
+    const order: string[] = [];
+    const released: unknown[] = [];
+    let refuse = true;
+    const options = {
+      scope: current.scope,
+      runtime: { binary: "/bin/sleep", home: current.scope.nativeHome },
+      timeoutMs: 30_000,
+      request: takeoverRuntime(current, order),
+      recoverHttps: (opts: {
+        readonly identity: unknown;
+        readonly archivePreviousBoot?: true;
+        readonly releasedIsFinal?: boolean;
+      }) => {
+        order.push("lease");
+        released.push(opts.identity);
+        expect(opts.archivePreviousBoot).toBe(true);
+        expect(opts.releasedIsFinal).toBe(true);
+        return refuse
+          ? Promise.reject(
+              new Error("Native HTTPS owner refused; values omitted.")
+            )
+          : Promise.resolve();
+      },
+      takeover: {
+        prepareHook: (input: { readonly phase: string }) =>
+          Promise.resolve(() => {
+            order.push(input.phase);
+            return Promise.resolve(hookResult());
+          }),
+      },
+    };
+    try {
+      expect(await leaseRecords(current.dir)).toHaveLength(1);
+      // The owner stopped the run and both down hooks ran; the release then
+      // refuses, so the record and the recovery stay for the next command.
+      await expect(recoverNativeAuthoredProject(options)).rejects.toThrow();
+      expect(order).toEqual(["down.before", "cleanup", "down.after", "lease"]);
+      expect(await leaseRecords(current.dir)).toHaveLength(1);
+      // The next down resumes at the release: no hook and no cleanup again.
+      refuse = false;
+      order.length = 0;
+      const result = await recoverNativeAuthoredProject(options);
+      expect(result.receipt.phase).toBe("removed");
+      expect(order).toEqual(["lease"]);
+      expect(released).toEqual([routedLease(), routedLease()]);
+      expect(await leaseRecords(current.dir)).toEqual([]);
+      const left = (await readdir(current.dir)).filter(
+        (name) =>
+          name.endsWith(".json") &&
+          !name.includes(".hook-") &&
+          !name.endsWith(".recovery.json")
+      );
+      expect(left).toEqual([]);
+    } finally {
+      killed(current.native);
+    }
+  }
+);
+
+originalCase(
+  "HACK-2947: down --recover of a routed hook project whose graph owner was killed stops the run, runs no down hook, and releases its HTTPS lease",
+  async () => {
+    const current = await hookFixture({ routed: true });
+    // The graph owner was killed: it stopped nothing and removed nothing.
+    killed(current.native);
+    const order: string[] = [];
+    const selection = {
+      version: 1,
+      kind: "native-graph-recovery-selection",
+      run: "a".repeat(32),
+      receipt: receipt(),
+      receipt_sha256: "4".repeat(64),
+      owner_sha256: "5".repeat(64),
+      host_boot_micros: 1_791_000_000_000_000,
+    };
+    let cleaned = false;
+    const request: typeof invokeNativeRuntime = (opts) => {
+      const action = opts.args[2] ?? "";
+      if (action === "recovery-selection") {
+        order.push(action);
+        return Promise.resolve(structuredClone(selection));
+      }
+      if (action === "recover-live-owner") {
+        order.push(action);
+        cleaned = true;
+        return Promise.resolve({
+          version: 1,
+          kind: "native-graph-live-owner-recovered",
+          run: selection.run,
+          same_boot: true,
+          publication_retired: true,
+          receipt: removed(),
+        });
+      }
+      if (action === "inspect") {
+        // Before the dead-owner cleanup the run is still up.
+        return Promise.resolve(
+          cleaned
+            ? { receipt: removed(), observations: { web: null } }
+            : {
+                receipt: receipt(),
+                observations: { web: { state: "running", health: "none" } },
+              }
+        );
+      }
+      return Promise.reject(
+        new Error(`unexpected native request ${opts.args.join(" ")}`)
+      );
+    };
+    try {
+      expect(await leaseRecords(current.dir)).toHaveLength(1);
+      const result = await recoverNativeAuthoredProject({
+        scope: current.scope,
+        runtime: { binary: "/bin/sleep", home: current.scope.nativeHome },
+        timeoutMs: 30_000,
+        request,
+        // `hack down --recover`: no takeover, so no hook can run.
+        recoverHttps: (opts) => {
+          // Only after the runtime's own recovery removed the run.
+          expect(cleaned).toBe(true);
+          expect(opts.identity).toEqual(routedLease());
+          expect(opts.archivePreviousBoot).toBe(true);
+          expect(opts.releasedIsFinal).toBe(true);
+          order.push("lease");
+          return Promise.resolve();
+        },
+      });
+      expect(result.receipt.phase).toBe("removed");
+      expect(order).toEqual([
+        "recovery-selection",
+        "recover-live-owner",
+        "lease",
+      ]);
+      expect(await leaseRecords(current.dir)).toEqual([]);
+      // The hook owner record, the routed source and the ready and start
+      // records are retired; the run's hook phase files stay as history, as
+      // after a takeover, beside the completed recovery.
+      const left = (await readdir(current.dir)).filter(
+        (name) =>
+          name.endsWith(".json") &&
+          !name.includes(".hook-") &&
+          !name.endsWith(".recovery.json")
+      );
+      expect(left).toEqual([]);
+    } finally {
+      killed(current.native);
     }
   }
 );

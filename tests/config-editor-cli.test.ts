@@ -124,6 +124,10 @@ async function cli(opts: {
       "config",
       ...opts.args,
       "--json",
+      // HACK-2899: validate reads a patch only when asked.
+      ...(opts.args[0] === "validate" && opts.patch !== undefined
+        ? ["--stdin"]
+        : []),
     ],
     {
       cwd: opts.cwd,

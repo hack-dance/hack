@@ -1,5 +1,14 @@
 import { spawn as spawnNodeChild } from "node:child_process";
-import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -21,6 +30,13 @@ import {
 import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { stepStoreRuntimeArgs } from "../lib/step-store/location.ts";
 import type { SubprocessSignal } from "../lib/subprocess-signal.ts";
+import {
+  type NativeAdmissionRefusal,
+  nativeAdmissionRefusalMessage,
+  nativeAdmissionRefusalText,
+  nativeAdmissionUnreadMessage,
+  readNativeAdmissionRefusal,
+} from "./native-admission-refusal.ts";
 import { nativeAdmissionReuseEnvironment } from "./native-admission-reuse.ts";
 import { nativeAuthoredExecOptions } from "./native-authored-exec-options.ts";
 import {
@@ -59,7 +75,14 @@ const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const NATIVE_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const NATIVE_TAIL = /^[1-9][0-9]{0,3}$/;
 const NATIVE_RUN = /^[a-f0-9]{32}$/;
+const NATIVE_REVIEW = /^[a-f0-9]{64}$/;
 const NATIVE_HASH = /^[a-f0-9]{64}$/;
+/**
+ * Native code of a pool start the runtime refused before booting its VM: free
+ * disk or memory under the budget, memory pressure, a thermal warning or swap
+ * activity during the check (HACK-3001).
+ */
+export const NATIVE_ADMISSION_REJECTED = "admission_rejected";
 export interface NativeFailure {
   readonly configurationRefusals?: readonly NativeConfigurationRefusal[];
   readonly code: string;
@@ -74,6 +97,8 @@ export interface NativeFailure {
   /** Services and closed fields a process wrapper refused; value-free. */
   readonly processRefusals?: readonly NativeProcessRefusal[];
   readonly planChange?: NativePlanChange;
+  /** Why a pool start was refused before boot (HACK-3001); closed kinds and numbers. */
+  readonly admission?: NativeAdmissionRefusal;
 }
 
 const NATIVE_LOG_PHASES = [
@@ -225,6 +250,10 @@ export function nativeIdlePoolNote(): string {
   return `The native VM pool may still be running. Run ${currentLauncherCommand(["doctor"])} for its state and the idle pool stop command.`;
 }
 
+/** The runtime's sentence for a pool that was created with no bridge sockets. */
+const NATIVE_POOL_WITHOUT_BRIDGES =
+  "The pool has no application bridge capacity.";
+
 /** The source check distinguishes occupied slots from a pool too small even when idle. */
 export function nativeBridgeCapacityGuidance(failure: {
   readonly code: string;
@@ -235,11 +264,17 @@ export function nativeBridgeCapacityGuidance(failure: {
   if (code === "bridge_capacity_exhausted") {
     return `Run ${currentLauncherCommand(["down"])} in a project using the bridge sockets, then retry this command. Its data is retained.`;
   }
+  // HACK-3012: a pool created with no bridge sockets at all refuses a route or
+  // a published port with its own code; the remedy is the same new home.
+  const none =
+    code === "bridge_unavailable" &&
+    failure.message?.startsWith(NATIVE_POOL_WITHOUT_BRIDGES) === true;
   if (
-    code === "bridge_conflict" &&
-    failure.message?.startsWith(
-      "Existing pool has insufficient bridge capacity."
-    )
+    none ||
+    (code === "bridge_conflict" &&
+      failure.message?.startsWith(
+        "Existing pool has insufficient bridge capacity."
+      ))
   ) {
     const current = currentCandidateLauncher();
     const launcher =
@@ -251,7 +286,10 @@ export function nativeBridgeCapacityGuidance(failure: {
       args: ["native", "setup"],
     });
     const up = homeRelativeLauncherCommand({ launcher, args: ["up", "-d"] });
-    return `Stopping a project cannot increase total capacity. To start with fresh volumes, open a new shell in this project and run export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")", then ${setup} and ${up}. Keep the original home for its data.`;
+    const why = none
+      ? "The native VM of this home was created without capacity for routes and published ports, and an existing VM is not given more."
+      : "Stopping a project cannot increase total capacity.";
+    return `${why} To start with fresh volumes, open a new shell in this project and run export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")", then ${setup} and ${up}. Keep the original home for its data.`;
   }
   return undefined;
 }
@@ -466,6 +504,26 @@ function routeProbeFailureMessage(
   return `Inferred route probe on port ${probe.port} is unhealthy.${observed} Check hack logs ${service} in the same project/branch, fix the route port, or declare healthcheck.x-hack-http with a longer start_period_ms and a readiness path, within the 300-second graph budget.`;
 }
 
+/** The closed admission refusal of an `admission_rejected` reply, or undefined. */
+function admissionRefusalOf(
+  value: Record<string, unknown>
+): NativeAdmissionRefusal | undefined {
+  return value.code === NATIVE_ADMISSION_REJECTED
+    ? readNativeAdmissionRefusal(value.admission)
+    : undefined;
+}
+
+/**
+ * Render the closed admission refusal (HACK-3001): one sentence per reason with
+ * its numbers, in place of the runtime's own sentences, which carry none.
+ */
+function admissionFailureMessage(
+  value: Record<string, unknown>
+): string | undefined {
+  const refusal = admissionRefusalOf(value);
+  return refusal ? nativeAdmissionRefusalText(refusal) : undefined;
+}
+
 /** Fixed/closed diagnostic text and the validated service a failure carries. */
 export function nativeFailureDetail(value: Record<string, unknown>): {
   message?: string;
@@ -482,6 +540,7 @@ export function nativeFailureDetail(value: Record<string, unknown>): {
     bridgeSocketsFailureMessage(value) ??
     execStageFailureMessage(value) ??
     routeProbeFailureMessage(value, service) ??
+    admissionFailureMessage(value) ??
     fixedNativeMessage(value);
   return {
     ...(message ? { message } : {}),
@@ -496,6 +555,8 @@ type SafeNativeFailure = Readonly<{
   service?: string;
   /** Set only by the frontend's effect-free static review, never runtime output. */
   startupPhase?: "static-preflight";
+  /** Why a pool start was refused before boot; see {@link NativeAdmissionRefusal}. */
+  admission?: NativeAdmissionRefusal;
 }>;
 /** Opaque association: never retain an error, its text, logs, causes or getters. */
 const retainedFailures = new WeakMap<object, SafeNativeFailure>();
@@ -553,6 +614,8 @@ export class NativeRuntimeRequestError extends ClosedCliError {
   readonly nativeConfigurationRefusals:
     | readonly NativeConfigurationRefusal[]
     | undefined;
+  /** Why a pool start was refused before boot (HACK-3001); nothing was started. */
+  readonly nativeAdmission: NativeAdmissionRefusal | undefined;
 
   constructor(opts: {
     readonly stopSignal?: "SIGINT" | "SIGTERM";
@@ -565,6 +628,8 @@ export class NativeRuntimeRequestError extends ClosedCliError {
     readonly nativeStopFailures?: readonly NativeStopFailure[];
     readonly nativeConfigurationRefusals?: readonly NativeConfigurationRefusal[];
     readonly nativeStartupPhase?: "static-preflight";
+    /** Only the validated diagnostic of an `admission_rejected` reply. */
+    readonly nativeAdmission?: NativeAdmissionRefusal;
   }) {
     super(opts.message);
     this.stopSignal = opts.stopSignal;
@@ -574,6 +639,10 @@ export class NativeRuntimeRequestError extends ClosedCliError {
     this.nativeService = opts.nativeService;
     this.nativeStopFailures = opts.nativeStopFailures;
     this.nativeConfigurationRefusals = opts.nativeConfigurationRefusals;
+    this.nativeAdmission =
+      opts.nativeCode === NATIVE_ADMISSION_REJECTED
+        ? opts.nativeAdmission
+        : undefined;
     if (opts.nativeCode && ERROR_CODE.test(opts.nativeCode)) {
       retainedFailures.set(
         this,
@@ -590,6 +659,7 @@ export class NativeRuntimeRequestError extends ClosedCliError {
             message_fixed: true,
             service: opts.nativeService,
           }),
+          ...(this.nativeAdmission ? { admission: this.nativeAdmission } : {}),
         })
       );
     }
@@ -900,13 +970,14 @@ export async function invokeNativeRuntime(opts: {
       message: REQUEST_BUDGET_REFUSAL,
     });
   }
-  const env: Record<string, string> = {};
+  const baseEnv: Record<string, string> = {};
   for (const key of SYSTEM_ENVIRONMENT) {
     const value = process.env[key];
     if (value !== undefined) {
-      env[key] = value;
+      baseEnv[key] = value;
     }
   }
+  const env: Record<string, string> = { ...baseEnv };
   // The two user settings a runtime request carries in its environment, both
   // for `runtime up` only; an invalid value throws here, before the
   // subprocess exists.
@@ -942,25 +1013,38 @@ export async function invokeNativeRuntime(opts: {
         hasRuntimeUpEnv,
       })
     : undefined;
-  let verifiedSocket = serviceRequest
-    ? resolveVerifiedServiceSocket(opts.runtime.home)
+  const expectedBuildId = serviceRequest
+    ? readSelectedBinaryBuildId(opts.runtime.binary)
     : undefined;
+  let verifiedSocket =
+    serviceRequest && expectedBuildId !== undefined
+      ? resolveVerifiedServiceSocket(opts.runtime.home)
+      : undefined;
   if (
     serviceRequest &&
+    expectedBuildId !== undefined &&
     !verifiedSocket &&
     canAutoStartNativeService(opts.runtime)
   ) {
     await ensureNativeServiceStarted({
       runtime: opts.runtime,
-      env,
+      env: baseEnv,
       timeoutMs,
       signal: opts.signal,
     });
+    if (opts.signal?.aborted) {
+      throw new NativeRuntimeRequestError({
+        message:
+          "Native runtime request was canceled before admission; no request was started.",
+      });
+    }
     verifiedSocket = resolveVerifiedServiceSocket(opts.runtime.home);
   }
-  if (serviceRequest && verifiedSocket) {
+  if (serviceRequest && expectedBuildId !== undefined && verifiedSocket) {
     const serviceResult = await tryInvokeNativeService({
       home: opts.runtime.home,
+      binary: opts.runtime.binary,
+      expectedBuildId,
       verified: verifiedSocket,
       request: serviceRequest,
       args: opts.args,
@@ -970,6 +1054,12 @@ export async function invokeNativeRuntime(opts: {
     if (serviceResult.handled) {
       return serviceResult.value;
     }
+  }
+  if (opts.signal?.aborted) {
+    throw new NativeRuntimeRequestError({
+      message:
+        "Native runtime request was canceled before admission; no request was started.",
+    });
   }
   const child = startupTimingSpawn(
     [
@@ -1304,6 +1394,12 @@ export function nativeFailureMessage(
   if (failure?.code === "graph_service_exec_environment_changed") {
     return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
   }
+  if (failure?.code === NATIVE_ADMISSION_REJECTED) {
+    // Nothing was started and nothing is retained: the reasons are the report.
+    return failure.admission
+      ? nativeAdmissionRefusalMessage(failure.admission)
+      : nativeAdmissionUnreadMessage(currentLauncherCommand(["doctor"]));
+  }
   const code = failure
     ? ` (${failure.code}${failure.causeCode ? `: ${failure.causeCode}` : ""})`
     : "";
@@ -1334,19 +1430,23 @@ function completionResponse(
   if (serviceExecResponse && !timedOut && !failure) {
     return parseExecCompletion(bytes, code);
   }
-  if (timedOut || code !== 0 || (serviceExecResponse && failure)) {
+  if (timedOut) {
     throw new NativeRuntimeRequestError({
-      message: timedOut
-        ? "Native runtime request timed out; inspect owned state before retrying."
-        : nativeFailureMessage(failure, args),
-      nativeCode: timedOut ? "native_request_timeout" : failure?.code,
-      nativeCauseCode: timedOut ? undefined : failure?.causeCode,
-      nativeMessage: timedOut ? undefined : failure?.message,
-      nativeService: timedOut ? undefined : failure?.service,
-      nativeStopFailures: timedOut ? undefined : failure?.stopFailures,
-      nativeConfigurationRefusals: timedOut
-        ? undefined
-        : failure?.configurationRefusals,
+      message:
+        "Native runtime request timed out; inspect owned state before retrying.",
+      nativeCode: "native_request_timeout",
+    });
+  }
+  if (code !== 0 || (serviceExecResponse && failure)) {
+    throw new NativeRuntimeRequestError({
+      message: nativeFailureMessage(failure, args),
+      nativeCode: failure?.code,
+      nativeCauseCode: failure?.causeCode,
+      nativeMessage: failure?.message,
+      nativeService: failure?.service,
+      nativeStopFailures: failure?.stopFailures,
+      nativeConfigurationRefusals: failure?.configurationRefusals,
+      nativeAdmission: failure?.admission,
     });
   }
   try {
@@ -1466,7 +1566,13 @@ function nativeFailureCause(input: {
         input.cause === "graph_authored_run_lease_busy" ||
         input.cause === "graph_authored_command_not_started" ||
         // HACK-2752: a one-off of a storage-backed or live-source service.
-        input.cause === "graph_authored_run_mounts_unsupported"))
+        input.cause === "graph_authored_run_mounts_unsupported" ||
+        // HACK-2944: an exec whose service's env values could not be passed.
+        input.cause === "graph_authored_exec_environment_unsupported" ||
+        input.cause === "graph_service_exec_environment_changed" ||
+        input.cause === "graph_service_exec_launcher" ||
+        // HACK-2949: a one-off whose service's env values could not be passed.
+        input.cause === "graph_authored_run_environment_unsupported"))
     ? input.cause
     : undefined;
 }
@@ -1490,6 +1596,7 @@ function nativeFailureFromReply(
     cause: value.cause_code,
   });
   const planChange = readNativePlanChange(value.plan_change);
+  const admission = admissionRefusalOf(value);
   const logPhase = nativeLogPhase(value.log_phase);
   return {
     code: value.code,
@@ -1500,6 +1607,7 @@ function nativeFailureFromReply(
       value.configuration_refusals
     ),
     ...(planChange ? { planChange } : {}),
+    ...(admission ? { admission } : {}),
     ...(["engine_protocol", "engine_rejected", "engine_not_found"].includes(
       value.code === "graph_owner_recovery" &&
         typeof value.cause_code === "string"
@@ -1752,15 +1860,39 @@ export function rethrowNativeInputFailure(
   }
 }
 
+/**
+ * The authored exec's or one-off's optional fresh-value flags after any workdir
+ * (HACK-2944, HACK-2948): the exact review its private stdin is bound to, then
+ * `--environment-stdin`.
+ * Returns the index of `--json` and whether the flags are present, or
+ * undefined for a malformed pair.
+ */
+function authoredExecValueFlags(
+  args: readonly string[],
+  at: number
+): { readonly json: number; readonly fresh: boolean } | undefined {
+  if (args[at] !== "--expect-review") {
+    return { json: at, fresh: false };
+  }
+  return NATIVE_REVIEW.test(args[at + 1] ?? "") &&
+    args[at + 2] === "--environment-stdin"
+    ? { json: at + 3, fresh: true }
+    : undefined;
+}
+
 function validNativeAuthoredExecDrainSelection(
   args: readonly string[],
   privateInput: boolean,
   action: "exec" | "one-off"
 ): boolean {
   const workdir = args[7] === "--workdir" ? args[8] : undefined;
-  const json = workdir === undefined ? 7 : 9;
+  const flags = authoredExecValueFlags(args, workdir === undefined ? 7 : 9);
+  // Private input is exactly the fresh values of an exec or a one-off run.
+  if (!flags || flags.fresh !== privateInput) {
+    return false;
+  }
+  const json = flags.json;
   return (
-    !privateInput &&
     args[0] === "graph" &&
     args[1] === "native" &&
     args[2] === action &&
@@ -1821,6 +1953,8 @@ interface VerifiedServiceSocket {
 
 interface PooledServiceSession {
   readonly home: string;
+  readonly binary: string;
+  readonly buildId: string;
   readonly socketPath: string;
   readonly dev: number | bigint;
   readonly ino: number | bigint;
@@ -1832,9 +1966,185 @@ interface PooledServiceSession {
   closed: boolean;
 }
 
+const NATIVE_BUILD_ID_MARKER_PREFIX = Buffer.from("HACK_RUNTIME_BUILD_ID_V1=");
+const NATIVE_BUILD_ID_MARKER_LENGTH =
+  NATIVE_BUILD_ID_MARKER_PREFIX.byteLength + 64 + 1;
+const NATIVE_BUILD_ID_SCAN_CHUNK_BYTES = 4 * 1024 * 1024;
+const NATIVE_BUILD_ID_MAX_BINARY_BYTES = 256n * 1024n * 1024n;
+const NATIVE_BUILD_ID_CACHE_CAPACITY = 32;
+const NATIVE_BUILD_ID_CACHE_QUIESCENCE_NS = 2_000_000_000n;
+
+interface CachedBinaryBuildId {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly buildId: string | undefined;
+}
+
+const binaryBuildIdCache = new Map<string, CachedBinaryBuildId>();
 const idleServicePool = new Map<string, PooledServiceSession>();
 const startingServices = new Map<string, Promise<void>>();
 const autoStartBackoffUntil = new Map<string, number>();
+
+function isLowerHexByte(byte: number): boolean {
+  return (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66);
+}
+
+function scanChunkForBuildId(
+  buffer: Buffer,
+  length: number,
+  current: string | undefined
+): { readonly ok: boolean; readonly buildId: string | undefined } {
+  let found = current;
+  let offset = 0;
+  const limit = length - NATIVE_BUILD_ID_MARKER_LENGTH;
+  while (offset <= limit) {
+    const match = buffer.indexOf(NATIVE_BUILD_ID_MARKER_PREFIX, offset);
+    if (match < 0 || match > limit) {
+      break;
+    }
+    const hexStart = match + NATIVE_BUILD_ID_MARKER_PREFIX.byteLength;
+    const hexEnd = hexStart + 64;
+    if (buffer[hexEnd] === 0x0a) {
+      let valid = true;
+      for (let i = hexStart; i < hexEnd; i += 1) {
+        if (!isLowerHexByte(buffer[i] ?? 0)) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) {
+        const candidate = buffer.subarray(hexStart, hexEnd).toString("ascii");
+        if (found !== undefined && found !== candidate) {
+          return { ok: false, buildId: undefined };
+        }
+        found = candidate;
+      }
+    }
+    offset = match + 1;
+  }
+  return { ok: true, buildId: found };
+}
+
+/**
+ * Extract the compile-time `HACK_RUNTIME_BUILD_ID` marker embedded in the selected
+ * runtime executable (`RuntimeService.tla` `SameBuild`). Returns `undefined` if the
+ * file is unreadable, modified during read, lacks a unique valid marker, or exceeds
+ * bounds, causing the caller to fall back cleanly to the selected one-shot binary.
+ */
+function readSelectedBinaryBuildId(binaryPath: string): string | undefined {
+  if (!isAbsolute(binaryPath)) {
+    return undefined;
+  }
+  let resolvedPath: string;
+  try {
+    resolvedPath = realpathSync(binaryPath);
+  } catch {
+    return undefined;
+  }
+  let fd: number | undefined;
+  try {
+    const startedNs = BigInt(Date.now()) * 1_000_000n;
+    fd = openSync(
+      resolvedPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    );
+    const before = fstatSync(fd, { bigint: true });
+    if (
+      !before.isFile() ||
+      (Number(before.mode) & 0o111) === 0 ||
+      before.size <= 0n ||
+      before.size > NATIVE_BUILD_ID_MAX_BINARY_BYTES
+    ) {
+      return undefined;
+    }
+    const cached = binaryBuildIdCache.get(resolvedPath);
+    if (
+      cached &&
+      cached.dev === before.dev &&
+      cached.ino === before.ino &&
+      cached.size === before.size &&
+      cached.mtimeNs === before.mtimeNs &&
+      cached.ctimeNs === before.ctimeNs
+    ) {
+      return cached.buildId;
+    }
+    const overlap = NATIVE_BUILD_ID_MARKER_LENGTH - 1;
+    const buffer = Buffer.allocUnsafe(
+      overlap + NATIVE_BUILD_ID_SCAN_CHUNK_BYTES
+    );
+    let carry = 0;
+    let found: string | undefined;
+    let totalRead = 0n;
+    while (true) {
+      const n = readSync(
+        fd,
+        buffer,
+        carry,
+        NATIVE_BUILD_ID_SCAN_CHUNK_BYTES,
+        null
+      );
+      if (n <= 0) {
+        break;
+      }
+      totalRead += BigInt(n);
+      if (totalRead > NATIVE_BUILD_ID_MAX_BINARY_BYTES) {
+        return undefined;
+      }
+      const total = carry + n;
+      const scanned = scanChunkForBuildId(buffer, total, found);
+      if (!scanned.ok) {
+        return undefined;
+      }
+      found = scanned.buildId;
+      if (total >= overlap) {
+        buffer.copy(buffer, 0, total - overlap, total);
+        carry = overlap;
+      } else {
+        carry = total;
+      }
+    }
+    const after = fstatSync(fd, { bigint: true });
+    if (
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.size !== before.size ||
+      after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs
+    ) {
+      return undefined;
+    }
+    if (before.ctimeNs < startedNs - NATIVE_BUILD_ID_CACHE_QUIESCENCE_NS) {
+      if (binaryBuildIdCache.size >= NATIVE_BUILD_ID_CACHE_CAPACITY) {
+        const oldestKey = binaryBuildIdCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          binaryBuildIdCache.delete(oldestKey);
+        }
+      }
+      binaryBuildIdCache.set(resolvedPath, {
+        dev: before.dev,
+        ino: before.ino,
+        size: before.size,
+        mtimeNs: before.mtimeNs,
+        ctimeNs: before.ctimeNs,
+        buildId: found,
+      });
+    }
+    return found;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error on read-only descriptor.
+      }
+    }
+  }
+}
 
 /** Close and release idle pooled native runtime service sockets (all or one home). */
 export function closeNativeServicePool(home?: string): void {
@@ -1852,6 +2162,7 @@ export function closeNativeServicePool(home?: string): void {
   }
   idleServicePool.clear();
   autoStartBackoffUntil.clear();
+  binaryBuildIdCache.clear();
 }
 
 function destroyPooledSession(session: PooledServiceSession): void {
@@ -3124,14 +3435,27 @@ function encodeServiceFrame(
   return frame;
 }
 
-function parseServiceHelloOps(reply: unknown): ReadonlySet<string> | undefined {
+interface ParsedServiceHello {
+  readonly supportedOps: ReadonlySet<string>;
+  readonly buildId: string;
+}
+
+function parseServiceHello(reply: unknown): ParsedServiceHello | undefined {
   if (!isRecord(reply) || reply.ok !== true || reply.id !== "1") {
     return undefined;
   }
-  if (!(isRecord(reply.result) && Array.isArray(reply.result.ops))) {
+  if (
+    !(
+      isRecord(reply.result) &&
+      Array.isArray(reply.result.ops) &&
+      isRecord(reply.result.service) &&
+      typeof reply.result.service.build_id === "string" &&
+      NATIVE_HASH.test(reply.result.service.build_id)
+    )
+  ) {
     return undefined;
   }
-  const supported = new Set<string>();
+  const supportedOps = new Set<string>();
   for (const entry of reply.result.ops) {
     if (
       isRecord(entry) &&
@@ -3139,10 +3463,25 @@ function parseServiceHelloOps(reply: unknown): ReadonlySet<string> | undefined {
       Array.isArray(entry.versions) &&
       entry.versions.includes(1)
     ) {
-      supported.add(entry.name);
+      supportedOps.add(entry.name);
     }
   }
-  return supported;
+  return {
+    supportedOps,
+    buildId: reply.result.service.build_id,
+  };
+}
+
+function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
+  return op === "runtime.up_warm" || op === "image.ensure_warm";
+}
+
+function serviceReplyUncertainError(): NativeRuntimeRequestError {
+  return new NativeRuntimeRequestError({
+    message:
+      "Native runtime service connection closed before a reply was confirmed; its outcome may be uncertain. No request was replayed.",
+    nativeCode: "service_reply_uncertain",
+  });
 }
 
 type FrameReadOutcome =
@@ -3337,7 +3676,9 @@ function connectServiceSocket(opts: {
 
 function checkoutPooledSession(
   home: string,
-  verified: VerifiedServiceSocket
+  verified: VerifiedServiceSocket,
+  binary: string,
+  expectedBuildId: string
 ): PooledServiceSession | undefined {
   const session = idleServicePool.get(home);
   if (!session) {
@@ -3352,6 +3693,8 @@ function checkoutPooledSession(
     session.closed ||
     session.socket.destroyed ||
     session.reader.isDead() ||
+    session.binary !== binary ||
+    session.buildId !== expectedBuildId ||
     session.socketPath !== verified.socketPath ||
     session.dev !== verified.dev ||
     session.ino !== verified.ino
@@ -3389,6 +3732,8 @@ function checkinPooledSession(session: PooledServiceSession): void {
 
 async function openServiceSession(opts: {
   readonly home: string;
+  readonly binary: string;
+  readonly expectedBuildId: string;
   readonly verified: VerifiedServiceSocket;
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
@@ -3439,19 +3784,21 @@ async function openServiceSession(opts: {
     socket.destroy();
     return { kind: "fallback" };
   }
-  const supportedOps = parseServiceHelloOps(greeting.value);
-  if (!supportedOps) {
+  const hello = parseServiceHello(greeting.value);
+  if (!hello || hello.buildId !== opts.expectedBuildId) {
     socket.destroy();
     return { kind: "fallback" };
   }
   const session: PooledServiceSession = {
     home: opts.home,
+    binary: opts.binary,
+    buildId: hello.buildId,
     socketPath: opts.verified.socketPath,
     dev: opts.verified.dev,
     ino: opts.verified.ino,
     socket,
     reader,
-    supportedOps,
+    supportedOps: hello.supportedOps,
     nextId: 2,
     idleTimer: undefined,
     closed: false,
@@ -3479,7 +3826,8 @@ type SessionCallResult =
       readonly keepSession: true;
     }
   | { readonly kind: "transport_fallback"; readonly keepSession: false }
-  | { readonly kind: "protocol_fallback"; readonly keepSession: boolean };
+  | { readonly kind: "protocol_fallback"; readonly keepSession: boolean }
+  | { readonly kind: "uncertain_disconnect"; readonly keepSession: false };
 
 async function sendSessionRequest(opts: {
   readonly session: PooledServiceSession;
@@ -3500,10 +3848,13 @@ async function sendSessionRequest(opts: {
   if (!requestFrame) {
     return { kind: "protocol_fallback", keepSession: false };
   }
+  const uncertainOnDisconnect = isUncertainOnPostWriteDisconnect(request.op);
   try {
     session.socket.write(requestFrame);
   } catch {
-    return { kind: "transport_fallback", keepSession: false };
+    return uncertainOnDisconnect
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "transport_fallback", keepSession: false };
   }
   const reply = await session.reader.readFrame({
     timeoutMs: opts.timeoutMs,
@@ -3524,7 +3875,9 @@ async function sendSessionRequest(opts: {
     });
   }
   if (reply.kind !== "frame") {
-    return { kind: "transport_fallback", keepSession: false };
+    return uncertainOnDisconnect
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "transport_fallback", keepSession: false };
   }
   return interpretServiceReply(reply.value, requestId, request, opts.args);
 }
@@ -3553,6 +3906,8 @@ async function runOnSession(opts: {
 
 async function tryInvokeNativeService(opts: {
   readonly home: string;
+  readonly binary: string;
+  readonly expectedBuildId: string;
   readonly verified: VerifiedServiceSocket;
   readonly request: NativeServiceRpcRequest;
   readonly args: readonly string[];
@@ -3560,7 +3915,12 @@ async function tryInvokeNativeService(opts: {
   readonly signal?: AbortSignal;
 }): Promise<NativeServiceAttempt> {
   let verified: VerifiedServiceSocket | undefined = opts.verified;
-  const pooled = checkoutPooledSession(opts.home, verified);
+  const pooled = checkoutPooledSession(
+    opts.home,
+    verified,
+    opts.binary,
+    opts.expectedBuildId
+  );
   if (pooled) {
     if (!pooled.supportedOps.has(opts.request.op)) {
       checkinPooledSession(pooled);
@@ -3579,6 +3939,9 @@ async function tryInvokeNativeService(opts: {
     if (result.kind === "native_error") {
       throw result.error;
     }
+    if (result.kind === "uncertain_disconnect") {
+      throw serviceReplyUncertainError();
+    }
     if (result.kind === "protocol_fallback") {
       return { handled: false };
     }
@@ -3592,6 +3955,8 @@ async function tryInvokeNativeService(opts: {
 
   const opened = await openServiceSession({
     home: opts.home,
+    binary: opts.binary,
+    expectedBuildId: opts.expectedBuildId,
     verified,
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
@@ -3622,6 +3987,9 @@ async function tryInvokeNativeService(opts: {
   if (result.kind === "native_error") {
     throw result.error;
   }
+  if (result.kind === "uncertain_disconnect") {
+    throw serviceReplyUncertainError();
+  }
   return { handled: false };
 }
 
@@ -3631,20 +3999,32 @@ function interpretServiceReply(
   request: NativeServiceRpcRequest,
   args: readonly string[]
 ): SessionCallResult {
+  const uncertainOnInvalid = isUncertainOnPostWriteDisconnect(request.op);
   if (!isRecord(reply) || reply.id !== expectedId || reply.ok !== true) {
-    const keepSession =
+    const replyError =
       isRecord(reply) &&
       reply.id === expectedId &&
       reply.ok === false &&
       isRecord(reply.error) &&
-      (reply.error.code === "E_LEASE_WAIT_FALLBACK" ||
-        reply.error.code === "E_NEEDS_FULL_UP" ||
-        reply.error.code === "E_NEEDS_FULL_IMAGE_ENSURE");
-    // Protocol refusal (draining, session limit, unknown op, warm fallback, etc.) falls back to CLI.
+      reply.error.admitted === false
+        ? reply.error
+        : null;
+    if (!replyError) {
+      return uncertainOnInvalid
+        ? { kind: "uncertain_disconnect", keepSession: false }
+        : { kind: "protocol_fallback", keepSession: false };
+    }
+    const keepSession =
+      replyError.code === "E_LEASE_WAIT_FALLBACK" ||
+      replyError.code === "E_NEEDS_FULL_UP" ||
+      replyError.code === "E_NEEDS_FULL_IMAGE_ENSURE";
+    // Proven pre-effect refusal (admitted: false) may safely fall back to CLI.
     return { kind: "protocol_fallback", keepSession };
   }
   if (!isRecord(reply.result) || typeof reply.result.ok !== "boolean") {
-    return { kind: "protocol_fallback", keepSession: false };
+    return uncertainOnInvalid
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "protocol_fallback", keepSession: false };
   }
   if (reply.result.ok) {
     if (request.unwrapSingle) {
@@ -3652,7 +4032,9 @@ function interpretServiceReply(
         !Array.isArray(reply.result.value) ||
         reply.result.value.length !== 1
       ) {
-        return { kind: "protocol_fallback", keepSession: false };
+        return uncertainOnInvalid
+          ? { kind: "uncertain_disconnect", keepSession: false }
+          : { kind: "protocol_fallback", keepSession: false };
       }
       return { kind: "ok", value: reply.result.value[0], keepSession: true };
     }
@@ -3660,7 +4042,9 @@ function interpretServiceReply(
   }
   const failure = nativeFailureFromReply(reply.result.error, false);
   if (!failure) {
-    return { kind: "protocol_fallback", keepSession: false };
+    return uncertainOnInvalid
+      ? { kind: "uncertain_disconnect", keepSession: false }
+      : { kind: "protocol_fallback", keepSession: false };
   }
   return {
     kind: "native_error",

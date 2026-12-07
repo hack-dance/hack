@@ -136,6 +136,12 @@ if [ -f '${stub}/'"$3-$4"'.hold' ]; then
   printf '%s' ready > './interrupt-ready'
   exec sleep 20
 fi
+if [ -f '${stub}/'"$3-$4"'.signal' ]; then
+  # Ends by a signal that the command itself never receives (HACK-3042).
+  kill -s "$(cat '${stub}/'"$3-$4"'.signal')" "$$"
+  sleep 5
+  exit 99
+fi
 printf '%s\\n' "$*" >> '${stub}/calls'
 if [ "$3-$4" = graph-extend ]; then
   previous=
@@ -202,10 +208,17 @@ exit 1
     );
   const hold = async (request: string) =>
     await writeFile(join(stub, `${request.replace(" ", "-")}.hold`), "");
+  /**
+   * Make `request` end by `signal`, sent to that request alone: the command
+   * learns of the stop only from its request child.
+   */
+  const endBySignal = async (request: string, signal: "INT" | "TERM") =>
+    await writeFile(join(stub, `${request.replace(" ", "-")}.signal`), signal);
   return {
     root,
     project,
     hold,
+    endBySignal,
     projectDir,
     scope,
     binary,
@@ -1708,6 +1721,41 @@ test.each(["fetch", "graph", "hook", "build"] as const)(
   SPAWN_TIMEOUT_MS
 );
 
+// HACK-3042. Ctrl-C reaches the command and its runtime request child at the
+// same time, and the child's end can be handled first: the request then fails
+// with its stop signal while the command has recorded no stop request. Here
+// only the request child gets the signal, so that order is the only one
+// possible. The command used to exit 1 with the request's own error.
+test.each([
+  ["INT", 130, ["Native project startup interrupted."]],
+  ["TERM", 143, []],
+] as const)(
+  "a startup fetch ended by SIG%s before the command saw the signal is the same interruption (exit %i)",
+  async (signal, exit, interruptions) => {
+    const f = await fixture(REGISTRY_COMPOSE);
+    await scriptUpThroughReview(f);
+    await f.reply("runtime admit-image", {
+      reference: "localhost:5000/example/app:1",
+      kind: "registry",
+    });
+    await f.endBySignal("runtime ensure-image", signal);
+    const result = await cli({ fixture: f, args: ["up"], env: SHARED });
+    expect(result.code, result.stderr).toBe(exit);
+    expect(
+      result.output.split("\n").filter((line) => /interrupted/i.test(line))
+    ).toEqual([...interruptions]);
+    expect(result.output).not.toMatch(/failed/i);
+    expect(result.output).not.toContain("ERROR:");
+    expect(result.output).not.toMatch(STACK_FRAME);
+    const calls = await f.calls();
+    expect(calls).toContain("runtime up");
+    expect(calls).not.toContain("graph inspect");
+    expect(calls).not.toContain("graph serve");
+    expect(await loadNativeProjectRun(f.scope)).toBeNull();
+  },
+  SPAWN_TIMEOUT_MS
+);
+
 const IMAGE_REFUSAL =
   "Native project image reference refused before runtime startup: use a Docker Hub or OCI registry reference (shorthand such as alpine:3.21 is accepted; local registries need HACK_NATIVE_LOCAL_REGISTRIES) or a sha256 image ID; no VM, provider or image acquisition was started.";
 
@@ -2535,3 +2583,246 @@ test("native prepare-share refuses an active peer and a changed directory after 
     "runtime check-project-share",
   ]);
 });
+
+/**
+ * HACK-3001: a start the runtime refuses before booting its VM (too little
+ * free disk or memory, memory pressure, a thermal warning) says why, with the
+ * numbers it was judged on. The runtime sends closed kinds and byte counts; its
+ * own sentence is never printed. Nothing was started, so the report names no
+ * `hack ps`, no retained state and no pool that may still be running.
+ */
+const GIB = 1024 ** 3;
+const DISK_REFUSAL = {
+  kind: "disk",
+  free_bytes: 55.5 * GIB,
+  required_bytes: 58 * GIB,
+  basis: "new-pool-storage-overlay-host-reserve",
+  existing_pool_required_bytes: 16 * GIB,
+};
+const DISK_SENTENCE =
+  "Free disk is 55.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.";
+/** Each reason the runtime can send, its sentence and its next step. */
+const ADMISSION_REFUSALS: readonly (readonly [
+  Record<string, unknown>,
+  string,
+  string,
+])[] = [
+  [
+    { kind: "host" },
+    "The native engine needs an Apple Silicon Mac.",
+    "Switch this project to the Compose engine",
+  ],
+  [
+    {
+      kind: "memory",
+      available_bytes: 6.25 * GIB,
+      required_bytes: 10 * GIB,
+      basis: "free-plus-file-cache-estimate",
+    },
+    "Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB.",
+    "Close applications to free memory",
+  ],
+  [
+    { kind: "memory_pressure", state: "critical" },
+    "macOS reports critical memory pressure; a native start needs it to ease first.",
+    "Close applications to free memory",
+  ],
+  [
+    { kind: "load" },
+    "The one-minute load is at or above this profile's ceiling.",
+    "Let the machine settle",
+  ],
+  [DISK_REFUSAL, DISK_SENTENCE, "Free disk space"],
+  [
+    { kind: "thermal" },
+    "macOS reports a thermal or performance warning; a native start needs none.",
+    "Let the machine settle",
+  ],
+  [
+    { kind: "swap" },
+    "macOS swapped memory out while the start was being checked; a native start needs a host that is not swapping.",
+    "Close applications to free memory",
+  ],
+];
+/** Text that belongs to a start that left something behind, never to this one. */
+const NOTHING_STARTED_EXCLUDES = [
+  "hack ps",
+  "retained",
+  "recovery evidence",
+  "may still be running",
+  "inspect owned state",
+  "Native detached startup failed",
+  "synthetic-secret-diagnostic",
+];
+
+async function refuseAdmission(
+  f: Fixture,
+  reasons: readonly Record<string, unknown>[]
+) {
+  await scriptUpThroughReview(f);
+  await unlink(join(f.root, "stub/runtime-up.out"));
+  await f.fail("runtime up", {
+    code: "admission_rejected",
+    message: "synthetic-secret-diagnostic",
+    admission: { version: 1, reasons },
+  });
+}
+
+function refusedMessage(sentences: string, remedy: string): string {
+  return `Native start refused (admission_rejected): the native VM was not started. ${sentences} ${remedy}, then run the command again.`;
+}
+
+async function expectRefusedEnvelope(opts: {
+  readonly f: Fixture;
+  readonly result: Awaited<ReturnType<typeof cli>>;
+  readonly message: string;
+  readonly reasons: readonly Record<string, unknown>[];
+}) {
+  expect(opts.result.code).toBe(1);
+  // stdout is exactly the envelope.
+  const envelope = JSON.parse(opts.result.stdout);
+  const diagnostic = await ownerDiagnostic(envelope.error.message, opts.f);
+  expect(envelope).toMatchObject({
+    ok: false,
+    error: {
+      code: "E_STARTUP_INCOMPLETE",
+      message: `${opts.message}\nOwner stderr: ${diagnostic}`,
+      detail: {
+        nativeCode: "admission_rejected",
+        admission: { reasons: opts.reasons },
+      },
+    },
+  });
+  for (const text of NOTHING_STARTED_EXCLUDES) {
+    expect(opts.result.output).not.toContain(text);
+  }
+}
+
+test(
+  "HACK-3001: up, up -d and up --json say the free disk and what a first start needs",
+  async () => {
+    const f = await fixture();
+    await refuseAdmission(f, [DISK_REFUSAL]);
+    const message = refusedMessage(DISK_SENTENCE, "Free disk space");
+
+    const foreground = await cli({ fixture: f, args: ["up"], env: SHARED });
+    expectOneClosedLine(foreground, message);
+
+    const detached = await cli({ fixture: f, args: ["up", "-d"], env: SHARED });
+    expectOneClosedLine(detached, `E_STARTUP_INCOMPLETE: ${message}`);
+
+    for (const result of [foreground, detached]) {
+      expect(result.output).toContain("55.5 GiB");
+      expect(result.output).toContain("58 GiB");
+      for (const text of NOTHING_STARTED_EXCLUDES) {
+        expect(result.output).not.toContain(text);
+      }
+    }
+
+    for (const args of [
+      ["up", "--json"],
+      ["up", "-d", "--json"],
+    ]) {
+      await expectRefusedEnvelope({
+        f,
+        result: await cli({ fixture: f, args, env: SHARED }),
+        message,
+        // Both numbers are fields, in bytes, with the later requirement.
+        reasons: [
+          {
+            kind: "disk",
+            freeBytes: 55.5 * GIB,
+            requiredBytes: 58 * GIB,
+            basis: "new-pool-storage-overlay-host-reserve",
+            existingPoolRequiredBytes: 16 * GIB,
+          },
+        ],
+      });
+    }
+    // The refusal came from the pool start; no graph request followed it.
+    const calls = await f.calls();
+    expect(calls).toContain("runtime up");
+    expect(calls.filter((call) => call.startsWith("graph "))).toEqual([]);
+  },
+  SPAWN_TIMEOUT_MS * 2
+);
+
+test(
+  "HACK-3001: every admission reason reaches the foreground line and the JSON envelope",
+  async () => {
+    for (const [reason, sentence, remedy] of ADMISSION_REFUSALS) {
+      const f = await fixture();
+      await refuseAdmission(f, [reason]);
+      const message = refusedMessage(sentence, remedy);
+      const foreground = await cli({ fixture: f, args: ["up"], env: SHARED });
+      expectOneClosedLine(foreground, message);
+      for (const text of NOTHING_STARTED_EXCLUDES) {
+        expect(foreground.output).not.toContain(text);
+      }
+      await expectRefusedEnvelope({
+        f,
+        result: await cli({
+          fixture: f,
+          args: ["up", "-d", "--json"],
+          env: SHARED,
+        }),
+        message,
+        reasons: [{ kind: reason.kind }],
+      });
+    }
+  },
+  SPAWN_TIMEOUT_MS * 4
+);
+
+test(
+  "HACK-3001: several reasons are all said, and unreadable reasons still report a refused start",
+  async () => {
+    const f = await fixture();
+    const memory = ADMISSION_REFUSALS[1];
+    if (!memory) {
+      throw new Error("the memory refusal fixture is missing");
+    }
+    await refuseAdmission(f, [memory[0], DISK_REFUSAL]);
+    expectOneClosedLine(
+      await cli({ fixture: f, args: ["up"], env: SHARED }),
+      refusedMessage(
+        `${memory[1]} ${DISK_SENTENCE}`,
+        "Free disk space and close applications to free memory"
+      )
+    );
+
+    // A runtime that names no reasons this version can read: refused all the
+    // same, with none of the runtime's own text and nothing to inspect.
+    const unread =
+      "Native start refused (admission_rejected): the native VM was not started. The runtime did not name its reasons in a form this version reads. Run ";
+    const old = await fixture();
+    await scriptUpThroughReview(old);
+    await unlink(join(old.root, "stub/runtime-up.out"));
+    await old.fail("runtime up", {
+      code: "admission_rejected",
+      message: "synthetic-secret-diagnostic",
+      admission: { version: 2, reasons: [{ kind: "disk" }] },
+    });
+    const foreground = await cli({ fixture: old, args: ["up"], env: SHARED });
+    expect(foreground.code).toBe(1);
+    expect(foreground.output).toContain(`ERROR: ${unread}`);
+    expect(foreground.output).toContain(
+      " doctor for the native start capacity check."
+    );
+    const json = await cli({
+      fixture: old,
+      args: ["up", "--json"],
+      env: SHARED,
+    });
+    const envelope = JSON.parse(json.stdout);
+    expect(envelope.error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(envelope.error.message).toStartWith(unread);
+    expect(envelope.error.detail).toEqual({ nativeCode: "admission_rejected" });
+    for (const result of [foreground, json]) {
+      for (const text of NOTHING_STARTED_EXCLUDES) {
+        expect(result.output).not.toContain(text);
+      }
+    }
+  },
+  SPAWN_TIMEOUT_MS * 2
+);

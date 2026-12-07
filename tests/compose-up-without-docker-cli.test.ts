@@ -81,7 +81,49 @@ test("up --json without docker names the missing engine even with global proxy f
   expect(envelope.ok).toBe(false);
   expect(envelope.error.code).toBe("E_DOCKER_UNAVAILABLE");
   expect(envelope.error.message).toContain("no `docker` command");
+  // Without an engine, say what still works here and where to read more.
+  expect(envelope.error.message).toContain(
+    "`hack env exec --service <service> -- <command>`"
+  );
+  expect(envelope.error.message).toContain(
+    "https://hack.foo/docs/v5/guides/cloud-environments"
+  );
   expect(result.all).not.toContain("Executable not found");
+}, 60_000);
+
+test("slim-mode global install names what to run instead, not a repository script", async () => {
+  const child = Bun.spawn(
+    [process.execPath, join(repoRoot, "index.ts"), "global", "install"],
+    {
+      cwd: project,
+      env: privateCliEnv({
+        root,
+        env: {
+          PATH: emptyBin,
+          HACK_LOGGER: "console",
+          NO_COLOR: "1",
+          HACK_NO_INTERACTIVE: "1",
+          HACK_EXECUTION_MODE: "codex",
+        },
+      }),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  const all = stdout + stderr;
+  expect(code).toBe(1);
+  expect(all).toContain(
+    "hack global install is unavailable in slim execution mode."
+  );
+  expect(all).toContain("`hack env exec --service <service> -- <command>`");
+  expect(all).toContain("https://hack.foo/docs/v5/guides/cloud-codex");
+  expect(all).not.toContain("scripts/install-codex-slim.sh");
 }, 60_000);
 
 test("text-mode up without docker prints the engine blocker", async () => {

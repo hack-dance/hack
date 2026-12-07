@@ -27,6 +27,7 @@ import { parseNativeAuthoredReceipt } from "../src/backends/native-authored-grap
 import {
   withNativeAuthoredProjectAdmission as admit,
   loadNativeAuthoredProjectRun as load,
+  nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover as nothingToRecover,
   prepareNativeAuthoredProjectRunStorage as prepare,
   removeNativeAuthoredProjectRun as remove,
@@ -167,6 +168,58 @@ test("missing Ready reaches the stop caller as an unavailable owner through real
     timeoutMs: 5000,
   }).catch((error: unknown) => error);
   expect(failure).toBeInstanceOf(NativeAuthoredStopUnavailableError);
+});
+
+// HACK-2997: a project that was never started has no run folder. Its stop
+// raises the same hint as a folder with no Ready file, so `hack down` answers
+// from its own check of what is retained instead of the catch-all refusal.
+test.each([
+  { name: "no .internal folder", internal: false },
+  { name: "an .internal folder without the run folder", internal: true },
+])("a stop with $name reaches the caller as an unavailable owner and creates nothing", async ({
+  internal,
+}) => {
+  const scope = await fixture();
+  if (internal) {
+    await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  }
+  const failure = await stopNativeAuthoredProject({
+    scope,
+    timeoutMs: 5000,
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(NativeAuthoredStopUnavailableError);
+  expect(await nothingToRecover(scope)).toBe(true);
+  expect(await readdir(scope.projectDir)).toEqual(
+    internal ? [".internal"] : []
+  );
+});
+
+// HACK-2997: only an absent folder is "never started". One that exists but
+// cannot be held as the private store keeps the stop's refusal.
+test.each([
+  {
+    name: "a file",
+    make: (path: string) => writeFile(path, "", { mode: 0o600 }),
+  },
+  {
+    name: "a link to a folder",
+    make: async (path: string) => {
+      await mkdir(`${path}-target`, { mode: 0o700 });
+      await symlink(`${path}-target`, path);
+    },
+  },
+])("a stop whose run folder is $name still refuses as an unsafe artifact", async ({
+  make,
+}) => {
+  const scope = await fixture();
+  await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  await make(join(scope.projectDir, ".internal", "native-authored-runs"));
+  const failure = await stopNativeAuthoredProject({
+    scope,
+    timeoutMs: 5000,
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(NativeAuthoredArtifactError);
+  expect(failure).not.toBeInstanceOf(NativeAuthoredStopUnavailableError);
 });
 
 // HACK-2715 (Codex P2): the live stop raises the owner-exited hint inside the
@@ -1069,6 +1122,61 @@ test("source remains with retained startup or ready evidence and retires after e
   });
 });
 
+test("HACK-3008: a source carries the image pins it is given, and only well-formed ones", async () => {
+  const pins = {
+    "busybox:1.37.0": `sha256:${"1".repeat(64)}`,
+    [`ghcr.io/example/app@sha256:${"e".repeat(64)}`]: `sha256:${"2".repeat(64)}`,
+  };
+  const pinned = await fixture();
+  await admit(pinned, async (admission) => {
+    const source = await admission.prepareSource({
+      run: "a".repeat(32),
+      metadata: metadata(),
+      imagePins: pins,
+    });
+    expect(JSON.parse(await Bun.file(source.path).text()).image_pins).toEqual(
+      pins
+    );
+    await source.assertFresh();
+  });
+  const plain = await fixture();
+  await admit(plain, async (admission) => {
+    const source = await admission.prepareSource({
+      run: "a".repeat(32),
+      metadata: metadata(),
+    });
+    // Without pins the envelope is what it was: the runtime sees no member.
+    expect(
+      Object.hasOwn(
+        JSON.parse(await Bun.file(source.path).text()),
+        "image_pins"
+      )
+    ).toBe(false);
+  });
+  for (const malformed of [
+    {},
+    { "busybox:1.37.0": "busybox:1.36" },
+    { [`sha256:${"d".repeat(64)}`]: `sha256:${"1".repeat(64)}` },
+    { "bus box": `sha256:${"1".repeat(64)}` },
+    { "busybox:1.37.0": `sha256:${"D".repeat(64)}` },
+  ]) {
+    const opts = await fixture();
+    await admit(opts, async (admission) => {
+      await expect(
+        admission.prepareSource({
+          run: "a".repeat(32),
+          metadata: metadata(),
+          imagePins: malformed as Record<string, string>,
+        })
+      ).rejects.toThrow("unsafe");
+      const root = join(opts.projectDir, ".internal", "native-authored-runs");
+      expect(
+        (await readdir(root)).filter((name) => name.endsWith(".json"))
+      ).toEqual([]);
+    });
+  }
+});
+
 test("source capabilities cannot escape the admission lifetime or replace a same-run source", async () => {
   const opts = await fixture();
   let source:
@@ -1205,4 +1313,73 @@ test("HACK-1312: nothing-to-recover selects only a scope that retains no recover
     await unlink(path);
   }
   expect(await nothingToRecover(opts)).toBe(true);
+});
+
+test("HACK-2908: a run's HTTPS lease identity is recorded once, privately, and cleared only on request", async () => {
+  const opts = await fixture();
+  const run = "a".repeat(32);
+  const identity = {
+    version: 1 as const,
+    ownerGeneration: "1".repeat(32),
+    leaseId: "2".repeat(32),
+    owner: "f".repeat(32),
+    run,
+    attempt: "3".repeat(32),
+    namespace: "b".repeat(64),
+    planId: "4".repeat(64),
+  };
+  const recorded = async () => {
+    const found: string[] = [];
+    for (const name of await readdir(join(opts.projectDir, ".internal"), {
+      recursive: true,
+    })) {
+      if (name.endsWith(".https-lease.json")) {
+        found.push(join(opts.projectDir, ".internal", name));
+      }
+    }
+    return found;
+  };
+  await admit(opts, async (admission) => {
+    await admission.httpsLease.record(run, identity);
+    // The same identity again is accepted; a different one for the run refuses.
+    await admission.httpsLease.record(run, identity);
+    await expect(
+      admission.httpsLease.record(run, { ...identity, leaseId: "5".repeat(32) })
+    ).rejects.toThrow("unsafe");
+    // An identity of another run, or a malformed one, never reaches the file.
+    await expect(
+      admission.httpsLease.record("9".repeat(32), identity)
+    ).rejects.toThrow("unsafe");
+    await expect(
+      admission.httpsLease.record(run, { ...identity, planId: "short" })
+    ).rejects.toThrow("unsafe");
+  });
+  const [path] = await recorded();
+  if (!path) {
+    throw new Error("test requires the recorded lease");
+  }
+  expect((await stat(path)).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(await Bun.file(path).text())).toEqual({
+    version: 1,
+    kind: "native-authored-https-lease",
+    identity,
+  });
+  // Another instance of the project shares the directory and lists none of it.
+  await admit({ ...opts, branch: "other" }, async (admission) => {
+    expect(await admission.httpsLease.pending()).toEqual([]);
+  });
+  // The record outlives the admission that wrote it, for a later recovery,
+  // and a later start finds it as a lease still to release.
+  await admit(opts, async (admission) => {
+    expect(await admission.httpsLease.pending()).toEqual([{ run, identity }]);
+    // The read-only check `hack down` uses sees the same record, per instance.
+    expect(await nativeAuthoredLeaseRecordsPending(opts)).toBe(true);
+    expect(
+      await nativeAuthoredLeaseRecordsPending({ ...opts, branch: "other" })
+    ).toBe(false);
+    await admission.httpsLease.clear(run);
+    expect(await admission.httpsLease.pending()).toEqual([]);
+    await admission.httpsLease.clear(run);
+  });
+  expect(await recorded()).toEqual([]);
 });

@@ -44,7 +44,7 @@ use hack_desktop_ui::icons::Glyph;
 use hack_desktop_ui::status::{Status, service_label};
 use hack_desktop_ui::tokens::{Mode, Palette, radius, size, space, text};
 
-gpui_kit::actions!(hack_desktop, [FocusSearch]);
+gpui_kit::actions!(hack_desktop, [FocusSearch, QuitApp]);
 
 /// The search shortcut: Cmd-K on macOS, Ctrl-K elsewhere.
 #[cfg(target_os = "macos")]
@@ -66,6 +66,11 @@ pub(crate) const ALWAYS_ON_REASON: &str =
 /// The window's key bindings.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(SEARCH_KEY, FocusSearch, SEARCH_CONTEXT)]);
+    // macOS only: Linux quits by closing the window, and Ctrl-Q belongs to
+    // the terminal there.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
+    }
     crate::service_view::bind_keys(cx);
     crate::project_header::bind_keys(cx);
     #[cfg(hack_terminal)]
@@ -139,6 +144,20 @@ pub struct HackApp {
     pub(crate) logs: crate::logs_view::LogsPane,
     pub(crate) tab: usize,
     pub(crate) config: crate::config_view::ConfigPane,
+    /// The Config pane not on screen: the project's while Machine › Global
+    /// config is open, the global one otherwise (`settle_config_pane`).
+    pub(crate) parked_config: crate::config_view::ConfigPane,
+    /// Quitting or closing the window with unsaved Config drafts.
+    pub(crate) quit: hack_desktop_core::config_edit::quit::Flow,
+    /// Discard chose to close the window: the close hook lets it go.
+    pub(crate) quit_close_allowed: bool,
+    pub(crate) quit_task: Option<Task<()>>,
+    /// The quit prompt takes keyboard focus while it is open.
+    pub(crate) quit_focus: gpui_kit::FocusHandle,
+    /// Which pane and instance each Config draft belongs to (`None`: the
+    /// global file), so Save all can show it again.
+    pub(crate) draft_owners:
+        std::collections::HashMap<std::path::PathBuf, crate::config_view::DraftOwner>,
     pub(crate) resource_inventory: crate::resource_inventory_view::InventoryPane,
     /// The sidebar service row whose actions menu is open: instance and
     /// service, since several open copies can list the same service name.
@@ -160,7 +179,6 @@ pub struct HackApp {
     resource_disk_pending: bool,
     pub(crate) resource_disk:
         Option<Result<hack_desktop_core::resources::NativeDiskUsage, &'static str>>,
-    pub(crate) configuration: crate::configuration_view::Configuration,
     pub(crate) catalog: crate::service_catalog::ServiceCatalog,
     pub(crate) service_pane: crate::service_view::ServicePane,
     pub(crate) service_focus: gpui_kit::FocusHandle,
@@ -170,6 +188,10 @@ pub struct HackApp {
     /// Which services declare each stored key (`env_ref`), from the native config file
     /// (`None` when the project has none, such as a Compose-only project).
     pub(crate) env_usage: Option<hack_desktop_core::env_usage::EnvUsage>,
+    /// `env_usage` was read from Config's unsaved draft, not the file.
+    pub(crate) env_usage_draft: bool,
+    /// The Declared by popover being edited (`env_view`).
+    pub(crate) env_declare: Option<crate::env_view::Declare>,
     /// The Env tab's open edit, if any (`env_view`).
     pub(crate) env_edit: Option<crate::env_view::EnvEdit>,
     /// "Saved NAME" after the last write, until the next edit or listing.
@@ -283,23 +305,18 @@ impl HackApp {
             }
         })
         .detach();
-        let config_input = cx.new(|cx| InputState::new(window, cx).placeholder("Setting value"));
-        cx.subscribe(
-            &config_input,
-            |this: &mut HackApp, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.configuration.clear_feedback();
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
         let mut this = Self {
             model: AppModel::new(),
             source,
             logs,
             tab: 0,
             config: Default::default(),
+            parked_config: Default::default(),
+            quit: Default::default(),
+            quit_close_allowed: false,
+            quit_task: None,
+            quit_focus: cx.focus_handle(),
+            draft_owners: Default::default(),
             resource_inventory: Default::default(),
             sidebar_menu: None,
             archived_open: false,
@@ -313,7 +330,6 @@ impl HackApp {
             changes: Default::default(),
             resource_disk_pending: false,
             resource_disk: None,
-            configuration: crate::configuration_view::Configuration::new(config_input),
             catalog: crate::service_catalog::ServiceCatalog {
                 input: catalog_input,
                 selected: 0,
@@ -333,6 +349,8 @@ impl HackApp {
             _appearance: None,
             env: Default::default(),
             env_usage: None,
+            env_usage_draft: false,
+            env_declare: None,
             env_edit: None,
             env_saved: None,
             env_edit_seq: 0,
@@ -459,6 +477,12 @@ impl HackApp {
     /// Track window visibility; when it becomes visible again, refresh a
     /// missing, old or stale doctor result.
     pub fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Closing the window with unsaved Config drafts asks first.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |app, cx| app.window_should_close(window, cx))
+                .unwrap_or(true)
+        });
         self.window_visible = window.is_visible();
         self._visibility = Some(cx.observe_window_visibility(
             window,
@@ -595,7 +619,6 @@ impl HackApp {
             self.sidebar_menu = None;
         }
         if selection_changed {
-            self.configuration.invalidate_project();
             // Only accepted snapshots may invalidate a tail or replace a
             // stream. Root/backend changes also change stream ownership.
             self.files = Default::default();
@@ -655,12 +678,18 @@ impl HackApp {
         self.read_env(cx);
         // Example declarations: fixture checkouts are not on disk.
         self.env_usage = hack_desktop_core::env_usage::parse(
-            ".hack/hack.project.json",
-            r#"{"services":{
+            ".hack/hack.config.json",
+            r#"{"schema_version":1,"services":{
               "api":{"environment":{"APP_MODE":{"env_ref":"APP_MODE"},"API_TOKEN":{"env_ref":"API_TOKEN"},"DATABASE_URL":{"env_ref":"DATABASE_URL"}}},
               "web":{"environment":{"APP_MODE":{"env_ref":"APP_MODE"}}},
               "worker":{"environment":{"DATABASE_URL":{"env_ref":"DATABASE_URL"}}}}}"#,
         );
+        // Declared by open on LOG_LEVEL as a choice: api and web ticked.
+        if name == "env-declare" {
+            self.set_declare_open("LOG_LEVEL", true, cx);
+            self.toggle_declare("api", cx);
+            self.toggle_declare("web", cx);
+        }
         if name == "env-revealed"
             && let hack_desktop_core::env::EnvView::Report(r) = &self.env.view
             && let Some(row) = r.vars.iter().find(|v| v.key == "APP_MODE").cloned()
@@ -1315,9 +1344,10 @@ impl HackApp {
         if to == 2 {
             self.read_env(cx);
         }
-        // The uncommitted tag on Config is the way to the changes list, so
-        // opening Config reads Git status again (files change outside).
-        if to == crate::config_view::TAB {
+        // Opening Config reads Git status again (files change outside), and
+        // so does leaving it: Config can show another checkout than the
+        // selected instance's, and the count and Files marks follow back.
+        if to == crate::config_view::TAB || from == crate::config_view::TAB {
             self.read_changes(cx);
         }
         cx.notify();
@@ -1404,8 +1434,12 @@ impl HackApp {
         if before != after {
             self.clear_selected_service();
             self.model.source_changed();
-            self.config.switch_cli(after.map(|install| install.path));
-            self.configuration.invalidate();
+            let cli = after.map(|install| install.path);
+            self.config.switch_cli(cli.clone());
+            self.parked_config.switch_cli(cli);
+            if self.config.is_global() {
+                self.open_global_config(cx);
+            }
             self.changes = Default::default();
             self.resource_disk_pending = false;
             self.resource_disk = None;
@@ -1625,8 +1659,8 @@ impl HackApp {
                     .on_click(cx.listener(|this, _, _, cx| this.show_resources(cx))),
             )
             .child(
-                machine_row("configuration", Glyph::Pencil, "Configuration", div(), ui)
-                    .when(self.pane == Pane::Configuration, |d| d.bg(p.surface_1))
+                machine_row("configuration", Glyph::Sliders, "Global config", div(), ui)
+                    .when(self.pane == Pane::Configuration, |d| d.bg(p.selection))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_configuration(window, cx)),
                     ),
@@ -2357,6 +2391,9 @@ impl Render for HackApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(hack_terminal)]
         self.reconcile_terminal_targets(window, cx);
+        // Any route off Machine › Global config hands Config back to the
+        // project (and the other way round).
+        self.settle_config_pane(cx);
         // A new selection (by any route) opens the rows above it once.
         let selected = self.model.selected_key();
         self.sidebar_open.follow_selection(selected.as_ref());
@@ -2379,7 +2416,14 @@ impl Render for HackApp {
             .id("hack-window")
             .key_context("HackWindow")
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                // The quit prompt keeps focus until it closes.
+                if this.quit.is_active() {
+                    return;
+                }
                 this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
+                this.request_quit(window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &crate::project_header::ShowServices, _, cx| {
@@ -2424,7 +2468,10 @@ impl Render for HackApp {
         // Setup renders independently of the project list phase.
         if self.pane == Pane::Setup {
             crate::follow_up_view::reconcile(self, &list);
-            return root.child(crate::setup_screen::render(self, &ui, window, cx));
+            let prompt = self.quit_prompt(&ui, cx);
+            return root
+                .child(crate::setup_screen::render(self, &ui, window, cx))
+                .children(prompt);
         }
         let follow_up = if self.pane == Pane::Project {
             crate::follow_up_view::render(self, &list, &ui, cx)
@@ -2433,7 +2480,7 @@ impl Render for HackApp {
             None
         };
         let main: AnyElement = match &list.phase {
-            _ if self.pane == Pane::Configuration => self.render_configuration(&ui, cx),
+            _ if self.pane == Pane::Configuration => self.render_configuration(&ui, window, cx),
             _ if self.pane == Pane::BannersSheet => crate::health_fixtures::banners(&ui, cx),
             _ if self.pane == Pane::ErrorsSheet => {
                 crate::health_fixtures::errors(self, &ui, window, cx)
@@ -2546,6 +2593,7 @@ impl Render for HackApp {
         .when(!sheet, |d| {
             d.child(self.status_bar_with_cli(&list, &ui, cx))
         })
+        .children(self.quit_prompt(&ui, cx))
     }
 }
 

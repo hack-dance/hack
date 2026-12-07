@@ -121,6 +121,19 @@ refusal below conjoins the model's `Refuse`, which returns the lease.
 | `RefuseOther` | any | any other check of the start refuses | various |
 | `Crash` | any | the process dies | none |
 
+Every `admission_rejected` refusal also carries the closed `admission`
+diagnostic (HACK-3001): `{ "version": 1, "reasons": [...] }`, one entry for each
+predicate of the sample that failed (`host`, `memory`, `memory_pressure`, `load`,
+`disk`, `thermal`), or `swap` when the swapout count changed between samples.
+Memory and disk entries carry the observed and required byte counts and the
+budget basis; a disk entry on the new-pool basis also carries
+`existing_pool_required_bytes`, the smaller requirement of a later start. The
+entries are derived from the same sample fields as the admission decision, so
+they add no state and no transition to the model. `runtime probe --profile
+<profile> --json` prints the same list under `refusal` when its sample is not
+admitted. The CLI prints its own sentences from these entries; the runtime's
+message is not shown.
+
 The recheck writes nothing, and in the code it is the first step under the lease
 after the sample, so `RefuseTreeRecheck` comes before the admission record and
 any provider command. A HOME alias the start repaired before admission stays

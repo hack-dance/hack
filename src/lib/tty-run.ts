@@ -5,7 +5,15 @@ import {
 } from "./child-environment.ts";
 import type { RunExitEvent, RunOptions } from "./shell.ts";
 import { openTerminalControl, signalOwnedGroup } from "./tty-process-group.ts";
-import { TTY_SUPERVISOR_ARGUMENT } from "./tty-supervisor.ts";
+import {
+  isCurrentSupervisorReady,
+  TTY_SUPERVISOR_ARGUMENT,
+  TTY_SUPERVISOR_START_REFUSED,
+  TTY_SUPERVISOR_START_UNCONFIRMED,
+} from "./tty-supervisor.ts";
+
+/** How long the supervisor has to answer a start request. */
+const START_ACKNOWLEDGEMENT_MS = 10_000;
 
 /** Own descendants before starting the command while preserving its real TTY. */
 export async function runWithTerminalGroup(opts: {
@@ -42,6 +50,7 @@ export async function runWithTerminalGroup(opts: {
   let cancellationCode: number | null = null;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let startAcknowledgement: ReturnType<typeof setTimeout> | undefined;
   let spawnObservation: Promise<void> = Promise.resolve();
   let observationError: unknown;
   const measurements: {
@@ -68,9 +77,11 @@ export async function runWithTerminalGroup(opts: {
     options.stdout === "stderr" ? 2 : (options.stdout ?? "inherit");
   const child = Bun.spawn([...invocation, TTY_SUPERVISOR_ARGUMENT], {
     cwd: options.cwd,
-    env: options.hackReexec
-      ? hackReexecEnvironment(options.env)
-      : childEnvironment(options.env),
+    // The supervisor is Hack itself, so it runs with Hack's own environment.
+    // The command's environment travels in the start message and is applied
+    // only to the command: a value meant for the user's program (a
+    // `NODE_OPTIONS`, a loader setting, a secret) must not configure Hack.
+    env: childEnvironment(process.env),
     stdin: options.stdin ?? "inherit",
     stdout: options.onOutput ? "pipe" : stdout,
     stderr: options.onOutput ? "pipe" : (options.stderr ?? "inherit"),
@@ -83,7 +94,13 @@ export async function runWithTerminalGroup(opts: {
         return;
       }
       if (message.kind === "ready") {
-        startCommand();
+        if (isCurrentSupervisorReady(message)) {
+          startCommand();
+        } else {
+          // Another version of Hack answered: it would not apply the
+          // command's environment the way this one expects.
+          failStartup(TTY_SUPERVISOR_START_REFUSED);
+        }
       } else if (
         message.kind === "cancel" &&
         "signal" in message &&
@@ -95,8 +112,10 @@ export async function runWithTerminalGroup(opts: {
         "pid" in message &&
         typeof message.pid === "number"
       ) {
+        clearTimeout(startAcknowledgement);
         observeSpawn(message.pid);
       } else if (message.kind === "done") {
+        clearTimeout(startAcknowledgement);
         finishCommand(message);
       } else if (message.kind === "stop") {
         suspend();
@@ -142,11 +161,44 @@ export async function runWithTerminalGroup(opts: {
       cancel("SIGTERM", 1, true);
       return;
     }
-    child.send({
-      kind: "start",
-      command: [...options.command],
-      hackReexec: options.hackReexec === true,
-    });
+    try {
+      child.send({
+        kind: "start",
+        command: [...options.command],
+        // Over the private channel to the supervisor; never a file or argv.
+        env: options.hackReexec
+          ? hackReexecEnvironment(options.env)
+          : childEnvironment(options.env),
+        hackReexec: options.hackReexec === true,
+      });
+    } catch {
+      // The request may or may not have reached the supervisor.
+      failStartup(TTY_SUPERVISOR_START_UNCONFIRMED);
+      return;
+    }
+    // The supervisor normally answers a start request at once, with the
+    // command's pid or with its failure. Silence does not prove the command
+    // never started: the supervisor can start it and be held up before it
+    // reports. So this failure says "not confirmed", never "not started".
+    startAcknowledgement = setTimeout(
+      () => failStartup(TTY_SUPERVISOR_START_UNCONFIRMED),
+      START_ACKNOWLEDGEMENT_MS
+    );
+  }
+  /**
+   * The command's start failed, or could not be confirmed, for a reason of
+   * Hack's own. Say which, end the supervisor and everything in its group,
+   * restore the terminal, exit 1.
+   */
+  function failStartup(message: string): void {
+    if (cancellationCode !== null) {
+      return;
+    }
+    process.stderr.write(`${message}\n`);
+    cancel("SIGTERM", 1, true);
+    if (!ready) {
+      child.kill("SIGKILL");
+    }
   }
   function cancel(
     signal: "SIGINT" | "SIGTERM",
@@ -226,6 +278,7 @@ export async function runWithTerminalGroup(opts: {
   } finally {
     clearTimeout(timeout);
     clearTimeout(escalation);
+    clearTimeout(startAcknowledgement);
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
     process.off("SIGTSTP", suspend);

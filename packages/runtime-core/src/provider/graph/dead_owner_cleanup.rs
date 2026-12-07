@@ -546,11 +546,31 @@ pub(super) fn current_completed_precedence(
     Ok(true)
 }
 
+/// Whether `run` is a native-format run: it keeps a native journal (live or
+/// archived) and no Compose journal. A Compose journal always wins, as for the
+/// bridge fence. A build without the native adapter has no native-format runs.
+fn native_format(candidate: &Candidate, run: &str) -> Result<bool, CandidateError> {
+    #[cfg(feature = "native-config-plan")]
+    {
+        Ok(!super::compose_journal_exists(candidate, run) && native::recorded(candidate, run)?)
+    }
+    #[cfg(not(feature = "native-config-plan"))]
+    {
+        let _ = (candidate, run);
+        Ok(false)
+    }
+}
+
 /// Holds the retired publisher and provider cleanup leases while an exact
 /// earlier-boot shared HTTPS owner is archived. Neither pathname absence nor
 /// a merely stopped graph grants this authority.
+///
+/// A native-format run (HACK-2908) keeps no Compose receipt and no publisher
+/// retirement: its route publisher was a child of its own graph owner. Its
+/// proof is its own journal instead, `removed` on the earlier boot with its
+/// owner unpublished (`retired` is `None`); see [`Self::verify_native`].
 pub(in crate::provider) struct HttpsArchiveGuard<'a> {
-    retired: foreground::transport::Retired,
+    retired: Option<foreground::transport::Retired>,
     engine: Engine<'a>,
     run: String,
     owner: String,
@@ -568,13 +588,26 @@ impl<'a> HttpsArchiveGuard<'a> {
         plan: &str,
         old_boot: &str,
     ) -> Result<Self, CandidateError> {
+        if native_format(candidate, run)? {
+            let guard = Self {
+                retired: None,
+                engine: Engine::connect_cleanup_wait(candidate)?,
+                run: run.into(),
+                owner: owner.into(),
+                namespace: namespace.into(),
+                plan: plan.into(),
+                old_boot: old_boot.into(),
+            };
+            guard.verify(candidate)?;
+            return Ok(guard);
+        }
         // Admission is held by the caller. The publisher lock precedes the
         // provider lease, matching the existing retained-data recovery order.
         let retired =
             foreground::transport::Retired::acquire(candidate, run)?.ok_or_else(refused)?;
         let engine = Engine::connect_cleanup_wait(candidate)?;
         let guard = Self {
-            retired,
+            retired: Some(retired),
             engine,
             run: run.into(),
             owner: owner.into(),
@@ -599,11 +632,25 @@ impl<'a> HttpsArchiveGuard<'a> {
         plan: &str,
         old_boot: &str,
     ) -> Result<Self, CandidateError> {
+        if native_format(candidate, run)? {
+            let guard = Self {
+                retired: None,
+                engine: Engine::connect_cleanup_wait(candidate)?,
+                run: run.into(),
+                owner: owner.into(),
+                namespace: namespace.into(),
+                plan: plan.into(),
+                old_boot: old_boot.into(),
+            };
+            guard.verify_native(candidate)?;
+            guard.engine.guest().verify()?;
+            return Ok(guard);
+        }
         let retired =
             foreground::transport::Retired::acquire(candidate, run)?.ok_or_else(refused)?;
         let engine = Engine::connect_cleanup_wait(candidate)?;
         let guard = Self {
-            retired,
+            retired: Some(retired),
             engine,
             run: run.into(),
             owner: owner.into(),
@@ -630,6 +677,14 @@ impl<'a> HttpsArchiveGuard<'a> {
 
     /// Recheck under both held leases immediately before each archive effect.
     pub(in crate::provider) fn verify(&self, candidate: &Candidate) -> Result<(), CandidateError> {
+        if self.retired.is_none() {
+            self.verify_native(candidate)?;
+            let authority = super::super::hostname_authority::managed::inspect(candidate)?;
+            if authority["authority"]["present"] != false {
+                return Err(refused());
+            }
+            return self.engine.guest().verify();
+        }
         self.verify_run(candidate)?;
         let (receipt, _) = load(candidate, &self.engine, &self.run)?;
         // HACK-2813: only this run's publications must be retired. Another
@@ -647,10 +702,49 @@ impl<'a> HttpsArchiveGuard<'a> {
         self.engine.guest().verify()
     }
 
+    /// A native-format run's own proof (HACK-2908), re-observed on every call:
+    /// its journal is `removed` on the earlier boot under this pool owner, with
+    /// the lease's namespace and review id; its owner is unpublished; every
+    /// resource it named is absent in the current boot; it holds no bridge
+    /// slot and no hostname publication. `removed` is terminal and a run id is
+    /// never reused, so none of this can change back while the archive runs.
+    fn verify_native(&self, candidate: &Candidate) -> Result<(), CandidateError> {
+        #[cfg(feature = "native-config-plan")]
+        {
+            native::verify_removed_ended_boot(
+                candidate,
+                &self.engine,
+                &self.run,
+                &self.owner,
+                &self.namespace,
+                &self.plan,
+                &self.old_boot,
+            )?;
+            let pool = Owner::load(candidate)?;
+            if pool.guest_boot_id.as_deref() != Some(self.engine.guest().boot_id())
+                || pool.token != self.owner
+                || !bridges::run_unassigned(candidate, &self.engine, &self.run)?
+            {
+                return Err(refused());
+            }
+            super::super::publication::require_no_run_claims_locked(
+                candidate,
+                &self.owner,
+                &self.run,
+            )
+        }
+        #[cfg(not(feature = "native-config-plan"))]
+        {
+            let _ = candidate;
+            Err(refused())
+        }
+    }
+
     /// This run's own recovered earlier-boot graph, unchanged: its receipt,
     /// cleanup intent, retained data, publisher retirement and bridges.
     fn verify_run(&self, candidate: &Candidate) -> Result<(), CandidateError> {
-        self.retired.verify()?;
+        let retired = self.retired.as_ref().ok_or_else(refused)?;
+        retired.verify()?;
         let (receipt, root) = load(candidate, &self.engine, &self.run)?;
         no_pending(&root)?;
         if receipt.phase != "stopped-data-retained"
@@ -691,7 +785,7 @@ impl<'a> HttpsArchiveGuard<'a> {
                 && w.publisher_sha256() == intent.owner_sha256
                 && w.matches_graph(&intent.original)
         });
-        self.retired.verify_recovery_with_rebind(
+        retired.verify_recovery_with_rebind(
             candidate,
             &self.run,
             &intent.owner_sha256,

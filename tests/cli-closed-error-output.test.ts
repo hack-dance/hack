@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createServer } from "node:net";
+import { NativeAuthoredProjectStartError } from "../src/backends/native-authored-project-start.ts";
 import { checkNativeHttpsPort } from "../src/backends/native-https-port.ts";
 import { NativeHttpsStartupError } from "../src/backends/native-https-startup-failure.ts";
 import { nativeHttpsVerificationError } from "../src/backends/native-project-https.ts";
@@ -10,9 +11,13 @@ import {
 } from "../src/backends/native-project-one-off.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { CliUsageError } from "../src/cli/command.ts";
-import { handleRunCliError } from "../src/cli/run.ts";
+import { handleRunCliError, usagePathFromArgv } from "../src/cli/run.ts";
+import { CLI_SPEC } from "../src/cli/spec.ts";
 import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
+import { MissingProjectContextError } from "../src/lib/missing-project-error.ts";
+import { nativeAuthoredStartRefusal } from "../src/lib/native-authored-command.ts";
 import { refuseUnsupportedNativeUpOptions } from "../src/lib/native-up-refusals.ts";
+import { ProjectEnvValueDecryptError } from "../src/lib/project-env-decrypt-error.ts";
 import { setLoggerBackendOverride } from "../src/ui/logger.ts";
 import { restoreEnv } from "./helpers/env.ts";
 
@@ -107,6 +112,126 @@ test("a coded error prints no stack without HACK_DEBUG", async () => {
     1
   );
   expect(output).toBe("ERROR: E_LIFECYCLE_FAILED: Closed lifecycle refusal.\n");
+});
+
+/**
+ * HACK-2978: the start refusal of a foreground native `up`, as the command
+ * line throws it. A real run printed this error a second time with its stack;
+ * that run had `HACK_DEBUG=1` in its environment.
+ */
+function startRefusal(): HackCliError {
+  return nativeAuthoredStartRefusal(
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+    })
+  );
+}
+
+/**
+ * HACK-2978: the three known error families and the handler paths that render
+ * them differently. None reaches the unconditional stack printer at the end
+ * of the handler: only a thrown value outside these families does.
+ */
+const KNOWN_ERRORS: readonly (readonly [
+  name: string,
+  error: () => Error,
+  handlerPath: readonly string[] | undefined,
+  debugStack: boolean,
+])[] = [
+  [
+    "a usage error found while parsing",
+    () => new CliUsageError("Unknown option."),
+    undefined,
+    false,
+  ],
+  [
+    "a usage error from a handler",
+    () => new CliUsageError("Refused by the handler."),
+    ["down"],
+    false,
+  ],
+  [
+    "a coded error",
+    () => new HackCliError({ code: "E_LIFECYCLE_FAILED", message: "Closed." }),
+    ["down"],
+    true,
+  ],
+  [
+    "a coded error subclass on up",
+    () => new MissingProjectContextError(),
+    ["up"],
+    true,
+  ],
+  ["the coded start refusal on up", startRefusal, ["up"], true],
+  ["the coded start refusal on restart", startRefusal, ["restart"], true],
+  [
+    "a coded error from exec",
+    () => new HackCliError({ code: "E_LIFECYCLE_FAILED", message: "Closed." }),
+    ["exec"],
+    true,
+  ],
+  [
+    "a closed error",
+    () => new ClosedCliError("A closed refusal."),
+    ["down"],
+    true,
+  ],
+  [
+    "a closed error subclass",
+    () => new ProjectEnvValueDecryptError(),
+    ["env", "list"],
+    true,
+  ],
+  [
+    "a closed error from run",
+    () => new ClosedCliError("A closed refusal."),
+    ["run"],
+    true,
+  ],
+];
+
+test.each(
+  KNOWN_ERRORS
+)("HACK-2978: %s prints no stack frame by default", async (_name, error, handlerPath, debugStack) => {
+  const thrown = error();
+  expect(thrown.stack).toMatch(STACK_FRAME);
+  expect(
+    await handleRunCliError({
+      error: thrown,
+      jsonRequested: false,
+      handlerPath,
+    })
+  ).toBe(1);
+  expect(output).toContain(thrown.message.split("\n")[0] ?? "");
+  expect(output).not.toMatch(STACK_FRAME);
+  expect(output).not.toContain("HackCliError");
+  // The stack is a debugging aid: only HACK_DEBUG=1 shows it, and never for
+  // a usage error.
+  output = "";
+  process.env.HACK_DEBUG = "1";
+  expect(
+    await handleRunCliError({
+      error: error(),
+      jsonRequested: false,
+      handlerPath,
+    })
+  ).toBe(1);
+  expect(STACK_FRAME.test(output)).toBe(debugStack);
+});
+
+test("HACK-2978: the foreground start refusal prints its coded line once", async () => {
+  const error = startRefusal();
+  expect(error.detail).toBeDefined();
+  expect(
+    await handleRunCliError({
+      error,
+      jsonRequested: false,
+      handlerPath: ["up"],
+    })
+  ).toBe(1);
+  expect(output).toBe(`ERROR: E_STARTUP_INCOMPLETE: ${error.message}\n`);
 });
 
 test("an unexpected exception keeps its stack", async () => {
@@ -287,6 +412,38 @@ test("a usage error found while parsing still prints the help", async () => {
   expect(await handleRunCliError({ error, jsonRequested: false })).toBe(1);
   expect(output).toStartWith(`ERROR: ${error.message}\n`);
   expect(output).toContain("hack <command> [options]");
+});
+
+test("a parse error under a named command prints that command's help, not the root help (HACK-2938)", async () => {
+  const error = new CliUsageError("Unknown option(s): --bogus");
+  expect(
+    await handleRunCliError({
+      error,
+      jsonRequested: false,
+      usagePath: ["host", "exec"],
+    })
+  ).toBe(1);
+  expect(output).toStartWith(`ERROR: ${error.message}\n`);
+  expect(output).toContain("hack host exec [command...]");
+  expect(output).not.toContain("Core promises");
+});
+
+test("the usage path comes from the command words in argv", () => {
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["host", "exec", "--bogus", "--", "env"])
+  ).toEqual(["host", "exec"]);
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["--no-interactive", "env", "exec", "-x"])
+  ).toEqual(["env", "exec"]);
+  expect(usagePathFromArgv(CLI_SPEC, ["--bogus"])).toEqual([]);
+  // Option values are never read as command words (review finding).
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["host", "--scope", "shell", "exec", "--bogus"])
+  ).toEqual(["host", "exec"]);
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["--path", "/tmp/example", "logs", "--bogus"])
+  ).toEqual(["logs"]);
+  expect(usagePathFromArgv(CLI_SPEC, ["nosuchcommand", "--x"])).toEqual([]);
 });
 
 test("a handler's usage refusal under --json stays one E_USAGE envelope", async () => {

@@ -1,0 +1,258 @@
+{
+  "report_version": 1,
+  "complete": false,
+  "adoption": "not_performed",
+  "fields": [
+    {
+      "document": "compose",
+      "pointer": "/name",
+      "line": 1,
+      "column": 1,
+      "status": "exact",
+      "code": "exact",
+      "target": "/name"
+    },
+    {
+      "document": "compose",
+      "pointer": "/networks",
+      "line": 18,
+      "column": 1,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/networks/hack-dev",
+      "line": 19,
+      "column": 3,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/networks/hack-dev/external",
+      "line": 20,
+      "column": 5,
+      "status": "refused",
+      "code": "unsupported_network_policy"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services",
+      "line": 2,
+      "column": 1,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web",
+      "line": 3,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command",
+      "line": 5,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/0",
+      "line": 5,
+      "column": 15,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/1",
+      "line": 5,
+      "column": 24,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/2",
+      "line": 5,
+      "column": 30,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/3",
+      "line": 5,
+      "column": 36,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/4",
+      "line": 5,
+      "column": 42,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/image",
+      "line": 4,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/image"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels",
+      "line": 6,
+      "column": 5,
+      "status": "refused",
+      "code": "one_shot_label_contract_unsupported"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels/caddy",
+      "line": 7,
+      "column": 7,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels/caddy.reverse_proxy",
+      "line": 8,
+      "column": 7,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels/caddy.tls",
+      "line": 9,
+      "column": 7,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/networks",
+      "line": 10,
+      "column": 5,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/networks/0",
+      "line": 11,
+      "column": 9,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/networks/1",
+      "line": 12,
+      "column": 9,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker",
+      "line": 13,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/command",
+      "line": 15,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/command/0",
+      "line": 15,
+      "column": 15,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/command/1",
+      "line": 15,
+      "column": 24,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/depends_on",
+      "line": 16,
+      "column": 5,
+      "status": "normalized",
+      "code": "compose_readiness_contract",
+      "target": "/services/worker/depends_on"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/depends_on/0",
+      "line": 17,
+      "column": 9,
+      "status": "normalized",
+      "code": "compose_readiness_contract",
+      "target": "/services/worker/depends_on"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/image",
+      "line": 14,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/image"
+    },
+    {
+      "document": "config",
+      "pointer": "/dev_host",
+      "line": 3,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/dev_host"
+    },
+    {
+      "document": "config",
+      "pointer": "/name",
+      "line": 2,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/name"
+    }
+  ]
+}

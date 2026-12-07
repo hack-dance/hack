@@ -855,8 +855,10 @@ fn ensure_one_warm(
         }) else {
             return Ok(WarmEnsureOutcome::NeedsFullEnsure);
         };
-        if policy.build_deadline.is_none() {
-            image_tag_store::protect_service_image(candidate, reference)?;
+        if policy.build_deadline.is_none()
+            && !image_tag_store::is_service_image_protected(candidate, reference)?
+        {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
         }
         return Ok(WarmEnsureOutcome::Verified(EnsuredImage {
             pinned_reference: reference.to_owned(),
@@ -908,8 +910,11 @@ fn ensure_one_warm(
                 && receipt.image_id == config
         })
         .map(|receipt| receipt.archive_sha256);
-    if policy.build_deadline.is_none() && reference.contains('@') {
-        image_tag_store::protect_service_image(candidate, &config)?;
+    if policy.build_deadline.is_none()
+        && reference.contains('@')
+        && !image_tag_store::is_service_image_protected(candidate, &config)?
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
     }
     Ok(WarmEnsureOutcome::Verified(EnsuredImage {
         pinned_reference: pinned,
@@ -2458,7 +2463,6 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", root.join("receipt.json")).unwrap();
         assert!(read_receipt(&root.join("receipt.json")).is_err());
     }
-
     #[test]
     fn cold_acquire_threads_prevalidated_but_reused_cache_entry_always_revalidates() {
         let f = Fixture::new();
@@ -2539,5 +2543,66 @@ mod tests {
         let (warm, warm_passes, _warm_decodes) = run(true);
         assert!(warm.unwrap().archive_reused);
         assert_eq!(warm_passes, 1);
+    }
+    #[test]
+    fn warm_service_pin_check_is_read_only() {
+        let f = Fixture::new();
+        let id = format!("sha256:{}", "a".repeat(64));
+        let pins_root = f.1.state_root.join("artifacts/service-image-pins");
+        assert!(!pins_root.exists());
+        assert!(!image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
+        // Read-only warm probe must not create the pins directory or any pin entry.
+        assert!(!pins_root.exists());
+        image_tag_store::protect_service_image(&f.1, &id).unwrap();
+        assert!(image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
+    }
+    #[test]
+    fn warm_ensure_creates_no_image_build_lock_files() {
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        assert!(!builds_dir.exists());
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            !builds_dir.exists(),
+            "warm image probe must not create run/image-builds or active.lock"
+        );
+    }
+    #[test]
+    fn warm_ensure_promptly_declines_fifo_image_build_lock() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        state::private_directory(&builds_dir).unwrap();
+        let fifo = builds_dir.join("active.lock");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path in our private test directory.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let started = std::time::Instant::now();
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "warm image probe must not block on a FIFO active.lock"
+        );
     }
 }

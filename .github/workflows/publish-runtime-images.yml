@@ -1,0 +1,265 @@
+name: Publish v5 Runtime Images
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: "Release channel: prerelease or stable"
+        type: string
+        required: true
+      version:
+        description: "Release version without leading v (e.g., 5.0.0-next.36 or 5.0.0)"
+        type: string
+        required: true
+      revision:
+        description: "Exact git commit SHA to build"
+        type: string
+        required: true
+      push:
+        description: "Push multi-arch images after native amd64 and arm64 smoke verification"
+        type: boolean
+        default: true
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel"
+        type: choice
+        options:
+          - prerelease
+          - stable
+        default: prerelease
+      version:
+        description: "Release version without leading v (e.g., 5.0.0-next.36 or 5.0.0)"
+        type: string
+        required: true
+      revision:
+        description: "Optional git ref or commit SHA (defaults to workflow ref SHA)"
+        type: string
+        required: false
+      push:
+        description: "Push multi-arch images (leave false for build-and-smoke dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate channel and version
+        id: tags
+        env:
+          IMAGE_CHANNEL: ${{ inputs.channel }}
+          IMAGE_VERSION: ${{ inputs.version }}
+          GHCR_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          bun scripts/resolve-runtime-image-tags.ts \
+            --channel "$IMAGE_CHANNEL" \
+            --version "$IMAGE_VERSION" \
+            --ghcr-owner "$GHCR_OWNER" \
+            --no-dockerhub \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Build and smoke runtime image
+        env:
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          tag="hack-runtime-verify:${IMAGE_VERSION}"
+          bun run scripts/build-node-runtime-image.ts \
+            --variant runtime \
+            --platform "$IMAGE_PLATFORM" \
+            --version "$IMAGE_VERSION" \
+            --tag "$tag"
+          bun run scripts/runtime-image-smoke.ts \
+            --variant runtime \
+            --platform "$IMAGE_PLATFORM" \
+            --image "$tag" \
+            --expected-version "$IMAGE_VERSION"
+
+      - name: Build and smoke slim image
+        env:
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          tag="hack-runtime-verify:${IMAGE_VERSION}-slim"
+          bun run scripts/build-node-runtime-image.ts \
+            --variant slim \
+            --platform "$IMAGE_PLATFORM" \
+            --version "$IMAGE_VERSION" \
+            --tag "$tag"
+          bun run scripts/runtime-image-smoke.ts \
+            --variant slim \
+            --platform "$IMAGE_PLATFORM" \
+            --image "$tag" \
+            --expected-version "$IMAGE_VERSION"
+          bash scripts/portable-container-smoke.sh "$tag" "$IMAGE_PLATFORM"
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve and validate image tags
+        id: tags
+        env:
+          IMAGE_CHANNEL: ${{ inputs.channel }}
+          IMAGE_VERSION: ${{ inputs.version }}
+          GHCR_OWNER: ${{ github.repository_owner }}
+          HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+          SHOULD_PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          args=(
+            --channel "$IMAGE_CHANNEL"
+            --version "$IMAGE_VERSION"
+            --ghcr-owner "$GHCR_OWNER"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ "$HAS_DOCKERHUB" != "true" ]; then
+            args+=(--no-dockerhub)
+            if [ "$SHOULD_PUSH" = "true" ]; then
+              echo "::warning::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN not configured; publishing runtime images to GHCR only."
+            fi
+          fi
+          bun scripts/resolve-runtime-image-tags.ts "${args[@]}"
+
+      - name: Login to GHCR
+        if: ${{ inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Login to Docker Hub
+        if: ${{ inputs.push && steps.tags.outputs.dockerhub_image != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push multi-arch runtime image
+        if: ${{ inputs.push }}
+        env:
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
+          RUNTIME_TAGS: ${{ steps.tags.outputs.runtime_tags }}
+        run: |
+          set -euo pipefail
+          read -r -a tags <<< "$RUNTIME_TAGS"
+          tag_args=()
+          for tag in "${tags[@]}"; do
+            tag_args+=(--tag "$tag")
+          done
+          bun run scripts/build-node-runtime-image.ts \
+            --variant runtime \
+            --push \
+            --platform linux/amd64,linux/arm64 \
+            --version "$IMAGE_VERSION" \
+            "${tag_args[@]}"
+
+      - name: Build and push multi-arch slim image
+        if: ${{ inputs.push }}
+        env:
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
+          SLIM_TAGS: ${{ steps.tags.outputs.slim_tags }}
+        run: |
+          set -euo pipefail
+          read -r -a tags <<< "$SLIM_TAGS"
+          tag_args=()
+          for tag in "${tags[@]}"; do
+            tag_args+=(--tag "$tag")
+          done
+          bun run scripts/build-node-runtime-image.ts \
+            --variant slim \
+            --push \
+            --platform linux/amd64,linux/arm64 \
+            --version "$IMAGE_VERSION" \
+            "${tag_args[@]}"
+
+      - name: Summary
+        env:
+          IMAGE_CHANNEL: ${{ inputs.channel }}
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
+          SHOULD_PUSH: ${{ inputs.push }}
+          GHCR_IMAGE: ${{ steps.tags.outputs.ghcr_image }}
+          DOCKERHUB_IMAGE: ${{ steps.tags.outputs.dockerhub_image }}
+          RUNTIME_TAGS: ${{ steps.tags.outputs.runtime_tags }}
+          SLIM_TAGS: ${{ steps.tags.outputs.slim_tags }}
+        run: |
+          {
+            if [ "$SHOULD_PUSH" = "true" ]; then
+              echo "### v5 Runtime Images Published"
+            else
+              echo "### v5 Runtime Images Verified (Dry Run — Not Pushed)"
+            fi
+            echo ""
+            echo "- Channel: \`${IMAGE_CHANNEL}\`"
+            echo "- Version: \`${IMAGE_VERSION}\`"
+            echo "- Verified natively on: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- GHCR repo: \`${GHCR_IMAGE}\`"
+            if [ -n "$DOCKERHUB_IMAGE" ]; then
+              echo "- Docker Hub repo: \`${DOCKERHUB_IMAGE}\`"
+            else
+              echo "- Docker Hub repo: skipped (credentials not configured)"
+            fi
+            echo "- Runtime tags: \`${RUNTIME_TAGS}\`"
+            echo "- Slim tags: \`${SLIM_TAGS}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

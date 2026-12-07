@@ -977,6 +977,14 @@ mod linux_runtime {
         let _ = fs::remove_dir_all(base_dir);
         if let Some(cg) = cgroup_dir {
             for _ in 0..20 {
+                if let Ok(entries) = fs::read_dir(cg) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            let _ = fs::remove_dir(&path);
+                        }
+                    }
+                }
                 match fs::remove_dir(cg) {
                     Ok(()) => break,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => break,
@@ -1287,6 +1295,52 @@ mod linux_runtime {
         }
         if let Some(limit) = max_bytes {
             let _ = fs::write(leaf.join("memory.max"), format!("{limit}\n"));
+        }
+        let procs = path_to_cstring(&leaf.join("cgroup.procs")).ok()?;
+        Some((leaf, procs))
+    }
+
+    /// Create a parent container cgroup (`hack-ctr-<id>-<seq>`) that owns the aggregate
+    /// `memory.max`, `memory.current`, `cgroup.freeze`, and container-wide `cgroup.kill`, plus
+    /// a dedicated `init` child leaf so cgroup v2's no-internal-processes rule allows per-exec
+    /// sibling child leaves (`exec-<seq>`) beneath the same container parent.
+    fn setup_persistent_container_cgroup(
+        id: &str,
+        seq: u64,
+        max_bytes: Option<u64>,
+    ) -> Option<(PathBuf, CString)> {
+        let root = Path::new("/sys/fs/cgroup");
+        if !root.join("cgroup.controllers").exists() {
+            return None;
+        }
+        let _ = fs::write(root.join("cgroup.subtree_control"), b"+memory\n");
+        let (container_dir, init_leaf) = super::persistent_container_cgroup_layout(root, id, seq);
+        if fs::create_dir_all(&container_dir).is_err() {
+            return None;
+        }
+        if let Some(limit) = max_bytes {
+            let _ = fs::write(container_dir.join("memory.max"), format!("{limit}\n"));
+        }
+        // Best-effort delegate memory accounting to child leaves (`init`, `exec-*`).
+        let _ = fs::write(container_dir.join("cgroup.subtree_control"), b"+memory\n");
+        if fs::create_dir_all(&init_leaf).is_err() {
+            let _ = fs::remove_dir(&container_dir);
+            return None;
+        }
+        let procs = path_to_cstring(&init_leaf.join("cgroup.procs")).ok()?;
+        Some((container_dir, procs))
+    }
+
+    /// Create an isolated child leaf beneath a persistent container's parent cgroup so exec
+    /// processes stay subject to the container's aggregate `memory.max`, `memory.current`, and
+    /// `cgroup.freeze` while scoping exec timeout/error `cgroup.kill` strictly to that exec.
+    fn setup_exec_child_cgroup_leaf(
+        container_cgroup: &Path,
+        exec_seq: u64,
+    ) -> Option<(PathBuf, CString)> {
+        let leaf = super::exec_cgroup_leaf_path(container_cgroup, exec_seq);
+        if fs::create_dir_all(&leaf).is_err() {
+            return None;
         }
         let procs = path_to_cstring(&leaf.join("cgroup.procs")).ok()?;
         Some((leaf, procs))
@@ -2441,14 +2495,17 @@ mod linux_runtime {
             let (pinned_root, erofs_mount_us, overlay_mount_us) =
                 mount_erofs_and_overlay(&base_dir, &input.erofs_devices, &mut guard)?;
 
-            // Always create a cgroup v2 leaf for persistent containers so freeze/thaw and
-            // memory.current accounting work even when memory_max_mib == 0.
+            // Always create a parent cgroup v2 directory for persistent containers (owning
+            // aggregate `memory.max`, `memory.current`, `cgroup.freeze`, and container-wide
+            // `cgroup.kill`) with an `init` child leaf so per-exec child leaves (`exec-<seq>`)
+            // inherit the container's resource controls without violating cgroup v2's
+            // no-internal-processes rule.
             let mem_limit = (input.memory_max_mib > 0)
                 .then(|| u64::from(input.memory_max_mib).saturating_mul(1024 * 1024));
-            let cgroup_procs_cstr = if let Some((leaf, procs_cstr)) =
-                setup_cgroup_leaf("hack-ctr", &input.id, seq, mem_limit)
+            let cgroup_procs_cstr = if let Some((container_cg, procs_cstr)) =
+                setup_persistent_container_cgroup(&input.id, seq, mem_limit)
             {
-                guard.set_cgroup_dir(leaf);
+                guard.set_cgroup_dir(container_cg);
                 Some(procs_cstr)
             } else {
                 None
@@ -2722,7 +2779,7 @@ mod linux_runtime {
         }
 
         fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
-            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir) = {
+            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir, container_cgroup) = {
                 let mut state = self
                     .state
                     .lock()
@@ -2789,6 +2846,7 @@ mod linux_runtime {
                     mnt_fd,
                     root_fd,
                     ctr.merged_dir.clone(),
+                    ctr.cgroup_dir.clone(),
                 )
             };
             let _exec_guard = ExecAdmissionGuard {
@@ -2797,16 +2855,18 @@ mod linux_runtime {
                 id: input.id.clone(),
             };
 
-            // Give each exec its own isolated cgroup leaf so exec timeout/error `cgroup.kill`
-            // can NEVER kill the persistent container's PID 1 or sibling concurrent execs.
+            // Give each exec its own isolated child leaf beneath the container's parent cgroup so
+            // exec processes stay subject to the container's aggregate `memory.max`,
+            // `memory.current`, and `cgroup.freeze`, while exec timeout/error `cgroup.kill` only
+            // targets this exec leaf and can NEVER kill PID 1 or sibling concurrent execs.
             let exec_seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let (exec_cgroup_guard, cgroup_procs_cstr) =
-                match setup_cgroup_leaf("hack-exec", &input.id, exec_seq, None) {
-                    Some((leaf, procs_cstr)) => {
-                        (ExecCgroupGuard::new(Some(leaf)), Some(procs_cstr))
-                    }
-                    None => (ExecCgroupGuard::new(None), None),
-                };
+            let (exec_cgroup_guard, cgroup_procs_cstr) = match container_cgroup
+                .as_deref()
+                .and_then(|parent_cg| setup_exec_child_cgroup_leaf(parent_cg, exec_seq))
+            {
+                Some((leaf, procs_cstr)) => (ExecCgroupGuard::new(Some(leaf)), Some(procs_cstr)),
+                None => (ExecCgroupGuard::new(None), None),
+            };
 
             let resolved_exec =
                 resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
@@ -3139,6 +3199,22 @@ mod linux_runtime {
             }
         }
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn persistent_container_cgroup_layout(
+    root: &Path,
+    id: &str,
+    seq: u64,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let container_dir = root.join(format!("hack-ctr-{id}-{seq}"));
+    let init_leaf = container_dir.join("init");
+    (container_dir, init_leaf)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn exec_cgroup_leaf_path(container_cgroup: &Path, exec_seq: u64) -> std::path::PathBuf {
+    container_cgroup.join(format!("exec-{exec_seq}"))
 }
 
 #[cfg(test)]
@@ -3636,5 +3712,23 @@ mod tests {
         assert_eq!(reaped, pid);
         assert!(libc::WIFEXITED(status));
         assert_eq!(libc::WEXITSTATUS(status), 42);
+    }
+
+    #[test]
+    fn persistent_container_and_exec_cgroups_share_parent_hierarchy() {
+        let root = Path::new("/sys/fs/cgroup");
+        let (container_cg, init_leaf) = persistent_container_cgroup_layout(root, "api", 7);
+        let exec_1 = exec_cgroup_leaf_path(&container_cg, 8);
+        let exec_2 = exec_cgroup_leaf_path(&container_cg, 9);
+
+        assert_eq!(
+            container_cg,
+            std::path::PathBuf::from("/sys/fs/cgroup/hack-ctr-api-7")
+        );
+        assert_eq!(init_leaf.parent(), Some(container_cg.as_path()));
+        assert_eq!(exec_1.parent(), Some(container_cg.as_path()));
+        assert_eq!(exec_2.parent(), Some(container_cg.as_path()));
+        assert_ne!(exec_1, init_leaf);
+        assert_ne!(exec_1, exec_2);
     }
 }

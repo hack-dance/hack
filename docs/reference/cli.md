@@ -400,7 +400,7 @@ hack down [options]
 | `--service <name>` | Stop only this local Compose service, keeping its containers and project resources |
 | `--timeout <seconds>` | Compose backend: container stop timeout in seconds (0-600) passed to docker compose down --timeout |
 | `--prune-caches` | After down, remove confirmed Compose-owned disposable cache volumes |
-| `--remove-data` | Native backend: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
+| `--remove-data` | Native backend, or a native-format project on Compose: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
 | `--yes` | Confirm --prune-caches or --remove-data without prompting |
 | `--json` | Output JSON (machine-readable) |
 | `--progress` | With --json: stream ndjson progress lines before the result envelope (Compose backend) |
@@ -1234,7 +1234,7 @@ Validate project configuration without starting workloads
 hack config validate [options]
 ```
 
-With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
+With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). With the Compose backend selected, a native-format project with an http or tcp readiness check is reported as not starting there yet, naming the service (compose_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
 
 ### Options
 

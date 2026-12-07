@@ -8,9 +8,17 @@ import {
   replayJobAdmitted,
   replayPlantedFailure,
   replayPlantOutcome,
+  replayPoolTable,
   replayReadCommand,
 } from "../scripts/ci-selection-replay.ts";
 import { selectTests } from "../scripts/ci-test-selection.ts";
+import {
+  EMPTY_TEST_POOL_TABLE,
+  formatTestPoolTable,
+  TEST_POOL_TABLE_PATH,
+  type TestPoolTable,
+} from "../scripts/test-pools.ts";
+import { classifyTestPools } from "../scripts/test-shard-plan.ts";
 
 test.each([
   "HTTP 502: Bad Gateway",
@@ -454,4 +462,32 @@ test("git snapshot parser respects UTF-8 byte counts and embedded newlines", () 
       output: output.subarray(0, output.length - 2),
     })
   ).toThrow("incomplete");
+});
+
+test("a revision is split with its own pool table, and with the current one when it has none", async () => {
+  const table = (macos: string): TestPoolTable => ({
+    ...EMPTY_TEST_POOL_TABLE,
+    macos_platform: [macos],
+  });
+  const current = table("tests/a.test.ts");
+  const files = ["tests/a.test.ts", "tests/b.test.ts"];
+  const split = (sources: Record<string, string>) =>
+    classifyTestPools({
+      repoRoot: "/snapshot",
+      files,
+      sources,
+      bothFiles: {},
+      pools: replayPoolTable({ sources, current }),
+    });
+  // Before the table existed: the current table stands in.
+  const before = { "tests/a.test.ts": "", "tests/b.test.ts": "" };
+  expect(replayPoolTable({ sources: before, current })).toBe(current);
+  expect((await split(before)).macos).toEqual(["tests/a.test.ts"]);
+  // With a table of its own, the revision's table decides.
+  const own = {
+    ...before,
+    [TEST_POOL_TABLE_PATH]: formatTestPoolTable(table("tests/b.test.ts")),
+  };
+  expect(replayPoolTable({ sources: own, current })).toBeUndefined();
+  expect((await split(own)).macos).toEqual(["tests/b.test.ts"]);
 });

@@ -233,6 +233,14 @@ test("getProjectsPayload keeps working when resolveProjectMeta fails for one pro
       projectDir: "/tmp/native/.hack",
       createdAt,
     },
+    {
+      id: "native-format",
+      name: "native-format",
+      repoRoot: "/tmp/native-format",
+      projectDirName: HACK_PROJECT_DIR_PRIMARY,
+      projectDir: "/tmp/native-format/.hack",
+      createdAt,
+    },
   ];
 
   const makeView = (name: string): ProjectView => ({
@@ -266,10 +274,24 @@ test("getProjectsPayload keeps working when resolveProjectMeta fails for one pro
       message: "Native project is not supported yet.",
     },
   };
+  // HACK-3022: a readable native-format project is listed with its state and
+  // no refusal; metadata (read from Compose-format files) is still skipped.
+  const nativeFormat: ProjectView = {
+    ...makeView("native-format"),
+    projectFormat: "native",
+    definedServices: ["web"],
+    status: "running",
+    runtimeStatus: "running",
+  };
   const cache = createRuntimeCache({
     deps: {
       readProjectsRegistry: async () => ({ version: 1, projects }),
-      buildProjectViews: async () => [makeView("ok"), makeView("bad"), blocked],
+      buildProjectViews: async () => [
+        makeView("ok"),
+        makeView("bad"),
+        blocked,
+        nativeFormat,
+      ],
       serializeProjectView: (view) => ({ name: view.name, kind: view.kind }),
       resolveProjectMeta: async (opts) => {
         metaCalls.push(opts.projectName);
@@ -314,7 +336,7 @@ test("getProjectsPayload keeps working when resolveProjectMeta fails for one pro
     includeMeta: true,
   });
 
-  expect(payload.projects.length).toBe(3);
+  expect(payload.projects.length).toBe(4);
   expect(payload.projects[0]).toMatchObject({
     name: "ok",
     meta: {
@@ -345,6 +367,10 @@ test("getProjectsPayload keeps working when resolveProjectMeta fails for one pro
     meta: null,
   });
   expect(payload.projects[2]).toMatchObject({ name: "native", meta: null });
+  expect(payload.projects[3]).toMatchObject({
+    name: "native-format",
+    meta: null,
+  });
   expect(metaCalls).toEqual(["ok", "bad"]);
 });
 

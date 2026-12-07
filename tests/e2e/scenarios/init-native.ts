@@ -339,8 +339,8 @@ export const initNativeComposeBackendScenario: Scenario = {
           message: "Exactly one owned container must run for the service",
         });
 
-        // 6. HACK-3022: the listing names the running project. What state it
-        // reports for it is logged, not asserted; that part is still open.
+        // 6. HACK-3022: the listing reports the running project from the
+        // instance `hack ps` reads: its services, state and Compose project.
         const during = await cli(["projects", "--json"]);
         const row = listedProject({ result: during, name });
         if (!row) {
@@ -352,15 +352,26 @@ export const initNativeComposeBackendScenario: Scenario = {
           });
           return;
         }
-        const listedServices = Array.isArray(row.services)
-          ? row.services.length
-          : "none";
-        const diagnostic = isRecord(row.input_diagnostic)
-          ? String(row.input_diagnostic.code)
-          : "none";
-        ctx.log(
-          `HACK-3022 observation: hack projects --json lists the running project with state=${JSON.stringify(row.state)} status=${JSON.stringify(row.status)} runtime_status=${JSON.stringify(row.runtime_status)} services=${listedServices} input_diagnostic=${diagnostic}`
-        );
+        const service = Object.keys(services)[0];
+        const listed = Array.isArray(row.services) ? row.services : [];
+        expect({
+          that:
+            row.status === "running" &&
+            row.runtime_status === "running" &&
+            row.state === "running" &&
+            row.backend === "compose" &&
+            row.compose_project === runtime.composeProject &&
+            !Object.hasOwn(row, "input_diagnostic") &&
+            JSON.stringify(row.defined_services) ===
+              JSON.stringify([service]) &&
+            listed.length === 1 &&
+            isRecord(listed[0]) &&
+            listed[0].name === service &&
+            listed[0].state === "running",
+          message:
+            "hack projects --json must report the running init --native project's service and state",
+          result: during,
+        });
 
         expect({
           that:

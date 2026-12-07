@@ -160,6 +160,48 @@ test.skipIf(!tarAvailable)(
   }
 );
 
+/** Offsets in a tar stream just past each entry: its header plus padded data. */
+function entryEnds(tar: Uint8Array): number[] {
+  const ends: number[] = [];
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) {
+      break;
+    }
+    const size = Number.parseInt(
+      Buffer.from(header.subarray(124, 136))
+        .toString("latin1")
+        .replaceAll("\0", "")
+        .trim() || "0",
+      8
+    );
+    offset += 512 + Math.ceil(size / 512) * 512;
+    ends.push(offset);
+  }
+  return ends;
+}
+
+// The cut above lands wherever the second entry happens to end, which follows
+// the host's directory order (HACK-3043: a Linux runner put a zero-size entry
+// second, so the cut fell inside a header). Cut at every entry boundary and
+// inside every following header instead.
+test.skipIf(!tarAvailable)(
+  "an archive cut at an entry boundary or inside a header refuses",
+  async () => {
+    const tar = tarOf(await tree(), "gnu");
+    const ends = entryEnds(tar);
+    expect(ends.length).toBeGreaterThan(5);
+    for (const end of ends) {
+      expect(archiveDigest(tar.subarray(0, end)).exitCode).not.toBe(0);
+      expect(archiveDigest(tar.subarray(0, end + 100)).exitCode).not.toBe(0);
+    }
+    expect(
+      archiveDigest(tar.subarray(0, (ends.at(-1) ?? 0) + 512)).exitCode
+    ).toBe(0);
+  }
+);
+
 const pythonAvailable = (() => {
   try {
     return (

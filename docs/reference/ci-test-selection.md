@@ -211,6 +211,10 @@ On macOS the temp folder is behind a symlink; on Linux only the symlinked
 file mode or a path leaves the macOS pool, add it to
 `scripts/test-shard-symlink-temp-files.json`. The files that left the macOS pool
 when the table was introduced and make such an assertion are in that list.
+A file whose fixture resolves its temp root (`realpath`) before it builds any
+path may stay off that list; its `linux_stated` reason says so. The step runs
+after shard 8's own files and the planner does not balance it, so each file on
+the list lengthens shard 8.
 
 The candidate job follows its crate, its config-compiler path dependency, guest, launcher, helper/toolchain and CI
 inputs. The compiler's native host matrix follows its crate/build/toolchain/CI

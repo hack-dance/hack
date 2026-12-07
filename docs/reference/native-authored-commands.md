@@ -274,16 +274,23 @@ plan stage:
 3. It starts the VM when it is not running ([the VM for a start](#the-vm-for-a-start)).
 4. It writes "Resolving N image references." and resolves each distinct reference,
    in the order of its text, with
-   `runtime ensure-image --reference R --json` and the machine's image policy. An
-   image that is not in the VM is pulled; one that is there is not pulled again.
-   Two spellings of one image (`busybox:1.37.0` and
+   `runtime ensure-image --reference R --json --report-download` and the machine's
+   image policy. An image that is not in the VM is pulled; one that is there is not
+   pulled again. Two spellings of one image (`busybox:1.37.0` and
    `docker.io/library/busybox:1.37.0`) share one request. Each request is bounded at
    10 minutes. The pulls do not count against the project's startup budget.
+   `--report-download` is an argument of this request alone. With it the runtime
+   writes `hack.image-wait:working <pinned reference>` to stderr just before it
+   downloads an image archive from the registry and `hack.image-wait:finished
+   <pinned reference>` when that download ends, whatever its result. `up` then
+   writes "Image <reference>: not in the native VM; pulling it." once for the
+   reference the project names. An image that is loaded in the VM, and one whose
+   archive this Mac already holds, is not downloaded and gets no such line.
 5. It writes "Image <reference>: ready, resolved to sha256:<id>" for each reference
-   (a detached owner hands the line to its launcher) and passes the map from
-   reference to content ID to the planner as `image_pins`. The review is bound to
-   that map (`image_pins_hash`), the lowered workloads run the content IDs, and the
-   run's source envelope keeps the map.
+   (a detached owner hands this line and the pull line to its launcher) and passes
+   the map from reference to content ID to the planner as `image_pins`. The review
+   is bound to that map (`image_pins_hash`), the lowered workloads run the content
+   IDs, and the run's source envelope keeps the map.
 
 **A tag that moved upstream.** `ensure-image` keeps a verified tag resolution for
 the tag lifetime: 24 hours, or `HACK_NATIVE_IMAGE_TAG_TTL_SECONDS` (0 to 2592000).

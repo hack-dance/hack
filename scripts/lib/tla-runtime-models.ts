@@ -4528,6 +4528,20 @@ const contracts: readonly ModelContract[] = [
         invariant: "NoRestartOverLiveRun",
         fields: ["stoppedLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
       },
+      // PR #1378: after `hack down` leaves the pool idle, a detached worker waits
+      // 15 s before reclaiming guest memory (`sync`, `drop_caches=1`,
+      // `compact_memory=1`). Rechecking idleness and boot identity under the host
+      // provider lease at the effect boundary keeps a newly started run or later
+      // boot from being reclaimed underneath it; without that recheck, reclaim
+      // fires over a live run.
+      { name: "delayed-reclaim", negative: false, states: 351 },
+      {
+        name: "delayed-reclaim-no-recheck",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: ["reclaimedLive = TRUE", 'pool = "running"', 'run = "ready"'],
+      },
       // HACK-2477: a plain `runtime down` refuses while a run is live; only
       // `--force` stops the pool under it. Without the refusal the plain down
       // stops the pool under a ready run.

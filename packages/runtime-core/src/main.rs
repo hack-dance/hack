@@ -169,6 +169,21 @@ fn main() {
             },
         );
     }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-memory-return-worker"))
+    {
+        let code = match std::env::args_os().nth(2) {
+            Some(root) => resolve_candidate_root(Path::new(&root))
+                .and_then(|resolved| discover_candidate(&resolved))
+                .map(|candidate| {
+                    hack_runtime_core::provider::run_memory_return_worker(&candidate);
+                    0
+                })
+                .unwrap_or(1),
+            None => 1,
+        };
+        hack_runtime_core::timings::exit(code);
+    }
     if let Some(argument) = std::env::args_os()
         .nth(1)
         .and_then(|value| value.into_string().ok())

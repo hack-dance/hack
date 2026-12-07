@@ -770,12 +770,8 @@ mod tests {
     ) {
         use std::io::Write;
         use std::os::unix::net::UnixListener;
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "hack-priv-stop-{name}-{}-{}",
-            std::process::id(),
-            crate::next_test_scratch()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root =
+            crate::private_test_root(&crate::socket_test_parent(), &format!("priv-stop-{name}"));
         let path = root.join("agent.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let worker = std::thread::spawn(move || {

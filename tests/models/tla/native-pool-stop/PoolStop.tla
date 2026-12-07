@@ -181,6 +181,17 @@
 \* nstartedFor  - this `hack down` started the pool for a live owner's stop.
 \* nunconfirmed - a `hack down` ended with an unconfirmed stop and the run left.
 \* forcedOwner  - a forced stop left a native owner running.
+\* PR #1378: after `hack down` transitions a running pool to idle, a detached host
+\* worker waits 15 s and then reclaims guest memory (`sync`, `drop_caches=1`,
+\* `compact_memory=1`).
+\* reclaim       - "none" or "pending": a debounced reclaim was scheduled while the
+\*                 pool was idle and has not yet executed or been cancelled.
+\* reclaimBoot   - the pool boot the pending reclaim was scheduled for.
+\* reclaimedLive - a delayed reclaim ran while a run was live or on a different boot.
+\*   DelayedReclaim - delayed post-down reclaim exists (FALSE in every older control).
+\*   ReclaimRecheck - the worker rechecks idleness and boot identity under the host
+\*                    provider lease at the effect boundary (`execute_reclaim_if_idle`);
+\*                    FALSE is the broken control `delayed-reclaim-no-recheck`.
 EXTENDS Naturals
 CONSTANTS Fixed, Strict, ByHand, OtherBoots, RecoveryFaults, MaxBoot, MaxFaults,
           Https, OwnerRetires, ArchiveWorks, FinalizeStopped, FinishAnyBoot,
@@ -188,18 +199,19 @@ CONSTANTS Fixed, Strict, ByHand, OtherBoots, RecoveryFaults, MaxBoot, MaxFaults,
           TwoProjects, AdmitEndedBoot, NativeCrossBoot, NativeStartsPool,
           NativeMidStart, OwnerStopsEndedBoot, NativeChecksFirst, NativeBoundState,
           OwnerStopFirst, OwnerWatchesPool, CrashSeen, ExitsAsCrash,
-          HookExitsAsCrash, NativeUpStartsPool
+          HookExitsAsCrash, NativeUpStartsPool, DelayedReclaim, ReclaimRecheck
 
 VARIABLES pool, boot, run, runBoot, owner, pub, faults, recovering, https,
           httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive,
-          downOverLive, nrun, nrunBoot, nowner, nbound, nwasted, nstartedFor,
-          nunconfirmed, forcedOwner, nhooks
+          downOverLive, reclaim, reclaimBoot, reclaimedLive, nrun, nrunBoot,
+          nowner, nbound, nwasted, nstartedFor, nunconfirmed, forcedOwner, nhooks
 X == <<nstartedFor, nunconfirmed, forcedOwner, nhooks>>
 N == <<nrun, nrunBoot, nowner, nbound, nwasted, X>>
+M == <<reclaim, reclaimBoot, reclaimedLive>>
 vars == <<pool, boot, run, runBoot, owner, pub, faults, recovering, https,
           httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive,
-          downOverLive, N>>
-R == <<restart, stoppedLive, downOverLive, N>>
+          downOverLive, M, N>>
+R == <<restart, stoppedLive, downOverLive, M, N>>
 P == <<port, overListener, R>>
 H == <<https, httpsBoot, fin, finBoot, P>>
 
@@ -214,6 +226,7 @@ TypeOK ==
     /\ port \in {"free", "timewait", "listener"} /\ overListener \in BOOLEAN
     /\ restart \in {"none", "checked"} /\ stoppedLive \in BOOLEAN
     /\ downOverLive \in BOOLEAN
+    /\ reclaim \in {"none", "pending"} /\ reclaimBoot \in 0..MaxBoot /\ reclaimedLive \in BOOLEAN
     /\ nrun \in {"none", "preparing", "ready", "removed"} /\ nrunBoot \in 0..MaxBoot
     /\ nowner \in {"none", "live", "dead", "gone"} /\ nbound \in BOOLEAN /\ nwasted \in BOOLEAN
     /\ nstartedFor \in BOOLEAN /\ nunconfirmed \in BOOLEAN /\ forcedOwner \in BOOLEAN
@@ -225,6 +238,7 @@ Init ==
     /\ https = "none" /\ httpsBoot = 0 /\ fin = FALSE /\ finBoot = 0
     /\ port = "free" /\ overListener = FALSE
     /\ restart = "none" /\ stoppedLive = FALSE /\ downOverLive = FALSE
+    /\ reclaim = "none" /\ reclaimBoot = 0 /\ reclaimedLive = FALSE
     /\ nrun = "none" /\ nrunBoot = 0 /\ nowner = "none"
     /\ nbound = FALSE /\ nwasted = FALSE
     /\ nstartedFor = FALSE /\ nunconfirmed = FALSE /\ forcedOwner = FALSE
@@ -271,7 +285,7 @@ RuntimeDown ==
     /\ pool' = "stopped" /\ faults' = faults + 1
     /\ downOverLive' = (downOverLive \/ AnyLive)
     /\ UNCHANGED <<boot, run, runBoot, owner, pub, recovering>>
-    /\ UNCHANGED <<https, httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive, N>>
+    /\ UNCHANGED <<https, httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive, M, N>>
 \* With a live run it refuses (`runtime_down_live_runs`, naming the run): nothing changes.
 RuntimeDownRefused ==
     /\ DownRefuses /\ pool = "running" /\ AnyLive
@@ -289,7 +303,7 @@ RuntimeDownForce ==
           /\ forcedOwner' = (forcedOwner \/ (left /\ ~OwnerWatchesPool))
     /\ UNCHANGED <<boot, run, runBoot, owner, pub, recovering>>
     /\ UNCHANGED <<https, httpsBoot, fin, finBoot, port, overListener, restart,
-                   stoppedLive, downOverLive>>
+                   stoppedLive, downOverLive, M>>
     /\ UNCHANGED <<nrun, nrunBoot, nbound, nwasted, nstartedFor, nunconfirmed, nhooks>>
 \* The VM or its provider dies (or the host reboots).
 Crash ==
@@ -439,7 +453,7 @@ Idle == run /= "ready" /\ ~NativeLive /\ ~fin /\ ~recovering
 RestartCheck ==
     /\ IdleRestart /\ Fault /\ restart = "none" /\ pool = "running" /\ Idle
     /\ restart' = "checked" /\ faults' = faults + 1
-    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, recovering, stoppedLive, downOverLive, N>>
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, recovering, stoppedLive, downOverLive, M, N>>
     /\ UNCHANGED <<https, httpsBoot, fin, finBoot, port, overListener>>
 \* The stop: the guest and every container in it stop; the share is added and the
 \* other project's start boots the pool later (RuntimeUp).
@@ -447,19 +461,46 @@ RestartStop ==
     /\ restart = "checked" /\ pool = "running" /\ (SecondCheck => Idle)
     /\ pool' = "stopped" /\ restart' = "none"
     /\ stoppedLive' = (stoppedLive \/ AnyLive)
-    /\ UNCHANGED <<boot, run, runBoot, owner, pub, faults, recovering, downOverLive, N>>
+    /\ UNCHANGED <<boot, run, runBoot, owner, pub, faults, recovering, downOverLive, M, N>>
     /\ UNCHANGED <<https, httpsBoot, fin, finBoot, port, overListener>>
 \* The second check refuses, or the pool changed meanwhile: nothing is stopped.
 RestartRefused ==
     /\ restart = "checked" /\ (~Idle \/ pool /= "running")
     /\ restart' = "none"
-    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering, stoppedLive, downOverLive, N>>
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering, stoppedLive, downOverLive, M, N>>
     /\ UNCHANGED <<https, httpsBoot, fin, finBoot, port, overListener>>
 Restart == RestartCheck \/ RestartStop \/ RestartRefused
 
+\* PR #1378: delayed post-down memory return. Scheduled while the running pool is
+\* idle (`OwnedGuest::drop`), then executed after the 15 s debounce by the detached
+\* worker under the host provider lease (`execute_reclaim_if_idle`). The model lets
+\* a new start or reboot occur while `reclaim = "pending"`, as if no connect-time
+\* cancellation ran, so it checks what the effect-boundary recheck guards on its own.
+ReclaimSchedule ==
+    /\ DelayedReclaim /\ Fault /\ reclaim = "none" /\ pool = "running" /\ Idle
+    /\ reclaim' = "pending" /\ reclaimBoot' = boot /\ faults' = faults + 1
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, recovering,
+                   https, httpsBoot, fin, finBoot, port, overListener,
+                   restart, stoppedLive, downOverLive, reclaimedLive, N>>
+ReclaimRun ==
+    /\ reclaim = "pending" /\ pool = "running"
+    /\ ReclaimRecheck => (Idle /\ reclaimBoot = boot)
+    /\ reclaim' = "none" /\ reclaimBoot' = 0
+    /\ reclaimedLive' = (reclaimedLive \/ AnyLive \/ reclaimBoot /= boot)
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
+                   https, httpsBoot, fin, finBoot, port, overListener,
+                   restart, stoppedLive, downOverLive, N>>
+ReclaimCancel ==
+    /\ reclaim = "pending" /\ (~Idle \/ pool /= "running" \/ reclaimBoot /= boot)
+    /\ reclaim' = "none" /\ reclaimBoot' = 0
+    /\ UNCHANGED <<pool, boot, run, runBoot, owner, pub, faults, recovering,
+                   https, httpsBoot, fin, finBoot, port, overListener,
+                   restart, stoppedLive, downOverLive, reclaimedLive, N>>
+Reclaim == ReclaimSchedule \/ ReclaimRun \/ ReclaimCancel
+
 \* --- The native-authored project (TwoProjects, HACK-2715) ------------------
 NU == <<pool, boot, run, runBoot, owner, pub, faults, recovering>>
-NH == <<https, httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive, downOverLive>>
+NH == <<https, httpsBoot, fin, finBoot, port, overListener, restart, stoppedLive, downOverLive, M>>
 \* Its `hack up` on a running pool (on any other pool it starts the pool first:
 \* `NativeRuntimeUp`, HACK-3007). It admits the Compose run in any boot, as
 \* Compose admission counts an ended boot's containers. Its receipt is written
@@ -605,7 +646,7 @@ User == Up \/ Down \/ PoolRecover \/ (ByHand /\ RuntimeUp)
 
 PoolDown == RuntimeDown \/ RuntimeDownRefused \/ RuntimeDownForce
 Next == PoolDown \/ Crash \/ OwnerCrash \/ OwnerNotices \/ OwnerRetire \/ RuntimeUp
-        \/ TimeWaitEnds \/ Listen \/ ListenerExits \/ User \/ Restart
+        \/ TimeWaitEnds \/ Listen \/ ListenerExits \/ User \/ Restart \/ Reclaim
         \/ NativeUser \/ NativeProgress \/ NativeOwnerCrash \/ NativeOwnerNotices
 Spec == Init /\ [][Next]_vars
 \* User commands keep being tried; the owner notices its guest is gone.
@@ -630,6 +671,8 @@ NoDeadEnd == Settled \/ ENABLED User \/ ENABLED OwnerNotices \/ ENABLED OwnerRet
 NoArchiveOverListener == ~overListener
 \* HACK-2535: a run that became live before the idle restart's stop is never stopped by it.
 NoRestartOverLiveRun == ~stoppedLive
+\* PR #1378: a delayed post-down reclaim never runs over a live run or a different boot.
+NoReclaimOverLiveRun == ~reclaimedLive
 \* HACK-2477: only `runtime down --force` stops the pool under a live run.
 NoDownOverLiveRun == ~downOverLive
 \* HACK-2715: from every reachable state this project can come up again by its

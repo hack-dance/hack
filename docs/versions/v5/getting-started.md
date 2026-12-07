@@ -139,7 +139,9 @@ hack logs --follow
 ```
 
 The first command prints recent lines. The second keeps watching; Ctrl-C stops
-watching, not the project. Logs can contain secret values, so don't paste raw
+watching, not the project. Plain `hack logs` follows in a terminal; without one
+(a script, a CI job, an agent) or with `--no-interactive`, it prints what exists
+and exits unless you pass `--follow`. Logs can contain secret values, so don't paste raw
 logs into a public issue.
 
 ```sh
@@ -150,6 +152,12 @@ This stops the project. It keeps named volumes, so your data survives, and it
 leaves the shared proxy running for other projects. In a foreground `hack up`,
 Ctrl-C also stops the project, but skips `down` hooks; use `hack down` when the
 project declares them.
+
+A native-format project (`"schema_version": 1` in `.hack/hack.config.json`)
+accepts both forms too. Its foreground `hack up` prints the address line and then
+follows the service logs; Ctrl-C there runs the same stop as `hack down`, down
+hooks included. `hack up --detach`, `hack restart` and `hack down` end with the
+same closing lines as above.
 
 ## Next steps
 

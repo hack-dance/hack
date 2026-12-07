@@ -623,10 +623,14 @@ test("active candidate edits and rollback conflicts retain pending evidence and 
     await store.publish({ generation, binary: await compiler() });
     const active = join(context.projectRoot, ".hack/hack.project.json");
     await writeFile(active, CANARY);
-    await refusal(store.loadActive());
-    await refusal(store.rollback());
+    await refusal(store.loadActive(), "E_LEGACY_ADOPTION_EDITED");
+    // Rollback archives an edit (HACK-2905) but never over an occupied slot.
+    const occupied = await artifactPath("originals/native.edited");
+    await writeFile(occupied, "occupied", { mode: 0o600 });
+    await refusal(store.rollback(), "E_LEGACY_ADOPTION_CHANGED");
     expect(await readFile(active, "utf8")).toBe(CANARY);
-    expect((await readReceipt()).publication.phase).toBe("active");
+    expect(await readFile(occupied, "utf8")).toBe("occupied");
+    expect((await readReceipt()).publication.phase).toBe("rolling-back");
   } finally {
     await store.close();
   }

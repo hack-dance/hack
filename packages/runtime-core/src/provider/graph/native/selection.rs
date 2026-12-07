@@ -96,6 +96,21 @@ struct SourceInput {
     env_metadata: EnvMetadata,
     #[serde(default)]
     hook_permit: Option<hooks::Pin>,
+    /// The frontend takes an HTTPS lease for the project's one route, so the
+    /// owner may admit and publish it. Ordinary sources and finite-hook
+    /// sources (version 3) only; a host-process source (version 5) refuses it.
+    #[serde(default)]
+    publish_route: bool,
+    /// The machine's routing domain the frontend acquired, so this review
+    /// resolves the same hostnames as the frontend's own. Accepted on the
+    /// same sources as `publish_route`.
+    #[serde(default)]
+    global_domain: Option<String>,
+    /// Authored image references the frontend resolved, each to the content
+    /// ID it found or pulled (HACK-3008). Accepted on every source version;
+    /// absent or empty, selection is exactly what it was without the field.
+    #[serde(default)]
+    image_pins: native::ImagePins,
 }
 /// Tagged public native-source selection, with no Compose or private-value fields.
 pub struct Source {
@@ -126,6 +141,16 @@ impl Source {
         } else {
             input.version == 2
         }) || (execution.is_none() && raw.get("hook_permit").is_some())
+            // HACK-2947: a finite-hook source may carry the route fields; a
+            // host-process source still may not.
+            || (execution.is_some()
+                && input.version != 3
+                && (input.publish_route || input.global_domain.is_some()))
+            || input
+                .global_domain
+                .as_ref()
+                .is_some_and(|domain| domain.is_empty() || domain.len() > 253)
+            || !native::valid_image_pins(&input.image_pins)
             || !matches!(input.kind, SourceKind::NativeGraphSource)
             || !super::hex(&input.run, 32)
         {
@@ -165,8 +190,11 @@ impl Source {
                 explicit_overlay,
                 metadata: self.input.env_metadata,
                 deadline,
+                publish_route: self.input.publish_route,
+                global_domain: self.input.global_domain.as_deref(),
             },
             self.hooks,
+            &self.input.image_pins,
         )?;
         selected.source = Some((self.path, self.snapshot));
         selected.assert_fresh(candidate)?;
@@ -343,11 +371,19 @@ pub struct Options<'a> {
     pub metadata: EnvMetadata,
     /// Original ingress deadline, before authored selection and private preparation.
     pub deadline: Instant,
+    /// Admit the project's one supported route; the caller's owner publishes it
+    /// before reporting ready. With a frontend hook permit only when the
+    /// permit names no host processes.
+    pub publish_route: bool,
+    /// The global routing domain for the compiler request; the compiler
+    /// validates it. `None` leaves the project's own domain or the default.
+    pub global_domain: Option<&'a str>,
 }
 
 /// Opaque, ephemeral authored selection. No Debug/Serialize or raw request getter.
 pub struct Selected {
     pub(super) project_source: Option<super::source::Selection>,
+    publish_route: bool,
     source: Option<(PathBuf, Document)>,
     hooks: Option<hooks::Permit>,
     candidate_root: PathBuf,
@@ -362,6 +398,11 @@ pub struct Selected {
     request: Vec<u8>,
     profiles: Vec<String>,
     review: native_input::Review,
+    /// The review of the authored files before any image pin: what a fresh
+    /// compile at preparation must reproduce. Equal to `review` without pins.
+    authored_review: native_input::Review,
+    /// The caller's image pins, applied again to the freshly prepared inputs.
+    image_pins: native::ImagePins,
     deadline: Deadline,
 }
 /// Value-free authored input fence retained by the live owner for read-only control.
@@ -398,11 +439,18 @@ impl ReadPin {
             || workspace.namespace != self.review.scope().namespace
             || directory(&self.root)? != self.root_identity
             || directory(&self.root.join(".hack"))? != self.hack_identity
+            // The authored inputs are pinned by their bytes (HACK-2927): an
+            // editor's rename-over save of identical bytes keeps the live
+            // selection, and any changed byte still refuses. The private
+            // source and hook permits above stay pinned by identity.
             || document(&self.root.join(self.project_file), true)?
                 .0
-                .as_ref()
-                != Some(&self.project)
-            || document(&self.root.join(".hack/hack.local.json"), false)?.0 != self.local
+                .map(|document| document.digest)
+                != Some(self.project.digest)
+            || document(&self.root.join(".hack/hack.local.json"), false)?
+                .0
+                .map(|document| document.digest)
+                != self.local.as_ref().map(|document| document.digest)
             || git_marker(&self.root)? != self.git
         {
             return Err(refused());
@@ -476,15 +524,28 @@ impl Selected {
                 profiles: &self.profiles,
                 managed_values: values,
             },
-            scope: self.review.scope(),
-            expected_review: &self.review,
+            scope: self.authored_review.scope(),
+            expected_review: &self.authored_review,
             deadline: self.remaining()?,
         };
         let prepared = if let Some(hooks) = &self.hooks {
-            native_input::prepare_frontend(options, &hooks.capability())?
+            if self.publish_route {
+                native_input::prepare_frontend_routed(
+                    options,
+                    &hooks.capability(),
+                    &native::RoutePermit::publishing_owner(),
+                )?
+            } else {
+                native_input::prepare_frontend(options, &hooks.capability())?
+            }
+        } else if self.publish_route {
+            native_input::prepare_routed(options, &native::RoutePermit::publishing_owner())?
         } else {
             native_input::prepare(options)?
         };
+        // HACK-3008: the fresh inputs run the same content IDs the review was
+        // made with, or preparation is stale.
+        let prepared = prepared.pin_images(&self.image_pins, &self.review)?;
         self.assert_fresh(candidate)?;
         Ok(Prepared {
             selected: self,
@@ -525,12 +586,13 @@ impl Prepared {
 }
 
 pub fn select(candidate: &Candidate, options: Options<'_>) -> Result<Selected, CandidateError> {
-    select_frontend(candidate, options, None)
+    select_frontend(candidate, options, None, &native::ImagePins::new())
 }
 fn select_frontend(
     candidate: &Candidate,
     options: Options<'_>,
     hooks: Option<hooks::Permit>,
+    image_pins: &native::ImagePins,
 ) -> Result<Selected, CandidateError> {
     let deadline = Deadline::from_instant(options.deadline)?;
     if !super::hex(options.run, 32)
@@ -570,25 +632,52 @@ fn select_frontend(
             primary_local: None,
             checkout_local,
             explicit_overlay: options.explicit_overlay,
-            global_domain: None,
+            global_domain: options.global_domain.map(str::to_owned),
             explicit_domain: None,
             branch: options.branch.map(str::to_owned),
             env_metadata: options.metadata,
         },
     )
     .map_err(|_| refused())?;
-    let inputs = if let Some(hooks) = &hooks {
+    let mut inputs = if let Some(hooks) = &hooks {
         hooks.verify()?;
-        native::review_frontend(&writer.0, options.profiles, &hooks.capability())?
+        if options.publish_route {
+            // HACK-2947: a hook owner publishes the route like the plain graph
+            // owner. The review refuses a permit that names host processes.
+            native::review_frontend_routed(
+                &writer.0,
+                options.profiles,
+                &hooks.capability(),
+                &native::RoutePermit::publishing_owner(),
+            )?
+        } else {
+            native::review_frontend(&writer.0, options.profiles, &hooks.capability())?
+        }
+    } else if options.publish_route {
+        native::review_routed(
+            &writer.0,
+            options.profiles,
+            &native::RoutePermit::publishing_owner(),
+        )?
     } else {
         native::review_inputs(&writer.0, options.profiles)?
     };
     if matches!(git, GitMarker::Linked(_)) && inputs.local_resolution.inherit_local {
         return Err(refused());
     }
+    let scope = native_input::Scope {
+        namespace: &workspace.namespace,
+        run: options.run,
+    };
+    let authored_review = native_input::Review::new(scope, inputs.review_identity())?;
+    // HACK-3008: a caller that resolved a tag or a `repository@sha256:` digest
+    // hands over the content ID it found or pulled; that ID runs, and the
+    // review binds it.
+    inputs.pin_images(image_pins)?;
     // The consumer runs only immutable `sha256:` content IDs. A tag or a
-    // `repository@sha256:` digest is not one, so plan/frontend-plan refuse it with
-    // the lowering's own closed code, before startup reserves any intent or source.
+    // `repository@sha256:` digest that no pin resolved is not one, so
+    // plan/frontend-plan refuse it with the lowering's own closed code, before
+    // startup reserves any intent or source.
     if inputs
         .workloads
         .values()
@@ -596,15 +685,14 @@ fn select_frontend(
     {
         return Err(super::refused());
     }
-    let review = native_input::Review::new(
-        native_input::Scope {
-            namespace: &workspace.namespace,
-            run: options.run,
-        },
-        inputs.review_identity(),
-    )?;
+    let review = if image_pins.is_empty() {
+        authored_review.clone()
+    } else {
+        native_input::Review::new(scope, inputs.review_identity())?
+    };
     let selected = Selected {
         project_source: super::source::Selection::new(root, &inputs)?,
+        publish_route: options.publish_route,
         hooks,
         source: None,
         candidate_root: candidate.state_root.clone(),
@@ -619,6 +707,8 @@ fn select_frontend(
         request: writer.0,
         profiles: options.profiles.to_owned(),
         review,
+        authored_review,
+        image_pins: image_pins.clone(),
         deadline,
     };
     selected.assert_fresh(candidate)?;

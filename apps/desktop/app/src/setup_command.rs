@@ -60,6 +60,44 @@ fn owned_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
+/// Drive: press the current step's Run, through the same path as a click.
+/// Errors say why nothing started; a refusal after the click (a blocked
+/// login install, a refused preflight) is the step's own line.
+#[cfg(hack_terminal)]
+pub(crate) fn press_run(
+    app: &mut HackApp,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<HackApp>,
+) -> Result<(), String> {
+    let step = app.setup_flow.step().ok_or("Setup is not on a step")?;
+    let remedy = step
+        .remedy_card(&app.setup.report)
+        .map(|card| card.remedy.clone())
+        .ok_or("this step offers no command")?;
+    let control =
+        for_step(step, &app.setup.report, &remedy).ok_or("this step offers no command")?;
+    if remedy == Remedy::Run(SafeAction::InstallDaemon) {
+        app.run_install_daemon_in_drawer(control, window, cx);
+        return Ok(());
+    }
+    if let CommandAvailability::Blocked(why) | CommandAvailability::VersionMismatch(why) =
+        &control.availability
+    {
+        return Err(why.clone());
+    }
+    let epoch = app.setup.source_epoch();
+    if app.run_drawer_command(
+        control,
+        move |app, completion, cx| app.setup_drawer_finished(epoch, step, completion, cx),
+        window,
+        cx,
+    ) {
+        Ok(())
+    } else {
+        Err("the terminal drawer did not start".into())
+    }
+}
+
 pub(super) fn control_id(step: Step) -> String {
     format!("{CONTROL_PREFIX}{}", step.id())
 }
@@ -76,11 +114,39 @@ pub(super) fn render(
     let running = matches!(state, StepState::Running | StepState::Password);
     let busy = app.machine.busy() || running;
     #[cfg(hack_terminal)]
-    if *remedy != Remedy::Run(SafeAction::InstallDaemon) {
-        // Login service installation keeps its dedicated runner's fresh
-        // service-manager and home ownership preflight.
+    if *remedy == Remedy::Run(SafeAction::InstallDaemon) {
+        // Login service installation runs in the drawer too, after its fresh
+        // ownership preflight. When it cannot run, the button is disabled
+        // and the reason is one line under it.
+        let blocker = app.setup_action_blocker(SafeAction::InstallDaemon);
+        let control = crate::command_control::render_with_run(
+            control,
+            busy || blocker.is_some(),
+            app,
+            ui,
+            cx,
+            |app, props, window, cx| app.run_install_daemon_in_drawer(props, window, cx),
+        );
+        return Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(space::S4)
+                .child(control)
+                .children(blocker.filter(|_| !running).map(|why| {
+                    div()
+                        .id("setup-login-blocked")
+                        .type_step(text::SMALL)
+                        .text_color(ui.p.text_secondary)
+                        .child(why)
+                }))
+                .into_any_element(),
+        );
+    }
+    #[cfg(hack_terminal)]
+    {
         let epoch = app.setup.source_epoch();
-        return Some(crate::command_control::render(
+        Some(crate::command_control::render(
             control,
             busy,
             app,
@@ -89,17 +155,60 @@ pub(super) fn render(
             move |app, completion, cx| {
                 app.setup_drawer_finished(epoch, step, completion, cx);
             },
-        ));
+        ))
     }
+    #[cfg(not(hack_terminal))]
+    {
+        render_without_drawer(app, step, control, remedy, state, busy, running, ui, cx)
+    }
+}
+
+/// Builds without the terminal drawer run fixed actions directly and admin
+/// steps in the user's terminal. A fixed action that cannot start is a
+/// disabled button with its reason under it.
+#[cfg(not(hack_terminal))]
+#[allow(clippy::too_many_arguments)]
+fn render_without_drawer(
+    app: &HackApp,
+    step: Step,
+    control: CommandControl,
+    remedy: &Remedy,
+    state: StepState,
+    busy: bool,
+    running: bool,
+    ui: &Ui,
+    cx: &mut Context<HackApp>,
+) -> Option<AnyElement> {
+    let blocker = match remedy {
+        Remedy::Run(action) => app.setup_action_blocker(*action),
+        _ => None,
+    };
     let fallback = render_fallback(
         control,
         remedy,
-        busy,
+        busy || blocker.is_some(),
         running,
         state == StepState::Failed,
         ui,
         cx,
     );
+    if let Some(why) = blocker.filter(|_| !running) {
+        return Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(space::S4)
+                .child(fallback)
+                .child(
+                    div()
+                        .id("setup-action-blocked")
+                        .type_step(text::SMALL)
+                        .text_color(ui.p.text_secondary)
+                        .child(why),
+                )
+                .into_any_element(),
+        );
+    }
     if matches!(remedy, Remedy::Admin(_)) && !running {
         let note = match step {
             Step::Domains => "May ask for your password to set up local domains.",
@@ -124,6 +233,8 @@ pub(super) fn render(
     Some(fallback)
 }
 
+// Builds with the terminal drawer never take this path.
+#[cfg_attr(hack_terminal, allow(dead_code))]
 fn render_fallback(
     control: CommandControl,
     remedy: &Remedy,

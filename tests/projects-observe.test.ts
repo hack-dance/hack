@@ -156,9 +156,12 @@ test("observe default preserves HOME and Hack home and never contacts Docker", a
     const native = payload.projects.find(
       (row: { name: string }) => row.name === "native-app"
     );
-    expect(native.backend).toBe("native");
+    // HACK-3022: a native-format project on the Compose engine is observed
+    // from the Compose runtime, which this default does not read.
+    expect(native.backend).toBe("compose");
     expect(native.state).toBe("unknown");
-    expect(native.state_reason).toBe("native-observer-required");
+    expect(native.state_reason).toBe("observation-unavailable");
+    expect(native.status).toBe("unknown");
     expect(native.started_at).toBeNull();
     expect(native.services).toEqual([]);
     expect(
@@ -209,9 +212,12 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
         (row: { name: string }) => row.name === "native-app"
       )
     ).toMatchObject({
-      backend: "native",
+      // No container carries its instance name: stopped, with no services
+      // declared in its file to report.
+      backend: "compose",
       state: "unknown",
-      state_reason: "observation-unavailable",
+      state_reason: null,
+      status: "stopped",
       services: [],
     });
     expect(

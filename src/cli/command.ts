@@ -342,6 +342,8 @@ export function findPassthroughStart(
 interface ScannedInvocation {
   readonly command: AnyCommandSpec | null;
   readonly childStart: number | null;
+  /** Names of the commands on the path to `command`. */
+  readonly path: readonly string[];
 }
 
 /**
@@ -365,6 +367,7 @@ function scanInvocation(
     subcommands: cli.commands,
     separated: false,
     positionalIndex: 0,
+    path: [],
   };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i] ?? "";
@@ -374,6 +377,7 @@ function scanInvocation(
         return {
           command: state.command,
           childStart: step === "child" ? i : null,
+          path: state.path,
         };
       }
     } else if (token === "--") {
@@ -388,7 +392,19 @@ function scanInvocation(
       i += 1;
     }
   }
-  return { command: state.command, childStart: null };
+  return { command: state.command, childStart: null, path: state.path };
+}
+
+/**
+ * The command path argv names, read the way the parser reads it: option
+ * values are skipped, and scanning stops at the command's own positionals or
+ * a passthrough child. Used to choose the help shown after a parse error.
+ */
+export function scannedCommandPath(
+  cli: CliSpec,
+  argv: readonly string[]
+): readonly string[] {
+  return scanInvocation(cli, argv).path;
 }
 
 interface ScanState {
@@ -398,6 +414,8 @@ interface ScanState {
   separated: boolean;
   /** Index among the resolved command's own positionals. */
   positionalIndex: number;
+  /** Names of the commands matched so far. */
+  path: string[];
 }
 
 /**
@@ -413,6 +431,7 @@ function scanPositional(
   if (next) {
     state.command = next;
     state.subcommands = next.subcommands;
+    state.path.push(next.name);
     return "next";
   }
   const start = state.separated

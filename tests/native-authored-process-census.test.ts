@@ -154,6 +154,32 @@ async function standin(
   }
 }
 
+test("HACK-2908: a route publisher that stayed in the dead owner's session vetoes recovery; one in its own session does not", () => {
+  // Seen on a real VM: the owner of a routed native-format run was killed and
+  // its publisher, alive until the cleanup stops it, had only its own group.
+  // The runtime now starts that publisher in a session of its own
+  // (`session_publisher_command`), which this rule then leaves alone.
+  const publisher = {
+    pid: 456,
+    parent: 1,
+    group: 456,
+    state: "live" as const,
+    uid: 501,
+    birth: "Fri Oct 9 12:00:01 2026",
+    executable: "/bin/sleep",
+  };
+  expect(() =>
+    requireNativeAuthoredProcessQuiescent(original, [
+      { ...publisher, session: original.session },
+    ])
+  ).toThrow();
+  expect(() =>
+    requireNativeAuthoredProcessQuiescent(original, [
+      { ...publisher, session: "456" },
+    ])
+  ).not.toThrow();
+});
+
 const censusTest = test.skipIf(process.platform !== "darwin");
 censusTest(
   "proven disappearance discards the entire attempt and requires two fresh complete censuses",

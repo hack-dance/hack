@@ -85,7 +85,8 @@ export async function assertProjectEnvLayerPath(opts: {
     if (
       within !== ".." &&
       !within.startsWith(`..${sep}`) &&
-      !isAbsolute(within)
+      !isAbsolute(within) &&
+      !(await nativeLayerEntryIsLink(opts))
     ) {
       return;
     }
@@ -93,4 +94,31 @@ export async function assertProjectEnvLayerPath(opts: {
     // Fail closed, including dangling outside links, loops and inspection errors.
   }
   throw new ProjectEnvLayerRefusalError(opts.path);
+}
+
+/**
+ * The native engine reads a layer only when the entry itself is a regular
+ * file (HACK-2904), so for a native-format project env commands refuse a
+ * linked layer too instead of reading or writing what its start refuses.
+ */
+async function nativeLayerEntryIsLink(opts: {
+  readonly projectRoot: string;
+  readonly path: string;
+}): Promise<boolean> {
+  const entry = await lstat(opts.path).catch((error: unknown) => {
+    if (isRecord(error) && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  });
+  if (!entry?.isSymbolicLink()) {
+    return false;
+  }
+  const { inspectProjectInputsAtRoot } = await import(
+    "./project-input-selection.ts"
+  );
+  return (
+    (await inspectProjectInputsAtRoot({ projectRoot: opts.projectRoot }))
+      .kind === "native"
+  );
 }

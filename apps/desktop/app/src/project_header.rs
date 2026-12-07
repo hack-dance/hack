@@ -747,10 +747,10 @@ impl HackApp {
                         .child(icon(Glyph::Branch, px(12.), p.text_secondary))
                         .child(uncommitted.to_string())
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        // Until Config › Not committed exists, the list opens here.
+                        // The list lives in Config › Not committed.
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.set_tab(TAB_CHANGES, cx);
+                            this.show_not_committed(cx);
                         })),
                 );
             }

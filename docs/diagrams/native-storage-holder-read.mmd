@@ -1,0 +1,37 @@
+---
+title: HolderRead · busy engine read
+---
+stateDiagram-v2
+  direction TB
+  classDef live stroke-width:1.6px
+  [*] --> list
+  list --> inspect : List
+  inspect --> close : Inspect [all present]
+  inspect --> retry : Inspect [one gone]
+  close --> accepted : Close [same lists]
+  close --> retry : Close [lists differ]
+  state retry <<choice>>
+  retry --> list : Retry [more left]
+  retry --> refused : Retry [none left]
+  accepted --> [*]
+  refused --> [*]
+  note right of list
+    Each attempt takes a new list
+    and keeps nothing from the
+    last. Other containers appear
+    or vanish at any step.
+  end note
+  note right of accepted
+    INV Safe: all containers of
+    the first list stayed to the
+    second, and each holder among
+    them was read in this attempt.
+  end note
+  note left of refused
+    engine-inventory-changed.
+    Limit: 8 attempts in the
+    code, 3 in the model.
+  end note
+  class list,inspect,close live
+  class accepted ok
+  class refused fail

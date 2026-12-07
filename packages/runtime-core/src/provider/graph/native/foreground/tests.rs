@@ -59,6 +59,8 @@ impl Fixture {
                 explicit_overlay: None,
                 metadata,
                 deadline: Instant::now() + Duration::from_secs(60),
+                publish_route: false,
+                global_domain: None,
             },
         )
         .unwrap()
@@ -144,6 +146,8 @@ fn authored_interactive_exec_half_close_child() {
                 workdir: None,
             }),
             one_off: None,
+            environment: None,
+            terminal_environment: false,
         },
         budget,
     )
@@ -1201,7 +1205,7 @@ fn interactive_handoff_failures_keep_only_the_attempted_session() {
             ..options
         };
         assert!(
-            interactive(&fixture.candidate, &invalid, [43, 91], &leash)
+            interactive(&fixture.candidate, &invalid, [43, 91], &leash, false)
                 .err()
                 .unwrap()
                 .session()
@@ -1210,7 +1214,7 @@ fn interactive_handoff_failures_keep_only_the_attempted_session() {
         assert!(publication.accept().unwrap().is_none());
         std::thread::scope(|scope| {
             let caller =
-                scope.spawn(|| interactive(&fixture.candidate, &options, [43, 91], &leash));
+                scope.spawn(|| interactive(&fixture.candidate, &options, [43, 91], &leash, false));
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut stream = loop {
                 if let Some(stream) = publication.accept().unwrap() {
@@ -1314,6 +1318,7 @@ fn finite_exec_wire_authenticates_owner_member_and_binary_nonzero_completion() {
                 "web",
                 &["tool".into(), "$literal; space".into(), "".into()],
                 Some("/app"),
+                None,
             )
             .unwrap()
         });
@@ -1379,7 +1384,7 @@ fn finite_exec_wire_authenticates_owner_member_and_binary_nonzero_completion() {
         assert_eq!(value["result"]["exec"]["stdout_base64"], "AP9B");
     });
     publication.finish().unwrap();
-    assert!(exec(&fixture.candidate, RUN, "web", &["true".into()], None).is_err());
+    assert!(exec(&fixture.candidate, RUN, "web", &["true".into()], None, None).is_err());
 }
 
 #[test]
@@ -1406,6 +1411,7 @@ fn finite_one_off_wire_authenticates_owner_member_fresh_container_and_binary_non
                 "web",
                 &["tool".into(), "$literal; space".into(), "".into()],
                 Some("/app"),
+                None,
             )
             .unwrap()
         });
@@ -1493,7 +1499,7 @@ fn finite_one_off_wire_authenticates_owner_member_fresh_container_and_binary_non
         assert_eq!(value["result"]["one_off"]["name"], name);
     });
     publication.finish().unwrap();
-    assert!(one_off(&fixture.candidate, RUN, "web", &["true".into()], None).is_err());
+    assert!(one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None).is_err());
 }
 
 #[test]
@@ -1558,8 +1564,10 @@ fn live_read_input_pin_refuses_authored_and_local_replacement_without_new_prepar
     let original = fs::read(&path).unwrap();
     fs::write(&path, b"changed").unwrap();
     assert!(pin.verify(&fixture.candidate).is_err());
+    // HACK-2927: the authored file is pinned by its bytes, so restoring the
+    // original bytes (a new write, new times) is the same selection again.
     fs::write(&path, original).unwrap();
-    assert!(pin.verify(&fixture.candidate).is_err());
+    pin.verify(&fixture.candidate).unwrap();
     let fixture = Fixture::new();
     let pin = fixture.prepared().read_pin();
     fs::write(fixture.project.join(".hack/hack.local.json"), b"{}").unwrap();
@@ -1700,8 +1708,8 @@ fn a_requester_whose_owner_is_gone_before_the_write_answers_not_started() {
     let receipt = fixture.receipt();
     // No publication: the owner's pin does not exist.
     for result in [
-        exec(&fixture.candidate, RUN, "web", &["true".into()], None),
-        one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+        exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
+        one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
     ] {
         let error = result.err().unwrap();
         assert_eq!(error.code, "native_graph_foreground", "{}", error.message);
@@ -1738,7 +1746,7 @@ fn a_requester_whose_owner_is_gone_before_the_write_answers_not_started() {
         expected_container: None,
         expected_generation: None,
     };
-    let error = interactive(&fixture.candidate, &options, [43, 91], &leash)
+    let error = interactive(&fixture.candidate, &options, [43, 91], &leash, false)
         .err()
         .unwrap();
     assert_eq!(error.code, "graph_authored_command_not_started");
@@ -1781,8 +1789,8 @@ fn a_command_left_in_the_backlog_of_an_owner_that_ended_through_cleanup_is_not_s
         let root = journal::reserve(&fixture.candidate, &receipt).unwrap();
         std::thread::scope(|scope| {
             let caller = scope.spawn(|| match action {
-                Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None),
-                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+                Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
+                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
             });
             pending_connection(&publication);
             end_through_cleanup(publication, &root, &receipt);
@@ -1804,7 +1812,7 @@ fn a_stale_pin_with_a_dead_socket_is_not_started() {
     let receipt = admitted(fixture.receipt());
     let _publication = owner::Publication::bind(&fixture.candidate, &receipt.review).unwrap();
     fs::remove_file(fixture.owner_root().join("control.sock")).unwrap();
-    let error = exec(&fixture.candidate, RUN, "web", &["true".into()], None)
+    let error = exec(&fixture.candidate, RUN, "web", &["true".into()], None, None)
         .err()
         .unwrap();
     assert_eq!(
@@ -1846,7 +1854,7 @@ fn an_interactive_request_left_in_the_backlog_of_an_ended_owner_is_not_started()
         };
         std::thread::scope(|scope| {
             let caller =
-                scope.spawn(|| interactive(&fixture.candidate, &options, [43, 91], &leash));
+                scope.spawn(|| interactive(&fixture.candidate, &options, [43, 91], &leash, false));
             if ended {
                 pending_connection(&publication);
                 end_through_cleanup(publication, &root, &receipt);
@@ -1878,8 +1886,8 @@ fn a_command_the_owner_took_but_never_accepted_is_not_started() {
         journal::reserve(&fixture.candidate, &receipt).unwrap();
         std::thread::scope(|scope| {
             let caller = scope.spawn(|| match action {
-                Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None),
-                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+                Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
+                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
             });
             let (stream, input) = taken(&publication, &receipt.review);
             assert_eq!(input.version, ACCEPTING_VERSION);
@@ -1907,7 +1915,7 @@ fn an_accepted_command_without_its_reply_stays_unconfirmed() {
         let root = journal::reserve(&fixture.candidate, &receipt).unwrap();
         std::thread::scope(|scope| {
             let caller =
-                scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None));
+                scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None, None));
             let mut stream = accepted(&publication, &receipt.review);
             if case == "partial" {
                 stream.write_all(&[0, 0, 0]).unwrap();
@@ -1943,7 +1951,7 @@ fn a_backlog_request_is_not_started_whatever_retired_the_publication() {
         fs::write(fixture.owner_root().join(archive), b"").unwrap();
         std::thread::scope(|scope| {
             let caller =
-                scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None));
+                scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None, None));
             pending_connection(&publication);
             end_through_cleanup(publication, &root, &receipt);
             let error = caller.join().unwrap().err().unwrap();
@@ -1992,7 +2000,7 @@ fn an_interactive_request_is_not_started_only_without_the_owners_acceptance() {
         };
         std::thread::scope(|scope| {
             let caller =
-                scope.spawn(|| interactive(&fixture.candidate, &options, [43, 91], &leash));
+                scope.spawn(|| interactive(&fixture.candidate, &options, [43, 91], &leash, false));
             let error = match case {
                 "accepted" => {
                     drop(accepted(&publication, &receipt.review));
@@ -2071,7 +2079,8 @@ fn a_command_reply_at_the_output_cap_is_delivered() {
     let mut publication = owner::Publication::bind(&fixture.candidate, &receipt.review).unwrap();
     journal::reserve(&fixture.candidate, &receipt).unwrap();
     std::thread::scope(|scope| {
-        let caller = scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None));
+        let caller =
+            scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None, None));
         let mut stream = accepted(&publication, &receipt.review);
         let selected = runtime::ExecSelection {
             service: "web".into(),
@@ -2129,8 +2138,8 @@ fn an_owner_from_before_the_upgrade_still_runs_exec_and_run() {
         );
         std::thread::scope(|scope| {
             let caller = scope.spawn(|| match action {
-                Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None),
-                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+                Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
+                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
             });
             let (mut stream, input) = taken(&publication, &receipt.review);
             // The version an old owner validates: it would close on any other.
@@ -2198,7 +2207,8 @@ fn an_owner_from_before_the_upgrade_gets_no_not_started_proof() {
         owner::Publication::bind_legacy(&fixture.candidate, &receipt.review).unwrap();
     journal::reserve(&fixture.candidate, &receipt).unwrap();
     std::thread::scope(|scope| {
-        let caller = scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None));
+        let caller =
+            scope.spawn(|| exec(&fixture.candidate, RUN, "web", &["true".into()], None, None));
         drop(taken(&publication, &receipt.review));
         let error = caller.join().unwrap().err().unwrap();
         assert!(error.cause_code.is_none(), "{}", error.code);
@@ -2264,6 +2274,7 @@ fn the_owner_loop_accepts_a_command_before_any_effect() {
                     read_pin: &read_pin,
                     pending: &pending,
                     clean: &clean,
+                    wrapped: &runtime::WrappedProcesses::new(),
                 };
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let stream = loop {
@@ -2298,6 +2309,8 @@ fn the_owner_loop_accepts_a_command_before_any_effect() {
                     argv: vec!["true".into()],
                     workdir: None,
                 }),
+                environment: None,
+                terminal_environment: false,
             };
             transport::write(&mut stream, &request, Duration::from_secs(2)).unwrap();
             let marker =
@@ -2335,4 +2348,157 @@ fn the_owner_loop_accepts_a_command_before_any_effect() {
             fs::remove_file(&pool_alias).unwrap();
         }
     }
+}
+
+/// HACK-2944: fresh values travel only in the environment version, in the form
+/// their action uses; an older owner's version-2 or version-3 reader refuses
+/// that form by its unknown field, and a fresh request of any other shape or
+/// version is refused here before any effect.
+#[test]
+fn fresh_exec_values_require_their_own_version_and_action_form() {
+    let fixture = Fixture::new();
+    let receipt = fixture.receipt();
+    let review = &receipt.review;
+    let private = || {
+        Some(
+            transport::PrivateText::from_bytes(
+                br#"{"version":1,"plan":"p","run":"r","deadline_nanos":1,"services":{}}"#,
+            )
+            .unwrap(),
+        )
+    };
+    let request = |version: u32, action: Action| Request {
+        version,
+        kind: RequestKind::NativeGraphControl,
+        run: RUN.into(),
+        review: review.review_id().into(),
+        action,
+        console_size: (action == Action::InteractiveExec).then_some([24, 80]),
+        session: (action == Action::InteractiveExec)
+            .then(|| "12345678-abcd-4bcd-8bcd-123456789abc".into()),
+        logs: None,
+        exec: matches!(action, Action::Exec | Action::InteractiveExec).then(|| {
+            runtime::ExecSelection {
+                service: "web".into(),
+                argv: vec!["printenv".into()],
+                workdir: None,
+            }
+        }),
+        one_off: (action == Action::Run).then(|| runtime::RunSelection {
+            service: "web".into(),
+            argv: vec!["true".into()],
+            workdir: None,
+        }),
+        environment: None,
+        terminal_environment: false,
+    };
+    // Unchanged without values.
+    for version in [2, ACCEPTING_VERSION] {
+        assert!(request(version, Action::Exec).validate(review).is_ok());
+    }
+    assert!(
+        request(ENVIRONMENT_VERSION, Action::Exec)
+            .validate(review)
+            .is_err()
+    );
+    // A finite exec carries its values privately, in the environment version only.
+    let mut fresh = request(ENVIRONMENT_VERSION, Action::Exec);
+    fresh.environment = private();
+    assert!(fresh.validate(review).is_ok());
+    for version in [2, ACCEPTING_VERSION, ENVIRONMENT_VERSION + 1] {
+        let mut wrong = request(version, Action::Exec);
+        wrong.environment = private();
+        assert!(wrong.validate(review).is_err(), "{version}");
+    }
+    // An interactive exec marks its terminal delivery and never carries values.
+    let mut terminal = request(ENVIRONMENT_VERSION, Action::InteractiveExec);
+    terminal.terminal_environment = true;
+    assert!(terminal.validate(review).is_ok());
+    let mut both = request(ENVIRONMENT_VERSION, Action::InteractiveExec);
+    both.terminal_environment = true;
+    both.environment = private();
+    assert!(both.validate(review).is_err());
+    let mut carried = request(ENVIRONMENT_VERSION, Action::InteractiveExec);
+    carried.environment = private();
+    assert!(carried.validate(review).is_err());
+    let mut finite_marker = request(ENVIRONMENT_VERSION, Action::Exec);
+    finite_marker.terminal_environment = true;
+    assert!(finite_marker.validate(review).is_err());
+    // A one-off run carries its values only in its own version (HACK-2948), so
+    // an exec-environment owner refuses it before acceptance, as any older one.
+    let mut run = request(ENVIRONMENT_VERSION, Action::Run);
+    run.environment = private();
+    assert!(run.validate(review).is_err());
+    let mut run_fresh = request(RUN_ENVIRONMENT_VERSION, Action::Run);
+    run_fresh.environment = private();
+    assert!(run_fresh.validate(review).is_ok());
+    for version in [2, ACCEPTING_VERSION, RUN_ENVIRONMENT_VERSION + 1] {
+        let mut wrong = request(version, Action::Run);
+        wrong.environment = private();
+        assert!(wrong.validate(review).is_err(), "{version}");
+    }
+    assert!(
+        request(RUN_ENVIRONMENT_VERSION, Action::Run)
+            .validate(review)
+            .is_err()
+    );
+    let mut exec_in_run_version = request(RUN_ENVIRONMENT_VERSION, Action::Exec);
+    exec_in_run_version.environment = private();
+    assert!(exec_in_run_version.validate(review).is_err());
+    let mut run_marker = request(RUN_ENVIRONMENT_VERSION, Action::Run);
+    run_marker.terminal_environment = true;
+    assert!(run_marker.validate(review).is_err());
+    // An exec-environment owner's version check, which predates the run form.
+    let older = |request: &Request| match (request.action, request.environment.is_some()) {
+        (Action::Exec, true) => request.version == ENVIRONMENT_VERSION,
+        (_, false) => request.version == 2 || request.version == ACCEPTING_VERSION,
+        _ => false,
+    };
+    assert!(!older(&run_fresh));
+    // The values never appear in what the requester can serialize back.
+    let wire = serde_json::to_value(&fresh).unwrap();
+    assert!(wire.get("environment").is_some());
+    let plain = serde_json::to_value(request(ACCEPTING_VERSION, Action::Exec)).unwrap();
+    assert!(plain.get("environment").is_none());
+    assert!(plain.get("terminal_environment").is_none());
+    // An older owner's closed request shape refuses the new field outright.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct OlderRequest {
+        version: u32,
+        kind: RequestKind,
+        run: String,
+        review: String,
+        action: Action,
+        #[serde(default)]
+        logs: Option<serde_json::Value>,
+        #[serde(default)]
+        exec: Option<serde_json::Value>,
+        #[serde(default)]
+        one_off: Option<serde_json::Value>,
+        #[serde(default)]
+        console_size: Option<[u16; 2]>,
+        #[serde(default)]
+        session: Option<String>,
+    }
+    assert!(serde_json::from_value::<OlderRequest>(wire).is_err());
+    assert!(serde_json::from_value::<OlderRequest>(plain).is_ok());
+}
+
+/// HACK-2949: a one-off whose values cannot be delivered reaches the CLI under
+/// the owner's own pre-effect code, whichever side refused it; an exec keeps
+/// its own code.
+#[test]
+fn a_one_off_without_value_delivery_names_the_owners_own_pre_effect_code() {
+    let run = environment_unsupported(Action::Run);
+    assert_eq!(run.code, "native_graph_foreground");
+    assert_eq!(
+        run.cause_code.as_deref(),
+        Some("graph_authored_run_environment_unsupported")
+    );
+    assert_eq!(
+        environment_unsupported(Action::Exec).cause_code.as_deref(),
+        Some(EXEC_ENVIRONMENT_UNSUPPORTED)
+    );
 }

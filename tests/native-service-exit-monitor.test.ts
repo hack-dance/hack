@@ -196,3 +196,63 @@ test("a pending engine restart is neither an exit nor a stopped service", async 
   ]);
   expect(stopped).toBe(1);
 });
+
+test("backs off progressively while services are steady and resets immediately on transition or restart", async () => {
+  const waits: number[] = [];
+  const controller = new AbortController();
+  const sequence = [
+    // Poll 1: initial discovery -> stays fast (2s)
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    // Polls 2-7: steady running -> 2s, 4s, 8s, 16s, 30s, 30s
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    // Poll 8: restarting -> resets immediately to 2s and stays fast while restarting
+    observed({ web: { state: "restarting" }, db: { state: "running" } }),
+    observed({ web: { state: "restarting" }, db: { state: "running" } }),
+    // Poll 10: recovered -> transition resets to 2s, then steady again
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+    observed({ web: { state: "running" }, db: { state: "running" } }),
+  ];
+  const { invoke } = replies(sequence);
+  let polls = 0;
+  await monitorNativeServiceExits({
+    runtime,
+    projectRoot: "/fixture",
+    run,
+    signal: controller.signal,
+    intervalMs: 2000,
+    wait: async (ms) => {
+      waits.push(ms);
+    },
+    invoke: async (request) => {
+      const reply = await invoke(request);
+      if (++polls >= sequence.length) {
+        controller.abort();
+      }
+      return reply;
+    },
+    onExit: () => {
+      throw new Error("no service exited");
+    },
+    onAllStopped: () => {
+      throw new Error("services are still running");
+    },
+  });
+  expect(waits).toEqual([
+    2000, // before poll 1 (initial)
+    2000, // before poll 2 (after initial state discovery)
+    2000, // before poll 3 (1st steady poll stays fast)
+    4000, // before poll 4 (2nd steady poll doubles)
+    8000, // before poll 5
+    16_000, // before poll 6
+    30_000, // before poll 7 (capped at 30s)
+    30_000, // before poll 8 (remains capped until transition)
+    2000, // before poll 9 (reset on restarting)
+    2000, // before poll 10 (stays fast while still restarting)
+    2000, // before poll 11 (reset on restarting -> running transition)
+  ]);
+});

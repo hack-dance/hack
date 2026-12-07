@@ -52,7 +52,7 @@
 //! upgrade-restore                 Restore… then confirm, on the newest
 //!                                 listed snapshot (never --overwrite)
 //! hackd                           open the hackd pane (reads hackd's status)
-//! setup <open|start|stay|next|skip|finish>
+//! setup <open|start|stay|next|skip|finish|run>  (run presses the step's Run)
 //!                                 perform the matching wizard action
 //! expect-setup <screen> [seconds] wait for welcome, done, closed, or a
 //!                                 step ID and its state (e.g. cli Passed)
@@ -123,6 +123,8 @@ pub enum SetupAction {
     Next,
     Skip,
     Finish,
+    /// Press the current step's Run, as a click would.
+    Run,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,6 +309,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Vec<Step>, String> {
                 "next" => SetupAction::Next,
                 "skip" => SetupAction::Skip,
                 "finish" => SetupAction::Finish,
+                "run" => SetupAction::Run,
                 _ => return Err(bad("unknown setup action")),
             }),
             ("upgrade", []) => Step::Upgrade,
@@ -760,6 +763,12 @@ async fn run_step(handle: &Win, step: &Step, cx: &mut AsyncApp) -> Result<String
                 .map_err(|e| e.to_string())?;
             Ok(String::new())
         }
+        Step::Setup(SetupAction::Run) => handle
+            .update(cx, |app, window, cx| {
+                crate::setup_command::press_run(app, window, cx)
+            })
+            .map_err(|e| e.to_string())?
+            .map(|()| String::new()),
         Step::Setup(action) => {
             handle
                 .update(cx, |app, _, cx| match action {
@@ -773,6 +782,7 @@ async fn run_step(handle: &Win, step: &Step, cx: &mut AsyncApp) -> Result<String
                         }
                     }
                     SetupAction::Finish => app.finish_setup(cx),
+                    SetupAction::Run => unreachable!("handled above"),
                 })
                 .map_err(|e| e.to_string())?;
             Ok(String::new())
@@ -1187,6 +1197,12 @@ mod tests {
             r#"step 2 failed ExpectHackd { text: "hackd running", within: 10s }: not shown"#
         ));
         assert!(!step_failed("step x failed"), "not a step number");
+    }
+
+    #[test]
+    fn setup_run_presses_the_current_steps_run() {
+        let steps = parse("setup run\n", Path::new("/")).unwrap();
+        assert_eq!(steps, [Step::Setup(SetupAction::Run)]);
     }
 
     #[test]

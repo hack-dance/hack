@@ -573,3 +573,25 @@ test("direnv and other env-prefixed filenames are not dotenv inputs", async () =
     await rm(active);
   }
 });
+
+test("a layer that holds an external secret reference never starts unattended", async () => {
+  for (const version of [1, 2] as const) {
+    await layer({
+      version,
+      ...(version === 2 ? { id: "oKGio6SlpqeoqaqrrK2urw" } : {}),
+      environment: "default",
+      secretsprovider: "project_key",
+      values: {
+        web: { API_TOKEN: { ref: "op://synthetic-vault/item/field" } },
+      },
+    });
+    expect(await autostartStartPolicyRefusal(opts)).not.toBeNull();
+  }
+  await layer({
+    version: 1,
+    environment: "default",
+    secretsprovider: "project_key",
+    values: { web: { PLAIN: "value" } },
+  });
+  expect(await autostartStartPolicyRefusal(opts)).toBeNull();
+});

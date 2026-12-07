@@ -15,6 +15,9 @@ export const TODO_IMAGE_SENTINEL = "TODO-set-image";
 /** Visible placeholder image substituted for `TODO_IMAGE_SENTINEL`. */
 export const TODO_IMAGE_PLACEHOLDER = "alpine:3";
 
+/** Image a scaffolded service runs when its draft names none. */
+export const INIT_DEFAULT_SERVICE_IMAGE = "imbios/bun-node:latest";
+
 export type PlannedServiceRole = "http" | "internal";
 
 /**

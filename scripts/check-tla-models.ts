@@ -69,19 +69,29 @@ try {
   process.removeListener("SIGTERM", onTerminate);
 }
 
+/**
+ * The checks of one model: its positive and its negative configuration, then
+ * its named controls. A model may pin its negative control to one TLC worker.
+ */
+function controlsOf(model: (typeof models)[number]) {
+  return [
+    { name: "positive", negative: false, verify: model.verify },
+    {
+      name: "negative",
+      negative: true,
+      verify: model.verify,
+      workers: "negativeWorkers" in model ? model.negativeWorkers : undefined,
+    },
+    ...("additionalControls" in model ? (model.additionalControls ?? []) : []),
+  ];
+}
+
 async function runModels() {
   for (const model of models) {
     const source = resolve(import.meta.dir, "../tests/models/tla", model.name);
     const directory = resolve(scratch, model.name, "source");
     await cp(source, directory, { recursive: true });
-    const controls = [
-      { name: "positive", negative: false, verify: model.verify },
-      { name: "negative", negative: true, verify: model.verify },
-      ...("additionalControls" in model
-        ? (model.additionalControls ?? [])
-        : []),
-    ];
-    for (const control of controls) {
+    for (const control of controlsOf(model)) {
       if (controller.signal.aborted) {
         return;
       }

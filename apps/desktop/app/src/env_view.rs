@@ -20,6 +20,104 @@ use hack_desktop_ui::tokens::{radius, size, space, text};
 
 use crate::view::HackApp;
 
+/// The Declared by popover while it is open: which services the user has
+/// ticked for `key`. Apply turns the difference into Config draft patches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Declare {
+    pub(crate) key: String,
+    pub(crate) wanted: std::collections::BTreeSet<String>,
+    /// Why the last Apply changed nothing.
+    pub(crate) error: Option<String>,
+}
+
+impl HackApp {
+    /// Declared by reads Config's draft of `hack.config.json` when it has
+    /// unsaved edits, so a declaration just applied shows at once;
+    /// otherwise the file on disk.
+    pub(crate) fn refresh_env_usage(&mut self, root: &std::path::Path) {
+        let file = hack_desktop_core::env_usage::config_file(root);
+        let draft = self.config_draft_text(&file).and_then(|(text, dirty)| {
+            hack_desktop_core::env_usage::from_config_draft(root, &text).map(|usage| (usage, dirty))
+        });
+        // Only unsaved edits come from the draft; a clean draft may be older
+        // than the file, so the file is read instead.
+        let draft = draft.filter(|(_, dirty)| *dirty);
+        self.env_usage_draft = draft.is_some();
+        self.env_usage = draft
+            .map(|(usage, _)| usage)
+            .or_else(|| hack_desktop_core::env_usage::read(root));
+    }
+
+    /// The popover for `key` opened or closed. Closing without Apply drops
+    /// the ticks.
+    pub(crate) fn set_declare_open(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
+        self.env_declare = match (open, self.env_usage.as_ref()) {
+            (true, Some(usage)) => Some(Declare {
+                key: key.to_owned(),
+                wanted: usage.takers(key),
+                error: None,
+            }),
+            _ => None,
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_declare(&mut self, service: &str, cx: &mut Context<Self>) {
+        if let Some(declare) = self.env_declare.as_mut() {
+            if !declare.wanted.remove(service) {
+                declare.wanted.insert(service.to_owned());
+            }
+            declare.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Apply: patch Config's draft so exactly the ticked services take the
+    /// key. The value stays in Env; nothing is saved until Config's Save.
+    pub(crate) fn apply_declare(&mut self, cx: &mut Context<Self>) {
+        let (Some(declare), Some(usage), Some((root, _))) = (
+            self.env_declare.clone(),
+            self.env_usage.clone(),
+            self.selected_root(),
+        ) else {
+            return;
+        };
+        if !usage.writable() {
+            return;
+        }
+        let file = hack_desktop_core::env_usage::config_file(&root);
+        // The ops come from the draft as it is now (the file may have
+        // changed since this list was read), never from the list.
+        let patched = self.patch_config_draft(
+            &file,
+            |text| {
+                let now = hack_desktop_core::env_usage::from_config_draft(&root, text).ok_or_else(
+                    || {
+                        "hack.config.json no longer declares services this way. Nothing changed."
+                            .to_owned()
+                    },
+                )?;
+                Ok(hack_desktop_core::env_usage::declare_ops(
+                    &now,
+                    &declare.key,
+                    &declare.wanted,
+                ))
+            },
+            cx,
+        );
+        if let Err(why) = patched {
+            if let Some(open) = self.env_declare.as_mut() {
+                open.error = Some(why);
+            }
+            cx.notify();
+            return;
+        }
+        self.env_declare = None;
+        self.refresh_env_usage(&root);
+        cx.notify();
+    }
+}
+
 /// An open edit: a new variable, or one row's new value. The value lives in
 /// the input until Save hands it to the CLI on stdin, or Cancel drops it.
 pub(crate) struct EnvEdit {
@@ -102,7 +200,8 @@ impl HackApp {
         let Some((root, native)) = self.selected_root() else {
             return;
         };
-        self.env_usage = hack_desktop_core::env_usage::read(&root);
+        self.refresh_env_usage(&root);
+        self.env_declare = None;
         let target = self.env_target();
         if !self.live {
             let view = self.source.env_for(&root, native, &target);
@@ -823,7 +922,7 @@ impl HackApp {
                     key_row = key_row.child(needs_cli(
                         id,
                         label,
-                        "Needs the CLI: choosing the key source for a run (R26)",
+                        "Needs the CLI: choosing the key source for a run",
                     ));
                 }
             }
@@ -854,6 +953,35 @@ impl HackApp {
         body = body.child(key_row);
         if let Some(editor) = self.env_editor(ui, cx) {
             body = body.child(editor);
+        }
+        // Declarations applied from here wait in Config's draft until saved.
+        if self.env_usage_draft {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S3)
+                    .type_step(text::SMALL)
+                    .text_color(p.text_secondary)
+                    .child(
+                        "Declared by includes changes to hack.config.json that aren't saved yet.",
+                    )
+                    .child(
+                        div()
+                            .id("env-review-config")
+                            .flex_none()
+                            .type_step(text::SMALL_STRONG)
+                            .text_color(p.text_primary)
+                            .underline()
+                            .cursor_pointer()
+                            .child("Review in Config")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some((root, _)) = this.selected_root() {
+                                    this.review_config_draft(&root, cx);
+                                }
+                            })),
+                    ),
+            );
         }
 
         if report.vars.is_empty() {
@@ -997,11 +1125,19 @@ impl HackApp {
                     .hairline_t(p.border)
                     .child(name)
                     .child(value)
-                    .children(
-                        usage
-                            .as_ref()
-                            .map(|usage| declared_by_cell(i, &row.key, usage, declared_w, ui)),
-                    )
+                    .children(usage.as_ref().map(|usage| {
+                        declared_by_cell(
+                            i,
+                            &row.key,
+                            usage,
+                            DeclareCell {
+                                open: self.env_declare.as_ref(),
+                                app: cx.entity().downgrade(),
+                            },
+                            declared_w,
+                            ui,
+                        )
+                    }))
                     .child(actions),
             );
         }
@@ -1345,6 +1481,166 @@ mod tests {
         assert!(opened, "clicking Declared by opens the declarations");
     }
 
+    /// Apply patches Config's draft of hack.config.json (nothing is written
+    /// to disk), and Declared by then reads that draft.
+    #[test]
+    fn apply_declares_through_the_config_draft() {
+        let (mut cx, _window, app) = app_window();
+        let draft = cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let (root, _) = a.selected_root().expect("fixture checkout");
+                let file = hack_desktop_core::env_usage::config_file(&root);
+                assert!(!file.exists(), "the fixture checkout is not on disk");
+                let text = "{\n  \"schema_version\": 1,\n  \"services\": {\n    \"api\": { \"image\": \"api\" },\n    \"web\": { \"image\": \"web\" }\n  }\n}\n";
+                a.config
+                    .insert_draft(hack_desktop_core::config_edit::Buffer::from_text(
+                        &file,
+                        hack_desktop_core::config_edit::Format::Json,
+                        text,
+                    ));
+                // The list as Env read it from the file.
+                a.env_usage = hack_desktop_core::env_usage::parse(".hack/hack.config.json", text);
+                a.set_declare_open("LOG_LEVEL", true, cx);
+                a.toggle_declare("web", cx);
+                a.apply_declare(cx);
+                assert!(a.env_declare.is_none(), "Apply closes the list");
+                assert!(a.env_usage_draft);
+                assert_eq!(
+                    a.env_usage.as_ref().unwrap().takers("LOG_LEVEL"),
+                    ["web".to_owned()].into_iter().collect()
+                );
+                a.config.drafts()[&file].draft().to_owned()
+            })
+        });
+        assert!(
+            draft.contains("\"web\": { \"image\": \"web\", \"environment\": { \"LOG_LEVEL\": { \"env_ref\": \"LOG_LEVEL\" } } }"),
+            "{draft}"
+        );
+    }
+
+    /// Apply derives its patch from the draft as it is now: a literal that
+    /// arrived after the list was read is left alone. And the open draft's
+    /// CLI check is asked again, so Config's Save isn't left off.
+    #[test]
+    fn apply_uses_the_current_draft_and_asks_the_cli_again() {
+        let (mut cx, _window, app) = app_window();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let (root, _) = a.selected_root().expect("fixture checkout");
+                let file = hack_desktop_core::env_usage::config_file(&root);
+                let before = "{\n  \"schema_version\": 1,\n  \"services\": {\n    \"api\": { \"image\": \"api\" },\n    \"web\": { \"image\": \"web\" }\n  }\n}\n";
+                let now = before.replace(
+                    "\"web\": { \"image\": \"web\" }",
+                    "\"web\": { \"image\": \"web\", \"environment\": { \"LOG_LEVEL\": { \"literal\": \"debug\" } } }",
+                );
+                // The list was read before the literal was added.
+                a.env_usage = hack_desktop_core::env_usage::parse(".hack/hack.config.json", before);
+                a.config
+                    .insert_draft(hack_desktop_core::config_edit::Buffer::from_text(
+                        &file,
+                        hack_desktop_core::config_edit::Format::Json,
+                        &now,
+                    ));
+                a.config.show_file(&file);
+                a.live = true;
+                a.set_declare_open("LOG_LEVEL", true, cx);
+                a.toggle_declare("api", cx);
+                a.toggle_declare("web", cx);
+                a.apply_declare(cx);
+                let draft = a.config.drafts()[&file].draft().to_owned();
+                assert!(draft.contains("\"literal\": \"debug\""), "{draft}");
+                assert!(
+                    draft.contains("\"api\": { \"image\": \"api\", \"environment\": { \"LOG_LEVEL\": { \"env_ref\": \"LOG_LEVEL\" } } }"),
+                    "{draft}"
+                );
+                assert!(a.config.check_pending(), "the CLI check is asked again");
+                a.live = false;
+            });
+        });
+    }
+
+    /// A clean draft Config opened earlier may be older than the file: Env
+    /// reads the file, and only unsaved edits come from the draft.
+    #[test]
+    fn a_clean_cached_draft_never_hides_the_file() {
+        let (mut cx, _window, app) = app_window();
+        let root = std::env::temp_dir().join(format!(
+            "env-declare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        let file = hack_desktop_core::env_usage::config_file(&root);
+        let old = "{\"schema_version\":1,\"services\":{\"api\":{}}}";
+        std::fs::write(
+            &file,
+            "{\"schema_version\":1,\"services\":{\"api\":{\"environment\":{\"LOG_LEVEL\":{\"env_ref\":\"LOG_LEVEL\"}}}}}",
+        )
+        .unwrap();
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                a.config
+                    .insert_draft(hack_desktop_core::config_edit::Buffer::from_text(
+                        &file,
+                        hack_desktop_core::config_edit::Format::Json,
+                        old,
+                    ));
+                a.refresh_env_usage(&root);
+                assert!(!a.env_usage_draft);
+                assert_eq!(
+                    a.env_usage.as_ref().unwrap().takers("LOG_LEVEL"),
+                    ["api".to_owned()].into_iter().collect()
+                );
+            });
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Review in Config opens the checkout whose draft was patched, even
+    /// when Config last showed another.
+    #[test]
+    fn review_in_config_opens_the_patched_checkout() {
+        let (mut cx, _window, app) = app_window();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let (root, _) = a.selected_root().expect("fixture checkout");
+                a.config
+                    .show_file(&root.join("elsewhere/.hack/hack.config.json"));
+                a.config.set_root_for_test(&root.join("elsewhere"));
+                a.review_config_draft(&root, cx);
+                assert_eq!(a.tab, crate::config_view::TAB);
+                assert_eq!(a.config_root(), Some(root.clone()));
+                // Same checkout, but a Compose file viewed from Files.
+                a.config
+                    .set_viewing_for_test(&root.join(".hack/docker-compose.yml"));
+                a.review_config_draft(&root, cx);
+                assert!(!a.config.is_viewing());
+            });
+        });
+    }
+
+    /// A converted project's hack.project.json is shown, never changed.
+    #[test]
+    fn a_project_file_list_is_read_only() {
+        let (mut cx, _window, app) = app_window();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.env_usage = hack_desktop_core::env_usage::parse(
+                    ".hack/hack.project.json",
+                    r#"{"services":{"api":{}}}"#,
+                );
+                a.set_declare_open("LOG_LEVEL", true, cx);
+                a.toggle_declare("api", cx);
+                a.apply_declare(cx);
+                assert!(a.config.drafts().is_empty(), "no draft was opened");
+                assert!(a.env_usage.as_ref().unwrap().takers("LOG_LEVEL").is_empty());
+            });
+        });
+    }
+
     #[test]
     fn declared_by_fits_beside_the_row_actions_at_the_narrowest_window() {
         use gpui_kit::test::TestWindowExt as _;
@@ -1650,23 +1946,35 @@ mod tests {
 /// through an `env_ref`, or "not declared". Declarations only: a service
 /// also gets stored keys under their own name from the managed baseline
 /// unless its config unsets them, so an empty cell never means "unused".
-/// It opens the list of declarations: each service
-/// and the path an `env_ref` sits at. Read-only for now: declaring writes
-/// the config file and arrives with Config's edit model.
+/// It opens the list of services, each with the path an `env_ref` sits at.
+/// For a native `hack.config.json` the list is a choice: tick the services
+/// that should take the key, then Apply patches Config's draft (nothing is
+/// saved). A converted project's `hack.project.json` is shown read-only.
 /// The tallest the declarations list's service rows grow before scrolling.
 const DECLARATIONS_MAX_H: f32 = 320.;
 
 /// Chips shown in the cell; the rest are a count, all are in the list.
 const INLINE_CHIPS: usize = 2;
 
+/// Cancel and Apply: equal width.
+const DECLARE_BUTTON_W: f32 = 112.;
+
+/// What the cell needs from the app to make the list a choice.
+pub(crate) struct DeclareCell<'a> {
+    pub(crate) open: Option<&'a Declare>,
+    pub(crate) app: gpui_kit::WeakEntity<HackApp>,
+}
+
 fn declared_by_cell(
     i: usize,
     key: &str,
     usage: &hack_desktop_core::env_usage::EnvUsage,
+    declare: DeclareCell<'_>,
     width: gpui_kit::Pixels,
     ui: &Ui,
 ) -> AnyElement {
     use gpui_kit::base::{Popover, TestSupportExt as _};
+    use hack_desktop_ui::components::{action_button, primary_button};
     let p = ui.p;
     let declared = usage.of(key).to_vec();
     let mut services: Vec<String> = declared.iter().map(|d| d.service.clone()).collect();
@@ -1712,18 +2020,34 @@ fn declared_by_cell(
     let key = key.to_owned();
     let rows = usage.by_service(&key);
     let file = usage.file.clone();
+    let writable = usage.writable();
+    let taken: Vec<bool> = rows
+        .iter()
+        .map(|(service, _)| usage.taken_otherwise(service, &key))
+        .collect();
+    let current = usage.takers(&key);
+    let open = declare.open.filter(|d| d.key == key).cloned();
+    let is_open = open.is_some();
+    let app = declare.app;
     let ui = ui.clone();
     // The popover's container is the cell: it shares the row with Value and
     // shrinks, so the row's actions stay in reach at the narrowest window;
     // chips clip inside it, never spill.
+    let toggle_app = app.clone();
+    let toggle_key = key.clone();
     Popover::new(SharedString::from(format!("env-declarations-{i}")))
         .flex_1()
         .min_w_0()
         .max_w(width)
         .anchor(gpui_kit::Anchor::TopRight)
+        .open(is_open)
+        .on_open_change(move |open, _, cx| {
+            let _ = toggle_app.update(cx, |app, cx| app.set_declare_open(&toggle_key, *open, cx));
+        })
         .trigger_with(move |_, _, _| trigger)
         .content(move |_, _, _| {
             let p = ui.p;
+            let wanted = open.as_ref().map(|d| d.wanted.clone()).unwrap_or_default();
             let mut list = div()
                 .id("env-declarations")
                 .w(px(420.))
@@ -1738,7 +2062,11 @@ fn declared_by_cell(
                     div()
                         .type_step(text::BODY_STRONG)
                         .text_color(p.text_primary)
-                        .child(format!("{key} is declared by")),
+                        .child(if writable {
+                            format!("{key} goes to")
+                        } else {
+                            format!("{key} is declared by")
+                        }),
                 );
             // The service rows scroll inside a bounded list, so every
             // declaration stays reachable with many services.
@@ -1748,38 +2076,63 @@ fn declared_by_cell(
                 .overflow_y_scroll()
                 .flex()
                 .flex_col();
-            for (service, paths) in &rows {
+            for (row, ((service, paths), taken)) in rows.iter().zip(&taken).enumerate() {
                 let declared = !paths.is_empty();
+                let ticked = if writable {
+                    wanted.contains(service)
+                } else {
+                    declared
+                };
+                let choosable = writable && !taken;
                 // Undeclared: where an env_ref for this key would go.
                 let paths = if declared {
                     paths.clone()
                 } else {
                     vec![format!("services.{service}.environment.{key}")]
                 };
+                let service_name = service.clone();
+                let row_app = app.clone();
                 services = services.child(
                     div()
+                        .id(SharedString::from(format!("env-declare-{row}")))
                         .min_h(px(28.))
                         .flex()
                         .items_start()
                         .py(space::S2)
+                        .px(space::S2)
                         .gap(space::S4)
+                        .rounded(radius::CONTROL)
+                        .when(choosable, |d| {
+                            d.cursor_pointer().hover(|d| d.bg(p.surface_1)).on_click(
+                                move |_, _, cx| {
+                                    let _ = row_app.update(cx, |app, cx| {
+                                        app.toggle_declare(&service_name, cx)
+                                    });
+                                },
+                            )
+                        })
                         .child(
                             div()
                                 .size(px(14.))
+                                .mt(px(3.))
                                 .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(2.))
-                                .when(declared, |b| b.bg(p.text_primary))
-                                .when(!declared, |b| b.hairline(p.border_strong))
-                                .when(declared, |b| b.child(icon(Glyph::Check, px(10.), p.surface))),
+                                .when(ticked, |b| b.bg(p.text_primary))
+                                .when(!ticked, |b| b.hairline(p.border_strong))
+                                .when(ticked, |b| b.child(icon(Glyph::Check, px(10.), p.surface))),
                         )
                         .child(
                             div()
                                 .flex_none()
                                 .type_step(text::BODY)
-                                .text_color(p.text_primary)
+                                .text_color(if writable && *taken {
+                                    p.text_muted
+                                } else {
+                                    p.text_primary
+                                })
                                 .child(service.clone()),
                         )
                         .child(
@@ -1794,22 +2147,81 @@ fn declared_by_cell(
                                     paths
                                         .into_iter()
                                         .map(|path| div().min_w_0().truncate().child(path)),
-                                ),
+                                )
+                                .when(writable && *taken, |d| {
+                                    d.child(
+                                        div()
+                                            .font_family(ui.font.clone())
+                                            .type_step(text::SMALL)
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "Sets {key} another way. Change it in Config."
+                                            )),
+                                    )
+                                }),
                         ),
                 );
             }
             list = list.child(services);
-            list.test_support().child(
+            let note = if writable {
+                "Writes an env_ref in hack.config.json. The value stays in Env.".to_owned()
+            } else {
+                format!(
+                    "Read from {file}, which Hack keeps for a converted project; it can't be \
+                     changed here. The value stays in Env."
+                )
+            };
+            list = list.child(
                 div()
                     .pt(space::S2)
                     .type_step(text::SMALL)
                     .text_color(p.text_secondary)
-                    .child(format!(
-                        "Read from {file}. A declaration is an env_ref there; the value stays in Env. \
-                         Services also get stored keys under their own name unless their config \
-                         unsets them. Declaring from here comes with the Config editor."
-                    )),
-            )
+                    .child(note),
+            );
+            if let Some(error) = open.as_ref().and_then(|d| d.error.clone()) {
+                list = list.child(
+                    div()
+                        .type_step(text::SMALL)
+                        .text_color(p.states.failed.fg)
+                        .child(error),
+                );
+            }
+            if writable {
+                let changed = wanted != current;
+                let cancel_app = app.clone();
+                let cancel_key = key.clone();
+                let apply_app = app.clone();
+                list = list.child(
+                    div()
+                        .pt(space::S4)
+                        .flex()
+                        .justify_end()
+                        .gap(space::S4)
+                        .child(
+                            action_button("env-declare-cancel", Glyph::Close, "Cancel", true, &ui)
+                                .w(px(DECLARE_BUTTON_W))
+                                .justify_center()
+                                .on_click(move |_, _, cx| {
+                                    let _ = cancel_app.update(cx, |app, cx| {
+                                        app.set_declare_open(&cancel_key, false, cx);
+                                    });
+                                }),
+                        )
+                        .child(if changed {
+                            primary_button("env-declare-apply", Glyph::Check, "Apply", &ui)
+                                .w(px(DECLARE_BUTTON_W))
+                                .justify_center()
+                                .on_click(move |_, _, cx| {
+                                    let _ = apply_app.update(cx, |app, cx| app.apply_declare(cx));
+                                })
+                        } else {
+                            action_button("env-declare-apply", Glyph::Check, "Apply", false, &ui)
+                                .w(px(DECLARE_BUTTON_W))
+                                .justify_center()
+                        }),
+                );
+            }
+            list.test_support()
         })
         .into_any_element()
 }

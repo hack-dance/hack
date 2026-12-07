@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  isNativeAdmissionRefusal,
+  type NativeAdmissionRefusal,
+  nativeAdmissionRefusalMessage,
+  nativeAdmissionUnreadMessage,
+} from "../backends/native-admission-refusal.ts";
+import {
   type NativeHotReloadNotice,
   parseNativeHotReloadNotice,
   renderNativeHotReloadNotice,
@@ -24,6 +30,7 @@ import {
   nativeFailureRetryNotice,
 } from "../backends/native-project-observe.ts";
 import {
+  NATIVE_ADMISSION_REJECTED,
   nativeBridgeCapacityGuidance,
   nativeIdlePoolNote,
   nativeProviderPinMessage,
@@ -141,6 +148,12 @@ type StartupFailure = {
   /** Only with `code: "service_exited"`: names and exit codes, never output. */
   readonly exitedServices?: readonly NativeExitedService[];
   readonly startupPhase?: "static-preflight";
+  /**
+   * Only with `code: "admission_rejected"` (HACK-3001): why the runtime refused
+   * to boot its VM, as closed kinds and numbers. The launcher writes the
+   * sentences from it, so no text for them crosses IPC.
+   */
+  readonly admission?: NativeAdmissionRefusal;
 };
 let publishFailure: ((failure: StartupFailure) => Promise<void>) | undefined;
 let publishAppendCancelled: (() => Promise<void>) | undefined;
@@ -323,15 +336,29 @@ const HOOK_LINE_LIMIT = 500;
 const HOOK_LINES_LIMIT = 60;
 const HOOK_OUTPUT_TAIL = 40;
 
+/**
+ * What the launcher says when its owner's channel closed with no result and no
+ * failure report: the owner was killed, crashed, or failed with an error that
+ * is not a closed report. The launcher then knows nothing about what the start
+ * left, so the text claims nothing (HACK-3012: it used to say that retained
+ * owners and recovery evidence were preserved, also when nothing was kept).
+ */
+export const NATIVE_DETACHED_UNCONFIRMED =
+  "Native detached startup was not confirmed: the start ended without reporting a result. Run hack ps to see what it left. If hack ps shows a run or retained state of this project, run hack down first, then start again.";
+
 /** One display line: no control characters but tabs, bounded. */
 function hookLine(value: string): string {
   return value.replace(HOOK_CONTROLS, "").slice(0, HOOK_LINE_LIMIT);
 }
 
 /**
- * Marks the detached owner's pre-VM phase of `up`: from its first project
- * check until runtime work starts. A closed refusal raised in it reaches the
- * launcher as the foreground would print it; outside it nothing changes.
+ * Marks the phase of a detached owner's `up` in which a closed refusal
+ * reaches the launcher as the foreground would print it; outside it nothing
+ * changes. For a Compose-format project that is the pre-VM phase, from its
+ * first project check until runtime work starts: a later failure crosses as
+ * the runtime's validated detail. For a native-format project it is the whole
+ * start (HACK-3012): its closed start error says what the start left behind
+ * and which cause the graph owner named, so it is sent for every outcome.
  */
 export function nativeDetachedUpPrestart(active: boolean): void {
   if (!publishPrestartRefusal) {
@@ -547,9 +574,9 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     "../backends/native-runtime-client.ts"
   );
   const failure = nativeRuntimeFailure(runtimeError);
-  const leaseFailure = startLeaseFailure(runtimeError, failure?.message);
-  if (leaseFailure) {
-    await publishFailure(leaseFailure);
+  const closed = closedStartupFailure(runtimeError, failure);
+  if (closed) {
+    await publishFailure(closed);
     return;
   }
   if (isStartupFailure(failure)) {
@@ -560,8 +587,9 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     );
     return;
   }
-  // Before any VM work, a closed refusal is exactly what the foreground would
-  // print (HACK-2339); anything else, and anything later, stays unconfirmed.
+  // In the phase `nativeDetachedUpPrestart` marks, a closed refusal is exactly
+  // what the foreground would print (HACK-2339, HACK-3012); anything else,
+  // and anything outside it, stays unconfirmed.
   const refusal = prestart ? prestartRefusal(runtimeError) : undefined;
   if (refusal && isPrestartRefusal(refusal)) {
     await publishPrestartRefusal?.(refusal);
@@ -586,6 +614,30 @@ function startLeaseFailure(
   return isStartupFailure(failure) ? failure : undefined;
 }
 
+/**
+ * A failure reported in its own closed form instead of the runtime's detail:
+ * the start's lease refusal (HACK-2724), or a start the runtime refused before
+ * booting its VM (HACK-3001). For the second only the code and the closed
+ * reasons cross IPC; the launcher writes the sentences from them.
+ */
+function closedStartupFailure(
+  error: unknown,
+  failure:
+    | {
+        readonly code: string;
+        readonly message?: string;
+        readonly admission?: NativeAdmissionRefusal;
+      }
+    | undefined
+): StartupFailure | undefined {
+  const lease = startLeaseFailure(error, failure?.message);
+  if (lease || !failure?.admission) {
+    return lease;
+  }
+  const refused = { code: failure.code, admission: failure.admission };
+  return isStartupFailure(refused) ? refused : undefined;
+}
+
 function isStartupFailure(value: unknown): value is StartupFailure {
   return (
     isRecord(value) &&
@@ -598,8 +650,13 @@ function isStartupFailure(value: unknown): value is StartupFailure {
         "failedServices",
         "exitedServices",
         "startupPhase",
+        "admission",
       ].includes(key)
     ) &&
+    // An admission refusal belongs to exactly its own code.
+    (value.admission === undefined ||
+      (value.code === NATIVE_ADMISSION_REJECTED &&
+        isNativeAdmissionRefusal(value.admission))) &&
     // Exited services belong to exactly the service-exited reason.
     (value.exitedServices === undefined
       ? value.code !== NATIVE_SERVICE_EXITED
@@ -674,15 +731,47 @@ function serviceExitedError(
   });
 }
 
+/**
+ * The launcher's error for a start the runtime refused before booting its VM
+ * (HACK-3001). Nothing was started and nothing is retained, so it names no
+ * hack ps, no retained owner and no pool to stop: the reasons and their
+ * numbers are the report, and `up --json` carries them as fields.
+ */
+function admissionRefusedError(
+  failure: StartupFailure
+): HackCliError | undefined {
+  if (failure.code !== NATIVE_ADMISSION_REJECTED) {
+    return;
+  }
+  if (!failure.admission) {
+    // A runtime from another release: refused all the same, reasons unread.
+    return new HackCliError({
+      code: "E_STARTUP_INCOMPLETE",
+      message: nativeAdmissionUnreadMessage(currentLauncherCommand(["doctor"])),
+      detail: { nativeCode: failure.code },
+    });
+  }
+  return new HackCliError({
+    code: "E_STARTUP_INCOMPLETE",
+    message: nativeAdmissionRefusalMessage(failure.admission),
+    detail: { nativeCode: failure.code, admission: failure.admission },
+  });
+}
+
+/** A failure whose own error is the whole report, or undefined for the rest. */
+function wholeReportError(failure: StartupFailure): HackCliError | undefined {
+  return serviceExitedError(failure) ?? admissionRefusedError(failure);
+}
+
 function startupFailureError(failure: StartupFailure): HackCliError {
   noteActivityFailedServices([
     ...(failure.exitedServices?.map((exited) => exited.service) ?? []),
     ...(failure.failedServices ?? []),
     failure.service,
   ]);
-  const exited = serviceExitedError(failure);
-  if (exited) {
-    return exited;
+  const reported = wholeReportError(failure);
+  if (reported) {
+    return reported;
   }
   if (failure.code === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
     return new NativeAuthoredAttemptLimitError();
@@ -1539,8 +1628,7 @@ export async function startNativeDetachedUp(opts: {
     result.reject(
       new HackCliError({
         code: "E_STARTUP_INCOMPLETE",
-        message:
-          "Native detached startup was not confirmed. Inspect hack ps before retrying; retained owners and recovery evidence are preserved. If an earlier run of this project is retained (for example after the native runtime stopped under it), run hack down first.",
+        message: NATIVE_DETACHED_UNCONFIRMED,
       })
     );
   };
@@ -1830,9 +1918,12 @@ export async function startNativeDetachedUp(opts: {
       // The owner reports a typed failure before its CLI writes the last
       // stderr lines. A descendant holding fd 2 must not hold up the launcher.
       await settleWithin(stderr.settled, 1000);
-      const path = await saveNativeOwnerStderr(scope, stderr.tail()).catch(
-        () => undefined
-      );
+      // HACK-2909: an owner that wrote nothing leaves no file to point at.
+      const tail = stderr.tail();
+      const path =
+        tail.length > 0
+          ? await saveNativeOwnerStderr(scope, tail).catch(() => undefined)
+          : undefined;
       if (path) {
         failure.message += `\nOwner stderr: ${path}`;
       }

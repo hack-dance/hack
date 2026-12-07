@@ -31,6 +31,10 @@ import {
   invokeNativeRuntime,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
+import {
+  nativeRuntimeFirstRun,
+  nativeRuntimeNotSetUpError,
+} from "./native-runtime-setup-state.ts";
 
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -2362,6 +2366,17 @@ export async function loadNativeProjectRun(
   try {
     await scope(opts);
   } catch {
+    // Before hack native setup the home does not exist and nothing can have
+    // run: say so (HACK-2883) instead of reporting unsafe state.
+    if (
+      await nativeRuntimeFirstRun({
+        home: opts.nativeHome,
+        projectRoot: opts.projectRoot,
+        projectDir: opts.projectDir,
+      })
+    ) {
+      throw nativeRuntimeNotSetUpError();
+    }
     throw refused();
   }
   let stored: { readonly value: unknown; readonly identity: RunScopeIdentity };

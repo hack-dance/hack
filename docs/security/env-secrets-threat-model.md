@@ -375,6 +375,14 @@ injection does not require putting them there.
 
 ## Cross-context substitution accepted under v1
 
+This section describes projects on a legacy key. A project on a v2 key
+(`hack-env-key-v2:`) binds each env value to its layer file, scope and variable
+name, so the moves between variables, scopes, overlays, the shared and local
+layers and unrelated projects listed below are refused there
+(`tests/project-env-envelope-v2.test.ts`). Whole-file replacement and rollback are
+not; see [the envelope v2 decision](env-secrets.md#envelope-v2-for-project-env-values-2026-12-hack-2878).
+The encrypted secret store is unchanged.
+
 Under the v1 formats the key alone decides whether ciphertext opens. The tests in
 `tests/aes-gcm-v1-context-binding.test.ts` refuse every move to another key and
 pin these moves as accepted. An attacker who can write a repository's env files can

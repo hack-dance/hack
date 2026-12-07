@@ -4,6 +4,17 @@ import { NATIVE_RUN_EMPTY_SELECTION_REFUSAL } from "../backends/native-project-o
 import type { RuntimeBaseOptions } from "../backends/runtime-backend.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
+import {
+  type ComposeLogRecordWriter,
+  composeLogRecordSink,
+  createComposeLogRecordWriter,
+} from "../ui/compose-log-records.ts";
+import {
+  selectLifecycleAddress,
+  writeLifecycleDataRemoved,
+  writeLifecycleStarted,
+  writeLifecycleStopped,
+} from "../ui/lifecycle-closing.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import {
   writeStartBlocker,
@@ -26,6 +37,7 @@ import {
   runNativeComposeWorkloadPhases,
 } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { confirmSafe } from "./interactivity.ts";
 import { warnLocalDirectoriesNotApplied } from "./local-directories-project.ts";
 import { tryNativeAuthoredCommand } from "./native-authored-command.ts";
 import { nativeComposeRuntimeMetadataSelection } from "./native-authored-runtime-metadata.ts";
@@ -81,14 +93,21 @@ import {
   runNativeComposeOwnedFileChild,
 } from "./native-compose-file-command.ts";
 import {
+  type ForegroundSignalExit,
+  type NativeComposeForegroundUpSteps,
+  runNativeComposeForegroundUp,
+} from "./native-compose-foreground-up.ts";
+import {
   expectedNativeComposeProject,
   type NativeComposeGeneration,
   NativeComposeGenerationError,
   type NativeComposeGenerationStore,
   type NativeComposeMutation,
+  NativeComposeNotStartedError,
   type NativeComposeReservation,
   type NativeComposeRunProjection,
   openNativeComposeGenerationStore,
+  openSavedNativeComposeGenerationStoreIfPresent,
   readNativeComposeNetworkTopology,
 } from "./native-compose-generation.ts";
 import {
@@ -110,6 +129,8 @@ import {
   type NativeComposeNetworks,
   prepareNativeComposeNetworks,
 } from "./native-compose-networks.ts";
+import { nativeComposeNotStartedError } from "./native-compose-not-started.ts";
+import { nativeComposeOptionRefusal } from "./native-compose-option-refusal.ts";
 import {
   assertNativeComposeOwned,
   mergeNativeComposeNetworkPolicies,
@@ -132,6 +153,12 @@ import {
   type NativeComposeReadTimeout,
   reportNativeComposeReadRetry,
 } from "./native-compose-read-timeout.ts";
+import {
+  forgetNativeComposeAbsentData,
+  NativeComposeDataRemovalError,
+  removeNativeComposeStoppedData,
+} from "./native-compose-remove-data.ts";
+import { nativeComposeRenderRefusal } from "./native-compose-render-refusal.ts";
 import {
   assertNativeComposeSupported,
   NativeComposeRenderError,
@@ -163,8 +190,11 @@ import {
   selectNativeComposeProject,
 } from "./native-compose-selection.ts";
 import { NativeConfigCompilerError } from "./native-config-compiler.ts";
+import { NativeConfigInvalidError } from "./native-config-diagnostics.ts";
+import { isNativeDetachedOwnerProcess } from "./native-detached-up.ts";
 import { renderNativeEnvironmentNameError } from "./native-environment-name-error.ts";
 import { nativeFilePlanningRequired } from "./native-file-plan-protocol.ts";
+import { warnNativeSettingsNotApplied } from "./native-settings-not-applied.ts";
 import {
   canPrintStartSelection,
   scopedHackCommand,
@@ -174,7 +204,7 @@ import { enforceProjectPrerequisites } from "./project-prerequisites.ts";
 import { readProjectSettings } from "./project-settings.ts";
 import type { serializeProjectAutostart } from "./project-views.ts";
 import { activeRuntimeEngine, type EngineSelection } from "./runtime-engine.ts";
-import { run } from "./shell.ts";
+import { type RunOptions, run } from "./shell.ts";
 
 type Operation = "up" | "restart" | "down" | "ps" | "logs" | "exec" | "run";
 export type NativeComposeCommandOptions = {
@@ -207,13 +237,31 @@ export type NativeComposeCommandOptions = {
   readonly since?: string;
   readonly timestamps?: boolean;
   readonly logFormat?: LogOutputFormat;
+  /**
+   * `up --refresh-images` or `up --offline`, for a native-format start that
+   * resolves image references (HACK-3008). The Compose-format start reads the
+   * flags from its own arguments.
+   */
+  readonly imageTagMode?: "refresh" | "offline";
   readonly unsupportedOptions?: boolean;
+  /**
+   * The flags behind `unsupportedOptions`, as typed, so the Compose-backend
+   * refusal can name them.
+   */
+  readonly refusedOptions?: readonly string[];
   /**
    * A usage refusal the legacy Compose path raises right after project
    * selection (for example restart --wait). On the Compose backend the
    * authored path raises it at the same point, before prerequisites.
    */
   readonly composeUsageRefusal?: string;
+  /**
+   * `hack down --remove-data` (HACK-3019): after a confirmed stop, remove the
+   * instance's owned data volumes. Asks first unless `yes` is set.
+   */
+  readonly removeData?: boolean;
+  /** `--yes`: confirm `removeData` without a prompt. */
+  readonly yes?: boolean;
 };
 
 type PrivateDocument = Readonly<Record<string, unknown>>;
@@ -343,12 +391,15 @@ function preparedEffectOwnership(opts: {
   readonly assertFiles?: () => Promise<void>;
   readonly assertFilesAfterCompletion?: () => Promise<void>;
   readonly retireFiles?: () => Promise<void>;
+  /** See {@link nativeComposeAdjacentRouteChecks}; absent means every check reads routing. */
+  readonly takeVerifiedRouteTransition?: () => boolean;
 }) {
   let completed = false;
   const storage = retainedStorageCapture();
   return {
     ...storage,
     assertOwned: async () => {
+      const routingJustVerified = opts.takeVerifiedRouteTransition?.() === true;
       storage.observeStorage(
         await waitForNativeComposeNetworkMembers({
           read: () => assertNativeComposeOwned(opts.selection),
@@ -360,7 +411,7 @@ function preparedEffectOwnership(opts: {
       } else {
         await opts.assertFiles?.();
       }
-      if (!completed) {
+      if (!(completed || routingJustVerified)) {
         await opts.routing?.assertBeforeEffects();
       }
     },
@@ -376,6 +427,45 @@ function preparedEffectOwnership(opts: {
           },
         }
       : {}),
+  };
+}
+
+/**
+ * The two routing checks of `up` and `restart` that directly follow another
+ * routing check, with only reads by this command in between. Each is decided
+ * from what the command is going to run, and neither is made a second time.
+ *
+ * - `armFollowsGuard`: the effect-entry guard is the last step before the
+ *   workload callback. Storage enrollment and a build are the only steps that
+ *   run between that guard and arming, so without both, arming takes the
+ *   guard's routing check as its own.
+ * - `takeVerifiedTransition`: the start step ends by verifying the route
+ *   transition. Without an after hook, finalization's first pass is the next
+ *   ownership check. That verification read the same ingress, and its
+ *   inventory refuses everything the pass's routing check refuses, so the pass
+ *   keeps its ownership read and does not read routing again. The record is
+ *   good for one check. With an after hook it is never set: the hook guards
+ *   and the hook come first, and every check reads routing.
+ *
+ * Every other routing check has an effect of this command, or a durable write,
+ * between it and the check before it, and is always made.
+ */
+export function nativeComposeAdjacentRouteChecks(shape: {
+  readonly storage: boolean;
+  readonly builds: number;
+  readonly afterHooks: boolean;
+}) {
+  let verified = false;
+  return {
+    armFollowsGuard: !shape.storage && shape.builds === 0,
+    transitionVerified: () => {
+      verified = !shape.afterHooks;
+    },
+    takeVerifiedTransition: () => {
+      const value = verified;
+      verified = false;
+      return value;
+    },
   };
 }
 
@@ -710,6 +800,7 @@ async function runSavedProcess(opts: {
   readonly document: PrivateDocument;
   readonly base: RuntimeBaseOptions;
   readonly signal: AbortSignal;
+  readonly onLogsCancelled?: SavedLogsCancelled;
 }) {
   const { options, generation, document, base } = opts;
   if (options.operation === "exec") {
@@ -733,14 +824,73 @@ async function runSavedProcess(opts: {
       }
     );
   }
+  return await runSavedLogs(opts);
+}
+
+/**
+ * The `hack.logs.v1` writer for saved `logs --json`, or null for plain logs:
+ * the records a Compose-format project gets, from the same writer. `project`
+ * is the Compose project, as `ps --json` reports it.
+ */
+function savedLogRecords(opts: {
+  readonly options: NativeComposeCommandOptions;
+  readonly generation: NativeComposeGeneration;
+  readonly follow: boolean;
+}): ComposeLogRecordWriter | null {
+  const { options, generation, follow } = opts;
+  if (options.logFormat !== "json") {
+    return null;
+  }
+  const project = generation.identity.composeProject;
+  return createComposeLogRecordWriter({
+    projectName: project,
+    streamContext: {
+      backend: "compose",
+      project,
+      ...(options.instance ? { branch: options.instance } : {}),
+      ...(options.service ? { services: [options.service] } : {}),
+      follow,
+    },
+  });
+}
+
+async function runSavedLogs(
+  opts: Parameters<typeof runSavedProcess>[0]
+): Promise<number> {
+  const { options, generation, document, base } = opts;
   if (options.service) {
     requireService(document, options.service);
   }
-  return await run(
+  const follow = options.follow ?? true;
+  const records = savedLogRecords({ options, generation, follow });
+  let streaming = false;
+  let interrupted = false;
+  let hooks: Pick<RunOptions, "outputSink" | "onSpawn" | "onExit"> =
+    opts.onLogsCancelled
+      ? { onExit: reportLogsCancelled(opts.onLogsCancelled) }
+      : {};
+  if (records) {
+    const reportCancelled = hooks.onExit;
+    hooks = {
+      outputSink: composeLogRecordSink(records),
+      // The stream starts once the reader runs: a refusal before that stays
+      // one error envelope.
+      onSpawn: () => {
+        streaming = true;
+        records.start();
+        return Promise.resolve();
+      },
+      onExit: async (event) => {
+        interrupted = event.cancelled;
+        await reportCancelled?.(event);
+      },
+    };
+  }
+  const code = await run(
     [
       ...composeArgs(generation),
       "logs",
-      ...((options.follow ?? true) ? ["--follow"] : []),
+      ...(follow ? ["--follow"] : []),
       "--tail",
       String(options.tail ?? 200),
       "--timestamps",
@@ -752,9 +902,36 @@ async function runSavedProcess(opts: {
       env: base.env,
       stdin: "ignore",
       forwardSignals: true,
-      ...((options.follow ?? true) ? {} : { timeoutMs: 15_000 }),
+      signal: opts.signal,
+      ...(follow ? {} : { timeoutMs: 15_000 }),
+      ...hooks,
     }
   );
+  // A signal ends the stream without an `end` line; every line written before
+  // it is a whole record (docs/reference/logs-json.md).
+  if (records && streaming && !interrupted) {
+    records.end(code);
+  }
+  return code;
+}
+
+/**
+ * Called when a signal ended the saved `logs` process, with 130 for SIGINT and
+ * 143 for SIGTERM. In an interactive terminal the process runs as the
+ * terminal's foreground group, so Ctrl-C reaches it and never this process:
+ * its reported cancellation is then the only record of the interrupt.
+ */
+type SavedLogsCancelled = (exit: ForegroundSignalExit) => void;
+
+function reportLogsCancelled(
+  report: SavedLogsCancelled
+): NonNullable<RunOptions["onExit"]> {
+  return (event) => {
+    if (event.cancelled && (event.exitCode === 130 || event.exitCode === 143)) {
+      report(event.exitCode);
+    }
+    return Promise.resolve();
+  };
 }
 
 function nativeComposePsAddresses(input: {
@@ -787,12 +964,129 @@ function warnSavedPsPending(state: {
   }
 }
 
+/** A completed stop: the JSON envelope, or the stopped line and any hook note. */
+function reportNativeComposeStopped(opts: {
+  readonly options: NativeComposeCommandOptions;
+  readonly generation: NativeComposeGeneration;
+  readonly document: PrivateDocument;
+  readonly hooksSkipped: boolean;
+  readonly unchanged: boolean;
+  readonly durationMs: number;
+}): void {
+  if (opts.options.json) {
+    emitCliResult({
+      result: okResult({
+        data: {
+          status: "stopped",
+          composeProject: opts.generation.identity.composeProject,
+          dataRetained: true,
+          ...(opts.hooksSkipped ? { hostHooksSkipped: true } : {}),
+        },
+      }),
+    });
+    return;
+  }
+  const { volumes } = opts.document;
+  writeLifecycleStopped(opts.durationMs, {
+    // Volumes are never removed here; say so only when the project has any.
+    retained: isRecord(volumes) && Object.keys(volumes).length > 0,
+    unchanged: opts.unchanged,
+  });
+  if (opts.hooksSkipped) {
+    process.stderr.write(
+      "Saved native Compose resources stopped; authored down hooks were skipped by explicit recovery.\n"
+    );
+  }
+}
+
+/** The terminal prompt of `hack down --remove-data` without `--yes`. */
+async function confirmRemoveData(): Promise<boolean> {
+  return await confirmSafe({
+    message:
+      "Stop the project and delete its data volumes? This cannot be undone.",
+    initialValue: false,
+    nonInteractive: "fail",
+    hint: REMOVE_DATA_CONFIRM_HINT,
+  });
+}
+
+/**
+ * A finished `down --remove-data`: the JSON envelope with the removed volume
+ * names, or the stopped line and a count. `not_started`: no saved generation
+ * and no retained data, so nothing was stopped or removed.
+ */
+function reportNativeComposeDataRemoved(opts: {
+  readonly options: NativeComposeCommandOptions;
+  /** `null` when this instance has no private state at all. */
+  readonly composeProject: string | null;
+  readonly status: "stopped" | "not_started";
+  readonly removed: readonly string[];
+  /** Retained volumes already gone before this run; their records dropped. */
+  readonly absent?: readonly string[];
+  readonly unchanged: boolean;
+  readonly durationMs: number;
+}): void {
+  const absent = opts.absent ?? [];
+  if (opts.options.json) {
+    emitCliResult({
+      result: okResult({
+        data: {
+          status: opts.status,
+          composeProject: opts.composeProject,
+          dataRetained: false,
+          removedVolumes: [...opts.removed],
+          absentVolumes: [...absent],
+        },
+      }),
+    });
+    return;
+  }
+  if (opts.status === "not_started") {
+    process.stderr.write(
+      "This project has not been started here; it has no data to remove.\n"
+    );
+    return;
+  }
+  writeLifecycleStopped(opts.durationMs, { unchanged: opts.unchanged });
+  writeLifecycleDataRemoved(opts.removed.length);
+  if (absent.length > 0) {
+    process.stderr.write(
+      `${absent.length} data ${absent.length === 1 ? "volume was" : "volumes were"} already gone; Hack dropped ${absent.length === 1 ? "its record" : "their records"}.\n`
+    );
+  }
+}
+
+/**
+ * `down --remove-data` with no saved generation: nothing is pending and no
+ * data is retained, so there is nothing to stop or remove.
+ */
+function hasNoDataToRemove(
+  options: NativeComposeCommandOptions,
+  noPending: boolean,
+  state: {
+    readonly beforeHooksPending: boolean;
+    readonly retainedStorage: readonly unknown[] | null;
+  }
+): boolean {
+  return (
+    removesData(options) &&
+    noPending &&
+    !state.beforeHooksPending &&
+    (state.retainedStorage?.length ?? 0) === 0
+  );
+}
+
 async function savedCommand(opts: {
   readonly options: NativeComposeCommandOptions;
+  /** The selected project's root; names the project file when nothing was started. */
+  readonly projectRoot: string;
   readonly store: NativeComposeGenerationStore;
   readonly signal: AbortSignal;
+  /** `logs` only: see `SavedLogsCancelled`. */
+  readonly onLogsCancelled?: SavedLogsCancelled;
 }): Promise<number> {
   const { options, store, signal } = opts;
+  const startedAt = performance.now();
   if (options.recover) {
     await store.recoverInterruptedLock();
   }
@@ -806,6 +1100,18 @@ async function savedCommand(opts: {
           ? pending
           : null));
   if (!generation) {
+    if (hasNoDataToRemove(options, pending === null, state)) {
+      // Never started (or its data was already removed): nothing to stop or remove.
+      reportNativeComposeDataRemoved({
+        options,
+        composeProject: store.identity.composeProject,
+        status: "not_started",
+        removed: [],
+        unchanged: true,
+        durationMs: performance.now() - startedAt,
+      });
+      return 0;
+    }
     if (state.beforeHooksPending) {
       if (options.operation === "ps") {
         if (!options.json) {
@@ -835,10 +1141,9 @@ async function savedCommand(opts: {
           "Native host hook completion is uncertain; no saved engine generation is available. Hook recovery is not supported in this slice. Values omitted.",
       });
     }
-    throw new HackCliError({
-      code: "E_PROJECT_NOT_FOUND",
-      message:
-        "This native Compose instance has no saved generation. Run hack up first.",
+    throw await nativeComposeNotStartedError({
+      projectRoot: opts.projectRoot,
+      instance: options.instance ?? null,
     });
   }
   const document = await store.readGenerationDocument(generation);
@@ -855,14 +1160,37 @@ async function savedCommand(opts: {
     routeStdoutToStderr: options.json === true,
   };
   if (options.operation === "down") {
+    if (removesData(options) && !options.yes && !(await confirmRemoveData())) {
+      process.stderr.write(
+        "Nothing was stopped or removed; the project's data is kept.\n"
+      );
+      return 0;
+    }
     return await store.withMutation(async (mutation) => {
+      // A retry after a removal whose outcome was lost: a volume already gone
+      // would otherwise refuse the stop's ownership check.
+      const absent = removesData(options)
+        ? await forgetNativeComposeAbsentData({ mutation, signal })
+        : [];
+      // The selection above still requires the forgotten volumes.
+      const stopSelection =
+        absent.length === 0
+          ? selection
+          : await ownershipSelection({
+              store,
+              generation,
+              document,
+              signal,
+              operation: options.operation,
+              recover: options.recover,
+            });
       const recoveryState = await store.loadCurrent();
       const saved = await savedRouteDocuments(store);
       const prepared = await prepareSavedStop({
         store,
         generation,
         document,
-        selection,
+        selection: stopSelection,
         saved,
         options,
         signal,
@@ -894,7 +1222,7 @@ async function savedCommand(opts: {
                 mutation,
                 store,
                 saved,
-                selection,
+                selection: stopSelection,
                 signal,
               });
               await finalizeNativeComposeStop({
@@ -956,7 +1284,7 @@ async function savedCommand(opts: {
                 },
                 hooks: () => stopping.files?.hooks ?? {},
               });
-              const observed = await assertNativeComposeOwned(selection);
+              const observed = await assertNativeComposeOwned(stopSelection);
               prepared.setStopped(
                 code === 0 &&
                   (stopping.files === null || stopping.files.known()) &&
@@ -996,27 +1324,42 @@ async function savedCommand(opts: {
           throw finalizationError ?? error;
         });
       if (result.outcome !== "complete") {
-        return reportNativeStopIncomplete(hooks?.code(), options.json === true);
-      }
-      if (options.json) {
-        emitCliResult({
-          result: okResult({
-            data: {
-              status: "stopped",
-              composeProject: generation.identity.composeProject,
-              dataRetained: true,
-              ...(hasDownHooks && options.recover
-                ? { hostHooksSkipped: true }
-                : {}),
-            },
-          }),
-        });
-      }
-      if (hasDownHooks && options.recover && !options.json) {
-        process.stderr.write(
-          "Saved native Compose resources stopped; authored down hooks were skipped by explicit recovery.\n"
+        return reportNativeStopIncomplete(
+          hooks?.code(),
+          options.json === true,
+          removesData(options)
         );
       }
+      if (removesData(options)) {
+        const { removed } = await removeNativeComposeStoppedData({
+          identity: store.identity,
+          mutation,
+          signal,
+        });
+        reportNativeComposeDataRemoved({
+          options,
+          composeProject: generation.identity.composeProject,
+          status: "stopped",
+          removed,
+          absent,
+          unchanged:
+            state.stopped &&
+            pending === null &&
+            removed.length === 0 &&
+            absent.length === 0,
+          durationMs: performance.now() - startedAt,
+        });
+        return result.value;
+      }
+      reportNativeComposeStopped({
+        options,
+        generation,
+        document,
+        hooksSkipped: hasDownHooks && options.recover === true,
+        // Already stopped with nothing pending: the stop only confirmed it.
+        unchanged: state.stopped && pending === null,
+        durationMs: performance.now() - startedAt,
+      });
       return result.value;
     });
   }
@@ -1158,6 +1501,7 @@ async function savedCommand(opts: {
         document,
         base,
         signal,
+        onLogsCancelled: opts.onLogsCancelled,
       });
     },
   });
@@ -1254,19 +1598,24 @@ async function prepareSavedStop(opts: {
   };
 }
 
+/** Appended to every failure of `down --remove-data` before any removal. */
+const NO_DATA_REMOVED =
+  " --remove-data removed nothing: data is removed only after a confirmed stop.";
+
 function reportNativeStopIncomplete(
   code: number | undefined,
-  json: boolean
+  json: boolean,
+  removeData: boolean
 ): number {
   if (code === undefined || code === 0) {
+    // The command's failure handler adds NO_DATA_REMOVED to a thrown error.
     throw new HackCliError({
       code: "E_COMPOSE_FAILED",
       message:
         "Native Compose stop is incomplete; saved ownership and persistent data are retained.",
     });
   }
-  const message =
-    "Native host down hook failed; stop remains incomplete and saved ownership is retained. Values omitted.";
+  const message = `Native host down hook failed; stop remains incomplete and saved ownership is retained. Values omitted.${removeData ? NO_DATA_REMOVED : ""}`;
   if (json) {
     emitCliResult({
       result: errorResult({ code: "E_LIFECYCLE_FAILED", message }),
@@ -1473,6 +1822,10 @@ async function startNativeComposeWorkloads(opts: {
   readonly signal: AbortSignal;
   readonly assertOwned: () => Promise<void>;
   readonly builds: readonly NativeComposeBuildIntent[];
+  /** See {@link nativeComposeAdjacentRouteChecks}. */
+  readonly armFollowsGuard: boolean;
+  /** Told once the route transition is verified after readiness. */
+  readonly routeTransitionVerified?: () => void;
   /** Start-phase deadline; storage proofs in the pre-spawn guard extend it. */
   readonly deadline: () => number;
   readonly observeStorage: (
@@ -1500,7 +1853,7 @@ async function startNativeComposeWorkloads(opts: {
       signal,
       deadline,
       arm: async () => {
-        await routing?.markEffectsPossible();
+        await routing?.markEffectsPossible({ guarded: opts.armFollowsGuard });
         await files?.arm(generation);
       },
       assertOwned,
@@ -1536,6 +1889,7 @@ async function startNativeComposeWorkloads(opts: {
       await files?.assertReady(selection, generation);
       stage = "compose-routing-readiness";
       await routing?.verifyTransition({ deadline: deadline() });
+      opts.routeTransitionVerified?.();
     }
     return {
       value: observed ? 0 : code || 1,
@@ -1567,6 +1921,8 @@ async function executePreparedNativeWorkloads(opts: {
   readonly observeStorage: (
     observed: NativeComposeOwnershipObservation
   ) => void;
+  readonly armFollowsGuard: boolean;
+  readonly routeTransitionVerified?: () => void;
   /** Image phase, then start phase; each excludes its own guard proof time. */
   readonly phases: NativeComposeWorkloadPhases;
 }) {
@@ -1803,6 +2159,11 @@ async function executePreparedGeneration(opts: {
       await store.readGenerationDocument(prior.generation);
     }
   };
+  const adjacentRouteChecks = nativeComposeAdjacentRouteChecks({
+    storage: storage !== null,
+    builds: builds.length,
+    afterHooks: after.afterHooks !== undefined,
+  });
   const ownership = runRouting
     ? routedRunEffectOwnership({
         selection,
@@ -1814,6 +2175,7 @@ async function executePreparedGeneration(opts: {
     : preparedEffectOwnership({
         selection,
         routing,
+        takeVerifiedRouteTransition: adjacentRouteChecks.takeVerifiedTransition,
         afterReadiness: after.afterReadiness,
         assertFiles: async () => {
           await files?.assertBeforeEffects(generation);
@@ -1895,6 +2257,8 @@ async function executePreparedGeneration(opts: {
           assertFresh,
           phases,
           observeStorage: ownership.observeStorage,
+          armFollowsGuard: adjacentRouteChecks.armFollowsGuard,
+          routeTransitionVerified: adjacentRouteChecks.transitionVerified,
           assertOwned: () =>
             assertNativeComposeEffectOwned({
               assertFresh,
@@ -2590,30 +2954,168 @@ function hookSelectionIdentity(inputs: NativeComposeExecutionInputs): string {
 }
 
 function validateNativeOptions(options: NativeComposeCommandOptions): boolean {
-  if (
-    options.unsupportedOptions ||
-    options.services?.length ||
-    (options.operation === "logs" &&
-      options.logFormat !== undefined &&
-      options.logFormat !== "plain") ||
-    (options.operation === "up" && !(options.detach || options.json))
-  ) {
-    throw new CliUsageError(
-      "This native Compose slice requires whole-project detached startup and refuses unsupported lifecycle, pruning, browser or log options."
+  const refusal = nativeComposeOptionRefusal(options);
+  if (refusal !== null) {
+    throw new CliUsageError(refusal);
+  }
+  if (removesData(options) && options.json && !options.yes) {
+    // As on the native backend: before any engine or state work.
+    throw new HackCliError({
+      code: "E_INTERACTIVE_REQUIRED",
+      message: `Removing project data requires confirmation. ${REMOVE_DATA_CONFIRM_HINT}`,
+    });
+  }
+  return ["up", "restart", "run"].includes(options.operation);
+}
+
+const REMOVE_DATA_CONFIRM_HINT =
+  "Re-run with --remove-data --yes to confirm non-interactively.";
+
+function removesData(options: NativeComposeCommandOptions): boolean {
+  return options.operation === "down" && options.removeData === true;
+}
+
+/** Plain `hack up`: neither `--detach` nor `--json` asked for a detached start. */
+function isForegroundUp(options: NativeComposeCommandOptions): boolean {
+  return options.operation === "up" && !(options.detach || options.json);
+}
+
+async function withSavedNativeComposeStore<T>(
+  opts: {
+    readonly options: NativeComposeCommandOptions;
+    readonly projectRoot: string;
+  },
+  use: (store: NativeComposeGenerationStore) => Promise<T>
+): Promise<T> {
+  const store = await openNativeComposeGenerationStore({
+    projectRoot: opts.projectRoot,
+    instance: opts.options.instance ?? null,
+    mode: "saved",
+  });
+  try {
+    return await use(store);
+  } finally {
+    await store.close();
+  }
+}
+
+/** The started line for the generation the start just saved. Reads no engine. */
+async function writeNativeComposeStarted(opts: {
+  readonly store: NativeComposeGenerationStore;
+  readonly durationMs: number;
+  readonly verb?: "up" | "restarted";
+}): Promise<void> {
+  const { generation } = await opts.store.loadCurrent();
+  if (!generation) {
+    return;
+  }
+  const document = await opts.store.readGenerationDocument(generation);
+  const urls = [
+    ...new Set(
+      [
+        ...nativeComposePsAddresses({
+          document,
+          generationId: generation.generationId,
+        }).values(),
+      ].flat()
+    ),
+  ];
+  // As for a Compose-file project: the start checks that each route is
+  // dispatched, not that the application answers, so the first request is
+  // left to the user and the routes count as warming.
+  writeLifecycleStarted({
+    url: selectLifecycleAddress(urls, null),
+    backend: "compose",
+    durationMs: opts.durationMs,
+    warming: urls.length,
+    verb: opts.verb,
+  });
+}
+
+/**
+ * `hack up --detach` and `hack restart` end with the started line unless they
+ * print JSON. A foreground `hack up` prints it between its start and its logs.
+ */
+function startedLineVerb(
+  options: NativeComposeCommandOptions
+): "up" | "restarted" | null {
+  if (options.json) {
+    return null;
+  }
+  if (options.operation === "restart") {
+    return "restarted";
+  }
+  return options.operation === "up" ? "up" : null;
+}
+
+/** A detached start or a restart, closed with its started line when it succeeds. */
+async function prepareAndClose(opts: {
+  readonly options: NativeComposeCommandOptions;
+  readonly projectRoot: string;
+  readonly signal: AbortSignal;
+}): Promise<number> {
+  const startedAt = performance.now();
+  const code = await prepareCommand(opts);
+  const verb = startedLineVerb(opts.options);
+  if (code === 0 && verb !== null) {
+    await withSavedNativeComposeStore(opts, (store) =>
+      writeNativeComposeStarted({
+        store,
+        durationMs: performance.now() - startedAt,
+        verb,
+      })
     );
   }
-  const prepare = ["up", "restart", "run"].includes(options.operation);
-  if (!prepare && (options.overlay !== undefined || options.profiles?.length)) {
-    throw new CliUsageError(
-      "Saved native Compose operations use the retained generation; env/profile changes require up or restart."
-    );
-  }
-  if (options.recover && options.operation !== "down") {
-    throw new CliUsageError(
-      "Native Compose interrupted ownership recovery currently requires down --recover."
-    );
-  }
-  return prepare;
+  return code;
+}
+
+/**
+ * Foreground `hack up`: start as `--detach` does, print the started line,
+ * follow logs, and stop the project as `hack down` does once a signal ends
+ * the log follower. See `runNativeComposeForegroundUp` for the signal phases.
+ */
+async function foregroundUp(opts: {
+  readonly options: NativeComposeCommandOptions;
+  readonly projectRoot: string;
+  readonly onSignal: NativeComposeForegroundUpSteps["onSignal"];
+}): Promise<number> {
+  const { options, projectRoot } = opts;
+  const saved = {
+    ...options,
+    overlay: undefined,
+    profiles: undefined,
+    services: undefined,
+  };
+  return await runNativeComposeForegroundUp({
+    onSignal: opts.onSignal,
+    start: (signal) => prepareCommand({ options, projectRoot, signal }),
+    started: (durationMs) =>
+      withSavedNativeComposeStore(opts, async (store) => {
+        await writeNativeComposeStarted({ store, durationMs });
+        process.stderr.write(
+          "Following logs. Ctrl-C stops the project; hack up --detach leaves it running.\n"
+        );
+      }),
+    follow: (signal, cancelled) =>
+      withSavedNativeComposeStore(opts, (store) =>
+        savedCommand({
+          options: { ...saved, operation: "logs", follow: true },
+          projectRoot,
+          store,
+          signal,
+          onLogsCancelled: cancelled,
+        })
+      ),
+    stop: (signal) =>
+      withSavedNativeComposeStore(opts, (store) =>
+        savedCommand({
+          options: { ...saved, operation: "down" },
+          projectRoot,
+          store,
+          signal,
+        })
+      ),
+  });
 }
 
 /**
@@ -2686,6 +3188,21 @@ async function composeBackendPrerequisitesMet(
 }
 
 /** Dispatch native authored inputs before any legacy context or registry mutation. */
+/**
+ * `hack restart <service>` on a native-format project (HACK-2927): it
+ * restarts the whole project only, on either backend, so a named service is
+ * refused with a sentence that says so before any input or runtime work.
+ */
+export const NATIVE_TARGETED_RESTART_MESSAGE =
+  "hack restart <service> restarts one service, which a native-format project does not support yet. Run hack restart to restart the whole project.";
+
+export function nativeTargetedRestartRefusal(): HackCliError {
+  return new HackCliError({
+    code: "E_NATIVE_PROJECT_UNSUPPORTED",
+    message: NATIVE_TARGETED_RESTART_MESSAGE,
+  });
+}
+
 export async function tryNativeComposeCommand(
   input: NativeComposeCommandOptions
 ): Promise<number | null> {
@@ -2714,16 +3231,29 @@ async function dispatchNativeComposeCommand(
   if (!selected) {
     return null;
   }
+  if (options.operation === "restart" && options.services?.length) {
+    throw nativeTargetedRestartRefusal();
+  }
+  const composeBackend = isComposeBackend();
   const warnLocalDirectories = async () => {
     if (options.operation === "up" || options.operation === "restart") {
+      const warn = (line: string) => process.stderr.write(`${line}\n`);
       await warnLocalDirectoriesNotApplied({
         projectRoot: selected.projectRoot,
         kind: "authored or imported",
-        warn: (line) => process.stderr.write(`${line}\n`),
+        warn,
       });
+      // A detached native owner's output is not shown: its launcher reports
+      // these instead, once.
+      if (composeBackend || !isNativeDetachedOwnerProcess()) {
+        await warnNativeSettingsNotApplied({
+          projectRoot: selected.projectRoot,
+          backend: composeBackend ? "compose" : "native",
+          warn,
+        });
+      }
     }
   };
-  const composeBackend = isComposeBackend();
   if (composeBackend && options.composeUsageRefusal !== undefined) {
     throw new CliUsageError(options.composeUsageRefusal);
   }
@@ -2745,29 +3275,69 @@ async function dispatchNativeComposeCommand(
   await warnLocalDirectories();
   const controller = new AbortController();
   let signalExit: number | undefined;
-  const cancel = (code: number) => {
+  const cancel = (code: ForegroundSignalExit) => {
     signalExit ??= code;
     controller.abort();
   };
-  const interrupt = () => cancel(130);
-  const terminate = () => cancel(143);
+  // A foreground up takes the signals over for its own phases.
+  let onSignal = cancel;
+  const interrupt = () => onSignal(130);
+  const terminate = () => onSignal(143);
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
   try {
+    if (prepare && isForegroundUp(options)) {
+      return await foregroundUp({
+        options,
+        projectRoot: selected.projectRoot,
+        onSignal: (handler) => {
+          onSignal = handler;
+          return () => {
+            onSignal = cancel;
+          };
+        },
+      });
+    }
     if (prepare) {
-      return await prepareCommand({
+      return await prepareAndClose({
         options,
         projectRoot: selected.projectRoot,
         signal: controller.signal,
       });
     }
-    const store = await openNativeComposeGenerationStore({
-      projectRoot: selected.projectRoot,
-      instance: options.instance ?? null,
-      mode: "saved",
-    });
+    const store = await openSavedStore(options, selected.projectRoot).catch(
+      async (error: unknown) => {
+        // HACK-3020: no store folder is a project that was never started, not
+        // unsafe state.
+        if (error instanceof NativeComposeNotStartedError) {
+          throw await nativeComposeNotStartedError({
+            projectRoot: selected.projectRoot,
+            instance: options.instance ?? null,
+          });
+        }
+        throw error;
+      }
+    );
+    if (store === null) {
+      // No private state for this instance: it was never started here, so
+      // it has no owned data. Nothing is stopped or removed.
+      reportNativeComposeDataRemoved({
+        options,
+        composeProject: null,
+        status: "not_started",
+        removed: [],
+        unchanged: true,
+        durationMs: 0,
+      });
+      return 0;
+    }
     try {
-      return await savedCommand({ options, store, signal: controller.signal });
+      return await savedCommand({
+        options,
+        projectRoot: selected.projectRoot,
+        store,
+        signal: controller.signal,
+      });
     } finally {
       await store.close();
     }
@@ -2780,11 +3350,35 @@ async function dispatchNativeComposeCommand(
     ) {
       return signalExit;
     }
+    if (removesData(options)) {
+      return throwNoDataRemoved(error);
+    }
     return throwNativeComposeCommandError(error);
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
   }
+}
+
+/**
+ * The saved store. `down --remove-data` answers `null` for an instance with
+ * no private state at all instead of refusing.
+ */
+async function openSavedStore(
+  options: NativeComposeCommandOptions,
+  projectRoot: string
+): Promise<NativeComposeGenerationStore | null> {
+  const instance = options.instance ?? null;
+  return removesData(options)
+    ? await openSavedNativeComposeGenerationStoreIfPresent({
+        projectRoot,
+        instance,
+      })
+    : await openNativeComposeGenerationStore({
+        projectRoot,
+        instance,
+        mode: "saved",
+      });
 }
 
 function nativeComposeCommandFailureCode(
@@ -2807,6 +3401,32 @@ function nativeComposeCommandFailureCode(
   }
 }
 
+/**
+ * A failed `down --remove-data`: the command's failure, saying that no data
+ * was removed. A failure of the removal itself names what it removed instead.
+ */
+function throwNoDataRemoved(error: unknown): never {
+  if (error instanceof NativeComposeDataRemovalError) {
+    throw error;
+  }
+  try {
+    throwNativeComposeCommandError(error);
+  } catch (converted) {
+    if (
+      converted instanceof HackCliError &&
+      converted.code !== "E_INTERACTIVE_REQUIRED"
+    ) {
+      throw new HackCliError({
+        code: converted.code,
+        message: `${converted.message}${NO_DATA_REMOVED}`,
+        detail: converted.detail,
+        startBlocker: converted.startBlocker,
+      });
+    }
+    throw converted;
+  }
+}
+
 function throwNativeComposeCommandError(error: unknown): never {
   if (error instanceof NativeConfigCompilerError) {
     throw new HackCliError({
@@ -2815,6 +3435,10 @@ function throwNativeComposeCommandError(error: unknown): never {
           ? error.code
           : "E_CONFIG_INVALID",
       message: error.message,
+      // HACK-3020: `--json` carries the compiler diagnostics the text prints.
+      ...(error instanceof NativeConfigInvalidError
+        ? { detail: { diagnostics: error.diagnostics } }
+        : {}),
     });
   }
   if (error instanceof NativeComposeProxyAccessError) {
@@ -2849,11 +3473,8 @@ function throwNativeComposeCommandError(error: unknown): never {
     });
   }
   if (error instanceof NativeComposeRenderError) {
-    throw new HackCliError({
-      code: "E_NATIVE_PROJECT_UNSUPPORTED",
-      message:
-        "Native Compose does not yet support this selected workload contract; no engine operation ran. Values omitted.",
-    });
+    // HACK-3015: name the renderer code, the workload and the field.
+    throw nativeComposeRenderRefusal(error);
   }
   if (
     error instanceof NativeComposeRoutingError ||

@@ -325,8 +325,11 @@ refused with the reason `hack up` gives.
 retained prints "Nothing to recover: no native project state is retained for
 this selection; nothing was changed." and exits 0. That is the answer for a
 project that was never started and for one that was already stopped, so a
-teardown step can run `hack down` in every project. It still fails when a stop
-could not be confirmed or the run's ownership changed.
+teardown step can run `hack down` in every project. It is also the answer on a
+machine that selected the native engine but has no native home yet (`hack native
+setup` never ran), for a project with no native run state; `hack down` does not
+create the home. It still fails when a stop could not be confirmed or the run's
+ownership changed.
 
 `hack down --json` and `hack down --recover --json` print one result on stdout,
 in the shape a Compose-file project's `down --json` has, with one more field:

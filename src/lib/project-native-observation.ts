@@ -47,15 +47,22 @@ async function withObservationSlot<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** A project read from its native-format file, or one refused for being in it. */
+function nativeFormat(view: ProjectView): boolean {
+  return (
+    view.projectFormat === "native" ||
+    view.inputDiagnostic?.code === "E_NATIVE_PROJECT_UNSUPPORTED"
+  );
+}
+
 /** Optional live native reads. The default observe-only CLI never calls this boundary. */
 export function observeNativeProject(
   opts: ObserveOptions
 ): Promise<ProjectObservation> {
   // Share only reads that would run the same reader for the same project.
-  const reader: object =
-    opts.view.inputDiagnostic?.code === "E_NATIVE_PROJECT_UNSUPPORTED"
-      ? (opts.authoredPs ?? nativeAuthoredProjectPs)
-      : (opts.ps ?? nativeProjectPs);
+  const reader: object = nativeFormat(opts.view)
+    ? (opts.authoredPs ?? nativeAuthoredProjectPs)
+    : (opts.ps ?? nativeProjectPs);
   let shared = inFlight.get(reader);
   if (!shared) {
     shared = new Map();
@@ -65,6 +72,7 @@ export function observeNativeProject(
     opts.view.repoRoot,
     opts.view.projectDir,
     opts.view.inputDiagnostic?.code ?? null,
+    opts.view.projectFormat ?? null,
   ]);
   const existing = shared.get(key);
   if (existing) {
@@ -100,18 +108,17 @@ async function observeOnce(opts: ObserveOptions): Promise<ProjectObservation> {
       nativeHome: runtime.home,
       branch: null,
     };
-    const result =
-      view.inputDiagnostic?.code === "E_NATIVE_PROJECT_UNSUPPORTED"
-        ? await (opts.authoredPs ?? nativeAuthoredProjectPs)({
-            runtime,
-            scope,
-            includeReadiness: true,
-          })
-        : await (opts.ps ?? nativeProjectPs)({
-            runtime,
-            scope,
-            includeReadiness: true,
-          });
+    const result = nativeFormat(view)
+      ? await (opts.authoredPs ?? nativeAuthoredProjectPs)({
+          runtime,
+          scope,
+          includeReadiness: true,
+        })
+      : await (opts.ps ?? nativeProjectPs)({
+          runtime,
+          scope,
+          includeReadiness: true,
+        });
     if (result.status === "not_started" || result.status === "pending") {
       return {
         ...unknown,

@@ -216,7 +216,8 @@ test(
     expect(validate.output).toContain("Native configuration is valid");
 
     // HACK-3022: registration by init is enough for the listing to name the
-    // project. With no engine reachable its state is not observed here.
+    // project, with the services its file declares and no format refusal.
+    // Nothing runs here, so its state is stopped (or unknown without an engine).
     const projects = await hack(fx, ["projects", "--json"]);
     expect(projects.exitCode, projects.output).toBe(0);
     const listed = (
@@ -228,7 +229,11 @@ test(
     expect(listed[0]).toMatchObject({
       kind: "registered",
       dev_host: "acme-web.hack.local",
+      defined_services: ["acme-web"],
     });
+    expect(listed[0]).not.toHaveProperty("input_diagnostic");
+    expect(["stopped", "unknown"]).toContain(listed[0]?.status);
+    expect(listed[0]?.runtime_status).toBe(listed[0]?.status);
   },
   SPAWN_TIMEOUT_MS
 );

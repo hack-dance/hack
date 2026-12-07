@@ -56,6 +56,7 @@ import {
   resolveGitRepositoryIdentity,
 } from "./git-worktree.ts";
 import { isRecord } from "./guards.ts";
+import { nativeComposeListingRuntime } from "./native-compose-listing.ts";
 import { withProcessDeadline } from "./process-deadline.ts";
 import {
   type ProjectConfig,
@@ -80,6 +81,10 @@ import {
   type ProjectRemoteStatus,
   projectRemoteStatuses,
 } from "./project-remote-status.ts";
+import {
+  type NativeProjectListing,
+  readNativeProjectListing,
+} from "./project-settings.ts";
 import type { ServiceReadiness } from "./project-state.ts";
 import type {
   RegisteredProject,
@@ -186,6 +191,13 @@ export type ProjectView = {
   readonly serviceHosts: Readonly<Record<string, readonly string[]>> | null;
   readonly runtimeConfigured: boolean | null;
   readonly runtimeStatus: ProjectRuntimeStatus;
+  /**
+   * `native` for a registered native-format project read from its project
+   * file (HACK-3022). On the Compose engine its runtime is the saved
+   * instance's owned containers; on the native engine its state comes from the
+   * native observation. Absent for a Compose-format project.
+   */
+  readonly projectFormat?: "native";
   readonly inputDiagnostic?: {
     readonly code: ProjectInputSelectionError["code"];
     readonly message: string;
@@ -308,6 +320,12 @@ export async function buildProjectViews(
   // Interpolated names use local Compose config. Share a budget across the
   // entire snapshot, independently of the Git discovery budget.
   const composeDeadline = Date.now() + COMPOSE_PROJECT_NAME_TIMEOUT_MS;
+  const environment = process.env.HACK_RUNTIME_BACKEND;
+  const global = parseRuntimeEngine(environment?.trim())
+    ? undefined
+    : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
+  const selectEngine = (project: ProjectView["configuredEngine"]) =>
+    selectRuntimeEngine({ environment, project, global });
   const out: ProjectView[] = [];
   for (const { name, catalog } of rows.sort((a, b) =>
     a.name.localeCompare(b.name)
@@ -336,8 +354,10 @@ export async function buildProjectViews(
               ? registrationsByName.get(name) === 1
               : owner === catalog.registration.id;
           }),
+          runtime: opts.runtime,
           runtimeOk: opts.runtimeOk,
           muxSessions,
+          selectEngine,
         })
       );
       continue;
@@ -370,10 +390,6 @@ export async function buildProjectViews(
   const visible = out.filter(
     (view) => view.kind === "registered" || !nestedRuntimeNames.has(view.name)
   );
-  const environment = process.env.HACK_RUNTIME_BACKEND;
-  const global = parseRuntimeEngine(environment?.trim())
-    ? undefined
-    : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
   const observed: ProjectView[] = [];
   // Native status reads own subprocesses; keep registry size from becoming fan-out.
   for (
@@ -388,15 +404,12 @@ export async function buildProjectViews(
           .map(async (view) => {
             const selection =
               view.kind === "registered"
-                ? selectRuntimeEngine({
-                    environment,
-                    project: view.configuredEngine,
-                    global,
-                  })
+                ? selectEngine(view.configuredEngine)
                 : selectRuntimeEngine({});
             const base = projectObservation({
               view,
-              runtimeOk: opts.runtimeOk,
+              // An unverified native-format instance reports no state.
+              runtimeOk: opts.runtimeOk && view.runtimeStatus !== "unknown",
               nativeSelected: selection.engine === "native",
             });
             const observation =
@@ -405,7 +418,12 @@ export async function buildProjectViews(
                     observeNativeProject({ view })
                   )
                 : base;
-            return { ...view, observation, engineSelection: selection };
+            return {
+              ...view,
+              ...nativeFormatObservedStatus({ view, observation }),
+              observation,
+              engineSelection: selection,
+            };
           })
       ))
     );
@@ -451,8 +469,13 @@ async function buildRegisteredProjectView(opts: {
   readonly composeDeadline: number;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
   readonly allRuntime: readonly RuntimeProject[];
+  /** The whole snapshot: a native-format instance runs under a generated name. */
+  readonly runtime: readonly RuntimeProject[];
   readonly runtimeOk: boolean;
   readonly muxSessions: readonly MuxSession[];
+  readonly selectEngine: (
+    project: ProjectView["configuredEngine"]
+  ) => EngineSelection;
 }): Promise<ProjectView> {
   const { catalog } = opts;
   const registration = catalog.original;
@@ -464,24 +487,37 @@ async function buildRegisteredProjectView(opts: {
     if (!(error instanceof ProjectInputSelectionError)) {
       throw error;
     }
+    const nativeBranchRuntime =
+      error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
+        ? await describeAuthoredNativeBranchInstances({ registration })
+        : [];
     const view = buildUnavailableProjectView({
       name: opts.name,
       registration,
       error,
-      nativeBranchRuntime:
-        error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
-          ? await describeAuthoredNativeBranchInstances({ registration })
-          : [],
+      nativeBranchRuntime,
     });
     if (error.code !== "E_NATIVE_PROJECT_UNSUPPORTED") {
       return view;
     }
     // The selected native file: hack.project.json or a native hack.config.json.
-    const configuredEngine = await nativeProjectFileAtRoot({
+    const nativeFile = await nativeProjectFileAtRoot({
       projectRoot: registration.repoRoot,
-    })
-      .then((file) => (file ? readAuthoredProjectEngine(file) : undefined))
-      .catch(() => undefined);
+    }).catch(() => null);
+    const listing = nativeFile
+      ? await readNativeProjectListing(nativeFile)
+      : null;
+    if (listing) {
+      return await buildNativeFormatProjectView({
+        ...opts,
+        listing,
+        nativeBranchRuntime,
+      });
+    }
+    // An unreadable file keeps the refusal and its engine setting, if any.
+    const configuredEngine = nativeFile
+      ? await readAuthoredProjectEngine(nativeFile).catch(() => undefined)
+      : undefined;
     return { ...view, configuredEngine };
   }
   const { projectDirOk } = catalog;
@@ -1235,6 +1271,122 @@ function buildUnavailableProjectView(opts: {
     kind: "registered",
     status: "unavailable",
   };
+}
+
+/**
+ * A registered native-format project (HACK-3022): services from its project
+ * file, state from the selected engine. On the Compose engine the runtime is
+ * the default instance's containers under the saved Compose project name with
+ * the saved owner label, the identity `hack ps` uses; nothing is matched by
+ * the project's own name or folder. On the native engine the state is left to
+ * the native observation (see `nativeFormatObservedStatus`).
+ */
+async function buildNativeFormatProjectView(opts: {
+  readonly name: string;
+  readonly catalog: CheckoutCatalog;
+  readonly listing: NativeProjectListing;
+  readonly nativeBranchRuntime: readonly NativeBranchRuntime[];
+  readonly runtime: readonly RuntimeProject[];
+  readonly runtimeOk: boolean;
+  readonly muxSessions: readonly MuxSession[];
+  readonly selectEngine: (
+    project: ProjectView["configuredEngine"]
+  ) => EngineSelection;
+}): Promise<ProjectView> {
+  const registration = opts.catalog.original;
+  const { settings } = opts.listing;
+  const configuredEngine = parseRuntimeEngine(settings.runtimeEngineSetting);
+  const compose = opts.selectEngine(configuredEngine).engine === "compose";
+  const instance = compose
+    ? await nativeComposeListingRuntime({
+        projectRoot: registration.repoRoot,
+        runtime: opts.runtime,
+      })
+    : null;
+  const jobs = new Set(opts.listing.jobs);
+  const runtime =
+    instance?.status === "owned"
+      ? withoutServices(instance.runtime, jobs)
+      : null;
+  // The native engine's state arrives with its observation.
+  let status: "running" | "stopped" | "missing" | "unknown" = "unknown";
+  if (!opts.catalog.projectDirOk) {
+    status = "missing";
+  } else if (opts.runtimeOk && instance && instance.status !== "unverified") {
+    status = countRunningServices(runtime) > 0 ? "running" : "stopped";
+  }
+  return {
+    projectId: registration.id,
+    autostart: registration.autostart,
+    name: opts.name,
+    devHost: registration.devHost ?? null,
+    repoRoot: registration.repoRoot,
+    projectDir: registration.projectDir,
+    ownership: settings.parseError ? null : (settings.ownership ?? null),
+    configuredEngine,
+    projectFormat: "native",
+    definedServices: opts.listing.services,
+    serviceActivation: opts.listing.activation,
+    extensionsEnabled: null,
+    features: null,
+    serviceHosts: null,
+    runtimeConfigured: true,
+    runtimeStatus: status,
+    runtime,
+    ...(instance?.composeProject
+      ? { composeProject: instance.composeProject }
+      : {}),
+    branchRuntime: [],
+    nativeBranchRuntime: opts.nativeBranchRuntime,
+    openUrl: null,
+    sessions: collectProjectSessions({
+      projectName: opts.name,
+      repoRoot: registration.repoRoot,
+      muxSessions: opts.muxSessions,
+    }),
+    lifecycle: null,
+    worktrees: registration.worktrees ?? null,
+    kind: "registered",
+    status,
+  };
+}
+
+function withoutServices(
+  runtime: RuntimeProject,
+  names: ReadonlySet<string>
+): RuntimeProject {
+  return {
+    ...runtime,
+    services: new Map(
+      [...runtime.services].filter(([name]) => !names.has(name))
+    ),
+  };
+}
+
+/**
+ * A native-format project on the native engine has no Compose runtime; its
+ * listed status follows the native observation, which the listing reads only
+ * when asked to (`observeNative`). Other rows keep their status.
+ */
+function nativeFormatObservedStatus(opts: {
+  readonly view: ProjectView;
+  readonly observation: ProjectObservation;
+}): Pick<ProjectView, "status" | "runtimeStatus"> | Record<string, never> {
+  if (
+    opts.view.projectFormat !== "native" ||
+    opts.observation.backend !== "native" ||
+    opts.view.status === "missing"
+  ) {
+    return {};
+  }
+  const { state } = opts.observation;
+  let status: "running" | "stopped" | "unknown" = "running";
+  if (state === "unknown") {
+    status = "unknown";
+  } else if (state === "stopped" || state === "failed") {
+    status = "stopped";
+  }
+  return { status, runtimeStatus: status };
 }
 
 function buildUnregisteredProjectView(opts: {

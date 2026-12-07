@@ -2191,6 +2191,31 @@ fn containerd_runtime_rolls_back_partial_mount_failure_and_retains_retryable_cle
     let pending = runtime.pending_cleanup_containers().unwrap();
     assert_eq!(pending.len(), 1);
 
+    // While the failed partial mount awaits rollback reconciliation, a second container using
+    // those layers MUST be refused instead of falsely reusing an unverified/unmounted layer.
+    let reuse_err = runtime
+        .create_container(&ContainerSpec {
+            name: "must-not-reuse-dirty-mount".to_owned(),
+            image_digest: prepared.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect_err("create_container must refuse reusing unreconciled mounts");
+    assert!(
+        matches!(
+            reuse_err,
+            RuntimeError::InvalidState { ref detail, .. }
+                if detail.contains("awaiting rollback cleanup")
+        ),
+        "expected InvalidState refusing unreconciled mount reuse, got: {reuse_err}"
+    );
+
     // Retry cleanup via `remove_container` once guest transport recovers -> cleans everything up.
     runtime.remove_container(&pending[0], true).unwrap();
     assert!(runtime.pending_cleanup_containers().unwrap().is_empty());
@@ -2210,9 +2235,385 @@ fn containerd_runtime_rolls_back_partial_mount_failure_and_retains_retryable_cle
             .unwrap()
             .is_empty()
     );
+
+    // Once reconciled, creating a new container with the same layers succeeds cleanly.
+    let healthy_cid = runtime
+        .create_container(&ContainerSpec {
+            name: "healthy-after-reconcile".to_owned(),
+            image_digest: prepared.image_digest.clone(),
+            command: vec!["/bin/true".to_owned()],
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            working_dir: Some("/".to_owned()),
+            mounts: Vec::new(),
+            labels: BTreeMap::new(),
+            memory_limit_bytes: None,
+            cpu_quota_micros: None,
+        })
+        .expect("create_container must succeed once dirty mount is reconciled");
+    runtime.remove_container(&healthy_cid, true).unwrap();
+
     runtime.release_image(&prepared.image_digest).unwrap();
     let gc = store.gc_unreferenced().unwrap();
     assert_eq!(gc.removed_layers.len(), 2);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn containerd_runtime_reconciles_lost_reply_failures_in_setup_overlay_and_create_crun() {
+    use hack_image_store::{
+        ContainerId, ContainerStats, ContainerdErofsPlan, GuestContainerStatus, GuestErofsMount,
+        ImageDigest, OverlayfsMountSpec, VirtioBlkAttachment,
+    };
+
+    struct LostReplyTransport {
+        inner: InMemoryGuestTransport,
+        lost_reply_setup_overlay: std::sync::atomic::AtomicBool,
+        lost_reply_create_crun: std::sync::atomic::AtomicBool,
+    }
+
+    impl GuestRuntimeTransport for LostReplyTransport {
+        fn mount_erofs_layers(
+            &self,
+            attachments: &[VirtioBlkAttachment],
+            mounts: &[GuestErofsMount],
+        ) -> Result<(), RuntimeError> {
+            self.inner.mount_erofs_layers(attachments, mounts)
+        }
+        fn unmount_erofs_layers(
+            &self,
+            attachments: &[VirtioBlkAttachment],
+            mounts: &[GuestErofsMount],
+        ) -> Result<(), RuntimeError> {
+            self.inner.unmount_erofs_layers(attachments, mounts)
+        }
+        fn setup_overlay(
+            &self,
+            container_id: &ContainerId,
+            overlay: &OverlayfsMountSpec,
+        ) -> Result<(), RuntimeError> {
+            self.inner.setup_overlay(container_id, overlay)?;
+            if self
+                .lost_reply_setup_overlay
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(RuntimeError::Backend {
+                    operation: "setup_overlay",
+                    detail: "simulated lost reply after guest overlay mounted".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        fn create_crun_container(&self, plan: &ContainerdErofsPlan) -> Result<(), RuntimeError> {
+            self.inner.create_crun_container(plan)?;
+            if self
+                .lost_reply_create_crun
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(RuntimeError::Backend {
+                    operation: "create_crun_container",
+                    detail: "simulated lost reply after guest crun create".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        fn start_crun_container(&self, container_id: &ContainerId) -> Result<u32, RuntimeError> {
+            self.inner.start_crun_container(container_id)
+        }
+        fn stop_crun_container(
+            &self,
+            container_id: &ContainerId,
+            timeout_secs: u32,
+        ) -> Result<i32, RuntimeError> {
+            self.inner.stop_crun_container(container_id, timeout_secs)
+        }
+        fn remove_crun_container(
+            &self,
+            container_id: &ContainerId,
+            force: bool,
+        ) -> Result<(), RuntimeError> {
+            self.inner.remove_crun_container(container_id, force)
+        }
+        fn inspect_crun_container(
+            &self,
+            container_id: &ContainerId,
+        ) -> Result<GuestContainerStatus, RuntimeError> {
+            self.inner.inspect_crun_container(container_id)
+        }
+        fn exec_crun_container(
+            &self,
+            container_id: &ContainerId,
+            spec: &ExecSpec,
+        ) -> Result<ExecResult, RuntimeError> {
+            self.inner.exec_crun_container(container_id, spec)
+        }
+        fn stats_crun_container(
+            &self,
+            container_id: &ContainerId,
+        ) -> Result<ContainerStats, RuntimeError> {
+            self.inner.stats_crun_container(container_id)
+        }
+        fn teardown_overlay(
+            &self,
+            container_id: &ContainerId,
+            overlay: &OverlayfsMountSpec,
+        ) -> Result<(), RuntimeError> {
+            self.inner.teardown_overlay(container_id, overlay)
+        }
+        fn run_buildkit(&self, spec: &BuildSpec) -> Result<ImageDigest, RuntimeError> {
+            self.inner.run_buildkit(spec)
+        }
+    }
+
+    let root = temp_dir("b3-r3-lost-reply-reconciliation");
+    let layout_dir = root.join("oci-layout");
+    let store_dir = root.join("store");
+
+    let layer = make_layer(&[("etc/app.txt", b"lost-reply\n")], TestCodec::Gzip);
+    write_oci_layout(
+        &layout_dir,
+        "ghcr.io/hack/lost-reply:1",
+        std::slice::from_ref(&layer),
+        json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [layer.diff_id] }
+        }),
+    );
+
+    let store = Arc::new(ErofsLayerStore::open(&store_dir).unwrap());
+    let ingested = ingest_oci_layout(
+        &store,
+        &layout_dir,
+        OciIngestOptions::with_block_size("ingest:lost-reply", ErofsBlockSize::Kib16),
+    )
+    .unwrap();
+    store.release_owner_refs("ingest:lost-reply").unwrap();
+
+    let runtime = ContainerdErofsRuntime::new(
+        Arc::clone(&store),
+        LostReplyTransport {
+            inner: InMemoryGuestTransport::new(),
+            lost_reply_setup_overlay: std::sync::atomic::AtomicBool::new(false),
+            lost_reply_create_crun: std::sync::atomic::AtomicBool::new(false),
+        },
+        ContainerdPlanOptions::guest_16k(),
+    );
+    let prepared = runtime.prepare_image(&ingested.image_layer_spec).unwrap();
+    let make_spec = |name: &str| ContainerSpec {
+        name: name.to_owned(),
+        image_digest: prepared.image_digest.clone(),
+        command: vec!["/bin/true".to_owned()],
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        working_dir: Some("/".to_owned()),
+        mounts: Vec::new(),
+        labels: BTreeMap::new(),
+        memory_limit_bytes: None,
+        cpu_quota_micros: None,
+    };
+
+    // 1. `setup_overlay` lost reply + healthy `teardown_overlay` -> overlay & lower layers cleaned up.
+    runtime
+        .transport()
+        .lost_reply_setup_overlay
+        .store(true, std::sync::atomic::Ordering::Release);
+    let err = runtime
+        .create_container(&make_spec("overlay-lost-reply-ok"))
+        .expect_err("lost reply on setup_overlay must fail create_container");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend {
+            operation: "setup_overlay",
+            ..
+        }
+    ));
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .active_overlays()
+            .unwrap()
+            .is_empty(),
+        "rollback must tear down overlay mounted before lost reply"
+    );
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(runtime.pending_cleanup_containers().unwrap().is_empty());
+
+    // 2. `setup_overlay` lost reply + failed `teardown_overlay` -> keep lower layers mounted and
+    //    retain pending cleanup + pins until retry `remove_container` succeeds.
+    runtime
+        .transport()
+        .lost_reply_setup_overlay
+        .store(true, std::sync::atomic::Ordering::Release);
+    runtime
+        .transport()
+        .inner
+        .fail_next_operation("teardown_overlay", "transient overlay EBUSY")
+        .unwrap();
+    let _ = runtime
+        .create_container(&make_spec("overlay-lost-reply-fail-teardown"))
+        .expect_err("lost reply on setup_overlay must fail create_container");
+    assert_eq!(
+        runtime.transport().inner.active_overlays().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .len(),
+        1
+    );
+    let pending = runtime.pending_cleanup_containers().unwrap();
+    assert_eq!(pending.len(), 1);
+    runtime.remove_container(&pending[0], true).unwrap();
+    assert!(runtime.pending_cleanup_containers().unwrap().is_empty());
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .active_overlays()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. `create_crun_container` lost reply + healthy `remove_crun_container` -> crun, overlay, and
+    //    lower mounts all cleaned up immediately.
+    runtime
+        .transport()
+        .lost_reply_create_crun
+        .store(true, std::sync::atomic::Ordering::Release);
+    let err = runtime
+        .create_container(&make_spec("crun-lost-reply-ok"))
+        .expect_err("lost reply on create_crun_container must fail create_container");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend {
+            operation: "create_crun_container",
+            ..
+        }
+    ));
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .active_overlays()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(runtime.pending_cleanup_containers().unwrap().is_empty());
+
+    // 4. `create_crun_container` lost reply + failed `remove_crun_container` -> retain pending
+    //    cleanup (crun_deleted=false), keep it pending even if a subsequent retry also fails at
+    //    Step 1, block start_container, and clean up completely once transport recovers.
+    runtime
+        .transport()
+        .lost_reply_create_crun
+        .store(true, std::sync::atomic::Ordering::Release);
+    runtime
+        .transport()
+        .inner
+        .fail_next_operation("remove_crun_container", "transient crun delete error")
+        .unwrap();
+    let _ = runtime
+        .create_container(&make_spec("crun-lost-reply-fail-delete"))
+        .expect_err("lost reply on create_crun_container must fail create_container");
+    let pending = runtime.pending_cleanup_containers().unwrap();
+    assert_eq!(pending.len(), 1);
+    let pending_id = pending[0].clone();
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .submitted_plan(&pending_id)
+            .unwrap()
+            .is_some(),
+        "guest crun container still exists after failed rollback delete"
+    );
+    assert_eq!(
+        runtime.transport().inner.active_overlays().unwrap().len(),
+        1
+    );
+
+    // Even if the first retry fails at `remove_crun_container`, the failed-create record must stay
+    // in `pending_cleanup_containers` and remain unstartable.
+    runtime
+        .transport()
+        .inner
+        .fail_next_operation(
+            "remove_crun_container",
+            "second transient crun delete error",
+        )
+        .unwrap();
+    let _ = runtime
+        .remove_container(&pending_id, true)
+        .expect_err("retry with injected failure must return error");
+    assert_eq!(
+        runtime.pending_cleanup_containers().unwrap(),
+        vec![pending_id.clone()]
+    );
+    assert!(matches!(
+        runtime.start_container(&pending_id),
+        Err(RuntimeError::InvalidState { .. })
+    ));
+
+    // Final retry once guest transport recovers cleans up crun, overlay, lower mounts, and pins.
+    runtime.remove_container(&pending_id, true).unwrap();
+    assert!(runtime.pending_cleanup_containers().unwrap().is_empty());
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .submitted_plan(&pending_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .active_overlays()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .transport()
+            .inner
+            .mounted_erofs_mounts()
+            .unwrap()
+            .is_empty()
+    );
+    runtime.release_image(&prepared.image_digest).unwrap();
+    let gc = store.gc_unreferenced().unwrap();
+    assert_eq!(gc.removed_layers, vec![layer.diff_id]);
 
     let _ = fs::remove_dir_all(&root);
 }

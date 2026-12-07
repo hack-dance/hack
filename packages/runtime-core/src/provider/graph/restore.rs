@@ -119,10 +119,7 @@ pub(super) fn restore_normalized_foreground_compiled(
 ) -> Result<Receipt, CandidateError> {
     startup::Driver::check_cancelled(runtime)?;
     check_environment_deadline(deadline)?;
-    project::inputs::verify_normalized_original_compose(
-        &compiled,
-        options.compose.expected_compose_sha256,
-    )?;
+    project::inputs::verify_normalized_inputs(candidate, options.compose, &compiled)?;
     let identity = NormalizedInputIdentity {
         namespace: compiled.executable.review.plan.namespace.clone(),
         original_compose_sha256: options.compose.expected_compose_sha256.into(),

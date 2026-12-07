@@ -559,21 +559,48 @@ pub fn compile_scoped_normalized(
     )
 }
 
-/// Re-verify the bound original Compose file on disk against `expected_compose_sha256`
-/// without repeating full planning/compilation. Used when normalized compilation runs
-/// before foreground owner publication and must confirm the original Compose input has
-/// not changed before admitting graph effects.
-pub fn verify_normalized_original_compose(
+/// Revalidate live normalized plan inputs (including original Compose, project registry
+/// template, source budget, and source selection) against the pre-compiled review without
+/// repeating full service/environment compilation. Used when normalized compilation runs
+/// before foreground owner publication and must confirm live inputs have not changed
+/// before admitting graph effects.
+pub fn verify_normalized_inputs(
+    candidate: &Candidate,
+    options: super::NormalizedComposeOptions<'_>,
     compiled: &ScopedExecutionInputs,
-    expected_compose_sha256: &str,
 ) -> Result<(), CandidateError> {
-    let plan = &compiled.executable.review.plan;
-    let path = source::resolve(&plan.source, &plan.source, &plan.compose_file, false)?;
+    let review = super::plan_normalized(candidate, options)?;
+    if review.plan_id != compiled.executable.review.plan_id {
+        return Err(error(
+            "execution_plan_changed",
+            "Executable inputs no longer match the reviewed plan.",
+        ));
+    }
+    if !review.plan.enrollment_compatible {
+        return Err(error(
+            "execution_incompatible",
+            "Blocking review diagnostics prevent executable compilation.",
+        ));
+    }
+    let path = source::resolve(
+        &review.plan.source,
+        &review.plan.source,
+        &review.plan.compose_file,
+        false,
+    )?;
     let original = source::read_compose(&path)?;
-    if format!("{:x}", crate::Hex(Sha256::digest(&original))) != expected_compose_sha256 {
+    if format!("{:x}", crate::Hex(Sha256::digest(&original))) != options.expected_compose_sha256 {
         return Err(error(
             "execution_plan_changed",
             "Original Compose input changed after normalized review.",
+        ));
+    }
+    if format!("{:x}", crate::Hex(Sha256::digest(options.compose_bytes)))
+        != review.plan.compose_sha256
+    {
+        return Err(error(
+            "execution_plan_changed",
+            "Compose bytes changed after review.",
         ));
     }
     Ok(())

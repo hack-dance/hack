@@ -163,7 +163,7 @@ pub(super) fn resume_read_only(
     request: &StartRequest<'_>,
     verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
 ) -> Result<RuntimeStatus, CandidateError> {
-    let lock = startup_lease(&root(candidate), START_LEASE_WAIT)?;
+    let lock = state::Lock::acquire_existing_waiting(&root(candidate), START_LEASE_WAIT)?;
     resume_leased_inner(candidate, running, request, &lock, verify_retained, false)
 }
 

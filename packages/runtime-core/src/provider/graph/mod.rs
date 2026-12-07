@@ -1211,8 +1211,6 @@ where
     E: Fn(&std::io::Error) -> R,
     P: Fn() -> R,
 {
-    #[cfg(not(test))]
-    let _ = batch_name;
     if items.is_empty() {
         return Vec::new();
     }
@@ -1259,7 +1257,10 @@ where
                 slots.push(Slot::Failed(err));
                 continue;
             }
-            match std::thread::Builder::new().spawn_scoped(scope, || work(item)) {
+            match std::thread::Builder::new()
+                .name(batch_name.into())
+                .spawn_scoped(scope, || work(item))
+            {
                 Ok(handle) => slots.push(Slot::Spawned(handle)),
                 Err(err) => {
                     first_spawn_error = Some(err.kind());
@@ -4822,7 +4823,8 @@ fn cleanup_owned_impl(
                 .map(|key| &receipt.resources[key])
                 .collect();
             if parallel_immutable_removal && kind != Kind::Volume {
-                let verified_containers = (!engine.is_fixture_active() && kind == Kind::Container)
+                let verified_containers = (!engine.is_thread_local_fixture()
+                    && kind == Kind::Container)
                     .then_some(&stopped_containers);
                 remove_owned_resources_parallel_verified(
                     engine,
@@ -4858,29 +4860,50 @@ fn cleanup_owned_impl(
         .relay_startup
         .as_ref()
         .is_some_and(|startup| startup.control_only);
-    run_post_resource_teardown(
-        has_startup,
-        has_probes,
-        has_env,
-        !engine.is_fixture_active(),
-        || {
+    if !parallel_immutable_removal {
+        // Explicit fenced recovery rechecks its independent host proof immediately before
+        // each destructive post-resource step and before each individual environment slot.
+        if has_startup {
+            fence()?;
             let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
             startup::cleanup_guest(engine, startup_receipt, true)?;
             if !startup_control_only {
                 startup::verify_cleanup(engine, startup_receipt)?;
             }
-            Ok(())
-        },
-        || probes::cleanup(engine, &mut receipt),
-        || {
-            super::environment_recovery::retire_slots_parallel(
-                candidate,
-                engine.guest(),
-                &environment_slots,
-                &fence,
-            )
-        },
-    )?;
+        }
+        if has_probes {
+            fence()?;
+            probes::cleanup(engine, &mut receipt)?;
+        }
+        for slot in &environment_slots {
+            fence()?;
+            super::environment_recovery::retire(candidate, engine.guest(), slot, None)?;
+        }
+    } else {
+        run_post_resource_teardown(
+            has_startup,
+            has_probes,
+            has_env,
+            !engine.is_thread_local_fixture(),
+            || {
+                let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
+                startup::cleanup_guest(engine, startup_receipt, true)?;
+                if !startup_control_only {
+                    startup::verify_cleanup(engine, startup_receipt)?;
+                }
+                Ok(())
+            },
+            || probes::cleanup(engine, &mut receipt),
+            || {
+                super::environment_recovery::retire_slots_parallel(
+                    candidate,
+                    engine.guest(),
+                    &environment_slots,
+                    &fence,
+                )
+            },
+        )?;
+    }
     fence()?;
     // HACK-2719 / ForegroundLossRecovery.tla durability contract (audited in Wave 1-C):
     // `sync -f /storage` MUST remain here before host `state.json` records `stopped-data-retained`
@@ -8327,8 +8350,9 @@ mod parallel_wave_review_tests {
 
     #[test]
     fn cleanup_delete_404_after_terminal_observation_independently_proves_absence() {
-        // Case 1: container disappears between stop terminal observation and DELETE (404),
-        // independent post-404 inspect proves absence, and cleanup commits cleanly.
+        // Case 1: container disappears between stop terminal observation and DELETE (404).
+        // Terminal-ID reuse skips redundant pre-DELETE inspect, independent post-404 inspect
+        // proves absence, and cleanup commits cleanly.
         let f = PortableFixture::new();
         let id_a = "1".repeat(64);
         let id_b = "2".repeat(64);
@@ -8353,9 +8377,19 @@ mod parallel_wave_review_tests {
                 inspected_container(&receipt, &res_b, &id_b, "exited", false, false, ""),
             ),
         ])));
+        let delete_started = Arc::new(AtomicBool::new(false));
+        let pre_delete_a_inspects = Arc::new(AtomicUsize::new(0));
+        let pre_delete_b_inspects = Arc::new(AtomicUsize::new(0));
+        let cleanup_inspect_calls = Arc::new(AtomicUsize::new(0));
+        let cleanup_remove_calls = Arc::new(AtomicUsize::new(0));
         let delete_404_issued = Arc::new(AtomicBool::new(false));
         let post_404_inspects = Arc::new(AtomicUsize::new(0));
         let containers_e = Arc::clone(&containers);
+        let delete_started_e = Arc::clone(&delete_started);
+        let pre_a_e = Arc::clone(&pre_delete_a_inspects);
+        let pre_b_e = Arc::clone(&pre_delete_b_inspects);
+        let cleanup_inspect_e = Arc::clone(&cleanup_inspect_calls);
+        let cleanup_remove_e = Arc::clone(&cleanup_remove_calls);
         let delete_404_e = Arc::clone(&delete_404_issued);
         let post_404_e = Arc::clone(&post_404_inspects);
         let id_a_e = id_a.clone();
@@ -8371,11 +8405,21 @@ mod parallel_wave_review_tests {
                     && path.starts_with("/v1.53/containers/")
                     && path.ends_with("/json")
                 {
+                    if std::thread::current().name() == Some("cleanup_inspect") {
+                        cleanup_inspect_e.fetch_add(1, Ordering::SeqCst);
+                    }
                     let target = path
                         .strip_prefix("/v1.53/containers/")
                         .unwrap()
                         .strip_suffix("/json")
                         .unwrap();
+                    if !delete_started_e.load(Ordering::SeqCst) {
+                        if target == id_a_e || target == res_a.name {
+                            pre_a_e.fetch_add(1, Ordering::SeqCst);
+                        } else if target == id_b_e || target == res_b.name {
+                            pre_b_e.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
                     if delete_404_e.load(Ordering::SeqCst)
                         && (target == id_a_e || target == res_a.name)
                     {
@@ -8395,13 +8439,21 @@ mod parallel_wave_review_tests {
                 }
                 if method == Method::DELETE && path == format!("/v1.53/containers/{id_a_e}?v=true")
                 {
+                    if std::thread::current().name() == Some("cleanup_remove") {
+                        cleanup_remove_e.fetch_add(1, Ordering::SeqCst);
+                    }
                     // Container vanished between stop terminal and DELETE.
+                    delete_started_e.store(true, Ordering::SeqCst);
                     containers_e.lock().unwrap().remove(&id_a_e);
                     delete_404_e.store(true, Ordering::SeqCst);
                     return Err(CandidateError::new("engine_not_found", "already gone"));
                 }
                 if method == Method::DELETE && path == format!("/v1.53/containers/{id_b_e}?v=true")
                 {
+                    if std::thread::current().name() == Some("cleanup_remove") {
+                        cleanup_remove_e.fetch_add(1, Ordering::SeqCst);
+                    }
+                    delete_started_e.store(true, Ordering::SeqCst);
                     containers_e.lock().unwrap().remove(&id_b_e);
                     return Ok(Value::Null);
                 }
@@ -8419,6 +8471,29 @@ mod parallel_wave_review_tests {
                     cleanup_owned(&f.candidate, &engine, receipt.clone(), &f.root, true).unwrap();
                 assert_eq!(cleaned.phase, "removed");
             },
+        );
+        // stop_owned performs 3 inspects per container (disarm, prepare, terminal observe).
+        // With verified terminal-ID reuse, remove_owned_resources_parallel_verified skips
+        // the 4th pre-DELETE inspect completely (0 cleanup_inspect calls).
+        assert_eq!(
+            pre_delete_a_inspects.load(Ordering::SeqCst),
+            3,
+            "terminal-ID reuse must skip redundant 4th pre-DELETE inspect for container a"
+        );
+        assert_eq!(
+            pre_delete_b_inspects.load(Ordering::SeqCst),
+            3,
+            "terminal-ID reuse must skip redundant 4th pre-DELETE inspect for container b"
+        );
+        assert_eq!(
+            cleanup_inspect_calls.load(Ordering::SeqCst),
+            0,
+            "verified terminal-ID reuse must not spawn cleanup_inspect"
+        );
+        assert_eq!(
+            cleanup_remove_calls.load(Ordering::SeqCst),
+            2,
+            "production parallel cleanup_remove workers must issue both DELETEs"
         );
         assert!(delete_404_issued.load(Ordering::SeqCst));
         assert!(
@@ -8519,13 +8594,26 @@ mod parallel_wave_review_tests {
         receipt
             .resources
             .insert("container:a".into(), res_a.clone());
+        // Effectful startup sibling (`control_only: false` with guest_root + service generation)
+        // so both `startup::cleanup_guest(..., true)` and `startup::verify_cleanup` execute
+        // alongside `probes::cleanup` on the real production parallel teardown branch.
+        let mut startup_services = BTreeMap::new();
+        startup_services.insert(
+            "a".into(),
+            startup::Service {
+                generation: "f".repeat(32),
+                bindings: BTreeMap::new(),
+                phase: startup::Phase::Prepared,
+                started_at: None,
+            },
+        );
         receipt.relay_startup = Some(startup::Startup {
-            control_only: true,
-            guest_root: None,
+            control_only: false,
+            guest_root: Some((1, 2)),
             control_root: f.root.join("startup-control"),
             control_generation: None,
             artifact: "d".repeat(64),
-            services: BTreeMap::new(),
+            services: startup_services,
         });
         let probe_binary = format!("/storage/hack-native-http-probe/{}", "e".repeat(64));
         receipt.probes.insert(
@@ -8560,18 +8648,26 @@ mod parallel_wave_review_tests {
                 inspected_container(&receipt, &res_a, &id_a, "exited", false, false, ""),
             )])));
         let fail_probe_remove = Arc::new(AtomicBool::new(true));
+        let startup_check_calls = Arc::new(AtomicUsize::new(0));
+        let startup_remove_calls = Arc::new(AtomicUsize::new(0));
         let startup_absent_calls = Arc::new(AtomicUsize::new(0));
         let probe_remove_calls = Arc::new(AtomicUsize::new(0));
         let barrier_calls = Arc::new(AtomicUsize::new(0));
         let barrier_saw_cleanup_intent = Arc::new(AtomicBool::new(false));
+        let startup_remove_threads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let probe_remove_threads = Arc::new(Mutex::new(Vec::<String>::new()));
 
         let containers_e = Arc::clone(&containers);
         let id_a_e = id_a.clone();
         let fail_probe_e = Arc::clone(&fail_probe_remove);
-        let startup_calls_e = Arc::clone(&startup_absent_calls);
+        let startup_check_e = Arc::clone(&startup_check_calls);
+        let startup_remove_e = Arc::clone(&startup_remove_calls);
+        let startup_absent_e = Arc::clone(&startup_absent_calls);
         let probe_calls_e = Arc::clone(&probe_remove_calls);
         let barrier_calls_e = Arc::clone(&barrier_calls);
         let barrier_saw_e = Arc::clone(&barrier_saw_cleanup_intent);
+        let startup_threads_e = Arc::clone(&startup_remove_threads);
+        let probe_threads_e = Arc::clone(&probe_remove_threads);
         let state_path_e = f.root.join("state.json");
 
         with_concurrent_provider(
@@ -8618,12 +8714,30 @@ mod parallel_wave_review_tests {
                     barrier_calls_e.fetch_add(1, Ordering::SeqCst);
                     return Ok(STORAGE_BARRIER_DONE.into());
                 }
+                if script.contains("startup-cleanup-v1") {
+                    match args.get(4).copied() {
+                        Some("check") => {
+                            startup_check_e.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Some("remove") => {
+                            startup_remove_e.fetch_add(1, Ordering::SeqCst);
+                            if let Some(name) = std::thread::current().name() {
+                                startup_threads_e.lock().unwrap().push(name.to_owned());
+                            }
+                        }
+                        other => panic!("unexpected startup cleanup mode {other:?}"),
+                    }
+                    return Ok("startup-cleanup-v1\n".into());
+                }
                 if script.contains("startup-absent-v1") {
-                    startup_calls_e.fetch_add(1, Ordering::SeqCst);
+                    startup_absent_e.fetch_add(1, Ordering::SeqCst);
                     return Ok("startup-absent-v1\n".into());
                 }
                 if args.first().copied() == Some("remove") {
                     probe_calls_e.fetch_add(1, Ordering::SeqCst);
+                    if let Some(name) = std::thread::current().name() {
+                        probe_threads_e.lock().unwrap().push(name.to_owned());
+                    }
                     if fail_probe_e.load(Ordering::SeqCst) {
                         return Err(CandidateError::new(
                             "guest_command_failed",
@@ -8636,7 +8750,8 @@ mod parallel_wave_review_tests {
             },
             || {
                 let engine = Engine::connect_cleanup(&f.candidate).unwrap();
-                // Attempt 1: startup sibling retires while probes cleanup fails.
+                // Attempt 1: effectful startup sibling retires and verifies absence on its
+                // parallel teardown worker while probes cleanup fails on its worker.
                 let err = cleanup_owned(&f.candidate, &engine, receipt.clone(), &f.root, true)
                     .unwrap_err();
                 assert_eq!(err.code, "guest_command_failed");
@@ -8656,12 +8771,178 @@ mod parallel_wave_review_tests {
                 assert_eq!(persisted.phase, "removed");
             },
         );
-        assert!(startup_absent_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(startup_check_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(startup_remove_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(startup_absent_calls.load(Ordering::SeqCst), 2);
         assert_eq!(probe_remove_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            startup_remove_threads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|name| name == "teardown_startup"),
+            "startup cleanup must run on the production parallel teardown_startup worker"
+        );
+        assert!(
+            probe_remove_threads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|name| name == "teardown_probes"),
+            "probe cleanup must run on the production parallel teardown_probes worker"
+        );
         assert_eq!(barrier_calls.load(Ordering::SeqCst), 1);
         assert!(
             barrier_saw_cleanup_intent.load(Ordering::SeqCst),
             "storage barrier must execute before final receipt replaces cleanup-intent"
+        );
+    }
+
+    #[test]
+    fn cleanup_owned_fenced_checks_host_proof_before_each_environment_slot() {
+        let f = PortableFixture::new();
+        let id_a = "1".repeat(64);
+        let id_b = "2".repeat(64);
+        let mut receipt = base_receipt(&f, "running");
+        receipt.environment_attached = true;
+        let mut res_a = container_resource(&f.run, "a", Some(&id_a), "running", None);
+        let mut res_b = container_resource(&f.run, "b", Some(&id_b), "running", None);
+        res_a.name = format!("hkg-{}-container-0", f.run);
+        res_b.name = format!("hkg-{}-container-1", f.run);
+        receipt
+            .resources
+            .insert("container:a".into(), res_a.clone());
+        receipt
+            .resources
+            .insert("container:b".into(), res_b.clone());
+        state::write(&f.root.join("state.json"), &receipt).unwrap();
+
+        let boot = f
+            .owner
+            .guest_boot_id
+            .clone()
+            .expect("portable fixture guest boot id");
+        let slot_a = format!("hack-env-lease-{boot}-{}", "a".repeat(32));
+        let slot_b = format!("hack-env-lease-{boot}-{}", "b".repeat(32));
+        let env_dir = f.candidate.state_root.join("run/environment-leases");
+        state::private_directory(&env_dir).unwrap();
+        for (slot, service, container) in [(&slot_a, "a", &res_a.name), (&slot_b, "b", &res_b.name)]
+        {
+            state::write(
+                &env_dir.join(format!("{slot}.json")),
+                &json!({
+                    "version": 1,
+                    "graph": { "run": f.run, "container": container },
+                    "service": service,
+                    "slot": slot,
+                    "incarnation": f.owner.token,
+                    "boot": boot,
+                }),
+            )
+            .unwrap();
+        }
+
+        let containers: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::from([
+            (
+                id_a.clone(),
+                inspected_container(&receipt, &res_a, &id_a, "exited", false, false, ""),
+            ),
+            (
+                id_b.clone(),
+                inspected_container(&receipt, &res_b, &id_b, "exited", false, false, ""),
+            ),
+        ])));
+        let retired_slots = Arc::new(Mutex::new(Vec::<String>::new()));
+        let containers_e = Arc::clone(&containers);
+        let retired_e = Arc::clone(&retired_slots);
+        let retired_fence = Arc::clone(&retired_slots);
+        let id_a_e = id_a.clone();
+        let id_b_e = id_b.clone();
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET
+                    && path.starts_with("/v1.53/containers/")
+                    && path.ends_with("/json")
+                {
+                    let target = path
+                        .strip_prefix("/v1.53/containers/")
+                        .unwrap()
+                        .strip_suffix("/json")
+                        .unwrap();
+                    let map = containers_e.lock().unwrap();
+                    if let Some(v) = map.get(target) {
+                        return Ok(v.clone());
+                    }
+                    if let Some(v) = map
+                        .values()
+                        .find(|v| v["Name"].as_str() == Some(&format!("/{target}")))
+                    {
+                        return Ok(v.clone());
+                    }
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id_a_e}?v=true")
+                {
+                    containers_e.lock().unwrap().remove(&id_a_e);
+                    return Ok(Value::Null);
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id_b_e}?v=true")
+                {
+                    containers_e.lock().unwrap().remove(&id_b_e);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected {method} {path}");
+            },
+            move |script, args, _| {
+                if script.contains("environment-removed-v1") {
+                    retired_e.lock().unwrap().push(args[0].to_owned());
+                    return Ok("environment-removed-v1\n".into());
+                }
+                if script == STORAGE_BARRIER {
+                    panic!("storage barrier must not run after host proof loss");
+                }
+                Ok(String::new())
+            },
+            || {
+                let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                let err = cleanup_owned_fenced(
+                    &f.candidate,
+                    &engine,
+                    receipt.clone(),
+                    &f.root,
+                    true,
+                    false,
+                    || {
+                        if !retired_fence.lock().unwrap().is_empty() {
+                            return Err(error(
+                                "host_proof_lost",
+                                "Independent host proof lost after first environment slot.",
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "host_proof_lost");
+                let persisted: Receipt =
+                    serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap()).unwrap();
+                assert_eq!(persisted.phase, "cleanup-intent");
+            },
+        );
+        let retired = retired_slots.lock().unwrap();
+        assert_eq!(
+            retired.len(),
+            1,
+            "fenced recovery must stop immediately after host proof loss between slots: {retired:?}"
+        );
+        assert!(
+            !retired.contains(&slot_b) || !retired.contains(&slot_a),
+            "second environment slot must remain untouched after host proof loss"
         );
     }
 }

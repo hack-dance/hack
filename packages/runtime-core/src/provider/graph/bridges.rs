@@ -3257,7 +3257,7 @@ mod parallel_target_tests {
                         },
                         "allocation": hex_token(0x40 + idx as u8),
                         "generation": hex_token(0x60 + idx as u8),
-                        "binary": format!("/run/hack-local/bin/hack-http-probe-{}", "f".repeat(64)),
+                        "binary": format!("/storage/hack-native-http-probe/{}", "f".repeat(64)),
                         "uid": 1000,
                         "gid": 1000,
                         "exec_id": hex_id(0x80 + idx as u8),

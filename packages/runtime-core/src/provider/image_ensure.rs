@@ -2439,4 +2439,24 @@ mod tests {
         image_tag_store::protect_service_image(&f.1, &id).unwrap();
         assert!(image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
     }
+    #[test]
+    fn warm_ensure_creates_no_image_build_lock_files() {
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        assert!(!builds_dir.exists());
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            !builds_dir.exists(),
+            "warm image probe must not create run/image-builds or active.lock"
+        );
+    }
 }

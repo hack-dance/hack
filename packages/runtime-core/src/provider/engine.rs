@@ -959,6 +959,17 @@ impl<'a> Engine<'a> {
         }
     }
 
+    pub(super) fn is_thread_local_fixture(&self) -> bool {
+        #[cfg(test)]
+        {
+            fixture::thread_local_active(self.guest.candidate())
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     /// Carry the private request's original admission deadline to dispatch. This
     /// is independent of environment mounts, including requests with no values.
     #[cfg(target_os = "macos")]
@@ -1009,16 +1020,35 @@ pub(super) fn require_container_absent(
     name: &str,
 ) -> Result<(), CandidateError> {
     guest.verify()?;
-    let socket = guest.engine_socket()?;
-    let transport = match EngineCacheKey::for_socket(
-        socket.clone(),
-        guest.boot_id().to_owned(),
-        guest.incarnation().to_owned(),
-    ) {
-        Some(key) => Transport::cached(key, Duration::from_secs(10))?,
-        None => Transport::new(&socket, Duration::from_secs(10))?,
+    let path = format!("/v1.53/containers/{name}/json");
+    #[cfg(test)]
+    let result = if fixture::active(guest.candidate()) {
+        fixture::request(guest.candidate(), Method::GET, &path, None)
+    } else {
+        let socket = guest.engine_socket()?;
+        let transport = match EngineCacheKey::for_socket(
+            socket.clone(),
+            guest.boot_id().to_owned(),
+            guest.incarnation().to_owned(),
+        ) {
+            Some(key) => Transport::cached(key, Duration::from_secs(10))?,
+            None => Transport::new(&socket, Duration::from_secs(10))?,
+        };
+        transport.request(Method::GET, &path, None)
     };
-    let result = transport.request(Method::GET, &format!("/v1.53/containers/{name}/json"), None);
+    #[cfg(not(test))]
+    let result = {
+        let socket = guest.engine_socket()?;
+        let transport = match EngineCacheKey::for_socket(
+            socket.clone(),
+            guest.boot_id().to_owned(),
+            guest.incarnation().to_owned(),
+        ) {
+            Some(key) => Transport::cached(key, Duration::from_secs(10))?,
+            None => Transport::new(&socket, Duration::from_secs(10))?,
+        };
+        transport.request(Method::GET, &path, None)
+    };
     guest.verify()?;
     match result {
         Err(e) if e.code == "engine_not_found" => Ok(()),

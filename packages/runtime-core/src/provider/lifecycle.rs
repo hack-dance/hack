@@ -1166,6 +1166,8 @@ fn audit_with(
     if repair == Repair::Allowed {
         // The provider's own sockets share the bridge sockets' umask exposure.
         super::bridge::secure_provider_sockets(&owner.real_data_dir(candidate)?, repaired)?;
+    } else {
+        super::bridge::observe_provider_sockets(&owner.real_data_dir(candidate)?)?;
     }
     if let Some(bridge) = owner.application_bridge {
         let directory = owner.real_data_dir(candidate)?;

@@ -367,7 +367,11 @@ export function createRuntimeCache(opts: {
       ? await profiler.measure("metadata_ms", () =>
           Promise.all(
             views.map(async (view) => {
-              if (view.kind !== "registered" || view.inputDiagnostic) {
+              if (
+                view.kind !== "registered" ||
+                view.inputDiagnostic ||
+                view.projectFormat === "native"
+              ) {
                 return null;
               }
               const reg = registryByName.get(view.name) ?? null;

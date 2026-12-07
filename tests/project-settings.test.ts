@@ -7,6 +7,7 @@ import { warnLocalDirectoriesNotApplied } from "../src/lib/local-directories-pro
 import { inspectProjectInputsAtRoot } from "../src/lib/project-input-selection.ts";
 import {
   type ProjectSettings,
+  readNativeProjectListing,
   readProjectSettings,
 } from "../src/lib/project-settings.ts";
 import { resolveSessionsMuxMode } from "../src/mux/mux-config.ts";
@@ -174,4 +175,42 @@ test("sessions.mux from settings wins over global, and the env var wins over bot
   } finally {
     restoreEnv("HACK_SESSIONS_MUX", saved);
   }
+});
+
+test("readNativeProjectListing reads native dependency objects for activation (HACK-3022)", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "hack-settings-")));
+  roots.push(root);
+  const file = join(root, "hack.config.json");
+  await writeFile(
+    file,
+    `${JSON.stringify({
+      schema_version: 1,
+      name: "acme",
+      services: {
+        web: {
+          image: "web:1",
+          profiles: ["full"],
+          depends_on: [
+            { service: "db", condition: "started" },
+            { job: "migrate", condition: "completed_successfully" },
+          ],
+        },
+        db: { image: "db:1", profiles: ["full"] },
+      },
+      jobs: { migrate: { image: "web:1" } },
+    })}\n`
+  );
+
+  const listing = await readNativeProjectListing(file);
+
+  expect(listing?.services).toEqual(["db", "web"]);
+  expect(listing?.jobs).toEqual(["migrate"]);
+  expect(listing?.activation.profiles).toEqual({
+    web: ["full"],
+    db: ["full"],
+  });
+  expect(listing?.activation.requiredDependencies).toEqual({
+    web: ["db"],
+    db: [],
+  });
 });

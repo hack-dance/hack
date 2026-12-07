@@ -14,6 +14,7 @@ use hack_vmm::{
         DEFAULT_STACK_HTTP_REQUESTS, DEFAULT_STACK_VSOCK_PORT, ErofsVerifySpec, LiveBootOptions,
         LiveBootRunner, LiveContainerOptions, run_vmm_worker, stage_minimal_rootfs,
     },
+    preflight::discover_libkrun,
 };
 use serde::Serialize;
 use std::{
@@ -206,8 +207,8 @@ where
 
     let config =
         config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
-    let libkrun =
-        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    let libkrun = discover_libkrun(libkrun)
+        .ok_or_else(|| "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned())?;
     let verify_erofs = verify_erofs_args.map(|(mount_point, rel_path)| {
         ErofsVerifySpec::new(mount_point, rel_path).with_device(erofs_device)
     });
@@ -258,8 +259,9 @@ where
                     other => return Err(format!("unknown flag for 'inspect-abi': {other}")),
                 }
             }
-            let libkrun = libkrun
-                .ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+            let libkrun = discover_libkrun(libkrun).ok_or_else(|| {
+                "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned()
+            })?;
             Ok(Command::InspectAbi { libkrun })
         }
         "validate-config" => {
@@ -527,8 +529,8 @@ where
 
     let config =
         config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
-    let libkrun =
-        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    let libkrun = discover_libkrun(libkrun)
+        .ok_or_else(|| "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned())?;
     if erofs_devices.is_empty() {
         return Err(
             "at least one '--erofs-device <dev>' is required for 'run-container'".to_owned(),
@@ -674,8 +676,8 @@ where
 
     let config =
         config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
-    let libkrun =
-        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    let libkrun = discover_libkrun(libkrun)
+        .ok_or_else(|| "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned())?;
     if erofs_devices.is_empty() {
         return Err("at least one '--erofs-device <dev>' is required for 'bench-stack'".to_owned());
     }

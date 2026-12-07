@@ -541,7 +541,12 @@ fn run_ingest_oci(
 ) -> Result<(), String> {
     let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
     let mut options = OciIngestOptions::with_block_size(owner_ref, block_size);
-    options.platform = platform;
+    options.platform = Some(match platform {
+        Some(platform) => platform,
+        None => hack_image_store::oci_manifest::OciPlatform::host_linux()
+            .ok_or_else(|| "unsupported host architecture; select --platform <os/arch>".to_owned())?
+            .to_owned(),
+    });
     options.manifest_digest = manifest_digest;
 
     let ingested: IngestedOciImage =

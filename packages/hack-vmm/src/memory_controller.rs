@@ -512,17 +512,126 @@ pub const fn classify_available_ratio_bps(available_bps: u32) -> HostMemoryPress
     }
 }
 
-/// Sample host memory pressure using Mach `host_statistics64` / `vm_statistics64`
-/// on macOS, falling back to [`HostMemoryPressure::Normal`] on other platforms
-/// or if the host telemetry query fails.
+/// Sample Mach VM statistics on macOS, or Linux memory availability and PSI.
+/// Unavailable telemetry falls back to [`HostMemoryPressure::Normal`].
 pub fn sample_host_pressure() -> HostMemoryPressure {
     #[cfg(target_os = "macos")]
     {
         sample_host_pressure_macos().unwrap_or(HostMemoryPressure::Normal)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let pressure = std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
+        linux_host_pressure(&meminfo, &pressure)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         HostMemoryPressure::Normal
+    }
+}
+
+/// Combine Linux `MemAvailable / MemTotal` with ten-second PSI averages.
+/// At least 10% partial stalls warn; at least 5% full stalls are critical.
+/// Either signal can raise pressure; missing PSI never hides low available memory.
+/// These are host-wide signals, not a replacement for a launcher's cgroup limits.
+pub fn linux_host_pressure(meminfo: &str, pressure: &str) -> HostMemoryPressure {
+    fn kib(input: &str, name: &str) -> Option<u64> {
+        let mut fields = input
+            .lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .split_whitespace();
+        let value = fields.next()?.parse::<u64>().ok()?;
+        (fields.next()? == "kB" && fields.next().is_none()).then_some(value)
+    }
+    fn average(input: &str, name: &str) -> Option<f64> {
+        let line = input.lines().find_map(|line| line.strip_prefix(name))?;
+        let value = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("avg10="))?
+            .parse::<f64>()
+            .ok()?;
+        (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(value)
+    }
+    let available = kib(meminfo, "MemAvailable:");
+    let total = kib(meminfo, "MemTotal:");
+    let ratio = match (available, total) {
+        (Some(available), Some(total)) if total > 0 && available <= total => {
+            ((u128::from(available) * 10_000) / u128::from(total)) as u32
+        }
+        _ => 10_000,
+    };
+    let available_pressure = classify_available_ratio_bps(ratio);
+    if available_pressure == HostMemoryPressure::Critical
+        || average(pressure, "full ").is_some_and(|value| value >= 5.0)
+    {
+        HostMemoryPressure::Critical
+    } else if available_pressure == HostMemoryPressure::Warn
+        || average(pressure, "some ").is_some_and(|value| value >= 10.0)
+    {
+        HostMemoryPressure::Warn
+    } else {
+        HostMemoryPressure::Normal
+    }
+}
+
+#[cfg(test)]
+mod linux_pressure_tests {
+    use super::{HostMemoryPressure, linux_host_pressure};
+
+    #[test]
+    fn availability_and_stalls_independently_raise_pressure() {
+        let normal = "MemTotal: 10000 kB\nMemAvailable: 7000 kB\n";
+        assert_eq!(linux_host_pressure(normal, ""), HostMemoryPressure::Normal);
+        assert_eq!(
+            linux_host_pressure("MemTotal: 10000 kB\nMemAvailable: 1499 kB", ""),
+            HostMemoryPressure::Warn
+        );
+        assert_eq!(
+            linux_host_pressure("MemTotal: 10000 kB\nMemAvailable: 799 kB", ""),
+            HostMemoryPressure::Critical
+        );
+        assert_eq!(
+            linux_host_pressure(normal, "some avg10=10.00 avg60=0.00 total=42"),
+            HostMemoryPressure::Warn
+        );
+        assert_eq!(
+            linux_host_pressure(normal, "full avg10=5.00 avg60=0.00 total=42"),
+            HostMemoryPressure::Critical
+        );
+        assert_eq!(
+            linux_host_pressure("", "full avg10=5.00"),
+            HostMemoryPressure::Critical
+        );
+    }
+
+    #[test]
+    fn malformed_or_unavailable_metrics_do_not_invent_pressure() {
+        for meminfo in [
+            "",
+            "MemTotal: 0 kB\nMemAvailable: 0 kB",
+            "MemTotal: 1 kB\nMemAvailable: 2 kB",
+            "MemTotal: 100 bytes\nMemAvailable: 1 bytes",
+        ] {
+            for pressure in [
+                "",
+                "full avg10=NaN",
+                "full avg10=inf",
+                "full avg10=-1",
+                "full avg10=101",
+                "full avg60=100",
+            ] {
+                assert_eq!(
+                    linux_host_pressure(meminfo, pressure),
+                    HostMemoryPressure::Normal
+                );
+            }
+        }
+        let maximum = format!("MemTotal: {} kB\nMemAvailable: {} kB", u64::MAX, u64::MAX);
+        assert_eq!(
+            linux_host_pressure(&maximum, ""),
+            HostMemoryPressure::Normal
+        );
     }
 }
 

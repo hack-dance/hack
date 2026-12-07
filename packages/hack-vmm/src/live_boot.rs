@@ -12,7 +12,7 @@
 //!    [`DlopenKrunApi`], configures the context with [`VmmLauncher`], optionally
 //!    attaches a console log file, and calls `krun_start_enter`.
 //! 2. The parent prepends `libkrun`'s parent directory to `DYLD_LIBRARY_PATH`
-//!    (macOS) or `LD_LIBRARY_PATH` (Linux) so sibling `libkrunfw.5.dylib` is
+//!    (macOS) or `LD_LIBRARY_PATH` (Linux) so sibling libkrunfw is
 //!    discovered automatically without hardcoding host library paths.
 //! 3. Because `libkrun` binds and accepts connections on the bridged host Unix
 //!    socket *before* Linux finishes booting and before PID 1 `hack-vm-agent`
@@ -362,6 +362,7 @@ pub fn run_vmm_worker(
     console_log_override: Option<&Path>,
 ) -> Result<(), VmmError> {
     let cfg = read_bounded_config(config_path)?;
+    crate::preflight::check_kvm(Path::new("/dev/kvm"))?;
 
     for bridge in &cfg.vsock_bridges {
         if bridge.listen {
@@ -722,7 +723,7 @@ fn library_path_env_var() -> &'static str {
 }
 
 /// Prepend `libkrun_path`'s parent directory to the platform dynamic loader search
-/// path so sibling `libkrunfw.5.dylib` is resolved automatically.
+/// path so sibling libkrunfw (`libkrunfw.5.dylib` or `libkrunfw.so.5`) is resolved.
 pub fn build_library_search_path(
     libkrun_path: &Path,
     existing: Option<&OsString>,
@@ -1032,6 +1033,9 @@ fn read_captured_stderr(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
 /// Orchestrates spawning a dedicated `--internal-vmm-worker` subprocess, connecting
 /// to its bridged vsock Unix socket with retry, executing the v2 probe sequence,
 /// and reaping the worker cleanly.
+/// On Linux, the spawning thread must outlive the worker: PR_SET_PDEATHSIG
+/// follows that thread, not merely the launcher process. Do not launch from
+/// a short-lived thread or an expiring spawn_blocking pool thread.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LiveBootRunner;
 
@@ -1047,6 +1051,41 @@ fn select_control_bridge(cfg: &VmConfig) -> Result<&VsockBridge, VmmError> {
             )
         })
 }
+
+/// Bind a Linux worker's lifetime to the launcher even if the launcher is killed.
+/// The post-fork hook uses only async-signal-safe scalar syscalls, retains no
+/// borrowed data, and checks the parent after prctl to close the pre-exec race.
+#[cfg(target_os = "linux")]
+fn bind_worker_to_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `getpid(2)` is an async-signal-safe POSIX syscall with no pointer arguments.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: The `pre_exec` closure captures only the scalar `parent` PID and
+    // invokes only async-signal-safe syscalls (`prctl(PR_SET_PDEATHSIG)` and
+    // `getppid`) with scalar arguments, performing no heap allocation or locking
+    // on the success path.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0_usize,
+                0_usize,
+                0_usize,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::other("VMM launcher exited before worker exec"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_worker_to_parent(_command: &mut Command) {}
 
 impl LiveBootRunner {
     /// Construct a new [`LiveBootRunner`].
@@ -1070,6 +1109,7 @@ impl LiveBootRunner {
         })?;
 
         let mut cmd = Command::new(exe);
+        bind_worker_to_parent(&mut cmd);
         cmd.arg("--internal-vmm-worker")
             .arg("--config")
             .arg(&options.config_path)
@@ -1336,6 +1376,7 @@ impl LiveBootRunner {
         })?;
 
         let mut cmd = Command::new(exe);
+        bind_worker_to_parent(&mut cmd);
         cmd.arg("--internal-vmm-worker")
             .arg("--config")
             .arg(&options.config_path)
@@ -1612,6 +1653,7 @@ impl LiveBootRunner {
         })?;
 
         let mut cmd = Command::new(exe);
+        bind_worker_to_parent(&mut cmd);
         cmd.arg("--internal-vmm-worker")
             .arg("--config")
             .arg(&options.config_path)
@@ -1815,6 +1857,7 @@ impl LiveBootRunner {
         }
 
         Ok(BenchStackReport {
+            host_memory_pressure: outcome.host_memory_pressure,
             ready: true,
             config_path: options.config_path.display().to_string(),
             libkrun_path: options.libkrun_path.display().to_string(),
@@ -1856,8 +1899,59 @@ impl LiveBootRunner {
             host_footprint_before: outcome.host_footprint_before,
             host_footprint_after_stack: outcome.host_footprint_after_stack,
             host_footprint_after_trim: outcome.host_footprint_after_trim,
+            host_idle_cpu: outcome.host_idle_cpu,
         })
     }
+}
+
+/// CPU consumed by the VMM worker and benchmark parent over an idle interval.
+/// Percent is one logical CPU = 100%; it is not divided by host CPU count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostIdleCpuSample {
+    pub elapsed_ms: f64,
+    pub worker_cpu_ms: f64,
+    pub parent_cpu_ms: f64,
+    pub total_cpu_percent: f64,
+}
+
+#[cfg(target_os = "linux")]
+fn sample_idle_cpu(worker_pid: Option<u32>) -> Option<HostIdleCpuSample> {
+    fn ticks(pid: u32) -> Option<u64> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(") ")?;
+        let mut fields = fields.split_whitespace();
+        let user = fields.nth(11)?.parse::<u64>().ok()?;
+        user.checked_add(fields.next()?.parse::<u64>().ok()?)
+    }
+    let worker = worker_pid?;
+    // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX query taking a scalar constant.
+    let frequency = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if frequency <= 0 {
+        return None;
+    }
+    let worker_before = ticks(worker)?;
+    let parent_before = ticks(std::process::id())?;
+    let started = Instant::now();
+    thread::sleep(Duration::from_secs(1));
+    let worker_after = ticks(worker)?;
+    let parent_after = ticks(std::process::id())?;
+    let elapsed_ms = duration_ms(started.elapsed());
+    if elapsed_ms <= 0.0 {
+        return None;
+    }
+    let worker_cpu_ms = worker_after.checked_sub(worker_before)? as f64 * 1000.0 / frequency as f64;
+    let parent_cpu_ms = parent_after.checked_sub(parent_before)? as f64 * 1000.0 / frequency as f64;
+    Some(HostIdleCpuSample {
+        elapsed_ms,
+        worker_cpu_ms,
+        parent_cpu_ms,
+        total_cpu_percent: (worker_cpu_ms + parent_cpu_ms) * 100.0 / elapsed_ms,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_idle_cpu(_worker_pid: Option<u32>) -> Option<HostIdleCpuSample> {
+    None
 }
 
 /// Host-side process resident and physical memory footprint sample (in KiB).
@@ -2681,6 +2775,8 @@ impl BenchStackOptions {
 /// Outcome of executing the multi-service stack benchmark over an already-negotiated [`Session`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BenchStackSessionOutcome {
+    pub host_memory_pressure: crate::memory_controller::HostMemoryPressure,
+    pub host_idle_cpu: Option<HostIdleCpuSample>,
     pub web_start: ContainerStartReport,
     pub worker_start: ContainerStartReport,
     pub ps_running: Vec<ContainerSummaryReport>,
@@ -2711,6 +2807,9 @@ pub struct BenchStackSessionOutcome {
 /// Full structured report emitted by `hack-vmm bench-stack --json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchStackReport {
+    pub host_idle_cpu: Option<HostIdleCpuSample>,
+    /// Host-wide memory pressure sampled by the host-native telemetry reader.
+    pub host_memory_pressure: crate::memory_controller::HostMemoryPressure,
     pub ready: bool,
     pub config_path: String,
     pub libkrun_path: String,
@@ -3049,6 +3148,8 @@ pub fn bench_stack_session(
 
     let host_footprint_after_stack = worker_pid.and_then(sample_process_footprint);
     let memory_stats_after_stack = query_memory_stats_opt(session)?;
+    let host_memory_pressure = crate::memory_controller::sample_host_pressure();
+    let host_idle_cpu = sample_idle_cpu(worker_pid);
 
     // 8. Tear down host proxy, guest TCP forwarder, and both persistent containers cleanly.
     proxy.stop();
@@ -3117,6 +3218,8 @@ pub fn bench_stack_session(
     };
 
     Ok(BenchStackSessionOutcome {
+        host_memory_pressure,
+        host_idle_cpu,
         web_start,
         worker_start,
         ps_running,
@@ -3162,6 +3265,69 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::os::unix::net::UnixListener;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_death_helper() {
+        if std::env::var_os("HACK_VMM_PARENT_DEATH_TEST").is_none() {
+            return;
+        }
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        bind_worker_to_parent(&mut command);
+        let child = command.spawn().unwrap();
+        println!("owned-worker:{}", child.id());
+        std::io::stdout().flush().unwrap();
+        let mut guard = ChildGuard::new(child);
+        let _ = guard.wait_graceful(Duration::from_secs(30));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_exits_when_its_launcher_is_killed() {
+        use std::io::BufRead;
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "live_boot::tests::parent_death_helper",
+                "--nocapture",
+            ])
+            .env("HACK_VMM_PARENT_DEATH_TEST", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = helper.stdout.take().unwrap();
+        let mut helper = ChildGuard::new(helper);
+        let pid = std::io::BufReader::new(stdout)
+            .lines()
+            .find_map(|line| {
+                line.unwrap()
+                    .strip_prefix("owned-worker:")
+                    .and_then(|value| value.parse::<u32>().ok())
+            })
+            .expect("helper must report its owned worker");
+        let status = helper.wait_graceful(Duration::ZERO).unwrap();
+        assert!(!status.success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat"));
+            if stat
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                || stat.as_ref().is_ok_and(|text| {
+                    text.rsplit_once(") ")
+                        .is_some_and(|(_, fields)| fields.starts_with("Z "))
+                })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "owned worker outlived killed launcher"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn temp_test_dir(prefix: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -4136,6 +4302,8 @@ mod tests {
 
         // Verify BenchStackReport serializes cleanly to JSON.
         let report = BenchStackReport {
+            host_idle_cpu: None,
+            host_memory_pressure: crate::memory_controller::HostMemoryPressure::Normal,
             ready: true,
             config_path: options.config_path.display().to_string(),
             libkrun_path: options.libkrun_path.display().to_string(),

@@ -51,7 +51,7 @@ RoutingResolution is a URL/domain preview: aliases/routes are caller-named maps 
 
 Import requires dry-run and prints only NativeImportReport, never candidate. report_version is 1; complete is a preview result, adoption always not_performed. Fields are sorted by document then pointer by nativeImportResult. target is optional, typically present on mapped exact/normalized rows; a refused row may retain a target from an earlier mapping, so it is not mutually exclusive with refused. Code is a string namespace, not arbitrary source values. Refusals use fixed root coordinates when no specific location can be exposed. Complete false exits 1; true exits 0. The preview neither exports inputs nor adopts resources.
 
-Adopt preview differs from import: it has no report_version and adds containers/volumes/stop only when complete:true. A refused preview omits all three. Requested stop in dry-run is prospective, not proof any container stopped. Apply/recover/rollback success is AdoptionApplied; original_data is always retained. A nonzero stop can return before any success JSON is emitted. Other handled adoption errors become E_CONFIG_INVALID in the shared error envelope. Optional error.detail.legacy_adoption_publication_refusal is exactly LegacyComposePublicationRefusal; absence is omitted. These closed stage/reason labels convey a last reached boundary, not recovery authority or a private journal schema.
+Adopt preview differs from import: it has no report_version and adds containers/volumes/stop only when complete:true. A refused preview omits all three. Requested stop in dry-run is prospective, not proof any container stopped. Apply/recover/rollback success is AdoptionApplied; original_data is always retained. edited_candidate_archive appears only when rollback kept an edited .hack/hack.project.json; it is that private archive path, never its contents. A nonzero stop can return before any success JSON is emitted. Other handled adoption errors become E_CONFIG_INVALID in the shared error envelope. Optional error.detail.legacy_adoption_publication_refusal is exactly LegacyComposePublicationRefusal; absence is omitted. These closed stage/reason labels convey a last reached boundary, not recovery authority or a private journal schema.
 
 The generated model keeps Workload image/build optional at the TypeScript representation level. Valid authored input requires exactly one image/build variant; schemas constrain pull_policy accordingly. This model table documents report types and does not loosen authored schema validation or claim all normalized capabilities are executable.
 
@@ -125,7 +125,7 @@ Source: `src/commands/doctor.ts` (DoctorJsonCheck).
 | `hackLocalRoute` | `HackLocalRouteReport` | optional; omitted when absent |
 | `envKey` | `EnvKeyInspection` | optional; omitted when absent |
 
-Other checks add one optional report of their own: `caTrust` (local CA trust, see [Local CA trust](../../reference/local-ca-trust.md)), `composeBackend`, `nativeData`, `amd64Emulation`, `nativeSettings`, `nativeProcess`, `nativeSource`, `devPerformance`, `nativePool` and `nativeBuilder`. Each appears only on its own check; their nested shapes stay open here.
+Other checks add one optional report of their own: `caTrust` (local CA trust, see [Local CA trust](../../reference/local-ca-trust.md)), `composeBackend`, `nativeData`, `amd64Emulation`, `nativeSettings`, `nativeProcess`, `nativeSource`, `devPerformance`, `nativePool`, `nativeStartCapacity` and `nativeBuilder`. Each appears only on its own check; their nested shapes stay open here.
 
 
 ### SupersededRootInventory
@@ -197,6 +197,7 @@ Source: `src/lib/doctor-env-key.ts` (EnvKeyInspection).
 | --- | --- | --- |
 | `status` | `EnvKeyFindingStatus` | required |
 | `findings` | `EnvKeyFinding[]` | required |
+| `keyFormat` | `EnvKeyFormat \| null` | required; the format of the first readable key, `null` when none is readable or valid |
 
 
 ### EnvKeyFinding
@@ -510,6 +511,7 @@ Source: `src/commands/config-adopt.ts` (apply).
 | `owner` | `"legacy-compose"` | required |
 | `status` | `"active" \| "rolled-back"` | required |
 | `original_data` | `"retained"` | required |
+| `edited_candidate_archive` | `string` | optional |
 
 
 ### LegacyComposePublicationRefusal
@@ -816,6 +818,7 @@ Source: `packages/config-compiler/generated/native-config.ts` (RoutingResolution
 | `project_origin` | `string` | required |
 | `project_origin_source` | `ProjectOriginSource` | optional; present only when the project sets `dev_host` |
 | `overridden_dev_host` | `string` | optional; set when `routes.origin` wins over `dev_host` |
+| `derived_oauth_alias` | `string` | optional; the OAuth alias origin derived from `oauth` as in v4 (alias name `oauth`) |
 | `aliases` | `{ [key in string]: string }` | required |
 | `oauth_alias` | `string \| null` | required |
 | `open_preference` | `OpenPreference` | required |
@@ -855,7 +858,8 @@ Source: `packages/config-compiler/generated/native-config.ts` (HostEnvTargets).
 | `CheckStatus` | `"ok" \| "warn" \| "error"` | `src/commands/doctor.ts (CheckStatus)` |
 | `HackLocalRouteReport` | `HackLocalRouteReport.current \| HackLocalRouteReport.repairable \| HackLocalRouteReport.refused (serializer variants)` | `src/lib/native-hack-local-route.ts (reportHackLocalRoute)` |
 | `HackLocalRouteRefusal` | `\| "invalid-receipt" \| "pending-receipt" \| "relay-not-verified" \| "dnsmasq-config-missing" \| "unreadable-config" \| "uninspected-config-source" \| "no-managed-line" \| "unmanaged-line" \| "foreign-target" \| "foreign-resolver" \| "old-target-live" \| "non-interactive" \| "declined" \| "authorization-failed" \| "busy" \| "restart-unavailable" \| "inputs-changed" \| "no-receipt"` | `src/lib/native-hack-local-route.ts (HackLocalRouteRefusal)` |
-| `EnvKeyDiagnosticCode` | `\| "env-key-ok" \| "env-key-absent" \| "env-key-symlink" \| "env-key-not-regular" \| "env-key-unreadable" \| "env-key-weak-permissions" \| "env-key-wrong-owner" \| "env-key-tracked" \| "env-key-public-path" \| "env-key-wrong-length" \| "env-key-low-entropy"` | `src/lib/doctor-env-key.ts (EnvKeyDiagnosticCode)` |
+| `EnvKeyDiagnosticCode` | `\| "env-key-ok" \| "env-key-absent" \| "env-key-symlink" \| "env-key-not-regular" \| "env-key-unreadable" \| "env-key-weak-permissions" \| "env-key-wrong-owner" \| "env-key-tracked" \| "env-key-public-path" \| "env-key-wrong-length" \| "env-key-low-entropy" \| "env-key-malformed-v2"` | `src/lib/doctor-env-key.ts (EnvKeyDiagnosticCode)` |
+| `EnvKeyFormat` | `"v2" \| "legacy" \| "legacy-typed"` | `src/lib/doctor-env-key.ts (EnvKeyFormat)` |
 | `EnvKeyFindingStatus` | `"ok" \| "warn" \| "error"` | `src/lib/doctor-env-key.ts (EnvKeyFindingStatus)` |
 | `NativeConfigDocumentRole` | `\| "project" \| "primary_local" \| "checkout_local" \| "request"` | `src/lib/native-config-compiler.ts (NativeConfigDocumentRole)` |
 | `ImportDocument` | `\| "config" \| "compose" \| "primary_local" \| "checkout_local"` | `src/lib/native-config-import-parser.ts (ImportDocument)` |

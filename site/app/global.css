@@ -8,6 +8,18 @@ body {
   margin: 0;
   font-family: var(--font-sans);
 }
+/* The Hack symbol, on the home page and in the docs nav. It is a mask over the
+   current text colour, so it follows the theme and needs no tile behind it.
+   The file is the desktop app's mark (see `lib/brand.ts`). */
+.hack-mark {
+  display: inline-block;
+  flex: none;
+  width: 22px;
+  height: 20px;
+  background: currentColor;
+  -webkit-mask: url("/brand/hack-mark.svg") center / contain no-repeat;
+  mask: url("/brand/hack-mark.svg") center / contain no-repeat;
+}
 /* The home page. Every rule is scoped under `.home`; its colours are variables
    set here for the light theme and under `.dark` for the dark one. The two
    canvas figures read the same variables, so they follow the theme. */
@@ -131,9 +143,12 @@ body {
   border-bottom: 1px solid var(--line);
 }
 .home .logo {
-  font-weight: 600;
-  font-size: 16px;
-  letter-spacing: -0.01em;
+  display: inline-flex;
+  align-items: center;
+}
+.home .logo .hack-mark {
+  width: 31px;
+  height: 28px;
 }
 .home .top nav {
   display: flex;
@@ -1072,6 +1087,30 @@ a:focus-visible {
   border-radius: 4px;
   background: var(--color-fd-background);
   color: inherit;
+}
+.docs-page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+}
+.docs-markdown-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.25rem 0.625rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.375rem;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.docs-markdown-link:hover,
+.docs-markdown-link:focus-visible {
+  color: var(--color-fd-foreground);
+  border-color: var(--color-fd-foreground);
 }
 /* Rendered diagrams. One Mermaid block renders a light and a dark frame; the
    frame for the active theme is shown. */

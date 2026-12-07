@@ -1089,8 +1089,18 @@ pub fn mount_pid1_filesystems() {
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         ),
         (c"devtmpfs", c"/dev", c"devtmpfs", libc::MS_NOSUID),
-        (c"tmpfs", c"/run", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV),
-        (c"tmpfs", c"/tmp", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV),
+        (
+            c"tmpfs",
+            c"/run",
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+        ),
+        (
+            c"tmpfs",
+            c"/tmp",
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+        ),
     ];
 
     for (src, dst, fstype, flags) in specs {
@@ -1259,8 +1269,13 @@ mod tests {
         );
         // --read-file helper mode.
         assert_eq!(
-            parse_agent_mode(&os_args(&["--read-file", "/mnt/erofs/hello.txt"]), None, None, 42)
-                .unwrap(),
+            parse_agent_mode(
+                &os_args(&["--read-file", "/mnt/erofs/hello.txt"]),
+                None,
+                None,
+                42
+            )
+            .unwrap(),
             AgentMode::ReadFile {
                 path: PathBuf::from("/mnt/erofs/hello.txt"),
             }
@@ -1273,10 +1288,8 @@ mod tests {
 
     #[test]
     fn read_bounded_guest_file_reads_valid_file_and_rejects_traversal() {
-        let dir = std::env::temp_dir().join(format!(
-            "hack-vm-agent-readfile-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hack-vm-agent-readfile-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("probe.txt");
@@ -1290,4 +1303,3 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
-

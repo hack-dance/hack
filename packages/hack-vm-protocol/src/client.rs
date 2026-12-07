@@ -790,10 +790,7 @@ impl<'a> Session<'a> {
 
     /// Start a persistent isolated container on EROFS + OverlayFS (`CAP_CONTAINER`).
     /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or any field is invalid.
-    pub fn container_start(
-        &mut self,
-        spec: ContainerStartSpec,
-    ) -> Result<ContainerStarted, Error> {
+    pub fn container_start(&mut self, spec: ContainerStartSpec) -> Result<ContainerStarted, Error> {
         let req = Request::ContainerStart {
             id: spec.id,
             erofs_devices: spec.erofs_devices,
@@ -861,7 +858,10 @@ impl<'a> Session<'a> {
 
     /// Freeze a running persistent container via cgroup v2 `cgroup.freeze` (`CAP_CONTAINER`).
     /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or `id` is invalid.
-    pub fn container_freeze(&mut self, id: impl Into<String>) -> Result<ContainerFreezeResult, Error> {
+    pub fn container_freeze(
+        &mut self,
+        id: impl Into<String>,
+    ) -> Result<ContainerFreezeResult, Error> {
         match self.execute(&Request::ContainerFreeze { id: id.into() })? {
             Response::ContainerFreezeResult {
                 id,

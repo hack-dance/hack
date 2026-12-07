@@ -1,5 +1,8 @@
 import { isRecord } from "../lib/guards.ts";
-import { parseNativeAuthoredControl } from "./native-authored-graph-protocol.ts";
+import {
+  nativeAuthoredRouteAddress,
+  parseNativeAuthoredControl,
+} from "./native-authored-graph-protocol.ts";
 import {
   type NativeAuthoredProjectRunScope,
   nativeAuthoredProjectNamespace,
@@ -13,6 +16,7 @@ import {
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
+import { nativeRuntimeFirstRun } from "./native-runtime-setup-state.ts";
 
 function refused(): never {
   throw new Error(
@@ -31,6 +35,12 @@ type Item = {
   readonly health: string | null;
   readonly exitCode: number | null;
   readonly readiness?: "started" | "healthy" | "completed";
+  /**
+   * The published route of this service (HACK-3013), as `hack up` reports it:
+   * `https://<hostname>` with the machine's native HTTPS port unless it is 443.
+   * Absent for a service without a published route and when no port was given.
+   */
+  readonly address?: string;
 };
 export type NativeAuthoredProjectStatus = {
   readonly backend: "native";
@@ -40,6 +50,8 @@ export type NativeAuthoredProjectStatus = {
    */
   readonly status:
     | "not_started"
+    /** `hack native setup` has not run and the project has no native state (HACK-2883). */
+    | "runtime_not_set_up"
     | "pending"
     | "runtime_busy"
     | "runtime_not_running"
@@ -55,6 +67,39 @@ export type NativeAuthoredProjectStatus = {
   readonly frontend?: "lost";
 };
 
+/** One service of an observed run: its container, fresh state and published route. */
+function observedItem(
+  current: ReturnType<typeof parseNativeAuthoredControl>,
+  service: string,
+  opts: {
+    readonly includeReadiness: boolean | undefined;
+    readonly httpsPort: number | null | undefined;
+    readonly preferredHostname: string | undefined;
+  }
+): Item {
+  const observation = current.observations?.[service];
+  const resource = current.receipt.resources[`container:${service}`];
+  if (!resource?.id) {
+    return refused();
+  }
+  const address = nativeAuthoredRouteAddress({
+    route: resource.routing,
+    httpsPort: opts.httpsPort,
+    preferred: opts.preferredHostname,
+  });
+  return {
+    service,
+    ...(address === undefined ? {} : { address }),
+    ...(opts.includeReadiness
+      ? { readiness: current.receipt.readiness[service] }
+      : {}),
+    container: resource.id,
+    state: observation?.state ?? "absent",
+    health: observation?.state === "running" ? observation.health : null,
+    exitCode: observation?.state === "exited" ? observation.code : null,
+  };
+}
+
 /** One authenticated current status request, with no input acquisition or mutation.
  * Receipt phase is historical; only fresh member observations supply state/health. */
 export async function nativeAuthoredProjectPs(input: {
@@ -62,6 +107,13 @@ export async function nativeAuthoredProjectPs(input: {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly signal?: AbortSignal;
   readonly includeReadiness?: boolean;
+  /** The machine's native HTTPS port; a routed service's `address` needs it. */
+  readonly httpsPort?: number | null;
+  /**
+   * The host `hack open` gives (HACK-3048). A routed service's `address`
+   * shows it when the run serves it, and the route's first host otherwise.
+   */
+  readonly preferredHostname?: string;
   readonly invoke?: typeof invokeNativeRuntime;
   /** Control seam; production always uses the held saved-status owner. */
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
@@ -78,6 +130,21 @@ export async function nativeAuthoredProjectPs(input: {
   active(signal);
   if (runtime.home !== scope.nativeHome) {
     return refused();
+  }
+  if (
+    await nativeRuntimeFirstRun({
+      home: scope.nativeHome,
+      projectRoot: scope.projectRoot,
+      projectDir: scope.projectDir,
+    })
+  ) {
+    return {
+      backend: "native",
+      status: "runtime_not_set_up",
+      run: null,
+      phase: null,
+      items: [],
+    };
   }
   let result: NativeAuthoredProjectStatus;
   try {
@@ -155,29 +222,13 @@ export async function nativeAuthoredProjectPs(input: {
               receipt,
               "observe"
             );
-            const items: Item[] = Object.entries(current.receipt.readiness).map(
-              ([service]) => {
-                const observation = current.observations?.[service];
-                const resource =
-                  current.receipt.resources[`container:${service}`];
-                if (!resource?.id) {
-                  return refused();
-                }
-                return {
-                  service,
-                  ...(input.includeReadiness
-                    ? { readiness: current.receipt.readiness[service] }
-                    : {}),
-                  container: resource.id,
-                  state: observation?.state ?? "absent",
-                  health:
-                    observation?.state === "running"
-                      ? observation.health
-                      : null,
-                  exitCode:
-                    observation?.state === "exited" ? observation.code : null,
-                };
-              }
+            const items = Object.keys(current.receipt.readiness).map(
+              (service) =>
+                observedItem(current, service, {
+                  includeReadiness: input.includeReadiness,
+                  httpsPort: input.httpsPort,
+                  preferredHostname: input.preferredHostname,
+                })
             );
             await check();
             return {

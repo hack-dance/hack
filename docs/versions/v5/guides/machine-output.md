@@ -121,3 +121,25 @@ For an emulated service, run `hack doctor`; see
 
 The native backend prints a different `ps` shape. Use the
 [contracts page](../reference/command-contracts.md) for it.
+
+## The native `down` result
+
+For a native-format project on the native engine, `hack down --json` prints the
+same envelope and fields as on Compose, and one more field, `data.outcome`:
+
+```sh
+hack down --json 2>down.log | jq -r '.data.outcome'
+```
+
+| `outcome` | What happened |
+| --- | --- |
+| `stopped` | The project was running and is stopped. `services.stopped` names its services. |
+| `recovered` | A run whose `hack up` was lost was ended. `services.stopped` names its services. |
+| `start_retired` | An unfinished start that held nothing was cleared. |
+| `lease_released` | Only an HTTPS record of an earlier run was left, and it was released. |
+| `nothing_retained` | The project was never started, or is already stopped. Nothing was changed. |
+
+Every outcome exits 0 with `ok: true`, so a teardown step can run it in every
+project. `hack down --recover --json` prints the same result. The
+[native command reference](../../reference/native-authored-commands.md)
+lists which native-format commands take `--json`.

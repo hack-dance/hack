@@ -66,19 +66,44 @@ pub(super) fn stop_selected(
     disarm: bool,
 ) -> Result<BTreeMap<String, Terminal>, CandidateError> {
     // Stop wins against engine restarts: disarm every admitted policy and
-    // confirm it with a fresh observation before the first stop request. A
+    // confirm it with a fresh observation before the first stop preflight. A
     // restart already pending in the engine is cancelled by the stop itself.
     if disarm {
         disarm_owned(engine, receipt)?;
     }
-    let mut selected = Vec::new();
-    for resource in receipt
+    let containers: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|r| r.kind == Kind::Container)
-    {
-        if let Some(value) = inspect_resource(engine, receipt, resource)? {
-            selected.push((resource, prepare(resource, &value)?));
+        .collect();
+    let prepare_one = |resource: &Resource| -> Result<Option<Prepared>, CandidateError> {
+        inspect_resource(engine, receipt, resource)?
+            .map(|value| prepare(resource, &value))
+            .transpose()
+    };
+    let mut selected = Vec::new();
+    for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let inspected: Vec<Result<Option<Prepared>, CandidateError>> = super::run_scoped_batch(
+            "shutdown_prepare",
+            chunk,
+            |err| {
+                Err(error(
+                    "graph_shutdown_refused",
+                    format!("Shutdown pre-stop worker spawn failed: {err}"),
+                ))
+            },
+            || {
+                Err(error(
+                    "graph_shutdown_refused",
+                    "Shutdown pre-stop worker terminated unexpectedly.",
+                ))
+            },
+            |&resource| prepare_one(resource),
+        );
+        for (&resource, result) in chunk.iter().zip(inspected) {
+            if let Some(prepared) = result? {
+                selected.push((resource, prepared));
+            }
         }
     }
     let stops = selected
@@ -98,14 +123,38 @@ pub(super) fn stop_selected(
         })?;
     // No container deletion is authorized until every selected instance has a
     // fresh matching terminal observation and that evidence is durable.
+    let observe_terminal =
+        |(resource, prepared): &(&Resource, Prepared)| -> Result<(String, Terminal), CandidateError> {
+            let value = inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?;
+            let terminal = terminal(resource, &value, prepared.running)?;
+            if terminal.id != prepared.id {
+                return Err(refused());
+            }
+            Ok((format!("container:{}", resource.key), terminal))
+        };
     let mut observed = BTreeMap::new();
-    for (resource, prepared) in selected {
-        let value = inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?;
-        let terminal = terminal(resource, &value, prepared.running)?;
-        if terminal.id != prepared.id {
-            return Err(refused());
+    for chunk in selected.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let results: Vec<Result<(String, Terminal), CandidateError>> = super::run_scoped_batch(
+            "shutdown_observe",
+            chunk,
+            |err| {
+                Err(error(
+                    "graph_shutdown_refused",
+                    format!("Shutdown post-stop worker spawn failed: {err}"),
+                ))
+            },
+            || {
+                Err(error(
+                    "graph_shutdown_refused",
+                    "Shutdown post-stop worker terminated unexpectedly.",
+                ))
+            },
+            |entry| observe_terminal(entry),
+        );
+        for result in results {
+            let (key, terminal) = result?;
+            observed.insert(key, terminal);
         }
-        observed.insert(format!("container:{}", resource.key), terminal);
     }
     Ok(observed)
 }
@@ -516,12 +565,32 @@ pub fn recover_rebase(
 /// Each target is ownership-verified by inspection before and after the update.
 /// Idempotent: an already disarmed or absent container needs no effect.
 pub(super) fn disarm_owned(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), CandidateError> {
-    for resource in receipt
+    let containers: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|r| r.kind == Kind::Container)
-    {
-        disarm_one(engine, receipt, resource)?;
+        .collect();
+    for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let results: Vec<Result<(), CandidateError>> = super::run_scoped_batch(
+            "shutdown_disarm",
+            chunk,
+            |err| {
+                Err(error(
+                    "graph_shutdown_refused",
+                    format!("Shutdown disarm worker spawn failed: {err}"),
+                ))
+            },
+            || {
+                Err(error(
+                    "graph_shutdown_refused",
+                    "Shutdown disarm worker terminated unexpectedly.",
+                ))
+            },
+            |&resource| disarm_one(engine, receipt, resource),
+        );
+        for result in results {
+            result?;
+        }
     }
     Ok(())
 }

@@ -31,7 +31,6 @@ test("each setting maps to the same native key and is held as pending until nati
       tls: false,
       extra_hosts: { "db.example.test": "10.0.0.5" },
     },
-    oauth: { enabled: true, tld: "example.test" },
     sessions: { mux: "tmux" },
     logs: { follow_backend: "loki", clear_on_down: true },
     native: { sourceLimitMiB: 256, startTimeoutSeconds: 120 },
@@ -187,4 +186,16 @@ test("dev_host converts as the same top-level key, since native projects apply i
   expect(result.report.complete).toBe(true);
   expect(result.candidate).toMatchObject({ dev_host: "acme-web.example.test" });
   expect(result.candidate).not.toHaveProperty("routes");
+});
+
+test("oauth converts as the same top-level key, since native projects apply it", () => {
+  const result = map({ oauth: { enabled: true, tld: "gy" } });
+  expect(row(result, "/oauth")).toMatchObject({
+    status: "exact",
+    target: "/oauth",
+  });
+  expect(result.report.complete).toBe(true);
+  expect(result.candidate).toMatchObject({
+    oauth: { enabled: true, tld: "gy" },
+  });
 });

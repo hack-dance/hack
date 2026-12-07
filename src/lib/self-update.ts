@@ -321,7 +321,9 @@ export type DownloadExtractResult =
 export async function downloadAndExtractRelease(opts: {
   readonly url: string;
   readonly version: string;
-  readonly sha256?: string;
+  /** Digest from outside the archive (the release asset record). Required:
+   * the archive's inner SHA256SUMS only proves it is self-consistent. */
+  readonly sha256: string;
   readonly request?: ReleaseFetch;
   /** Parent for a fresh owned extraction directory; defaults to the OS temp directory. */
   readonly tempParent?: string;

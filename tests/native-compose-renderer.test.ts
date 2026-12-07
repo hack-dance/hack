@@ -3,6 +3,7 @@ import type { EnvironmentBinding } from "../packages/config-compiler/generated/n
 import {
   assertNativeComposeSupported,
   NativeComposeRenderError,
+  nativeComposeUnsupportedReadiness,
   renderNativeCompose,
 } from "../src/lib/native-compose-renderer.ts";
 import { composeFixture } from "./helpers/native-compose.ts";
@@ -168,6 +169,7 @@ test("independent Compose representation preserves process, mount and dependency
       target: "check",
     },
     command: ["/bin/sh", "-c", "test -f /app/ready"],
+    init: true,
     restart: "no",
     environment: {},
   });
@@ -212,6 +214,56 @@ test("shell commands and shell entrypoints are explicit argv and never guessed C
       retries: 1,
     },
   });
+});
+
+test("a shell command or entrypoint without an authored init runs under an init process", () => {
+  const input = composeFixture({
+    services: {
+      shell: { image: "fixture/web:1", command: { shell: "serve" } },
+      "shell-entry": {
+        image: "fixture/web:1",
+        command: { exec: ["serve"] },
+        entrypoint: { shell: 'exec "$@"' },
+      },
+      "shell-shutdown": {
+        image: "fixture/web:1",
+        command: { shell: "serve" },
+        shutdown: { signal: "SIGINT", grace: "2000ms" },
+      },
+      "shell-no-init": {
+        image: "fixture/web:1",
+        command: { shell: "serve" },
+        init: false,
+      },
+      exec: { image: "fixture/web:1", command: { exec: ["serve"] } },
+      image: { image: "fixture/web:1" },
+    },
+    jobs: {
+      seed: { image: "fixture/web:1", command: { shell: "seed" } },
+    },
+  });
+  const services = renderNativeCompose(input).document.services;
+  expect(services.shell).toMatchObject({
+    command: ["/bin/sh", "-c", "serve"],
+    init: true,
+  });
+  expect(services["shell-entry"]).toMatchObject({
+    command: ["serve"],
+    init: true,
+  });
+  expect(services.seed).toMatchObject({ init: true });
+  // Authored stop settings pass through unchanged; only the missing init is filled in.
+  expect(services["shell-shutdown"]).toMatchObject({
+    init: true,
+    stop_signal: "SIGINT",
+    stop_grace_period: "2000ms",
+  });
+  expect(services.shell).not.toHaveProperty("stop_signal");
+  expect(services.shell).not.toHaveProperty("stop_grace_period");
+  // An authored init is never replaced, and argv commands keep the image's process tree.
+  expect(services["shell-no-init"]).toMatchObject({ init: false });
+  expect(services.exec).not.toHaveProperty("init");
+  expect(services.image).not.toHaveProperty("init");
 });
 
 test("explicit entrypoint with omitted image command refuses until image defaults are qualified", () => {
@@ -680,6 +732,95 @@ test("HTTP/TCP readiness and unhealthy ready dependencies refuse instead of gues
     { service: "constructor", condition: "started" },
   ];
   refuses(() => renderNativeCompose(input), "E_COMPOSE_DEPENDENCY");
+});
+
+// HACK-3015: a refusal names the workload and, for readiness, the field and
+// its closed value, so `hack up` can say which one and `hack config validate`
+// can say the same before it.
+test("an unsupported readiness kind names its workload, field and kind", () => {
+  const http = {
+    kind: "http" as const,
+    port: 3000,
+    path: "/",
+    interval: "1000ms",
+    timeout: "1000ms",
+    retries: 1,
+  };
+  const tcp = {
+    kind: "tcp" as const,
+    port: 5432,
+    interval: "1000ms",
+    timeout: "1000ms",
+    retries: 1,
+  };
+  const input = composeFixture({
+    services: {
+      web: { image: "fixture/web:1", readiness: http },
+      // A dependent sorted before its target still names the target.
+      api: {
+        image: "fixture/api:1",
+        depends_on: [{ service: "web", condition: "ready" }],
+      },
+    },
+    jobs: { seed: { image: "fixture/seed:1", readiness: tcp } },
+  });
+  for (const run of [
+    () => renderNativeCompose(input),
+    () => assertNativeComposeSupported(input),
+  ]) {
+    let caught: unknown;
+    try {
+      run();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(NativeComposeRenderError);
+    expect(caught).toHaveProperty("code", "E_COMPOSE_READINESS_UNSUPPORTED");
+    expect(caught).toHaveProperty("subject", {
+      workload: "web",
+      kind: "service",
+      field: "readiness.kind",
+      value: "http",
+    });
+  }
+  expect(nativeComposeUnsupportedReadiness(input.plan)).toEqual([
+    {
+      workload: "web",
+      kind: "service",
+      field: "readiness.kind",
+      value: "http",
+    },
+    { workload: "seed", kind: "job", field: "readiness.kind", value: "tcp" },
+  ]);
+  input.plan.services.web!.readiness = {
+    kind: "exec",
+    command: { exec: ["true"] },
+    interval: "1000ms",
+    timeout: "1000ms",
+    retries: 1,
+  };
+  input.plan.jobs = {};
+  expect(nativeComposeUnsupportedReadiness(input.plan)).toEqual([]);
+  expect(nativeComposeUnsupportedReadiness("not a plan")).toEqual([]);
+});
+
+test("a refusal inside one workload names that workload", () => {
+  const input = composeFixture();
+  input.plan.services.web!.mounts = [
+    { source: "../private-sentinel", target: "/app", access: "read-write" },
+  ];
+  let caught: unknown;
+  try {
+    renderNativeCompose(input);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(NativeComposeRenderError);
+  expect(caught).toHaveProperty("subject", {
+    workload: "web",
+    kind: "service",
+  });
+  expect(String(caught)).not.toContain("private-sentinel");
 });
 
 test("nonempty host hooks/processes and authored routing require their separate owner", () => {

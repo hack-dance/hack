@@ -217,6 +217,52 @@ test("native next steps name only commands the native backend accepts", () => {
   });
 });
 
+test("compose next steps name the launcher the user ran", () => {
+  // A candidate run passes its launcher; the stable default stays `hack`.
+  const candidate = (args: readonly string[]) =>
+    ["~/.hack-next/bin/hack-next", ...args].join(" ");
+  expect(
+    initNextSteps({
+      backend: "compose",
+      devHost: "synthetic.hack.local",
+      command: candidate,
+    })
+  ).toEqual({
+    commands: [
+      "~/.hack-next/bin/hack-next up",
+      "~/.hack-next/bin/hack-next open",
+    ],
+    autoCommand:
+      "~/.hack-next/bin/hack-next up --detach && ~/.hack-next/bin/hack-next open",
+    routing:
+      "Check DNS/TLS for synthetic.hack.local; ~/.hack-next/bin/hack-next global install configures managed global domains (needs sudo).",
+  });
+});
+
+test("native next steps name the launcher the user ran", () => {
+  const candidate = (args: readonly string[]) =>
+    ["~/.hack-next/bin/hack-next", ...args].join(" ");
+  const native = initNextSteps({
+    backend: "native",
+    devHost: "synthetic.hack.local",
+    command: candidate,
+  });
+  expect(native.commands).toEqual([
+    "HACK_NATIVE_SHARED_SOURCE=1 ~/.hack-next/bin/hack-next up   (foreground; keep it running)",
+    "~/.hack-next/bin/hack-next open   (from another terminal)",
+  ]);
+  expect(native.autoCommand).toBe(
+    "HACK_NATIVE_SHARED_SOURCE=1 ~/.hack-next/bin/hack-next up (foreground; keep it running), then ~/.hack-next/bin/hack-next open from another terminal"
+  );
+  expect(native.routing).toContain(
+    "check one with ~/.hack-next/bin/hack-next doctor --browser-url https://synthetic.hack.local."
+  );
+  const text = [...native.commands, native.autoCommand, native.routing].join(
+    "\n"
+  );
+  expect(text).not.toMatch(/(^|[\s=,])hack (up|open|doctor)/);
+});
+
 async function runInitAuto(opts: {
   readonly root: string;
   readonly repo: string;

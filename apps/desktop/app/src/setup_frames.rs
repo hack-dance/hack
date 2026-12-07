@@ -20,7 +20,7 @@ pub(crate) struct Overlay {
     pub meta: Option<&'static str>,
 }
 
-pub(crate) const NAMES: [&str; 23] = [
+pub(crate) const NAMES: [&str; 27] = [
     "h01-welcome",
     "h02-cli-wrong-version",
     "h03-step-checking",
@@ -44,6 +44,10 @@ pub(crate) const NAMES: [&str; 23] = [
     "h27-native-runtime",
     "h28-start-orbstack",
     "h29-refused-docker",
+    "h30-dns-missing-and-project-not-checked",
+    "h31-login-ready",
+    "h32-login-blocked",
+    "h33-login-preflight-refused",
 ];
 
 pub(crate) fn load(app: &mut HackApp, name: &str) {
@@ -59,7 +63,8 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         "h07" | "h27" | "h28" | "h29" => Step::Docker,
         "h08" | "h09" | "h10" | "h11" | "h12" | "h13" | "h21" => Step::Domains,
         "h14" => Step::Https,
-        "h15" | "h16" => Step::Login,
+        "h30" => Step::Domains,
+        "h15" | "h16" | "h31" | "h32" | "h33" => Step::Login,
         "h24" => return,
         _ => unreachable!("unsupported setup frame"),
     };
@@ -165,6 +170,69 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
                 _ => None,
             };
         }
+        "h30" => {
+            use hack_desktop_core::{
+                doctor::DoctorRun,
+                models::{DoctorCheck, DoctorReport, ProjectRow, ProjectsPayload},
+                setup,
+            };
+            let check = |id: &str, status: &str, detail: &str| DoctorCheck {
+                id: id.into(),
+                status: status.into(),
+                detail: detail.into(),
+                ..Default::default()
+            };
+            let mut checks = vec![
+                check("dnsmasq:53", "ok", "dnsmasq answers on 127.0.0.1:53"),
+                check("coredns forwarding", "ok", "forwards to the host resolver"),
+            ];
+            for d in ["hack", "hack.gy", "hack.local"] {
+                checks.push(if d == "hack.local" {
+                    check(
+                        &format!("resolver:{d}"),
+                        "error",
+                        "/etc/resolver/hack.local is missing",
+                    )
+                } else {
+                    check(&format!("resolver:{d}"), "ok", "present")
+                });
+                checks.push(check(&format!("dnsmasq.conf:{d}"), "ok", "present"));
+            }
+            let machine = DoctorRun::machine(Ok(DoctorReport {
+                checks,
+                ..Default::default()
+            }));
+            let projects = ProjectsPayload {
+                projects: vec![ProjectRow {
+                    name: "shop".into(),
+                    dev_host: Some("shop.example.test".into()),
+                    ..ProjectRow::default()
+                }],
+                ..ProjectsPayload::default()
+            };
+            let derived = setup::derive(
+                Ok("5.0.0"),
+                Some(&projects),
+                None,
+                None,
+                &[machine],
+                setup::Platform::Mac,
+            );
+            *card(&mut report, Step::Domains) = derived
+                .cards
+                .iter()
+                .find(|c| c.id == Step::Domains.id())
+                .expect("routing card")
+                .clone();
+        }
+        "h31" | "h32" | "h33" => {
+            let login = card(&mut report, Step::Login);
+            login.status = Status::NeedsAttention;
+            login.remedy = hack_desktop_core::setup::Remedy::Run(
+                hack_desktop_core::setup::SafeAction::InstallDaemon,
+            );
+            login.detail = "hackd is running; the login service is not installed.".into();
+        }
         "h12" => {
             overlay.dns = Some(8);
             overlay.copy = Some(("All 8 DNS pieces are set up.", None));
@@ -192,7 +260,10 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         }
         _ => {}
     }
-    if matches!(&name[..3], "h04" | "h08" | "h09" | "h14") {
+    if matches!(
+        &name[..3],
+        "h04" | "h08" | "h09" | "h14" | "h30" | "h31" | "h32" | "h33"
+    ) {
         // Exercise the live Run control against a harmless checked executable.
         // The source itself still supplies only synthetic setup observations.
         report.cli_program = Some("/usr/bin/true".into());
@@ -201,6 +272,15 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
                 .expect("fixture execution context"),
         );
         app.live = true;
+    }
+    if name.starts_with("h32") {
+        // This Hack home does not own the login service: Run is disabled
+        // and says why.
+        report.context = ExecutionContext::from_values(&[
+            ("HOME".into(), "/work/user".into()),
+            ("HACK_HOME".into(), "/work/other-home".into()),
+        ])
+        .ok();
     }
     app.show_setup_now(report);
     for step in Step::ALL.into_iter().take(target.index() + 1) {
@@ -212,7 +292,12 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         }
         "h05" => app.setup.action_busy = true,
         "h06" | "h12" => app.setup_flow.advance_at = Some(Instant::now()),
-        "h09" | "h21" | "h23" => app.setup_flow.details_open = true,
+        "h09" | "h21" | "h23" | "h30" => app.setup_flow.details_open = true,
+        "h33" => {
+            app.setup_flow.terminal_notice = Some(
+                "Did not run hack daemon install: The checked daemon uses a different or isolated Hack home; no install was attempted".into(),
+            );
+        }
         "h10" => overlay.state = Some(StepState::Password),
         "h16" => app.setup_flow.enter(Screen::Done),
         _ => {}

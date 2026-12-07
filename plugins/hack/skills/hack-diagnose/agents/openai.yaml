@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Diagnose"
+  short_description: "Read-first diagnosis for Hack projects"
+  default_prompt: "Use $hack-diagnose to inspect why this Hack project or service is unhealthy before changing anything."
+
+policy:
+  allow_implicit_invocation: true

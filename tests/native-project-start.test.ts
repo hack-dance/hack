@@ -1748,6 +1748,91 @@ test("a stop request whose cleanup fails is not reported as a confirmed cancella
   ).toBe(false);
 });
 
+/** `runtime up` ends as a request child that `signal` ended, with no stop request recorded. */
+function stoppedRuntimeUp(
+  invoke: NonNullable<
+    Parameters<typeof startNativeProject>[0]["dependencies"]
+  >["invoke"],
+  signal: "SIGINT" | "SIGTERM"
+) {
+  return async (call: Parameters<NonNullable<typeof invoke>>[0]) => {
+    if (call.args[0] === "runtime" && call.args[1] === "up") {
+      throw new NativeRuntimeRequestError({
+        message: "Native runtime request was interrupted.",
+        stopSignal: signal,
+      });
+    }
+    return await invoke!(call);
+  };
+}
+
+// HACK-3042: the terminal's signal reaches this process and its request child
+// together, and the child's end can be handled before this process has run its
+// own signal handler.
+test.each([
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+] as const)("a request child ended by %s before any stop request was recorded is the same confirmed cancellation (exit %i)", async (signal, interruptedExit) => {
+  const { opts, events } = await fixture(false);
+  const controller = new AbortController();
+  opts.dependencies.invoke = stoppedRuntimeUp(opts.dependencies.invoke, signal);
+  const error = await startNativeProject({
+    ...opts,
+    signal: controller.signal,
+  }).then(
+    () => undefined,
+    (caught: unknown) => caught
+  );
+  expect(controller.signal.aborted).toBe(false);
+  expect(error).toBeInstanceOf(NativeStartupCanceledError);
+  expect(error).toMatchObject({ beforeServices: true, interruptedExit });
+  expect(events.at(-1)).toBe("cleanup");
+  expect(events).not.toContain("save");
+});
+
+test("the stop request that arrives during cleanup, after its request child's end, changes nothing", async () => {
+  const { opts } = await fixture(false);
+  const controller = new AbortController();
+  opts.dependencies.invoke = stoppedRuntimeUp(
+    opts.dependencies.invoke,
+    "SIGINT"
+  );
+  const error = await startNativeProject({
+    ...opts,
+    signal: controller.signal,
+    before: async () => ({
+      // The late handler: the first, and only, stop request of this start.
+      cleanup: async () => controller.abort(),
+      ready: async () => undefined,
+    }),
+  }).then(
+    () => undefined,
+    (caught: unknown) => caught
+  );
+  expect(error).toBeInstanceOf(NativeStartupCanceledError);
+  expect(error).toMatchObject({ beforeServices: true, interruptedExit: 130 });
+});
+
+test("a request child's failure that is not a stop stays the start's failure", async () => {
+  const { opts } = await fixture(false);
+  const failure = new NativeRuntimeRequestError({
+    message: "Native runtime request failed (runtime_not_running).",
+    nativeCode: "runtime_not_running",
+  });
+  const invoke = opts.dependencies.invoke;
+  opts.dependencies.invoke = async (call) => {
+    if (call.args[0] === "runtime" && call.args[1] === "up") {
+      throw failure;
+    }
+    return await invoke!(call);
+  };
+  const error = await startNativeProject(opts).then(
+    () => undefined,
+    (caught: unknown) => caught
+  );
+  expect(error).not.toBeInstanceOf(NativeStartupCanceledError);
+});
+
 test("cancellation after readiness retains mapping when data is preserved", async () => {
   const { opts, events } = await fixture();
   const controller = new AbortController();
@@ -1765,14 +1850,51 @@ test("cancellation after readiness retains mapping when data is preserved", asyn
   expect(events.at(-1)).toBe("cleanup");
 });
 
+/**
+ * How long a stand-in owner waits for a progress phase that never comes. It
+ * only ends such a run inside the test's own time limit, so the test's
+ * assertion reports the missing phase.
+ */
+const PROGRESS_PHASE_BOUND_MS = 4000;
+
+/**
+ * A progress phase a stand-in owner waits for before it ends the run
+ * (HACK-3011). After a started return the frontend finishes its ready step
+ * (HTTPS, route checks, published ports, then `all-ready`) on its own, and a
+ * run that is going down reports nothing more. A stand-in that ended the run
+ * after a fixed delay raced that step and lost on a busy machine; waiting for
+ * the phase makes the order follow the event.
+ */
+function progressPhase(phase: string): {
+  readonly observe: (event: { readonly phase: string }) => void;
+  readonly seen: () => Promise<void>;
+} {
+  const reported = Promise.withResolvers<void>();
+  return {
+    observe: (event) => {
+      if (event.phase === phase) {
+        reported.resolve();
+      }
+    },
+    seen: async () => {
+      await Promise.race([
+        reported.promise,
+        Bun.sleep(PROGRESS_PHASE_BOUND_MS),
+      ]);
+    },
+  };
+}
+
 test("without --wait, up returns at started: mapping, hooks and release first, then all-ready", async () => {
   const { opts, events } = await fixture();
   const controller = new AbortController();
   const original = opts.dependencies.serve;
+  const allReady = progressPhase("all-ready");
   opts.dependencies.serve = async (args) => {
     await original?.(args);
-    // Let the all-ready step (route checks, then its line) finish.
-    await Bun.sleep(20);
+    // The owner runs on until the all-ready step (route checks, then its
+    // line) has finished.
+    await allReady.seen();
     controller.abort();
     throw new Error("cancelled after all-ready");
   };
@@ -1790,6 +1912,7 @@ test("without --wait, up returns at started: mapping, hooks and release first, t
       onProgress: (event) => {
         events.push(`progress:${event.phase}`);
         progress.push(event.phase);
+        allReady.observe(event);
       },
     })
   ).toBe(130);
@@ -1995,14 +2118,11 @@ test("All services ready waits for the service to accept a connection on each pu
   withPublishedPort(opts, port);
   const controller = new AbortController();
   const original = opts.dependencies.serve;
-  let allReady: () => void = () => undefined;
-  const sawAllReady = new Promise<void>((resolve) => {
-    allReady = resolve;
-  });
+  const allReady = progressPhase("all-ready");
   opts.dependencies.serve = async (args) => {
     await original?.(args);
     // The owner runs on; the ready line may only follow the reached answer.
-    await Promise.race([sawAllReady, Bun.sleep(5000)]);
+    await allReady.seen();
     controller.abort();
     throw new Error("cancelled after all-ready");
   };
@@ -2014,9 +2134,7 @@ test("All services ready waits for the service to accept a connection on each pu
       signal: controller.signal,
       onProgress: (event) => {
         progress.push({ phase: event.phase, reached: port.state.reached });
-        if (event.phase === "all-ready") {
-          allReady();
-        }
+        allReady.observe(event);
       },
     })
   ).toBe(130);
@@ -3852,10 +3970,12 @@ test.each([
   };
   const controller = new AbortController();
   const serve = opts.dependencies.serve!;
+  // A started return finishes its ready step after the owner's ready line and
+  // then reports all-ready; a waited start has reported ready by then.
+  const settled = progressPhase(waitForReady ? "ready" : "all-ready");
   opts.dependencies.serve = async (request) => {
     await serve(request);
-    // A started return finishes its ready step after the owner's ready line.
-    await Bun.sleep(20);
+    await settled.seen();
     controller.abort();
     throw new Error("cancelled after ready");
   };
@@ -3873,6 +3993,7 @@ test.each([
     },
     onProgress: (event) => {
       progress.push(event.phase);
+      settled.observe(event);
     },
   });
   expect(state.refused).toEqual([]);

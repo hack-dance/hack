@@ -142,6 +142,7 @@ impl LiveSource {
                 id: "install-capabilities".into(),
                 status,
                 detail: reason,
+                not_checked: false,
             });
             report.force_cli_gate = status == setup::Status::VersionMismatch;
             return report;
@@ -330,6 +331,34 @@ impl LiveSource {
 
 /// Only these two fixed non-admin actions may run inside setup. Output is bounded
 /// and memory-only. Callers must refresh evidence even after an exit of zero.
+/// The ownership preflight for installing hackd's login service, run fresh
+/// right before the command: this Hack home must own the service, and the
+/// daemon status read now must not refuse an install.
+///
+/// # Errors
+/// Why the install must not run, for the line on the setup step.
+pub fn install_preflight(checked: &Report) -> Result<(), String> {
+    let context = checked
+        .context
+        .as_ref()
+        .ok_or("Execution context has not been checked")?;
+    if let Some(why) = context.install_refusal() {
+        return Err(why.into());
+    }
+    let program = checked
+        .cli_program
+        .as_deref()
+        .ok_or("CLI has not been checked")?;
+    let runner = context
+        .runner(program)?
+        .with_env("HACK_MCP_COMMAND", program);
+    let status = crate::source::read_daemon_status(&runner, Duration::from_secs(5))?;
+    if let Some(why) = setup::installation_refusal(Some(&status), Some(context)) {
+        return Err(format!("{why}; no install was attempted"));
+    }
+    Ok(())
+}
+
 pub fn run_safe(action: SafeAction, checked: &Report) -> String {
     let execute = || -> Result<(String, String, Option<i32>), String> {
         if !checked.cli_ready()

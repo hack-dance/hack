@@ -11,9 +11,15 @@ import {
   pullRequestPaths,
   revisionPaths,
   scopeOutputs,
+  touchesClaudePlugins,
   touchesDocsSite,
 } from "../scripts/ci-change-scope.ts";
 import { fullPushPlan } from "../scripts/ci-pr-plan.ts";
+import {
+  EMPTY_TEST_POOL_TABLE,
+  formatTestPoolTable,
+  TEST_POOL_TABLE_PATH,
+} from "../scripts/test-pools.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 
@@ -199,6 +205,29 @@ describe("change scope classification", () => {
     expect(planScope(["packages/runtime-core/src/a.rs"]).docs_site).toBe(false);
   });
 
+  test("the Claude plugin validator follows its own inputs, whatever the scope", () => {
+    for (const [path, expected] of [
+      [".claude-plugin/marketplace.json", true],
+      ["plugins/hack/.claude-plugin/plugin.json", true],
+      ["plugins/hack-mcp/.mcp.json", true],
+      ["src/agents/instruction-source.ts", true],
+      ["scripts/validate-claude-plugins.ts", true],
+      ["scripts/generate-agent-plugins.ts", true],
+      ["package.json", true],
+      [".github/workflows/ci.yml", true],
+      ["src/commands/project.ts", false],
+      ["docs/versions/v5/install.md", false],
+      ["packages/runtime-core/src/a.rs", false],
+    ] as const) {
+      expect(touchesClaudePlugins(path), path).toBe(expected);
+    }
+    expect(scopeOutputs("full").claude_plugins).toBe(true);
+    expect(planScope([]).claude_plugins).toBe(true);
+    expect(planScope(["plugins/hack/README.md"]).claude_plugins).toBe(true);
+    expect(planScope(["src/commands/project.ts"]).claude_plugins).toBe(false);
+    expect(planScope(["docs/a.md"]).claude_plugins).toBe(false);
+  });
+
   test("a runtime-core change with docs focuses on both sets of tests", () => {
     expect(planScope(["packages/runtime-core/src/a.rs"]).test_focus).toBe(
       "runtime-core"
@@ -259,6 +288,12 @@ describe("pull request diff", () => {
     expect(changeScope(pullRequestPaths(root) ?? [])).toBe("docs");
     await mkdir(join(root, "tests"), { recursive: true });
     await mkdir(join(root, "packages/db"), { recursive: true });
+    // The plan splits the selection by the checkout's pool table.
+    await mkdir(join(root, "scripts"), { recursive: true });
+    await writeFile(
+      join(root, TEST_POOL_TABLE_PATH),
+      formatTestPoolTable(EMPTY_TEST_POOL_TABLE)
+    );
     const result = Bun.spawnSync(
       [
         process.execPath,

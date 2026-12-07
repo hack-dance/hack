@@ -81,6 +81,7 @@ const PROJECT_AREAS = {
   project: "project_files",
   "sessions mux": "project_files",
   "generated files": "project_files",
+  "native config": "project_files",
   "hack gitignore": "project_files",
   "root-owned checkout files": "project_files",
   "runtime hygiene": "engine",
@@ -156,6 +157,7 @@ const MACHINE_AREAS = {
   "native hack.local route": "routing_dns",
   "native hack.local repair": "routing_dns",
   "native pool idle": "native",
+  "native start capacity": "native",
   "native disk usage": "native",
 } as const satisfies Readonly<Record<string, DoctorArea>>;
 

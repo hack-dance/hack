@@ -212,11 +212,7 @@ pub fn reclaim_memory(
 
 /// Drop page cache and/or trigger kernel memory compaction, reporting before/after
 /// `MemAvailable` and `Cached` KiB plus elapsed microseconds (`CAP_MEMORY`).
-pub fn trim_memory(
-    system: &dyn SystemOps,
-    drop_caches: bool,
-    compact_memory: bool,
-) -> Response {
+pub fn trim_memory(system: &dyn SystemOps, drop_caches: bool, compact_memory: bool) -> Response {
     let started = std::time::Instant::now();
     let Ok(before) = read_meminfo(system.proc_root()) else {
         return Response::Unknown {};

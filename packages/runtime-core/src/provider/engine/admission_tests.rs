@@ -15,7 +15,7 @@ impl Fixture {
     fn new() -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::socket_test_parent().join(format!(
             "ha-{}-{}-{}",
             std::process::id(),
             crate::node::now(),

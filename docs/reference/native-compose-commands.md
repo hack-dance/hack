@@ -37,8 +37,62 @@ fallback.
 
 ## Execution and completion
 
-The first command slice supports whole-project detached `up`, `restart`, `run`,
-`down`, `ps`, plain `logs`, and `exec`. Startup runs in two phases. Native image
+These commands act on the whole project: `up` (in the foreground, or detached
+with `--detach` or `--json`), `restart`, `run`, `down`, `ps`, `logs` (plain or
+`--json`), and `exec`. A form or option this path does not support yet is
+refused with one line that names it, for example `hack down: --timeout is
+not supported for a native-format project on the Compose backend yet.`
+
+`hack logs --json` writes the `hack.logs.v1` stream with the same records as a
+Compose-format project, and `project` is the generated Compose project name.
+Ctrl-C ends a follow without an `end` line. The opt-in MCP log tools read it when
+the server runs in the project folder and no `projectName`, `repoRoot` or `path`
+is given. See [Logs JSON stream](logs-json.md#native-format-projects-on-the-compose-backend).
+
+Without `--json`, `hack up --detach` ends with the started line
+(`<address>  up in 2.5s · compose`, or `no address` for a project with no route),
+`hack restart` with the same line reading `restarted in`, and `hack down` with
+`✓ services  stopped · 1.9s`. The stopped line adds `data retained` when the
+project declares storage, and reads `nothing changed` when the project was
+already stopped. A routed project's line also counts its routes as
+warming, as a Compose-file project's does: the start checks that each route is
+dispatched, not that the application answers.
+
+Plain `hack up` runs three existing commands in one process and saves no state of
+its own. It starts the project as `hack up --detach` does and prints the started
+line, then follows the service logs as `hack logs --follow` does. Ctrl-C (or
+SIGTERM) ends the log follower and runs the same stop as `hack down`: owned
+containers and the network are removed, volumes are kept, and declared down hooks
+run. It then prints the stopped line and exits 130 (143 after SIGTERM); a failed
+stop returns the stop's own exit code instead. In an interactive terminal the log
+follower holds the terminal's foreground, so Ctrl-C reaches the follower and not
+`hack up` itself. `hack up` takes the follower's reported interrupt as the signal
+and stops the project in the same way.
+
+![Foreground up: starting, following logs, stopping](state-charts/native-compose-foreground-up.svg)
+
+- A signal during startup cancels the start, exactly as it cancels
+  `hack up --detach`. No stop runs.
+- A second signal during the stop cancels the stop, exactly as it cancels
+  `hack down`. Run `hack down` to finish it.
+- If the logs end without a signal (every container exited, or the engine went
+  away), `hack up` returns the follower's exit code and leaves the project as it
+  is.
+- A closed terminal or a killed `hack up` leaves the project running; `hack down`
+  stops it.
+
+A Compose-file project differs here: its foreground `hack up` stays attached to
+`docker compose up`, and Ctrl-C leaves the containers stopped, keeps the network
+and skips down hooks.
+
+`--wait` belongs to a detached start. `hack up --wait` without `--detach` or
+`--json` is a usage error on the Compose backend, with the same line for both
+configuration formats: `On the Compose backend, --wait needs -d (or --json):
+docker compose up --wait runs detached.` A detached start of a native-format
+project always waits for its services and routes, as described below, so
+`hack up --detach --wait` is accepted and behaves as `hack up --detach`.
+
+Startup runs in two phases. Native image
 builds use the image budget (`HACK_COMPOSE_IMAGE_TIMEOUT_MS`, default 30
 minutes); container start, readiness and route verification then use the start
 budget (`HACK_COMPOSE_STARTUP_TIMEOUT_MS`, default 90 seconds), which begins
@@ -92,8 +146,48 @@ Listening on port 443 alone does not satisfy this check. See
 [Caddy's automatic HTTPS contract](https://caddyserver.com/docs/automatic-https).
 Rendering labels or receiving a successful Compose exit does not prove routing.
 This path does not start or repair global services, change DNS, install trust, or
-open a browser. Arbitrary external Docker writers are outside the cooperative
+open a browser. When the first ingress read of a routed `up` or `restart` fails
+because the `hack-dev` network or the global proxy's `caddy` container is missing,
+or a proxy container is stopped, the command refuses with `E_GLOBAL_INFRA_DOWN`
+naming `hack global install` (or `hack global up` for a stopped proxy) before any
+hostname claim. Any other admission failure keeps its routing refusal. Arbitrary external Docker writers are outside the cooperative
 claim boundary; fresh inventory checks detect observed collisions.
+
+Each inventory check makes two passes. A pass lists every container on the engine
+and inspects the site labels of all of them. Containers of other projects may be
+created between the passes without effect. One that is removed between a list and
+its inspect makes Docker fail the whole inspect; the pass then lists again and
+inspects that new list, up to eight inspects for one pass (HACK-3029). A pass is
+complete only after one whole inspect of one list, so a foreign container that
+claims a selected hostname and stays present is still read and refused. A failed
+inspect while every listed container is still present refuses at once, and so does
+an engine that loses a listed container during all eight inspects.
+
+![The two-pass route inventory](../diagrams/native-route-inventory-read.svg)
+
+`hack up` and `hack restart` make a routing check (the ingress binding, the proxy's
+admin API and the inventory) between every two of their effects: before the
+hostname claim, before the saved intent, at the entry of the workload step, before
+the claim records that effects may follow, before Compose starts, after readiness,
+and before the claim is completed and released. Two of these checks can directly
+follow another routing check with only reads by the command in between. Those two
+are not made a second time:
+
+- The check before the claim records that effects may follow, when the project
+  has no storage volume and no image build. The guard at the entry of the
+  workload step is then the step before it and has made the same check.
+- The routing part of the first finalization pass, when the command runs no
+  after hook. The route transition check after readiness is then the step before it. It
+  read the same ingress, and its inventory refuses everything this check refuses.
+  The ownership read of the pass is still made.
+
+With a storage volume, a build or an after hook, an effect runs before the check
+in question, and the check is made. Every other routing check is always made.
+Within one routing check, the read that selects the ingress binding is also the
+opening read of the admin API check, which reads the binding again after the API
+answered.
+
+![Routing checks of up and restart](../diagrams/native-route-check-schedule.svg)
 
 The global template uses the official `2.10.0-alpine` Caddy proxy variant, which
 includes curl for bounded, read-only checks of its live localhost admin API. The
@@ -360,6 +454,63 @@ Generation identity is distinct from persistent worktree storage identity.
 The following `up` can reuse that data. Ownership checks refuse foreign resources,
 including a matching Compose project or resource name with another owner token.
 
+### Removing the project's data
+
+`hack down --remove-data` stops the instance with the same owned stop as `hack down`
+and then deletes its data volumes. It uses the same confirmation as the native
+backend: it asks in a terminal (the default answer is no), `--yes` skips the
+question, and `--json` without `--yes` is refused before anything runs. A run
+that cannot ask refuses and says to add `--yes`. A declined question stops and
+removes nothing. `--branch` selects a branch instance; the base instance and
+other branches keep their data. `--recover` cannot be combined with it.
+
+Only the volumes the instance's saved state records are removed, and only after
+the stop is confirmed. Before the first removal Hack checks every one of them:
+its owner labels, its storage key and its creation time must match the saved
+record, and no container may use it. If any check fails, nothing is removed. A
+volume with a similar name, or with this project's labels but another owner, is
+never touched. Each volume is checked again just before `docker volume rm` (no
+force), and its saved record is dropped only after the engine removes it. When
+every volume is gone the instance starts over: the next `up` creates new, empty
+volumes.
+
+```sh
+hack down --remove-data --yes --json
+```
+
+On success the JSON `data` is `{status: "stopped", composeProject,
+dataRetained: false, removedVolumes: [...], absentVolumes: [...]}`. An instance
+that was never started here returns `status: "not_started"`, `composeProject:
+null` and empty lists, and changes nothing. If the stop cannot be confirmed (a
+failed down hook, an engine error), the command fails with the stop's own error
+and says that `--remove-data` removed nothing. If a removal fails part-way, the
+error is `E_COMPOSE_FAILED` and its `detail` lists `removedVolumes`,
+`keptVolumes` and `uncertainVolumes`; run `hack down --remove-data` again to
+finish. A check that refuses keeps every volume and saved record, so `hack up`
+still works.
+
+When `docker volume rm` fails or is cancelled, Hack checks the volume again
+with a fresh, bounded request: a volume that is gone counts as removed, and one
+that cannot be read back is listed under `uncertainVolumes`. Before its stop, a
+`down --remove-data` retry drops the saved record of any recorded volume the
+engine no longer lists (`absentVolumes`), because the ordinary stop refuses
+when a recorded volume is missing. This also recovers a run that died after
+Docker removed a volume but before Hack saved the updated record. Dropping a
+record removes no data, and it happens only on a stopped instance with no
+pending operation.
+
+Hack saves the record without a volume before it deletes that volume's private
+storage-witness directory. A run that stops between the two leaves only an
+unrecorded directory, which the next `down --remove-data` deletes before it
+removes anything. If a run is interrupted, run `hack down --remove-data` again
+before the next `hack up`.
+
+![down --remove-data: asking, stopping, checking, removing](state-charts/native-compose-down-remove-data.svg)
+
+The TLA+ model
+[native-compose-remove-data](../../tests/models/tla/README.md#removing-a-native-format-projects-data-on-compose)
+checks the ordering above.
+
 An interrupted or uncertain operation retains its intent. Inspect it with saved
 `ps` or `logs`; then explicitly request owned stop recovery:
 
@@ -439,7 +590,11 @@ budget or otherwise unclassified refusal that finds its carrier's storage budget
 exhausted, and not cancelled, reports `storage-budget`, which names
 `HACK_NATIVE_STORAGE_TIMEOUT_MS`; an image or start phase
 that spends its whole-phase storage cap reports the same reason at
-`guard-storage`. Unknown errors
+`guard-storage`. A storage holder read that other containers or volumes on the
+engine interrupted on every one of its bounded attempts reports
+`engine-inventory-changed`, also past the deadline; see
+[the holder read](native-compose-storage-xattr-carrier.md#holder-read-on-a-busy-engine).
+Unknown errors
 remain `unclassified`. Diagnostics contain no paths, resource names, helper replies,
 error messages or causes. They add no observation, retry, repair or cleanup and
 do not change pending-state, deadline or effect admission rules. A stage names
@@ -448,7 +603,7 @@ that did not retain that boundary.
 
 ## Remaining coverage
 
-This slice explicitly refuses foreground or partial-service startup, non-plain
+This slice explicitly refuses partial-service startup, non-plain
 logs, pruning options, persistent host
 processes, browser opening, route
 bindings, typed host/gateway endpoints, TCP endpoint derivation, and HTTP/TCP
@@ -470,6 +625,13 @@ The smaller `native-format-compose-backend` scenario uses the same prerequisites
 and a cached `oven/bun:1.4.4-slim` image. It checks only the base case: a project
 authored only in the native format reaches `ready` with `up`, reports its service
 running with `ps`, stops with `down`, and gains no Compose or legacy config file.
+It then repeats `up --detach`, `restart` and `down` without `--json` and expects
+each closing line.
+`native-format-compose-foreground` starts the same kind of project with plain
+`hack up`, waits for the started line and a followed log line, sends one
+interrupt to the CLI's process group, and expects exit 130, the stopped line and
+no owned container or network. It then runs the same command as the foreground
+job of a real pseudo-terminal, types Ctrl-C there and expects the same result.
 
 Container checks do not establish normal browser routing, native trust, host
 lifecycle recovery, persistent host ownership, or interactive TTY acceptance.

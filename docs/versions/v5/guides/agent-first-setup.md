@@ -11,10 +11,11 @@ it and to verify the application's own behavior afterwards.
 
 ## Onboarding prompt
 
-`hack agent onboard` prints an onboarding prompt for an existing repository. It
-inventories the repo and describes what a Hack setup should cover. It installs
-nothing. Review the prompt, then hand it to your agent. `hack init --with
-claude|codex` does the same for a new project and launches the selected agent.
+`hack agent onboard` prints an onboarding prompt for an existing Compose
+repository. It inventories the repo and describes what a Hack setup should
+cover. It installs nothing. Review the prompt, then hand it to your agent.
+`hack init --compose --with claude|codex` does the same for a new
+Compose-format project and launches the selected agent.
 
 The `hack-init` skill in the [hack plugin](../integrations.md) asks the CLI for this
 same prompt, so an agent with the plugin can onboard a project on request.

@@ -26,10 +26,12 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
 /**
- * HACK-2854: `hack init --native` writes the one native-format project file
- * (`.hack/hack.config.json` with `schema_version`) and no Compose file,
- * registers the project, and prints only commands that work for that format.
- * Every refusal writes nothing. Without the flag init is unchanged.
+ * HACK-2854 / HACK-3074: plain `hack init` (interactive and `--auto`) writes
+ * one native-format project file (`.hack/hack.config.json` with
+ * `schema_version`), no Compose file and no second project file, registers the
+ * project, and prints only commands that work for that format. Every refusal
+ * writes nothing. `--compose` writes the legacy Compose layout, and `--native`
+ * stays accepted as a compatibility alias.
  *
  * The CLI runs from source in a private HOME with an isolated Docker client,
  * so no engine is contacted. Starting the written project is covered by the
@@ -155,12 +157,12 @@ async function expectNothingWritten(fx: Fixture): Promise<void> {
 const APP_MOUNT = { source: ".", target: "/app", access: "read-write" };
 
 test(
-  "init --auto --native writes one native-format project file, registers it, and it validates",
+  "init --auto writes one native-format project file by default, registers it, and it validates",
   async () => {
     const fx = await fixture();
     await withDevScript(fx, "vite --port 5173");
 
-    const init = await hack(fx, ["init", "--auto", "--native"]);
+    const init = await hack(fx, ["init", "--auto"]);
     expect(init.exitCode, init.output).toBe(0);
 
     const entries = await readdir(fx.hackDir);
@@ -239,6 +241,26 @@ test(
 );
 
 test(
+  "init --auto --native stays accepted as a compatibility alias for the native format",
+  async () => {
+    const fx = await fixture();
+    await withDevScript(fx, "vite --port 5173");
+
+    const init = await hack(fx, ["init", "--auto", "--native"]);
+    expect(init.exitCode, init.output).toBe(0);
+    const entries = await readdir(fx.hackDir);
+    expect(entries).not.toContain("docker-compose.yml");
+    expect(entries).not.toContain("hack.project.json");
+    expect((await readConfig(fx)).schema_version).toBe(1);
+    expect(init.output).toContain(`Next: ${NEXT_STEPS}`);
+
+    const validate = await hack(fx, ["config", "validate"]);
+    expect(validate.exitCode, validate.output).toBe(0);
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
   "a workspace gets one route at the dev host and the rest on subdomains",
   async () => {
     const fx = await fixture("acme-shop");
@@ -260,7 +282,7 @@ test(
       );
     }
 
-    const init = await hack(fx, ["init", "--auto", "--native"]);
+    const init = await hack(fx, ["init", "--auto"]);
     expect(init.exitCode, init.output).toBe(0);
     const config = (await readConfig(fx)) as {
       readonly services: Record<string, { readonly working_directory: string }>;
@@ -288,7 +310,7 @@ test(
   "a repo with nothing to run gets a placeholder service and is told to edit the file first",
   async () => {
     const fx = await fixture("acme-blank");
-    const init = await hack(fx, ["init", "--auto", "--native"]);
+    const init = await hack(fx, ["init", "--auto"]);
     expect(init.exitCode, init.output).toBe(0);
     expect(Object.keys((await readConfig(fx)).services as object)).toEqual([
       "app",
@@ -299,7 +321,7 @@ test(
     expect(init.output).toContain(
       `Next: edit .hack/hack.config.json, then ${NEXT_STEPS}`
     );
-    // `--with` is not available with --native, so the notice must not offer it.
+    // `--with` requires --compose, so the native notice must not offer it.
     expect(init.output).not.toContain("--with");
   },
   SPAWN_TIMEOUT_MS
@@ -309,13 +331,7 @@ test(
   "--oauth is carried into the file and the README names the alias host",
   async () => {
     const fx = await fixture("acme-auth");
-    const init = await hack(fx, [
-      "init",
-      "--auto",
-      "--native",
-      "--manual",
-      "--oauth",
-    ]);
+    const init = await hack(fx, ["init", "--auto", "--manual", "--oauth"]);
     expect(init.exitCode, init.output).toBe(0);
     expect((await readConfig(fx)).oauth).toEqual({ enabled: true, tld: "gy" });
     expect(await readFile(join(fx.hackDir, "README.md"), "utf8")).toContain(
@@ -336,7 +352,7 @@ test(
     // A worker script: discovery drafts it as an internal service.
     await withDevScript(fx, "bun worker.ts");
 
-    const init = await hack(fx, ["init", "--auto", "--native"]);
+    const init = await hack(fx, ["init", "--auto"]);
     expect(init.exitCode, init.output).toBe(0);
     const config = JSON.parse(
       await readFile(join(fx.hackDir, "hack.config.json"), "utf8")
@@ -390,21 +406,21 @@ test(
       ].join("\n")
     );
 
-    const init = await hack(fx, ["init", "--auto", "--native"]);
+    const init = await hack(fx, ["init", "--auto"]);
     expect(init.exitCode).toBe(1);
     expect(init.output).toContain("E_USAGE");
-    expect(init.output).toContain("wrote nothing");
+    expect(init.output).toContain("hack init wrote nothing");
     for (const field of [
       "docker-compose.yml: services.web.ports, services.web.env_file, services.api.build.args.",
-      "Run hack init without --native for the Compose format.",
+      "Run hack init --compose for the Compose format.",
     ]) {
       expect(init.output).toContain(field);
     }
     expect(init.output).not.toContain("services.worker");
     await expectNothingWritten(fx);
 
-    // The same repo still initializes in the Compose format.
-    const compose = await hack(fx, ["init", "--auto"]);
+    // The same repo still initializes in the legacy Compose format with --compose.
+    const compose = await hack(fx, ["init", "--auto", "--compose"]);
     expect(compose.exitCode, compose.output).toBe(0);
     expect(await exists(join(fx.hackDir, "docker-compose.yml"))).toBe(true);
   },
@@ -422,7 +438,7 @@ test(
     );
     await writeFile(join(fx.repo, "compose.yaml"), "- not\n- a mapping\n");
 
-    const init = await hack(fx, ["init", "--auto", "--native"]);
+    const init = await hack(fx, ["init", "--auto"]);
     expect(init.exitCode, init.output).toBe(0);
     expect(init.output).toContain("existing compose found at");
     expect(init.output).toContain(
@@ -438,12 +454,12 @@ test(
   async () => {
     const fx = await fixture();
     await withDevScript(fx, "vite --port 5173");
-    const compose = await hack(fx, ["init", "--auto"]);
+    const compose = await hack(fx, ["init", "--auto", "--compose"]);
     expect(compose.exitCode, compose.output).toBe(0);
     const before = await readFile(join(fx.hackDir, "hack.config.json"), "utf8");
     expect(JSON.parse(before)).not.toHaveProperty("schema_version");
 
-    const native = await hack(fx, ["init", "--auto", "--native"]);
+    const native = await hack(fx, ["init", "--auto"]);
     expect(native.exitCode).toBe(1);
     expect(native.output).toContain("E_PROJECT_EXISTS");
     expect(native.output).toContain("nothing was written");
@@ -456,22 +472,26 @@ test(
 );
 
 test(
-  "running init --native again refuses and leaves the project file unchanged",
+  "running init again refuses and leaves the project file unchanged",
   async () => {
     const fx = await fixture();
     await withDevScript(fx, "vite --port 5173");
-    const first = await hack(fx, ["init", "--auto", "--native"]);
+    const first = await hack(fx, ["init", "--auto"]);
     expect(first.exitCode, first.output).toBe(0);
     const before = await readFile(join(fx.hackDir, "hack.config.json"), "utf8");
 
-    // With the flag the refusal says what to do next; without it the
-    // legacy-format guard answers as before.
+    // Plain init and --native both report what to do next; --compose hits the
+    // legacy-format guard.
     for (const [args, refusal] of [
+      [
+        ["init", "--auto"],
+        "E_PROJECT_EXISTS: This project already has a native-format project file (.hack/hack.config.json); nothing was written. Next: hack config validate && hack up --detach && hack open.",
+      ],
       [
         ["init", "--auto", "--native"],
         "E_PROJECT_EXISTS: This project already has a native-format project file (.hack/hack.config.json); nothing was written. Next: hack config validate && hack up --detach && hack open.",
       ],
-      [["init", "--auto"], "E_NATIVE_PROJECT_UNSUPPORTED"],
+      [["init", "--auto", "--compose"], "E_NATIVE_PROJECT_UNSUPPORTED"],
     ] as const) {
       const again = await hack(fx, args);
       expect(again.exitCode).toBe(1);
@@ -486,20 +506,31 @@ test(
 );
 
 test(
-  "--native with --with is a usage error and writes nothing",
+  "--with without --compose (and --native with --with) is a usage error and writes nothing",
+  async () => {
+    for (const args of [
+      ["init", "--auto", "--with", "claude"],
+      ["init", "--auto", "--native", "--with", "claude"],
+    ] as const) {
+      const fx = await fixture();
+      const init = await hack(fx, args);
+      expect(init.exitCode).toBe(1);
+      expect(init.output).toContain(
+        "--with requires --compose: hack init writes the native format by default, and the onboarding prompt covers the Compose format only."
+      );
+      await expectNothingWritten(fx);
+    }
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
+  "--compose and --native cannot be combined and write nothing",
   async () => {
     const fx = await fixture();
-    const init = await hack(fx, [
-      "init",
-      "--auto",
-      "--native",
-      "--with",
-      "claude",
-    ]);
+    const init = await hack(fx, ["init", "--auto", "--compose", "--native"]);
     expect(init.exitCode).toBe(1);
-    expect(init.output).toContain(
-      "--native cannot be combined with --with: the onboarding prompt covers the Compose format only."
-    );
+    expect(init.output).toContain("--compose and --native cannot be combined.");
     await expectNothingWritten(fx);
   },
   SPAWN_TIMEOUT_MS
@@ -513,7 +544,6 @@ test(
     const init = await hack(fx, [
       "init",
       "--auto",
-      "--native",
       "--dev-host",
       "acme_web.hack.local",
     ]);
@@ -523,10 +553,11 @@ test(
     expect(init.output).toContain("/dev_host: invalid_domain");
     await expectNothingWritten(fx);
 
-    // The Compose format keeps accepting the same value.
+    // The legacy Compose format keeps accepting the same value.
     const compose = await hack(fx, [
       "init",
       "--auto",
+      "--compose",
       "--dev-host",
       "acme_web.hack.local",
     ]);
@@ -539,7 +570,7 @@ test(
   "a missing config compiler stops init before any write",
   async () => {
     const fx = await fixture();
-    const init = await hack(fx, ["init", "--auto", "--native"], {
+    const init = await hack(fx, ["init", "--auto"], {
       HACK_CONFIG_COMPILER_BINARY: join(fx.root, "no-such-compiler"),
     });
     expect(init.exitCode).toBe(1);
@@ -556,7 +587,7 @@ test(
   "with the native engine selected init says the file targets the Compose engine",
   async () => {
     const fx = await fixture();
-    const init = await hack(fx, ["init", "--auto", "--native"], {
+    const init = await hack(fx, ["init", "--auto"], {
       HACK_RUNTIME_BACKEND: "native",
     });
     expect(init.exitCode, init.output).toBe(0);
@@ -569,11 +600,11 @@ test(
 );
 
 test(
-  "without --native init still writes the Compose format and its own next steps",
+  "with --compose init writes the legacy Compose layout and its own next steps",
   async () => {
     const fx = await fixture();
     await withDevScript(fx, "vite --port 5173");
-    const init = await hack(fx, ["init", "--auto"]);
+    const init = await hack(fx, ["init", "--auto", "--compose"]);
     expect(init.exitCode, init.output).toBe(0);
     expect(await exists(join(fx.hackDir, "docker-compose.yml"))).toBe(true);
     expect(await readConfig(fx)).not.toHaveProperty("schema_version");
@@ -586,14 +617,14 @@ test(
 );
 
 test(
-  "interactive init --native asks the wizard for the native file and writes it last",
+  "interactive init asks the wizard for the native file by default and writes it last",
   async () => {
     const fx = await fixture("acme-wizard");
     const emptyPath = join(fx.root, "empty-path");
     await mkdir(emptyPath);
     const run = await spawn({
       fx,
-      cmd: [INTERACTIVE_INIT_RUNNER, fx.repo, "none", "native"],
+      cmd: [INTERACTIVE_INIT_RUNNER, fx.repo, "none"],
       env: { PATH: emptyPath, HACK_NO_INTERACTIVE: undefined },
     });
     expect(run.exitCode, run.output).toBe(0);
@@ -608,6 +639,7 @@ test(
       ])
     );
     expect(entries).not.toContain("docker-compose.yml");
+    expect(entries).not.toContain("hack.project.json");
     expect(await readConfig(fx)).toMatchObject({
       schema_version: 1,
       name: "acme-wizard",
@@ -723,7 +755,7 @@ test(
     ]);
 
     // The same file through the CLI: refused by field, nothing written.
-    const init = await hack(fx, ["init", "--auto", "--native"]);
+    const init = await hack(fx, ["init", "--auto"]);
     expect(init.exitCode).toBe(1);
     expect(init.output).toContain("E_USAGE");
     expect(init.output).toContain("services.merged.ports");
@@ -742,7 +774,7 @@ test("the Compose refusal groups the fields by file", () => {
   });
   expect(refusal.code).toBe("E_USAGE");
   expect(refusal.message).toBe(
-    "hack init --native wrote nothing: an existing Compose file sets fields the native format cannot express. docker-compose.yml: services.web.ports, services.db.ports; compose.yml: services.edge.env_file. A native-format project could not carry those services over as written. Run hack init without --native for the Compose format. To use the native format anyway, remove those fields or move the file aside, then rerun."
+    "hack init wrote nothing: an existing Compose file sets fields the native format cannot express. docker-compose.yml: services.web.ports, services.db.ports; compose.yml: services.edge.env_file. A native-format project could not carry those services over as written. Run hack init --compose for the Compose format. To use the native format anyway, remove those fields or move the file aside, then rerun."
   );
 });
 

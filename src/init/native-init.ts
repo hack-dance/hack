@@ -24,10 +24,10 @@ import {
 } from "./validation.ts";
 
 /**
- * What `hack init` writes for the services it found. `compose` is the default:
- * `.hack/docker-compose.yml` beside a legacy `.hack/hack.config.json`.
- * `native` (`hack init --native`) is one `.hack/hack.config.json` in the native
- * format, with no Compose file.
+ * What `hack init` writes for the services it found. `native` is the default:
+ * one `.hack/hack.config.json` in the native format, with no Compose file.
+ * `compose` (`hack init --compose`, legacy) writes `.hack/docker-compose.yml`
+ * beside a settings-only `.hack/hack.config.json`.
  */
 export type InitScaffoldFormat = "compose" | "native";
 
@@ -117,9 +117,8 @@ export async function findNativeInexpressibleComposeFields(opts: {
 }
 
 /**
- * Refusal for `hack init --native` beside a Compose file that uses a field the
- * native format cannot express. Names every file, service and field, grouped
- * by file.
+ * Refusal for `hack init` beside a Compose file that uses a field the native
+ * format cannot express. Names every file, service and field, grouped by file.
  */
 export function nativeInitComposeRefusal(opts: {
   readonly fields: readonly NativeInexpressibleComposeField[];
@@ -136,19 +135,19 @@ export function nativeInitComposeRefusal(opts: {
   return new HackCliError({
     code: "E_USAGE",
     message: [
-      "hack init --native wrote nothing: an existing Compose file sets fields the native format cannot express.",
+      "hack init wrote nothing: an existing Compose file sets fields the native format cannot express.",
       `${named}.`,
       "A native-format project could not carry those services over as written.",
-      "Run hack init without --native for the Compose format.",
+      "Run hack init --compose for the Compose format.",
       "To use the native format anyway, remove those fields or move the file aside, then rerun.",
     ].join(" "),
   });
 }
 
 /**
- * `hack init --native` run again in a project it already wrote (or under
- * one): refuse with what to do next, before the legacy-format guard answers
- * with a message about a format this command was not asked for.
+ * `hack init` run again in a project it already wrote (or under one): refuse
+ * with what to do next, before the legacy-format guard answers with a message
+ * about a format this command was not asked for.
  *
  * Only a native-format root is refused here. Every other shape is left to the
  * guards that follow.
@@ -172,15 +171,15 @@ export async function assertNativeInitNotAlreadyNative(opts: {
     message: [
       `This project already has a native-format project file (${file}); nothing was written.`,
       `Next: ${command(["config", "validate"])} && ${command(["up", "--detach"])} && ${command(["open"])}.`,
-      `To scaffold again from scratch, move ${dir} aside yourself, then rerun ${command(["init", "--native"])}.`,
+      `To scaffold again from scratch, move ${dir} aside yourself, then rerun ${command(["init"])}.`,
     ].join(" "),
   });
 }
 
 /**
- * `hack init --native` writes a new project only. It refuses when `.hack/`
- * exists or the root already holds any Hack project input, so it can neither
- * overwrite a project nor leave a native file beside legacy ones.
+ * `hack init` writes a new project only. It refuses when `.hack/` exists or
+ * the root already holds any Hack project input, so it can neither overwrite a
+ * project nor leave a native file beside legacy ones.
  *
  * @throws HackCliError `E_PROJECT_EXISTS`; nothing was written.
  */
@@ -199,17 +198,17 @@ export async function assertNativeInitTargetEmpty(opts: {
     code: "E_PROJECT_EXISTS",
     message: [
       "This project is already initialized; nothing was written.",
-      `hack init --native writes a new project and never converts or overwrites an existing ${dir}.`,
+      `hack init writes a new project and never converts or overwrites an existing ${dir}.`,
       "hack config import --dry-run previews a conversion of a Compose-format project.",
-      `To scaffold again from scratch, move ${dir} aside yourself, then rerun hack init --native.`,
+      `To scaffold again from scratch, move ${dir} aside yourself, then rerun hack init.`,
     ].join(" "),
   });
 }
 
 /**
- * Preconditions for `hack init --native`, checked before any prompt or write:
- * an empty target ({@link assertNativeInitTargetEmpty}) and no existing
- * Compose file that uses a field the native format cannot express.
+ * Preconditions for `hack init`, checked before any prompt or write: an empty
+ * target ({@link assertNativeInitTargetEmpty}) and no existing Compose file
+ * that uses a field the native format cannot express.
  *
  * @returns Root Compose file names that could not be checked.
  */
@@ -275,7 +274,7 @@ export async function assertNativeInitConfigAccepted(opts: {
     if (error instanceof NativeConfigCompilerError) {
       throw new HackCliError({
         code: "E_CONFIG_INVALID",
-        message: `hack init --native wrote nothing: the config compiler could not check the project file (${error.code}: ${error.message}).`,
+        message: `hack init wrote nothing: the config compiler could not check the project file (${error.code}: ${error.message}).`,
       });
     }
     throw error;
@@ -288,14 +287,14 @@ export async function assertNativeInitConfigAccepted(opts: {
     .join("; ");
   throw new HackCliError({
     code: "E_CONFIG_INVALID",
-    message: `hack init --native wrote nothing: the project file would not pass hack config validate. ${diagnostics}`,
+    message: `hack init wrote nothing: the project file would not pass hack config validate. ${diagnostics}`,
   });
 }
 
 /**
  * Backing-service detections as findings. The Compose scaffold carries them
- * as header comments; the native file is JSON and has none, so
- * `hack init --native` reports them instead.
+ * as header comments; the native file is JSON and has none, so `hack init`
+ * reports them instead.
  */
 export function buildBackingServiceFindings(opts: {
   readonly detections: readonly BackingServiceDetection[];
@@ -309,10 +308,9 @@ export function buildBackingServiceFindings(opts: {
 }
 
 /**
- * Follow-up commands `hack init --native` prints. A native-format project on
- * the Compose engine starts detached only, and its routes need the global
- * proxy to be running first. A project with no HTTP route has nothing to
- * open, so its steps end with `hack ps`.
+ * Follow-up commands `hack init` prints. Its routes need the global proxy to
+ * be running first. A project with no HTTP route has nothing to open, so its
+ * steps end with `hack ps`.
  */
 export function initNativeNextSteps(opts: {
   readonly devHost: string;
@@ -388,15 +386,15 @@ export function renderNativeHackFolderReadme(opts: {
     "",
     "```bash",
     "hack config validate   # check the project file; starts nothing",
-    "hack up --detach       # start every service",
+    "hack up                # start every service and follow logs (Ctrl-C stops)",
+    "hack up --detach       # start every service in the background",
     "hack open              # open the primary route",
     "hack ps                # list the services",
     "hack logs              # read service output",
     "hack down              # stop the project",
     "```",
     "",
-    "Start with `hack up --detach`; plain `hack up` does not start a project in this",
-    "format. Routes go through the global proxy, which `hack global install` sets up",
+    "Routes go through the global proxy, which `hack global install` sets up",
     "(needs sudo).",
     "",
     "## Hostnames",

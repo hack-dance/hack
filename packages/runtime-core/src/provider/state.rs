@@ -991,8 +991,14 @@ impl Drop for LinuxTestAliasDir {
     }
 }
 
+pub(crate) const SHORT_HOME_PARENT: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
 fn valid_short_home_parent(parent: Option<&Path>) -> bool {
-    if parent == Some(Path::new("/private/tmp")) {
+    if parent == Some(Path::new(SHORT_HOME_PARENT)) {
         return true;
     }
     #[cfg(all(test, not(target_os = "macos")))]
@@ -1005,7 +1011,7 @@ fn valid_short_home_parent(parent: Option<&Path>) -> bool {
     false
 }
 
-/// The only accepted alias shape: `/private/tmp/hkl-` and 12 lowercase hex digits. Pool
+/// The only accepted alias shape: the host temporary root plus `hkl-` and 12 lowercase hex digits. Pool
 /// creation derives the name from the token; a squatted name is replaced by a fresh one.
 fn valid_short_home(path: &Path) -> bool {
     valid_short_home_parent(path.parent())
@@ -1029,7 +1035,7 @@ fn fresh_short_home() -> Result<PathBuf, CandidateError> {
         .read_exact(&mut bytes)
         .map_err(io)?;
     let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Path::new("/private/tmp").join(format!("hkl-{suffix}")))
+    Ok(Path::new(SHORT_HOME_PARENT).join(format!("hkl-{suffix}")))
 }
 
 /// Attempts at a fresh alias name before a squatted restore gives up.
@@ -1329,7 +1335,7 @@ impl Owner {
             network,
             dependency_sockets,
             project_share,
-            Path::new("/private/tmp"),
+            Path::new(SHORT_HOME_PARENT),
         )
     }
 

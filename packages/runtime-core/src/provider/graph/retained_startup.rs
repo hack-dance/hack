@@ -476,6 +476,9 @@ pub(in crate::provider::graph) mod tests {
             owner.phase = "stopped".into();
             owner.guest_boot_id = Some("11111111-1111-1111-1111-111111111111".into());
             owner.process = Some(identity::ProcessIdentity {
+                linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: 2_000_000,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },

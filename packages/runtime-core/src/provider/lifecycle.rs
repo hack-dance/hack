@@ -257,6 +257,9 @@ pub(super) fn recorded_process(
         ));
     }
     Ok(identity::ProcessIdentity {
+        linux_boot_id: None,
+        linux_pid_ns_ino: None,
+        linux_pidfs_ino: None,
         pid,
         start_micros: start,
         uid: unsafe { libc::geteuid() },
@@ -4289,6 +4292,9 @@ mod tests {
     #[test]
     fn a_failed_boot_record_keeps_the_failure_message() {
         let process = identity::ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 41,
             start_micros: 7,
             uid: 501,
@@ -4329,10 +4335,13 @@ mod tests {
             .unwrap()
         };
         let live_pid = i32::try_from(std::process::id()).unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let live = identity::observe(live_pid).unwrap();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let live = identity::ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: live_pid,
             start_micros: 1,
             uid: 0,
@@ -4359,7 +4368,7 @@ mod tests {
                 observed_stopped(&owner(phase, Some(&dead))).unwrap(),
                 "{phase}"
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 // A live PID with a different birth belongs to a replacement process.
                 let mut reused = live.clone();

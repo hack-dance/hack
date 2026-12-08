@@ -409,3 +409,58 @@ launcher killing the old cgroup and observing that it is empty. Each violates it
 corresponding invariant. The positive run explores 6,860 distinct states. Weak fairness for child completion assumes the command eventually
 terminates. Kernel scheduling, pipe throughput, multi-job capacity and
 provider socket isolation require implementation and VM tests.
+
+### Linux native process identity boundary
+
+The Linux implementation in `provider/identity/linux.rs` binds a retained PID to
+its boot UUID, PID namespace inode (`/proc/self/ns/pid`), monotonic start ticks,
+and—on 64-bit Linux 6.9+ kernels with `pidfs` (`PID_FS_MAGIC`)—the immutable
+64-bit `pidfs` inode from `fstat(pidfd)` (on 32-bit Linux kernels, `pidfs`
+allocates recyclable 32-bit `idr` inode numbers on demand, so `st_ino` is not
+treated as durable across receipt-to-stop and signaling fails closed). Before
+either signaling or deciding absence, `provider/identity/linux.rs` verifies that
+`/proc` is procfs (`PROC_SUPER_MAGIC`) and that its view agrees with the
+caller's syscall PID namespace (`/proc/self`, single-entry `NSpid`, and
+`ns/pid`). `identity::terminate` opens a pidfd, validates its
+`/proc/self/fdinfo/<fd>` `Pid` and single-entry `NSpid` (failing closed on
+missing, duplicate, or malformed `NSpid`) plus its durable 64-bit `pidfs` inode
+against the recorded receipt, revalidates ownership while the pidfd pins the
+task, and signals only that pinned process via `pidfd_send_signal`; if durable
+`pidfs` proof is unavailable (32-bit or pre-6.9 Linux) or mismatched, signaling
+fails closed (`stop_uncertain`) without sending a signal and preserves the
+underlying errno on syscall failure. `identity/incarnation.rs` validates the
+boot UUID, PID namespace binding, and procfs/syscall view before checking
+existence, detects same-tick PID reuse via `linux_pidfs_ino` only on 64-bit
+targets where `pidfs` inodes are durable, requires a pinned, `fdinfo`-verified
+process pidfd reporting `POLLIN` (not `/proc/<pid>/stat` leader state `'Z'`
+alone, which can occur after `pthread_exit` while worker threads remain alive)
+before proving whole-process exit, and distinguishes proven absence from
+unreadable or legacy identity (a failed procfs read is followed by a second
+existence check). The executable census derives task UID from
+`/proc/<pid>/status` `Uid:` with raw-byte parsing, refuses to skip a zombie
+thread-group leader unless `poll(pidfd, POLLIN, 0)` proves the entire thread
+group exited, and preserves uncertainty for any live same-user task whose
+`/proc/<pid>/exe` cannot be read (including `EACCES` on nondumpable tasks and
+`ENOENT` when a thread-group leader enters `'Z'` while worker threads remain
+alive), without relying on mutable `comm` names (`prctl(PR_SET_NAME)`). These
+implement the trustworthy native identity assumption in the lifecycle models
+above; they do not add finite-model coverage of Linux kernel behavior.
+
+The implementation regressions cover boot-ID and namespace serialization, legacy
+and malformed records, changed births, same-tick PID reuse with distinct `pidfs`
+incarnation inodes (and 32-bit non-durability refusal), mismatched
+procfs/syscall PID views, malformed/missing/duplicate `fdinfo` `NSpid`,
+cross-namespace receipts for both signaling and absence decisions, zombie
+thread-group leaders with live worker threads remaining live in `provider_gone`
+and preserving census uncertainty (when `/proc/<pid>/exe` returns `ENOENT`)
+rather than reporting absence until whole-process exit, nondumpable same-user
+child census uncertainty even after `prctl(PR_SET_NAME)` renames `comm`,
+non-UTF-8 procfs `comm`/`Name` records, an injected observation failure
+simulating the procfs exit race, pidfd errno diagnostics, a live publisher
+retirement refusal, and a stale-identity signal refusal with a surviving
+sentinel. Uncovered: 32-bit
+or pre-6.9 Linux signaling without durable `pidfs`, subreaper adoption as
+original-parent authority, hostile kernel or privileged procfs tampering beyond
+view checks, and pidfd availability under every seccomp policy. Foreground
+discovery and graph rebind remain macOS-gated; current-parent snapshots alone do
+not authorize opening them.

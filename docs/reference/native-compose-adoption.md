@@ -1,5 +1,7 @@
 # Legacy Compose adoption
 
+> Contributor reference: this page documents the internal Compose adoption protocol and qualification contract for Hack contributors rather than general end-user CLI documentation.
+
 The private `acquireLegacyComposeAdoptionBinding` API verifies the existing
 Compose instance and named data volumes. That acquisition remains read-only.
 The separate explicit `hack config adopt` owner can switch a qualified stopped
@@ -274,7 +276,7 @@ verified stop and keeps their original data. Older upgraded owners that know
 only versions 1–5 refuse the new proof; this is not a universal old-launcher
 fence. Current Moby/BuildKit ignore parity and maintained two-worktree SQL,
 image/ID/birth, recovery and rollback acceptance qualify this slice separately
-from pure preview and synthetic model controls. Full NC04 remains open.
+from pure preview and synthetic model controls. Broader Compose adoption parity remains open.
 
 The maintained `native-compose-adoption-build-worktrees` scenario requires
 explicit selection. It bootstraps two disposable Postgres images, checks the
@@ -544,7 +546,7 @@ proof, then compiled. Saved reads derive the same candidate from the immutable
 proof and raw authored intent without material reads. Unknown proof versions,
 policy-presence swaps, changed source mode and changed guest UID/GID refuse.
 
-This source contract is not complete file/secret or NC04 parity. No original
+This source contract is not complete file/secret or full Compose adoption parity. No original
 permission is changed, no guest owner is inferred, and UID/GID overrides remain
 refused. Original mount and material ownership, granted and ungranted reads,
 read-only write refusal, linked-checkout isolation, retained lifecycle, recovery
@@ -739,7 +741,7 @@ upgraded owners refuse version 3 through the existing selector boundary.
 The version 3 synthetic publication, saved-readback and raw-drift controls are
 separate from the earlier static linked Docker qualification. Successful managed
 linked adoption, original SQL fidelity, recovery, rollback and exact cleanup still
-require maintained live acceptance. Full NC04 remains open for the refused maps,
+require maintained live acceptance. Full Compose adoption parity remains open for the refused maps,
 broader typed local inheritance, recreation and application migration.
 
 The separate `native-compose-adoption-managed-worktrees` Docker scenario prepares
@@ -1391,7 +1393,7 @@ same original directory may permit explicit repair. Rechecks cannot atomically
 freeze external editors, directory writers or Docker.
 
 Source/model controls are separate from actual two-worktree RO/RW access, SQL,
-directory identity and resource-birth qualification. Full NC04 still requires
+directory identity and resource-birth qualification. Full Compose adoption parity still requires
 the mixed corpus and the unsupported feature intersections.
 
 The explicit `native-compose-adoption-source-bind-worktrees` Docker selector

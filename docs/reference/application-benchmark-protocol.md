@@ -1,7 +1,9 @@
 # Matched application benchmark protocol
 
+> Contributor reference: this page documents the frozen internal benchmark protocol for Hack contributors rather than end-user CLI workflows.
+
 This page freezes revision 1 of the protocol for the v5 matched application benchmark
-(Linear HACK-1169, under WU10 HACK-1123). It fixes the artifacts, host, workloads,
+(tracked under HACK-1169). It fixes the artifacts, host, workloads,
 capacities, cache classes, run order, sample counts, observer accounting and budgets
 **before** any trial runs. It records no results. No performance or resource claim
 follows from this page.
@@ -74,7 +76,7 @@ revision.
 **Why `development`.** The candidate's own source describes the `development` profile
 as an experimental allocation that cannot supply benchmark qualification, and its
 lifecycle records carry the label `experimental-development-not-benchmark-qualified`.
-That label belongs to the earlier WU02 provider comparison, whose frozen envelope is the
+That label belongs to an earlier provider comparison, whose frozen envelope is the
 `research` profile (2 vCPUs, 2048 MiB, 4 GiB storage). It does not apply to this
 protocol, for two reasons:
 
@@ -86,7 +88,7 @@ protocol, for two reasons:
 
 So revision 1 freezes `development` on purpose. A candidate record that carries that
 label is expected and recorded, not a reason to refuse the cohort. This protocol does
-not produce WU02 research-envelope results, and WU02 results are not revision-1
+not produce research-envelope results, and those results are not revision-1
 results. Changing the candidate's label or comment is separate runtime work; it cannot
 change the frozen `28de2f89` artifact.
 

@@ -1,5 +1,7 @@
 # Native Compose storage witness foundation
 
+> Contributor reference: this page documents an internal storage-witness protocol for Hack contributors rather than end-user CLI documentation.
+
 This protocol foundation sits beneath the
 [directory-xattr carrier](native-compose-storage-xattr-carrier.md) that ordinary
 native Compose `up`, `restart`, `run` and storage-bearing saved `exec` use. It

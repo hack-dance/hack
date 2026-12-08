@@ -1,5 +1,7 @@
 # Runtime performance diagnostics
 
+> Contributor reference: this page documents internal performance diagnostics and benchmark harnesses for Hack contributors rather than end-user CLI workflows.
+
 Use bounded, repeated measurements against the same inventory. Record CLI version,
 container IDs, daemon freshness and the workload window. A healthy endpoint is not
 evidence that every project is fast. Avoid treating stopped containers, large RSS,

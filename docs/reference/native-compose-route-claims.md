@@ -1,5 +1,7 @@
 # Private native Compose hostname claims
 
+> Contributor reference: this page documents an internal filesystem admission API for Hack contributors rather than end-user CLI documentation.
+
 `openNativeComposeRouteClaims` is an internal filesystem admission API. It does
 not activate routes, inspect Docker, start or stop containers, modify ingress, or
 prove application readiness. It is inactive until command integration supplies

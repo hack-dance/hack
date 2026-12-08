@@ -1,5 +1,7 @@
 # Linux isolated-home preflight: blocked
 
+> Contributor reference: this page records a contributor qualification preflight rather than an end-user setup guide.
+
 HACK-2070 step 1, 2026-11-16 UTC. This is a **blocked preflight**, not a Linux
 qualification pass. No real-host installation, DNS, trust, systemd, Caddy,
 network recreation or reboot was performed. Steps 2–4 remain outside this run.
@@ -9,7 +11,7 @@ network recreation or reboot was performed. Steps 2–4 remain outside this run.
 - Fetched `origin/next` and built commit
   `52f2c5688f3acb32b3b58c02fd371d3b9ebcb6e2`.
 - Pinned Bun 1.4.4; dependency installation and `bun run build` exited 0.
-- The scratch-only executable printed `hack v4.3.0`. This is the actual source
+- The temporary source build printed `hack v4.3.0`. This is the actual source
   build output, not evidence that a published v5 prerelease was installed.
 - The [qualification runbook](../guides/linux-host-qualification.md) was
   unchanged from `bb6a7d17`.
@@ -18,7 +20,7 @@ network recreation or reboot was performed. Steps 2–4 remain outside this run.
   recorded in private `evidence/preflight-round-2.txt`.
 
 Raw snapshots, build/dependency logs, command ledger and reviewer receipts are
-retained with the private [HACK-2070 issue](https://linear.app/hackdance/issue/HACK-2070).
+retained with the private HACK-2070 qualification record.
 They contain host details and are deliberately not committed here.
 
 ## Why an isolated home cannot protect this stack

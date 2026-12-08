@@ -1501,14 +1501,21 @@ async function nativeProjectDownOnce(opts: {
           }),
       })
     : undefined;
-  await opts.before?.(run);
-  if (hooks && session) {
-    await session.before(() =>
-      hooks.run({ phase: "before", run, graphStopped: false })
-    );
+  let ranBeforeHook = false;
+  if (opts.before) {
+    ranBeforeHook = true;
+    await opts.before(run);
   }
-  // Recheck after hooks, which may run arbitrary user-authorized commands.
-  verify(await inspect(), run, false, opts.recover === true);
+  if (hooks && session) {
+    await session.before(async () => {
+      ranBeforeHook = true;
+      await hooks.run({ phase: "before", run, graphStopped: false });
+    });
+  }
+  if (ranBeforeHook) {
+    // Recheck after hooks, which may run arbitrary user-authorized commands.
+    verify(await inspect(), run, false, opts.recover === true);
+  }
   if (finalization !== undefined) {
     const current = await captureFinalization({ scope: opts.scope, run });
     if (nativeFinalizationLeaseAdded(finalization, current)) {

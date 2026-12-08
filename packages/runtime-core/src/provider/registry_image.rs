@@ -20,9 +20,9 @@
 //!   before each request. Only an explicitly allowed local registry's own origin may
 //!   reach such addresses.
 //! - **Content.** OCI and Docker v2 indexes and manifests; gzip, zstd and uncompressed
-//!   layers. Every manifest, config and layer is checked against its descriptor digest
-//!   and size while streaming, and the assembled archive is validated again before it is
-//!   published. Archive and expansion sizes stay within the policy's budgets.
+//!   layers. Every manifest, config and layer is checked against its descriptor digest,
+//!   size, decoded `diff_id`, and expansion budget as it streams into the archive.
+//!   Archive and expansion sizes stay within the policy's budgets.
 //! - **Platform.** One unambiguous Linux ARM64 image by default; an explicit platform
 //!   policy may select Linux AMD64 instead (see `image_platform`).
 use super::go_json::GoJson;
@@ -43,15 +43,17 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::sync::atomic::AtomicU32;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,6 +63,7 @@ const MAX_METADATA: usize = 1024 * 1024;
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 const MAX_TOKEN: usize = 32 * 1024;
 const MAX_LAYERS: usize = 128;
+const MAX_LAYER_CONCURRENCY: usize = 4;
 /// Whole-acquisition deadline. It stays below the CLI's ten-minute bound for
 /// `ensure-image` with room for the import that follows.
 const ACQUISITION_DEADLINE: Duration = Duration::from_secs(360);
@@ -853,17 +856,67 @@ enum Stage {
     Credentialed,
 }
 
+struct FetchAuth {
+    /// Complete `Authorization` value sent to the registry origin only.
+    authorization: Option<Zeroizing<String>>,
+    stage: Stage,
+}
+
+struct CancelSignal {
+    aborted: AtomicBool,
+    wait_lock: Mutex<()>,
+    wake: Condvar,
+}
+
+impl CancelSignal {
+    fn new() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            wait_lock: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        let _guard = self
+            .wait_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.wake.notify_all();
+    }
+
+    /// Sleep up to `delay`, returning `true` immediately if aborted.
+    fn sleep_or_abort(&self, delay: Duration) -> bool {
+        if self.is_aborted() {
+            return true;
+        }
+        let guard = self
+            .wait_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self
+            .wake
+            .wait_timeout_while(guard, delay, |_| !self.is_aborted())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.is_aborted()
+    }
+}
+
 struct Fetch<'a> {
     client: Client,
     registry: Registry,
     path: String,
     policy: &'a ImagePolicy,
-    /// Complete `Authorization` value sent to the registry origin only.
-    authorization: Option<Zeroizing<String>>,
-    stage: Stage,
+    auth: Mutex<FetchAuth>,
+    auth_refresh: Mutex<()>,
     deadline: Instant,
     request_timeout: Duration,
-    next_idle_check: Instant,
+    next_idle_check: Mutex<Instant>,
 }
 
 impl<'a> Fetch<'a> {
@@ -903,20 +956,34 @@ impl<'a> Fetch<'a> {
             registry: registry.clone(),
             path: path.to_owned(),
             policy,
-            authorization: None,
-            stage: Stage::Anonymous,
+            auth: Mutex::new(FetchAuth {
+                authorization: None,
+                stage: Stage::Anonymous,
+            }),
+            auth_refresh: Mutex::new(()),
             deadline: Instant::now() + wait,
             request_timeout: REQUEST_TIMEOUT,
-            next_idle_check: Instant::now(),
+            next_idle_check: Mutex::new(Instant::now()),
         })
     }
 
-    fn check_retention_idle(&mut self) -> Result<(), CandidateError> {
-        if let Some(root) = &self.policy.retention_root
-            && Instant::now() >= self.next_idle_check
-        {
-            super::image_build::check_retention_idle(root)?;
-            self.next_idle_check = Instant::now() + Duration::from_millis(250);
+    fn check_retention_idle(&self) -> Result<(), CandidateError> {
+        if let Some(root) = &self.policy.retention_root {
+            let due = {
+                let next = self
+                    .next_idle_check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Instant::now() >= *next
+            };
+            if due {
+                super::image_build::check_retention_idle(root)?;
+                let mut next = self
+                    .next_idle_check
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *next = Instant::now() + Duration::from_millis(250);
+            }
         }
         Ok(())
     }
@@ -1040,16 +1107,14 @@ impl<'a> Fetch<'a> {
         mut url: Url,
         timeout: Duration,
         retry: bool,
+        authorization: Option<&str>,
     ) -> Result<Response, CandidateError> {
         for hop in 0..=4 {
             if !self.destination_allowed(&url) {
                 return Err(local_address_refused());
             }
             let mut request = self.client.get(url.clone()).header(ACCEPT, ACCEPT_MANIFEST);
-            if let Some(value) = self
-                .authorization
-                .as_ref()
-                .filter(|_| same_origin(&self.registry.origin, &url))
+            if let Some(value) = authorization.filter(|_| same_origin(&self.registry.origin, &url))
             {
                 let mut header = HeaderValue::from_str(value)
                     .map_err(|_| error("Invalid registry authorization."))?;
@@ -1088,12 +1153,7 @@ impl<'a> Fetch<'a> {
     /// anonymously first, then with the host user's Docker credentials. Only a challenge
     /// from the registry origin itself is answered; a redirected host that refuses access
     /// fails without any token or credential request.
-    fn get(
-        &mut self,
-        url: Url,
-        timeout: Duration,
-        retry: bool,
-    ) -> Result<Response, CandidateError> {
+    fn get(&self, url: Url, timeout: Duration, retry: bool) -> Result<Response, CandidateError> {
         let response = self.answered(url, timeout, retry)?;
         refusal(response)
     }
@@ -1101,14 +1161,26 @@ impl<'a> Fetch<'a> {
     /// The response for `url` after the authentication challenges [`Self::get`]
     /// answers, whatever its final status; [`refusal`] maps a non-success status.
     fn answered(
-        &mut self,
+        &self,
         url: Url,
         timeout: Duration,
         retry: bool,
     ) -> Result<Response, CandidateError> {
         self.check_retention_idle()?;
         loop {
-            let response = self.send(url.clone(), timeout, retry)?;
+            let (authorization, stage) = {
+                let auth = self
+                    .auth
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (auth.authorization.clone(), auth.stage)
+            };
+            let response = self.send(
+                url.clone(),
+                timeout,
+                retry,
+                authorization.as_deref().map(String::as_str),
+            )?;
             let status = response.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
                 && !same_origin(&self.registry.origin, response.url())
@@ -1118,7 +1190,7 @@ impl<'a> Fetch<'a> {
                     "A redirected registry storage host refused access; authentication is answered only for the registry origin.",
                 ));
             }
-            if status == StatusCode::UNAUTHORIZED && self.stage != Stage::Credentialed {
+            if status == StatusCode::UNAUTHORIZED && stage != Stage::Credentialed {
                 let challenge = response
                     .headers()
                     .get(WWW_AUTHENTICATE)
@@ -1128,7 +1200,7 @@ impl<'a> Fetch<'a> {
                             .with_cause_code("registry_http_401".into())
                     })
                     .and_then(parse_challenge)?;
-                self.authorize(&challenge)?;
+                self.authorize(&challenge, stage)?;
                 continue;
             }
             return Ok(response);
@@ -1138,65 +1210,102 @@ impl<'a> Fetch<'a> {
     /// Advance one authentication stage for `challenge`, which came from the registry
     /// origin. Credentials are looked up only after the realm that would receive them
     /// passes [`credential_realm_allowed`].
-    fn authorize(&mut self, challenge: &Challenge) -> Result<(), CandidateError> {
-        let credentialed = self.stage == Stage::AnonymousToken || !challenge.bearer;
-        let realm = if challenge.bearer {
-            let realm = challenge
-                .realm
-                .as_deref()
-                .and_then(|r| Url::parse(r).ok())
-                .filter(|r| realm_allowed(&self.registry, r))
-                .ok_or_else(|| error("The registry token endpoint is not supported."))?;
-            if credentialed && !credential_realm_allowed(&self.registry, &realm) {
-                self.stage = Stage::Credentialed;
-                return Err(CandidateError::new(
-                    "registry_realm_refused",
-                    "The registry token endpoint is not on the registry's own host or a parent domain, so Docker credentials are not sent to it.",
-                ));
+    fn authorize(
+        &self,
+        challenge: &Challenge,
+        observed_stage: Stage,
+    ) -> Result<(), CandidateError> {
+        let _refresh = self
+            .auth_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current_stage = {
+            let auth = self
+                .auth
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if auth.stage != observed_stage {
+                return Ok(());
             }
-            Some(realm)
-        } else {
-            None
+            auth.stage
         };
-        let credential = if credentialed {
-            self.stage = Stage::Credentialed;
-            Some(
-                registry_credentials::lookup(self.policy, &self.registry.domain)?.ok_or_else(
-                    || {
-                        // The registry answered 401 and there is nothing to answer it
-                        // with: the same cause as a refusal of configured credentials.
-                        error(
-                            "The registry requires credentials; none are configured for it in the Docker configuration.",
-                        )
-                        .with_cause_code("registry_http_401".into())
-                    },
-                )?,
-            )
-        } else {
-            self.stage = Stage::AnonymousToken;
-            None
-        };
-        if !challenge.bearer {
-            let basic = credential
-                .as_ref()
-                .and_then(Credential::basic_header)
-                .ok_or_else(|| {
-                    error("The registry requires username and password credentials.")
-                        .with_cause_code("registry_http_401".into())
-                })?;
-            self.authorization = Some(basic);
+        loop {
+            let credentialed = current_stage == Stage::AnonymousToken || !challenge.bearer;
+            let realm = if challenge.bearer {
+                let realm = challenge
+                    .realm
+                    .as_deref()
+                    .and_then(|r| Url::parse(r).ok())
+                    .filter(|r| realm_allowed(&self.registry, r))
+                    .ok_or_else(|| error("The registry token endpoint is not supported."))?;
+                if credentialed && !credential_realm_allowed(&self.registry, &realm) {
+                    return Err(CandidateError::new(
+                        "registry_realm_refused",
+                        "The registry token endpoint is not on the registry's own host or a parent domain, so Docker credentials are not sent to it.",
+                    ));
+                }
+                Some(realm)
+            } else {
+                None
+            };
+            let next_stage = if credentialed {
+                Stage::Credentialed
+            } else {
+                Stage::AnonymousToken
+            };
+            let credential = if credentialed {
+                Some(
+                    registry_credentials::lookup(self.policy, &self.registry.domain)?.ok_or_else(
+                        || {
+                            // The registry answered 401 and there is nothing to answer it
+                            // with: the same cause as a refusal of configured credentials.
+                            error(
+                                "The registry requires credentials; none are configured for it in the Docker configuration.",
+                            )
+                            .with_cause_code("registry_http_401".into())
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
+            if !challenge.bearer {
+                let basic = credential
+                    .as_ref()
+                    .and_then(Credential::basic_header)
+                    .ok_or_else(|| {
+                        error("The registry requires username and password credentials.")
+                            .with_cause_code("registry_http_401".into())
+                    })?;
+                let mut auth = self
+                    .auth
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                auth.stage = next_stage;
+                auth.authorization = Some(basic);
+                return Ok(());
+            }
+            let realm =
+                realm.ok_or_else(|| error("The registry token endpoint is not supported."))?;
+            let token = match self.token(&realm, challenge.service.as_deref(), credential.as_ref())
+            {
+                Err(failure)
+                    if credential.is_none() && failure.code == "registry_token_refused" =>
+                {
+                    // An endpoint that refuses anonymous tokens needs credentials.
+                    current_stage = Stage::AnonymousToken;
+                    continue;
+                }
+                other => other?,
+            };
+            let mut auth = self
+                .auth
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            auth.stage = next_stage;
+            auth.authorization = Some(Zeroizing::new(format!("Bearer {}", token.as_str())));
             return Ok(());
         }
-        let realm = realm.ok_or_else(|| error("The registry token endpoint is not supported."))?;
-        let token = match self.token(&realm, challenge.service.as_deref(), credential.as_ref()) {
-            Err(failure) if credential.is_none() && failure.code == "registry_token_refused" => {
-                // An endpoint that refuses anonymous tokens needs credentials.
-                return self.authorize(challenge);
-            }
-            other => other?,
-        };
-        self.authorization = Some(Zeroizing::new(format!("Bearer {}", token.as_str())));
-        Ok(())
     }
 
     fn token(
@@ -1298,7 +1407,7 @@ impl<'a> Fetch<'a> {
         Ok(token)
     }
 
-    fn manifest(&mut self, reference: &str) -> Result<Vec<u8>, CandidateError> {
+    fn manifest(&self, reference: &str) -> Result<Vec<u8>, CandidateError> {
         let url = self.url("manifests", reference)?;
         let response = self.get(url, REQUEST_TIMEOUT, true)?;
         if response
@@ -1320,7 +1429,7 @@ impl<'a> Fetch<'a> {
     }
 
     /// One small object (manifest or config) verified against its descriptor.
-    fn object(&mut self, kind: &str, d: &Descriptor) -> Result<Vec<u8>, CandidateError> {
+    fn object(&self, kind: &str, d: &Descriptor) -> Result<Vec<u8>, CandidateError> {
         Self::checked(d, MAX_METADATA as u64)?;
         let response = self.get(
             self.url(kind, &d.digest)?,
@@ -1346,43 +1455,76 @@ impl<'a> Fetch<'a> {
     /// served the body (after redirects), the attempts made and the last reason. Each
     /// attempt's temporary file is removed when the attempt fails; the returned file is
     /// removed when it is dropped.
-    fn layer(&mut self, d: &Descriptor, directory: &Path) -> Result<LayerFile, CandidateError> {
-        let url = self.url("blobs", &d.digest)?;
-        let timeout = self.policy.image_wait(
-            self.request_timeout + Duration::from_secs(d.size / MIN_BLOB_BYTES_PER_SECOND),
-        )?;
+    fn layer(&self, d: &Descriptor, directory: &Path) -> Result<LayerFile, CandidateError> {
+        match self.layer_with_cancel(d, directory, None) {
+            Ok(file) => Ok(file),
+            Err(LayerDownloadError::Failed(failure)) => Err(failure),
+            Err(LayerDownloadError::Aborted) => unreachable!("no cancel signal was provided"),
+        }
+    }
+
+    fn layer_with_cancel(
+        &self,
+        d: &Descriptor,
+        directory: &Path,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<LayerFile, LayerDownloadError> {
+        let url = self
+            .url("blobs", &d.digest)
+            .map_err(LayerDownloadError::Failed)?;
+        let timeout = self
+            .policy
+            .image_wait(
+                self.request_timeout + Duration::from_secs(d.size / MIN_BLOB_BYTES_PER_SECOND),
+            )
+            .map_err(LayerDownloadError::Failed)?;
         let mut host = url.host_str().unwrap_or("unknown").to_owned();
         for attempt in 1..=ATTEMPTS {
+            if cancel.is_some_and(CancelSignal::is_aborted) {
+                return Err(LayerDownloadError::Aborted);
+            }
             if self.remaining().is_err() {
-                return Err(layer_failure(
+                return Err(LayerDownloadError::Failed(layer_failure(
                     &host,
                     attempt - 1,
                     NetworkFailureReason::Deadline,
                     None,
-                ));
+                )));
             }
-            let failed = match self.layer_attempt(&url, d, timeout, (&mut host, attempt), directory)
-            {
-                Ok(file) => return Ok(file),
-                Err(LayerAttempt::Refused(failure)) => return Err(failure),
-                Err(LayerAttempt::Failed(reason, status)) => (reason, status),
-            };
+            let failed =
+                match self.layer_attempt(&url, d, timeout, (&mut host, attempt), directory, cancel)
+                {
+                    Ok(file) => return Ok(file),
+                    Err(LayerAttempt::Aborted) => return Err(LayerDownloadError::Aborted),
+                    Err(LayerAttempt::Refused(failure)) => {
+                        return Err(LayerDownloadError::Failed(failure));
+                    }
+                    Err(LayerAttempt::Failed(reason, status)) => (reason, status),
+                };
             let (reason, status) = failed;
             if attempt == ATTEMPTS {
-                return Err(layer_failure(&host, attempt, reason, status));
+                return Err(LayerDownloadError::Failed(layer_failure(
+                    &host, attempt, reason, status,
+                )));
             }
             let delay = backoff(attempt);
             if self.remaining().unwrap_or_default() <= delay {
                 // The deadline, not this attempt's failure, is what prevents another
                 // attempt: an attempt it cut short, or a backoff that would outlast it.
-                return Err(layer_failure(
+                return Err(LayerDownloadError::Failed(layer_failure(
                     &host,
                     attempt,
                     NetworkFailureReason::Deadline,
                     None,
-                ));
+                )));
             }
-            std::thread::sleep(delay);
+            if let Some(signal) = cancel {
+                if signal.sleep_or_abort(delay) {
+                    return Err(LayerDownloadError::Aborted);
+                }
+            } else {
+                std::thread::sleep(delay);
+            }
         }
         unreachable!("bounded attempts return")
     }
@@ -1390,12 +1532,13 @@ impl<'a> Fetch<'a> {
     /// One download attempt for [`Self::layer`]. Failures before response headers keep
     /// the bounded replay in [`Self::send_headers`] and end the layer, as before.
     fn layer_attempt(
-        &mut self,
+        &self,
         url: &Url,
         d: &Descriptor,
         timeout: Duration,
         (host, attempt): (&mut String, usize),
         directory: &Path,
+        cancel: Option<&CancelSignal>,
     ) -> Result<LayerFile, LayerAttempt> {
         let mut response = self
             .answered(url.clone(), timeout, false)
@@ -1443,6 +1586,9 @@ impl<'a> Fetch<'a> {
         let mut total = 0_u64;
         let mut buffer = vec![0_u8; 64 * 1024];
         loop {
+            if cancel.is_some_and(CancelSignal::is_aborted) {
+                return Err(LayerAttempt::Aborted);
+            }
             self.check_retention_idle().map_err(LayerAttempt::Refused)?;
             let n = match response.read(&mut buffer) {
                 Ok(0) => break,
@@ -1478,8 +1624,18 @@ impl<'a> Fetch<'a> {
     }
 }
 
+/// Result error for cancellable layer download + decode.
+enum LayerDownloadError {
+    /// Stopped early because another concurrent layer already failed.
+    Aborted,
+    /// Real download or validation error.
+    Failed(CandidateError),
+}
+
 /// How one layer download attempt ended without a verified file.
 enum LayerAttempt {
+    /// Stopped early because another concurrent layer already failed.
+    Aborted,
     /// A refusal that another attempt cannot change (access, a missing blob, a
     /// pre-header transport failure already replayed, or a local file error).
     Refused(CandidateError),
@@ -1638,6 +1794,7 @@ struct Verified<R> {
     total: u64,
     size: u64,
     expected: String,
+    verified: bool,
 }
 impl<R: Read> Read for Verified<R> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -1647,6 +1804,9 @@ impl<R: Read> Read for Verified<R> {
             return Err(std::io::Error::other("blob exceeds its descriptor size"));
         }
         if n == 0 {
+            if self.verified {
+                return Ok(0);
+            }
             let actual = format!(
                 "sha256:{:x}",
                 crate::Hex(std::mem::take(&mut self.digest).finalize())
@@ -1654,6 +1814,7 @@ impl<R: Read> Read for Verified<R> {
             if self.total != self.size || actual != self.expected {
                 return Err(std::io::Error::other("blob digest or size mismatch"));
             }
+            self.verified = true;
             return Ok(0);
         }
         self.digest.update(&buffer[..n]);
@@ -1661,21 +1822,17 @@ impl<R: Read> Read for Verified<R> {
     }
 }
 
-/// Hashes and counts the archive as it is written.
+/// Hashes, counts, and records per-block digests of the archive as it is written.
 struct HashingWriter<W> {
     inner: W,
-    digest: Sha256,
-    total: u64,
-    limit: u64,
+    hasher: image_load::BlockHasher,
 }
 impl<W: Write> Write for HashingWriter<W> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let n = self.inner.write(buffer)?;
-        self.total += n as u64;
-        if self.total > self.limit {
-            return Err(std::io::Error::other("archive exceeds its budget"));
-        }
-        self.digest.update(&buffer[..n]);
+        self.hasher
+            .update(&buffer[..n])
+            .map_err(|()| std::io::Error::other("archive exceeds its budget"))?;
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1700,6 +1857,8 @@ fn member_bytes(size: u64) -> u64 {
 pub struct AcquiredImage {
     #[serde(skip)]
     pub(super) proof: Option<ManifestProof>,
+    #[serde(skip)]
+    pub(super) validated: Option<image_load::Validated>,
     pub source_digest: String,
     pub manifest_digest: String,
     pub image_id: String,
@@ -1903,7 +2062,7 @@ type SelectedManifest = (Manifest, String, Option<ImagePlatform>, Option<Vec<u8>
 /// The selected single-image manifest, its digest and, for an index, the platform the
 /// index selection chose under `platform`.
 fn select(
-    fetch: &mut Fetch<'_>,
+    fetch: &Fetch<'_>,
     initial: &[u8],
     source_digest: &str,
     platform: PlatformPolicy,
@@ -1960,17 +2119,10 @@ pub fn resolve_with(
     platform: PlatformPolicy,
 ) -> Result<ResolvedImage, CandidateError> {
     let (registry, path, tag) = tagged(reference_text, policy)?;
-    let mut fetch = Fetch::new(&registry, &path, policy)?;
+    let fetch = Fetch::new(&registry, &path, policy)?;
     let initial = fetch.manifest(&tag)?;
     let source_digest = digest(&initial);
-    resolve_metadata(
-        &mut fetch,
-        &registry,
-        &path,
-        initial,
-        source_digest,
-        platform,
-    )
+    resolve_metadata(&fetch, &registry, &path, initial, source_digest, platform)
 }
 
 pub(super) fn resolve_pinned(
@@ -1979,10 +2131,10 @@ pub(super) fn resolve_pinned(
     platform: PlatformPolicy,
 ) -> Result<ResolvedImage, CandidateError> {
     let pin = pinned(reference_text, policy)?;
-    let mut fetch = Fetch::new(&pin.registry, &pin.path, policy)?;
+    let fetch = Fetch::new(&pin.registry, &pin.path, policy)?;
     let initial = fetch.manifest(&pin.digest)?;
     resolve_metadata(
-        &mut fetch,
+        &fetch,
         &pin.registry,
         &pin.path,
         initial,
@@ -1992,7 +2144,7 @@ pub(super) fn resolve_pinned(
 }
 
 fn resolve_metadata(
-    fetch: &mut Fetch<'_>,
+    fetch: &Fetch<'_>,
     registry: &Registry,
     path: &str,
     initial: Vec<u8>,
@@ -2051,7 +2203,7 @@ pub(super) fn pinned_platform(
     platform: PlatformPolicy,
 ) -> Result<ImagePlatform, CandidateError> {
     let pinned = pinned(reference_text, policy)?;
-    let mut fetch = Fetch::new(&pinned.registry, &pinned.path, policy)?;
+    let fetch = Fetch::new(&pinned.registry, &pinned.path, policy)?;
     let initial = fetch.manifest(&pinned.digest)?;
     let manifest = parse_manifest(&initial, &pinned.digest)?;
     if !manifest.manifests.is_empty() {
@@ -2237,6 +2389,336 @@ pub fn acquire_with(
     acquire_with_disk_admission(reference_text, output, policy, limit, platform, |_| Ok(()))
 }
 
+/// Decode one verified temporary layer file once, verifying its compressed bytes,
+/// decoded `diff_id`, and cumulative `expanded_limit`, then rewind it for tar assembly.
+fn verify_decoded_layer(
+    file: &mut LayerFile,
+    layer: &Descriptor,
+    expected_diff_id: &str,
+    expanded: &AtomicU64,
+    expanded_limit: u64,
+    cancel: Option<&CancelSignal>,
+) -> Result<(), LayerDownloadError> {
+    let mut reader = Verified {
+        inner: &mut file.file,
+        digest: Sha256::new(),
+        total: 0,
+        size: layer.size,
+        expected: layer.digest.clone(),
+        verified: false,
+    };
+    let mut decoded = Sha256::new();
+    let mut aborted = false;
+    image_load::decode_member(&mut reader, |bytes| {
+        if cancel.is_some_and(CancelSignal::is_aborted) {
+            aborted = true;
+            return Err(error("Registry layer decode aborted."));
+        }
+        let len = bytes.len() as u64;
+        let mut current = expanded.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current
+                .checked_add(len)
+                .filter(|&total| total <= expanded_limit)
+            else {
+                return Err(image_load::expanded_limit_error());
+            };
+            match expanded.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        decoded.update(bytes);
+        Ok(())
+    })
+    .map_err(|failure| {
+        if aborted {
+            LayerDownloadError::Aborted
+        } else {
+            LayerDownloadError::Failed(failure)
+        }
+    })?;
+    // Drain any unread trailing bytes so `Verified` always checks exact compressed
+    // size and digest at EOF.
+    std::io::copy(&mut reader, &mut std::io::sink()).map_err(|_| {
+        LayerDownloadError::Failed(error("Cannot verify a downloaded registry layer."))
+    })?;
+    if !reader.verified {
+        return Err(LayerDownloadError::Failed(error(
+            "Cannot verify a downloaded registry layer.",
+        )));
+    }
+    if format!("sha256:{:x}", crate::Hex(decoded.finalize())) != expected_diff_id {
+        return Err(LayerDownloadError::Failed(
+            image_load::diff_id_mismatch_error(),
+        ));
+    }
+    file.rewind().map_err(LayerDownloadError::Failed)?;
+    Ok(())
+}
+
+fn append_layer_to_tar(
+    builder: &mut tar::Builder<HashingWriter<&mut File>>,
+    layer: &Descriptor,
+    name: &str,
+    downloaded: &mut LayerFile,
+) -> Result<(), CandidateError> {
+    let mut verified = Verified {
+        inner: &mut downloaded.file,
+        digest: Sha256::new(),
+        total: 0,
+        size: layer.size,
+        expected: layer.digest.clone(),
+        verified: false,
+    };
+    builder
+        .append_data(&mut header(layer.size), name, &mut verified)
+        .map_err(|_| error("Cannot assemble the image archive within its budget."))
+}
+
+struct PipelineState {
+    next_claim: usize,
+    next_append: usize,
+    ready: Vec<Option<LayerFile>>,
+    first_error: Option<(usize, CandidateError)>,
+    active_workers: usize,
+}
+
+struct WorkerGuard<'a> {
+    pipeline: &'a Mutex<PipelineState>,
+    pipeline_cv: &'a Condvar,
+    cancel: &'a CancelSignal,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .pipeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active_workers = state.active_workers.saturating_sub(1);
+        if std::thread::panicking() {
+            if state.first_error.is_none() {
+                state.first_error = Some((
+                    usize::MAX,
+                    error("Registry layer worker aborted unexpectedly."),
+                ));
+            }
+            self.cancel.abort();
+        }
+        self.pipeline_cv.notify_all();
+    }
+}
+
+/// Download, verify, and decode layers — sequentially for a single layer, or with a
+/// bounded sliding window of up to [`MAX_LAYER_CONCURRENCY`] workers for multi-layer
+/// images — and append every layer to `builder` in exact deterministic manifest order.
+/// Each layer's temporary file is dropped before the window advances so peak disk usage
+/// stays within `planned + largest_layer`.
+fn download_and_append_layers(
+    fetch: &Fetch<'_>,
+    layers: &[Descriptor],
+    names: &[String],
+    diff_ids: &[String],
+    directory: &Path,
+    (expanded, expanded_limit): (&AtomicU64, u64),
+    builder: &mut tar::Builder<HashingWriter<&mut File>>,
+) -> Result<(), CandidateError> {
+    if layers.len() == 1 {
+        let mut downloaded = fetch.layer(&layers[0], directory)?;
+        match verify_decoded_layer(
+            &mut downloaded,
+            &layers[0],
+            &diff_ids[0],
+            expanded,
+            expanded_limit,
+            None,
+        ) {
+            Ok(()) => {}
+            Err(LayerDownloadError::Failed(failure)) => return Err(failure),
+            Err(LayerDownloadError::Aborted) => unreachable!("no cancel signal was provided"),
+        }
+        append_layer_to_tar(builder, &layers[0], &names[0], &mut downloaded)?;
+        drop(downloaded);
+        return Ok(());
+    }
+
+    let concurrency = layers.len().min(MAX_LAYER_CONCURRENCY);
+    let cancel = CancelSignal::new();
+    let pipeline = Mutex::new(PipelineState {
+        next_claim: 0,
+        next_append: 0,
+        ready: (0..layers.len()).map(|_| None).collect(),
+        first_error: None,
+        active_workers: concurrency,
+    });
+    let pipeline_cv = Condvar::new();
+    let worker_requests = AtomicU64::new(0);
+    #[cfg(test)]
+    let worker_decodes = AtomicU32::new(0);
+    #[cfg(test)]
+    let test_origins = TEST_PUBLIC_ORIGINS.with(|origins| origins.borrow().clone());
+    let mut append_error: Option<CandidateError> = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            #[cfg(test)]
+            let worker_origins = test_origins.clone();
+            scope.spawn(|| {
+                let _guard = WorkerGuard {
+                    pipeline: &pipeline,
+                    pipeline_cv: &pipeline_cv,
+                    cancel: &cancel,
+                };
+                #[cfg(test)]
+                TEST_PUBLIC_ORIGINS.with(|origins| *origins.borrow_mut() = worker_origins);
+                #[cfg(test)]
+                let _ = image_load::tests::take_layer_decodes();
+                let ((), requests) = count_requests(|| {
+                    loop {
+                        let idx = {
+                            let mut state = pipeline
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            while !cancel.is_aborted()
+                                && state.next_claim < layers.len()
+                                && state.next_claim >= state.next_append + concurrency
+                            {
+                                state = pipeline_cv
+                                    .wait(state)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                            if cancel.is_aborted() || state.next_claim >= layers.len() {
+                                break;
+                            }
+                            let claimed = state.next_claim;
+                            state.next_claim += 1;
+                            claimed
+                        };
+
+                        let outcome = fetch
+                            .layer_with_cancel(&layers[idx], directory, Some(&cancel))
+                            .and_then(|mut file| {
+                                verify_decoded_layer(
+                                    &mut file,
+                                    &layers[idx],
+                                    &diff_ids[idx],
+                                    expanded,
+                                    expanded_limit,
+                                    Some(&cancel),
+                                )
+                                .map(|()| file)
+                            });
+
+                        let mut state = pipeline
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match outcome {
+                            Ok(file) => {
+                                if !cancel.is_aborted() {
+                                    state.ready[idx] = Some(file);
+                                    pipeline_cv.notify_all();
+                                }
+                            }
+                            Err(LayerDownloadError::Aborted) => break,
+                            Err(LayerDownloadError::Failed(failure)) => {
+                                if state
+                                    .first_error
+                                    .as_ref()
+                                    .is_none_or(|(prev, _)| idx < *prev)
+                                {
+                                    state.first_error = Some((idx, failure));
+                                }
+                                cancel.abort();
+                                pipeline_cv.notify_all();
+                                break;
+                            }
+                        }
+                    }
+                });
+                worker_requests.fetch_add(requests, Ordering::Relaxed);
+                #[cfg(test)]
+                worker_decodes
+                    .fetch_add(image_load::tests::take_layer_decodes(), Ordering::Relaxed);
+            });
+        }
+
+        for (i, (layer, name)) in layers.iter().zip(names).enumerate() {
+            let mut downloaded = {
+                let mut state = pipeline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while state.ready[i].is_none()
+                    && state.first_error.is_none()
+                    && state.active_workers > 0
+                {
+                    state = pipeline_cv
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if state.first_error.is_some() {
+                    cancel.abort();
+                    state.ready.clear();
+                    pipeline_cv.notify_all();
+                    break;
+                }
+                let Some(file) = state.ready[i].take() else {
+                    cancel.abort();
+                    state.ready.clear();
+                    pipeline_cv.notify_all();
+                    append_error = Some(error("Registry layer worker ended unexpectedly."));
+                    break;
+                };
+                file
+            };
+
+            let appended = append_layer_to_tar(builder, layer, name, &mut downloaded);
+            // Drop and unlink this layer's temporary file BEFORE advancing `next_append`
+            // so the sliding window stays within `planned + largest_layer`.
+            drop(downloaded);
+            if let Err(failure) = appended {
+                append_error = Some(failure);
+                let mut state = pipeline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cancel.abort();
+                state.ready.clear();
+                pipeline_cv.notify_all();
+                break;
+            }
+            let mut state = pipeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.next_append = i + 1;
+            pipeline_cv.notify_all();
+        }
+    });
+
+    let extra_requests = worker_requests.load(Ordering::Relaxed);
+    if extra_requests > 0 {
+        REQUESTS.with(|count| {
+            if let Some(requests) = count.get() {
+                count.set(Some(requests.saturating_add(extra_requests)));
+            }
+        });
+    }
+    #[cfg(test)]
+    image_load::tests::add_layer_decodes(worker_decodes.load(Ordering::Relaxed));
+
+    if let Some(failure) = append_error {
+        return Err(failure);
+    }
+    if let Some((_, failure)) = pipeline
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .first_error
+    {
+        return Err(failure);
+    }
+    Ok(())
+}
+
 pub(super) fn acquire_with_disk_admission<T>(
     reference_text: &str,
     output: &Path,
@@ -2250,10 +2732,10 @@ pub(super) fn acquire_with_disk_admission<T>(
     if output.exists() {
         return Err(error("Image archive output already exists."));
     }
-    let mut fetch = Fetch::new(&pinned.registry, &pinned.path, policy)?;
+    let fetch = Fetch::new(&pinned.registry, &pinned.path, policy)?;
     let initial = fetch.manifest(&pinned.digest)?;
     let (manifest, manifest_digest, indexed, child) =
-        select(&mut fetch, &initial, &pinned.digest, platform)?;
+        select(&fetch, &initial, &pinned.digest, platform)?;
     let config = manifest
         .config
         .clone()
@@ -2274,7 +2756,28 @@ pub(super) fn acquire_with_disk_admission<T>(
             "The image exceeds the configured image budget or the remaining image cache budget.",
         ));
     }
-    // The current layer coexists with the growing archive until it is appended.
+    let config_name = format!("{}.json", config.digest.trim_start_matches("sha256:"));
+    let deadline = fetch.deadline;
+    let manifest_bytes = serde_json::to_vec(
+        &serde_json::json!([{"Config":config_name,"Layers":names,"RepoTags":[]}]),
+    )
+    .map_err(|_| error("Cannot encode image archive metadata."))?;
+    if manifest_bytes.len() > 64 * 1024 {
+        return Err(image_load::metadata_error());
+    }
+    let diff_ids = image_load::validate_config_and_diff_ids(
+        &config_bytes,
+        &config.digest,
+        selected,
+        manifest.layers.len(),
+    )?;
+    let initial_expanded = (config_bytes.len() as u64)
+        .checked_add(manifest_bytes.len() as u64)
+        .filter(|&total| total <= policy.expanded_limit)
+        .ok_or_else(image_load::expanded_limit_error)?;
+    let expanded = AtomicU64::new(initial_expanded);
+    // The current layer coexists with the growing archive until it is appended, and
+    // each in-flight future layer fits within its own reserved `member_bytes` in `planned`.
     let largest_layer = manifest
         .layers
         .iter()
@@ -2282,20 +2785,12 @@ pub(super) fn acquire_with_disk_admission<T>(
         .max()
         .unwrap_or(0);
     let _disk = reserve(planned.saturating_add(largest_layer))?;
-    let config_name = format!("{}.json", config.digest.trim_start_matches("sha256:"));
-    let deadline = fetch.deadline;
-    let manifest_bytes = serde_json::to_vec(
-        &serde_json::json!([{"Config":config_name,"Layers":names,"RepoTags":[]}]),
-    )
-    .map_err(|_| error("Cannot encode image archive metadata."))?;
     let written = publish(
         output,
         |file| {
             let mut builder = tar::Builder::new(HashingWriter {
                 inner: file,
-                digest: Sha256::new(),
-                total: 0,
-                limit,
+                hasher: image_load::BlockHasher::new(limit),
             });
             let assemble = || error("Cannot assemble the image archive within its budget.");
             builder
@@ -2305,21 +2800,15 @@ pub(super) fn acquire_with_disk_admission<T>(
                     config_bytes.as_slice(),
                 )
                 .map_err(|_| assemble())?;
-            for (layer, name) in manifest.layers.iter().zip(&names) {
-                // Each layer is downloaded and verified in full before it joins the
-                // archive; its temporary file is removed when `downloaded` drops.
-                let mut downloaded = fetch.layer(layer, output_directory(output))?;
-                let mut verified = Verified {
-                    inner: &mut downloaded.file,
-                    digest: Sha256::new(),
-                    total: 0,
-                    size: layer.size,
-                    expected: layer.digest.clone(),
-                };
-                builder
-                    .append_data(&mut header(layer.size), name, &mut verified)
-                    .map_err(|_| assemble())?;
-            }
+            download_and_append_layers(
+                &fetch,
+                &manifest.layers,
+                &names,
+                &diff_ids,
+                output_directory(output),
+                (&expanded, policy.expanded_limit),
+                &mut builder,
+            )?;
             builder
                 .append_data(
                     &mut header(manifest_bytes.len() as u64),
@@ -2328,27 +2817,28 @@ pub(super) fn acquire_with_disk_admission<T>(
                 )
                 .map_err(|_| assemble())?;
             let writer = builder.into_inner().map_err(|_| assemble())?;
-            Ok((
-                format!("{:x}", crate::Hex(writer.digest.finalize())),
-                writer.total,
-            ))
+            let (archive_sha256, total, blocks) = writer.hasher.finish();
+            let validated = image_load::Validated::from_streamed(
+                total,
+                archive_sha256.clone(),
+                config.digest.clone(),
+                selected,
+                limit,
+                policy.expanded_limit,
+                blocks,
+            )?;
+            Ok((archive_sha256, total, validated))
         },
-        |temporary, (sha, total)| {
+        |temporary, written_id, (sha, total, _validated)| {
             if Instant::now() >= deadline {
                 return Err(error("Registry acquisition deadline exceeded."));
             }
-            if image_load::validate_file_for(temporary, sha, &config.digest, policy, selected)?
-                != *total
-            {
-                return Err(error(
-                    "The assembled image archive changed before publication.",
-                ));
-            }
-            Ok(())
+            image_load::verify_owned_file_digest(temporary, sha, *total, Some(written_id), policy)
         },
     )?;
     Ok(AcquiredImage {
         proof: Some(ManifestProof::new(initial, child, config_bytes)?),
+        validated: Some(written.2),
         source_digest: pinned.digest,
         manifest_digest,
         image_id: config.digest,
@@ -2368,10 +2858,44 @@ fn output_directory(output: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+#[cfg(test)]
+type PathFault = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_ASSEMBLY_FAULT: std::cell::RefCell<Option<PathFault>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_after_assembly_fault<T>(
+    fault: impl FnMut(&Path) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<PathFault>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AFTER_ASSEMBLY_FAULT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = AFTER_ASSEMBLY_FAULT.with(|slot| slot.borrow_mut().replace(Box::new(fault)));
+    let _reset = Reset(previous);
+    run()
+}
+
+#[cfg(test)]
+fn run_after_assembly_fault(path: &Path) {
+    AFTER_ASSEMBLY_FAULT.with(|slot| {
+        if let Some(fault) = slot.borrow_mut().as_mut() {
+            fault(path);
+        }
+    });
+}
+
 fn publish<T>(
     output: &Path,
     write: impl FnOnce(&mut File) -> Result<T, CandidateError>,
-    verify: impl FnOnce(&Path, &T) -> Result<(), CandidateError>,
+    verify: impl FnOnce(&Path, (u64, u64), &T) -> Result<File, CandidateError>,
 ) -> Result<T, CandidateError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = output_directory(output);
@@ -2391,13 +2915,50 @@ fn publish<T>(
         let value = write(&mut file)?;
         file.sync_all()
             .map_err(|_| error("Image archive write failed before publication."))?;
-        verify(&temporary, &value)?;
+        let written_meta = file
+            .metadata()
+            .map_err(|_| error("Cannot inspect the assembled image archive."))?;
+        let written_id = (written_meta.dev(), written_meta.ino());
+        let written_len = written_meta.len();
+        drop(file);
+        #[cfg(test)]
+        run_after_assembly_fault(&temporary);
+        let verified_file = verify(&temporary, written_id, &value)?;
         fs::hard_link(&temporary, output).map_err(|_| {
             error("Cannot publish the image archive without replacing an existing output.")
         })?;
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        let published_meta = fs::symlink_metadata(output)
+            .map_err(|_| error("The assembled image archive changed during publication."))?;
+        if !published_meta.is_file()
+            || published_meta.nlink() != 2
+            || published_meta.uid() != euid
+            || published_meta.mode() & 0o077 != 0
+            || published_meta.len() != written_len
+            || (published_meta.dev(), published_meta.ino()) != written_id
+        {
+            return Err(error(
+                "The assembled image archive changed during publication.",
+            ));
+        }
         fs::remove_file(&temporary).map_err(|_| {
             error("Complete image archive published; temporary link cleanup failed.")
         })?;
+        let final_meta = verified_file
+            .metadata()
+            .map_err(|_| error("The assembled image archive changed during publication."))?;
+        if !final_meta.is_file()
+            || final_meta.nlink() != 1
+            || final_meta.uid() != euid
+            || final_meta.mode() & 0o077 != 0
+            || final_meta.len() != written_len
+            || (final_meta.dev(), final_meta.ino()) != written_id
+        {
+            return Err(error(
+                "The assembled image archive changed during publication.",
+            ));
+        }
         File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|_| error("Complete image archive published; directory sync failed."))?;

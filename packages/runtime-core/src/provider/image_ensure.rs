@@ -1202,6 +1202,27 @@ pub(super) fn retain_build_image(
     )
 }
 
+fn prevalidated_matches_cached_file(
+    path: &Path,
+    receipt: &CacheReceipt,
+    policy: &ImagePolicy,
+    prevalidated: Option<&image_load::Validated>,
+) -> bool {
+    prevalidated.is_some_and(|validated| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_file()
+                && validated.matches(
+                    &receipt.archive_sha256,
+                    &receipt.image_id,
+                    receipt.platform,
+                    policy.archive_limit,
+                    policy.expanded_limit,
+                    metadata.len(),
+                )
+        })
+    })
+}
+
 fn confirm_selection(
     candidate: &Candidate,
     reference: &str,
@@ -1263,6 +1284,7 @@ fn confirm_selection(
         _ => false,
     };
     let acquired_proof = std::cell::RefCell::new(None);
+    let acquired_validated = std::cell::RefCell::new(None);
     let ensured = if let Some((selected, config)) = selection.as_ref().filter(|_| guest_hit) {
         let receipt_path = candidate
             .state_root
@@ -1314,9 +1336,13 @@ fn confirm_selection(
                     |needed| cache.reserve_disk(needed, || disk_available(path.parent().unwrap())),
                 )?;
                 *acquired_proof.borrow_mut() = acquired.proof.take();
+                *acquired_validated.borrow_mut() = acquired.validated.take();
                 Ok(acquired)
             },
-            |candidate, path, receipt, _| {
+            |candidate, path, receipt, reused| {
+                let prevalidated = (!reused)
+                    .then(|| acquired_validated.borrow_mut().take())
+                    .flatten();
                 let config = || {
                     if let Some((selected, config)) = &selection {
                         check_registry_config(receipt, *selected, config)?;
@@ -1344,6 +1370,23 @@ fn confirm_selection(
                 };
                 let Some(observer) = observer else {
                     config()?;
+                    #[cfg(test)]
+                    run_before_cache_confirm_fault(path);
+                    if prevalidated_matches_cached_file(
+                        path,
+                        receipt,
+                        policy,
+                        prevalidated.as_ref(),
+                    ) {
+                        return image_load::verify_owned_file_digest(
+                            path,
+                            &receipt.archive_sha256,
+                            receipt.archive_bytes,
+                            None,
+                            policy,
+                        )
+                        .map(|_| ());
+                    }
                     return image_load::validate_file_for(
                         path,
                         &receipt.archive_sha256,
@@ -1362,6 +1405,7 @@ fn confirm_selection(
                     platform: receipt.platform,
                     recorded_config: selection.as_ref().map(|(_, config)| config.as_str()),
                     require_present: offline,
+                    prevalidated,
                 };
                 image_load::load_cached(
                     candidate,
@@ -1557,6 +1601,41 @@ fn ensure_pinned_coordinated(
 }
 
 #[cfg(test)]
+type PathFault = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_CACHE_CONFIRM_FAULT: std::cell::RefCell<Option<PathFault>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_before_cache_confirm_fault<T>(
+    fault: impl FnMut(&Path) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<PathFault>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_CACHE_CONFIRM_FAULT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous =
+        BEFORE_CACHE_CONFIRM_FAULT.with(|slot| slot.borrow_mut().replace(Box::new(fault)));
+    let _reset = Reset(previous);
+    run()
+}
+
+#[cfg(test)]
+fn run_before_cache_confirm_fault(path: &Path) {
+    BEFORE_CACHE_CONFIRM_FAULT.with(|slot| {
+        if let Some(fault) = slot.borrow_mut().as_mut() {
+            fault(path);
+        }
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -1596,6 +1675,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         Ok(registry_image::AcquiredImage {
             proof: None,
+            validated: None,
             source_digest: registry_image::pinned_syntax(reference)?.1,
             manifest_digest: format!("sha256:{}", "b".repeat(64)),
             image_id: format!("sha256:{}", "c".repeat(64)),
@@ -2567,6 +2647,95 @@ mod tests {
         fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink("/dev/zero", root.join("receipt.json")).unwrap();
         assert!(read_receipt(&root.join("receipt.json")).is_err());
+    }
+    #[test]
+    fn cold_acquire_threads_prevalidated_but_reused_cache_entry_always_revalidates() {
+        let f = Fixture::new();
+        let policy = ImagePolicy::default();
+        let (bytes, image_id) = image_load::tests::fixture("arm64", false, false);
+        let archive_sha = format!("{:x}", crate::Hex(Sha256::digest(&bytes)));
+
+        let acquired_validated = std::cell::RefCell::new(None);
+        let cache = ImageCache::default();
+        let run = |expect_reused: bool| {
+            let bytes = bytes.clone();
+            let image_id = image_id.clone();
+            let archive_sha = archive_sha.clone();
+            image_load::tests::archive_passes_and_decodes(|| {
+                ensure_pinned_coordinated(
+                    (&f.1, &cache),
+                    &pin(99),
+                    &policy,
+                    PlatformPolicy::Native,
+                    |_, _| panic!("no platform lookup"),
+                    |reference, path, platform, _limit| {
+                        fs::write(path, &bytes).unwrap();
+                        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                        let validated = image_load::validate_file_for(
+                            path,
+                            &archive_sha,
+                            &image_id,
+                            &policy,
+                            platform.candidates()[0],
+                        )?;
+                        let acquired = registry_image::AcquiredImage {
+                            proof: None,
+                            validated: Some(validated),
+                            source_digest: registry_image::pinned_syntax(reference)?.1,
+                            manifest_digest: format!("sha256:{}", "b".repeat(64)),
+                            image_id: image_id.clone(),
+                            archive_sha256: archive_sha.clone(),
+                            archive_bytes: bytes.len() as u64,
+                            platform: platform.candidates()[0],
+                        };
+                        *acquired_validated.borrow_mut() = acquired.validated.clone();
+                        Ok(acquired)
+                    },
+                    |_candidate, path, receipt, reused| {
+                        assert_eq!(reused, expect_reused);
+                        let prevalidated = (!reused)
+                            .then(|| acquired_validated.borrow_mut().take())
+                            .flatten();
+                        if prevalidated_matches_cached_file(
+                            path,
+                            receipt,
+                            &policy,
+                            prevalidated.as_ref(),
+                        ) {
+                            return image_load::verify_owned_file_digest(
+                                path,
+                                &receipt.archive_sha256,
+                                receipt.archive_bytes,
+                                None,
+                                &policy,
+                            )
+                            .map(|_| ());
+                        }
+                        image_load::validate_file_for(
+                            path,
+                            &receipt.archive_sha256,
+                            &receipt.image_id,
+                            &policy,
+                            receipt.platform,
+                        )
+                        .map(|_| ())
+                    },
+                )
+            })
+        };
+
+        // Cold miss: acquire validates once and the cache-only confirmation verifies the
+        // on-disk SHA-256 without repeating layer decompression.
+        let (cold, cold_passes, cold_decodes) = run(false);
+        assert!(!cold.unwrap().archive_reused);
+        assert_eq!(cold_passes, 2);
+
+        // Warm hit: acquire does not run, `reused == true`, and `load` revalidates the
+        // on-disk cached archive (1 full validation pass).
+        let (warm, warm_passes, warm_decodes) = run(true);
+        assert!(warm.unwrap().archive_reused);
+        assert_eq!(warm_passes, 1);
+        assert_eq!(cold_decodes, warm_decodes);
     }
     #[test]
     fn warm_service_pin_check_is_read_only() {

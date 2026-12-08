@@ -16,6 +16,13 @@ import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 const repoRoot = resolve(import.meta.dir, "..");
 const PLIST_BUDDY_PATH = "/usr/libexec/PlistBuddy";
 
+type HypervisorLeakTarget =
+  | "cli"
+  | "native"
+  | "config-compiler"
+  | "lifecycle-supervisor"
+  | "image-store";
+
 async function writeStub(
   dir: string,
   name: string,
@@ -28,9 +35,12 @@ async function writeStub(
 
 async function createSigningFixture(opts: {
   readonly layout: "stable" | "prerelease";
-  readonly withVmm: boolean;
-  readonly leakHypervisorOnNative?: boolean;
+  readonly withVmm?: boolean;
+  readonly withImageStore?: boolean;
+  readonly leakHypervisorOn?: HypervisorLeakTarget;
 }) {
+  const withVmm = opts.withVmm ?? true;
+  const withImageStore = opts.withImageStore ?? true;
   const root = await mkdtemp(join(tmpdir(), "hack-vmm-sign-test-"));
   const release = join(root, "release");
   const stubBin = join(root, "stub-bin");
@@ -51,15 +61,23 @@ async function createSigningFixture(opts: {
     join(release, "hack-lifecycle-supervisor"),
     "fake-supervisor-bytes\n"
   );
-  if (opts.withVmm) {
+  if (withVmm) {
     await writeFile(
       join(release, "assets/native/hack-vmm"),
       "fake-vmm-bytes\n"
     );
   }
+  if (withImageStore) {
+    await writeFile(
+      join(release, "assets/native/hack-image-store"),
+      "fake-image-store-bytes\n"
+    );
+  }
 
   const teamId = "TEAM123456";
   const certHash = "0123456789ABCDEF0123456789ABCDEF01234567";
+  const vmmEntitlements = join(repoRoot, "scripts/vmm.entitlements");
+  const cliEntitlements = join(repoRoot, "scripts/cli.entitlements");
 
   await writeStub(
     stubBin,
@@ -84,14 +102,33 @@ if [ "$1" = "--display" ]; then
   done
   case "$target" in
     */hack-vmm)
-      cat "${join(repoRoot, "scripts/vmm.entitlements")}"
+      cat "${vmmEntitlements}"
       ;;
     */hack|*/hack-cli)
-      cat "${join(repoRoot, "scripts/cli.entitlements")}"
+      if [ "${opts.leakHypervisorOn === "cli" ? "1" : "0"}" = "1" ]; then
+        cat "${vmmEntitlements}"
+      else
+        cat "${cliEntitlements}"
+      fi
       ;;
     */hack-native)
-      if [ "${opts.leakHypervisorOnNative ? "1" : "0"}" = "1" ]; then
-        cat "${join(repoRoot, "scripts/vmm.entitlements")}"
+      if [ "${opts.leakHypervisorOn === "native" ? "1" : "0"}" = "1" ]; then
+        cat "${vmmEntitlements}"
+      fi
+      ;;
+    */hack-config-compiler)
+      if [ "${opts.leakHypervisorOn === "config-compiler" ? "1" : "0"}" = "1" ]; then
+        cat "${vmmEntitlements}"
+      fi
+      ;;
+    */hack-lifecycle-supervisor)
+      if [ "${opts.leakHypervisorOn === "lifecycle-supervisor" ? "1" : "0"}" = "1" ]; then
+        cat "${vmmEntitlements}"
+      fi
+      ;;
+    */hack-image-store)
+      if [ "${opts.leakHypervisorOn === "image-store" ? "1" : "0"}" = "1" ]; then
+        cat "${vmmEntitlements}"
       fi
       ;;
   esac
@@ -217,46 +254,52 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     expect(buildSyntax.exitCode).toBe(0);
   });
 
-  test("prerelease.yml keeps exact-payload packaging clean in Stage 1 without half-wired VMM signing", async () => {
-    const workflowText = await Bun.file(
-      join(repoRoot, ".github/workflows/prerelease.yml")
-    ).text();
-    expect(workflowText).not.toContain("scripts/sign-stable-native.sh");
-    expect(workflowText).not.toContain("hack-vmm");
-  });
-
-  test("build-native-candidate.sh keeps hack-vmm opt-in in a separate sibling bundle and refuses mixing with --version", async () => {
+  test("build-native-candidate.sh stages hack-vmm, hack-image-store, and hack-vm-agent by default with compatible opt-out", async () => {
     const script = await Bun.file(
       join(repoRoot, "scripts/build-native-candidate.sh")
     ).text();
-    expect(script).toContain("with_vmm=false");
+    expect(script).toContain("with_vmm=true");
     expect(script).toContain("--with-vmm");
-    expect(script).toContain("HACK_CANDIDATE_WITH_VMM");
+    expect(script).toContain("--without-vmm");
+    expect(script).toContain(
+      'if [ "${HACK_CANDIDATE_WITH_VMM:-1}" = 0 ]; then'
+    );
     expect(script).toContain('vmm_root="${out}.vmm"');
     expect(script).toContain('vmm_stage="$vmm_root/assets/native"');
     expect(script).toContain("packages/hack-vmm/Cargo.toml");
+    expect(script).toContain("packages/hack-image-store/Cargo.toml");
     expect(script).toContain("packages/hack-vm-agent/Cargo.toml");
-    expect(script).toContain("scripts/vmm.entitlements");
     expect(script).toContain(
-      "Stage 1 --with-vmm artifacts are staged separately from versioned prerelease bundles"
+      '/usr/bin/codesign --force --sign - --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"'
     );
+    expect(script).toContain(
+      '/usr/bin/codesign --force --sign - "$vmm_stage/hack-image-store"'
+    );
+    expect(script).toContain(
+      "shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent > SHA256SUMS"
+    );
+    expect(script).not.toContain("Stage 1 --with-vmm artifacts");
+  });
+
+  test("prerelease.yml stages, signs, notarizes, and retains hack-vmm, hack-image-store, and hack-vm-agent", async () => {
+    const workflowText = await Bun.file(
+      join(repoRoot, ".github/workflows/prerelease.yml")
+    ).text();
+    expect(workflowText).toContain("bash scripts/sign-stable-native.sh");
+    expect(workflowText).toContain("assets/native/hack-vmm");
+    expect(workflowText).toContain("assets/native/hack-image-store");
+    expect(workflowText).toContain("assets/native/hack-vm-agent");
+    expect(workflowText).toContain("v5-prerelease-vmm-");
   });
 
   for (const scenario of [
     {
-      name: "stable layout with optional hack-vmm staged",
+      name: "stable layout with required hack-vmm and hack-image-store",
       layout: "stable" as const,
-      withVmm: true,
     },
     {
-      name: "stable layout without hack-vmm staged",
-      layout: "stable" as const,
-      withVmm: false,
-    },
-    {
-      name: "prerelease layout with optional hack-vmm staged",
+      name: "prerelease layout with required hack-vmm and hack-image-store",
       layout: "prerelease" as const,
-      withVmm: true,
     },
   ]) {
     test(`sign-stable-native.sh signs and notarizes ${scenario.name}`, async () => {
@@ -279,15 +322,26 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
         expect(codesignLog).toContain(
           `--entitlements ${join(repoRoot, "scripts/cli.entitlements")}`
         );
-        if (scenario.withVmm) {
-          expect(codesignLog).toContain(
-            `--entitlements ${join(repoRoot, "scripts/vmm.entitlements")} ${join(fixture.release, "assets/native/hack-vmm")}`
+        expect(codesignLog).toContain(
+          `--entitlements ${join(repoRoot, "scripts/vmm.entitlements")} ${join(fixture.release, "assets/native/hack-vmm")}`
+        );
+        // hack-image-store receives Hardened Runtime signing WITHOUT vmm.entitlements.
+        const imageStorePath = join(
+          fixture.release,
+          "assets/native/hack-image-store"
+        );
+        const imageStoreSignLines = codesignLog
+          .split("\n")
+          .filter(
+            (line) =>
+              line.includes("--options runtime") &&
+              line.includes(imageStorePath)
           );
-          expect(shaFile).toContain("  assets/native/hack-vmm\n");
-        } else {
-          expect(codesignLog).not.toContain("vmm.entitlements");
-          expect(shaFile).not.toContain("hack-vmm");
-        }
+        expect(imageStoreSignLines.length).toBe(1);
+        expect(imageStoreSignLines[0]).not.toContain("--entitlements");
+
+        expect(shaFile).toContain("  assets/native/hack-vmm\n");
+        expect(shaFile).toContain("  assets/native/hack-image-store\n");
 
         const verifySha = spawnSyncBounded(
           ["shasum", "-a", "256", "--check", "notarized-binaries.sha256"],
@@ -300,28 +354,70 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     }, 15_000);
   }
 
-  test("sign-stable-native.sh refuses if hack-native ever carries the hypervisor entitlement", async () => {
-    if (!existsSync(PLIST_BUDDY_PATH)) {
-      return;
-    }
-
-    const leaked = await createSigningFixture({
-      layout: "stable",
+  for (const missingCase of [
+    {
+      label: "missing assets/native/hack-vmm",
+      withVmm: false,
+      withImageStore: true,
+      expectedError: "Missing regular file hack-vmm binary",
+    },
+    {
+      label: "missing assets/native/hack-image-store",
       withVmm: true,
-      leakHypervisorOnNative: true,
-    });
-    try {
-      const result = runSignScript(leaked);
-      expect(result.exitCode).not.toBe(0);
-      expect(result.stderr.toString()).toContain(
-        "Unexpected hypervisor entitlement"
-      );
-    } finally {
-      await rm(leaked.root, { recursive: true, force: true });
-    }
-  }, 15_000);
+      withImageStore: false,
+      expectedError: "Missing regular file hack-image-store binary",
+    },
+  ]) {
+    test(`sign-stable-native.sh refuses before codesign when ${missingCase.label}`, async () => {
+      if (!existsSync(PLIST_BUDDY_PATH)) {
+        return;
+      }
 
-  test("sign-stable-native.sh refuses symlinked ancestor, dangling VMM symlink, symlinked helper, hardlinked input, and symlinked receipt before signing any binary", async () => {
+      const fixture = await createSigningFixture({
+        layout: "stable",
+        withVmm: missingCase.withVmm,
+        withImageStore: missingCase.withImageStore,
+      });
+      try {
+        const result = runSignScript(fixture);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stderr.toString()).toContain(missingCase.expectedError);
+        expect(existsSync(fixture.logFile)).toBe(false);
+      } finally {
+        await rm(fixture.root, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
+
+  for (const target of [
+    "cli",
+    "native",
+    "config-compiler",
+    "lifecycle-supervisor",
+    "image-store",
+  ] as const) {
+    test(`sign-stable-native.sh refuses if ${target} ever carries the hypervisor entitlement`, async () => {
+      if (!existsSync(PLIST_BUDDY_PATH)) {
+        return;
+      }
+
+      const leaked = await createSigningFixture({
+        layout: "stable",
+        leakHypervisorOn: target,
+      });
+      try {
+        const result = runSignScript(leaked);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stderr.toString()).toContain(
+          "Unexpected hypervisor entitlement"
+        );
+      } finally {
+        await rm(leaked.root, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
+
+  test("sign-stable-native.sh refuses symlinked ancestor, dangling VMM/image-store symlinks, symlinked helper, hardlinked input, and symlinked receipt before signing any binary", async () => {
     if (!existsSync(PLIST_BUDDY_PATH)) {
       return;
     }
@@ -371,6 +467,19 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
         },
       },
       {
+        label: "dangling hack-image-store symlink",
+        expectedError: "Refusing symlinked hack-image-store binary",
+        mutate: async ({ release }) => {
+          await rm(join(release, "assets/native/hack-image-store"), {
+            force: true,
+          });
+          await symlink(
+            "/nonexistent/hack-image-store",
+            join(release, "assets/native/hack-image-store")
+          );
+        },
+      },
+      {
         label: "symlinked helper binary",
         expectedError: "Refusing symlinked helper binary hack-config-compiler",
         mutate: async ({ root, release }) => {
@@ -414,7 +523,6 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     for (const tc of cases) {
       const fixture = await createSigningFixture({
         layout: "stable",
-        withVmm: true,
       });
       try {
         await tc.mutate(fixture);

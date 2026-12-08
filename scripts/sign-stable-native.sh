@@ -93,13 +93,10 @@ for helper in hack-config-compiler hack-lifecycle-supervisor; do
   require_regular_single_link_file "$release/$helper" "helper binary $helper"
 done
 
-has_vmm=false
-if [ -e "$release/assets/native/hack-vmm" ] || [ -L "$release/assets/native/hack-vmm" ]; then
-  require_dir_not_symlink "$release/assets" "assets directory"
-  require_dir_not_symlink "$release/assets/native" "assets/native directory"
-  require_regular_single_link_file "$release/assets/native/hack-vmm" "hack-vmm binary"
-  has_vmm=true
-fi
+require_dir_not_symlink "$release/assets" "assets directory"
+require_dir_not_symlink "$release/assets/native" "assets/native directory"
+require_regular_single_link_file "$release/assets/native/hack-vmm" "hack-vmm binary"
+require_regular_single_link_file "$release/assets/native/hack-image-store" "hack-image-store binary"
 
 require_absent_output "$release/notarization.json" "notarization receipt"
 require_absent_output "$release/notarized-binaries.sha256" "notarized binary checksums"
@@ -142,16 +139,16 @@ for name in "$native_bin" hack-config-compiler hack-lifecycle-supervisor; do
   codesign "${sign[@]}" --preserve-metadata=entitlements "$release/$name"
 done
 
-notarized_bins=("$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
-if [ "$has_vmm" = true ]; then
-  codesign "${sign[@]}" --entitlements "$scripts/vmm.entitlements" "$release/assets/native/hack-vmm"
-  codesign --display --entitlements - --xml "$release/assets/native/hack-vmm" > "$work/vmm-entitlements.plist"
-  test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' "$work/vmm-entitlements.plist")" = true
-  notarized_bins+=(assets/native/hack-vmm)
-fi
+codesign "${sign[@]}" "$release/assets/native/hack-image-store"
+codesign "${sign[@]}" --entitlements "$scripts/vmm.entitlements" "$release/assets/native/hack-vmm"
+codesign --display --entitlements - --xml "$release/assets/native/hack-vmm" > "$work/vmm-entitlements.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' "$work/vmm-entitlements.plist")" = true
+test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.cs.disable-library-validation' "$work/vmm-entitlements.plist")" = true
 
-# Keep hack and hack-native free of the hypervisor entitlement.
-for name in "$cli_bin" "$native_bin"; do
+notarized_bins=("$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor assets/native/hack-vmm assets/native/hack-image-store)
+
+# Keep hack, hack-native, helpers, and hack-image-store free of the hypervisor entitlement.
+for name in "$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor assets/native/hack-image-store; do
   entitlements_file="$work/entitlements-$(basename "$name").plist"
   codesign --display --entitlements - --xml "$release/$name" > "$entitlements_file"
   if [ -s "$entitlements_file" ] &&

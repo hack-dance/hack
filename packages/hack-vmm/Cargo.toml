@@ -1,0 +1,24 @@
+[package]
+name = "hack-vmm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+description = "Hack-owned libkrun VMM loader, elastic memory controller, and power state machine"
+
+[lib]
+name = "hack_vmm"
+
+[[bin]]
+name = "hack-vmm"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+hack-vm-protocol = { path = "../hack-vm-protocol" }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+hack-vm-agent = { path = "../hack-vm-agent" }

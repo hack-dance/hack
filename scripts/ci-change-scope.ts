@@ -62,6 +62,7 @@ const DOCS_FILES = new Set([
  */
 const RUNTIME_CORE_PATHS = [
   /^packages\/hack-vm-(?:agent|protocol)\//,
+  /^packages\/hack-vmm\//,
   /^tests\/models\/tla\/guest-execution\//,
   /^packages\/runtime-core\//,
   /^packages\/relay-guest\//,

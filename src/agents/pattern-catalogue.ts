@@ -156,7 +156,7 @@ export const PATTERN_CATALOGUE: readonly PatternCard[] = [
       "A token on the host does not prove the container receives it, and a headless runner cannot depend on interactive browser sign-in.",
     domainOwner: "WU27",
     missingContract:
-      "Hack has no credential availability, expiry or scope check and no machine-identity path for headless runners; the WU27 env contract owns both.",
+      "Hack has no credential availability, expiry or scope check and no machine-identity path for headless runners.",
     provenance: { consumers: 3, source: "HACK-P03 research register" },
     example: null,
     e2eScenario: null,
@@ -181,7 +181,7 @@ export const PATTERN_CATALOGUE: readonly PatternCard[] = [
       "Port-only reuse can attach to a foreign service. Process liveness or a placeholder process is not readiness, and no foreign process may be killed to free a port.",
     domainOwner: "WU29",
     missingContract:
-      "Today's adoption is port-only. Health- and upstream-checked adoption with a recorded adopted-versus-owned state is the WU29 lifecycle ownership contract.",
+      "Today's adoption is port-only. Health- and upstream-checked adoption with a recorded adopted-versus-owned state is not yet implemented.",
     provenance: { consumers: 1, source: "HACK-P04 research register" },
     example: null,
     e2eScenario: null,
@@ -259,7 +259,7 @@ export const PATTERN_CATALOGUE: readonly PatternCard[] = [
       "Do not change locality flags just to bypass a readiness check. Host env is not evidence of container delivery.",
     domainOwner: "WU27/WU30",
     missingContract:
-      "Hack has env overlays and value-free inspection but no laptop/headless capability contract or headless machine identity; WU27 and WU30 own them.",
+      "Hack has env overlays and value-free inspection but no enforced laptop/headless capability contract or headless machine identity.",
     provenance: { consumers: 1, source: "HACK-P07 research register" },
     example: "examples/patterns/p07-capability-overlays",
     e2eScenario: "pattern-p07-capability-overlays",
@@ -423,14 +423,14 @@ export function renderPatternCatalogue(): string {
     "",
     "Reusable patterns observed across Hack projects, with what Hack supports today.",
     "Use a card's commands only within its disposition. A partial, retained, deferred",
-    "or rejected card names the missing contract and its owner; do not improvise the",
+    "or rejected card names the missing contract; do not improvise the",
     "missing part with ad hoc scripts.",
     "",
-    "| Id | Pattern | Disposition | Owner |",
-    "| --- | --- | --- | --- |",
+    "| Id | Pattern | Disposition |",
+    "| --- | --- | --- |",
     ...PATTERN_CATALOGUE.map(
       (card) =>
-        `| ${card.id} | ${card.title} | ${DISPOSITION_LABELS[card.disposition]} | ${card.domainOwner} |`
+        `| ${card.id} | ${card.title} | ${DISPOSITION_LABELS[card.disposition]} |`
     ),
     "",
     ...PATTERN_CATALOGUE.flatMap((card) => renderCard(card)),
@@ -456,7 +456,6 @@ function renderCard(card: PatternCard): string[] {
     "",
     `- Use when: ${card.useWhen}`,
     `- Disposition: ${disposition}`,
-    `- Owner: ${card.domainOwner}; tracked in ${card.linearId}.`,
     `- Commands: ${commands}`,
     `- Prerequisites: ${card.prerequisites}`,
     `- Env ownership: ${card.envOwnership}`,

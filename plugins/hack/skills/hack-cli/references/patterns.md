@@ -2,29 +2,28 @@
 
 Reusable patterns observed across Hack projects, with what Hack supports today.
 Use a card's commands only within its disposition. A partial, retained, deferred
-or rejected card names the missing contract and its owner; do not improvise the
+or rejected card names the missing contract; do not improvise the
 missing part with ad hoc scripts.
 
-| Id | Pattern | Disposition | Owner |
-| --- | --- | --- | --- |
-| HACK-P01 | One-shot dependency and generated-artifact bootstrap | Partial | WU07/WU11 |
-| HACK-P02 | Portable toolchain without an always-on application | Partial | WU11 |
-| HACK-P03 | Cloud prerequisite preflight | Partial | WU27 |
-| HACK-P04 | Shared host service with identity-aware adoption | Retained as example | WU29 |
-| HACK-P05 | Branch-owned external routing claim | Deferred | WU29 |
-| HACK-P06 | Opt-in public tunnel with end-to-end readiness | Deferred | WU29 |
-| HACK-P07 | Laptop and headless-runner capability overlays | Partial | WU27/WU30 |
-| HACK-P08 | Tracked defaults plus idempotent machine-local hydration | Partial | WU27/WU14 |
-| HACK-P09 | Disposable run workspaces with reference-aware retention | Partial | WU12/WU30 |
-| HACK-P10 | Pinned tool image plus independent dependency caches | Partial | WU30 |
-| HACK-P11 | Stable agent guidance and typed operation results | Partial | WU19/WU21 |
-| HACK-P12 | Multi-lane admission and durable run provenance | Deferred | WU13/WU04 |
+| Id | Pattern | Disposition |
+| --- | --- | --- |
+| HACK-P01 | One-shot dependency and generated-artifact bootstrap | Partial |
+| HACK-P02 | Portable toolchain without an always-on application | Partial |
+| HACK-P03 | Cloud prerequisite preflight | Partial |
+| HACK-P04 | Shared host service with identity-aware adoption | Retained as example |
+| HACK-P05 | Branch-owned external routing claim | Deferred |
+| HACK-P06 | Opt-in public tunnel with end-to-end readiness | Deferred |
+| HACK-P07 | Laptop and headless-runner capability overlays | Partial |
+| HACK-P08 | Tracked defaults plus idempotent machine-local hydration | Partial |
+| HACK-P09 | Disposable run workspaces with reference-aware retention | Partial |
+| HACK-P10 | Pinned tool image plus independent dependency caches | Partial |
+| HACK-P11 | Stable agent guidance and typed operation results | Partial |
+| HACK-P12 | Multi-lane admission and durable run provenance | Deferred |
 
 ## HACK-P01: One-shot dependency and generated-artifact bootstrap
 
 - Use when: Services need installed dependencies or generated artifacts before the application starts.
 - Disposition: Partial. Missing: locked-v1 covers one immutable payload per volume. Atomic publication of worktree-specific generated artifacts across concurrent writers, env-dependent installers, and automatic reclamation of failed generations remain open.
-- Owner: WU07/WU11; tracked in HACK-1145.
 - Commands: `hack up --json`, `hack ps --json`, `hack logs --no-follow --tail 100`
 - Prerequisites: A Compose initializer service that consumers require through `service_completed_successfully`; for the opt-in `hack.dependencies.cache-protocol: locked-v1` label, a pinned installer image and an immutable dependency payload.
 - Env ownership: locked-v1 runs the initializer and verifier with a clean environment and refuses explicit `environment`/`env_file`; credential- or env-dependent installers keep their existing setup.
@@ -40,7 +39,6 @@ missing part with ad hoc scripts.
 
 - Use when: Checks, builds or tests need pinned tools in a container, but the project has no long-running app to start.
 - Disposition: Partial. Missing: Cross-worktree cache reuse with bounded eviction, a source receipt for linked worktrees, and owned cache accounting remain open.
-- Owner: WU11; tracked in HACK-1146.
 - Commands: `hack run --profile <profile> <service> -- <cmd...>`
 - Prerequisites: A one-shot Compose service behind an opt-in profile with pinned tool versions, explicit resource bounds and separate named volumes for reusable build caches.
 - Env ownership: Mount no Docker socket, user home, SSH agent or credential directory; keep project secrets out of the image build context.
@@ -55,8 +53,7 @@ missing part with ad hoc scripts.
 ## HACK-P03: Cloud prerequisite preflight
 
 - Use when: Startup depends on cloud credentials or tokens that may be missing, expired or scoped wrongly.
-- Disposition: Partial. Missing: Hack has no credential availability, expiry or scope check and no machine-identity path for headless runners; the WU27 env contract owns both.
-- Owner: WU27; tracked in HACK-1147.
+- Disposition: Partial. Missing: Hack has no credential availability, expiry or scope check and no machine-identity path for headless runners.
 - Commands: `hack doctor --json`, `hack env explain <key> --json`, `hack env explain <key> --target compose --json`
 - Prerequisites: Required key names declared in Hack env; the credential tool and its native sign-in owned by the user.
 - Env ownership: Report key names, winning source and repair direction, never values. Check the container view separately from the host view.
@@ -71,8 +68,7 @@ missing part with ad hoc scripts.
 ## HACK-P04: Shared host service with identity-aware adoption
 
 - Use when: Several projects or branches share a host helper such as a session issuer or local proxy.
-- Disposition: Retained as example. Missing: Today's adoption is port-only. Health- and upstream-checked adoption with a recorded adopted-versus-owned state is the WU29 lifecycle ownership contract.
-- Owner: WU29; tracked in HACK-1148.
+- Disposition: Retained as example. Missing: Today's adoption is port-only. Health- and upstream-checked adoption with a recorded adopted-versus-owned state is not yet implemented.
 - Commands: `hack up --json`, `hack logs --no-follow --tail 100`
 - Prerequisites: A lifecycle process with `singleton` ports. Hack adopts an existing helper only when every configured port is occupied and the config opts into `onConflict: "adopt"`.
 - Env ownership: The helper's credentials stay with its owner; adoption must not forward broad host env.
@@ -88,7 +84,6 @@ missing part with ad hoc scripts.
 
 - Use when: A branch needs an external route or callback claim tied to its own instance.
 - Disposition: Deferred. Missing: Hack has no branch-scoped external claim/release contract with bounded retry, stop-during-retry and PID-reuse safety.
-- Owner: WU29; tracked in HACK-1149.
 - Commands: none yet; do not substitute a hand-written recipe.
 - Prerequisites: Explicit project and branch identity for the claim; no recipe is published until the contract exists.
 - Env ownership: Claim credentials stay host-scoped and are not written into tracked files.
@@ -104,7 +99,6 @@ missing part with ad hoc scripts.
 
 - Use when: A developer occasionally needs the local application reachable from the public internet.
 - Disposition: Deferred. Missing: Hack has no opt-in tunnel lifecycle with external-route readiness and owned-child shutdown.
-- Owner: WU29; tracked in HACK-1150.
 - Commands: none yet; do not substitute a hand-written recipe.
 - Prerequisites: Default off; host-scoped tunnel credentials, the tunnel tool and the intended CA.
 - Env ownership: Pass only the tunnel's own credential; never forward broad host env.
@@ -119,8 +113,7 @@ missing part with ad hoc scripts.
 ## HACK-P07: Laptop and headless-runner capability overlays
 
 - Use when: The same application topology runs on a laptop and on a headless runner with different auth, network or helpers.
-- Disposition: Partial. Missing: Hack has env overlays and value-free inspection but no laptop/headless capability contract or headless machine identity; WU27 and WU30 own them.
-- Owner: WU27/WU30; tracked in HACK-1151.
+- Disposition: Partial. Missing: Hack has env overlays and value-free inspection but no enforced laptop/headless capability contract or headless machine identity.
 - Commands: `hack env explain <key> --env <overlay> --json`, `hack env explain <key> --env <overlay> --target compose --json`, `hack up --env <overlay> --json`
 - Prerequisites: One shared Compose topology; env overlays that express only the auth, network and helper differences.
 - Env ownership: Overlays own the differences; inspect the effective value source per target instead of reading host env.
@@ -136,7 +129,6 @@ missing part with ad hoc scripts.
 
 - Use when: A repository tracks env defaults and each machine adds local values on top.
 - Disposition: Partial. Missing: Hydration replaces an imported key's local entry; it cannot tell an operator's deliberate local override of that key from a stale hydrated value. `hack env set --local` does not take the hydration lock, so only a recheck just before the rename guards against it.
-- Owner: WU27/WU14; tracked in HACK-1152.
 - Commands: `hack env hydrate --file <path> --secret`, `hack env set <key> --local --value-stdin --secret`, `hack env explain <key> --json`
 - Prerequisites: Tracked defaults, a machine-local layer and preserved operator overrides.
 - Env ownership: Defaults are tracked; `hack env hydrate --secret` reads `KEY=value` entries from piped stdin or `--file` and writes only the gitignored machine-local layer, so values stay out of argv and out of tracked files. Local entries outside the input are kept.
@@ -152,7 +144,6 @@ missing part with ad hoc scripts.
 
 - Use when: Runs or branches create workspaces and caches that should be reclaimed once nothing uses them.
 - Disposition: Partial. Missing: Generation/run ownership, active references, holds and interrupted-reclamation recovery are not implemented for run workspaces.
-- Owner: WU12/WU30; tracked in HACK-1153.
 - Commands: `hack down --prune-caches`, `hack branch remove <name>`, `hack projects prune --dry-run`
 - Prerequisites: Explicitly disposable cache volumes (`hack.cache.disposable: "true"` or Next.js build output) and a reviewed dry run before pruning.
 - Env ownership: Reclamation reads no env values.
@@ -168,7 +159,6 @@ missing part with ad hoc scripts.
 
 - Use when: A runner or toolchain image must stay pinned while application dependencies and credentials vary.
 - Disposition: Partial. Missing: Hack does not yet distinguish L1, L2 and cold misses, detect a tampered cache, or emit stage timing and provenance receipts.
-- Owner: WU30; tracked in HACK-1154.
 - Commands: `hack run --profile <profile> <service> -- <cmd...>`, `hack up --json`
 - Prerequisites: Tool manifests pinned in the image; application dependencies in separate cache volumes; credentials outside both.
 - Env ownership: Credentials are injected at run time and never baked into the tool image or caches.
@@ -184,7 +174,6 @@ missing part with ad hoc scripts.
 
 - Use when: Agents run project workflows and need versioned guidance plus machine-readable results.
 - Disposition: Partial. Missing: A freeze that refuses explicit guidance updates while an agent runs, and a typed terminal result for resumed background operations, remain open.
-- Owner: WU19/WU21; tracked in HACK-1155.
 - Commands: `hack up --json`, `hack down --json`, `hack restart --json`, `hack doctor --json`, `hack run <service> -- <cmd...>`
 - Prerequisites: Generated guidance from Hack's canonical source with a content revision; `--json` on lifecycle and diagnostic commands.
 - Env ownership: Results report names and states, not values.
@@ -200,7 +189,6 @@ missing part with ad hoc scripts.
 
 - Use when: Several heavy runs compete for scarce resources and need queued admission with durable ownership.
 - Disposition: Deferred. Missing: Hack has no multi-lane admission, lease or durable run-provenance contract.
-- Owner: WU13/WU04; tracked in HACK-1156.
 - Commands: none yet; do not substitute a hand-written recipe.
 - Prerequisites: Separate job admission, scarce-resource leases and project-registry operations.
 - Env ownership: Admission and provenance records hold no env values.
@@ -214,4 +202,4 @@ missing part with ad hoc scripts.
 
 ---
 
-Content revision: `3bb87b99470a`. Generated by Hack; edit the canonical source and regenerate the plugin.
+Content revision: `2462a953cbfa`. Generated by Hack; edit the canonical source and regenerate the plugin.

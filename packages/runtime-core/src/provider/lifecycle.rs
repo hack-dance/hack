@@ -7,6 +7,7 @@ mod guest_memory_peak;
 pub mod host_filesystem;
 mod interrupted;
 mod leased_trees;
+mod memory_return;
 mod operating_guard;
 mod pool_users;
 mod prepared_boot;
@@ -26,6 +27,7 @@ use super::{
     state::{self, Owner, io},
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
+pub use memory_return::run_memory_return_worker;
 pub use prepared_boot::{
     Built as PreparedBaseBuilt, build_prepared_base, prepared_base_status, remove_prepared_base,
     verify_prepared_base,
@@ -660,6 +662,7 @@ pub(super) struct OwnedGuest<'a> {
     _lock: state::Lock,
     lease_root: (u64, u64),
     allocation_allowed: bool,
+    had_live_runs_at_connect: bool,
     guard: Option<operating_guard::OperatingGuard>,
 }
 
@@ -687,6 +690,7 @@ impl<'a> OwnedGuest<'a> {
             _lock: lock,
             lease_root: (directory.dev(), directory.ino()),
             allocation_allowed: false,
+            had_live_runs_at_connect: false,
             guard: None,
         })
     }
@@ -849,13 +853,22 @@ impl<'a> OwnedGuest<'a> {
             None
         };
         lock.verify_path(&root(candidate))?;
+        // Work-admitting connections (`enforce_budget == true`) enforce the boot-bound
+        // dispatch fence and cancel any pending `scheduled` debounce; read-only/cleanup
+        // connections (`enforce_budget == false`, including `hack down`'s final
+        // `graph inspect`) intentionally preserve a scheduled timer.
+        memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
         let lease_root = fs::symlink_metadata(root(candidate)).map_err(io)?;
+        let had_live_runs_at_connect = !enforce_budget
+            && pool_users::live_graph_runs(&candidate.state_root)
+                .is_some_and(|runs| !runs.is_empty());
         Ok(Self {
             candidate,
             owner: current,
             _lock: lock,
             lease_root: (lease_root.dev(), lease_root.ino()),
             allocation_allowed: enforce_budget,
+            had_live_runs_at_connect,
             guard,
         })
     }
@@ -1014,6 +1027,29 @@ impl<'a> OwnedGuest<'a> {
         )?;
         self.verify()?;
         Ok(result)
+    }
+}
+
+impl Drop for OwnedGuest<'_> {
+    fn drop(&mut self) {
+        if !self.had_live_runs_at_connect || std::thread::panicking() {
+            return;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
+            return;
+        }
+        let now_idle = pool_users::require_idle(&self.candidate.state_root).is_ok()
+            && super::image_build::require_no_active_build(self.candidate).is_ok();
+        if !now_idle || self.verify().is_err() {
+            return;
+        }
+        memory_return::schedule_if_idle(
+            self.candidate,
+            self.had_live_runs_at_connect,
+            now_idle,
+            &self.owner,
+        );
     }
 }
 /// The host's Rosetta 2 Linux runtime, which SmolVM shares into the guest for x86_64
@@ -2162,6 +2198,7 @@ fn start_pool_observed(
             }
             verify_live(candidate, &owner)?;
             audit_boot(candidate, &owner)?;
+            memory_return::require_settled_for_admission(&root(candidate), &owner, true)?;
             status(candidate)
         });
     }
@@ -2190,6 +2227,7 @@ fn start_pool_observed(
         }
         verify_disks(candidate, &owner)?;
     }
+    memory_return::clear_after_boot_ended(&root(candidate));
     // The provider mounts every share at boot: each must still be its exact approved root.
     super::project_share::check_boot(&owner.project_shares())?;
     enable_amd64_emulation(
@@ -3343,6 +3381,7 @@ fn down_observed(
     if refuses_live_runs(on_live, &owner.phase, || provider_running(&owner))? {
         pool_users::refuse_live_runs(&candidate.state_root)?;
     }
+    memory_return::cancel_scheduled(&root(candidate));
     // When there is a pool to stop, one host sample is taken beside the stop, on its own
     // thread, so a start that follows soon need not wait out its admission window
     // (`admission::opening`). It is taken on the unowned basis, which claims nothing about
@@ -3370,6 +3409,7 @@ fn down_observed(
     };
     if stopped {
         release(&owner)?;
+        memory_return::clear_after_boot_ended(&root(candidate));
         return status(candidate);
     }
     if idle.is_none() {
@@ -3879,7 +3919,9 @@ fn finish_stopped(
             "Provider process absence is not established.",
         ));
     }
-    finish_absent(candidate, owner, value, true)
+    finish_absent(candidate, owner, value, true)?;
+    memory_return::clear_after_boot_ended(&root(candidate));
+    Ok(())
 }
 
 /// Record `value` once the provider's VM lock is free, the disk-holder scan names no process

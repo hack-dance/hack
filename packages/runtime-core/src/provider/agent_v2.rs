@@ -8,7 +8,9 @@
 use super::agent::{GUEST_PATH, connect_until};
 use crate::CandidateError;
 use hack_vm_protocol::client::{GuestClient, MemoryStats, Session};
-use hack_vm_protocol::{CAP_BOOTSTRAP, CAP_MEMORY, CAP_POWER, Handle, Request, Response, Stream};
+use hack_vm_protocol::{
+    CAP_BOOTSTRAP, CAP_MEMORY, CAP_POWER, Error, Handle, Message, Request, Response, Stream,
+};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -17,6 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 256 * 1024;
 const POLL_INITIAL: Duration = Duration::from_millis(2);
 const POLL_MAX: Duration = Duration::from_millis(25);
+
+// Read exactly the script bytes from the pipe, leaving the caller's input for the child.
+// The sentinel preserves trailing newlines through shell command substitution.
+const SCRIPT_LAUNCHER: &str = r#"IFS= read -r size || exit 1
+script=$(dd bs=1 count="$size" 2>/dev/null && printf .) || exit 1
+script=${script%.}
+LC_ALL=C
+[ "${#script}" -eq "$size" ] || exit 1
+unset LC_ALL
+exec /bin/sh -c "$script" "$0" "$@"
+"#;
 
 static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -66,6 +79,12 @@ pub(super) fn exec_input_until(
     input: Option<&str>,
     deadline: Instant,
 ) -> Result<String, CandidateError> {
+    if script.contains('\0') {
+        return Err(CandidateError::new(
+            "guest_command_invalid",
+            "Guest script contains a NUL byte.",
+        ));
+    }
     let stream = connect_until(path, deadline)?;
     let rem = remaining_until(deadline, "Guest exec handshake deadline exceeded.")?;
     let mut session = Session::ready(&stream, rem).map_err(|err| {
@@ -75,21 +94,52 @@ pub(super) fn exec_input_until(
     let mut argv = Vec::with_capacity(4 + arguments.len());
     argv.push("/bin/sh".to_owned());
     argv.push("-c".to_owned());
-    argv.push(script.to_owned());
+    argv.push(SCRIPT_LAUNCHER.to_owned());
     argv.push("hack-local".to_owned());
     for arg in arguments {
         argv.push((*arg).to_owned());
     }
 
     let handle = next_handle(&session.boot, &session.incarnation);
-    let stdin_bytes = input.map(|s| s.as_bytes().to_vec()).unwrap_or_default();
-    let start_req = Request::Start {
+    let mut start_req = Request::Start {
         handle: handle.clone(),
         argv,
         env: vec![("PATH".to_owned(), GUEST_PATH.to_owned())],
         cwd: "/".to_owned(),
-        stdin: stdin_bytes,
+        stdin: Vec::new(),
     };
+    // Encode the empty request to count all frame overhead and validate argv
+    // separately. Check the negotiated limit before allocating or sending stdin.
+    let mut metadata = Vec::new();
+    start_req.encode(&mut metadata, 1, true).map_err(|err| {
+        if err == Error::Size {
+            CandidateError::new(
+                "guest_command_too_large",
+                "Guest command metadata exceeds protocol argument or frame limits.",
+            )
+        } else {
+            protocol_uncertain(format!("Invalid hack-vm-agent Start metadata: {err:?}"))
+        }
+    })?;
+    let script_len = format!("{}\n", script.len());
+    let input = input.unwrap_or_default();
+    let stdin_len = script_len
+        .len()
+        .saturating_add(script.len())
+        .saturating_add(input.len());
+    if metadata.len().saturating_add(stdin_len) > session.max_frame as usize {
+        return Err(CandidateError::new(
+            "guest_command_too_large",
+            "Guest script and stdin exceed the negotiated Start frame limit (64 KiB maximum, including command metadata).",
+        ));
+    }
+    let Request::Start { stdin, .. } = &mut start_req else {
+        unreachable!("request was constructed as Start");
+    };
+    stdin.reserve_exact(stdin_len);
+    stdin.extend_from_slice(script_len.as_bytes());
+    stdin.extend_from_slice(script.as_bytes());
+    stdin.extend_from_slice(input.as_bytes());
     let start_reply = session.execute(&start_req).map_err(|err| {
         protocol_uncertain(format!("hack-vm-agent failed to start command: {err:?}"))
     })?;
@@ -309,14 +359,19 @@ pub(super) fn shutdown(
 mod tests {
     use super::*;
     use hack_vm_protocol::client::Exchange;
-    use hack_vm_protocol::{ALL_CAPABILITIES, Frame, VERSION, read_frame, write_frame};
+    use hack_vm_protocol::{ALL_CAPABILITIES, Frame, MAX_FRAME, VERSION, read_frame, write_frame};
+    use std::io::Write;
     use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     const TEST_BOOT: &str = "11111111-2222-3333-4444-555555555555";
     const TEST_INCARNATION: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
-    fn spawn_v2_mock<F>(handler: F) -> (std::path::PathBuf, thread::JoinHandle<()>)
+    fn spawn_v2_mock<F>(
+        max_frame: usize,
+        handler: F,
+    ) -> (std::path::PathBuf, thread::JoinHandle<()>)
     where
         F: Fn(Request) -> Option<Response> + Send + 'static,
     {
@@ -342,7 +397,7 @@ mod tests {
                     Request::Hello { .. } => Response::Welcome {
                         version: VERSION,
                         capabilities: ALL_CAPABILITIES,
-                        max_frame: 65536,
+                        max_frame: max_frame as u32,
                         max_jobs: 16,
                         output_retention: 65536,
                         boot: TEST_BOOT.to_owned(),
@@ -369,11 +424,30 @@ mod tests {
         (sock, handle)
     }
 
+    fn run_launcher(argv: &[String], stdin: &[u8]) -> Vec<u8> {
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("PATH", GUEST_PATH)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    }
+
     #[test]
     fn v2_ping_and_exec_roundtrip_with_stdin() {
-        let (sock, server) = spawn_v2_mock(|req| match req {
-            Request::Start { stdin, .. } => {
-                assert_eq!(stdin, b"secret-input");
+        // NUL, leading whitespace and a missing final newline must survive.
+        let input = " value\0\n  tail";
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert!(!argv.iter().any(|arg| arg.contains(input)));
+                assert_eq!(stdin, b"3\ncat value\0\n  tail");
+                assert_eq!(run_launcher(&argv, &stdin), input.as_bytes());
                 Some(Response::Exited { code: 0 })
             }
             Request::Output { .. } => Some(Response::Output {
@@ -390,7 +464,7 @@ mod tests {
             "cat",
             &[],
             false,
-            Some("secret-input"),
+            Some(input),
             Instant::now() + Duration::from_secs(5),
         )
         .expect("v2 exec should succeed");
@@ -400,8 +474,71 @@ mod tests {
     }
 
     #[test]
+    fn v2_exec_keeps_long_script_out_of_argv() {
+        let script = format!(
+            "#{}\nprintf '%s\\n' \"$0\" \"$1\" \"$2\"\n",
+            "é".repeat(20_000)
+        );
+        let expected = script.clone();
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert!(argv.iter().all(|arg| arg.len() <= 4096));
+                let prefix = format!("{}\n", expected.len());
+                let body = stdin.strip_prefix(prefix.as_bytes()).unwrap();
+                assert_eq!(body, expected.as_bytes());
+                assert_eq!(run_launcher(&argv, &stdin), b"hack-local\na b\n\n");
+                Some(Response::Exited { code: 0 })
+            }
+            Request::Output { .. } => Some(Response::Output {
+                start_offset: 0,
+                bytes: Vec::new(),
+                eof: true,
+                truncated: false,
+            }),
+            Request::Release { .. } => Some(Response::Released {}),
+            other => panic!("Unexpected request: {other:?}"),
+        });
+        exec_input_until(
+            &sock,
+            &script,
+            &["a b", ""],
+            false,
+            None,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("long script should reach and run in the launcher");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_exec_rejects_script_and_input_over_negotiated_frame() {
+        for max_frame in [48 * 1024, MAX_FRAME] {
+            let script = "#".repeat(max_frame - 256);
+            let input = "x".repeat(256);
+            let (sock, server) = spawn_v2_mock(max_frame, |req| {
+                panic!("Oversized request was sent: {req:?}");
+            });
+            let err = exec_input_until(
+                &sock,
+                &script,
+                &[],
+                false,
+                Some(&input),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect_err("frame must leave room for overhead");
+            assert_eq!(err.code, "guest_command_too_large");
+            assert!(err.message.contains("negotiated Start frame limit"));
+            assert!(err.message_fixed);
+            server.join().unwrap();
+            let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        }
+    }
+
+    #[test]
     fn v2_release_guest_cache_uses_native_memory_reclaim() {
-        let (sock, server) = spawn_v2_mock(|req| match req {
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, |req| match req {
             Request::VerifyOwner { expected_token } => {
                 assert_eq!(expected_token, "owner-tok");
                 Some(Response::BootstrapOk {
@@ -425,7 +562,7 @@ mod tests {
 
     #[test]
     fn v2_release_guest_cache_rejects_mismatched_boot_id() {
-        let (sock, server) = spawn_v2_mock(|_| Some(Response::Invalid {}));
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, |_| Some(Response::Invalid {}));
         let err = release_guest_cache(&sock, "owner-tok", "99999999-9999-9999-9999-999999999999")
             .expect_err("mismatched boot id must fail");
         assert_eq!(err.code, "agent_protocol_uncertain");

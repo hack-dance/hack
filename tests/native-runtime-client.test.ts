@@ -2214,7 +2214,7 @@ test("the admission reuse bound crosses the subprocess boundary for runtime up o
   }
 });
 
-test("the Stage 1 VM backend selector and path overrides cross the subprocess boundary for runtime up only, and a bad value never starts the runtime", async () => {
+test("the Phase 2 VM backend selector and path overrides cross the subprocess boundary for runtime lifecycle and direct-vmm commands, and a bad value never starts the runtime", async () => {
   const runtime = await fixture();
   const keys = [
     "HACK_NATIVE_VMM",
@@ -2225,11 +2225,12 @@ test("the Stage 1 VM backend selector and path overrides cross the subprocess bo
     keys.map((key) => [key, process.env[key]])
   ) as Record<(typeof keys)[number], string | undefined>;
   const up = ["runtime", "up", "vmm-backend-probe", "--json"];
-  const others = [
+  const lifecycle = [
     ["runtime", "status", "vmm-backend-probe"],
     ["runtime", "down", "vmm-backend-probe"],
-    ["project", "plan", "vmm-backend-probe"],
+    ["direct-vmm", "ps", "vmm-backend-probe"],
   ];
+  const nonLifecycle = [["project", "plan", "vmm-backend-probe"]];
   const ask = (args: string[]) =>
     invokeNativeRuntime({ runtime, cwd: runtime.home, args });
   const none = { vmm: null, vmmBinary: null, vmmLibkrun: null };
@@ -2237,11 +2238,11 @@ test("the Stage 1 VM backend selector and path overrides cross the subprocess bo
     for (const key of keys) {
       Reflect.deleteProperty(process.env, key);
     }
-    // Unset preserves default SmolVM (nothing forwarded).
+    // Unset uses default hack-vmm with no overrides set.
     expect(await ask(up)).toEqual(none);
 
-    // Explicit `smolvm` forwards only HACK_NATIVE_VMM for `runtime up` and drops
-    // hack-vmm path overrides.
+    // Explicit `smolvm` forwards only HACK_NATIVE_VMM for runtime lifecycle
+    // commands and drops hack-vmm path overrides.
     process.env.HACK_NATIVE_VMM = "smolvm";
     process.env.HACK_VMM_BINARY = "/opt/hack/bin/hack-vmm";
     process.env.HACK_VMM_LIBKRUN = "/opt/hack/lib/libkrun.dylib";
@@ -2250,25 +2251,43 @@ test("the Stage 1 VM backend selector and path overrides cross the subprocess bo
       vmmBinary: null,
       vmmLibkrun: null,
     });
-    for (const other of others) {
+    for (const cmd of lifecycle) {
+      expect(await ask(cmd)).toEqual({
+        vmm: "smolvm",
+        vmmBinary: null,
+        vmmLibkrun: null,
+      });
+    }
+    for (const other of nonLifecycle) {
       expect(await ask(other)).toEqual(none);
     }
 
     // Explicit `hack-vmm` forwards selector + binary + libkrun overrides to
-    // `runtime up` only.
+    // runtime lifecycle and direct-vmm commands, not project plan.
     process.env.HACK_NATIVE_VMM = "hack-vmm";
     expect(await ask(up)).toEqual({
       vmm: "hack-vmm",
       vmmBinary: "/opt/hack/bin/hack-vmm",
       vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
     });
-    for (const other of others) {
+    for (const cmd of lifecycle) {
+      expect(await ask(cmd)).toEqual({
+        vmm: "hack-vmm",
+        vmmBinary: "/opt/hack/bin/hack-vmm",
+        vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
+      });
+    }
+    for (const other of nonLifecycle) {
       expect(await ask(other)).toEqual(none);
     }
 
-    // Empty string acts like unset.
+    // Empty string acts like unset (default hack-vmm, still forwarding binary/libkrun overrides).
     process.env.HACK_NATIVE_VMM = "";
-    expect(await ask(up)).toEqual(none);
+    expect(await ask(up)).toEqual({
+      vmm: null,
+      vmmBinary: "/opt/hack/bin/hack-vmm",
+      vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
+    });
 
     // Invalid HACK_NATIVE_VMM values fail closed before spawning any subprocess.
     const spawns = async () =>
@@ -2282,10 +2301,10 @@ test("the Stage 1 VM backend selector and path overrides cross the subprocess bo
         message:
           "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.",
       });
-      // Other commands do not read HACK_NATIVE_VMM and are not refused for it.
-      expect(await ask(others[0] ?? [])).toEqual(none);
+      // Non-lifecycle commands do not read HACK_NATIVE_VMM and are not refused for it.
+      expect(await ask(nonLifecycle[0] ?? [])).toEqual(none);
     }
-    // Only the status probes started a subprocess: no refused `runtime up` did.
+    // Only the project plan probes started a subprocess: no refused `runtime up` did.
     expect(await spawns()).toBe(before + bad.length);
   } finally {
     for (const key of keys) {

@@ -14,6 +14,21 @@ fn failure(message: impl Into<crate::ErrorMessage>) -> CandidateError {
 }
 
 pub fn request(path: &Path, body: Value, timeout: Duration) -> Result<Value, CandidateError> {
+    if use_v2_protocol(path) {
+        return match body["method"].as_str() {
+            Some("shutdown") => {
+                super::agent_v2::shutdown(path, true, timeout)?;
+                Ok(json!({"status": "ok", "data": {"shutdown": true}}))
+            }
+            Some("ping") => {
+                super::agent_v2::ping(path, timeout)?;
+                Ok(json!({"status": "pong", "version": 2}))
+            }
+            _ => Err(failure(
+                "Unsupported JSON agent method on hack-vm-protocol v2 socket.",
+            )),
+        };
+    }
     let bytes = encode(&body)?;
     let mut stream = UnixStream::connect(path)
         .map_err(|_| failure("Cannot connect to the owned guest socket; no automatic start."))?;
@@ -117,6 +132,9 @@ fn exchange(
 /// silence; any reply byte, even of an unexpected response, is an answer. Only a stop of
 /// a guest that stopped responding relies on this.
 pub(super) fn answers_ping(path: &Path, timeout: Duration) -> bool {
+    if use_v2_protocol(path) {
+        return super::agent_v2::ping(path, timeout).is_ok();
+    }
     answers_ping_with(|| UnixStream::connect(path), timeout, Instant::now)
 }
 
@@ -178,7 +196,27 @@ pub(super) fn answers_ping_with(
 /// `provider-pins.json`.
 pub(super) const PROTOCOL_VERSION: u64 = 1;
 
+/// Returns true when the guest socket directory advertises Hack's native `hack-vm-protocol` v2
+/// (`agent.protocol` contains `v2`, written atomically by `hack-vmm machine start`) or when
+/// `HACK_AGENT_PROTOCOL=v2` is set explicitly.
+pub(super) fn use_v2_protocol(socket_path: &Path) -> bool {
+    if std::env::var("HACK_AGENT_PROTOCOL")
+        .map(|v| v.trim().eq_ignore_ascii_case("v2"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    socket_path
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("agent.protocol")).ok())
+        .map(|s| s.trim() == "v2")
+        .unwrap_or(false)
+}
+
 pub fn ping(path: &Path) -> Result<(), CandidateError> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::ping(path, Duration::from_secs(3));
+    }
     let response = request(path, json!({"method":"ping"}), Duration::from_secs(3))?;
     if response["status"] != "pong" || response["version"] != PROTOCOL_VERSION {
         return Err(failure("Pinned guest protocol version mismatch."));
@@ -335,6 +373,9 @@ pub(super) fn exec_input_until(
     input: Option<&str>,
     deadline: Instant,
 ) -> Result<String, CandidateError> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::exec_input_until(path, script, arguments, false, input, deadline);
+    }
     let mut stream = connect_until(path, deadline)?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
@@ -476,6 +517,12 @@ pub fn exec_input(
     background: bool,
     input: Option<&str>,
 ) -> Result<String, CandidateError> {
+    if use_v2_protocol(path) {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        return super::agent_v2::exec_input_until(
+            path, script, arguments, background, input, deadline,
+        );
+    }
     let mut command = vec!["/bin/sh", "-c", script, "hack-local"];
     command.extend_from_slice(arguments);
     let response = request(
@@ -496,6 +543,9 @@ pub(super) fn release_guest_cache(
     owner: &str,
     boot: &str,
 ) -> Result<(), CandidateError> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::release_guest_cache(path, owner, boot);
+    }
     let script = r#"set -eu; test "$(cat /storage/.hack-local-owner)" = "$1"; test "$(cat /proc/sys/kernel/random/boot_id)" = "$2"; sync; printf 3 > /proc/sys/vm/drop_caches; printf 'cache-release-v1\n'"#;
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut stream = connect_until(path, deadline)?;

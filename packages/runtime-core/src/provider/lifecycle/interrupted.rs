@@ -34,8 +34,9 @@ use super::super::{
     identity, prepared_start, state,
 };
 use super::{
-    Owner, STOP_SCAN_WAIT, SmolvmCli, VmBackend, binary, finish_absent, lock_disks_closed, phase,
-    recorded_process, sockets_absent, stop_verified_provider, verify_templates,
+    Owner, STOP_SCAN_WAIT, SelectedLifecycleBackend, VmBackend, active_provider_binary_path,
+    finish_absent, lock_disks_closed, phase, recorded_process, sockets_absent,
+    stop_verified_provider, verify_templates,
 };
 use crate::{Candidate, CandidateError};
 use std::fs;
@@ -99,7 +100,7 @@ pub(super) fn recover(
 /// Refuse while any process executes this candidate's provider, such as a command orphaned by
 /// the interrupted `up`.
 fn provider_idle(candidate: &Candidate) -> Result<(), CandidateError> {
-    if identity::executable_running(&binary(candidate))? {
+    if identity::executable_running(&active_provider_binary_path(candidate))? {
         return Err(CandidateError::new(
             "stop_uncertain",
             "A provider process for this candidate is still running; retry after it exits. Nothing was changed.",
@@ -134,7 +135,7 @@ fn recover_create(candidate: &Candidate, owner: &mut Owner) -> Result<(), Candid
     }
     provider_idle(candidate)?;
     if config_audit::machine_recorded(candidate, owner)? {
-        SmolvmCli::new(candidate, owner).delete_forced()?;
+        SelectedLifecycleBackend::resolve(candidate, owner)?.delete_forced()?;
         if config_audit::machine_recorded(candidate, owner)? {
             return Err(unrecoverable!(
                 "the provider still records this machine after deleting it"
@@ -187,14 +188,15 @@ fn recover_start(
         let process = recorded_process(candidate, owner)
             .map_err(|_| unrecoverable!("the provider's PID record is unreadable or incomplete"))?;
         if !identity::provider_gone(&process)? {
+            let provider_bin = active_provider_binary_path(candidate);
             // SAFETY: geteuid has no preconditions and cannot fail.
             identity::verify(
                 &process,
                 &identity::observe(process.pid)?,
-                &binary(candidate),
+                &provider_bin,
                 unsafe { libc::geteuid() },
             )?;
-            stop_verified_provider(&process, &binary(candidate))?;
+            stop_verified_provider(&process, &provider_bin)?;
         }
         // The record may be stale (a previous boot's) while an orphaned start is still running.
         provider_idle(candidate)?;
@@ -633,7 +635,7 @@ mod tests {
                 fs::write(directory.join("agent.pid"), record).unwrap();
             }
             // Run an owned executable at this candidate's exact provider path.
-            let provider = binary(&pool.candidate);
+            let provider = active_provider_binary_path(&pool.candidate);
             fs::create_dir_all(provider.parent().unwrap()).unwrap();
             crate::provider::test_executable::sleeping_executable(&provider);
             let mut running = std::process::Command::new(&provider)
@@ -960,7 +962,7 @@ mod tests {
             pid: 99_999,
             start_micros: 1,
             uid: unsafe { libc::geteuid() },
-            executable: binary(&pool.candidate),
+            executable: active_provider_binary_path(&pool.candidate),
         });
         owner.save(&pool.candidate).unwrap();
         pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);

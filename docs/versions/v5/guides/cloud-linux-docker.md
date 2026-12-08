@@ -156,11 +156,13 @@ terminal; give an agent `--no-follow`.
 
 ## Start a new project here
 
-`hack-next init --auto --no-interactive` writes `.hack/` without questions: it
-found a Bun app in the run and chose a Bun image for it (a community image on
-its `latest` tag; pin or replace it before you rely on it). Add services to
-`.hack/docker-compose.yml` by hand. Set values with `hack-next env set`; for a
-secret, pipe it in so it never reaches your shell history:
+`hack-next init --auto --no-interactive` writes `.hack/` without questions
+(native-format `.hack/hack.config.json`; pass `--compose` for the legacy
+Compose layout): it found a Bun app in the run and chose a Bun image for it (a
+community image on its `latest` tag; pin or replace it before you rely on it).
+Add services to `.hack/hack.config.json` (or `.hack/docker-compose.yml` with
+`--compose`) by hand. Set values with `hack-next env set`; for a secret, pipe
+it in so it never reaches your shell history:
 
 ```sh
 hack-next env set GREETING "hello" --service web --no-interactive

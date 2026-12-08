@@ -193,6 +193,7 @@ import {
 import { requireNativeSetup } from "../backends/native-runtime-setup.ts";
 import type { NativeServiceExit } from "../backends/native-service-exit-monitor.ts";
 import { NativeUnknownServiceError } from "../backends/native-service-selection.ts";
+import { nativeVmmBackendEnvironment } from "../backends/native-vmm-backend.ts";
 import {
   buildComposeArgs,
   composeRuntimeBackend,
@@ -8962,6 +8963,7 @@ async function handleUpUnlocked({
     const alreadyRunning = await answerNativeAlreadyRunning({
       native,
       json: args.options.json === true,
+      wait: args.options.wait === true,
       resolveAuthored: async () => {
         const authored = await selectNativeAuthoredUp({
           cwd: ctx.cwd,
@@ -13976,6 +13978,7 @@ async function handleRestart({
     if (json || (await nativeRestartWasDetached(scope))) {
       nativeHotReloadEnvironment(["runtime", "up"], process.env);
       nativeAdmissionReuseEnvironment(["runtime", "up"], process.env);
+      nativeVmmBackendEnvironment(["runtime", "up"], process.env);
       const foreign = await nativeForeignHomeRefusal(scope);
       if (foreign) {
         throw foreign;

@@ -69,8 +69,8 @@ fn classify(graph: &str, resource: &str, pending: bool, observed: Option<&str>) 
     match (graph, resource, observed) {
         ("removed", "absent", Some("absent")) => "confirmed_removed",
         ("stopped-data-retained", "created", Some("present")) => "retained_for_restore",
-        ("ready-observed", "created", Some("present")) => "referenced_by_graph",
-        ("stopped-data-retained" | "ready-observed", "created", Some("absent")) => {
+        ("ready-observed" | "sleeping", "created", Some("present")) => "referenced_by_graph",
+        ("stopped-data-retained" | "ready-observed" | "sleeping", "created", Some("absent")) => {
             "expected_data_missing"
         }
         _ => "recovery_required",
@@ -113,6 +113,10 @@ mod tests {
             "referenced_by_graph"
         );
         assert_eq!(
+            classify("sleeping", "created", false, Some("present")),
+            "referenced_by_graph"
+        );
+        assert_eq!(
             classify("removed", "absent", false, Some("absent")),
             "confirmed_removed"
         );
@@ -120,7 +124,7 @@ mod tests {
 
     #[test]
     fn missing_data_and_interrupted_operations_never_become_disposable() {
-        for phase in ["ready-observed", "stopped-data-retained"] {
+        for phase in ["ready-observed", "sleeping", "stopped-data-retained"] {
             assert_eq!(
                 classify(phase, "created", false, Some("absent")),
                 "expected_data_missing"
@@ -135,6 +139,8 @@ mod tests {
             "cleanup-intent",
             "restoring",
             "failed-retained",
+            "sleep-intent",
+            "wake-intent",
         ] {
             for observed in [None, Some("present"), Some("absent")] {
                 assert_eq!(

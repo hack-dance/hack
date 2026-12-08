@@ -3100,11 +3100,12 @@ mod live_source {
         let id = workload.id.as_deref().unwrap();
         let result = backend
             .engine
-            .service_exec(
+            .service_exec_until(
                 id,
                 &argv.iter().map(|arg| (*arg).into()).collect::<Vec<_>>(),
                 None,
-                remaining(deadline).min(Duration::from_secs(12)),
+                Instant::now() + remaining(deadline).min(Duration::from_secs(12)),
+                &|| Ok(()),
             )
             .unwrap();
         let after = snapshot(&backend, receipt).unwrap();

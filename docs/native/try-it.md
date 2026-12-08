@@ -4,6 +4,10 @@ This page takes one project to the native backend and back. You need an Apple
 Silicon Mac. Read [what works and known limits](limits.md) first, and use a project
 you can afford to break.
 
+Linux developers can separately exercise the owned v5.1 KVM runtime using the
+[Linux development runbook](linux-kvm.md). That component path is not yet the
+installed native CLI workflow described here.
+
 Nothing here changes your stable Hack. Stable `hack`, `~/.hack` and your Compose
 projects keep working the whole time.
 

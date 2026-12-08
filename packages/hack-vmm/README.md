@@ -2,6 +2,9 @@
 
 Hack-owned VMM crate for Hack v5.1 (`libkrun` FFI loader, typed VM configuration, live control-socket client, pure-Rust `newc` CPIO initramfs builder, elastic live memory return controller, and idle freeze/thaw power controller).
 
+For real Linux x86_64 KVM setup, measured component boundaries and remaining CLI
+integration gaps, see the [Linux development runbook](../../docs/native/linux-kvm.md).
+
 ## Architecture
 
 | Module | Responsibility |

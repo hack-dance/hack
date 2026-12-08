@@ -95,6 +95,16 @@ pub struct OciPlatform {
 }
 
 impl OciPlatform {
+    /// Linux guest platform matching the host CPU, including on macOS hosts.
+    /// Unknown architectures require an explicit selection rather than guessing.
+    pub fn host_linux() -> Option<&'static str> {
+        match std::env::consts::ARCH {
+            "x86_64" => Some("linux/amd64"),
+            "aarch64" => Some("linux/arm64"),
+            _ => None,
+        }
+    }
+
     /// Format as canonical `"<os>/<architecture>[/<variant>]"` platform string.
     pub fn canonical_string(&self) -> String {
         match &self.variant {
@@ -731,6 +741,21 @@ pub fn ingest_oci_layout(
 
     let defaults = config.extract_defaults()?;
     let platform = config.platform_string();
+    if let Some(requested) = options.platform.as_deref() {
+        let actual = OciPlatform {
+            os: config.os.clone(),
+            architecture: config.architecture.clone(),
+            variant: config.variant.clone(),
+        };
+        if !actual.matches(requested) {
+            return Err(StoreError::invalid_manifest(
+                Some(manifest_path),
+                format!(
+                    "image config platform '{platform}' does not match requested '{requested}'"
+                ),
+            ));
+        }
+    }
 
     // Pre-validate every layer blob path and exact compressed byte size before spawning workers.
     let mut layer_jobs: Vec<LayerWorkItem> = Vec::with_capacity(manifest.layers.len());
@@ -1101,6 +1126,12 @@ fn select_descriptor<'a>(
             .find(|desc| desc.platform.as_ref().is_some_and(|p| p.matches(platform)))
         {
             return Ok(matched);
+        }
+        if let [single] = manifests
+            && single.platform.is_none()
+            && is_supported_manifest_media_type(&single.media_type)
+        {
+            return Ok(single);
         }
         // If an index entry wraps another index without top-level platform metadata, descend into it.
         if let Some(nested_index) = manifests

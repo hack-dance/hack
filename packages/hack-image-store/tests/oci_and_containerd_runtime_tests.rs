@@ -456,6 +456,18 @@ fn docker_v2_manifest_and_multi_arch_oci_index_platform_selection() {
         b"arm64\n"
     );
 
+    let mut amd64 = OciIngestOptions::with_block_size("img:multiarch-amd64", ErofsBlockSize::Kib4);
+    amd64.platform = Some("linux/amd64".to_owned());
+    let ingested = ingest_oci_layout(&store, &layout_dir, amd64.clone()).unwrap();
+    assert_eq!(ingested.platform, "linux/amd64");
+    assert_eq!(
+        read_erofs_file(&ingested.layers[0].erofs_path, "etc/arch").unwrap(),
+        b"amd64\n"
+    );
+    amd64.manifest_digest = Some(arm64_m_d);
+    let error = ingest_oci_layout(&store, &layout_dir, amd64).unwrap_err();
+    assert!(error.to_string().contains("does not match requested"));
+
     let _ = fs::remove_dir_all(&root);
 }
 

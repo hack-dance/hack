@@ -35,6 +35,7 @@ pub mod krun;
 pub mod live_boot;
 pub mod memory_controller;
 pub mod power;
+pub mod preflight;
 pub mod supervisor;
 
 /// Package version of `hack-vmm`.

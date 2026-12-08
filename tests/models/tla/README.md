@@ -2770,3 +2770,36 @@ Nothing here ran on a real VM.
 | `Replace` | another Docker client replacing a volume at an owned name; the mutation lock serializes Hack commands only |
 
 Regressions: `tests/native-compose-down-remove-data-command.test.ts` (running, stopped, never started, a branch instance, a similar foreign volume, a container still using a volume, an unconfirmed stop, a partial removal and its retry, a lost removal response, a volume removed before its record was dropped, a receipt save that fails after a removal, a slot left after its record was saved) and `tests/native-compose-option-refusal.test.ts`, on the fake Docker engine. Bounds: two owned volumes and one similar foreign volume. A removal whose outcome is lost (a failed or cancelled `volume rm`, or a crash before the receipt save) is not modelled; the source reads the volume back after a failed removal, and a retry drops the facts of recorded volumes the engine no longer lists before its stop (`forgetAbsentRetainedData`). The retry is not modelled either: it retires every slot the receipt no longer records (`retireUnrecordedSlots`) before removing, so a slot left by an interruption after the save cannot refuse the next seed. Regressions cover all three. **Uncovered:** a container created between the check and `volume rm` (Docker itself refuses to remove a volume in use); fsync ordering; a real Docker engine. Nothing here ran against real Docker.
+
+## Opt-in Compose project sleep, wake and cleanup thaw
+
+`native-project-sleep/ProjectSleep.tla` bounds the opt-in Compose-format
+project sleep/wake protocol (`HACK_NATIVE_SLEEP=1`) and its cleanup thaw gate.
+A sleeping run keeps its foreground graph owner alive, its HTTPS routes
+published, and its containers paused in guest memory. Durable `sleep-intent`
+and `sleep_pending` markers precede `POST /pause`, durable `wake-intent` and
+`wake_pending` markers precede `POST /unpause`, and `sleeping` or
+`ready-observed` is committed only after independent post-effect container
+inspection. Any cleanup (`hack down`, dead-owner recovery, or cross-boot
+recovery) enters `thaw_for_cleanup` whenever the receipt is in a sleep phase,
+`reconciled-cleanup-only`, or holds unsettled pending markers; crash-ambiguous
+pending state locks out future sleep/wake via `reconciled-cleanup-only`, and
+non-sleep cleanup phases such as `cleanup-intent` defer clearing settled
+pending markers until `verify_none_paused` succeeds.
+
+![Project sleep, wake and cleanup thaw state chart](../../../docs/diagrams/native-project-sleep.png)
+[SVG](../../../docs/diagrams/native-project-sleep.svg) ·
+[Source](../../../docs/diagrams/native-project-sleep.mmd)
+
+The positive configuration explores 226 states and checks `TypeOK`,
+`NoStopWhilePaused`, `SleepingImpliesPaused`, `ReadyImpliesNotPaused`,
+`IntentBeforeEffect`, `CleanupOnlyLocksOutSleepWake`, and
+`DeadOwnerBlocksSleepWake`. `negative.cfg` skips `thaw_for_cleanup` before
+stopping and violates `NoStopWhilePaused`; four more negative controls
+(`no-pending-fence`, `early-cleanup-clear`, `no-ambiguous-lockout`,
+`dead-owner-wake`) each break one guard, and three reachability controls
+(`reach-sleep-wake`, `reach-ambiguous-cleanup`, `reach-cross-boot-cleanup`)
+witness a full sleep/wake cycle, same-boot ambiguous cleanup recovery, and
+cross-boot cleanup from `sleeping`.
+[native-project-sleep/COVERAGE.md](native-project-sleep/COVERAGE.md) has the
+source mapping, controls, regressions, bounds, and omissions.

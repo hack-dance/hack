@@ -286,6 +286,10 @@ pub struct ErofsLayerStore {
 
 impl ErofsLayerStore {
     /// Open or initialize the store at `root`, ensuring `blobs/sha256/`, `tmp/`, and `txns/` exist.
+    ///
+    /// The store root is canonicalized (symlinks such as macOS `/var` -> `/private/var`
+    /// resolved) once the directories exist, so every blob path this store hands out is
+    /// canonical and containment checks compare canonical to canonical.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
         let blobs_dir = root.join("blobs").join("sha256");
@@ -299,6 +303,10 @@ impl ErofsLayerStore {
         })?;
         fs::create_dir_all(&txns_dir).map_err(|e| {
             StoreError::io("failed to create EROFS txns directory", Some(txns_dir), e)
+        })?;
+
+        let root = fs::canonicalize(&root).map_err(|e| {
+            StoreError::io("failed to canonicalize EROFS store root", Some(root), e)
         })?;
 
         let store = Self {

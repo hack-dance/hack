@@ -7,7 +7,7 @@ publish = false
 description = "Private Hack v5 candidate runtime contracts and local planning"
 
 [features]
-guest-agent-client = ["dep:hack-vm-protocol"]
+guest-agent-client = []
 native-config-plan = ["dep:hack-config-compiler"]
 installed-candidate = []
 environment-launcher = []
@@ -110,4 +110,3 @@ required-features = ["storage-root-witness-tool"]
 
 [dependencies.hack-vm-protocol]
 path = "../hack-vm-protocol"
-optional = true

@@ -13,13 +13,117 @@ fn invalid() -> CandidateError {
     )
 }
 
-pub(super) fn verify(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateError> {
+fn read_machine_record(candidate: &Candidate, owner: &Owner) -> Result<Value, CandidateError> {
+    let hack_vmm_path = candidate
+        .state_root
+        .join("run/smolvm/hack-vmm/machines")
+        .join(&owner.machine)
+        .join("machine.json");
+    if hack_vmm_path.exists()
+        || super::vm_backend::VmBackendKind::from_environment()?
+            == super::vm_backend::VmBackendKind::HackVmm
+    {
+        if hack_vmm_path.exists() {
+            return read_hack_vmm_machine(&hack_vmm_path, &owner.machine);
+        }
+    }
     let home = candidate.state_root.join("run/smolvm/home");
     #[cfg(target_os = "macos")]
     let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
     #[cfg(not(target_os = "macos"))]
     let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    read_database(&database, &owner.machine)
+}
+
+fn read_hack_vmm_machine(path: &Path, machine: &str) -> Result<Value, CandidateError> {
+    reject_aliased_state(path.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let before = metadata(path)?;
+    if before.len() == 0 || before.len() > 65536 {
+        return Err(invalid());
+    }
+    let bytes = fs::read(path).map_err(|_| invalid())?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let after = metadata(path)?;
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(invalid());
+    }
+    if raw["name"].as_str() != Some(machine) {
+        return Err(invalid());
+    }
+    normalize_hack_vmm_record(&raw)
+}
+
+fn normalize_hack_vmm_record(raw: &Value) -> Result<Value, CandidateError> {
+    let name = raw["name"].as_str().ok_or_else(invalid)?;
+    let rosetta = raw["rosetta"].as_bool().unwrap_or(false);
+    let labels = raw.get("labels").cloned().unwrap_or_else(|| json!({}));
+    let mut mounts = Vec::new();
+    if let Some(vols) = raw.get("volumes").and_then(Value::as_array) {
+        for vol in vols {
+            let host = vol["host_path"].as_str().ok_or_else(invalid)?;
+            let guest = vol["guest_path"].as_str().ok_or_else(invalid)?;
+            let ro = vol["read_only"].as_bool().unwrap_or(false);
+            mounts.push(json!([host, guest, ro]));
+        }
+    }
+    let mut published_sockets = Vec::new();
+    if let Some(exposed) = raw.get("exposed_sockets").and_then(Value::as_array) {
+        for sock in exposed {
+            let guest = sock["guest_path"].as_str().ok_or_else(invalid)?;
+            if guest == "/run/hack-local/docker.sock" {
+                continue;
+            }
+            published_sockets.push(json!({"guest_path": guest, "direction": "expose"}));
+        }
+    }
+    if let Some(mounted) = raw.get("mounted_sockets").and_then(Value::as_array) {
+        for sock in mounted {
+            let host = sock["host_path"].as_str().ok_or_else(invalid)?;
+            let guest = sock["guest_path"].as_str().ok_or_else(invalid)?;
+            published_sockets.push(json!({
+                "host_path": host,
+                "guest_path": guest,
+                "direction": "mount"
+            }));
+        }
+    }
+    let net_mode = raw["net_mode"].as_str().unwrap_or("isolated");
+    let allow_hosts = raw
+        .get("allow_hosts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let allow_cidrs = raw
+        .get("allow_cidrs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (network, net_backend) = match net_mode {
+        "isolated" => (false, Value::Null),
+        "internet" | "host-gateway" | "approved-hosts" => (true, json!("virtio-net")),
+        _ => return Err(invalid()),
+    };
+    Ok(json!({
+        "name": name,
+        "labels": labels,
+        "rosetta": rosetta,
+        "mounts": mounts,
+        "ssh_agent": false,
+        "ports": [],
+        "published_sockets": published_sockets,
+        "network": network,
+        "net_backend": net_backend,
+        "allowed_hosts": allow_hosts,
+        "allowed_cidrs": allow_cidrs,
+        "staged_mounts": [],
+        "remote_volumes": [],
+        "init": [],
+        "env": [],
+    }))
+}
+
+pub(super) fn verify(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateError> {
+    let record = read_machine_record(candidate, owner)?;
     verify_value(candidate, owner, &record)
 }
 
@@ -33,12 +137,7 @@ pub(super) fn verify_before_translation_repair(
     candidate: &Candidate,
     owner: &Owner,
 ) -> Result<(), CandidateError> {
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    let record = read_machine_record(candidate, owner)?;
     if owner.amd64_emulation && !record_amd64_emulation(&record)? {
         let mut pending = owner.clone();
         pending.amd64_emulation = false;
@@ -76,6 +175,22 @@ pub(super) fn machine_recorded(
     candidate: &Candidate,
     owner: &Owner,
 ) -> Result<bool, CandidateError> {
+    let machines_dir = candidate.state_root.join("run/smolvm/hack-vmm/machines");
+    if machines_dir.exists() {
+        reject_aliased_state(&machines_dir).map_err(|_| invalid())?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&machines_dir).map_err(|_| invalid())? {
+            let entry = entry.map_err(|_| invalid())?;
+            if entry.path().join("machine.json").is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        return match names.as_slice() {
+            [] => Ok(false),
+            [name] if *name == owner.machine => Ok(true),
+            _ => Err(invalid()),
+        };
+    }
     let home = candidate.state_root.join("run/smolvm/home");
     #[cfg(target_os = "macos")]
     let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
@@ -116,12 +231,7 @@ pub(super) fn pin_created_network(
     candidate: &Candidate,
     owner: &mut Owner,
 ) -> Result<(), CandidateError> {
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    let record = read_machine_record(candidate, owner)?;
     verify_mounts(candidate, owner, &record)?;
     if record_amd64_emulation(&record)? != owner.amd64_emulation {
         return Err(invalid());
@@ -142,7 +252,7 @@ pub(super) fn pin_created_network(
     Ok(())
 }
 
-/// SmolVM's stored `rosetta` setting. The pinned default record may omit it (disabled); any
+/// Stored `rosetta` setting. The pinned default record may omit it (disabled); any
 /// value other than a boolean is refused.
 fn record_amd64_emulation(record: &Value) -> Result<bool, CandidateError> {
     match record.get("rosetta") {
@@ -157,12 +267,7 @@ pub(super) fn recorded_amd64_emulation(
     candidate: &Candidate,
     owner: &Owner,
 ) -> Result<bool, CandidateError> {
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    let record = read_machine_record(candidate, owner)?;
     verify_mounts(candidate, owner, &record)?;
     record_amd64_emulation(&record)
 }

@@ -27,8 +27,8 @@ use super::super::prepared_base::{self, Pins, PoolTarget, PublishRequest, Receip
 use super::super::prepared_store::{self, Entry, StoreLock, Verification};
 use super::super::{Profile, artifact, identity, prepared_inventory, prepared_start};
 use super::{
-    MachineSpec, Owner, SmolvmCli, VmBackend, agent, binary, guest, prepare_rootfs,
-    recorded_process, root, socket, state,
+    MachineSpec, Owner, SelectedLifecycleBackend, VmBackend, active_provider_binary_path, agent,
+    guest, prepare_rootfs, recorded_process, root, socket, state,
 };
 use crate::{Candidate, CandidateError};
 use serde::Serialize;
@@ -151,7 +151,8 @@ impl Work {
             match Owner::load(&self.candidate) {
                 Ok(owner) => {
                     if owner.created {
-                        SmolvmCli::new(&self.candidate, &owner).delete_forced()?;
+                        SelectedLifecycleBackend::resolve(&self.candidate, &owner)?
+                            .delete_forced()?;
                     }
                     // `Owner::load` proved the alias points at this root's home, or that a
                     // clean stop already released it.
@@ -178,7 +179,7 @@ impl Work {
             }
         }
         // Deleting the machine stops its provider; nothing is removed while one still runs.
-        if identity::executable_running(&binary(&self.candidate))? {
+        if identity::executable_running(&active_provider_binary_path(&self.candidate))? {
             return Err(error(
                 "stop_uncertain",
                 "A provider still runs in the work root; it was kept.",
@@ -314,7 +315,7 @@ fn stop(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateError> {
             "No retained provider identity.",
         )
     })?;
-    SmolvmCli::new(candidate, owner).stop()?;
+    SelectedLifecycleBackend::resolve(candidate, owner)?.stop()?;
     let deadline = Instant::now() + Duration::from_secs(60);
     while identity::alive(process.pid)? {
         if Instant::now() >= deadline {
@@ -539,7 +540,7 @@ fn inspect(
     });
     owner.phase = "creating".into();
     owner.save(verifier)?;
-    SmolvmCli::new(verifier, &owner).create(
+    SelectedLifecycleBackend::resolve(verifier, &owner)?.create(
         &MachineSpec {
             cpus: 1,
             memory_mib: 1024,
@@ -557,13 +558,13 @@ fn inspect(
     owner.created = true;
     owner.phase = "verifying".into();
     owner.save(verifier)?;
-    SmolvmCli::new(verifier, &owner).start(permit)?;
+    SelectedLifecycleBackend::resolve(verifier, &owner)?.start(permit)?;
     let observed = recorded_process(verifier, &owner)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     identity::verify(
         &observed,
         &identity::observe(observed.pid)?,
-        &super::binary(verifier),
+        &active_provider_binary_path(verifier),
         unsafe { libc::geteuid() },
     )?;
     owner.process = Some(observed);

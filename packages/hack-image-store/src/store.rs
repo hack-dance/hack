@@ -1005,6 +1005,18 @@ impl ErofsLayerStore {
             });
         }
 
+        // Return the resolved real path of the verified file (for example
+        // `/private/var/...` on macOS, where `/var` is a symlink), so callers
+        // mount exactly what was hashed. Resolve before pinning so a failure
+        // leaves no reference behind.
+        let blob_path = fs::canonicalize(&blob_path).map_err(|e| {
+            StoreError::io(
+                "failed to resolve canonical EROFS blob path",
+                Some(blob_path.clone()),
+                e,
+            )
+        })?;
+
         let changed = record.refs.insert(owner_ref.to_owned());
         let updated = record.clone();
         if changed {

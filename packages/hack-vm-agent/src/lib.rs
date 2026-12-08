@@ -1363,7 +1363,7 @@ fn bring_up_loopback() {
 pub fn mount_pid1_filesystems() {
     use std::ffi::CStr;
 
-    let specs: [(&CStr, &CStr, &CStr, libc::c_ulong); 6] = [
+    let specs: [(&CStr, &CStr, &CStr, libc::c_ulong); 8] = [
         (
             c"proc",
             c"/proc",
@@ -1383,6 +1383,18 @@ pub fn mount_pid1_filesystems() {
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         ),
         (c"devtmpfs", c"/dev", c"devtmpfs", libc::MS_NOSUID),
+        (
+            c"devpts",
+            c"/dev/pts",
+            c"devpts",
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+        ),
+        (
+            c"tmpfs",
+            c"/dev/shm",
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+        ),
         (
             c"tmpfs",
             c"/run",

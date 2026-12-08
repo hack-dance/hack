@@ -26,9 +26,11 @@
 use super::super::prepared_base::{self, Pins, PoolTarget, PublishRequest, Receipt, Sanitization};
 use super::super::prepared_store::{self, Entry, StoreLock, Verification};
 use super::super::{Profile, artifact, identity, prepared_inventory, prepared_start};
+#[cfg(test)]
+use super::active_provider_binary_path;
 use super::{
-    MachineSpec, Owner, SelectedLifecycleBackend, VmBackend, active_provider_binary_path, agent,
-    guest, prepare_rootfs, recorded_process, root, socket, state,
+    MachineSpec, Owner, SelectedLifecycleBackend, VmBackend, agent, guest, prepare_rootfs,
+    recorded_process, root, socket, state,
 };
 use crate::{Candidate, CandidateError};
 use serde::Serialize;
@@ -179,7 +181,7 @@ impl Work {
             }
         }
         // Deleting the machine stops its provider; nothing is removed while one still runs.
-        if identity::executable_running(&active_provider_binary_path(&self.candidate))? {
+        if super::any_provider_executable_running(&self.candidate)? {
             return Err(error(
                 "stop_uncertain",
                 "A provider still runs in the work root; it was kept.",
@@ -564,7 +566,7 @@ fn inspect(
     identity::verify(
         &observed,
         &identity::observe(observed.pid)?,
-        &active_provider_binary_path(verifier),
+        &super::provider_binary_for_owner(verifier, &owner),
         unsafe { libc::geteuid() },
     )?;
     owner.process = Some(observed);

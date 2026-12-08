@@ -445,7 +445,7 @@ impl BootstrapOps for OsBootstrap {
         let flags: libc::c_ulong = if readonly { libc::MS_RDONLY } else { 0 };
         // SAFETY: `source`, `target`, and `fs_cstr` are valid NUL-terminated C strings for the
         // duration of `mount(2)`, and `data` is null.
-        let rc = unsafe {
+        let mut rc = unsafe {
             libc::mount(
                 source.as_ptr(),
                 target.as_ptr(),
@@ -454,7 +454,51 @@ impl BootstrapOps for OsBootstrap {
                 std::ptr::null(),
             )
         };
+        if rc != 0 && fstype == "ext4" && !readonly {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                // Fresh sparse disk image with no ext4 superblock yet (e.g. Research 4 GiB disk):
+                // format it once with `/sbin/mkfs.ext4`, preserving the overlay label when mounting `/overlay`.
+                let mut cmd = std::process::Command::new("/sbin/mkfs.ext4");
+                cmd.arg("-F").arg("-q");
+                if guest_path == Path::new("/overlay") {
+                    cmd.arg("-L").arg("smolvm-overlay");
+                }
+                cmd.arg(device);
+                if cmd.status().is_ok_and(|s| s.success()) {
+                    // SAFETY: `sync(2)` takes no pointer arguments and flushes the new superblock.
+                    unsafe {
+                        libc::sync();
+                    }
+                    // SAFETY: pointers remain valid C strings for `mount(2)`.
+                    rc = unsafe {
+                        libc::mount(
+                            source.as_ptr(),
+                            target.as_ptr(),
+                            fs_cstr.as_ptr(),
+                            flags,
+                            std::ptr::null(),
+                        )
+                    };
+                }
+            }
+        }
         if rc == 0 {
+            if fstype == "ext4" && !readonly {
+                if guest_path == Path::new("/overlay") {
+                    let _ = fs::create_dir_all(guest_path.join("upper"));
+                    let _ = fs::create_dir_all(guest_path.join("work"));
+                } else if guest_path == Path::new("/storage") {
+                    // Online-grow ext4 if the raw backing file was extended above the template size.
+                    let _ = std::process::Command::new("/sbin/resize2fs")
+                        .arg(device)
+                        .status();
+                }
+                // SAFETY: `sync(2)` flushes superblock/directory metadata to host disk image.
+                unsafe {
+                    libc::sync();
+                }
+            }
             return Ok(());
         }
         let err = io::Error::last_os_error();
@@ -530,6 +574,9 @@ impl BootstrapOps for OsBootstrap {
     fn register_rosetta(&self, binfmt_path: &Path) -> io::Result<()> {
         use std::ffi::CString;
 
+        if !binfmt_path.exists() && binfmt_path.starts_with("/mnt/rosetta") {
+            let _ = self.mount_virtiofs("rosetta", Path::new("/mnt/rosetta"), true);
+        }
         let meta = fs::metadata(binfmt_path)?;
         if !meta.is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));

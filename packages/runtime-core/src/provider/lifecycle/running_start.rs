@@ -224,15 +224,8 @@ fn verify_trees(
     allow_writes: bool,
 ) -> Result<(), CandidateError> {
     let process = owner.process.as_ref().ok_or_else(changed)?;
-    let is_hack_vmm_process = process
-        .executable
-        .file_name()
-        .and_then(|name| name.to_str())
-        == Some("hack-vmm");
-    let check_smolvm = !is_hack_vmm_process
-        && (super::super::vm_backend::VmBackendKind::from_environment()?
-            == super::super::vm_backend::VmBackendKind::SmolVm
-            || artifact::smolvm_record_exists(candidate)?);
+    let pool_backend = super::pool_backend_kind(candidate, owner)?;
+    let check_smolvm = pool_backend == super::super::vm_backend::VmBackendKind::SmolVm;
     let mut pins: Vec<(&str, &artifact::TreePin)> = Vec::with_capacity(2);
     if check_smolvm {
         pins.push((tree_witness::SMOLVM, &artifact::SMOLVM));

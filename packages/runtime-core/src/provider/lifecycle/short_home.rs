@@ -3,9 +3,11 @@
 //! No provider is launched and no existing alias is replaced. Durable disks and VM absence
 //! are audited before restoring the short socket path; socket absence is then checked before
 //! committing the recovered phase. A later refusal retains the exact alias and unchanged data.
+#[cfg(test)]
+use super::binary;
 use super::{
-    Owner, RuntimeStatus, binary, finish_absent_locked, identity, lock_absent_disks, root, state,
-    status, verify_disks,
+    Owner, RuntimeStatus, any_provider_executable_running, finish_absent_locked, identity,
+    lock_absent_disks, provider_binary_for_owner, root, state, status, verify_disks,
 };
 use crate::{Candidate, CandidateError};
 
@@ -17,10 +19,13 @@ fn dead_provider(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateEr
         )
     })?;
     // SAFETY: geteuid has no preconditions.
-    identity::verify(process, process, &binary(candidate), unsafe {
-        libc::geteuid()
-    })?;
-    if identity::alive(process.pid)? || identity::executable_running(&binary(candidate))? {
+    identity::verify(
+        process,
+        process,
+        &provider_binary_for_owner(candidate, owner),
+        unsafe { libc::geteuid() },
+    )?;
+    if identity::alive(process.pid)? || any_provider_executable_running(candidate)? {
         return Err(CandidateError::new(
             "recovery_required",
             "Missing HOME recovery requires a confirmed dead provider and no active provider command; nothing was changed.",

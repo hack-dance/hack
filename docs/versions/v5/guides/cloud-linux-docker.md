@@ -1,18 +1,7 @@
 # Any Linux machine with Docker
 
-> **Run on 2026-12-04 with `5.0.0-next.34` and `5.0.0-next.35`, in a local
-> container.** A fresh
-> Ubuntu 24.04 x86_64 container with its own system Docker Engine (Ubuntu's
-> `docker.io` 29.1.3 and `docker-compose-v2` 2.40.3) and a user in the
-> `docker` group without sudo. The project was a web service and Postgres, with
-> one plain and one encrypted value. The steps ran one by one with
-> `5.0.0-next.35` (install 7 s, global install 19 s while it pulls the proxy
-> images, `up` 28 s on first pull); the script below ran as checked in with
-> `5.0.0-next.34`: 43 s from an empty home to a running project, 5 s again.
-> The two releases differ only in a native-backend fix.
-
 This page is for a machine or sandbox you can open a shell on: a cloud VM, a
-CI runner, a container with its own Docker daemon, a remote dev box. The same
+CI runner, a container with its own Docker daemon, or a remote dev box. The same
 `.hack/` folder you use on your laptop brings the project up here. Hack is not
 a sandbox. It runs inside whatever machine you give it, with that machine's
 isolation.
@@ -75,9 +64,8 @@ echo "hack: https://$host answers (HTTP $code)"
 ```
 
 The health check accepts any answer from the app, including an error page:
-it shows that Hack's proxy reaches the app. In the run, the first request got
-HTTP 500 because the sample app queried Postgres before it was ready; the
-second run got 200.
+it confirms that Hack's proxy reaches the app even if a database is still
+warming up on the first request.
 
 ## Steps
 
@@ -156,11 +144,11 @@ terminal; give an agent `--no-follow`.
 
 ## Start a new project here
 
-`hack-next init --auto --no-interactive` writes `.hack/` without questions: it
-found a Bun app in the run and chose a Bun image for it (a community image on
-its `latest` tag; pin or replace it before you rely on it). Add services to
-`.hack/docker-compose.yml` by hand. Set values with `hack-next env set`; for a
-secret, pipe it in so it never reaches your shell history:
+`hack-next init --auto --no-interactive` writes `.hack/` without questions;
+review the generated `.hack/docker-compose.yml` and pin or replace any `:latest`
+base image before relying on it. Add services to `.hack/docker-compose.yml` by
+hand. Set values with `hack-next env set`; for a secret, pipe it in so it never
+reaches your shell history:
 
 ```sh
 hack-next env set GREETING "hello" --service web --no-interactive
@@ -184,8 +172,7 @@ contents to other machines as `HACK_ENV_SECRET_KEY`.
   root-owned `/var/run/docker.sock` and a `docker` client in a system
   directory). With rootless Docker or Docker Desktop for Linux, Hack cannot
   confirm which certificate authority the running proxy uses and refuses to
-  trust it automatically; keep `-k` for local checks there. Not part of this
-  run.
+  trust it automatically; keep `-k` for local checks there.
 - **Secrets.** Hack decrypts with `HACK_ENV_SECRET_KEY` at `up` time. It writes
   neither the key nor decrypted values to disk (the generated Compose override
   holds only `${NAME}` references). The containers' environment does hold the

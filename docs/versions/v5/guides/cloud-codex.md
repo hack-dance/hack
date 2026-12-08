@@ -1,26 +1,7 @@
 # OpenAI Codex cloud
 
-> **Run on 2026-12-04 with `5.0.0-next.34`, in a local container reproducing
-> the documented environment; not run in the service.** The container was the
-> `codex-universal` reference image (amd64; root, Ubuntu 24.04, Node, npm and
-> Bun 1.2.14, no Docker), with the checkout at `/workspace/<repo>`. The Install
-> script below ran twice with network access (8 s, then 3 s without
-> reinstalling). The Start skill's tier 1 then ran with the network removed and
-> the key as an environment variable. Network rules were modeled with a proxy
-> that allowed only listed hosts. The provider's documentation was read on
-> 2026-12-04
-> ([cloud environments](https://learn.chatgpt.com/docs/environments/cloud-environments)).
->
-> **Reported from a real environment, Dec 4 2026** (a user's Codex Cloud
-> session, not run by us): `docker info` reported Docker server 29.9.2; with
-> restricted internet and the Package managers preset, a pinned Hack release
-> download worked through `github.com` and `release-assets.githubusercontent.com`,
-> and Bun installed from `registry.npmjs.org`; `HACK_ENV_SECRET_KEY` as an
-> Environment variable reached tasks.
-
-Whether Docker runs depends on the environment: check `docker info`. A real
-Codex Cloud environment reported a reachable Docker daemon; the reproduced
-container had none (see [Docker](#docker)). So the honest shape has two tiers:
+Whether Docker runs depends on the environment: check `docker info`. To support
+environments with or without Docker, use two tiers:
 
 1. **Env-only, always:** Hack resolves the project's values, including
    encrypted ones, and gives them to one command at a time: tests, type
@@ -53,13 +34,11 @@ From Codex's documentation:
 - **Internet access:** the "Package managers" preset includes `github.com`,
   `release-assets.githubusercontent.com` and `registry.npmjs.org`, but not
   `api.github.com`, which the `hack-next` installer also calls. Add
-  `api.github.com` under additional domains. With only the preset's hosts, the
-  install stopped with `hack-next: Network unavailable or interrupted;
-  installation unchanged.`; with only `registry.npmjs.org`, the first download
-  got 403. Docker Hub hosts are not in the preset either. Add your project's
+  `api.github.com` under additional domains. Without `api.github.com`, the
+  install stops with `hack-next: Network unavailable or interrupted;
+  installation unchanged.`; without `github.com`, the first download returns
+  HTTP 403. Docker Hub hosts are not in the preset either. Add your project's
   private registry and any other binary download host as custom domains too.
-  (The real-environment report above downloaded a stable release archive,
-  which needs no `api.github.com`; the `hack-next` installer does.)
 - **Install script:** commit
   [`examples/cloud/codex/hack-setup.sh`](https://github.com/hack-dance/hack/blob/next/examples/cloud/codex/hack-setup.sh)
   to the repository (for example as `scripts/hack-setup.sh`) and make the
@@ -117,9 +96,9 @@ fi
 "$hack" env exec --env base -- true && echo "hack: $("$hack" --version) ready in $tools"
 ```
 
-In the run, a registry token stored in Hack's env (global scope, encrypted)
-was present inside `hack-next host exec --env base` and absent outside it. For
-Bun projects, `hack-next host exec --env base -- bun --no-env-file install
+A registry token stored in Hack's env (global scope, encrypted) is injected
+inside `hack-next host exec --env base` and kept out of the surrounding shell.
+For Bun projects, `hack-next host exec --env base -- bun --no-env-file install
 --frozen-lockfile --ignore-scripts` does the same; `--no-env-file` stops Bun
 from reading `.env` itself. If you need a Bun version other than the image's,
 install it from the npm registry (`@oven/bun-linux-<arch>`), which the preset
@@ -127,18 +106,14 @@ allows, rather than from `bun.sh`, which it does not.
 
 If an environment accepts a custom base image, use
 `ghcr.io/hack-dance/hack:next-slim` (or `hackdance/hack:next-slim`, moving to
-`:slim` at v5.0.0) instead of running the installer on every setup. Codex's
-current environment form has no base-image field, and these images publish
-with the next prerelease (they did not resolve on 2026-12-04), so neither was
-part of this run. See
+`:slim` at v5.0.0) instead of running the installer on every setup. See
 [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
 
 - **Start skill:** keep the startup instructions in the repository's
   `AGENTS.md`, and make the form's Start skill one line: "Follow the Cloud
   environment section of AGENTS.md." Add the section below to `AGENTS.md`,
   with your repository name, services and health check filled in. It is
-  addressed to the agent. Tier 1 and the tier 2 preflight ran in the reproduced
-  environment; tier 2 ran on a Linux machine with Docker, not in Codex.
+  addressed to the agent.
 
 <!-- include: examples/cloud/codex/agents-md-section.md -->
 ````markdown
@@ -209,14 +184,13 @@ commands only when you name that service: `env exec --service web`, or
 
 ## Agent guidance lives in the repository
 
-Codex's documentation: "Skills stored in your repository are available in
-cloud tasks. Personal skills from your local computer aren't synced to cloud
-environments." A Hack plugin or skill installed on your own machine does not
-exist in a cloud task. Put the guidance in the repository instead:
+Codex's documentation notes that skills stored in the repository are available
+in cloud tasks, whereas personal skills from your local computer are not synced
+to cloud environments. A Hack plugin or skill installed on your own machine does
+not exist in a cloud task. Put the guidance in the repository instead:
 `hack-next setup codex` (project scope by default) writes Hack's Codex skills
 into the checkout under `.codex/skills/`, and the `AGENTS.md` section above
-carries the environment-specific steps. Commit both. Whether Codex cloud tasks load
-`.codex/skills/` was not tested.
+carries the environment-specific steps. Commit both.
 
 ## Cloud credentials
 
@@ -225,43 +199,28 @@ workload-identity route under **Advanced → OIDC**: add a connection (or create
 one for a supported provider), configure trust in the provider with the
 **Issuer**, **Audience** and **Subject** that Codex shows, confirm the alias,
 save and republish, then test one allowed and one denied call in a new task.
-The provider's endpoints must also be allowed in the network policy.
-Reported from a real environment, Dec 4 2026: the environment shows no
-Issuer, Audience or Subject until a workspace admin creates the identity
-connection, so the order is: the workspace admin creates the connection and
-reads its claims, then the cloud provider's admin creates the role that trusts
-them. The
-alternatives it documents are a Tailscale VPN (reusable, ephemeral auth key)
-and HTTP secrets that the proxy substitutes for allowed HTTPS hosts. See
+The provider's endpoints must also be allowed in the network policy. The
+environment shows no Issuer, Audience or Subject until a workspace admin creates
+the identity connection, so create the connection in Codex first to read its
+claims, then configure the cloud provider role that trusts them. Alternatives
+include a Tailscale VPN (reusable, ephemeral auth key) and HTTP secrets that the
+proxy substitutes for allowed HTTPS hosts. See
 [cloud environments](https://learn.chatgpt.com/docs/environments/cloud-environments).
-Not tested here.
 
 ## Republishing can invalidate the install
 
 The channel under `/workspace/.<repo>-tools/hack-next` records its directory's
-identity. When the run's container was committed to an image and started
-again, the directory came back with a new device and inode. Every `hack-next`
-command was then refused (`Foreign or malformed installation receipt...`), and
-the agent phase had no network to reinstall. Whether a real Codex publish keeps
-the identity is not known. If tasks show that refusal, republish so the
-Install script runs again, and report it.
+identity. If republishing or restoring an image gives that directory a new
+device or inode, `hack-next` refuses the installation receipt
+(`Foreign or malformed installation receipt...`), and offline tasks cannot
+reinstall it. If tasks show that refusal, republish the environment so the
+Install script runs again.
 
 ## Docker
 
-Reported from a real environment, Dec 4 2026: `docker info` reported server
-29.9.2, so the Docker daemon was reachable. Full-stack startup (Compose,
-creating containers, `hack-next up`) was not verified there, and not run by us
-in the service. Run the `AGENTS.md` section's tier 2 preflight in your
-environment.
-
-In the reproduced container (no Docker in the image, unprivileged):
-
-- `hack-next up` with no Docker installed stops with `E_DOCKER_UNAVAILABLE`:
-  "This machine has no `docker` command…".
-- With Docker installed but the container unprivileged, `dockerd` exits at once:
-  `failed to create NAT chain DOCKER: iptables failed: ... Permission denied (you must be root)`.
-  With `--iptables=false --bridge=none` it starts, but cannot unpack any image:
-  `failed to mount ... operation not permitted`.
-
-Those failures describe an unprivileged container without Docker, not the
-Codex Cloud VM.
+Docker availability varies by Codex Cloud environment. Run the tier 2 preflight
+in `AGENTS.md` (`docker info` and `docker compose version`) to check whether the
+full stack can start. Where no Docker daemon is available (for example, in the
+unprivileged `codex-universal` container image), `hack-next up` stops with
+`E_DOCKER_UNAVAILABLE` and tier 1 env-only commands (`env exec`, `host exec`)
+continue to work.

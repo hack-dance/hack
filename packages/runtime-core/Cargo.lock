@@ -389,6 +389,7 @@ dependencies = [
  "flate2",
  "hack-config-compiler",
  "hack-vm-protocol",
+ "hack-vmm",
  "hmac",
  "ignore",
  "libc",
@@ -413,6 +414,17 @@ name = "hack-vm-protocol"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "hack-vmm"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hack-vm-protocol",
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

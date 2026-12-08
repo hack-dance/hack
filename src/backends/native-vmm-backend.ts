@@ -22,33 +22,19 @@ export const NATIVE_VMM_IMAGE_STORE_SETTING = "HACK_IMAGE_STORE_BINARY";
 const REFUSAL =
   "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.";
 
-function forwardsVmmSettings(args: readonly string[]): boolean {
-  if (args[0] === "direct-vmm") {
-    return true;
-  }
-  if (args[0] !== "runtime") {
-    return false;
-  }
-  return (
-    args[1] === "up" ||
-    args[1] === "down" ||
-    args[1] === "status" ||
-    args[1] === "recover" ||
-    args[1] === "prepared-base"
-  );
-}
-
 /**
  * The environment addition for one runtime request. Runtime subprocesses get a
  * closed system environment, so the VM backend selector and `hack-vmm` path
- * overrides are forwarded to runtime lifecycle and `direct-vmm` commands. An
+ * overrides are forwarded to runtime, graph and `direct-vmm` commands. An
  * invalid `HACK_NATIVE_VMM` value throws before any subprocess starts.
  */
 export function nativeVmmBackendEnvironment(
   args: readonly string[],
   env: Readonly<Record<string, string | undefined>> = process.env
 ): Record<string, string> {
-  if (!forwardsVmmSettings(args)) {
+  if (
+    !(args[0] === "runtime" || args[0] === "graph" || args[0] === "direct-vmm")
+  ) {
     return {};
   }
   const raw = env[NATIVE_VMM_BACKEND_SETTING];

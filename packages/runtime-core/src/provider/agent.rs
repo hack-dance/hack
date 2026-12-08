@@ -430,6 +430,9 @@ pub(super) fn exec_settled_until(
     arguments: &[&str],
     deadline: Instant,
 ) -> SettledExec {
+    if use_v2_protocol(path) {
+        return super::agent_v2::exec_settled_until(path, script, arguments, deadline);
+    }
     let Ok(mut stream) = connect_until(path, deadline) else {
         return SettledExec::NotSent;
     };

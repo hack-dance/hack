@@ -442,6 +442,12 @@ impl BootstrapOps for OsBootstrap {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let fs_cstr =
             CString::new(fstype).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if fstype == "ext4"
+            && !readonly
+            && matches!(guest_path.to_str(), Some("/storage" | "/overlay"))
+        {
+            maybe_grow_unmounted_ext4(device);
+        }
         let flags: libc::c_ulong = if readonly { libc::MS_RDONLY } else { 0 };
         // SAFETY: `source`, `target`, and `fs_cstr` are valid NUL-terminated C strings for the
         // duration of `mount(2)`, and `data` is null.
@@ -458,8 +464,9 @@ impl BootstrapOps for OsBootstrap {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINVAL) {
                 // Fresh sparse disk image with no ext4 superblock yet (e.g. Research 4 GiB disk):
-                // format it once with `/sbin/mkfs.ext4`, preserving the overlay label when mounting `/overlay`.
-                let mut cmd = std::process::Command::new("/sbin/mkfs.ext4");
+                // format it once with `mkfs.ext4`, preserving the overlay label when mounting `/overlay`.
+                let mkfs = select_existing_tool(MKFS_EXT4_PATHS).unwrap_or("/sbin/mkfs.ext4");
+                let mut cmd = std::process::Command::new(mkfs);
                 cmd.arg("-F").arg("-q");
                 if guest_path == Path::new("/overlay") {
                     cmd.arg("-L").arg("smolvm-overlay");
@@ -488,11 +495,6 @@ impl BootstrapOps for OsBootstrap {
                 if guest_path == Path::new("/overlay") {
                     let _ = fs::create_dir_all(guest_path.join("upper"));
                     let _ = fs::create_dir_all(guest_path.join("work"));
-                } else if guest_path == Path::new("/storage") {
-                    // Online-grow ext4 if the raw backing file was extended above the template size.
-                    let _ = std::process::Command::new("/sbin/resize2fs")
-                        .arg(device)
-                        .status();
                 }
                 // SAFETY: `sync(2)` flushes superblock/directory metadata to host disk image.
                 unsafe {
@@ -633,6 +635,106 @@ impl BootstrapOps for OsBootstrap {
             Path::new(DEFAULT_OWNER_TOKEN_PATH),
             Path::new(INITRAMFS_OWNER_TOKEN_PATH),
         )
+    }
+}
+
+/// Candidate guest paths for `mkfs.ext4` (Alpine installs it under `/sbin`, Debian/merged-usr under `/usr/sbin`).
+#[cfg(target_os = "linux")]
+const MKFS_EXT4_PATHS: &[&str] = &["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4"];
+/// Candidate guest paths for `e2fsck`.
+#[cfg(target_os = "linux")]
+const E2FSCK_PATHS: &[&str] = &["/sbin/e2fsck", "/usr/sbin/e2fsck"];
+/// Candidate guest paths for `resize2fs` (Alpine `e2fsprogs-extra` installs it under `/usr/sbin`).
+#[cfg(target_os = "linux")]
+const RESIZE2FS_PATHS: &[&str] = &["/usr/sbin/resize2fs", "/sbin/resize2fs"];
+
+/// Return the first candidate tool path that exists on disk as a file or symlink to a file.
+#[cfg(any(target_os = "linux", test))]
+fn select_existing_tool<'a>(candidates: &'a [&'a str]) -> Option<&'a str> {
+    candidates.iter().copied().find(|p| Path::new(p).is_file())
+}
+
+/// Return true when a filesystem's total size is more than 5% smaller than its backing
+/// block device (for example, a 512 MiB template superblock on a 10 GiB or 32 GiB raw image).
+#[cfg(any(target_os = "linux", test))]
+const fn filesystem_needs_growth(fs_total_bytes: u64, dev_bytes: u64) -> bool {
+    dev_bytes > 0 && fs_total_bytes < dev_bytes.saturating_sub(dev_bytes / 20)
+}
+
+/// Parse total ext4 filesystem bytes from a 1024-byte superblock slice (device offset 1024).
+///
+/// Returns `None` if the superblock magic (`0xEF53`) does not match or the block size shift is invalid.
+#[cfg(any(target_os = "linux", test))]
+fn parse_ext4_superblock_bytes(sb: &[u8; 1024]) -> Option<u64> {
+    const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+    const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+
+    let magic = u16::from_le_bytes([sb[0x38], sb[0x39]]);
+    if magic != EXT4_SUPER_MAGIC {
+        return None;
+    }
+    let blocks_lo = u32::from_le_bytes([sb[0x04], sb[0x05], sb[0x06], sb[0x07]]);
+    let log_block_size = u32::from_le_bytes([sb[0x18], sb[0x19], sb[0x1a], sb[0x1b]]);
+    if log_block_size > 6 {
+        return None;
+    }
+    let block_size = 1024u64 << log_block_size;
+    let feature_incompat = u32::from_le_bytes([sb[0x60], sb[0x61], sb[0x62], sb[0x63]]);
+    let blocks_hi = if (feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0 {
+        u32::from_le_bytes([sb[0x150], sb[0x151], sb[0x152], sb[0x153]])
+    } else {
+        0
+    };
+    let total_blocks = ((blocks_hi as u64) << 32) | (blocks_lo as u64);
+    total_blocks.checked_mul(block_size)
+}
+
+#[cfg(target_os = "linux")]
+fn read_ext4_superblock_bytes(device: &Path) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(device).ok()?;
+    file.seek(SeekFrom::Start(1024)).ok()?;
+    let mut sb = [0u8; 1024];
+    file.read_exact(&mut sb).ok()?;
+    parse_ext4_superblock_bytes(&sb)
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_grow_unmounted_ext4(device: &Path) {
+    let Some(fs_bytes) = read_ext4_superblock_bytes(device) else {
+        return;
+    };
+    let Some(dev_name) = device.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let sys_size_path = Path::new("/sys/block").join(dev_name).join("size");
+    let Ok(raw_sectors) = read_bounded(&sys_size_path, 64) else {
+        return;
+    };
+    let Ok(sectors) = raw_sectors.trim().parse::<u64>() else {
+        return;
+    };
+    let dev_bytes = sectors.saturating_mul(512);
+    if !filesystem_needs_growth(fs_bytes, dev_bytes) {
+        return;
+    }
+    let Some(resize2fs) = select_existing_tool(RESIZE2FS_PATHS) else {
+        return;
+    };
+    if let Some(e2fsck) = select_existing_tool(E2FSCK_PATHS) {
+        // Offline resize2fs requires a clean filesystem; -p repairs journal/orphans non-interactively.
+        let _ = std::process::Command::new(e2fsck)
+            .arg("-p")
+            .arg(device)
+            .status();
+    }
+    let _ = std::process::Command::new(resize2fs)
+        .arg("-f")
+        .arg(device)
+        .status();
+    // SAFETY: `sync(2)` flushes updated ext4 superblock/GDT to the host disk image.
+    unsafe {
+        libc::sync();
     }
 }
 
@@ -878,5 +980,54 @@ space\\040tag /mnt/my\\040share virtiofs rw 0 0
         assert_eq!(INITRAMFS_OWNER_TOKEN_PATH, "/etc/hack-owner");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext4_growth_detection_and_tool_lookup_handle_template_and_resized_disks() {
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+        // 512 MiB template on 32 GiB storage / 10 GiB overlay must grow.
+        assert!(filesystem_needs_growth(512 * mib, 32 * gib));
+        assert!(filesystem_needs_growth(512 * mib, 10 * gib));
+        // 20 GiB filesystem grown to 32 GiB must grow.
+        assert!(filesystem_needs_growth(20 * gib, 32 * gib));
+        // Already-resized ext4 (~98% usable after metadata overhead) must skip resize2fs.
+        assert!(!filesystem_needs_growth(31 * gib + 400 * mib, 32 * gib));
+        assert!(!filesystem_needs_growth(9 * gib + 700 * mib, 10 * gib));
+        assert!(!filesystem_needs_growth(0, 0));
+
+        let dir = std::env::temp_dir().join(format!(
+            "hack-vm-agent-tool-lookup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("resize2fs");
+        let missing = dir.join("missing");
+        fs::write(&existing, b"").unwrap();
+        let missing_str = missing.to_str().unwrap();
+        let existing_str = existing.to_str().unwrap();
+        assert_eq!(
+            select_existing_tool(&[missing_str, existing_str]),
+            Some(existing_str)
+        );
+        assert_eq!(select_existing_tool(&[missing_str]), None);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Superblock parser: invalid magic returns None; 512 MiB (131072 * 4 KiB) parses cleanly.
+        let mut sb = [0u8; 1024];
+        assert_eq!(parse_ext4_superblock_bytes(&sb), None);
+        sb[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&131_072u32.to_le_bytes());
+        sb[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes()); // 1024 << 2 = 4096
+        assert_eq!(parse_ext4_superblock_bytes(&sb), Some(512 * mib));
+        // 64-bit feature enables high 32-bit block count.
+        sb[0x60..0x64].copy_from_slice(&0x0080u32.to_le_bytes());
+        sb[0x150..0x154].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_ext4_superblock_bytes(&sb),
+            Some(((1u64 << 32) | 131_072u64) * 4096)
+        );
     }
 }

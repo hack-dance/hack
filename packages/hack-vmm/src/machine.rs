@@ -1008,6 +1008,58 @@ impl DirectoryLock {
             });
         }
     }
+
+    /// Acquire a non-blocking exclusive lock on `<dir>/<lock_name>` (`O_NOFOLLOW`, `0o600`).
+    ///
+    /// Used by the VM worker process to hold `vm.lock` for its entire lifetime so host
+    /// lifecycle operations (`down`, `recover`, `host_filesystem`, `network_update`) can
+    /// prove kernel-level mutual exclusion against a running microVM.
+    pub(crate) fn try_acquire(dir: &Path, lock_name: &str) -> Result<Self, VmmError> {
+        let lock_path = dir.join(lock_name);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|source| VmmError::Io {
+                context: "opening directory lifecycle lockfile",
+                source,
+            })?;
+        loop {
+            // SAFETY: `file` is a valid open file descriptor owned by this function.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "acquiring non-blocking exclusive VM lock",
+                source: err,
+            });
+        }
+    }
+}
+
+/// Ensure `<data_dir>/vm.lock` exists with mode `0o600` (`O_NOFOLLOW`) without acquiring the lock.
+fn ensure_vm_lock_file(data_dir: &Path) -> Result<(), VmmError> {
+    let lock_path = data_dir.join("vm.lock");
+    let _file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|source| VmmError::Io {
+            context: "ensuring machine vm.lock file exists",
+            source,
+        })?;
+    Ok(())
 }
 
 /// Atomically write raw bytes to `target` with `mode` via a sibling temp file,
@@ -2020,6 +2072,7 @@ pub fn create_machine(req: &MachineCreateRequest) -> Result<MachineSpec, VmmErro
         }
         write_atomic_json_file(&machine_dir.join("machine.json"), &spec, 0o600)?;
         let data_dir = spec.effective_data_dir(&machine_dir);
+        ensure_vm_lock_file(&data_dir)?;
         write_machine_name_marker(&data_dir, &spec.name)?;
         if data_dir.join("agent.config.json").exists() {
             write_agent_config_file(&data_dir, &spec)?;
@@ -2384,6 +2437,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     let vm_cfg = build_vm_config(&spec, &machine_dir, &effective_rootfs)?;
     let vm_config_path = machine_dir.join("vm-config.json");
     write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
+    ensure_vm_lock_file(&data_dir)?;
     write_machine_name_marker(&data_dir, &spec.name)?;
     write_agent_config_file(&data_dir, &spec)?;
 
@@ -2476,6 +2530,7 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
         context: "ensuring machine data directory exists in worker",
         source,
     })?;
+    let _vm_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
     write_machine_name_marker(&data_dir, &spec.name)?;
     write_agent_config_file(&data_dir, &spec)?;
     let vm_config_path = machine_dir.join("vm-config.json");
@@ -3444,6 +3499,31 @@ mod tests {
         );
         assert!(!src_rootfs.join(INITRAMFS_OWNER_TOKEN_ENTRY).exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn machine_create_seeds_vm_lock_and_try_acquire_enforces_exclusive_flock() {
+        let root = short_temp_dir("hvm-vl");
+        let req = base_create_req(&root, "lockpool");
+        let spec = create_machine(&req).unwrap();
+        let data_dir = spec.effective_data_dir(&root.join("machines/lockpool"));
+        let lock_path = data_dir.join("vm.lock");
+        let meta = fs::symlink_metadata(&lock_path).expect("vm.lock created on machine create");
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let held = DirectoryLock::try_acquire(&data_dir, "vm.lock").expect("first lock succeeds");
+        let err = DirectoryLock::try_acquire(&data_dir, "vm.lock")
+            .err()
+            .expect("concurrent lock must fail while held");
+        assert!(matches!(err, VmmError::Io { .. }));
+        drop(held);
+
+        // Lockfile must remain in place after drop and be acquirable again.
+        assert!(lock_path.is_file());
+        let _reacquired =
+            DirectoryLock::try_acquire(&data_dir, "vm.lock").expect("reacquire after drop");
         let _ = fs::remove_dir_all(&root);
     }
 }

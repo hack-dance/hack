@@ -351,6 +351,10 @@ setup` never ran), for a project with no native run state; `hack down` does not
 create the home. It still fails when a stop could not be confirmed or the run's
 ownership changed.
 
+If a native pool stop reports `guest_identity_mismatch`, Hack retains the
+current stop phase and refuses to stop the provider. Check runtime status
+before attempting recovery.
+
 `hack down --json` and `hack down --recover --json` print one result on stdout,
 in the shape a Compose-file project's `down --json` has, with one more field:
 `data.outcome` is `stopped`, `recovered`, `start_retired`, `lease_released` or
@@ -568,3 +572,7 @@ for elapsed startup time.
 Native `hack down` and `hack ps` accept the same two flags. `--timings` prints
 the command's timeline to stderr, so a `--json` result on stdout is unchanged.
 `--timings-file <file>` saves the joined `hack.timings/1` records as JSONL.
+
+The bundled VM can start with guest scripts larger than 4 KiB. Each script,
+its stdin and the command metadata must fit in a single negotiated frame
+with a 64 KiB ceiling. Oversized requests report `guest_command_too_large`.

@@ -10,7 +10,9 @@ use super::agent::{
 };
 use crate::CandidateError;
 use hack_vm_protocol::client::{GuestClient, MemoryStats, Session};
-use hack_vm_protocol::{CAP_BOOTSTRAP, CAP_MEMORY, CAP_POWER, Handle, Request, Response, Stream};
+use hack_vm_protocol::{
+    CAP_BOOTSTRAP, CAP_MEMORY, CAP_POWER, Error, Handle, Message, Request, Response, Stream,
+};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -24,11 +26,8 @@ use std::time::{Duration, Instant};
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_ARGV_ELEMENT_BYTES: usize = 4096;
 /// `hack-vm-protocol` caps `Request::Start.argv` at `List<Text<4096>, 128>`.
-/// Reserve 6 slots for wrapper argv elements (`/bin/sh -c <wrapper> hack-local <s?> <i?>`).
-const MAX_DIRECT_ARGS: usize = 128 - 6;
-const MAX_STDIN_BYTES: usize = 32_768;
-const MAX_DIRECT_PAYLOAD_BYTES: usize = 56 * 1024;
-const STAGE_CHUNK_BYTES: usize = 24 * 1024;
+/// Reserve 4 slots for the launcher argv (`/bin/sh -c <SCRIPT_LAUNCHER> hack-local`).
+const MAX_DIRECT_ARGS: usize = 128 - 4;
 const POLL_INITIAL: Duration = Duration::from_millis(2);
 const POLL_MAX: Duration = Duration::from_millis(25);
 const ADMIT_LOCK_FILE: &str = ".agent-v2-admit.lock";
@@ -36,40 +35,16 @@ const INITIAL_HANDLE_ID: u128 = 0x100;
 const FULL_RETRY_INITIAL: Duration = Duration::from_millis(10);
 const FULL_RETRY_MAX: Duration = Duration::from_millis(50);
 
-const STDIN_SCRIPT_WRAPPER: &str = r#"umask 077
-f=$(mktemp /tmp/hack-script.XXXXXX) || exit 1
-trap 'rm -f "$f"' INT TERM
-cat > "$f" || { rm -f "$f"; exit 1; }
-rc=0
-/bin/sh "$f" "$@" </dev/null || rc=$?
-rm -f "$f"
-exit "$rc""#;
-
-const STAGED_SCRIPT_WRAPPER: &str = r#"s=$1
-shift
-trap 'rm -f "$s"' INT TERM
-rc=0
-/bin/sh "$s" "$@" || rc=$?
-rm -f "$s"
-exit "$rc""#;
-
-const STAGED_SCRIPT_AND_INPUT_WRAPPER: &str = r#"s=$1
-i=$2
-shift 2
-trap 'rm -f "$s" "$i"' INT TERM
-rc=0
-/bin/sh "$s" "$@" < "$i" || rc=$?
-rm -f "$s" "$i"
-exit "$rc""#;
-
-const STAGED_INPUT_WRAPPER: &str = r#"c=$1
-i=$2
-shift 2
-trap 'rm -f "$i"' INT TERM
-rc=0
-/bin/sh -c "$c" hack-local "$@" < "$i" || rc=$?
-rm -f "$i"
-exit "$rc""#;
+// Read exactly the script bytes from the pipe, leaving the caller's input for the child.
+// The sentinel preserves trailing newlines through shell command substitution.
+const SCRIPT_LAUNCHER: &str = r#"IFS= read -r size || exit 1
+script=$(dd bs=1 count="$size" 2>/dev/null && printf .) || exit 1
+script=${script%.}
+LC_ALL=C
+[ "${#script}" -eq "$size" ] || exit 1
+unset LC_ALL
+exec /bin/sh -c "$script" "$0" "$@"
+"#;
 
 static FALLBACK_COUNTERS: OnceLock<Mutex<HashMap<String, u128>>> = OnceLock::new();
 
@@ -220,6 +195,89 @@ fn bump_handle_fallback(boot: &str, incarnation: &str) -> Result<Handle, Candida
     })
 }
 
+/// Build the `SCRIPT_LAUNCHER` `argv` and framed `stdin` payload (`<script_len>\n<script><input>`)
+/// and validate that the complete encoded `Request::Start` frame fits within `session.max_frame`.
+///
+/// Oversized (>4096 B) or high-count (>124) arguments (such as `relay-batch.sh` passing `relay.sh`
+/// as `$1`) are POSIX-quoted into a `set -- ...` preamble on the script body so every wire `argv`
+/// element stays strictly within `List<Text<4096>, 128>` while still executing in one `Start` RPC.
+fn prepare_launcher_payload(
+    session: &Session<'_>,
+    script: &str,
+    arguments: &[&str],
+    input: Option<&str>,
+) -> Result<(Vec<String>, Vec<u8>), CandidateError> {
+    if script.contains('\0') || arguments.iter().any(|a| a.contains('\0')) {
+        return Err(CandidateError::new(
+            "guest_command_invalid",
+            "Guest script or argument contains a NUL byte.",
+        ));
+    }
+
+    let embed_args = arguments.len() > MAX_DIRECT_ARGS
+        || arguments.iter().any(|a| a.len() > MAX_ARGV_ELEMENT_BYTES);
+    let embedded_storage;
+    let (script, arguments): (&str, &[&str]) = if embed_args {
+        embedded_storage = embed_args_in_script(script, arguments);
+        (&embedded_storage, &[])
+    } else {
+        (script, arguments)
+    };
+
+    let mut argv = Vec::with_capacity(4 + arguments.len());
+    argv.push("/bin/sh".to_owned());
+    argv.push("-c".to_owned());
+    argv.push(SCRIPT_LAUNCHER.to_owned());
+    argv.push("hack-local".to_owned());
+    for arg in arguments {
+        argv.push((*arg).to_owned());
+    }
+
+    // Encode a probe Start request with empty stdin and a fixed-width handle ID to count all
+    // wire frame overhead and validate argv separately before allocating or sending stdin.
+    let probe_req = Request::Start {
+        handle: Handle {
+            boot: session.boot.clone(),
+            incarnation: session.incarnation.clone(),
+            id: format!("{INITIAL_HANDLE_ID:032x}"),
+        },
+        argv: argv.clone(),
+        env: vec![("PATH".to_owned(), GUEST_PATH.to_owned())],
+        cwd: "/".to_owned(),
+        stdin: Vec::new(),
+    };
+    let mut metadata = Vec::new();
+    probe_req.encode(&mut metadata, 1, true).map_err(|err| {
+        if err == Error::Size {
+            CandidateError::new(
+                "guest_command_too_large",
+                "Guest command metadata exceeds protocol argument or frame limits.",
+            )
+        } else {
+            protocol_uncertain(format!("Invalid hack-vm-agent Start metadata: {err:?}"))
+        }
+    })?;
+
+    let script_len = format!("{}\n", script.len());
+    let input = input.unwrap_or_default();
+    let stdin_len = script_len
+        .len()
+        .saturating_add(script.len())
+        .saturating_add(input.len());
+    if metadata.len().saturating_add(stdin_len) > session.max_frame as usize {
+        return Err(CandidateError::new(
+            "guest_command_too_large",
+            "Guest script and stdin exceed the negotiated Start frame limit (64 KiB maximum, including command metadata).",
+        ));
+    }
+
+    let mut stdin = Vec::with_capacity(stdin_len);
+    stdin.extend_from_slice(script_len.as_bytes());
+    stdin.extend_from_slice(script.as_bytes());
+    stdin.extend_from_slice(input.as_bytes());
+    Ok((argv, stdin))
+}
+
 enum AdmitStartOutcome {
     Reply(Handle, Response),
     PreSendErr(CandidateError),
@@ -309,13 +367,6 @@ pub(super) fn ping(path: &Path, timeout: Duration) -> Result<(), CandidateError>
 }
 
 /// Execute a shell command inside the `hack-vmm` guest via `hack-vm-protocol` `Start`/`Inspect`/`Output`/`Release`.
-///
-/// Scripts and arguments up to 4 KiB per element (<= 122 args) and inputs up to 32 KiB execute
-/// directly in one `Start` RPC. Oversized or high-count arguments (such as `relay-batch.sh` passing
-/// `relay.sh` as `$1`) are POSIX-quoted into a `set -- ...` preamble on the script body so every
-/// wire `argv` element stays strictly within `List<Text<4096>, 128>`. Scripts between 4 KiB and
-/// 32 KiB with no stdin are streamed over `Start.stdin` in one RPC; larger scripts or inputs are
-/// staged in bounded 24 KiB chunks into private `/tmp` files on the same session and cleaned up.
 pub(super) fn exec_input_until(
     path: &Path,
     script: &str,
@@ -325,8 +376,9 @@ pub(super) fn exec_input_until(
     deadline: Instant,
 ) -> Result<String, CandidateError> {
     if script.contains('\0') || arguments.iter().any(|a| a.contains('\0')) {
-        return Err(protocol_uncertain(
-            "Guest command script or argument contains NUL byte.",
+        return Err(CandidateError::new(
+            "guest_command_invalid",
+            "Guest script or argument contains a NUL byte.",
         ));
     }
 
@@ -336,389 +388,10 @@ pub(super) fn exec_input_until(
         protocol_uncertain(format!("hack-vm-agent session handshake failed: {err:?}"))
     })?;
 
-    let embed_args = arguments.len() > MAX_DIRECT_ARGS
-        || arguments.iter().any(|a| a.len() > MAX_ARGV_ELEMENT_BYTES);
-    let embedded_storage;
-    let (script, arguments): (&str, &[&str]) = if embed_args {
-        embedded_storage = embed_args_in_script(script, arguments);
-        (&embedded_storage, &[])
-    } else {
-        (script, arguments)
-    };
-
-    let stdin_bytes = input.map(|s| s.as_bytes()).unwrap_or(&[]);
-    let args_bytes: usize = arguments.iter().map(|a| a.len()).sum();
-
-    let script_fits_argv = script.len() <= MAX_ARGV_ELEMENT_BYTES;
-    let stdin_fits_frame = stdin_bytes.len() <= MAX_STDIN_BYTES;
-    let direct_fits = script_fits_argv
-        && stdin_fits_frame
-        && script
-            .len()
-            .saturating_add(stdin_bytes.len())
-            .saturating_add(args_bytes)
-            <= MAX_DIRECT_PAYLOAD_BYTES;
-
-    if direct_fits {
-        let mut argv = Vec::with_capacity(4 + arguments.len());
-        argv.push("/bin/sh".to_owned());
-        argv.push("-c".to_owned());
-        argv.push(script.to_owned());
-        argv.push("hack-local".to_owned());
-        for arg in arguments {
-            argv.push((*arg).to_owned());
-        }
-        return start_and_wait(
-            path,
-            &mut session,
-            argv,
-            stdin_bytes.to_vec(),
-            background,
-            deadline,
-        );
-    }
-
-    // Single-RPC fast path for scripts 4 KiB..32 KiB with no caller stdin
-    // (e.g. guest-memory-return.sh, guest-memory-peak.sh, relay-batch.sh stop/remove).
-    if input.is_none()
-        && script.len() <= MAX_STDIN_BYTES
-        && script
-            .len()
-            .saturating_add(STDIN_SCRIPT_WRAPPER.len())
-            .saturating_add(args_bytes)
-            <= MAX_DIRECT_PAYLOAD_BYTES
-    {
-        let mut argv = Vec::with_capacity(4 + arguments.len());
-        argv.push("/bin/sh".to_owned());
-        argv.push("-c".to_owned());
-        argv.push(STDIN_SCRIPT_WRAPPER.to_owned());
-        argv.push("hack-local".to_owned());
-        for arg in arguments {
-            argv.push((*arg).to_owned());
-        }
-        return start_and_wait(
-            path,
-            &mut session,
-            argv,
-            script.as_bytes().to_vec(),
-            background,
-            deadline,
-        );
-    }
-
-    // General staged path for >32 KiB scripts, >32 KiB stdin, or >4 KiB scripts combined with stdin.
-    let need_stage_script = !script_fits_argv
-        || script
-            .len()
-            .saturating_add(args_bytes)
-            .saturating_add(STAGED_INPUT_WRAPPER.len())
-            > MAX_DIRECT_PAYLOAD_BYTES;
-    let need_stage_input = !stdin_fits_frame
-        || (input.is_some()
-            && stdin_bytes
-                .len()
-                .saturating_add(args_bytes)
-                .saturating_add(STAGED_SCRIPT_WRAPPER.len())
-                > MAX_DIRECT_PAYLOAD_BYTES);
-
-    let staged_script = if need_stage_script {
-        Some(stage_temp_file(
-            path,
-            &mut session,
-            "hack-script",
-            script.as_bytes(),
-            deadline,
-        )?)
-    } else {
-        None
-    };
-
-    let staged_input = if need_stage_input {
-        match stage_temp_file(path, &mut session, "hack-stdin", stdin_bytes, deadline) {
-            Ok(path) => Some(path),
-            Err(err) => {
-                if let Some(script_path) = staged_script.as_deref() {
-                    cleanup_temp_files(path, &mut session, &[script_path], deadline);
-                }
-                return Err(err);
-            }
-        }
-    } else {
-        None
-    };
-
-    let (argv, final_stdin) = match (staged_script.as_deref(), staged_input.as_deref()) {
-        (Some(script_path), Some(input_path)) => {
-            let mut argv = Vec::with_capacity(6 + arguments.len());
-            argv.push("/bin/sh".to_owned());
-            argv.push("-c".to_owned());
-            argv.push(STAGED_SCRIPT_AND_INPUT_WRAPPER.to_owned());
-            argv.push("hack-local".to_owned());
-            argv.push(script_path.to_owned());
-            argv.push(input_path.to_owned());
-            for arg in arguments {
-                argv.push((*arg).to_owned());
-            }
-            (argv, Vec::new())
-        }
-        (Some(script_path), None) => {
-            let mut argv = Vec::with_capacity(5 + arguments.len());
-            argv.push("/bin/sh".to_owned());
-            argv.push("-c".to_owned());
-            argv.push(STAGED_SCRIPT_WRAPPER.to_owned());
-            argv.push("hack-local".to_owned());
-            argv.push(script_path.to_owned());
-            for arg in arguments {
-                argv.push((*arg).to_owned());
-            }
-            (argv, stdin_bytes.to_vec())
-        }
-        (None, Some(input_path)) => {
-            let mut argv = Vec::with_capacity(6 + arguments.len());
-            argv.push("/bin/sh".to_owned());
-            argv.push("-c".to_owned());
-            argv.push(STAGED_INPUT_WRAPPER.to_owned());
-            argv.push("hack-local".to_owned());
-            argv.push(script.to_owned());
-            argv.push(input_path.to_owned());
-            for arg in arguments {
-                argv.push((*arg).to_owned());
-            }
-            (argv, Vec::new())
-        }
-        (None, None) => unreachable!("direct_fits handled both small script and small stdin"),
-    };
-
-    let result = start_and_wait(path, &mut session, argv, final_stdin, background, deadline);
-    if result.is_err() {
-        let mut to_clean = Vec::new();
-        if let Some(p) = staged_script.as_deref() {
-            to_clean.push(p);
-        }
-        if let Some(p) = staged_input.as_deref() {
-            to_clean.push(p);
-        }
-        if !to_clean.is_empty() {
-            cleanup_temp_files(path, &mut session, &to_clean, deadline);
-        }
-    }
-    result
-}
-
-/// Execute a synchronous guest script over `hack-vm-protocol` v2 while preserving the
-/// [`SettledExec`] distinction between proven pre-send failure (`NotSent`), confirmed normal
-/// exit (`CompletedOk` / `CompletedFailed` / `IdentityMismatch`), and uncertain outcomes
-/// (`Uncertain`) such as timeouts, disconnects, signals, or exit 124.
-pub(super) fn exec_settled_until(
-    path: &Path,
-    script: &str,
-    arguments: &[&str],
-    deadline: Instant,
-) -> SettledExec {
-    if script.contains('\0') || arguments.iter().any(|a| a.contains('\0')) {
-        return SettledExec::NotSent;
-    }
-    let Ok(stream) = connect_until(path, deadline) else {
-        return SettledExec::NotSent;
-    };
-    let Ok(rem) = remaining_until(deadline, "Guest settled exec handshake deadline exceeded.")
-    else {
-        return SettledExec::NotSent;
-    };
-    let Ok(mut session) = Session::ready(&stream, rem) else {
-        return SettledExec::NotSent;
-    };
-
-    let embed_args = arguments.len() > MAX_DIRECT_ARGS
-        || arguments.iter().any(|a| a.len() > MAX_ARGV_ELEMENT_BYTES);
-    let embedded_storage;
-    let (script, arguments): (&str, &[&str]) = if embed_args {
-        embedded_storage = embed_args_in_script(script, arguments);
-        (&embedded_storage, &[])
-    } else {
-        (script, arguments)
-    };
-
-    let args_bytes: usize = arguments.iter().map(|a| a.len()).sum();
-    let (argv, stdin_bytes) = if script.len() <= MAX_ARGV_ELEMENT_BYTES
-        && script.len().saturating_add(args_bytes) <= MAX_DIRECT_PAYLOAD_BYTES
-    {
-        let mut argv = Vec::with_capacity(4 + arguments.len());
-        argv.push("/bin/sh".to_owned());
-        argv.push("-c".to_owned());
-        argv.push(script.to_owned());
-        argv.push("hack-local".to_owned());
-        for arg in arguments {
-            argv.push((*arg).to_owned());
-        }
-        (argv, Vec::new())
-    } else if script.len() <= MAX_STDIN_BYTES
-        && script
-            .len()
-            .saturating_add(STDIN_SCRIPT_WRAPPER.len())
-            .saturating_add(args_bytes)
-            <= MAX_DIRECT_PAYLOAD_BYTES
-    {
-        let mut argv = Vec::with_capacity(4 + arguments.len());
-        argv.push("/bin/sh".to_owned());
-        argv.push("-c".to_owned());
-        argv.push(STDIN_SCRIPT_WRAPPER.to_owned());
-        argv.push("hack-local".to_owned());
-        for arg in arguments {
-            argv.push((*arg).to_owned());
-        }
-        (argv, script.as_bytes().to_vec())
-    } else {
-        return SettledExec::NotSent;
-    };
-
+    let (argv, stdin_bytes) = prepare_launcher_payload(&session, script, arguments, input)?;
     let (handle, start_reply) = match admit_start(path, &mut session, argv, stdin_bytes, deadline) {
         AdmitStartOutcome::Reply(handle, reply) => (handle, reply),
-        AdmitStartOutcome::PreSendErr(_) => return SettledExec::NotSent,
-        AdmitStartOutcome::SendErr(_) => return SettledExec::Uncertain,
-    };
-
-    let mut poll_delay = POLL_INITIAL;
-    let code = match start_reply {
-        Response::Exited { code } => code,
-        Response::SpawnFailed {} => {
-            let _ = session.execute(&Request::Release { handle });
-            return SettledExec::NotSent;
-        }
-        Response::Running {} => loop {
-            if remaining_until(deadline, "Guest settled exec deadline exceeded.").is_err() {
-                return SettledExec::Uncertain;
-            }
-            thread::sleep(poll_delay);
-            poll_delay = (poll_delay * 2).min(POLL_MAX);
-            match session.execute(&Request::Inspect {
-                handle: handle.clone(),
-            }) {
-                Ok(Response::Running {}) => continue,
-                Ok(Response::Exited { code }) => break code,
-                Ok(Response::SpawnFailed {}) => {
-                    let _ = session.execute(&Request::Release { handle });
-                    return SettledExec::NotSent;
-                }
-                Ok(Response::Signaled { .. }) => {
-                    let _ = session.execute(&Request::Release { handle });
-                    return SettledExec::Uncertain;
-                }
-                Ok(_) | Err(_) => return SettledExec::Uncertain,
-            }
-        },
-        Response::Signaled { .. } => {
-            let _ = session.execute(&Request::Release { handle });
-            return SettledExec::Uncertain;
-        }
-        _ => return SettledExec::Uncertain,
-    };
-
-    let stdout_result = read_stream_bounded(&mut session, &handle, Stream::Stdout, deadline);
-    let _ = session.execute(&Request::Release { handle });
-    if Instant::now() >= deadline {
-        return SettledExec::Uncertain;
-    }
-    let exit_code = i64::from(code);
-    if exit_code == GUEST_IDENTITY_REFUSED {
-        return SettledExec::IdentityMismatch;
-    }
-    if exit_code == 0 {
-        let Ok(stdout_bytes) = stdout_result else {
-            return SettledExec::Uncertain;
-        };
-        return match String::from_utf8(stdout_bytes) {
-            Ok(stdout) => SettledExec::CompletedOk(stdout),
-            Err(_) => SettledExec::Uncertain,
-        };
-    }
-    if (1..=127).contains(&exit_code) && exit_code != GUEST_EXEC_TIMED_OUT {
-        SettledExec::CompletedFailed(exit_code)
-    } else {
-        SettledExec::Uncertain
-    }
-}
-
-fn stage_temp_file(
-    socket_path: &Path,
-    session: &mut Session<'_>,
-    prefix: &str,
-    data: &[u8],
-    deadline: Instant,
-) -> Result<String, CandidateError> {
-    let created = start_and_wait(
-        socket_path,
-        session,
-        vec![
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            r#"umask 077; mktemp "/tmp/${1}.XXXXXX""#.to_owned(),
-            "hack-local".to_owned(),
-            prefix.to_owned(),
-        ],
-        Vec::new(),
-        false,
-        deadline,
-    )?;
-    let path = created.trim().to_owned();
-    if !path.starts_with("/tmp/") || path.contains('\n') || path.contains('\0') {
-        return Err(protocol_uncertain(
-            "Guest agent returned unexpected staged temp file path.",
-        ));
-    }
-    for chunk in data.chunks(STAGE_CHUNK_BYTES) {
-        if let Err(err) = start_and_wait(
-            socket_path,
-            session,
-            vec![
-                "/bin/sh".to_owned(),
-                "-c".to_owned(),
-                r#"test ! -L "$1"; test -f "$1"; cat >> "$1""#.to_owned(),
-                "hack-local".to_owned(),
-                path.clone(),
-            ],
-            chunk.to_vec(),
-            false,
-            deadline,
-        ) {
-            cleanup_temp_files(socket_path, session, &[&path], deadline);
-            return Err(err);
-        }
-    }
-    Ok(path)
-}
-
-fn cleanup_temp_files(
-    socket_path: &Path,
-    session: &mut Session<'_>,
-    paths: &[&str],
-    deadline: Instant,
-) {
-    let mut argv = Vec::with_capacity(4 + paths.len());
-    argv.push("/bin/sh".to_owned());
-    argv.push("-c".to_owned());
-    argv.push(r#"rm -f -- "$@""#.to_owned());
-    argv.push("hack-local".to_owned());
-    for p in paths {
-        argv.push((*p).to_owned());
-    }
-    let _ = start_and_wait(socket_path, session, argv, Vec::new(), false, deadline);
-}
-
-fn start_and_wait(
-    socket_path: &Path,
-    session: &mut Session<'_>,
-    argv: Vec<String>,
-    stdin_bytes: Vec<u8>,
-    background: bool,
-    deadline: Instant,
-) -> Result<String, CandidateError> {
-    let (handle, start_reply) = match admit_start(socket_path, session, argv, stdin_bytes, deadline)
-    {
-        AdmitStartOutcome::Reply(handle, reply) => (handle, reply),
-        AdmitStartOutcome::PreSendErr(err) | AdmitStartOutcome::SendErr(err) => {
-            return Err(err);
-        }
+        AdmitStartOutcome::PreSendErr(err) | AdmitStartOutcome::SendErr(err) => return Err(err),
     };
 
     if background {
@@ -798,16 +471,22 @@ fn start_and_wait(
         },
     };
 
-    let stdout_bytes = read_stream_bounded(session, &handle, Stream::Stdout, deadline)?;
+    // An acknowledged identity refusal must survive even if output is unavailable.
+    // A resumed stop can treat an uncertain or generic command failure as a quiesce stall.
+    if outcome.map(i64::from) == Ok(GUEST_IDENTITY_REFUSED) {
+        let _ = session.execute(&Request::Release { handle });
+        return Err(CandidateError::new(
+            "guest_identity_mismatch",
+            "Guest owner, boot or engine identity does not match the receipt; phase retained. Guest output omitted.",
+        ));
+    }
+
+    let stdout_bytes = read_stream_bounded(&mut session, &handle, Stream::Stdout, deadline)?;
     let _ = session.execute(&Request::Release { handle });
 
     match outcome {
         Ok(0) => String::from_utf8(stdout_bytes)
             .map_err(|_| protocol_uncertain("Guest command returned non-UTF-8 stdout.")),
-        Ok(code) if i64::from(code) == GUEST_IDENTITY_REFUSED => Err(CandidateError::new(
-            "guest_identity_mismatch",
-            "Guest owner, boot or engine identity does not match the receipt; phase retained. Guest output omitted.",
-        )),
         Ok(code) => Err(CandidateError::new(
             "guest_command_failed",
             format!("Guest command exited with status {code}."),
@@ -815,6 +494,103 @@ fn start_and_wait(
         Err(signal) => Err(protocol_uncertain(format!(
             "Guest command terminated by signal {signal}."
         ))),
+    }
+}
+
+/// Execute a synchronous guest script over `hack-vm-protocol` v2 while preserving the
+/// [`SettledExec`] distinction between proven pre-send failure (`NotSent`), confirmed normal
+/// exit (`CompletedOk` / `CompletedFailed` / `IdentityMismatch`), and uncertain outcomes
+/// (`Uncertain`) such as timeouts, disconnects, signals, or exit 124.
+pub(super) fn exec_settled_until(
+    path: &Path,
+    script: &str,
+    arguments: &[&str],
+    deadline: Instant,
+) -> SettledExec {
+    if script.contains('\0') || arguments.iter().any(|a| a.contains('\0')) {
+        return SettledExec::NotSent;
+    }
+    let Ok(stream) = connect_until(path, deadline) else {
+        return SettledExec::NotSent;
+    };
+    let Ok(rem) = remaining_until(deadline, "Guest settled exec handshake deadline exceeded.")
+    else {
+        return SettledExec::NotSent;
+    };
+    let Ok(mut session) = Session::ready(&stream, rem) else {
+        return SettledExec::NotSent;
+    };
+    let Ok((argv, stdin_bytes)) = prepare_launcher_payload(&session, script, arguments, None)
+    else {
+        return SettledExec::NotSent;
+    };
+
+    let (handle, start_reply) = match admit_start(path, &mut session, argv, stdin_bytes, deadline) {
+        AdmitStartOutcome::Reply(handle, reply) => (handle, reply),
+        AdmitStartOutcome::PreSendErr(_) => return SettledExec::NotSent,
+        AdmitStartOutcome::SendErr(_) => return SettledExec::Uncertain,
+    };
+
+    let mut poll_delay = POLL_INITIAL;
+    let code = match start_reply {
+        Response::Exited { code } => code,
+        Response::SpawnFailed {} => {
+            let _ = session.execute(&Request::Release { handle });
+            return SettledExec::NotSent;
+        }
+        Response::Running {} => loop {
+            if remaining_until(deadline, "Guest settled exec deadline exceeded.").is_err() {
+                return SettledExec::Uncertain;
+            }
+            thread::sleep(poll_delay);
+            poll_delay = (poll_delay * 2).min(POLL_MAX);
+            match session.execute(&Request::Inspect {
+                handle: handle.clone(),
+            }) {
+                Ok(Response::Running {}) => continue,
+                Ok(Response::Exited { code }) => break code,
+                Ok(Response::SpawnFailed {}) => {
+                    let _ = session.execute(&Request::Release { handle });
+                    return SettledExec::NotSent;
+                }
+                Ok(Response::Signaled { .. }) => {
+                    let _ = session.execute(&Request::Release { handle });
+                    return SettledExec::Uncertain;
+                }
+                Ok(_) | Err(_) => return SettledExec::Uncertain,
+            }
+        },
+        Response::Signaled { .. } => {
+            let _ = session.execute(&Request::Release { handle });
+            return SettledExec::Uncertain;
+        }
+        _ => return SettledExec::Uncertain,
+    };
+
+    let exit_code = i64::from(code);
+    if exit_code == GUEST_IDENTITY_REFUSED {
+        let _ = session.execute(&Request::Release { handle });
+        return SettledExec::IdentityMismatch;
+    }
+
+    let stdout_result = read_stream_bounded(&mut session, &handle, Stream::Stdout, deadline);
+    let _ = session.execute(&Request::Release { handle });
+    if Instant::now() >= deadline {
+        return SettledExec::Uncertain;
+    }
+    if exit_code == 0 {
+        let Ok(stdout_bytes) = stdout_result else {
+            return SettledExec::Uncertain;
+        };
+        return match String::from_utf8(stdout_bytes) {
+            Ok(stdout) => SettledExec::CompletedOk(stdout),
+            Err(_) => SettledExec::Uncertain,
+        };
+    }
+    if (1..=127).contains(&exit_code) && exit_code != GUEST_EXEC_TIMED_OUT {
+        SettledExec::CompletedFailed(exit_code)
+    } else {
+        SettledExec::Uncertain
     }
 }
 
@@ -950,8 +726,10 @@ pub(super) fn shutdown(
 mod tests {
     use super::*;
     use hack_vm_protocol::client::Exchange;
-    use hack_vm_protocol::{ALL_CAPABILITIES, Frame, VERSION, read_frame, write_frame};
+    use hack_vm_protocol::{ALL_CAPABILITIES, Frame, MAX_FRAME, VERSION, read_frame, write_frame};
+    use std::io::Write;
     use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -959,7 +737,10 @@ mod tests {
     const TEST_INCARNATION: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    fn spawn_v2_mock<F>(handler: F) -> (std::path::PathBuf, thread::JoinHandle<()>)
+    fn spawn_v2_mock<F>(
+        max_frame: usize,
+        handler: F,
+    ) -> (std::path::PathBuf, thread::JoinHandle<()>)
     where
         F: Fn(Request) -> Option<Response> + Send + 'static,
     {
@@ -985,7 +766,7 @@ mod tests {
                     Request::Hello { .. } => Response::Welcome {
                         version: VERSION,
                         capabilities: ALL_CAPABILITIES,
-                        max_frame: 65536,
+                        max_frame: max_frame as u32,
                         max_jobs: 16,
                         output_retention: 65536,
                         boot: TEST_BOOT.to_owned(),
@@ -1012,83 +793,27 @@ mod tests {
         (sock, handle)
     }
 
-    #[test]
-    fn v2_ping_and_exec_roundtrip_with_stdin() {
-        let (sock, server) = spawn_v2_mock(|req| match req {
-            Request::Start { stdin, .. } => {
-                assert_eq!(stdin, b"secret-input");
-                Some(Response::Exited { code: 0 })
-            }
-            Request::Output { .. } => Some(Response::Output {
-                start_offset: 0,
-                bytes: b"hello-from-v2\n".to_vec(),
-                eof: true,
-                truncated: false,
-            }),
-            Request::Release { .. } => Some(Response::Released {}),
-            _ => Some(Response::Invalid {}),
-        });
-        let out = exec_input_until(
-            &sock,
-            "cat",
-            &[],
-            false,
-            Some("secret-input"),
-            Instant::now() + Duration::from_secs(5),
-        )
-        .expect("v2 exec should succeed");
-        assert_eq!(out, "hello-from-v2\n");
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    fn run_launcher(argv: &[String], stdin: &[u8]) -> Vec<u8> {
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("PATH", GUEST_PATH)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
     }
 
-    #[test]
-    fn v2_release_guest_cache_uses_native_memory_reclaim() {
-        let (sock, server) = spawn_v2_mock(|req| match req {
-            Request::VerifyOwner { expected_token } => {
-                assert_eq!(expected_token, "owner-tok");
-                Some(Response::BootstrapOk {
-                    detail: "verified".to_owned(),
-                })
-            }
-            Request::MemoryReclaim {
-                sync_first: true,
-                drop_caches: 3,
-                compact: true,
-            } => Some(Response::MemoryReclaimed {
-                reclaimed_kib: 4096,
-                available_after_kib: 1_000_000,
-            }),
-            _ => Some(Response::Invalid {}),
-        });
-        release_guest_cache(&sock, "owner-tok", TEST_BOOT).expect("cache release should succeed");
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
-    }
-
-    #[test]
-    fn v2_release_guest_cache_rejects_mismatched_boot_id() {
-        let (sock, server) = spawn_v2_mock(|_| Some(Response::Invalid {}));
-        let err = release_guest_cache(&sock, "owner-tok", "99999999-9999-9999-9999-999999999999")
-            .expect_err("mismatched boot id must fail");
-        assert_eq!(err.code, "agent_protocol_uncertain");
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
-    }
-
-    /// Spawn a real `hack-vm-protocol` wire server that executes `Request::Start` with
-    /// `/bin/sh` locally, enforcing the real 4096-byte argv and 32 KiB stdin wire bounds.
     fn spawn_v2_shell_server() -> (std::path::PathBuf, thread::JoinHandle<()>) {
-        use std::collections::HashMap;
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        use std::sync::Mutex;
-
         let outputs: std::sync::Arc<Mutex<HashMap<String, Vec<u8>>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
         let outputs_clone = std::sync::Arc::clone(&outputs);
 
-        spawn_v2_mock(move |req| match req {
+        spawn_v2_mock(MAX_FRAME, move |req| match req {
             Request::Start {
                 handle,
                 argv,
@@ -1138,86 +863,160 @@ mod tests {
     }
 
     #[test]
-    fn v2_exec_handles_scripts_over_4096_bytes_with_arguments_and_exit_codes() {
-        let padding = "# ".to_owned() + &"a".repeat(5000) + "\n";
-        let script = format!("{padding}printf 'args=%s:%s\\n' \"$1\" \"$2\"\n");
-        assert!(script.len() > MAX_ARGV_ELEMENT_BYTES);
-
-        let (sock, server) = spawn_v2_shell_server();
+    fn v2_ping_and_exec_roundtrip_with_stdin() {
+        // NUL, leading whitespace and a missing final newline must survive.
+        let input = " value\0\n  tail";
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert!(!argv.iter().any(|arg| arg.contains(input)));
+                assert_eq!(stdin, b"3\ncat value\0\n  tail");
+                assert_eq!(run_launcher(&argv, &stdin), input.as_bytes());
+                Some(Response::Exited { code: 0 })
+            }
+            Request::Output { .. } => Some(Response::Output {
+                start_offset: 0,
+                bytes: b"hello-from-v2\n".to_vec(),
+                eof: true,
+                truncated: false,
+            }),
+            Request::Release { .. } => Some(Response::Released {}),
+            _ => Some(Response::Invalid {}),
+        });
         let out = exec_input_until(
             &sock,
-            &script,
-            &["first-arg", "second-arg"],
-            false,
-            None,
-            Instant::now() + Duration::from_secs(10),
-        )
-        .expect("script >4096 bytes should succeed via stdin delivery");
-        assert_eq!(out, "args=first-arg:second-arg\n");
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
-
-        let failing_script = format!("{padding}exit 42\n");
-        let (sock2, server2) = spawn_v2_shell_server();
-        let err = exec_input_until(
-            &sock2,
-            &failing_script,
+            "cat",
             &[],
             false,
-            None,
-            Instant::now() + Duration::from_secs(10),
+            Some(input),
+            Instant::now() + Duration::from_secs(5),
         )
-        .expect_err("nonzero exit code must propagate");
-        assert_eq!(err.code, "guest_command_failed");
-        assert!(
-            err.message.as_str().contains("42"),
-            "expected exit code 42 in message, got {}",
-            err.message.as_str()
-        );
-        server2.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock2.parent().unwrap());
+        .expect("v2 exec should succeed");
+        assert_eq!(out, "hello-from-v2\n");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
-    fn v2_exec_handles_large_script_with_stdin_and_stdin_over_32kib() {
-        let padding = "# ".to_owned() + &"b".repeat(5000) + "\n";
-        let script = format!("{padding}printf '%s:' \"$1\"; wc -c | tr -d ' '\n");
-        let large_input = "x".repeat(42_000);
-        assert!(script.len() > MAX_ARGV_ELEMENT_BYTES);
-        assert!(large_input.len() > MAX_STDIN_BYTES);
-
-        let (sock, server) = spawn_v2_shell_server();
-        let out = exec_input_until(
+    fn v2_exec_keeps_long_script_out_of_argv() {
+        let script = format!(
+            "#{}\nprintf '%s\\n' \"$0\" \"$1\" \"$2\"\n",
+            "é".repeat(20_000)
+        );
+        let expected = script.clone();
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert!(argv.iter().all(|arg| arg.len() <= 4096));
+                let prefix = format!("{}\n", expected.len());
+                let body = stdin.strip_prefix(prefix.as_bytes()).unwrap();
+                assert_eq!(body, expected.as_bytes());
+                assert_eq!(run_launcher(&argv, &stdin), b"hack-local\na b\n\n");
+                Some(Response::Exited { code: 0 })
+            }
+            Request::Output { .. } => Some(Response::Output {
+                start_offset: 0,
+                bytes: Vec::new(),
+                eof: true,
+                truncated: false,
+            }),
+            Request::Release { .. } => Some(Response::Released {}),
+            other => panic!("Unexpected request: {other:?}"),
+        });
+        exec_input_until(
             &sock,
             &script,
-            &["tag"],
-            false,
-            Some(&large_input),
-            Instant::now() + Duration::from_secs(15),
-        )
-        .expect("oversized script + >32 KiB stdin should succeed via chunked staging");
-        assert_eq!(out.trim(), "tag:42000");
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
-
-        let huge_script = format!(
-            "{}printf 'huge=%s\\n' \"$1\"\n",
-            "# ".to_owned() + &"c".repeat(36_000) + "\n"
-        );
-        assert!(huge_script.len() > MAX_STDIN_BYTES);
-        let (sock2, server2) = spawn_v2_shell_server();
-        let out2 = exec_input_until(
-            &sock2,
-            &huge_script,
-            &["ok"],
+            &["a b", ""],
             false,
             None,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + Duration::from_secs(5),
         )
-        .expect(">32 KiB script should succeed via chunked staging");
-        assert_eq!(out2, "huge=ok\n");
-        server2.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock2.parent().unwrap());
+        .expect("long script should reach and run in the launcher");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_exec_rejects_script_and_input_over_negotiated_frame() {
+        for max_frame in [48 * 1024, MAX_FRAME] {
+            let script = "#".repeat(max_frame - 256);
+            let input = "x".repeat(256);
+            let (sock, server) = spawn_v2_mock(max_frame, |req| {
+                panic!("Oversized request was sent: {req:?}");
+            });
+            let err = exec_input_until(
+                &sock,
+                &script,
+                &[],
+                false,
+                Some(&input),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect_err("frame must leave room for overhead");
+            assert_eq!(err.code, "guest_command_too_large");
+            assert!(err.message.contains("negotiated Start frame limit"));
+            assert!(err.message_fixed);
+            server.join().unwrap();
+            let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn v2_exec_preserves_guest_identity_refusal_without_reading_output() {
+        let code = GUEST_IDENTITY_REFUSED as i32;
+        for exits_at_start in [true, false] {
+            let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+                Request::Start { .. } if exits_at_start => Some(Response::Exited { code }),
+                Request::Start { .. } => Some(Response::Running {}),
+                Request::Inspect { .. } => Some(Response::Exited { code }),
+                Request::Release { .. } => Some(Response::Released {}),
+                other => panic!("Unexpected request after identity refusal: {other:?}"),
+            });
+            let error = exec_input_until(
+                &sock,
+                "exit 86",
+                &[],
+                false,
+                None,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect_err("reserved status must retain the identity refusal");
+            assert_eq!(error.code, "guest_identity_mismatch");
+            server.join().unwrap();
+            let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn v2_release_guest_cache_uses_native_memory_reclaim() {
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { expected_token } => {
+                assert_eq!(expected_token, "owner-tok");
+                Some(Response::BootstrapOk {
+                    detail: "verified".to_owned(),
+                })
+            }
+            Request::MemoryReclaim {
+                sync_first: true,
+                drop_caches: 3,
+                compact: true,
+            } => Some(Response::MemoryReclaimed {
+                reclaimed_kib: 4096,
+                available_after_kib: 1_000_000,
+            }),
+            _ => Some(Response::Invalid {}),
+        });
+        release_guest_cache(&sock, "owner-tok", TEST_BOOT).expect("cache release should succeed");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_release_guest_cache_rejects_mismatched_boot_id() {
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, |_| Some(Response::Invalid {}));
+        let err = release_guest_cache(&sock, "owner-tok", "99999999-9999-9999-9999-999999999999")
+            .expect_err("mismatched boot id must fail");
+        assert_eq!(err.code, "agent_protocol_uncertain");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1252,7 +1051,7 @@ mod tests {
             Some("payload-data"),
             Instant::now() + Duration::from_secs(10),
         )
-        .expect("oversized >4096-byte arg with stdin should succeed via staged script");
+        .expect("oversized >4096-byte arg with stdin should succeed in one RPC");
         assert_eq!(
             out2,
             format!("len={};a2=;stdin=payload-data", big_arg.len())
@@ -1320,7 +1119,7 @@ mod tests {
                             Request::Hello { .. } => Response::Welcome {
                                 version: VERSION,
                                 capabilities: ALL_CAPABILITIES,
-                                max_frame: 65536,
+                                max_frame: MAX_FRAME as u32,
                                 max_jobs: 16,
                                 output_retention: 65536,
                                 boot: TEST_BOOT.to_owned(),
@@ -1343,7 +1142,6 @@ mod tests {
                                 } else {
                                     *guard = Some(counter);
                                     drop(guard);
-                                    // Simulate short work after admission without holding the server watermark lock.
                                     thread::sleep(Duration::from_millis(5));
                                     let tag = argv.last().cloned().unwrap_or_default();
                                     out_map.lock().unwrap().insert(
@@ -1416,24 +1214,10 @@ mod tests {
     }
 
     #[test]
-    fn v2_exec_maps_exit_86_to_guest_identity_mismatch_and_retries_full() {
-        let (sock, server) = spawn_v2_shell_server();
-        let err = exec_input_until(
-            &sock,
-            "exit 86",
-            &[],
-            false,
-            None,
-            Instant::now() + Duration::from_secs(5),
-        )
-        .expect_err("exit 86 must map to guest_identity_mismatch");
-        assert_eq!(err.code, "guest_identity_mismatch");
-        server.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
-
+    fn v2_exec_retries_transient_full_response() {
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let attempts_clone = std::sync::Arc::clone(&attempts);
-        let (sock2, server2) = spawn_v2_mock(move |req| match req {
+        let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
             Request::Start { .. } => {
                 let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
                 if n < 2 {
@@ -1452,7 +1236,7 @@ mod tests {
             _ => Some(Response::Invalid {}),
         });
         let out = exec_input_until(
-            &sock2,
+            &sock,
             "true",
             &[],
             false,
@@ -1462,8 +1246,8 @@ mod tests {
         .expect("transient Response::Full should be retried until a slot frees");
         assert_eq!(out, "after-full\n");
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        server2.join().unwrap();
-        let _ = std::fs::remove_dir_all(sock2.parent().unwrap());
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
     }
 
     #[test]
@@ -1545,7 +1329,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(sock_to.parent().unwrap());
 
         // Signaled => Uncertain
-        let (sock_sig, srv_sig) = spawn_v2_mock(|req| match req {
+        let (sock_sig, srv_sig) = spawn_v2_mock(MAX_FRAME, |req| match req {
             Request::Start { .. } => Some(Response::Signaled { signal: 9 }),
             Request::Release { .. } => Some(Response::Released {}),
             _ => Some(Response::Invalid {}),

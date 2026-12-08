@@ -1407,7 +1407,15 @@ describe("hosted test CI fan-in", () => {
       "${{ needs.changes.outputs.claude_plugins != 'false' }}"
     );
     expect(validatePlugins?.run).toBe("bun run validate:claude-plugins");
-    for (const step of steps.slice(5)) {
+    expect(steps[5]?.name).toBe("Install dependencies");
+    expect(steps[5]?.if).toBe(
+      "${{ needs.changes.outputs.test_focus != '' || needs.changes.outputs.no_docker == 'true' }}"
+    );
+    expect(steps[6]?.name).toBe("Test global commands without Docker on PATH");
+    expect(steps[6]?.if).toBe(
+      "${{ needs.changes.outputs.no_docker == 'true' }}"
+    );
+    for (const step of steps.slice(7)) {
       expect(step.if).toBe("${{ needs.changes.outputs.test_focus != '' }}");
     }
     const run = steps.find((step) => step.name === "Focused tests");
@@ -1431,6 +1439,7 @@ describe("hosted test CI fan-in", () => {
       "config-compiler",
       "guest-protocol",
       "resource-e2e",
+      "docker-e2e",
     ]);
     expect(fanIn?.if).toBe("${{ always() }}");
     const gate = fanIn?.steps.find(
@@ -1453,12 +1462,16 @@ describe("hosted test CI fan-in", () => {
       "${{ needs.linux-process-lifetime.result }}"
     );
     expect(gate?.env?.LIFETIME_ENABLED).toBe(
-      "${{ needs.changes.outputs.docker_suite }}"
+      "${{ needs.changes.outputs.docker_tier }}"
     );
     expect(gate?.env?.RESOURCE_RESULT).toBe("${{ needs.resource-e2e.result }}");
     expect(gate?.env?.RESOURCE_ENABLED).toBe(
       "${{ needs.changes.outputs.resource_e2e }}"
     );
+    expect(gate?.env?.PR_DOCKER_ENABLED).toBe(
+      "${{ github.event_name == 'pull_request' && needs.changes.outputs.docker_suite == 'true' }}"
+    );
+    expect(gate?.env?.DOCKER_RESULT).toBe("${{ needs.docker-e2e.result }}");
     expect(gate?.run).toContain('if [ "$SHARD_RESULT" != "success" ]; then');
     expect(gate?.run).toContain("exit 1");
     if (!gate?.run) {
@@ -1505,6 +1518,7 @@ describe("hosted test CI fan-in", () => {
           LIFETIME_RESULT: "skipped",
           RESOURCE_ENABLED: "false",
           RESOURCE_RESULT: "skipped",
+          PR_DOCKER_ENABLED: "false",
         },
         stdout: "ignore",
         timeout: 5000,
@@ -1542,6 +1556,7 @@ describe("hosted test CI fan-in", () => {
             RESOURCE_RESULT: "skipped",
             COMPILER_ENABLED: "false",
             COMPILER_RESULT: "skipped",
+            PR_DOCKER_ENABLED: "false",
             [`${job}_ENABLED`]: enabled,
             [`${job}_RESULT`]: result,
           },

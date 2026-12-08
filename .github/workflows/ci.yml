@@ -66,6 +66,8 @@ jobs:
       selection_mode: ${{ steps.scope.outputs.selection_mode }}
       ci_evidence: ${{ steps.scope.outputs.ci_evidence }}
       docker_suite: ${{ steps.scope.outputs.docker_suite }}
+      docker_tier: ${{ steps.scope.outputs.docker_tier || steps.scope.outputs.docker_suite }}
+      no_docker: ${{ steps.scope.outputs.no_docker }}
       resource_e2e: ${{ steps.scope.outputs.resource_e2e }}
       guest_hosts: ${{ steps.scope.outputs.defer_macos == 'true' && '[{"os":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest"},{"os":"macos-latest"}]' }}
       defer_macos: ${{ steps.scope.outputs.defer_macos }}
@@ -101,14 +103,17 @@ jobs:
           # This guard is independent of the selector and its fallback list.
           full=false
           docker_exempt=false
+          env_init_e2e=false
+          no_docker=false
+          pr_paths=false
           linux_rust=false
           relocated_cli=false
           resource_e2e=false
           base=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             parents=$(git rev-list --parents -n 1 HEAD) || parents=""
-            read -r tip base head extra <<< "$parents"
-            if [ "$PR_FULL" = "true" ] || [ "$PR_BASE_REF" = "main" ] || [ -z "$base" ] || [ -z "$head" ] || [ -n "$extra" ]; then
+            read -r _ base head extra <<< "$parents"
+            if [ -z "$base" ] || [ -z "$head" ] || [ -n "$extra" ]; then
               full=true
             fi
           elif [ "$EVENT_NAME" = "push" ] && [ "$CI_REF" = "refs/heads/next" ]; then
@@ -128,13 +133,31 @@ jobs:
             else
               if [ ! -s "$RUNNER_TEMP/ci-paths" ]; then
                 full=true
-              elif [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_BASE_REF" = "next" ]; then
-                docker_exempt=true
+              elif [ "$EVENT_NAME" = "pull_request" ]; then
+                pr_paths=true
+                if [ "$PR_BASE_REF" = "next" ]; then docker_exempt=true; fi
               fi
               while IFS= read -r -d '' path; do
                 case "$path" in
                   scripts/lib/tla-runtime-models.ts|tests/models/*|packages/runtime-core/*|docs/*) ;;
                   *) docker_exempt=false ;;
+                esac
+                case "$path" in
+                  src/commands/env.ts|src/commands/env-migrate.ts|src/commands/project.ts|\
+                  src/lib/project-env-*.ts|src/lib/doctor-env-key.ts|src/lib/doctor-secret-integrity.ts|\
+                  src/lib/env.ts|src/lib/hack-env*.ts|src/lib/env-layer-*.ts|src/lib/env-migration*.ts|\
+                  src/lib/env-hydrate-input.ts|src/lib/env-value-stdin.ts|src/lib/legacy-env-cleanup-receipt.ts|\
+                  src/lib/private-env-file.ts|src/lib/secret-store*.ts|src/lib/keychain.ts|src/lib/native-keychain.ts|\
+                  src/lib/secret-sources.ts|src/lib/secrets-hygiene.ts|src/lib/upgrade-key-permissions.ts|\
+                  src/lib/compose-env-at-rest.ts|src/lib/compose-managed-env.ts|\
+                  src/lib/native-compose-adoption-env-inputs.ts|\
+                  src/init/*|src/lib/init-existing-project.ts|src/agents/init-*.ts|tests/e2e/*)
+                    env_init_e2e=true ;;
+                esac
+                case "$path" in
+                  src/commands/global*.ts|src/lib/shell.ts|tests/global-command.test.ts|tests/global-command.macos.test.ts|tests/native-first-run.test.ts|\
+                  tests/helpers/scoped-module-mock.ts|tests/helpers/case-executables.ts|tests/preload.ts|bunfig.toml|.github/workflows/ci.yml)
+                    no_docker=true ;;
                 esac
                 case "$path" in
                   src/lib/resource*|src/commands/resources.ts|apps/desktop/*/src/resource*|apps/desktop/core/tests/resource_inventory_cli.rs|apps/desktop/screenshots/resources-inventory-*|tests/e2e/resource-inventory.test.ts)
@@ -170,6 +193,10 @@ jobs:
                 full=true
               fi
             fi
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_FULL" = "true" ] || [ "$PR_BASE_REF" = "main" ]; }; then
+            full=true
+            docker_exempt=false
           fi
           if [ "$full" = "true" ]; then
             evidence=scoped
@@ -257,8 +284,18 @@ jobs:
               fi
             fi
             if [ "$e2e" != "true" ]; then echo 'docker_suite=false' >> "$GITHUB_OUTPUT"; fi
-            printf 'build_smoke=%s\n' "$builds" >> "$GITHUB_OUTPUT"
-            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
+            if [ "$PR_DRAFT" = "true" ]; then
+              no_docker=false
+            else
+              if [ "$pr_paths" != "true" ]; then no_docker=true; fi
+              if [ "$env_init_e2e" = "true" ]; then
+                # Preserve the original triggers for runtime images and process lifetime.
+                docker_tier=$(sed -n 's/^docker_suite=//p' "$GITHUB_OUTPUT" | tail -n 1)
+                printf 'docker_tier=%s\ndocker_suite=true\n' "$docker_tier" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+            printf 'build_smoke=%s\nno_docker=%s\n' "$builds" "$no_docker" >> "$GITHUB_OUTPUT"
+            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Env storage, init and E2E paths select Docker E2E. Global install inputs select Linux tests without Docker on PATH. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
           elif [ "$EVENT_NAME" != "merge_group" ]; then
             printf 'defer_macos=false\nbuild_smoke=true\n' >> "$GITHUB_OUTPUT"
           fi
@@ -717,7 +754,7 @@ jobs:
 
   runtime-images:
     needs: changes
-    if: ${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}
+    if: ${{ needs.changes.outputs.docker_tier == 'true' && needs.changes.outputs.draft != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1140,8 +1177,24 @@ jobs:
         if: ${{ needs.changes.outputs.claude_plugins != 'false' }}
         run: bun run validate:claude-plugins
       - name: Install dependencies
-        if: ${{ needs.changes.outputs.test_focus != '' }}
+        if: ${{ needs.changes.outputs.test_focus != '' || needs.changes.outputs.no_docker == 'true' }}
         run: bun install --frozen-lockfile
+      - name: Test global commands without Docker on PATH
+        if: ${{ needs.changes.outputs.no_docker == 'true' }}
+        shell: bash
+        run: |
+          bun_bin=$(command -v bun)
+          test_path=$(mktemp -d "$RUNNER_TEMP/no-docker-path.XXXXXX")
+          # Hosted Ubuntu has Docker in /usr/bin. Expose only the fixture's tools.
+          for tool in bash git id sh uname; do
+            ln -s "$(command -v "$tool")" "$test_path/$tool"
+          done
+          export PATH="$test_path"
+          "$bun_bin" --no-env-file -e 'if (Bun.which("docker") !== null) throw new Error("Docker must be absent from PATH");'
+          # Run each file in its own process, as the regular shards do.
+          for file in tests/global-command.test.ts tests/global-command.macos.test.ts tests/native-first-run.test.ts; do
+            "$bun_bin" --no-env-file test "$file"
+          done
       - name: Privacy check
         if: ${{ needs.changes.outputs.test_focus != '' }}
         run: bun run privacy:check
@@ -1206,7 +1259,10 @@ jobs:
     # succeed; when it runs a focus instead, the focused job must. A cancelled
     # result fails, as do a failure, a failed scope or any skip of
     # the job in scope still fails rather than surfacing as a skipped check.
-    needs: [changes, test-shard, test-focus, linux-process-lifetime, config-compiler, guest-protocol, resource-e2e]
+    # This dependency waits for Docker on any event that selects the shards.
+    # The result gates this required check on PRs; integration and release
+    # events continue to account for Docker via their workflow results.
+    needs: [changes, test-shard, test-focus, linux-process-lifetime, config-compiler, guest-protocol, resource-e2e, docker-e2e]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1225,8 +1281,10 @@ jobs:
           GUEST_RESULT: ${{ needs.guest-protocol.result }}
           COMPILER_ENABLED: ${{ needs.changes.outputs.compiler_hosts != '[]' }}
           COMPILER_RESULT: ${{ needs.config-compiler.result }}
-          LIFETIME_ENABLED: ${{ needs.changes.outputs.docker_suite }}
+          LIFETIME_ENABLED: ${{ needs.changes.outputs.docker_tier }}
           LIFETIME_RESULT: ${{ needs.linux-process-lifetime.result }}
+          PR_DOCKER_ENABLED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docker_suite == 'true' }}
+          DOCKER_RESULT: ${{ needs.docker-e2e.result }}
           RESOURCE_ENABLED: ${{ needs.changes.outputs.resource_e2e }}
           RESOURCE_RESULT: ${{ needs.resource-e2e.result }}
         run: |
@@ -1262,6 +1320,10 @@ jobs:
             true:success|false:skipped) ;;
             *) echo "Linux process lifetime evidence did not match its plan (enabled: $LIFETIME_ENABLED, result: $LIFETIME_RESULT)" >&2; exit 1 ;;
           esac
+          if [ "$PR_DOCKER_ENABLED" = "true" ] && [ "$DOCKER_RESULT" != "success" ]; then
+            echo "Docker E2E did not succeed (result: $DOCKER_RESULT)" >&2
+            exit 1
+          fi
           if [ "$SUITE" != "true" ]; then
             if [ -z "$TEST_FOCUS" ]; then
               echo "scope $SCOPE runs neither the bun shards nor a focus"
@@ -1298,7 +1360,7 @@ jobs:
 
   linux-process-lifetime:
     needs: changes
-    if: ${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}
+    if: ${{ needs.changes.outputs.docker_tier == 'true' && needs.changes.outputs.draft != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

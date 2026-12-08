@@ -16,6 +16,7 @@ import {
   NATIVE_RUN_EMPTY_SELECTION_REFUSAL,
 } from "../src/backends/native-project-one-off.ts";
 import { isRecord } from "../src/lib/guards.ts";
+import { NATIVE_AUTHORED_RESTART_NOTHING_RUNNING } from "../src/lib/native-authored-command.ts";
 import { nativeSetupScriptReply } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
@@ -538,27 +539,46 @@ test("ordinary source CLI down in a project that was never started says nothing 
   ]);
 });
 
-macTest(
-  "source CLI restart with no live hook owner refuses the stop half without compiler or runtime work",
-  async () => {
-    const selected = await fixture();
-    const value = await invoke({
-      selected,
-      args: ["restart"],
-      backend: "native",
-    });
-    expect(value.code).toBe(1);
-    expect(value.stdout + value.stderr).toContain("E_LIFECYCLE_FAILED");
-    expect(value.stdout + value.stderr).toContain("nothing was restarted");
-    expect(value.stdout + value.stderr).not.toContain("E_STARTUP_INCOMPLETE");
-    expect(
-      await Bun.file(join(selected.root, "compiler-called")).exists()
-    ).toBe(false);
-    expect(await readdir(join(selected.root, ".hack"))).toEqual([
-      "hack.project.json",
-    ]);
-  }
-);
+// HACK-3004: this project was never started, so `restart` has nothing to stop
+// and starts it. With this fixture's malformed project file the start fails,
+// and it fails as `hack up` does: same exit code and same error line, never
+// the stop refusal. Off macOS both commands get the platform refusal and no
+// note. The darwin child shows macOS's dispatch branches on any host.
+test.each(
+  PLATFORMS
+)("source CLI restart of a never-started project starts it on %s and reports what hack up reports", async (platform) => {
+  const up = await invoke({
+    selected: await fixture(),
+    args: ["up"],
+    backend: "native",
+    logger: "console",
+    platform,
+  });
+  const restart = await invoke({
+    selected: await fixture(),
+    args: ["restart"],
+    backend: "native",
+    logger: "console",
+    platform,
+  });
+  const upOutput = up.stdout + up.stderr;
+  const restartOutput = restart.stdout + restart.stderr;
+  const upError = FOREGROUND_ERROR.exec(upOutput)?.[1];
+  expect(upError).toBeDefined();
+  expect(restart.code).toBe(up.code);
+  expect(restart.code).toBe(1);
+  // A platform refusal may name its command.
+  expect(FOREGROUND_ERROR.exec(restartOutput)?.[1]).toBe(
+    upError?.replace("hack up:", "hack restart:")
+  );
+  expect(restartOutput).not.toContain("E_LIFECYCLE_FAILED");
+  expect(restartOutput).not.toContain("nothing was restarted");
+  const darwin = platform === "darwin" || process.platform === "darwin";
+  expect(restartOutput.includes(NATIVE_AUTHORED_RESTART_NOTHING_RUNNING)).toBe(
+    darwin
+  );
+  expect(upOutput).not.toContain(NATIVE_AUTHORED_RESTART_NOTHING_RUNNING);
+});
 
 macTest.each([
   // HACK-1312: with nothing retained, omitted-profile recovery is a no-op.

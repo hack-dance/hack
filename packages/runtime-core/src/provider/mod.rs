@@ -152,10 +152,10 @@ mod socket_requests;
 pub(crate) mod state;
 mod tree_witness;
 pub use lifecycle::{
-    AfterForcedStop, InterruptedOwners, LiveRuns, PreparedBaseBuilt, RuntimeStatus,
+    AfterForcedStop, InterruptedOwners, LiveRuns, PreparedBaseBuilt, RuntimeStatus, WarmUpOutcome,
     after_forced_stop, build_prepared_base, check_project_share, check_project_share_with_bridges,
     down, prepared_base_status, probe_with_profile, recover, remove_prepared_base,
-    repair_provider_trees, run_project, status, up, up_with_bridge, up_with_capabilities,
+    repair_provider_trees, run_project, status, up, up_warm, up_with_bridge, up_with_capabilities,
     up_with_minimum_bridges, up_with_network_sockets, up_with_prepared_base, up_with_profile,
     up_with_project_share, up_with_retained_project_share, up_with_socket_requests,
     up_with_sockets, upgrade_provider_tree, verify_prepared_base,

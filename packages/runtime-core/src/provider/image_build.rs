@@ -748,6 +748,27 @@ impl Flock {
         }
         Ok(file)
     }
+    fn open_existing(path: &Path) -> Result<Option<File>, CandidateError> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(state::io(error)),
+        };
+        let metadata = file.metadata().map_err(state::io)?;
+        // SAFETY: geteuid has no preconditions.
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(refusal("foreign_state", "Unsafe image build lock."));
+        }
+        Ok(Some(file))
+    }
     fn try_lock(file: File, operation: libc::c_int) -> Result<Option<Self>, CandidateError> {
         // SAFETY: `file` is a live owned descriptor; flock retains no pointers.
         if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
@@ -821,6 +842,23 @@ pub(super) fn wait_for_image_fence(
         "image-reclaim",
         || image_fence(candidate, libc::LOCK_SH),
     )
+}
+
+/// Non-blocking shared image fence for the warm fast path: opens existing coordination
+/// state without creating directories or lock files. If the lock is absent or reclaim/build
+/// holds the exclusive fence, returns `Ok(None)` so the caller falls back to full CLI ensure.
+pub(super) fn try_image_fence(
+    candidate: &Candidate,
+) -> Result<Option<impl Drop + use<>>, CandidateError> {
+    let root = builds_root(candidate);
+    if !root.try_exists().map_err(state::io)? {
+        return Ok(None);
+    }
+    state::check_private_directory(&root)?;
+    let Some(file) = Flock::open_existing(&root.join("active.lock"))? else {
+        return Ok(None);
+    };
+    Flock::try_lock(file, libc::LOCK_SH)
 }
 
 /// Refuse to stop the engine while a build operation is admitted. The caller holds the

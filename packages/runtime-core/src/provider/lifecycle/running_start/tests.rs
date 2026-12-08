@@ -113,7 +113,12 @@ impl Home {
 
     fn check(&self) -> Result<(), CandidateError> {
         let lease = state::Lock::acquire(&root(&self.candidate)).unwrap();
-        verify_trees(&self.candidate, &self.owner, &lease)
+        verify_trees(&self.candidate, &self.owner, &lease, true)
+    }
+
+    fn check_read_only(&self) -> Result<(), CandidateError> {
+        let lease = state::Lock::acquire(&root(&self.candidate)).unwrap();
+        verify_trees(&self.candidate, &self.owner, &lease, false)
     }
 
     /// Content proofs the check ran: zero means the cheap witness path was taken.
@@ -169,6 +174,18 @@ fn a_running_pool_without_a_witness_proves_its_trees_by_content_and_records_one(
     // Later commands of the same provider hash nothing.
     assert_eq!(home.proofs().unwrap(), 0);
     assert_eq!(home.proofs().unwrap(), 0);
+}
+
+#[test]
+fn read_only_tree_verification_writes_no_witness() {
+    let home = Home::new("read-only-no-witness");
+    assert!(home.witness().is_none());
+    assert!(!home.witness_path().exists());
+    let before = tree_witness::content_proofs();
+    home.check_read_only().unwrap();
+    assert_eq!(tree_witness::content_proofs() - before, 3);
+    assert!(home.witness().is_none());
+    assert!(!home.witness_path().exists());
 }
 
 #[test]
@@ -590,6 +607,176 @@ mod live {
             "amd64_emulation_restart_required"
         );
     }
+
+    #[test]
+    fn warm_up_falls_back_when_provider_socket_is_non_socket_or_needs_mode_repair() {
+        let mut live = running("warm-socket-audit");
+        let candidate = &live.home.candidate;
+        let mut owner = Owner::load(candidate).unwrap();
+        let data = owner.real_data_dir(candidate).unwrap();
+
+        // Replace the dummy child with one that holds storage.raw and overlay.raw open so
+        // `disk_audit::verify` succeeds inside `audit_with(..., Repair::Observe, ...)`.
+        let _ = live.child.kill();
+        let _ = live.child.wait();
+        let binary = super::super::binary(candidate);
+        let storage_fd = fs::File::open(data.join("storage.raw")).unwrap();
+        let overlay_fd = fs::File::open(data.join("overlay.raw")).unwrap();
+        live.child = Command::new(&binary)
+            .arg("120")
+            .stdin(storage_fd)
+            .stdout(overlay_fd)
+            .spawn()
+            .unwrap();
+        let observed = identity::observe(live.child.id() as i32).unwrap();
+        fs::write(
+            data.join("agent.pid"),
+            format!("{}\n{}\n", observed.pid, observed.start_micros),
+        )
+        .unwrap();
+        owner.process = Some(observed);
+        owner.save(candidate).unwrap();
+
+        // Populate a valid audited provider DB and agent.config.json so `audit_with`
+        // passes cleanly on the running pool before we perturb `docker.sock`.
+        let db_path =
+            root(candidate).join("home/Library/Application Support/smolvm/server/smolvm.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let record = json!({
+            "name": owner.machine,
+            "labels": { "hack-local.owner": owner.token },
+            "ssh_agent": false,
+            "network": false,
+            "ports": [],
+            "docker_socket": true,
+            "rosetta": false,
+            "mounts": [[artifact::engine_root(candidate), "/opt/hack-engine", true]],
+            "published_sockets": [],
+            "staged_mounts": [],
+            "remote_volumes": [],
+            "init": [],
+            "env": [],
+            "entrypoint": [],
+            "cmd": []
+        });
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL)")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO vms VALUES (?1, ?2)",
+            rusqlite::params![&owner.machine, serde_json::to_vec(&record).unwrap()],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE")
+            .unwrap();
+        drop(conn);
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let agent_config = json!({
+            "version": 1,
+            "mounts": [{
+                "source": artifact::engine_root(candidate),
+                "target": "/opt/hack-engine",
+                "read_only": true,
+                "staged": false
+            }],
+            "ports": [],
+            "resources": {
+                "cpus": owner.profile.cpus(),
+                "memory_mib": owner.profile.memory_mib(),
+                "gpu": false,
+                "cuda": false,
+                "rosetta": false,
+                "storage_gib": owner.profile.storage_gib(),
+                "overlay_gib": owner.profile.overlay_gib(),
+                "network": false
+            },
+            "forkable": false
+        });
+        fs::write(
+            data.join("agent.config.json"),
+            serde_json::to_vec(&agent_config).unwrap(),
+        )
+        .unwrap();
+
+        let call_up_warm = || {
+            up_warm(
+                candidate,
+                Profile::Development,
+                super::super::super::super::SocketRequests::default(),
+                Some(NetworkIntent::Isolated),
+                None,
+                super::super::super::super::prepared_start::Start::default(),
+            )
+            .unwrap()
+        };
+
+        // Without an existing operation.lock, warm probe falls back and never creates it.
+        let lock_path = root(candidate).join("operation.lock");
+        assert!(!lock_path.exists());
+        assert!(matches!(call_up_warm(), WarmUpOutcome::NeedsFullUp));
+        assert!(!lock_path.exists());
+
+        // Create a real private docker.sock and verify Repair::Observe audit passes cleanly.
+        let _seed_lock = state::Lock::acquire(&root(candidate)).unwrap();
+        drop(_seed_lock);
+        let docker_sock = data.join("docker.sock");
+        // Bind via a short /tmp symlink so long test fixture roots stay under macOS SUN_LEN.
+        let short_link = Path::new("/tmp").join(format!("hks-{}", std::process::id()));
+        let _ = fs::remove_file(&short_link);
+        std::os::unix::fs::symlink(&data, &short_link).unwrap();
+        let listener =
+            std::os::unix::net::UnixListener::bind(short_link.join("docker.sock")).unwrap();
+        fs::remove_file(&short_link).unwrap();
+        fs::set_permissions(&docker_sock, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut repaired = Vec::new();
+        super::super::audit_with(
+            candidate,
+            &owner,
+            super::super::Repair::Observe,
+            &mut repaired,
+        )
+        .unwrap();
+        assert!(repaired.is_empty());
+
+        // Case 1: owned docker.sock needing mode repair (0777) -> Repair::Observe refuses
+        // and leaves the mode untouched; up_warm falls back to NeedsFullUp without mutating it.
+        fs::set_permissions(&docker_sock, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            super::super::audit_with(
+                candidate,
+                &owner,
+                super::super::Repair::Observe,
+                &mut repaired
+            )
+            .unwrap_err()
+            .code,
+            "bridge_socket_identity"
+        );
+        assert!(repaired.is_empty());
+        assert!(matches!(call_up_warm(), WarmUpOutcome::NeedsFullUp));
+        assert_eq!(
+            fs::symlink_metadata(&docker_sock).unwrap().mode() & 0o777,
+            0o777
+        );
+
+        // Case 2: docker.sock replaced by a regular file -> Repair::Observe refuses and up_warm falls back.
+        drop(listener);
+        fs::remove_file(&docker_sock).unwrap();
+        fs::write(&docker_sock, b"not a socket").unwrap();
+        assert_eq!(
+            super::super::audit_with(
+                candidate,
+                &owner,
+                super::super::Repair::Observe,
+                &mut repaired
+            )
+            .unwrap_err()
+            .code,
+            "bridge_socket_identity"
+        );
+        assert!(matches!(call_up_warm(), WarmUpOutcome::NeedsFullUp));
+    }
 }
 
 #[test]
@@ -639,7 +826,7 @@ fn a_fifo_at_the_witness_path_is_refused_without_blocking() {
         let candidate = Candidate::discover(&directory).unwrap();
         let lease = state::Lock::acquire(&root(&candidate)).unwrap();
         let before = tree_witness::content_proofs();
-        let result = verify_trees(&candidate, &owner, &lease);
+        let result = verify_trees(&candidate, &owner, &lease, true);
         let _ = sender.send((result, tree_witness::content_proofs() - before));
     });
     let (result, proofs) = receiver

@@ -695,7 +695,7 @@ pub fn ensure_with(
         policy,
         platform,
         true,
-        (&ImageCache::default(), None),
+        (&ImageCache::default(), None, None),
     )
 }
 
@@ -727,11 +727,51 @@ pub fn ensure_reporting_download(
         policy,
         platform,
         true,
-        (&cache, None),
+        (&cache, None, None),
     )
 }
 
 type ImageBatchEntry = (usize, Result<EnsuredImage, CandidateError>, u64);
+
+/// Shares one read-only engine `Observer` and `/version` preflight across a batch
+/// of `ensure_batch` jobs. Every image lookup still re-verifies guest identity
+/// before and after the request inside `Observer::image`.
+struct BatchObserver<'a> {
+    observer: Mutex<Option<std::sync::Arc<engine::Observer<'a>>>>,
+}
+
+impl<'a> BatchObserver<'a> {
+    fn new() -> Self {
+        Self {
+            observer: Mutex::new(None),
+        }
+    }
+
+    fn get_or_connect(
+        &self,
+        candidate: &'a Candidate,
+    ) -> Result<std::sync::Arc<engine::Observer<'a>>, CandidateError> {
+        let mut slot = self.observer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        let connected = std::sync::Arc::new(connect_observer(candidate)?);
+        *slot = Some(std::sync::Arc::clone(&connected));
+        Ok(connected)
+    }
+}
+
+fn connect_observer(candidate: &Candidate) -> Result<engine::Observer<'_>, CandidateError> {
+    measure(
+        Step::ImageEnginePreflight,
+        None,
+        |_| -> Result<_, CandidateError> {
+            let observer = engine::Observer::connect(candidate)?;
+            observer.info()?;
+            Ok(observer)
+        },
+    )
+}
 
 /// Distinct references can prepare archives together. Only the existing loader imports.
 pub fn ensure_batch(
@@ -741,6 +781,7 @@ pub fn ensure_batch(
 ) -> Result<Vec<ImageBatchEntry>, CandidateError> {
     let _fence = super::image_build::wait_for_image_fence(candidate, policy)?;
     let cache = ImageCache::default();
+    let observer = BatchObserver::new();
     let queue = std::sync::atomic::AtomicUsize::new(0);
     let finished = Mutex::new(Vec::with_capacity(jobs.len()));
     std::thread::scope(|scope| {
@@ -764,7 +805,7 @@ pub fn ensure_batch(
                         policy,
                         *platform,
                         true,
-                        (&cache, Some(index)),
+                        (&cache, Some(&observer), Some(index)),
                     );
                     if report {
                         eprintln!("hack.image-wait:finished {index}");
@@ -779,6 +820,179 @@ pub fn ensure_batch(
         }
     });
     Ok(finished.into_inner().unwrap())
+}
+
+/// Outcome of the warm-only `image.ensure_warm` service fast path.
+pub enum WarmEnsureOutcome<T> {
+    Verified(T),
+    NeedsFullEnsure,
+}
+
+/// Verify a batch of already-loaded images in-process via the cached engine observer
+/// without touching registries, archive downloads, or image imports. Returns
+/// [`WarmEnsureOutcome::NeedsFullEnsure`] if any image is uncached, missing in the
+/// guest engine, expired, or requires refresh/archive work.
+pub fn ensure_batch_warm(
+    candidate: &Candidate,
+    jobs: &[(String, PlatformPolicy)],
+    policy: &ImagePolicy,
+) -> Result<WarmEnsureOutcome<Vec<ImageBatchEntry>>, CandidateError> {
+    if policy.tag_mode == ImageTagMode::Refresh {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    if jobs.is_empty() {
+        return Ok(WarmEnsureOutcome::Verified(Vec::new()));
+    }
+    if !candidate
+        .state_root
+        .join("run/smolvm/owner.json")
+        .try_exists()
+        .unwrap_or(false)
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    let Ok(Some(_fence)) = super::image_build::try_image_fence(candidate) else {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    };
+    let Ok(observer) = connect_observer(candidate) else {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    };
+    let mut results = Vec::with_capacity(jobs.len());
+    for (index, (reference, platform)) in jobs.iter().enumerate() {
+        let started = std::time::Instant::now();
+        match ensure_one_warm(candidate, reference, policy, *platform, &observer) {
+            Ok(WarmEnsureOutcome::Verified(image)) => {
+                results.push((index, Ok(image), started.elapsed().as_millis() as u64));
+            }
+            Ok(WarmEnsureOutcome::NeedsFullEnsure) | Err(_) => {
+                return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+            }
+        }
+    }
+    Ok(WarmEnsureOutcome::Verified(results))
+}
+
+/// Single-image variant of [`ensure_batch_warm`] for `runtime ensure-image`.
+pub fn ensure_warm(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    platform: PlatformPolicy,
+) -> Result<WarmEnsureOutcome<EnsuredImage>, CandidateError> {
+    match ensure_batch_warm(candidate, &[(reference.to_owned(), platform)], policy)? {
+        WarmEnsureOutcome::NeedsFullEnsure => Ok(WarmEnsureOutcome::NeedsFullEnsure),
+        WarmEnsureOutcome::Verified(mut entries) => {
+            if let Some((_, Ok(image), _)) = entries.pop() {
+                Ok(WarmEnsureOutcome::Verified(image))
+            } else {
+                Ok(WarmEnsureOutcome::NeedsFullEnsure)
+            }
+        }
+    }
+}
+
+fn ensure_one_warm(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    requested_platform: PlatformPolicy,
+    observer: &engine::Observer<'_>,
+) -> Result<WarmEnsureOutcome<EnsuredImage>, CandidateError> {
+    let content_id = reference.strip_prefix("sha256:").is_some_and(hex);
+    if reference.contains('@') {
+        registry_image::pinned(reference, policy)?;
+    } else if !content_id {
+        registry_image::tagged(reference, policy)?;
+    }
+    if content_id {
+        let Ok(actual) = observer.image(reference) else {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+        };
+        let Some(selected) = requested_platform.candidates().iter().find(|selected| {
+            actual["Id"] == reference
+                && actual["Os"] == "linux"
+                && actual["Architecture"] == selected.architecture()
+                && (!selected.emulated() || observer.guest().amd64_emulation())
+        }) else {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+        };
+        if policy.build_deadline.is_none()
+            && !image_tag_store::is_service_image_protected(candidate, reference)?
+        {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+        }
+        return Ok(WarmEnsureOutcome::Verified(EnsuredImage {
+            pinned_reference: reference.to_owned(),
+            image_id: reference.to_owned(),
+            archive_sha256: None,
+            archive_reused: false,
+            tag_resolution: None,
+            phase: "content-id-verified",
+            platform: *selected,
+        }));
+    }
+    let tag = if reference.contains('@') {
+        None
+    } else {
+        match image_tag_store::resolve_warm(candidate, reference, policy, requested_platform)? {
+            Some(tag) => Some(tag),
+            None => return Ok(WarmEnsureOutcome::NeedsFullEnsure),
+        }
+    };
+    let pinned = match &tag {
+        Some(tag) => tag.pinned_reference.clone(),
+        None => registry_image::pinned(reference, policy)?.canonical(),
+    };
+    let proof_policy = tag
+        .as_ref()
+        .map_or(requested_platform, |tag| tag.proof_policy);
+    let Some(proof) = recorded_proof(candidate, &pinned, proof_policy)? else {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    };
+    let (selected, config) = proof.verified_config(&pinned, requested_platform)?;
+    if let Some(tag) = &tag
+        && (selected != tag.platform || config != tag.image_id)
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    if !image_load::observe_image(observer, &config, selected)? {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    let receipt_path = candidate
+        .state_root
+        .join("artifacts/images")
+        .join(entry_key(&pinned, selected))
+        .join("receipt.json");
+    let archive_sha256 = read_receipt(&receipt_path)
+        .ok()
+        .filter(|receipt| {
+            receipt.validate(candidate, &pinned).is_ok()
+                && receipt.platform == selected
+                && receipt.image_id == config
+        })
+        .map(|receipt| receipt.archive_sha256);
+    if policy.build_deadline.is_none()
+        && reference.contains('@')
+        && !image_tag_store::is_service_image_protected(candidate, &config)?
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    Ok(WarmEnsureOutcome::Verified(EnsuredImage {
+        pinned_reference: pinned,
+        image_id: config,
+        archive_sha256,
+        archive_reused: false,
+        tag_resolution: tag.map(|tag| EnsuredTag {
+            reference: tag.record.reference,
+            registry: tag.record.registry,
+            source_digest: tag.source_digest,
+            resolved_at_unix_seconds: tag.resolved_at_unix_seconds,
+            source: tag.source,
+            fallback_reason: tag.fallback_reason,
+        }),
+        phase: "content-id-verified",
+        platform: selected,
+    }))
 }
 
 pub use super::image_tag_store::{present as present_tags, status as tag_status};
@@ -797,22 +1011,30 @@ pub fn cache(
         policy,
         platform,
         false,
-        (&ImageCache::default(), None),
+        (&ImageCache::default(), None, None),
     )
 }
 
-fn timed_acquire(
+fn timed_acquire<'a>(
     step: Step,
-    candidate: &Candidate,
+    candidate: &'a Candidate,
     reference: &str,
     policy: &ImagePolicy,
     platform: PlatformPolicy,
     import: bool,
-    (cache, index): (&ImageCache, Option<usize>),
+    (cache, shared_observer, index): (&ImageCache, Option<&BatchObserver<'a>>, Option<usize>),
 ) -> Result<EnsuredImage, CandidateError> {
     measure_attributed(step, None, |_, attrs| {
         let (result, count) = registry_image::count_requests(|| {
-            acquire_for_use(candidate, reference, policy, platform, import, cache)
+            acquire_for_use(
+                candidate,
+                reference,
+                policy,
+                platform,
+                import,
+                cache,
+                shared_observer,
+            )
         });
         attrs.registry_requests = Some(count);
         attrs.image_index = index.map(|index| index as u64);
@@ -827,13 +1049,14 @@ fn timed_acquire(
     })
 }
 
-fn acquire_for_use(
-    candidate: &Candidate,
+fn acquire_for_use<'a>(
+    candidate: &'a Candidate,
     reference: &str,
     policy: &ImagePolicy,
     platform: PlatformPolicy,
     import: bool,
     cache: &ImageCache,
+    shared_observer: Option<&BatchObserver<'a>>,
 ) -> Result<EnsuredImage, CandidateError> {
     let content_id = reference.strip_prefix("sha256:").is_some_and(hex);
     if content_id && !import {
@@ -848,19 +1071,14 @@ fn acquire_for_use(
         registry_image::tagged(reference, policy)?;
     }
     let observer = if import {
-        Some(measure(
-            Step::ImageEnginePreflight,
-            None,
-            |_| -> Result<_, CandidateError> {
-                let observer = engine::Observer::connect(candidate)?;
-                observer.info()?;
-                Ok(observer)
-            },
-        )?)
+        Some(match shared_observer {
+            Some(shared) => shared.get_or_connect(candidate)?,
+            None => std::sync::Arc::new(connect_observer(candidate)?),
+        })
     } else {
         None
     };
-    if let Some(observer) = observer.as_ref().filter(|_| content_id) {
+    if let Some(observer) = observer.as_deref().filter(|_| content_id) {
         let actual = observer.image(reference)?;
         let selected = platform
             .candidates()
@@ -890,7 +1108,7 @@ fn acquire_for_use(
             reference,
             policy,
             platform,
-            observer.as_ref(),
+            observer.as_deref(),
         )?)
     };
     let previous = tag.as_mut().and_then(|tag| tag.previous_loaded.take());
@@ -899,7 +1117,7 @@ fn acquire_for_use(
         reference,
         policy,
         platform,
-        observer.as_ref(),
+        observer.as_deref(),
         cache,
         tag,
     );
@@ -911,7 +1129,7 @@ fn acquire_for_use(
                 reference,
                 policy,
                 platform,
-                observer.as_ref(),
+                observer.as_deref(),
                 cache,
                 Some(*previous),
             )
@@ -2349,5 +2567,66 @@ mod tests {
         fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink("/dev/zero", root.join("receipt.json")).unwrap();
         assert!(read_receipt(&root.join("receipt.json")).is_err());
+    }
+    #[test]
+    fn warm_service_pin_check_is_read_only() {
+        let f = Fixture::new();
+        let id = format!("sha256:{}", "a".repeat(64));
+        let pins_root = f.1.state_root.join("artifacts/service-image-pins");
+        assert!(!pins_root.exists());
+        assert!(!image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
+        // Read-only warm probe must not create the pins directory or any pin entry.
+        assert!(!pins_root.exists());
+        image_tag_store::protect_service_image(&f.1, &id).unwrap();
+        assert!(image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
+    }
+    #[test]
+    fn warm_ensure_creates_no_image_build_lock_files() {
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        assert!(!builds_dir.exists());
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            !builds_dir.exists(),
+            "warm image probe must not create run/image-builds or active.lock"
+        );
+    }
+    #[test]
+    fn warm_ensure_promptly_declines_fifo_image_build_lock() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let f = Fixture::new();
+        let owner_dir = f.1.state_root.join("run/smolvm");
+        state::private_directory(&owner_dir).unwrap();
+        fs::write(owner_dir.join("owner.json"), b"{}").unwrap();
+        let builds_dir = f.1.state_root.join("run/image-builds");
+        state::private_directory(&builds_dir).unwrap();
+        let fifo = builds_dir.join("active.lock");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path in our private test directory.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let started = std::time::Instant::now();
+        let outcome = ensure_batch_warm(
+            &f.1,
+            &[("alpine:3.21".into(), PlatformPolicy::Native)],
+            &ImagePolicy::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, WarmEnsureOutcome::NeedsFullEnsure));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "warm image probe must not block on a FIFO active.lock"
+        );
     }
 }

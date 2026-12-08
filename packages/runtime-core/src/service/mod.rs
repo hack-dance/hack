@@ -1,8 +1,12 @@
 //! HACK-2460: one runtime service per native home, started on demand by its
 //! clients. The design model is `tests/models/tla/runtime-service`; this module
 //! implements its `TakeLock`, `LoseRace`, `Bind`, `IdleExit`, `Retire` and
-//! `ExitDrained` actions. Only `hello`, `service.status` and `service.retire` are
-//! served, and nothing in the CLI calls the service yet.
+//! `ExitDrained` actions. It serves `hello`, `service.status`, `service.retire`,
+//! and read-only/pure runtime, graph, and project queries (`runtime.status`,
+//! `runtime.admit_images`, `runtime.setup_inspect`, `runtime.check_project_share`,
+//! `runtime.managed_hostname_authority`, `graph.status`, `graph.observe`,
+//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`,
+//! `project.plan`, `project.source_size`).
 //!
 //! Ownership: the process holding both exclusive `flock`s, on the private
 //! directory `run/service/` and on `service.lock` (see `Ownership`), is the only
@@ -83,7 +87,28 @@ const QUEUED_WAIT: Duration = Duration::from_millis(50);
 /// The whole time shutdown spends refusing queued connections.
 const QUEUED_BUDGET: Duration = Duration::from_millis(500);
 #[cfg(not(feature = "service-test-hooks"))]
-const OPS: &[&str] = &["hello", "service.status", "service.retire"];
+const OPS: &[&str] = &[
+    "hello",
+    "service.status",
+    "service.retire",
+    "runtime.status",
+    "runtime.up_warm",
+    "runtime.admit_images",
+    "image.ensure_warm",
+    "graph.status",
+    "graph.observe",
+    "graph.owner_status",
+    "runtime.setup_inspect",
+    "runtime.check_project_share",
+    "runtime.managed_hostname_authority",
+    "graph.inspect",
+    "graph.foreground_owner",
+    "graph.retained_preflight",
+    "graph.restore_selection",
+    "graph.source_compatibility",
+    "project.plan",
+    "project.source_size",
+];
 /// With the test-only hooks: `test.hold` keeps a request in progress (to make a
 /// drain run out of time) and `test.env` names the service's environment.
 #[cfg(feature = "service-test-hooks")]
@@ -91,6 +116,23 @@ const OPS: &[&str] = &[
     "hello",
     "service.status",
     "service.retire",
+    "runtime.status",
+    "runtime.up_warm",
+    "runtime.admit_images",
+    "image.ensure_warm",
+    "graph.status",
+    "graph.observe",
+    "graph.owner_status",
+    "runtime.setup_inspect",
+    "runtime.check_project_share",
+    "runtime.managed_hostname_authority",
+    "graph.inspect",
+    "graph.foreground_owner",
+    "graph.retained_preflight",
+    "graph.restore_selection",
+    "graph.source_compatibility",
+    "project.plan",
+    "project.source_size",
     "test.hold",
     "test.env",
 ];
@@ -118,6 +160,20 @@ pub fn paths(state_root: &Path) -> Paths {
         record: dir.join("service.json"),
         dir,
     }
+}
+
+/// Best-effort retire of any live runtime service serving `state_root`.
+/// Never creates state and ignores absence, timeout, or transport errors.
+pub fn retire_best_effort(state_root: &Path, timeout: Duration) {
+    let paths = paths(state_root);
+    if !paths
+        .socket
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket())
+    {
+        return;
+    }
+    let _ = client::call_within(state_root, "service.retire", json!({}), timeout);
 }
 
 pub struct Options {
@@ -341,6 +397,26 @@ fn euid() -> u32 {
 pub fn serve(
     state_root: &Path,
     options: Options,
+    ready: Option<File>,
+) -> Result<Outcome, CandidateError> {
+    serve_with(state_root, None, options, ready)
+}
+
+/// Serve until idle or retired with a discovered candidate identity so
+/// read-only runtime and graph operations can execute inside the service.
+pub fn serve_candidate(
+    candidate: crate::Candidate,
+    options: Options,
+    ready: Option<File>,
+) -> Result<Outcome, CandidateError> {
+    let state_root = candidate.state_root.clone();
+    serve_with(&state_root, Some(candidate), options, ready)
+}
+
+fn serve_with(
+    state_root: &Path,
+    candidate: Option<crate::Candidate>,
+    options: Options,
     mut ready: Option<File>,
 ) -> Result<Outcome, CandidateError> {
     // "lost" and "refused" are best effort, and bounded: the starter may have
@@ -374,7 +450,7 @@ pub fn serve(
             return Err(error);
         }
     };
-    let (shared, wake) = match prepare(&paths, options, socket_id) {
+    let (shared, wake) = match prepare_with(&paths, candidate, options, socket_id) {
         Ok(prepared) => prepared,
         Err(error) => {
             // Still holding the lock: remove what this process created, then refuse.
@@ -560,9 +636,19 @@ fn start(paths: &Paths) -> Result<Option<Bound>, CandidateError> {
     )))
 }
 
-/// Everything fallible after bind, so "listening" is announced only once it all worked.
+#[cfg(test)]
 fn prepare(
     paths: &Paths,
+    options: Options,
+    socket_id: (u64, u64),
+) -> Result<(Arc<Shared>, UnixStream), CandidateError> {
+    prepare_with(paths, None, options, socket_id)
+}
+
+/// Everything fallible after bind, so "listening" is announced only once it all worked.
+fn prepare_with(
+    paths: &Paths,
+    candidate: Option<crate::Candidate>,
     options: Options,
     socket_id: (u64, u64),
 ) -> Result<(Arc<Shared>, UnixStream), CandidateError> {
@@ -577,6 +663,7 @@ fn prepare(
     write_record(&paths.record, &identity)?;
     let shared = Arc::new(Shared {
         identity,
+        candidate,
         idle: options.idle,
         signals: options.signals,
         #[cfg(test)]
@@ -744,6 +831,7 @@ impl Identity {
         })
     }
     fn public(&self) -> Value {
+        let _ = std::hint::black_box(&crate::HACK_RUNTIME_BUILD_ID_MARKER);
         json!({
             "pid": self.pid,
             "epoch": self.epoch,
@@ -821,6 +909,7 @@ struct State {
 
 struct Shared {
     identity: Identity,
+    candidate: Option<crate::Candidate>,
     idle: Duration,
     /// This is the one `serve` that stops on signals.
     signals: bool,
@@ -1315,6 +1404,82 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
             "busy": shared.state().busy,
             "idle_seconds": shared.idle.as_secs(),
         })),
+        "runtime.status" => {
+            let candidate = require_candidate(shared)?;
+            encode_result(crate::provider::status(candidate))
+        }
+        "runtime.up_warm" => runtime_up_warm_rpc(shared, &request.args),
+        "runtime.admit_images" => admit_images_rpc(&request.args),
+        "image.ensure_warm" => image_ensure_warm_rpc(shared, &request.args),
+        "graph.status" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::status::inspect(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.observe" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::observe(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.owner_status" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::foreground::request(
+                    candidate, run_id, None,
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "runtime.setup_inspect" => setup_inspect_rpc(shared, &request.args),
+        "runtime.check_project_share" => check_project_share_rpc(shared, &request.args),
+        "runtime.managed_hostname_authority" => {
+            parse_empty_args(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            encode_result(crate::provider::hostname_authority::managed::inspect(
+                candidate,
+            ))
+        }
+        "graph.inspect" => graph_inspect_rpc(shared, &request.args),
+        "graph.foreground_owner" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::foreground_owner(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
+        "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
+        "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
+        "project.plan" => project_plan_rpc(shared, &request.args),
+        "project.source_size" => project_source_size_rpc(shared, &request.args),
         #[cfg(feature = "service-test-hooks")]
         "test.hold" => {
             std::thread::sleep(TEST_HOLD);
@@ -1328,11 +1493,839 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
             names.sort();
             Ok(json!({"names": names}))
         }
-        _ => {
+        "service.retire" => {
             // `Retire`: everything after this reply is refused.
             shared.stop(Outcome::Retired);
             Ok(json!({"schema": "hack.runtime.service.retire.v1", "draining": true}))
         }
+        _ => Err(("E_UNKNOWN_OP", "Unknown operation.")),
+    }
+}
+
+const RPC_PATH_LIMIT: usize = 4096;
+const RPC_BRIDGE_DEMAND_LIMIT: usize = 16 * 1024;
+const RPC_NORMALIZED_FILE_LIMIT: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+fn parse_empty_args(args: &Value) -> Result<(), Refusal> {
+    if args.is_null() {
+        return Ok(());
+    }
+    serde_json::from_value::<EmptyArgs>(args.clone())
+        .map(|_| ())
+        .map_err(|_| ("E_BAD_REQUEST", "Operation accepts no arguments."))
+}
+
+fn validate_path_arg(value: &str, require_absolute: bool) -> Result<&Path, Refusal> {
+    if value.is_empty() || value.len() > RPC_PATH_LIMIT || value.as_bytes().contains(&0) {
+        return Err(("E_BAD_REQUEST", "Path argument is empty or out of bounds."));
+    }
+    let path = Path::new(value);
+    if require_absolute && !path.is_absolute() {
+        return Err(("E_BAD_REQUEST", "Path argument must be absolute."));
+    }
+    Ok(path)
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupInspectArgs {
+    #[serde(default)]
+    quiescence: bool,
+}
+
+fn setup_inspect_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed = if args.is_null() {
+        SetupInspectArgs { quiescence: false }
+    } else {
+        serde_json::from_value::<SetupInspectArgs>(args.clone()).map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "runtime.setup_inspect accepts only an optional boolean quiescence flag.",
+            )
+        })?
+    };
+    let candidate = require_candidate(shared)?;
+    if candidate.channel == "installed-candidate" {
+        if parsed.quiescence {
+            encode_result(crate::provider::setup::inspect_home_quiescence(
+                &candidate.checkout,
+            ))
+        } else {
+            encode_result(crate::provider::setup::inspect_home(&candidate.checkout))
+        }
+    } else if parsed.quiescence {
+        Err((
+            "E_BAD_REQUEST",
+            "runtime.setup_inspect quiescence requires an installed candidate.",
+        ))
+    } else {
+        encode_result(crate::provider::setup::inspect_candidate(candidate))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckProjectShareArgs {
+    project_share: String,
+    unfiltered_source: bool,
+    #[serde(default)]
+    bridge_demand: Option<Value>,
+}
+
+fn check_project_share_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: CheckProjectShareArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "runtime.check_project_share requires project_share, unfiltered_source, and optional bridge_demand.",
+        )
+    })?;
+    if !parsed.unfiltered_source {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.check_project_share requires unfiltered_source=true.",
+        ));
+    }
+    let project = validate_path_arg(&parsed.project_share, true)?;
+    let bridges = match parsed.bridge_demand {
+        None => None,
+        Some(value) => {
+            let encoded = serde_json::to_string(&value).map_err(|_| {
+                (
+                    "E_BAD_REQUEST",
+                    "runtime.check_project_share bridge_demand could not be encoded.",
+                )
+            })?;
+            if encoded.len() > RPC_BRIDGE_DEMAND_LIMIT {
+                return Err((
+                    "E_BAD_REQUEST",
+                    "runtime.check_project_share bridge_demand exceeds its input bound.",
+                ));
+            }
+            match serde_json::from_value::<crate::provider::graph::BridgeDemand>(value) {
+                Ok(demand) => Some(demand),
+                Err(_) => {
+                    return encode_result::<()>(Err(CandidateError::new(
+                        "invalid_arguments",
+                        "Invalid project bridge demand.",
+                    )));
+                }
+            }
+        }
+    };
+    let candidate = require_candidate(shared)?;
+    let share = match crate::provider::ProjectShareIntent::approve(project, true) {
+        Ok(share) => share,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    encode_result(crate::provider::check_project_share_with_bridges(
+        candidate,
+        &share,
+        bridges.as_ref(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectPlanArgs {
+    project: String,
+    file: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    profiles: Vec<String>,
+    #[serde(default)]
+    start_managed_services: Vec<String>,
+    #[serde(default)]
+    normalized_file: Option<String>,
+    #[serde(default)]
+    expect_original: Option<String>,
+    #[serde(default)]
+    expect_namespace: Option<String>,
+}
+
+fn load_normalized_file(path: &Path) -> Result<Vec<u8>, CandidateError> {
+    let invalid = || {
+        CandidateError::new(
+            "normalized_cli_input",
+            "Normalized input requires --normalized-file, --expect-original and --expect-namespace together; only project plan/capture/publish-source/verify-source and fresh graph run/serve support it. Public input must be a bounded, unchanged regular file; values omitted.",
+        )
+    };
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let before = file.metadata().map_err(|_| invalid())?;
+    if !before.is_file()
+        || before.nlink() != 1
+        || before.len() == 0
+        || before.len() > RPC_NORMALIZED_FILE_LIMIT as u64
+    {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take((RPC_NORMALIZED_FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    let after = file.metadata().map_err(|_| invalid())?;
+    if bytes.len() as u64 != before.len()
+        || after.len() != before.len()
+        || after.mtime() != before.mtime()
+        || after.mtime_nsec() != before.mtime_nsec()
+        || after.ctime() != before.ctime()
+        || after.ctime_nsec() != before.ctime_nsec()
+    {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+fn project_plan_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: ProjectPlanArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "project.plan requires project and file with optional bounded review fields.",
+        )
+    })?;
+    let project = validate_path_arg(&parsed.project, true)?;
+    let compose_file = validate_path_arg(&parsed.file, false)?;
+    if parsed.profiles.len() > 64
+        || parsed.start_managed_services.len() > crate::project::MAX_COMPOSE_SERVICES
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "project.plan arguments exceed input bounds.",
+        ));
+    }
+    let normalized = match (
+        parsed.normalized_file.as_deref(),
+        parsed.expect_original.as_deref(),
+        parsed.expect_namespace.as_deref(),
+    ) {
+        (None, None, None) => None,
+        (Some(file), Some(original), Some(namespace))
+            if is_sha256_hex(original) && is_sha256_hex(namespace) =>
+        {
+            Some((validate_path_arg(file, true)?, original, namespace))
+        }
+        _ => {
+            return Err((
+                "E_BAD_REQUEST",
+                "project.plan requires normalized_file, expect_original, and expect_namespace together.",
+            ));
+        }
+    };
+    let candidate = require_candidate(shared)?;
+    if let Some(branch) = parsed.branch.as_deref()
+        && let Err(error) = crate::validate_branch(branch)
+    {
+        return encode_result::<()>(Err(error));
+    }
+    let options = crate::project::PlanOptions {
+        branch: parsed.branch.as_deref(),
+        project,
+        compose_file,
+        profiles: &parsed.profiles,
+    };
+    let report = match normalized {
+        Some((file, original, namespace)) => {
+            let bytes = match load_normalized_file(file) {
+                Ok(bytes) => bytes,
+                Err(error) => return encode_result::<()>(Err(error)),
+            };
+            crate::project::plan_normalized(
+                candidate,
+                crate::project::NormalizedComposeOptions {
+                    branch: options.branch,
+                    project: options.project,
+                    compose_file: options.compose_file,
+                    profiles: options.profiles,
+                    expected_namespace: namespace,
+                    expected_compose_sha256: original,
+                    compose_bytes: &bytes,
+                },
+            )
+        }
+        None => crate::project::plan(candidate, options),
+    };
+    let mut report = match report {
+        Ok(report) => report,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    if let Err(error) =
+        crate::project::review_start_delivery(&mut report, &parsed.start_managed_services)
+    {
+        return encode_result::<()>(Err(error));
+    }
+    encode_result(Ok(report))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSourceSizeArgs {
+    project: String,
+}
+
+fn project_source_size_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: ProjectSourceSizeArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "project.source_size requires an absolute project path.",
+        )
+    })?;
+    let project = validate_path_arg(&parsed.project, true)?;
+    let candidate = require_candidate(shared)?;
+    let preview = match candidate.plan(project) {
+        Ok(preview) => preview,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    encode_result(crate::project::source_budget::report(&preview.source))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmitImagesArgs {
+    references: Vec<String>,
+    #[serde(default)]
+    policy_flags: Vec<String>,
+}
+
+fn admit_images_rpc(args: &Value) -> Result<Value, Refusal> {
+    let parsed: AdmitImagesArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "runtime.admit_images requires references and optional policy_flags arrays.",
+        )
+    })?;
+    if parsed.references.len() > 64 || parsed.policy_flags.len() > 64 {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.admit_images batch exceeds its input bound.",
+        ));
+    }
+    let flags: Vec<&str> = parsed.policy_flags.iter().map(String::as_str).collect();
+    let policy = match crate::provider::image_policy::ImagePolicy::from_flags(&flags) {
+        Ok(policy) => policy,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    encode_result(crate::provider::registry_image::admit_batch(
+        &parsed.references,
+        &policy,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeUpWarmArgs {
+    profile: String,
+    #[serde(default)]
+    bridges: Option<u8>,
+    #[serde(default)]
+    minimum_bridges: Option<u8>,
+    #[serde(default)]
+    dependencies: Option<u8>,
+    #[serde(default)]
+    minimum_dependencies: Option<u8>,
+    #[serde(default)]
+    internet: bool,
+    #[serde(default)]
+    allow_hosts: Vec<String>,
+    #[serde(default)]
+    project_share: Option<String>,
+    #[serde(default)]
+    unfiltered_source: bool,
+    #[serde(default)]
+    retained_run: Option<String>,
+    #[serde(default)]
+    retained_selection: Option<String>,
+    #[serde(default)]
+    prepared_base: Option<String>,
+    #[serde(default)]
+    prepared_base_store: Option<String>,
+    #[serde(default)]
+    amd64_emulation: bool,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn runtime_up_warm_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    use crate::provider::{
+        BridgeIntent, DependencySocketIntent, NetworkIntent, Profile, ProjectShareIntent,
+        SocketRequests, WarmUpOutcome, prepared_start,
+    };
+    let parsed: RuntimeUpWarmArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "runtime.up_warm requires profile and bounded startup options.",
+        )
+    })?;
+    let profile = match parsed.profile.as_str() {
+        "research" => Profile::Research,
+        "development" => Profile::Development,
+        _ => {
+            return Err((
+                "E_BAD_REQUEST",
+                "runtime.up_warm profile must be research or development.",
+            ));
+        }
+    };
+    if (parsed.bridges.is_some() && parsed.minimum_bridges.is_some())
+        || (parsed.dependencies.is_some() && parsed.minimum_dependencies.is_some())
+        || (parsed.internet && !parsed.allow_hosts.is_empty())
+        || parsed.allow_hosts.len() > 64
+        || parsed.unfiltered_source != parsed.project_share.is_some()
+        || (parsed.project_share.is_some() && profile != Profile::Development)
+        || (parsed.prepared_base_store.is_some() && parsed.prepared_base.is_none())
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.up_warm arguments violate startup option constraints.",
+        ));
+    }
+    if let Some(mode) = parsed.prepared_base.as_deref()
+        && prepared_start::Mode::parse(mode).is_none()
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.up_warm prepared_base must be prefer or require.",
+        ));
+    }
+    if let Some(store) = parsed.prepared_base_store.as_deref() {
+        validate_path_arg(store, true)?;
+    }
+    let retained = match (
+        parsed.retained_run.as_deref(),
+        parsed.retained_selection.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(run), Some(selection))
+            if is_sha256_hex(selection)
+                && parsed.project_share.is_some()
+                && profile == Profile::Development =>
+        {
+            Some((validate_run_id_str(run)?, selection))
+        }
+        _ => {
+            return Err((
+                "E_BAD_REQUEST",
+                "runtime.up_warm retained startup requires run, selection, development profile, and project_share.",
+            ));
+        }
+    };
+    let project_share_path = match parsed.project_share.as_deref() {
+        Some(path) => Some(validate_path_arg(path, true)?),
+        None => None,
+    };
+    let candidate = require_candidate(shared)?;
+    if parsed.prepared_base.is_some()
+        && parsed.prepared_base_store.is_none()
+        && candidate.channel != "installed-candidate"
+    {
+        return encode_result::<()>(Err(CandidateError::new(
+            "invalid_arguments",
+            "A development checkout needs an explicit absolute prepared-base store.",
+        )));
+    }
+    let bridges = match parsed.bridges.map(BridgeIntent::new).transpose() {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let minimum_bridges = match parsed.minimum_bridges.map(BridgeIntent::new).transpose() {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let dependencies = match parsed
+        .dependencies
+        .map(DependencySocketIntent::new)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let minimum_dependencies = match parsed
+        .minimum_dependencies
+        .map(DependencySocketIntent::new)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let network = if parsed.internet {
+        Some(NetworkIntent::Internet)
+    } else if parsed.allow_hosts.is_empty() {
+        None
+    } else {
+        match NetworkIntent::approved_hosts(parsed.allow_hosts) {
+            Ok(intent) => Some(intent),
+            Err(error) => return encode_result::<()>(Err(error)),
+        }
+    };
+    let share = match project_share_path
+        .map(|project| ProjectShareIntent::approve(project, true))
+        .transpose()
+    {
+        Ok(share) => share,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let sockets = SocketRequests {
+        bridges,
+        minimum_bridges,
+        dependencies,
+        minimum_dependencies,
+    };
+    let run = || {
+        crate::provider::up_warm(
+            candidate,
+            profile,
+            sockets,
+            network,
+            share,
+            prepared_start::Start {
+                retained,
+                prepared: None,
+                amd64_emulation: parsed.amd64_emulation,
+            },
+        )
+    };
+    let result = if parsed.report_lease_wait {
+        crate::provider::state::with_lease_wait_fallback(LEASE_WAIT_FALLBACK_AFTER, run)
+    } else {
+        run()
+    };
+    match result {
+        Ok(WarmUpOutcome::Running(status)) => encode_result(Ok(*status)),
+        Ok(WarmUpOutcome::NeedsFullUp) => Err((
+            "E_NEEDS_FULL_UP",
+            "Runtime requires full startup or recovery.",
+        )),
+        Err(error) if error.code == crate::provider::state::SERVICE_LEASE_WAIT_FALLBACK_CODE => {
+            Err((
+                "E_LEASE_WAIT_FALLBACK",
+                "Provider lease contention requires direct client wait reporting.",
+            ))
+        }
+        Err(error) => encode_result::<()>(Err(error)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageEnsureWarmArgs {
+    jobs: Vec<(String, crate::provider::image_platform::PlatformPolicy)>,
+    #[serde(default)]
+    policy_flags: Vec<String>,
+    #[serde(default)]
+    single: bool,
+}
+
+fn image_ensure_warm_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    use crate::provider::image_ensure::{self, WarmEnsureOutcome};
+    let parsed: ImageEnsureWarmArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "image.ensure_warm requires jobs array with optional policy_flags and single boolean.",
+        )
+    })?;
+    if parsed.jobs.len() > 64 || parsed.policy_flags.len() > 64 {
+        return Err((
+            "E_BAD_REQUEST",
+            "image.ensure_warm batch exceeds its input bound.",
+        ));
+    }
+    if parsed.single && parsed.jobs.len() != 1 {
+        return Err((
+            "E_BAD_REQUEST",
+            "image.ensure_warm single mode requires exactly one job.",
+        ));
+    }
+    if parsed
+        .jobs
+        .iter()
+        .any(|(reference, _)| reference.is_empty() || reference.len() > 1024)
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "image.ensure_warm image reference is empty or out of bounds.",
+        ));
+    }
+    let flags: Vec<&str> = parsed.policy_flags.iter().map(String::as_str).collect();
+    let policy = match crate::provider::image_policy::ImagePolicy::from_flags(&flags) {
+        Ok(policy) => policy,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let candidate = require_candidate(shared)?;
+    if parsed.single {
+        let (reference, platform) = &parsed.jobs[0];
+        match image_ensure::ensure_warm(candidate, reference, &policy, *platform) {
+            Ok(WarmEnsureOutcome::Verified(image)) => encode_result(Ok(image)),
+            Ok(WarmEnsureOutcome::NeedsFullEnsure) => {
+                Err(("E_NEEDS_FULL_IMAGE_ENSURE", "Image requires full ensure."))
+            }
+            Err(error) => encode_result::<()>(Err(error)),
+        }
+    } else {
+        match image_ensure::ensure_batch_warm(candidate, &parsed.jobs, &policy) {
+            Ok(WarmEnsureOutcome::Verified(entries)) => encode_result(Ok(entries)),
+            Ok(WarmEnsureOutcome::NeedsFullEnsure) => Err((
+                "E_NEEDS_FULL_IMAGE_ENSURE",
+                "Image batch requires full ensure.",
+            )),
+            Err(error) => encode_result::<()>(Err(error)),
+        }
+    }
+}
+
+fn require_candidate(shared: &Shared) -> Result<&crate::Candidate, Refusal> {
+    shared.candidate.as_ref().ok_or((
+        "E_SERVICE_UNAVAILABLE",
+        "This service has no candidate context.",
+    ))
+}
+
+fn validate_run_id_str(run_id: &str) -> Result<&str, Refusal> {
+    if run_id.len() == 32
+        && run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(run_id)
+    } else {
+        Err((
+            "E_BAD_REQUEST",
+            "Operation requires a 32-character hexadecimal run_id.",
+        ))
+    }
+}
+
+fn parse_run_id(args: &Value) -> Result<&str, Refusal> {
+    let object = args
+        .as_object()
+        .ok_or(("E_BAD_REQUEST", "Operation requires an object with run_id."))?;
+    if object.len() != 1 {
+        return Err((
+            "E_BAD_REQUEST",
+            "Operation accepts only a 32-character hexadecimal run_id.",
+        ));
+    }
+    let run_id = object.get("run_id").and_then(Value::as_str).ok_or((
+        "E_BAD_REQUEST",
+        "Operation requires a 32-character hexadecimal run_id.",
+    ))?;
+    validate_run_id_str(run_id)
+}
+
+/// Cap silent lease contention for service reads whose caller wants `onLeaseWait`
+/// progress lines: well below `state::LEASE_WAIT_REPORT_AFTER` (3 s) so the client
+/// falls back to the direct CLI path before a long wait would otherwise report.
+const LEASE_WAIT_FALLBACK_AFTER: Duration = Duration::from_millis(200);
+
+fn encode_lease_read<T: serde::Serialize>(
+    report_lease_wait: bool,
+    run: impl FnOnce() -> Result<T, CandidateError>,
+) -> Result<Value, Refusal> {
+    let result = if report_lease_wait {
+        crate::provider::state::with_lease_wait_fallback(LEASE_WAIT_FALLBACK_AFTER, run)
+    } else {
+        run()
+    };
+    if let Err(error) = &result
+        && error.code == crate::provider::state::SERVICE_LEASE_WAIT_FALLBACK_CODE
+    {
+        return Err((
+            "E_LEASE_WAIT_FALLBACK",
+            "Provider lease contention requires direct client wait reporting.",
+        ));
+    }
+    encode_result(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphInspectArgs {
+    run_id: String,
+    #[serde(default)]
+    startup_wait: bool,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_inspect_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphInspectArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.inspect requires run_id with optional startup_wait and report_lease_wait flags.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    encode_lease_read(parsed.report_lease_wait, || {
+        crate::provider::graph::inspect_with_startup_wait(candidate, run_id, parsed.startup_wait)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphLeaseReadArgs {
+    run_id: String,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_retained_preflight_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.retained_preflight requires run_id with optional report_lease_wait flag.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_lease_read(parsed.report_lease_wait, || {
+            crate::provider::graph::retained_startup_preflight(candidate, run_id)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, parsed.report_lease_wait);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+fn graph_restore_selection_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.restore_selection requires run_id with optional report_lease_wait flag.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_lease_read(parsed.report_lease_wait, || {
+            crate::provider::graph::foreground::restore_selection(candidate, run_id)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, parsed.report_lease_wait);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphSourceCompatibilityArgs {
+    run_id: String,
+    expect_plan: String,
+    project: String,
+    file: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    profiles: Vec<String>,
+    normalized_file: String,
+    expect_original: String,
+    expect_namespace: String,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_source_compatibility_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphSourceCompatibilityArgs =
+        serde_json::from_value(args.clone()).map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "graph.source_compatibility requires reviewed normalized project arguments, expect_plan, and run_id.",
+            )
+        })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_sha256_hex(&parsed.expect_plan)
+        || !is_sha256_hex(&parsed.expect_original)
+        || !is_sha256_hex(&parsed.expect_namespace)
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.source_compatibility requires 64-character hexadecimal digest arguments.",
+        ));
+    }
+    let project = validate_path_arg(&parsed.project, true)?;
+    let compose_file = validate_path_arg(&parsed.file, false)?;
+    let normalized_file = validate_path_arg(&parsed.normalized_file, true)?;
+    if parsed.profiles.len() > 64 {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.source_compatibility profiles exceed input bounds.",
+        ));
+    }
+    let candidate = require_candidate(shared)?;
+    if let Some(branch) = parsed.branch.as_deref()
+        && let Err(error) = crate::validate_branch(branch)
+    {
+        return encode_result::<()>(Err(error));
+    }
+    let bytes = match load_normalized_file(normalized_file) {
+        Ok(bytes) => bytes,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let report = match crate::project::plan_normalized(
+        candidate,
+        crate::project::NormalizedComposeOptions {
+            branch: parsed.branch.as_deref(),
+            project,
+            compose_file,
+            profiles: &parsed.profiles,
+            expected_namespace: &parsed.expect_namespace,
+            expected_compose_sha256: &parsed.expect_original,
+            compose_bytes: &bytes,
+        },
+    ) {
+        Ok(report) => report,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    if report.plan_id != parsed.expect_plan {
+        return encode_result::<()>(Err(CandidateError::new(
+            "stale_plan",
+            "Normalized graph requires its current reviewed plan ID.",
+        )));
+    }
+    encode_lease_read(parsed.report_lease_wait, || {
+        crate::provider::graph::source_compatibility(
+            candidate,
+            run_id,
+            &report.plan_id,
+            &report.plan,
+            &crate::provider::graph::NormalizedInputIdentity {
+                namespace: report.plan.namespace.clone(),
+                original_compose_sha256: parsed.expect_original.clone(),
+                normalized_compose_sha256: report.plan.compose_sha256.clone(),
+            },
+        )
+    })
+}
+
+fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Result<Value, Refusal> {
+    match result {
+        Ok(value) => serde_json::to_value(value)
+            .map(|value| json!({"ok": true, "value": value}))
+            .map_err(|_| ("E_INTERNAL", "Could not encode response.")),
+        Err(error) => serde_json::to_value(error)
+            .map(|error| json!({"ok": false, "error": error}))
+            .map_err(|_| ("E_INTERNAL", "Could not encode error.")),
     }
 }
 

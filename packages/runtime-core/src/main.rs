@@ -122,6 +122,7 @@ Usage:
   hack-local runtime prepared-base status --profile research|development [--store <absolute-private-store>] [--json]
   hack-local runtime prepared-base remove --base-id <id> [--store <absolute-private-store>] [--json]
   hack-local runtime admit-image --reference <[registry/]repository[:tag][@sha256:digest]|sha256:image-id> --json [IMAGE-POLICY]
+  hack-local runtime admit-images --json [IMAGE-POLICY]
   hack-local runtime build-image --request <private-0600-request.json> --json
   hack-local runtime reclaim-build-images [--best-effort] --json
   hack-local runtime retain-build-bases --json [IMAGE-POLICY]
@@ -509,8 +510,8 @@ fn run() -> Result<(), CandidateError> {
                 .take()
                 .expect("service serve arguments are parsed before dispatch");
             let notify = early_notify().take();
-            let served = hack_runtime_core::service::serve(
-                &candidate.state_root,
+            let served = hack_runtime_core::service::serve_candidate(
+                candidate,
                 hack_runtime_core::service::Options {
                     idle,
                     drain,
@@ -1468,6 +1469,39 @@ fn run() -> Result<(), CandidateError> {
                     &discover_candidate(&requested)?,
                 )?,
             )?;
+        }
+        ["runtime", "admit-images", "--json", policy @ ..] => {
+            use std::io::Read;
+            // Pure: no candidate discovery, network, credentials or runtime effects.
+            let mut input = Vec::new();
+            std::io::stdin()
+                .take(65_537)
+                .read_to_end(&mut input)
+                .map_err(|_| {
+                    CandidateError::new(
+                        "invalid_arguments",
+                        "Cannot read the image admission batch.",
+                    )
+                })?;
+            if input.len() > 65_536 {
+                return Err(CandidateError::new(
+                    "invalid_arguments",
+                    "Image admission batch exceeds its input bound.",
+                ));
+            }
+            let references: Vec<String> = serde_json::from_slice(&input).map_err(|_| {
+                CandidateError::new("invalid_arguments", "Invalid image admission batch.")
+            })?;
+            if references.len() > 64 {
+                return Err(CandidateError::new(
+                    "invalid_arguments",
+                    "Image admission batch exceeds its input bound.",
+                ));
+            }
+            print_json(&hack_runtime_core::provider::registry_image::admit_batch(
+                &references,
+                &image_policy(policy)?,
+            )?)?;
         }
         [
             "runtime",

@@ -157,7 +157,7 @@ pub struct InteractivePlan {
 /// asks for a check every [`DEFAULT_START_INTERVAL_NANOS`] during the first
 /// [`DEFAULT_START_PERIOD_NANOS`] instead. The first success ends the start period. A failure
 /// inside it is not counted, as the engine defines a start period.
-pub const DEFAULT_START_INTERVAL_NANOS: u64 = 250_000_000;
+pub const DEFAULT_START_INTERVAL_NANOS: u64 = 50_000_000;
 /// See [`DEFAULT_START_INTERVAL_NANOS`].
 pub const DEFAULT_START_PERIOD_NANOS: u64 = 60_000_000_000;
 

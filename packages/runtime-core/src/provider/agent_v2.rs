@@ -5,7 +5,7 @@
 //! Every operation enforces a strict caller deadline and bounded output reads,
 //! never auto-starting a VM on connect failure.
 
-use super::agent::{GUEST_PATH, connect_until};
+use super::agent::{GUEST_IDENTITY_REFUSED, GUEST_PATH, connect_until};
 use crate::CandidateError;
 use hack_vm_protocol::client::{GuestClient, MemoryStats, Session};
 use hack_vm_protocol::{
@@ -210,6 +210,16 @@ pub(super) fn exec_input_until(
             }
         },
     };
+
+    // An acknowledged identity refusal must survive even if output is unavailable.
+    // A resumed stop can treat an uncertain or generic command failure as a quiesce stall.
+    if outcome.map(i64::from) == Ok(GUEST_IDENTITY_REFUSED) {
+        let _ = session.execute(&Request::Release { handle });
+        return Err(CandidateError::new(
+            "guest_identity_mismatch",
+            "Guest owner, boot or engine identity does not match the receipt; phase retained. Guest output omitted.",
+        ));
+    }
 
     let stdout_bytes = read_stream_bounded(&mut session, &handle, Stream::Stdout, deadline)?;
     let _ = session.execute(&Request::Release { handle });
@@ -531,6 +541,32 @@ mod tests {
             assert_eq!(err.code, "guest_command_too_large");
             assert!(err.message.contains("negotiated Start frame limit"));
             assert!(err.message_fixed);
+            server.join().unwrap();
+            let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn v2_exec_preserves_guest_identity_refusal_without_reading_output() {
+        let code = GUEST_IDENTITY_REFUSED as i32;
+        for exits_at_start in [true, false] {
+            let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+                Request::Start { .. } if exits_at_start => Some(Response::Exited { code }),
+                Request::Start { .. } => Some(Response::Running {}),
+                Request::Inspect { .. } => Some(Response::Exited { code }),
+                Request::Release { .. } => Some(Response::Released {}),
+                other => panic!("Unexpected request after identity refusal: {other:?}"),
+            });
+            let error = exec_input_until(
+                &sock,
+                "exit 86",
+                &[],
+                false,
+                None,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect_err("reserved status must retain the identity refusal");
+            assert_eq!(error.code, "guest_identity_mismatch");
             server.join().unwrap();
             let _ = std::fs::remove_dir_all(sock.parent().unwrap());
         }

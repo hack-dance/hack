@@ -218,6 +218,7 @@ if (process.argv.includes("fail")) { console.error("synthetic-secret-diagnostic"
 if (process.argv.includes("garbage")) { process.stdout.write("not-json"); process.exit(0); }
 if (process.argv.includes("hot-reload-probe")) { const {appendFileSync}=await import("node:fs"); appendFileSync("hot-reload-spawns","s"); console.log(JSON.stringify({ hotReload: process.env.HACK_NATIVE_HOT_RELOAD ?? null })); process.exit(0); }
 if (process.argv.includes("admission-reuse-probe")) { const {appendFileSync}=await import("node:fs"); appendFileSync("admission-reuse-spawns","s"); console.log(JSON.stringify({ admissionReuse: process.env.HACK_NATIVE_ADMISSION_REUSE_SECONDS ?? null, hotReload: process.env.HACK_NATIVE_HOT_RELOAD ?? null })); process.exit(0); }
+if (process.argv.includes("vmm-backend-probe")) { const {appendFileSync}=await import("node:fs"); appendFileSync("vmm-backend-spawns","s"); console.log(JSON.stringify({ vmm: process.env.HACK_NATIVE_VMM ?? null, vmmBinary: process.env.HACK_VMM_BINARY ?? null, vmmLibkrun: process.env.HACK_VMM_LIBKRUN ?? null })); process.exit(0); }
 if (process.argv.includes("overflow")) { process.stdout.write("x".repeat(17 * 1024 * 1024)); }
 else {
  const input = await Bun.stdin.text();
@@ -2213,6 +2214,91 @@ test("the admission reuse bound crosses the subprocess boundary for runtime up o
   }
 });
 
+test("the Stage 1 VM backend selector and path overrides cross the subprocess boundary for runtime up only, and a bad value never starts the runtime", async () => {
+  const runtime = await fixture();
+  const keys = [
+    "HACK_NATIVE_VMM",
+    "HACK_VMM_BINARY",
+    "HACK_VMM_LIBKRUN",
+  ] as const;
+  const prior = Object.fromEntries(
+    keys.map((key) => [key, process.env[key]])
+  ) as Record<(typeof keys)[number], string | undefined>;
+  const up = ["runtime", "up", "vmm-backend-probe", "--json"];
+  const others = [
+    ["runtime", "status", "vmm-backend-probe"],
+    ["runtime", "down", "vmm-backend-probe"],
+    ["project", "plan", "vmm-backend-probe"],
+  ];
+  const ask = (args: string[]) =>
+    invokeNativeRuntime({ runtime, cwd: runtime.home, args });
+  const none = { vmm: null, vmmBinary: null, vmmLibkrun: null };
+  try {
+    for (const key of keys) {
+      Reflect.deleteProperty(process.env, key);
+    }
+    // Unset preserves default SmolVM (nothing forwarded).
+    expect(await ask(up)).toEqual(none);
+
+    // Explicit `smolvm` forwards only HACK_NATIVE_VMM for `runtime up` and drops
+    // hack-vmm path overrides.
+    process.env.HACK_NATIVE_VMM = "smolvm";
+    process.env.HACK_VMM_BINARY = "/opt/hack/bin/hack-vmm";
+    process.env.HACK_VMM_LIBKRUN = "/opt/hack/lib/libkrun.dylib";
+    expect(await ask(up)).toEqual({
+      vmm: "smolvm",
+      vmmBinary: null,
+      vmmLibkrun: null,
+    });
+    for (const other of others) {
+      expect(await ask(other)).toEqual(none);
+    }
+
+    // Explicit `hack-vmm` forwards selector + binary + libkrun overrides to
+    // `runtime up` only.
+    process.env.HACK_NATIVE_VMM = "hack-vmm";
+    expect(await ask(up)).toEqual({
+      vmm: "hack-vmm",
+      vmmBinary: "/opt/hack/bin/hack-vmm",
+      vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
+    });
+    for (const other of others) {
+      expect(await ask(other)).toEqual(none);
+    }
+
+    // Empty string acts like unset.
+    process.env.HACK_NATIVE_VMM = "";
+    expect(await ask(up)).toEqual(none);
+
+    // Invalid HACK_NATIVE_VMM values fail closed before spawning any subprocess.
+    const spawns = async () =>
+      (await readFile(join(runtime.home, "vmm-backend-spawns"), "utf8")).length;
+    const before = await spawns();
+    const bad = ["bogus", "HACK-VMM", " smolvm", "libkrun"];
+    for (const value of bad) {
+      process.env.HACK_NATIVE_VMM = value;
+      await expect(ask(up)).rejects.toMatchObject({
+        code: "E_CONFIG_INVALID",
+        message:
+          "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.",
+      });
+      // Other commands do not read HACK_NATIVE_VMM and are not refused for it.
+      expect(await ask(others[0] ?? [])).toEqual(none);
+    }
+    // Only the status probes started a subprocess: no refused `runtime up` did.
+    expect(await spawns()).toBe(before + bad.length);
+  } finally {
+    for (const key of keys) {
+      const value = prior[key];
+      if (value === undefined) {
+        Reflect.deleteProperty(process.env, key);
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+});
+
 test("HACK-2418: a failed provider command shows the provider's own last line, validated here whatever the runtime sent", async () => {
   const runtime = await fixture();
   const failure = async (...args: string[]) =>
@@ -3466,7 +3552,7 @@ bunTest(
     const cliFallback = join(home, "fake-cli.sh");
     await writeFile(
       cliFallback,
-      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\necho '{"via":"cli"}'\n`,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nif [ -n "$HACK_NATIVE_VMM" ]; then printf '{"via":"cli","vmm":"%s"}\\n' "$HACK_NATIVE_VMM"; else echo '{"via":"cli"}'; fi\n`,
       {
         mode: 0o700,
       }
@@ -3681,6 +3767,28 @@ bunTest(
         })
       ).toEqual({ via: "cli" });
       expect(seen.length).toBe(seenBeforeRefresh);
+
+      // 6b. Explicit HACK_NATIVE_VMM bypasses runtime.up_warm so Stage 1 opt-in
+      // cannot silently route to a warm SmolVM service; one-shot CLI receives the env.
+      const seenBeforeVmm = seen.length;
+      const previousVmm = process.env.HACK_NATIVE_VMM;
+      process.env.HACK_NATIVE_VMM = "hack-vmm";
+      try {
+        expect(
+          await invokeNativeRuntime({
+            runtime,
+            cwd: home,
+            args: ["runtime", "up", "--profile", "development", "--json"],
+          })
+        ).toEqual({ via: "cli", vmm: "hack-vmm" });
+      } finally {
+        if (previousVmm === undefined) {
+          Reflect.deleteProperty(process.env, "HACK_NATIVE_VMM");
+        } else {
+          process.env.HACK_NATIVE_VMM = previousVmm;
+        }
+      }
+      expect(seen.length).toBe(seenBeforeVmm);
 
       // 7. Subsequent status call reuses the exact same single pooled connection.
       expect(

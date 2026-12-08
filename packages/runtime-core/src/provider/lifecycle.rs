@@ -1840,6 +1840,24 @@ fn start_pool_observed(
     admission_reused: &mut Option<bool>,
 ) -> Result<RuntimeStatus, CandidateError> {
     // A mistyped setting is refused before any effect.
+    let vmm_backend = super::vm_backend::VmBackendKind::from_environment()?;
+    if vmm_backend == super::vm_backend::VmBackendKind::HackVmm {
+        use super::vm_backend::VmBackend as _;
+        let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
+        let report = backend.preflight()?;
+        if !report.ready {
+            return Err(CandidateError::new(
+                "hack_vmm_preflight_failed",
+                report.detail.unwrap_or_else(|| {
+                    "hack-vmm preflight reported backend is not ready.".to_owned()
+                }),
+            ));
+        }
+        return Err(CandidateError::new(
+            "hack_vmm_stage1_preflight_only",
+            "HACK_NATIVE_VMM=hack-vmm preflight succeeded; full native pool lifecycle cutover is gated on Stage 2 guest image integration.",
+        ));
+    }
     let hot_reload = super::hot_reload::Setting::from_environment()?;
     let admission_reuse = admission::opening::Reuse::from_environment()?;
     let requested = bridge_request.initial();

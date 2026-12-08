@@ -2335,8 +2335,9 @@ fn clone_rootfs_tree(src: &Path, dst: &Path) -> Result<(), VmmError> {
 }
 
 /// Prepare a private per-machine rootfs at `<machine_dir>/rootfs` without mutating
-/// `spec.rootfs`. When `spec.rootfs` is provided, it is cloned once into
-/// `<machine_dir>/rootfs` (reused across restarts so guest config persists) and
+/// `spec.rootfs`. When `spec.rootfs` is provided, a fresh CoW clone is staged from
+/// `spec.rootfs` on every boot so stale VirtioFS rootfs mutations from a prior boot
+/// never break subsequent boots (persistent state lives on `/storage`), and
 /// `spec.agent` is atomically installed at `<machine_dir>/rootfs/init`.
 fn prepare_machine_rootfs(
     machine_dir: &Path,
@@ -2346,28 +2347,38 @@ fn prepare_machine_rootfs(
     let staged = machine_dir.join("rootfs");
     match (&spec.rootfs, &spec.agent) {
         (Some(source_rootfs), agent_opt) => {
-            if !staged.exists() {
-                let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let staging = machine_dir.join(format!(".rootfs.tmp.{}.{seq}", std::process::id()));
-                let _ = fs::remove_dir_all(&staging);
-                let clone_res = (|| -> Result<(), VmmError> {
-                    clone_rootfs_tree(source_rootfs, &staging)?;
-                    if let Some(agent) = agent_opt {
-                        let _ = stage_minimal_rootfs(agent, &staging, owner_token)?;
-                    }
-                    fs::rename(&staging, &staged).map_err(|source| VmmError::Io {
-                        context: "installing cloned machine rootfs",
+            let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staging = machine_dir.join(format!(".rootfs.tmp.{}.{seq}", std::process::id()));
+            let retiring = machine_dir.join(format!(".rootfs.old.{}.{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_dir_all(&retiring);
+            let clone_res = (|| -> Result<(), VmmError> {
+                clone_rootfs_tree(source_rootfs, &staging)?;
+                if let Some(agent) = agent_opt {
+                    let _ = stage_minimal_rootfs(agent, &staging, owner_token)?;
+                }
+                if staged.exists() {
+                    fs::rename(&staged, &retiring).map_err(|source| VmmError::Io {
+                        context: "retiring previous machine rootfs",
                         source,
                     })?;
-                    Ok(())
-                })();
-                if clone_res.is_err() {
-                    let _ = fs::remove_dir_all(&staging);
                 }
-                clone_res?;
-            } else if let Some(agent) = agent_opt {
-                let _ = stage_minimal_rootfs(agent, &staged, owner_token)?;
+                if let Err(source) = fs::rename(&staging, &staged) {
+                    if retiring.exists() {
+                        let _ = fs::rename(&retiring, &staged);
+                    }
+                    return Err(VmmError::Io {
+                        context: "installing cloned machine rootfs",
+                        source,
+                    });
+                }
+                Ok(())
+            })();
+            if clone_res.is_err() {
+                let _ = fs::remove_dir_all(&staging);
             }
+            let _ = fs::remove_dir_all(&retiring);
+            clone_res?;
             Ok(staged)
         }
         (None, Some(agent)) => {
@@ -3498,6 +3509,21 @@ mod tests {
             PathBuf::from("/sbin/init")
         );
         assert!(!src_rootfs.join(INITRAMFS_OWNER_TOKEN_ENTRY).exists());
+
+        // Simulate guest mutations during boot 1 and verify boot 2 re-clones a clean rootfs.
+        fs::write(effective.join("etc/stale-boot-marker"), b"from-boot-1\n").unwrap();
+        let effective2 = prepare_machine_rootfs(&machine_dir, &spec, Some("tok-abc"))
+            .expect("second prepare_machine_rootfs succeeds");
+        assert_eq!(effective2, machine_dir.join("rootfs"));
+        assert!(!effective2.join("etc/stale-boot-marker").exists());
+        assert_eq!(
+            fs::read(effective2.join("etc/marker")).unwrap(),
+            b"original\n"
+        );
+        assert_eq!(
+            fs::read(effective2.join("init")).unwrap(),
+            b"\x7fELFfake-agent"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

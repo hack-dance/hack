@@ -13,14 +13,18 @@ fn invalid() -> CandidateError {
     )
 }
 
+pub(super) fn hack_vmm_machine_path(candidate: &Candidate, machine: &str) -> std::path::PathBuf {
+    candidate
+        .state_root
+        .join("run/smolvm/hack-vmm/machines")
+        .join(machine)
+        .join("machine.json")
+}
+
 fn read_machine_record(candidate: &Candidate, owner: &Owner) -> Result<Value, CandidateError> {
     match super::lifecycle::pool_backend_kind(candidate, owner)? {
         super::vm_backend::VmBackendKind::HackVmm => {
-            let hack_vmm_path = candidate
-                .state_root
-                .join("run/smolvm/hack-vmm/machines")
-                .join(&owner.machine)
-                .join("machine.json");
+            let hack_vmm_path = hack_vmm_machine_path(candidate, &owner.machine);
             read_hack_vmm_machine(&hack_vmm_path, &owner.machine)
         }
         super::vm_backend::VmBackendKind::SmolVm => {
@@ -30,7 +34,7 @@ fn read_machine_record(candidate: &Candidate, owner: &Owner) -> Result<Value, Ca
     }
 }
 
-fn read_hack_vmm_machine(path: &Path, machine: &str) -> Result<Value, CandidateError> {
+pub(super) fn read_hack_vmm_raw(path: &Path, machine: &str) -> Result<Value, CandidateError> {
     reject_aliased_state(path.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
     let before = metadata(path)?;
     if before.len() == 0 || before.len() > 65536 {
@@ -45,10 +49,15 @@ fn read_hack_vmm_machine(path: &Path, machine: &str) -> Result<Value, CandidateE
     if raw["name"].as_str() != Some(machine) {
         return Err(invalid());
     }
+    Ok(raw)
+}
+
+pub(super) fn read_hack_vmm_machine(path: &Path, machine: &str) -> Result<Value, CandidateError> {
+    let raw = read_hack_vmm_raw(path, machine)?;
     normalize_hack_vmm_record(&raw)
 }
 
-fn normalize_hack_vmm_record(raw: &Value) -> Result<Value, CandidateError> {
+pub(super) fn normalize_hack_vmm_record(raw: &Value) -> Result<Value, CandidateError> {
     let name = raw["name"].as_str().ok_or_else(invalid)?;
     let rosetta = raw["rosetta"].as_bool().unwrap_or(false);
     let labels = raw.get("labels").cloned().unwrap_or_else(|| json!({}));

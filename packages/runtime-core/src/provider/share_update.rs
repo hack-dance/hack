@@ -458,9 +458,9 @@ fn update(
     if operation == Operation::Remove {
         require_unreferenced(candidate, &owner.token, &share)?;
     }
-    let db = network_update::database(candidate);
-    let record = config_audit::read_database(&db, &owner.machine)?;
-    network_update::verify_record_process_with(&owner, &record, refused)?;
+    let store = network_update::RecordStore::for_owner(candidate, &owner)?;
+    let record = store.read(&owner.machine)?;
+    store.verify_process(&owner, &record, refused)?;
     let j: Journal = if journal_present {
         network_update::file_identity_with(&path, refused)?;
         state::read(&path)?
@@ -472,7 +472,7 @@ fn update(
             record.clone(),
             operation,
             &share,
-            network_update::file_identity_with(&db, refused)?,
+            network_update::file_identity_with(store.path(), refused)?,
         )?;
         state::write(&path, &j)?;
         j
@@ -489,19 +489,14 @@ fn update(
         return Err(refused());
     }
     super::lifecycle::verify_disks(candidate, &owner)?;
-    network_update::apply_record(
-        &db,
+    store.apply(
         &owner.machine,
         j.database_identity,
         &j.record_before,
         &j.record_after,
         refused,
     )?;
-    config_audit::verify_value(
-        candidate,
-        &after,
-        &config_audit::read_database(&db, &owner.machine)?,
-    )?;
+    config_audit::verify_value(candidate, &after, &store.read(&owner.machine)?)?;
     super::lifecycle::verify_disks(candidate, &owner)?;
     // A fully written interrupted owner staging file is removable only if exact.
     let pending = root(candidate).join("owner.pending");

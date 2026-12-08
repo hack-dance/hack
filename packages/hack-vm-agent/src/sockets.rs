@@ -301,7 +301,7 @@ mod linux_vsock {
         thread::{self, JoinHandle},
     };
 
-    const MAX_BRIDGE_PEERS: usize = 64;
+    const MAX_BRIDGE_PEERS: usize = 256;
 
     pub struct ThreadBridge {
         stop: Arc<AtomicBool>,
@@ -395,7 +395,7 @@ mod linux_vsock {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `fd` is a bound stream socket.
-        if unsafe { libc::listen(fd.as_raw_fd(), 16) } != 0 {
+        if unsafe { libc::listen(fd.as_raw_fd(), 128) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(fd)
@@ -550,28 +550,32 @@ mod linux_vsock {
                 if ready <= 0 {
                     continue;
                 }
-                let Ok((client, _)) = listener.accept() else {
-                    continue;
-                };
-                if active.load(Ordering::Relaxed) >= MAX_BRIDGE_PEERS {
-                    continue;
-                }
-                let Ok(upstream) = connect_vsock_host(vsock_port) else {
-                    continue;
-                };
-                // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
-                let client_fd = unsafe { OwnedFd::from_raw_fd(client.into_raw_fd()) };
-                active.fetch_add(1, Ordering::Relaxed);
-                let peers = active.clone();
-                let worker_stop = stop_loop.clone();
-                if thread::Builder::new()
-                    .spawn(move || {
-                        relay_fds(client_fd, upstream, &worker_stop);
-                        peers.fetch_sub(1, Ordering::Relaxed);
-                    })
-                    .is_err()
-                {
-                    active.fetch_sub(1, Ordering::Relaxed);
+                while !stop_loop.load(Ordering::Acquire) {
+                    let client = match listener.accept() {
+                        Ok((client, _)) => client,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    if active.load(Ordering::Relaxed) >= MAX_BRIDGE_PEERS {
+                        continue;
+                    }
+                    // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
+                    let client_fd = unsafe { OwnedFd::from_raw_fd(client.into_raw_fd()) };
+                    active.fetch_add(1, Ordering::Relaxed);
+                    let peers = active.clone();
+                    let worker_stop = stop_loop.clone();
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            if let Ok(upstream) = connect_vsock_host(vsock_port) {
+                                relay_fds(client_fd, upstream, &worker_stop);
+                            }
+                            peers.fetch_sub(1, Ordering::Relaxed);
+                        })
+                        .is_err()
+                    {
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
             }
         })?;
@@ -600,7 +604,7 @@ mod linux_vsock {
             Err(err) => return Err(err),
         }
         let listener = bind_vsock_listener(vsock_port)?;
-        let target = guest_path.to_path_buf();
+        let target = Arc::new(guest_path.to_path_buf());
         let stop = Arc::new(AtomicBool::new(false));
         let stop_loop = stop.clone();
         let active = Arc::new(AtomicUsize::new(0));
@@ -616,39 +620,46 @@ mod linux_vsock {
                 if ready <= 0 {
                     continue;
                 }
-                // SAFETY: `listener` is a live nonblocking listening socket; null addr is valid.
-                let raw = unsafe {
-                    libc::accept4(
-                        listener.as_raw_fd(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        libc::SOCK_CLOEXEC,
-                    )
-                };
-                if raw < 0 {
-                    continue;
-                }
-                // SAFETY: `raw` is a newly accepted valid fd owned exclusively here.
-                let vsock_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-                if active.load(Ordering::Relaxed) >= MAX_BRIDGE_PEERS {
-                    continue;
-                }
-                let Ok(unix_stream) = UnixStream::connect(&target) else {
-                    continue;
-                };
-                // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
-                let unix_fd = unsafe { OwnedFd::from_raw_fd(unix_stream.into_raw_fd()) };
-                active.fetch_add(1, Ordering::Relaxed);
-                let peers = active.clone();
-                let worker_stop = stop_loop.clone();
-                if thread::Builder::new()
-                    .spawn(move || {
-                        relay_fds(vsock_fd, unix_fd, &worker_stop);
-                        peers.fetch_sub(1, Ordering::Relaxed);
-                    })
-                    .is_err()
-                {
-                    active.fetch_sub(1, Ordering::Relaxed);
+                while !stop_loop.load(Ordering::Acquire) {
+                    // SAFETY: `listener` is a live nonblocking listening socket; null addr is valid.
+                    let raw = unsafe {
+                        libc::accept4(
+                            listener.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            libc::SOCK_CLOEXEC,
+                        )
+                    };
+                    if raw < 0 {
+                        let kind = io::Error::last_os_error().kind();
+                        if kind == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    // SAFETY: `raw` is a newly accepted valid fd owned exclusively here.
+                    let vsock_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                    if active.load(Ordering::Relaxed) >= MAX_BRIDGE_PEERS {
+                        continue;
+                    }
+                    active.fetch_add(1, Ordering::Relaxed);
+                    let peers = active.clone();
+                    let worker_stop = stop_loop.clone();
+                    let worker_target = Arc::clone(&target);
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            if let Ok(unix_stream) = UnixStream::connect(worker_target.as_path()) {
+                                // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
+                                let unix_fd =
+                                    unsafe { OwnedFd::from_raw_fd(unix_stream.into_raw_fd()) };
+                                relay_fds(vsock_fd, unix_fd, &worker_stop);
+                            }
+                            peers.fetch_sub(1, Ordering::Relaxed);
+                        })
+                        .is_err()
+                    {
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
             }
         })?;

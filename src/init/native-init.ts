@@ -364,14 +364,17 @@ export function renderNativeHackFolderReadme(opts: {
   readonly oauthAliasHost?: string | null;
   /** Whether the project file has an HTTP route (default true). */
   readonly routed?: boolean;
+  /** Active runtime engine (default `compose`). */
+  readonly backend?: InitComposeBackend;
 }): string {
+  const sourceAccess = opts.backend === "native" ? "read-only" : "read-write";
   const example = {
     services: {
       api: {
         image: INIT_DEFAULT_SERVICE_IMAGE,
         working_directory: "/app",
         command: { shell: "bun run dev -- --port 4000 --host 0.0.0.0" },
-        mounts: [{ source: ".", target: "/app", access: "read-only" }],
+        mounts: [{ source: ".", target: "/app", access: sourceAccess }],
       },
     },
     routes: {

@@ -159,7 +159,8 @@ async function expectNothingWritten(fx: Fixture): Promise<void> {
   expect(await registeredNames(fx)).toEqual([]);
 }
 
-const APP_MOUNT = { source: ".", target: "/app", access: "read-only" };
+const COMPOSE_APP_MOUNT = { source: ".", target: "/app", access: "read-write" };
+const NATIVE_APP_MOUNT = { source: ".", target: "/app", access: "read-only" };
 
 test(
   "init --auto writes one native-format project file by default, registers it, and it validates",
@@ -190,7 +191,7 @@ test(
           image: "imbios/bun-node:latest",
           working_directory: "/app",
           command: { shell: "bun run dev -- --port 5173 --host 0.0.0.0" },
-          mounts: [APP_MOUNT],
+          mounts: [COMPOSE_APP_MOUNT],
         },
       },
       routes: {
@@ -617,7 +618,7 @@ test(
       name: "node-demo",
       services: {
         "node-demo": {
-          mounts: [APP_MOUNT],
+          mounts: [NATIVE_APP_MOUNT],
         },
       },
       routes: {
@@ -630,6 +631,9 @@ test(
         },
       },
     });
+    expect(await readFile(join(fx.hackDir, "README.md"), "utf8")).toContain(
+      '"access": "read-only"'
+    );
 
     // Validate through the CLI with the native engine selected, and verify the
     // plan passes the native start admission and image-reference checks `up` uses.
@@ -655,6 +659,51 @@ test(
       })
     ).toBeUndefined();
     expect(nativeAuthoredImageReferences(validated.plan).refused).toEqual([]);
+
+    // Global config `runtime.engine = "native"` (without HACK_RUNTIME_BACKEND)
+    // must select the same read-only checkout mount admitted by native start.
+    const globalNativeFx = await fixture("node-global-native");
+    await mkdir(globalNativeFx.hackHome, { recursive: true });
+    await writeFile(
+      join(globalNativeFx.hackHome, "hack.config.json"),
+      `${JSON.stringify({ runtime: { engine: "native" } })}\n`
+    );
+    await writeFile(
+      join(globalNativeFx.repo, "package.json"),
+      `${JSON.stringify({
+        name: "node-global-native",
+        private: true,
+        scripts: { dev: "node index.js" },
+      })}\n`
+    );
+    const globalInit = await hack(globalNativeFx, ["init", "--auto"]);
+    expect(globalInit.exitCode, globalInit.output).toBe(0);
+    expect(await readConfig(globalNativeFx)).toMatchObject({
+      services: {
+        "node-global-native": {
+          mounts: [NATIVE_APP_MOUNT],
+        },
+      },
+    });
+    const globalValidate = await hack(globalNativeFx, [
+      "config",
+      "validate",
+      "--json",
+    ]);
+    expect(globalValidate.exitCode, globalValidate.output).toBe(0);
+    const globalValidated = JSON.parse(globalValidate.stdout) as {
+      readonly ok: boolean;
+      readonly plan: unknown;
+      readonly routing_resolution: unknown;
+    };
+    expect(globalValidated.ok).toBe(true);
+    expect(
+      nativeStartRefusals(
+        globalValidated.plan,
+        globalValidated.routing_resolution,
+        { https: true }
+      )
+    ).toEqual([]);
 
     // With --oauth explicitly requested, oauth is emitted and still admitted on native.
     const oauthFx = await fixture("node-oauth");

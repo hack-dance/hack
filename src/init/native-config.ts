@@ -6,6 +6,7 @@ import type {
 import { DEFAULT_OAUTH_ALIAS_TLD } from "../constants.ts";
 import {
   INIT_DEFAULT_SERVICE_IMAGE,
+  type InitComposeBackend,
   type PlannedServiceRole,
   TODO_IMAGE_PLACEHOLDER,
   TODO_IMAGE_SENTINEL,
@@ -46,16 +47,25 @@ export type NativeInitConfigInput = {
   readonly devHost: string;
   readonly oauth: { readonly enabled: boolean; readonly tld: string };
   readonly services: readonly NativeInitServiceDraft[];
+  /**
+   * Active runtime engine the scaffold targets (default `"compose"`).
+   * Compose mounts `/app` read-write so dev servers such as `next dev` can
+   * write build caches into their working directory; the native engine admits
+   * only read-only host-mounted checkout sources.
+   */
+  readonly backend?: InitComposeBackend;
 };
 
 /**
  * Render the native-format `.hack/hack.config.json` for the services
  * `hack init` drafted: the one project file, with no Compose file beside it.
  *
- * Each service mounts the checkout read-only at `/app` (the access mode both
- * the native engine and the Compose backend accept for host-mounted source)
- * and runs its command through a shell, as the Compose scaffold does. Each
- * routed service gets one HTTP route named after it: the service whose
+ * Each service mounts the checkout at `/app` and runs its command through a
+ * shell, as the Compose scaffold does. On the default Compose backend the
+ * mount is `read-write` so discovered dev servers can write build directories
+ * (such as `.next`) into their working directory; when `backend` is `"native"`,
+ * the mount is `read-only` to match the native engine's source-mount admission.
+ * Each routed service gets one HTTP route named after it: the service whose
  * subdomain is empty (else the first routed service without one) is served at
  * the dev host, the others under their subdomain. A routed service left
  * without a subdomain after that takes its own name, numbered when the name is
@@ -78,13 +88,14 @@ export function renderNativeProjectConfigJson(
   const services: Record<string, Workload> = {};
   const routes: Record<string, HttpRoute> = {};
   const hostnames = routeHostnames(input.services);
+  const sourceAccess = input.backend === "native" ? "read-only" : "read-write";
 
   for (const draft of input.services) {
     services[draft.name] = {
       image: draftImage(draft),
       working_directory: draft.workingDir,
       command: { shell: draft.command },
-      mounts: [{ source: ".", target: "/app", access: "read-only" }],
+      mounts: [{ source: ".", target: "/app", access: sourceAccess }],
     };
     const hostname = hostnames.get(draft);
     if (hostname !== undefined) {

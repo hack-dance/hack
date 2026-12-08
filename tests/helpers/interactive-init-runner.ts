@@ -64,6 +64,7 @@ const io: InitInteractiveIo = {
       name: input.projectSlug,
       devHost: input.devHost,
       oauth: input.oauth,
+      backend: input.backend,
       services: [
         {
           name: "app",

@@ -5985,6 +5985,7 @@ async function finishNativeInit(opts: {
     content: renderNativeHackFolderReadme({
       devHost: opts.devHost,
       routed,
+      backend: opts.backend,
       oauthAliasHost: resolveProjectOauthAliasHost({
         devHost: opts.devHost,
         oauth: {
@@ -7281,6 +7282,7 @@ function renderInitServicesFile(opts: {
       devHost: input.devHost,
       oauth: input.oauth,
       services: drafts,
+      backend: input.backend,
     });
   }
   return renderCompose({

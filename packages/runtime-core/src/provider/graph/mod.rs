@@ -9,6 +9,9 @@ pub use service_exec::{
     ServiceExecOptions, ServiceExecResult, service_exec, service_exec_generation,
     service_exec_with_environment,
 };
+mod sleep;
+use sleep::{SLEEP_INTENT, SLEEPING, WAKE_INTENT};
+pub use sleep::{sleep, wake, wake_with_expected};
 #[cfg(any(test, target_os = "macos"))]
 mod extend;
 mod hostname_change;
@@ -426,6 +429,24 @@ pub struct Receipt {
     /// original graph stays ready and retains ownership of both sets.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub extending: BTreeSet<String>,
+    /// Container IDs whose `POST /containers/{id}/pause` wave was durably
+    /// armed in `sleep-intent` and has not yet been proven settled. While
+    /// non-empty, same-boot `sleep` and `wake` refuse to treat
+    /// `State.Paused == false` as proof that no pause is still in flight;
+    /// cleanup settles crash-ambiguous entries by stopping and removing the
+    /// container IDs and proving absence before committing `stopped-data-retained`
+    /// or `removed`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sleep_pending: BTreeSet<String>,
+    /// Container IDs whose `POST /containers/{id}/unpause` wave was durably
+    /// armed in `wake-intent` and has not yet been proven settled. While
+    /// non-empty, same-boot `wake` and `sleep` refuse to resend unpause or
+    /// start an opposite pause until inspection proves the in-flight unpause
+    /// settled (absent, `State.Paused == false`, or stopped); cleanup commits
+    /// `cleanup-intent` before overriding any still-paused entry and clears it
+    /// once container absence is proven.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub wake_pending: BTreeSet<String>,
     /// Most recent observed startup failure; retained after cleanup and replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_failure: Option<startup_failure::Failure>,
@@ -629,6 +650,12 @@ fn observation(value: &Value) -> Result<Observation, CandidateError> {
     }
     if state["Dead"] == true || state["OOMKilled"] == true {
         return Ok(Observation::Dead);
+    }
+    if state["Paused"] == true {
+        if state["Running"] != true {
+            return Err(error("graph_state", "Unexpected owned service state."));
+        }
+        return Ok(Observation::Paused);
     }
     if state["Running"] == true {
         let health = match state["Health"]["Status"].as_str() {
@@ -1012,6 +1039,9 @@ fn load_at(
             "restoring",
             "reconciled-cleanup-only",
             STARTED_OBSERVED,
+            SLEEP_INTENT,
+            SLEEPING,
+            WAKE_INTENT,
         ]
         .contains(&receipt.phase.as_str())
         // A started graph records which start it is, and only a started graph does:
@@ -3653,6 +3683,8 @@ fn run_inputs(
     let receipt = Receipt {
         started_from: None,
         extending: BTreeSet::new(),
+        sleep_pending: BTreeSet::new(),
+        wake_pending: BTreeSet::new(),
         startup_failure: None,
         normalized_input,
         input_plan_id: None,
@@ -4165,8 +4197,15 @@ fn inspect_using(
     };
     let mut raw_results: BTreeMap<&String, InspectEntry> = BTreeMap::new();
     for chunk in entries.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
-        let outcomes: Vec<InspectEntry> = if chunk.len() == 1 {
-            vec![inspect_entry(chunk[0].1)]
+        #[cfg(test)]
+        let fixture_active = crate::provider::engine::fixture::active(candidate);
+        #[cfg(not(test))]
+        let fixture_active = false;
+        let outcomes: Vec<InspectEntry> = if chunk.len() == 1 || fixture_active {
+            chunk
+                .iter()
+                .map(|(_, resource)| inspect_entry(resource))
+                .collect()
         } else {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
@@ -4388,6 +4427,7 @@ fn cleanup_owned(
         remove_data,
         false,
         true,
+        false,
         || Ok(()),
     )
 }
@@ -4692,6 +4732,33 @@ fn cleanup_owned_fenced(
         remove_data,
         early_intent,
         false,
+        false,
+        fence,
+    )
+}
+
+/// Cross-boot dead-owner recovery variant where the caller has already proven
+/// `old_boot != current_boot`, so any unsettled `sleep_pending` pause from the
+/// ended guest boot is fenced by the VM reboot.
+#[cfg(target_os = "macos")]
+fn cleanup_owned_fenced_cross_boot(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    receipt: Receipt,
+    root: &std::path::Path,
+    remove_data: bool,
+    early_intent: bool,
+    fence: impl Fn() -> Result<(), CandidateError>,
+) -> Result<Receipt, CandidateError> {
+    cleanup_owned_impl(
+        candidate,
+        engine,
+        receipt,
+        root,
+        remove_data,
+        early_intent,
+        false,
+        true,
         fence,
     )
 }
@@ -4705,6 +4772,7 @@ fn cleanup_owned_impl(
     remove_data: bool,
     early_intent: bool,
     parallel_immutable_removal: bool,
+    cross_boot: bool,
     fence: impl Fn() -> Result<(), CandidateError>,
 ) -> Result<Receipt, CandidateError> {
     if root.join("state.pending").exists() || root.join("state.pending").is_symlink() {
@@ -4714,6 +4782,10 @@ fn cleanup_owned_impl(
         ));
     }
     fence()?;
+    if sleep::needs_cleanup_thaw(&receipt) {
+        sleep::thaw_for_cleanup(engine, &mut receipt, root, cross_boot, &fence)?;
+        fence()?;
+    }
     // Absence recovery must commit the graph cleanup intent before changing a
     // selected relay/bridge inventory. A crash can then resume from an exact
     // durable intent even when an early external effect already completed.
@@ -4744,7 +4816,23 @@ fn cleanup_owned_impl(
         slots
     };
     fence()?;
-    let stopped_containers = shutdown::stop_owned(engine, &mut receipt, root, &fence)?;
+    if !receipt.sleep_pending.is_empty() {
+        sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?;
+        fence()?;
+    }
+    let stopped_containers = match shutdown::stop_owned(engine, &mut receipt, root, &fence) {
+        Ok(stopped) => stopped,
+        Err(err) => {
+            if !receipt.sleep_pending.is_empty()
+                && sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?
+            {
+                fence()?;
+                shutdown::stop_owned(engine, &mut receipt, root, &fence)?
+            } else {
+                return Err(err);
+            }
+        }
+    };
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
         if kind == Kind::Volume && !remove_data {
             // A lost append create reply leaves a volume at create-intent.
@@ -4909,6 +4997,12 @@ fn cleanup_owned_impl(
     // containers on a subsequent VM kill.
     storage_barrier(engine)?;
     fence()?;
+    // Every owned container ID has now been removed and independently verified
+    // absent (HTTP 404) and `/storage` has been flushed; any late in-flight
+    // `POST /pause` or `POST /unpause` targeting those immutable IDs is
+    // permanently rejected by the engine.
+    receipt.sleep_pending.clear();
+    receipt.wake_pending.clear();
     receipt.set_phase(if remove_data {
         "removed"
     } else {
@@ -7880,6 +7974,8 @@ mod parallel_wave_review_tests {
             let mut restart_receipt = Receipt {
                 started_from: None,
                 extending: BTreeSet::new(),
+                sleep_pending: BTreeSet::new(),
+                wake_pending: BTreeSet::new(),
                 startup_failure: None,
                 normalized_input: None,
                 input_plan_id: None,
@@ -8238,6 +8334,8 @@ mod parallel_wave_review_tests {
         let mut restart_receipt = Receipt {
             started_from: None,
             extending: BTreeSet::new(),
+            sleep_pending: BTreeSet::new(),
+            wake_pending: BTreeSet::new(),
             startup_failure: None,
             normalized_input: None,
             input_plan_id: None,

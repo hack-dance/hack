@@ -150,6 +150,44 @@ impl RelayChild {
     fn stop_user(&self) -> String {
         format!("{}:{}", self.uid, self.gid)
     }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(in crate::provider) fn test_attached(
+        container: &str,
+        runtime: &str,
+        boot: &str,
+        slot: u8,
+        address: Ipv4Addr,
+        port: u16,
+    ) -> Self {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec /bin/sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut handle = Self::from_child(
+            child,
+            RelayLaunch {
+                container,
+                uid: 1001,
+                gid: 1002,
+                slot,
+                port,
+                address,
+            },
+            runtime,
+            boot,
+        )
+        .unwrap();
+        handle.process = Some(RelayProcess {
+            pid: 42,
+            start: 9,
+            port,
+            address,
+        });
+        handle
+    }
     #[cfg(test)]
     fn from_child(
         mut child: Child,
@@ -471,14 +509,16 @@ fn stop_relay_listener_with(
 const STOP: &str = r#"
 set -eu
 id=$1; p=$2; s=$3; slot=$4; address=$5; port=$6; user=$7
-state=$(/opt/hack-engine/docker --host unix:///run/hack-local/docker.sock inspect --format '{{.Id}} {{.State.Running}} {{.State.Pid}}' "$id")
+state=$(/opt/hack-engine/docker --host unix:///run/hack-local/docker.sock inspect --format '{{.Id}} {{.State.Running}} {{.State.Paused}} {{.State.Pid}}' "$id")
 set -- $state
-test "$#" = 3; test "$1" = "$id"
+test "$#" = 4; test "$1" = "$id"
 if test "$2" = false; then
-  test "$3" = 0
+  test "$3" = false
+  test "$4" = 0
 else
   test "$2" = true
-  case "$3" in ''|*[!0-9]*|0) exit 1;; esac
+  test "$3" = false
+  case "$4" in ''|*[!0-9]*|0) exit 1;; esac
   /opt/hack-engine/docker --host unix:///run/hack-local/docker.sock exec --user "$user" "$id" /bin/sh -c '
 set -eu
 p=$1; s=$2; slot=$3; address=$4; port=$5
@@ -989,6 +1029,95 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "runtime_changed");
         assert!(handle.child.is_some());
+    }
+
+    #[test]
+    fn stop_script_refuses_paused_container_before_docker_exec() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::private_test_root(&crate::socket_test_parent(), "priv-stop-paused");
+        let docker = root.join("fake-docker");
+        let exec_marker = root.join("exec-invoked");
+        let state_file = root.join("docker-state");
+        std::fs::write(
+            &docker,
+            format!(
+                "#!/bin/sh\nset -eu\nif [ \"$1\" = \"--host\" ]; then shift 2; fi\ncase \"$1\" in\n  inspect) cat '{}' ;;\n  exec) touch '{}'; exit 0 ;;\n  *) exit 2 ;;\nesac\n",
+                state_file.display(),
+                exec_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = STOP.replace("/opt/hack-engine/docker", &docker.display().to_string());
+        let id = "a".repeat(64);
+
+        // Running + Paused == true MUST refuse before ever calling docker exec.
+        std::fs::write(&state_file, format!("{id} true true 42\n")).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &script,
+                "sh",
+                &id,
+                "42",
+                "9",
+                "0",
+                "127.0.0.1",
+                "443",
+                "1001:1002",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "paused container must be refused");
+        assert!(
+            !exec_marker.exists(),
+            "STOP must not invoke docker exec on a paused container"
+        );
+
+        // Stopped + Paused == true MUST also refuse.
+        std::fs::write(&state_file, format!("{id} false true 0\n")).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &script,
+                "sh",
+                &id,
+                "42",
+                "9",
+                "0",
+                "127.0.0.1",
+                "443",
+                "1001:1002",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!exec_marker.exists());
+
+        // Stopped + Paused == false + Pid == 0 succeeds without docker exec.
+        std::fs::write(&state_file, format!("{id} false false 0\n")).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &script,
+                "sh",
+                &id,
+                "42",
+                "9",
+                "0",
+                "127.0.0.1",
+                "443",
+                "1001:1002",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "relay-guest-absent-v1\n"
+        );
+        assert!(!exec_marker.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

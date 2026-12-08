@@ -1053,6 +1053,26 @@ export async function invokeNativeRuntime(opts: {
       signal: opts.signal,
     });
     if (serviceResult.handled) {
+      if (serviceResult.uncertain) {
+        const runId =
+          typeof serviceRequest.args.run_id === "string"
+            ? serviceRequest.args.run_id
+            : undefined;
+        const observedPhase =
+          runId !== undefined && isGraphMutationServiceOp(serviceRequest.op)
+            ? await inspectUncertainGraphRunPhase({
+                runtime: opts.runtime,
+                cwd: opts.cwd,
+                runId,
+                signal: opts.signal,
+              })
+            : undefined;
+        throw serviceReplyUncertainError({
+          op: serviceRequest.op,
+          runId,
+          observedPhase,
+        });
+      }
       return serviceResult.value;
     }
   }
@@ -1970,6 +1990,9 @@ type NativeServiceOp =
   | "graph.retained_preflight"
   | "graph.restore_selection"
   | "graph.source_compatibility"
+  | "graph.sleep"
+  | "graph.wake"
+  | "graph.cleanup"
   | "project.plan"
   | "project.source_size";
 
@@ -1980,7 +2003,12 @@ interface NativeServiceRpcRequest {
 }
 
 type NativeServiceAttempt =
-  | { readonly handled: true; readonly value: unknown }
+  | {
+      readonly handled: true;
+      readonly uncertain?: false;
+      readonly value: unknown;
+    }
+  | { readonly handled: true; readonly uncertain: true }
   | { readonly handled: false };
 
 interface VerifiedServiceSocket {
@@ -2323,6 +2351,78 @@ function selectGraphInspectServiceRequest(
   };
 }
 
+const WAKE_EXPECTED_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
+const WAKE_EXPECTED_CONTAINER = /^[a-f0-9]{64}$/;
+
+function parseWakeExpectedPair(
+  pair: string | undefined
+): readonly [string, string] | undefined {
+  if (pair === undefined) {
+    return undefined;
+  }
+  const sep = pair.indexOf("=");
+  if (sep <= 0) {
+    return undefined;
+  }
+  const service = pair.slice(0, sep);
+  const id = pair.slice(sep + 1);
+  return WAKE_EXPECTED_SERVICE.test(service) && WAKE_EXPECTED_CONTAINER.test(id)
+    ? [service, id]
+    : undefined;
+}
+
+function selectGraphWakeServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  if (reportLeaseWait) {
+    return undefined;
+  }
+  let runId: string | undefined;
+  let jsonFlag = false;
+  const expected: Record<string, string> = {};
+  let expectedCount = 0;
+  for (let idx = 2; idx < args.length; ) {
+    const token = args[idx];
+    if (token === "--run-id") {
+      const value = args[idx + 1];
+      if (runId !== undefined || !NATIVE_RUN.test(value ?? "")) {
+        return undefined;
+      }
+      runId = value;
+      idx += 2;
+    } else if (token === "--expect-container") {
+      const parsed = parseWakeExpectedPair(args[idx + 1]);
+      if (
+        !parsed ||
+        expectedCount >= 32 ||
+        Object.hasOwn(expected, parsed[0])
+      ) {
+        return undefined;
+      }
+      expected[parsed[0]] = parsed[1];
+      expectedCount += 1;
+      idx += 2;
+    } else if (token === "--json" && !jsonFlag) {
+      jsonFlag = true;
+      idx += 1;
+    } else {
+      return undefined;
+    }
+  }
+  if (!(runId && jsonFlag)) {
+    return undefined;
+  }
+  return {
+    op: "graph.wake",
+    args: {
+      run_id: runId,
+      ...(expectedCount > 0 ? { expected_containers: expected } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
 function selectGraphServiceRequest(
   args: readonly string[],
   reportLeaseWait: boolean
@@ -2338,6 +2438,9 @@ function selectGraphServiceRequest(
   }
   if (args[1] === "inspect") {
     return selectGraphInspectServiceRequest(args, reportLeaseWait);
+  }
+  if (args[1] === "wake") {
+    return selectGraphWakeServiceRequest(args, reportLeaseWait);
   }
   const runId = args[3];
   if (
@@ -2366,13 +2469,16 @@ function selectGraphServiceRequest(
   if (reportLeaseWait) {
     return undefined;
   }
-  const readOps: Readonly<Record<string, NativeServiceOp>> = {
+  const graphOps: Readonly<Record<string, NativeServiceOp>> = {
     status: "graph.status",
     observe: "graph.observe",
     "owner-status": "graph.owner_status",
     "foreground-owner": "graph.foreground_owner",
+    sleep: "graph.sleep",
+    wake: "graph.wake",
+    cleanup: "graph.cleanup",
   };
-  const op = args[1] !== undefined ? readOps[args[1]] : undefined;
+  const op = args[1] !== undefined ? graphOps[args[1]] : undefined;
   return op ? { op, args: { run_id: runId }, unwrapSingle: false } : undefined;
 }
 
@@ -3522,11 +3628,62 @@ function parseServiceHello(reply: unknown): ParsedServiceHello | undefined {
   };
 }
 
-function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
-  return op === "runtime.up_warm" || op === "image.ensure_warm";
+function isGraphMutationServiceOp(op: NativeServiceOp): boolean {
+  return op === "graph.sleep" || op === "graph.wake" || op === "graph.cleanup";
 }
 
-function serviceReplyUncertainError(): NativeRuntimeRequestError {
+function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
+  return (
+    op === "runtime.up_warm" ||
+    op === "image.ensure_warm" ||
+    isGraphMutationServiceOp(op)
+  );
+}
+
+async function inspectUncertainGraphRunPhase(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly cwd: string;
+  readonly runId: string;
+  readonly signal?: AbortSignal;
+}): Promise<string | undefined> {
+  try {
+    const status = await invokeNativeRuntime({
+      runtime: opts.runtime,
+      cwd: opts.cwd,
+      args: ["graph", "status", "--run-id", opts.runId, "--json"],
+      timeoutMs: 5000,
+      signal: opts.signal,
+    });
+    if (
+      isRecord(status) &&
+      isRecord(status.receipt) &&
+      typeof status.receipt.phase === "string"
+    ) {
+      return status.receipt.phase;
+    }
+    if (isRecord(status) && typeof status.phase === "string") {
+      return status.phase;
+    }
+  } catch {
+    // Best-effort read-only observation; still fail closed as uncertain.
+  }
+  return undefined;
+}
+
+function serviceReplyUncertainError(opts?: {
+  readonly op?: NativeServiceOp;
+  readonly runId?: string;
+  readonly observedPhase?: string;
+}): NativeRuntimeRequestError {
+  if (opts?.op && opts.runId) {
+    const phaseNote = opts.observedPhase
+      ? ` (observed phase: ${opts.observedPhase})`
+      : "";
+    return new NativeRuntimeRequestError({
+      message: `Native runtime service connection closed before confirming ${opts.op} for run ${opts.runId}${phaseNote}; its outcome is uncertain. No request was replayed.`,
+      nativeCode: "service_reply_uncertain",
+    });
+  }
   return new NativeRuntimeRequestError({
     message:
       "Native runtime service connection closed before a reply was confirmed; its outcome may be uncertain. No request was replayed.",
@@ -3898,6 +4055,14 @@ async function sendSessionRequest(opts: {
   if (!requestFrame) {
     return { kind: "protocol_fallback", keepSession: false };
   }
+  if (
+    session.closed ||
+    session.socket.destroyed ||
+    !session.socket.writable ||
+    session.reader.isDead()
+  ) {
+    return { kind: "transport_fallback", keepSession: false };
+  }
   const uncertainOnDisconnect = isUncertainOnPostWriteDisconnect(request.op);
   try {
     session.socket.write(requestFrame);
@@ -3993,12 +4158,12 @@ async function tryInvokeNativeService(opts: {
       throw result.error;
     }
     if (result.kind === "uncertain_disconnect") {
-      throw serviceReplyUncertainError();
+      return { handled: true, uncertain: true };
     }
     if (result.kind === "protocol_fallback") {
       return { handled: false };
     }
-    // Reused idle socket closed/errored (e.g., server retired or idle-exited):
+    // Reused idle socket closed/errored before dispatch (or on a read-only op):
     // re-verify the socket once before attempting a fresh connection.
     verified = resolveVerifiedServiceSocket(opts.home);
     if (!verified) {
@@ -4041,7 +4206,7 @@ async function tryInvokeNativeService(opts: {
     throw result.error;
   }
   if (result.kind === "uncertain_disconnect") {
-    throw serviceReplyUncertainError();
+    return { handled: true, uncertain: true };
   }
   return { handled: false };
 }

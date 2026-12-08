@@ -106,6 +106,9 @@ const OPS: &[&str] = &[
     "graph.retained_preflight",
     "graph.restore_selection",
     "graph.source_compatibility",
+    "graph.sleep",
+    "graph.wake",
+    "graph.cleanup",
     "project.plan",
     "project.source_size",
 ];
@@ -131,6 +134,9 @@ const OPS: &[&str] = &[
     "graph.retained_preflight",
     "graph.restore_selection",
     "graph.source_compatibility",
+    "graph.sleep",
+    "graph.wake",
+    "graph.cleanup",
     "project.plan",
     "project.source_size",
     "test.hold",
@@ -1478,6 +1484,57 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
         "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
         "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
+        "graph.sleep" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::sleep(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.wake" => {
+            let args = parse_graph_wake_args(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::wake_with_expected(
+                    candidate,
+                    &args.run_id,
+                    args.expected_containers.as_ref(),
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, args);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.cleanup" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                match crate::provider::graph::foreground_owned(candidate, run_id) {
+                    Ok(true) => encode_result(crate::provider::graph::foreground::cleanup_request(
+                        candidate, run_id, false,
+                    )),
+                    Ok(false) => {
+                        encode_result(crate::provider::graph::cleanup(candidate, run_id, false))
+                    }
+                    Err(error) => encode_result::<()>(Err(error)),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
         "project.plan" => project_plan_rpc(shared, &request.args),
         "project.source_size" => project_source_size_rpc(shared, &request.args),
         #[cfg(feature = "service-test-hooks")]
@@ -2124,6 +2181,50 @@ fn parse_run_id(args: &Value) -> Result<&str, Refusal> {
         "Operation requires a 32-character hexadecimal run_id.",
     ))?;
     validate_run_id_str(run_id)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphWakeArgs {
+    run_id: String,
+    #[serde(default)]
+    expected_containers: Option<std::collections::BTreeMap<String, String>>,
+}
+
+fn parse_graph_wake_args(args: &Value) -> Result<GraphWakeArgs, Refusal> {
+    let parsed: GraphWakeArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.wake requires run_id and optional expected_containers map.",
+        )
+    })?;
+    validate_run_id_str(&parsed.run_id)?;
+    if let Some(expected) = &parsed.expected_containers {
+        if expected.is_empty() || expected.len() > 32 {
+            return Err((
+                "E_BAD_REQUEST",
+                "graph.wake expected_containers must contain between 1 and 32 entries.",
+            ));
+        }
+        for (service, id) in expected {
+            let valid_service = !service.is_empty()
+                && service.len() <= 128
+                && service
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+            let valid_id = id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !valid_service || !valid_id {
+                return Err((
+                    "E_BAD_REQUEST",
+                    "graph.wake expected_containers requires valid service names and 64-hex container IDs.",
+                ));
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 /// Cap silent lease contention for service reads whose caller wants `onLeaseWait`

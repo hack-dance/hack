@@ -580,7 +580,11 @@ fn serve_input<'a>(
             if publishers.has_pending_reap() {
                 publishers.reap_exited(candidate)?;
             }
-            if queued.is_none() && supervise_restarts && restart_poll.is_due(Instant::now()) {
+            if queued.is_none()
+                && supervise_restarts
+                && restart_poll.is_due(Instant::now())
+                && !super::sleep::is_run_sleeping(candidate, &receipt.run)
+            {
                 publication.verify()?;
                 let activity = publishers.supervise_restarts(candidate, &receipt.run, &signals)?;
                 restart_poll.record_tick(Instant::now(), activity);
@@ -589,7 +593,10 @@ fn serve_input<'a>(
                 // Authenticated traffic reports drift once; there is no idle scan.
                 automatic.stale(Instant::now());
             }
-            if queued.is_none() && automatic.take_due(Instant::now()) {
+            if queued.is_none()
+                && !super::sleep::is_run_sleeping(candidate, &receipt.run)
+                && automatic.take_due(Instant::now())
+            {
                 // One attempt at a time. A refusal preserves the graph and leaves
                 // changed grants closed; only a pre-effect refusal is retried,
                 // after a bounded backoff, and an unconfirmed rebind never is.

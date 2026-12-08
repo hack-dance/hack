@@ -26,7 +26,7 @@
 use super::super::prepared_base::{self, Pins, PoolTarget, PublishRequest, Receipt, Sanitization};
 use super::super::prepared_store::{self, Entry, StoreLock, Verification};
 use super::super::{Profile, artifact, identity, prepared_inventory, prepared_start};
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 use super::active_provider_binary_path;
 use super::{
     MachineSpec, Owner, SelectedLifecycleBackend, VmBackend, agent, guest, prepare_rootfs,

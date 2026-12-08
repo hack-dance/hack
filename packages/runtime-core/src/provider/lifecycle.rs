@@ -1,7 +1,7 @@
 use backend::hack_vmm_cli::{
     SelectedLifecycleBackend, any_provider_executable_running, resolve_agent_binary,
 };
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 use backend::hack_vmm_cli::{active_provider_binary_path, active_provider_binary_path as binary};
 pub(super) use backend::hack_vmm_cli::{
     pool_backend_kind, provider_binary_for_owner, smolvm_database_path,

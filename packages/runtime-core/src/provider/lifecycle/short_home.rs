@@ -3,7 +3,7 @@
 //! No provider is launched and no existing alias is replaced. Durable disks and VM absence
 //! are audited before restoring the short socket path; socket absence is then checked before
 //! committing the recovered phase. A later refusal retains the exact alias and unchanged data.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 use super::binary;
 use super::{
     Owner, RuntimeStatus, any_provider_executable_running, finish_absent_locked, identity,

@@ -33,7 +33,7 @@ use super::super::{
     disk_template::{self, Stage},
     identity, prepared_start, state,
 };
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 use super::active_provider_binary_path;
 use super::{
     Owner, STOP_SCAN_WAIT, SelectedLifecycleBackend, VmBackend, finish_absent, lock_disks_closed,

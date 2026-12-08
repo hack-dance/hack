@@ -4,7 +4,7 @@
 //! time, unchanged inode/size/ext4 UUID and exact paths constrain this migration, but cannot
 //! establish original volume continuity. Only an explicitly accepted, hash-selected inspection
 //! may update the owner. Normal runtime operations retain their strict identity comparisons.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 use super::binary;
 use super::{
     Owner, any_provider_executable_running, identity, lock_absent_disks, provider_binary_for_owner,

@@ -1,10 +1,12 @@
 # What's new in Hack 5.0
 
-**Compose is the default backend for v5 stable.** A v4.3.1 project can keep its
+These are the full release notes, by area. The short version is
+[What's new in 5.0](../versions/v5/release-notes.md).
+
+**Compose is the default backend on every platform.** A v4 project keeps its
 Compose file, volumes and checkout. Before upgrading, review the changes to env
-values, interactive sessions and command arguments below. Until 5.0.0 is
-published, use the separate `hack-next` channel to try v5 beside stable Hack.
-See [Upgrade to v5](upgrade-to-v5.md) and the [published releases](https://github.com/hack-dance/hack/releases).
+values, interactive sessions and command arguments below, then follow
+[Upgrade from v4](../versions/v5/upgrade.md).
 
 ## Compose
 
@@ -53,11 +55,15 @@ tmux. See [shared host lifecycle](../reference/shared-host-lifecycle.md).
 
 ### Try native on Apple Silicon macOS
 
-Native ships through `hack-next` today. Choosing that channel on macOS arm64
-selects native by default. Set `HACK_RUNTIME_BACKEND=compose` for a Compose
-trial there. Native runs supported services inside a Linux VM without Docker
-Desktop. Stable archives and the Homebrew formula use Compose.
-See [install a prerelease](candidate-install.md).
+Native is an opt-in preview included in the standard Apple Silicon macOS install
+and also available through the separate `hack-next` channel. Compose stays the
+default on every platform; enable native with `hack config set runtime.engine native`
+(or `--global`), or per command with `HACK_RUNTIME_BACKEND=native`. On macOS
+arm64, `hack-next` selects native by default unless you set
+`HACK_RUNTIME_BACKEND=compose`. Native runs supported services inside a Linux VM
+without Docker Desktop. See
+[Turn on the native engine (preview)](../versions/v5/install.md#turn-on-the-native-engine-preview)
+and [Try native on Apple Silicon](../versions/v5/native/start.md).
 
 ### Start services and wait for readiness
 
@@ -144,7 +150,7 @@ Run the **v5 CLI's** `hack upgrade check` for machine and checkout findings.
 `hack upgrade review` explains decisions that need attention.
 `hack upgrade apply --dry-run` previews eligible repairs. Apply records a
 private snapshot and journal. Keep the manifest for resume or file rollback.
-Back up application data separately. See [upgrading a v4 installation](upgrading-from-v4.md).
+Back up application data separately. See [Upgrade from v4](../versions/v5/upgrade.md).
 
 ### Stop zellij workspaces with v4 before upgrading
 
@@ -152,7 +158,7 @@ Interactive workspaces now require tmux. While v4 and zellij are still
 installed, use v4's `hack down` on each project with saved zellij lifecycle
 state. Verify the processes stopped and back up the stopped state. Remove
 `sessions.mux=zellij` and the corresponding environment override before using
-v5. See [the stop procedure](../versions/v5/guides/upgrade-from-v4.md#breaking-change-zellij-workspaces-removed).
+v5. See [Prepare while still on v4](../versions/v5/upgrade.md#1-prepare-while-still-on-v4).
 
 ### Preview, resume and undo env migration
 
@@ -194,11 +200,11 @@ See [administrator plans](../reference/global-admin-plan.md).
 
 ### Install and switch versions separately
 
-The prerelease manager can select a retained installation and roll back its
-software selection. Each installation keeps its own native home. Stable
-self-updates verify the archive and staged executable, and retain a private
-backup. After upgrading from v4, check the running daemon's compatibility.
-See [installation recovery](upgrading-from-v4.md#download-and-installation-recovery).
+Stable self-updates (`hack update`) verify the archive and staged executable,
+and retain a private backup. After upgrading from v4, restart the daemon with
+`hack daemon start --json`. The native preview's `hack-next` manager can select
+a retained installation and roll back its software selection; each installation
+keeps its own native home. See [Install](../versions/v5/install.md#update).
 
 ### Agent setup is opt-in
 
@@ -277,12 +283,11 @@ cancellation. See [log output](../reference/logs-json.md).
 
 ## Linux
 
-### Install a Compose-only prerelease
+### Linux arm64 builds
 
-The Linux `hack-next` channel ships glibc builds for x86_64 and arm64.
-It selects Compose and requires Docker with Compose v2 for container projects.
-Native setup reports `E_UNSUPPORTED_PLATFORM` on Linux.
-See [Linux candidate installation](candidate-install.md#linux-the-compose-only-candidate).
+Stable archives and the Homebrew formula now include Linux arm64 beside x86_64
+(glibc). Linux uses Compose; native setup reports `E_UNSUPPORTED_PLATFORM` there.
+See [Install](../versions/v5/install.md).
 
 ### Resolve project domains and check certificate trust
 
@@ -297,8 +302,8 @@ See [Linux DNS setup](linux-setup.md) and [local CA trust](../reference/local-ca
 service and reports daemon compatibility. If `hack daemon restart` finds an
 incompatible service whose unit points to another existing executable, it
 refuses and names `hack daemon install` as the repair. See
-[the daemon after an upgrade](upgrade-to-v5.md#the-daemon-after-an-upgrade).
+[Upgrade the CLI](../versions/v5/upgrade.md#2-upgrade-the-cli).
 
-For commit-level changes and earlier prerelease migration details, see the
+For commit-level changes, see the
 [full history since v4.3.1](https://github.com/hack-dance/hack/compare/v4.3.1...next)
-and [next.18 migration notes](https://github.com/hack-dance/hack/blob/v5.0.0-next.18/docs/guides/v5-release-notes.md).
+and the [CHANGELOG](../../CHANGELOG.md).

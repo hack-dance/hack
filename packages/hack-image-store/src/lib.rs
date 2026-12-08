@@ -9,27 +9,32 @@
 //!   `(diff_id, block_size)` with transparent v1 migration) and digest validation.
 //! - [`store`]: Shared host content-addressed store (`$HACK_STATE_ROOT/shared/erofs/`)
 //!   featuring single-pass streaming gzip/zstd/plain tar ingestion, deduplication per
-//!   `(diff_id, block_size)`, reference counting, read-only inspection, and crash-safe GC.
+//!   `(diff_id, block_size)`, reference counting, and read-only inspection.
+//! - [`gc`]: Pinned-safe, crash-safe garbage collection with optional byte budget,
+//!   deterministic oldest-first eviction, shared-layer preservation, orphan cleanup, and
+//!   dry-run projection.
 //! - [`containerd`]: Deterministic `containerd 2.2+` EROFS snapshotter + `crun` OCI 1.1
 //!   `config.json` planner producing read-only `virtio-blk` / fscache mounts, topmost-first
 //!   `overlayfs` mount specs, and least-privilege non-root container specs.
 //! - [`oci_manifest`]: OCI Image Manifest v1 / Docker V2 Schema 2 + OCI Image Config parser
-//!   and 4× parallel multi-layer OCI layout ingestion into [`store::ErofsLayerStore`].
+//!   and 4× parallel multi-layer OCI layout & archive tarball ingestion into
+//!   [`store::ErofsLayerStore`].
 //! - [`containerd_runtime`]: Concrete [`containerd_runtime::ContainerdErofsRuntime`]
 //!   implementing [`ContainerRuntime`] over [`store::ErofsLayerStore`],
 //!   [`containerd::ContainerdErofsPlan`], and an injectable
 //!   [`containerd_runtime::GuestRuntimeTransport`].
 //! - [`runtime`]: Typed `ContainerRuntime` trait decoupling container orchestration from
 //!   `dockerd`, plus a deterministic [`runtime::MockContainerRuntime`] for contract testing.
-//! - [`vmm_plan`]: Deterministic multi-layer EROFS rootfs planner for `hack-vmm` emitting
-//!   verified read-only `virtio-blk` disk attachments and topmost-first OverlayFS `lowerdir`
-//!   device order.
+//! - [`vmm_plan`]: Deterministic single-image and deduplicated multi-image EROFS rootfs
+//!   planners for `hack-vmm` emitting verified read-only `virtio-blk` disk attachments and
+//!   topmost-first OverlayFS `lowerdir` device order.
 //! - [`error`]: Contextual, inspectable [`error::StoreError`] and [`error::RuntimeError`] types.
 
 pub mod containerd;
 pub mod containerd_runtime;
 pub mod erofs;
 pub mod error;
+pub mod gc;
 pub mod index;
 pub mod oci_manifest;
 pub mod runtime;
@@ -62,20 +67,22 @@ pub use erofs::{
     verify_erofs_image, verify_erofs_image_with_limits,
 };
 pub use error::{RuntimeError, StoreError};
+pub use gc::{GcOptions, GcReport};
 pub use index::{
     LAYER_INDEX_SCHEMA_VERSION, LAYER_INDEX_SCHEMA_VERSION_V1, LayerIndex, LayerRecord,
     OciImageRecord, format_sha256_digest, image_index_key, is_valid_sha256_hex, layer_index_key,
     parse_blob_filename, validate_owner_ref, validate_sha256_digest,
 };
 pub use oci_manifest::{
-    DOCKER_IMAGE_CONFIG_MEDIA_TYPE, DOCKER_LAYER_TAR_GZIP_MEDIA_TYPE,
-    DOCKER_MANIFEST_LIST_V2_MEDIA_TYPE, DOCKER_MANIFEST_V2_MEDIA_TYPE, IngestedOciImage,
-    IngestedOciLayer, MAX_LAYER_CONCURRENCY, MAX_OCI_JSON_BYTES, MAX_OCI_LAYERS,
-    MAX_OCI_LAYERS_HARD_CAP, OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
-    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_LAYER_TAR_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE,
-    OCI_LAYER_TAR_ZSTD_MEDIA_TYPE, OciContainerConfig, OciDescriptor, OciImageConfig,
-    OciImageDefaults, OciImageIndex, OciImageManifest, OciIngestOptions, OciLayoutMarker,
-    OciPlatform, OciRootfs, compression_for_layer_media_type, ingest_oci_layout,
+    DEFAULT_MAX_OCI_ARCHIVE_BYTES, DOCKER_IMAGE_CONFIG_MEDIA_TYPE,
+    DOCKER_LAYER_TAR_GZIP_MEDIA_TYPE, DOCKER_MANIFEST_LIST_V2_MEDIA_TYPE,
+    DOCKER_MANIFEST_V2_MEDIA_TYPE, IngestedOciImage, IngestedOciLayer, MAX_LAYER_CONCURRENCY,
+    MAX_OCI_ARCHIVE_ENTRIES, MAX_OCI_JSON_BYTES, MAX_OCI_LAYERS, MAX_OCI_LAYERS_HARD_CAP,
+    OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+    OCI_LAYER_TAR_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE, OCI_LAYER_TAR_ZSTD_MEDIA_TYPE,
+    OciContainerConfig, OciDescriptor, OciImageConfig, OciImageDefaults, OciImageIndex,
+    OciImageManifest, OciIngestOptions, OciLayoutMarker, OciPlatform, OciRootfs,
+    compression_for_layer_media_type, ingest_oci_archive_tar, ingest_oci_layout,
     parse_oci_image_config, parse_oci_image_index, parse_oci_manifest,
 };
 pub use runtime::{
@@ -84,10 +91,11 @@ pub use runtime::{
     MockContainerRuntime, MountSpec, PreparedImage, RuntimeKind,
 };
 pub use store::{
-    ErofsLayerStore, GcReport, IngestLayerRequest, IngestLayerResult, InspectedLayer,
-    LayerCompression, StoreInspection, StoreTransaction,
+    ErofsLayerStore, IngestLayerRequest, IngestLayerResult, InspectedLayer, LayerCompression,
+    StoreInspection, StoreTransaction,
 };
 pub use vmm_plan::{
-    MAX_VMM_ROOTFS_LAYERS, VMM_DISK_FORMAT_RAW, VmmDiskAttachment, VmmOverlayLayerEntry,
-    VmmRootfsPlan, VmmRootfsPlanBuilder, vmm_virtio_blk_device_path,
+    MAX_VMM_ROOTFS_LAYERS, VMM_DISK_FORMAT_RAW, VmmDiskAttachment, VmmDiskSpec,
+    VmmOverlayLayerEntry, VmmRootfsPlan, VmmRootfsPlanBuilder, VmmStackImagePlan, VmmStackPlan,
+    VmmStackPlanBuilder, vmm_virtio_blk_device_path,
 };

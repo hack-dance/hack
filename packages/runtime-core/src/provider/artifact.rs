@@ -146,6 +146,44 @@ pub fn resolve_agent_rootfs(candidate: &Candidate) -> Result<PathBuf, CandidateE
     ))
 }
 
+/// Resolve an optional compressed guest disk template (`storage-template.ext4.zst` or
+/// `overlay-template.ext4.zst`) from the prepared `hack-vmm` provider tree or staged beside
+/// the resolved `hack-vmm` binary (or its parent `assets/` directory).
+///
+/// Refuses symlinks or non-regular files with `artifact_invalid`. Returns `Ok(None)` when
+/// absent everywhere so template-free blank-disk creation remains supported.
+pub fn resolve_guest_template(
+    candidate: &Candidate,
+    name: &str,
+) -> Result<Option<PathBuf>, CandidateError> {
+    let mut candidates = vec![vmm_root(candidate).join(name)];
+    if let Ok(backend) = super::vm_backend::HackVmmBackend::resolve(candidate)
+        && let Some(bin_dir) = backend.binary().parent()
+    {
+        candidates.push(bin_dir.join(name));
+        if let Some(parent) = bin_dir.parent() {
+            candidates.push(parent.join(name));
+        }
+    }
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => return Ok(Some(path)),
+            Ok(_) => {
+                return Err(CandidateError::new(
+                    "artifact_invalid",
+                    format!(
+                        "Guest disk template at {} must be a regular non-symlink file.",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Ok(None)
+}
+
 /// Verify the `hack-vmm` backend is resolved and passes preflight.
 pub fn verify_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
     verify_for_stop(candidate)
@@ -2379,6 +2417,52 @@ mod tests {
         std::os::unix::fs::symlink(&sibling_rootfs, &prepared_rootfs).unwrap();
         let symlink_err = resolve_agent_rootfs(&candidate).unwrap_err();
         assert_eq!(symlink_err.code, "artifact_invalid");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_guest_template_finds_prepared_or_sibling_and_refuses_symlinks() {
+        let root = fixture();
+        let mut candidate = Candidate::discover(&root).unwrap();
+        let bundle = root.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        candidate.executable = bundle.join("hack-runtime");
+        fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Missing everywhere returns Ok(None) so template-free boot stays supported.
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            None
+        );
+
+        // Sibling beside resolved hack-vmm binary is accepted.
+        let vmm = bundle.join("hack-vmm");
+        fs::write(&vmm, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&vmm, fs::Permissions::from_mode(0o700)).unwrap();
+        let sibling = bundle.join("storage-template.ext4.zst");
+        fs::write(&sibling, b"zst-bytes").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(sibling.clone())
+        );
+
+        // Prepared providers/hack-vmm/<name> takes precedence over sibling.
+        let prepared_dir = vmm_root(&candidate);
+        fs::create_dir_all(&prepared_dir).unwrap();
+        let prepared = prepared_dir.join("storage-template.ext4.zst");
+        fs::write(&prepared, b"prepared-zst-bytes").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(prepared.clone())
+        );
+
+        // Symlink at providers/hack-vmm/<name> is refused with artifact_invalid.
+        fs::remove_file(&prepared).unwrap();
+        std::os::unix::fs::symlink(&sibling, &prepared).unwrap();
+        let err = resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap_err();
+        assert_eq!(err.code, "artifact_invalid");
 
         fs::remove_dir_all(root).unwrap();
     }

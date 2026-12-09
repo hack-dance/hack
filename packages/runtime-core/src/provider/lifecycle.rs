@@ -2936,10 +2936,9 @@ fn prepare_rootfs(
     let templates = root(candidate).join("home/.smolvm");
     state::private_directory(&templates)?;
     for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
-        let source = artifact::vmm_root(candidate).join(name);
-        if !source.try_exists().map_err(io)? {
+        let Some(source) = artifact::resolve_guest_template(candidate, name)? else {
             continue;
-        }
+        };
         let target = templates.join(name);
         if !target.try_exists().map_err(io)? {
             let mut input = File::open(&source).map_err(io)?;
@@ -3060,10 +3059,9 @@ pub(super) fn verify_retained_rootfs(
     let templates = root(candidate).join("home/.smolvm");
     state::check_private_directory(&templates)?;
     for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
-        let source = artifact::vmm_root(candidate).join(name);
-        if !source.try_exists().map_err(io)? {
+        let Some(source) = artifact::resolve_guest_template(candidate, name)? else {
             continue;
-        }
+        };
         let path = templates.join(name);
         let metadata = fs::symlink_metadata(&path).map_err(io)?;
         if !metadata.is_file()

@@ -210,6 +210,11 @@ if [ "$with_vmm" = true ]; then
     if [ -f assets/native/libkrun.dylib ]; then
       shasum -a 256 assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib assets/native/libkrunfw.dylib >> SHA256SUMS
     fi
+    for template in storage-template.ext4.zst overlay-template.ext4.zst; do
+      if [ -f "assets/native/$template" ]; then
+        shasum -a 256 "assets/native/$template" >> SHA256SUMS
+      fi
+    done
   )
 fi
 if [ "$runtime_only" = true ]; then

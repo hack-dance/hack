@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +31,10 @@ import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const patchesDir = join(repoRoot, "packages/runtime-core/provider-patches");
+const SEMVER_V_PREFIX = /^v\d/;
+const GIT_SHA_40 = /^[0-9a-f]{40}$/;
+const ROOT_OWNER = / root(?:\/| +)root /;
+const WHITESPACE_SPLIT = /\s+/;
 
 function writeStagedInputs(dir: string) {
   mkdirSync(dir, { recursive: true });
@@ -93,7 +101,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
     expect(recipe.directory).toBe("hack-vmm-provider-0.1.0-darwin-arm64");
     expect(recipe.asset).toBe("hack-vmm-provider-0.1.0-darwin-arm64.tar.gz");
     expect(recipe.release_tag).toBe("provider-hack-vmm-0.1.0");
-    expect(recipe.release_tag).not.toMatch(/^v\d/);
+    expect(recipe.release_tag).not.toMatch(SEMVER_V_PREFIX);
     expect(recipe.contents).toEqual({
       libkrun: "lib/libkrun.dylib",
       libkrunfw: "lib/libkrunfw.5.dylib",
@@ -102,7 +110,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       checksums: "checksums.txt",
     });
     expect("upstream" in raw).toBe(false);
-    expect(recipe.libkrun.commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(recipe.libkrun.commit).toMatch(GIT_SHA_40);
     expect(recipe.libkrun.patches.length).toBeGreaterThan(0);
     for (const patch of recipe.libkrun.patches) {
       expect(existsSync(join(patchesDir, patch))).toBe(true);
@@ -173,7 +181,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       const listingText = listing.stdout.toString();
       expect(listingText).toContain("lib/libkrunfw.dylib -> libkrunfw.5.dylib");
       for (const line of listingText.trim().split("\n")) {
-        expect(line).toMatch(/ root(?:\/| +)root /);
+        expect(line).toMatch(ROOT_OWNER);
       }
 
       // Extract archive and validate checksums.txt + outer .sha256 with shasum.
@@ -394,7 +402,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         "hack-vmm-provider-0.1.0-darwin-arm64.tar.gz"
       );
       const shaText = readFileSync(`${archivePath}.sha256`, "utf8").trim();
-      const expectedSha = shaText.split(/\s+/)[0] ?? "";
+      const expectedSha = shaText.split(WHITESPACE_SPLIT)[0] ?? "";
 
       const verifyRun = spawnSyncBounded(
         [
@@ -410,6 +418,118 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       expect(verifyRun.stderr.toString()).toBe("");
       expect(verifyRun.exitCode).toBe(0);
       expect(verifyRun.stdout.toString()).toContain("Verified");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("bundles and stages guest agent-rootfs and compressed disk templates deterministically while keeping assets/native flat", () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-guest-inputs-"));
+    try {
+      const inputs = writeStagedInputs(join(root, "inputs"));
+      const storageTemplatePath = join(
+        root,
+        "inputs/storage-template.ext4.zst"
+      );
+      const overlayTemplatePath = join(
+        root,
+        "inputs/overlay-template.ext4.zst"
+      );
+      writeFileSync(storageTemplatePath, Buffer.from("fake-storage-zst\n"));
+      writeFileSync(overlayTemplatePath, Buffer.from("fake-overlay-zst\n"));
+
+      const agentRootfsPath = join(root, "inputs/agent-rootfs");
+      mkdirSync(join(agentRootfsPath, "bin"), { recursive: true });
+      mkdirSync(join(agentRootfsPath, "var/empty"), { recursive: true });
+      mkdirSync(join(agentRootfsPath, "lib/apk/db"), { recursive: true });
+      writeFileSync(join(agentRootfsPath, "bin/busybox"), "elf-bytes\n", {
+        mode: 0o755,
+      });
+      writeFileSync(join(agentRootfsPath, "lib/apk/db/lock"), "");
+      symlinkSync("/bin/busybox", join(agentRootfsPath, "bin/sh"));
+      chmodSync(join(agentRootfsPath, "var/empty"), 0o500);
+
+      const first = buildVmmProviderArchive({
+        outDir: join(root, "out-a"),
+        ...inputs,
+        agentRootfsPath,
+        storageTemplatePath,
+        overlayTemplatePath,
+      });
+      const second = buildVmmProviderArchive({
+        outDir: join(root, "out-b"),
+        ...inputs,
+        agentRootfsPath,
+        storageTemplatePath,
+        overlayTemplatePath,
+      });
+
+      expect(first.archiveSha256).toBe(second.archiveSha256);
+      expect(
+        readFileSync(first.archivePath).equals(readFileSync(second.archivePath))
+      ).toBe(true);
+
+      // Extract and verify checksums.txt via shasum (covers templates and rootfs files, skips guest symlinks).
+      const extractDir = join(root, "extracted");
+      mkdirSync(extractDir, { recursive: true });
+      const extract = spawnSyncBounded(
+        ["tar", "-xzf", first.archivePath, "-C", extractDir],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(extract.exitCode).toBe(0);
+      const checkInner = spawnSyncBounded(
+        ["shasum", "-a", "256", "--check", "checksums.txt"],
+        {
+          cwd: join(extractDir, "hack-vmm-provider-0.1.0-darwin-arm64"),
+          stdout: "pipe",
+          stderr: "pipe",
+        }
+      );
+      expect(checkInner.stderr.toString()).toBe("");
+      expect(checkInner.exitCode).toBe(0);
+
+      // Stage into candidate.vmm/assets/native: templates live flat in assets/native,
+      // while agent-rootfs lives at sibling assets/agent-rootfs.
+      const nativeDir = join(root, "candidate.vmm/assets/native");
+      mkdirSync(nativeDir, { recursive: true });
+      stageVmmLibraries({
+        archive: first.archivePath,
+        sha256: first.archiveSha256,
+        destination: nativeDir,
+      });
+
+      expect(existsSync(join(nativeDir, "agent-rootfs"))).toBe(false);
+      expect(
+        readFileSync(join(nativeDir, "storage-template.ext4.zst"))
+      ).toEqual(readFileSync(storageTemplatePath));
+      expect(
+        readFileSync(join(nativeDir, "overlay-template.ext4.zst"))
+      ).toEqual(readFileSync(overlayTemplatePath));
+
+      const stagedRootfs = join(root, "candidate.vmm/assets/agent-rootfs");
+      expect(lstatSync(stagedRootfs).isDirectory()).toBe(true);
+      expect(readFileSync(join(stagedRootfs, "bin/busybox"), "utf8")).toBe(
+        "elf-bytes\n"
+      );
+      expect(statSync(join(stagedRootfs, "bin/busybox")).mode & 0o777).toBe(
+        0o755
+      );
+      expect(statSync(join(stagedRootfs, "lib/apk/db/lock")).size).toBe(0);
+      expect(readlinkSync(join(stagedRootfs, "bin/sh"))).toBe("/bin/busybox");
+      expect(lstatSync(join(stagedRootfs, "var/empty")).mode & 0o777).toBe(
+        0o500
+      );
+
+      // Restore writable bit so cleanup succeeds cleanly on all platforms.
+      chmodSync(join(agentRootfsPath, "var/empty"), 0o700);
+      chmodSync(join(stagedRootfs, "var/empty"), 0o700);
+      chmodSync(
+        join(
+          extractDir,
+          "hack-vmm-provider-0.1.0-darwin-arm64/agent-rootfs/var/empty"
+        ),
+        0o700
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

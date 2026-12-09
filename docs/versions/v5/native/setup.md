@@ -13,7 +13,9 @@ Phase 3 library delivery is under verification (HACK-3170). The prototype
 candidate builder accepts `HACK_VMM_PROVIDER_ARCHIVE` (a local archive built by
 `scripts/build-vmm-provider-archive.ts`) and `HACK_VMM_PROVIDER_SHA256` (its
 independently reviewed digest). It verifies the archive and stages `libkrun.dylib`,
-`libkrunfw.5.dylib` and `libkrunfw.dylib` beside the sibling bundle's `hack-vmm`.
+`libkrunfw.5.dylib` and `libkrunfw.dylib` beside the sibling bundle's `hack-vmm`,
+plus `storage-template.ext4.zst`, `overlay-template.ext4.zst`, and sibling
+`assets/agent-rootfs/` when the archive carries those guest inputs.
 No production archive pin or release-workflow acquisition is wired yet; omitting
 these build inputs still produces the incomplete Phase 3 bundle. Runtime setup
 does not acquire these libraries. This prototype is not ready for release.

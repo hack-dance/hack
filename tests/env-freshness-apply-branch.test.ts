@@ -1061,8 +1061,9 @@ describe("inspectNativeInstanceEnvFreshness overlays and legacy keychain safety"
       join(hackDir, "docker-compose.yml"),
       ["services:", "  web:", "    image: alpine:3.22", ""].join("\n")
     );
+    const contractPath = join(hackDir, "hack.env.json");
     await writeFile(
-      join(hackDir, "hack.env.json"),
+      contractPath,
       JSON.stringify(
         {
           version: 1,
@@ -1081,6 +1082,9 @@ describe("inspectNativeInstanceEnvFreshness overlays and legacy keychain safety"
     );
     const envPath = join(hackDir, ".env");
     await writeFile(envPath, "PLAIN_FLAG=one\n");
+
+    const past = new Date(Date.now() - 60_000);
+    await utimes(contractPath, past, past);
 
     await upsertProjectRuntimeStateEntry({
       projectDir: hackDir,

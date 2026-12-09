@@ -15,7 +15,11 @@ import {
   composeReferenceResolveOptions,
   composeReferenceView,
 } from "./compose-env-references.ts";
-import { readHackEnvContract, resolveHackEnv } from "./hack-env.ts";
+import {
+  readHackEnvContract,
+  readHackEnvRuntimeConfig,
+  resolveHackEnv,
+} from "./hack-env.ts";
 import {
   evaluateNativeServiceEnvFreshness,
   loadNativeEnvFingerprint,
@@ -316,7 +320,10 @@ async function findModifiedEnvSources(opts: {
     candidates.map(async (candidate) => {
       try {
         const info = await stat(candidate.path);
-        if (info.isFile() && info.mtimeMs > opts.startedAtMs) {
+        // Runtime state timestamps are serialized at whole-millisecond ISO
+        // precision while filesystem mtimeMs can retain sub-millisecond
+        // fractions; require > 1ms delta to avoid same-millisecond false hits.
+        if (info.isFile() && info.mtimeMs > opts.startedAtMs + 1) {
           modified.add(candidate.label);
         }
       } catch {
@@ -379,11 +386,13 @@ async function resolveCurrentServiceEnvs(opts: {
       return { ok: true, byService };
     }
 
-    const contractRead = await readHackEnvContract({
-      projectDir: opts.projectDir,
-    });
+    const [contractRead, runtimeConfig] = await Promise.all([
+      readHackEnvContract({ projectDir: opts.projectDir }),
+      readHackEnvRuntimeConfig({ projectDir: opts.projectDir }),
+    ]);
     if (
       contractRead.parseError ||
+      runtimeConfig.storePlaintextInBackend ||
       contractRead.contract.vars.some((entry) => entry.source === "keychain")
     ) {
       return { ok: false, byService: {} };
@@ -663,6 +672,10 @@ export async function inspectNativeInstanceEnvFreshness(opts: {
   const startedAt = Number.isFinite(startedAtMs)
     ? new Date(startedAtMs).toISOString()
     : null;
+  // When a record omits `selection.overlay` (default selection or older
+  // records), resolve the current project default overlay; if the default
+  // overlay changed after startup, comparing against it surfaces a stale
+  // notice with `--env <new default>`.
   const envName =
     entry.selection.overlay !== undefined
       ? entry.selection.overlay

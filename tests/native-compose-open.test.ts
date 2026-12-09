@@ -357,7 +357,11 @@ test("legacy open JSON preserves authored host behavior without a native store",
   await Bun.write(join(root, ".hack", "docker-compose.yml"), "services: {}\n");
   const result = await invoke(root, ["--json"]);
   expect(result.code).toBe(0);
-  expect(JSON.parse(result.stdout)).toEqual({ url: "https://192.0.2.10" });
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    url: "https://192.0.2.10",
+    serving: false,
+    dns: "resolves",
+  });
   expect(
     await Bun.file(
       join(root, ".hack", ".internal", "native-compose", ".gitignore")

@@ -680,6 +680,16 @@ import {
   preflightRegistryCredentials,
   RegistryCredentialPreflightError,
 } from "../lib/registry-credential-preflight.ts";
+import {
+  buildRouteHint,
+  extractComposeServiceLoopbackPorts,
+  extractLoopbackPortFromDockerPorts,
+  formatRouteStatusLines,
+  inspectRouteStatus,
+  inspectRoutesStatus,
+  type RouteCandidate,
+  type RouteStatus,
+} from "../lib/route-status.ts";
 import { canReuseRunningDependencyCache } from "../lib/run-dependency-cache.ts";
 import {
   buildRunningEnvMismatchMessage,
@@ -1566,6 +1576,7 @@ export type LifecycleJsonData = {
     readonly startedAt: string;
   }[];
   readonly stoppedAt?: string;
+  readonly routes?: readonly RouteStatus[];
   readonly durationMs: number;
 };
 
@@ -1689,6 +1700,7 @@ export function buildLifecycleJsonData(opts: {
   readonly cacheVolumesRemoved?: readonly string[];
   readonly cacheVolumesKept?: readonly CacheVolumeKept[];
   readonly interruption?: OneShotInterruption;
+  readonly routes?: readonly RouteStatus[];
   readonly durationMs: number;
 }): LifecycleJsonData {
   return {
@@ -1714,6 +1726,7 @@ export function buildLifecycleJsonData(opts: {
           warnings: [opts.interruption.warning],
         }
       : {}),
+    ...(opts.routes ? { routes: opts.routes } : {}),
     durationMs: opts.durationMs,
   };
 }
@@ -10786,6 +10799,11 @@ async function runResolvedComposeUp({
           branch,
           native: false,
         });
+        const routes = await inspectComposeUpRoutes({
+          composeFile: project.composeFile,
+          addresses,
+          running: startup.running,
+        });
         writeComposeStarted({
           addresses,
           running: startup.running,
@@ -10801,10 +10819,22 @@ async function runResolvedComposeUp({
                 })
               : devHost,
           durationMs: containersStartedAt - startedAt,
+          routes,
         });
       }
       return 0;
     }
+    const addresses = await readProjectServiceAddresses({
+      project,
+      cfg,
+      branch,
+      native: false,
+    });
+    const routes = await inspectComposeUpRoutes({
+      composeFile: project.composeFile,
+      addresses,
+      running: startup.running,
+    });
     return emitLifecycleResult({
       result: okResult({
         data: buildLifecycleJsonData({
@@ -10814,6 +10844,7 @@ async function runResolvedComposeUp({
           composeProject: composeProjectName ?? baseProjectName,
           started: startup.running,
           completed: startup.completed,
+          ...(routes.length > 0 ? { routes } : {}),
           durationMs: Date.now() - (startedAtMs ?? Date.now()),
         }),
       }),
@@ -17753,7 +17784,20 @@ async function handleOpen({
     branch,
   });
   if (startupOrigin !== null) {
-    return await emitOpenOrigin({ url: startupOrigin, json, origin: "native" });
+    const startupRoute = await inspectRouteStatus({
+      route: {
+        url: startupOrigin,
+        service: targetRaw || null,
+        serving: true,
+      },
+      backend: "native",
+    });
+    return await emitOpenOrigin({
+      url: startupOrigin,
+      json,
+      origin: "native",
+      route: startupRoute,
+    });
   }
   const preferenceRaw = args.options.prefer;
   const optionPreference = parseOpenHostPreference(preferenceRaw);
@@ -17792,11 +17836,263 @@ async function handleOpen({
     grafanaHost,
     httpsPort: nativeOpen.httpsPort,
   });
+  const origin: "compose" | "native" = nativeOpen.native ? "native" : "compose";
+  const route = await inspectOpenRoute({
+    url,
+    origin,
+    targetRaw,
+    project,
+    cfg,
+    branch,
+  });
 
   return await emitOpenOrigin({
     url,
     json,
-    origin: nativeOpen.native ? "native" : "compose",
+    origin,
+    route,
+  });
+}
+
+async function inspectComposeUpRoutes(opts: {
+  readonly composeFile: string;
+  readonly addresses: ReadonlyMap<string, readonly string[]>;
+  readonly running: readonly string[];
+}): Promise<readonly RouteStatus[]> {
+  if (opts.addresses.size === 0 || opts.running.length === 0) {
+    return [];
+  }
+  const runningSet = new Set(opts.running);
+  const composeYaml = await Bun.file(opts.composeFile)
+    .text()
+    .catch(() => "");
+  const composePorts = extractComposeServiceLoopbackPorts(composeYaml);
+  const seenUrls = new Set<string>();
+  const candidates: RouteCandidate[] = [];
+  for (const [service, urls] of opts.addresses.entries()) {
+    if (!runningSet.has(service)) {
+      continue;
+    }
+    const directLoopbackPort = composePorts.get(service) ?? null;
+    for (const url of urls) {
+      if (seenUrls.has(url)) {
+        continue;
+      }
+      seenUrls.add(url);
+      candidates.push({
+        url,
+        service,
+        serving: true,
+        directLoopbackPort,
+      });
+    }
+  }
+  return await inspectRoutesStatus({
+    routes: candidates,
+    backend: "compose",
+  });
+}
+
+async function inspectOpenRoute(opts: {
+  readonly url: string;
+  readonly origin: "compose" | "native";
+  readonly targetRaw: string;
+  readonly project: Awaited<ReturnType<typeof resolveProjectForArgs>>;
+  readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
+  readonly branch: string | null;
+}): Promise<RouteStatus> {
+  if (opts.origin === "native") {
+    const runtime = resolveNativeRuntimeSelection();
+    const ps = runtime
+      ? await nativeProjectPs({
+          runtime,
+          scope: {
+            projectRoot: opts.project.projectRoot,
+            projectDir: opts.project.projectDir,
+            nativeHome: runtime.home,
+            branch: opts.branch,
+          },
+        }).catch(() => null)
+      : null;
+    const requestedService =
+      opts.targetRaw &&
+      opts.targetRaw !== "www" &&
+      !opts.targetRaw.includes(".") &&
+      !hasUrlScheme(opts.targetRaw)
+        ? opts.targetRaw
+        : null;
+    const runningServices = (ps?.items ?? []).filter(
+      (svc) => svc.state === "running"
+    );
+    const matchedService = requestedService
+      ? (runningServices.find((svc) => svc.service === requestedService)
+          ?.service ?? requestedService)
+      : (runningServices[0]?.service ?? null);
+    const serving = requestedService
+      ? runningServices.some((svc) => svc.service === requestedService)
+      : runningServices.length > 0;
+    const observedPort = serving
+      ? ((ps?.ports ?? []).find(
+          (port) =>
+            port.state === "observed" &&
+            (!matchedService || port.service === matchedService)
+        )?.port ?? null)
+      : null;
+    return await inspectRouteStatus({
+      route: {
+        url: opts.url,
+        service: matchedService,
+        serving,
+        directLoopbackPort: observedPort,
+      },
+      backend: "native",
+    });
+  }
+
+  if (opts.targetRaw !== "logs") {
+    const definedServices = await readComposeServiceNames(
+      opts.project.composeFile
+    );
+    if (definedServices.length === 0) {
+      return await inspectRouteStatus({
+        route: {
+          url: opts.url,
+          service: null,
+          serving: false,
+        },
+        backend: "compose",
+      });
+    }
+  }
+
+  const runtime = await readRuntimeProjects({
+    includeGlobal: opts.targetRaw === "logs",
+  }).catch(() => ({
+    ok: false as const,
+    runtime: [] as readonly RuntimeProject[],
+    error: "unavailable",
+    checkedAtMs: Date.now(),
+  }));
+
+  if (opts.targetRaw === "logs") {
+    const grafanaContainers = runtime.ok
+      ? runtime.runtime.flatMap((entry) =>
+          [...(entry.services.get("grafana")?.containers ?? [])].filter(
+            (container) => container.state === "running"
+          )
+        )
+      : [];
+    const serving = grafanaContainers.length > 0;
+    const directLoopbackPort = serving
+      ? (grafanaContainers
+          .map((container) =>
+            extractLoopbackPortFromDockerPorts(container.ports)
+          )
+          .find((port): port is number => port !== null) ?? null)
+      : null;
+    return await inspectRouteStatus({
+      route: {
+        url: opts.url,
+        service: "grafana",
+        serving,
+        directLoopbackPort,
+      },
+      backend: "compose",
+    });
+  }
+
+  const baseComposeName = await resolveComposeProjectName({
+    project: opts.project,
+    cfg: opts.cfg,
+  });
+  const expectedComposeProject = opts.branch
+    ? `${baseComposeName}--${opts.branch}`
+    : baseComposeName;
+  const canonicalProjectDir = await realpath(opts.project.projectDir).catch(
+    () => opts.project.projectDir
+  );
+  let runtimeProject: RuntimeProject | null = null;
+  if (runtime.ok) {
+    for (const entry of runtime.runtime) {
+      if (entry.project === expectedComposeProject) {
+        runtimeProject = entry;
+        break;
+      }
+      if (opts.branch === null && entry.workingDir) {
+        const entryDir = await realpath(entry.workingDir).catch(
+          () => entry.workingDir
+        );
+        if (entryDir === canonicalProjectDir) {
+          runtimeProject = entry;
+          break;
+        }
+      }
+    }
+  }
+  const addresses = await readProjectServiceAddresses({
+    project: opts.project,
+    cfg: opts.cfg,
+    branch: opts.branch,
+    native: false,
+  }).catch(() => new Map<string, readonly string[]>());
+  const targetHost = URL.parse(opts.url)?.hostname.toLowerCase() ?? null;
+  let matchedService: string | null =
+    opts.targetRaw &&
+    opts.targetRaw !== "www" &&
+    (addresses.has(opts.targetRaw) ||
+      Boolean(runtimeProject?.services.has(opts.targetRaw)))
+      ? opts.targetRaw
+      : null;
+  if (!matchedService && targetHost) {
+    for (const [service, urls] of addresses.entries()) {
+      if (
+        urls.some(
+          (candidate) =>
+            candidate === opts.url ||
+            URL.parse(candidate)?.hostname.toLowerCase() === targetHost
+        )
+      ) {
+        matchedService = service;
+        break;
+      }
+    }
+  }
+  const selectContainers = () => {
+    if (!runtimeProject) {
+      return [];
+    }
+    return matchedService
+      ? (runtimeProject.services.get(matchedService)?.containers ?? [])
+      : [...runtimeProject.services.values()].flatMap((svc) => svc.containers);
+  };
+  const containers = selectContainers();
+  const runningContainers = containers.filter(
+    (container) => container.state === "running"
+  );
+  const serving = runningContainers.length > 0;
+  let directLoopbackPort: number | null = null;
+  if (serving) {
+    directLoopbackPort =
+      runningContainers
+        .map((container) => extractLoopbackPortFromDockerPorts(container.ports))
+        .find((port): port is number => port !== null) ?? null;
+    if (directLoopbackPort === null && matchedService) {
+      const composeYaml = await Bun.file(opts.project.composeFile)
+        .text()
+        .catch(() => "");
+      directLoopbackPort =
+        extractComposeServiceLoopbackPorts(composeYaml).get(matchedService) ??
+        null;
+    }
+  }
+  return await inspectRouteStatus({
+    route: {
+      url: opts.url,
+      service: matchedService,
+      serving,
+      directLoopbackPort,
+    },
+    backend: "compose",
   });
 }
 
@@ -17804,6 +18100,7 @@ export async function emitOpenOrigin(opts: {
   readonly url: string;
   readonly json: boolean;
   readonly origin: "compose" | "native";
+  readonly route?: RouteStatus;
   readonly checkLoopback?: typeof openProxyLoopbackWarning;
   readonly checkResolution?: typeof openUnresolvedHostWarning;
   readonly openerAvailable?: () => boolean;
@@ -17816,6 +18113,57 @@ export async function emitOpenOrigin(opts: {
       : null;
   if (warning) {
     throw new HackCliError({ code: "E_GLOBAL_INFRA_DOWN", message: warning });
+  }
+  if (opts.route) {
+    const hint = buildRouteHint(opts.route);
+    if (opts.json) {
+      const payload: Record<string, unknown> = {
+        url: opts.url,
+        serving: opts.route.serving,
+        dns: opts.route.dns,
+        ...(opts.route.resolved_addresses
+          ? { resolved_addresses: opts.route.resolved_addresses }
+          : {}),
+        ...(opts.route.dns_fix_command
+          ? { dns_fix_command: opts.route.dns_fix_command }
+          : {}),
+        ...(opts.route.loopback_url
+          ? { loopback_url: opts.route.loopback_url }
+          : {}),
+        ...(hint ? { hint } : {}),
+      };
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      noteBrowserTargetsForLocalNetworkHint([opts.url]);
+      return 0;
+    }
+    const statusLines = formatRouteStatusLines([opts.route]);
+    if (!(opts.openerAvailable ?? urlOpenerAvailable)()) {
+      for (const line of statusLines) {
+        process.stderr.write(`${line}\n`);
+      }
+      process.stderr.write(
+        "No program to open URLs on this machine (xdg-open is not installed), so open this URL yourself.\n"
+      );
+      process.stdout.write(`${opts.url}\n`);
+      return 0;
+    }
+    for (const line of statusLines) {
+      process.stdout.write(`${line}\n`);
+    }
+    if (!opts.route.serving) {
+      logger.warn({
+        message:
+          hint ??
+          `${opts.url} is not serving right now (project is stopped; start it with \`hack up\`).`,
+      });
+      return 0;
+    }
+    if (hint) {
+      logger.warn({ message: hint });
+    }
+    logger.step({ message: `Opening ${opts.url}` });
+    noteBrowserTargetsForLocalNetworkHint([opts.url]);
+    return await openUrl(opts.url);
   }
   // A URL whose host has no address is still the right URL, so this is a
   // warning, not a refusal: JSON keeps `url` and adds `dns` and `hint`.

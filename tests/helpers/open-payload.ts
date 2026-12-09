@@ -10,9 +10,41 @@ import { expect } from "bun:test";
  * on that machine's resolver, so both shapes pass. The URL must match exactly,
  * and any other key fails.
  */
+const ALLOWED_ROUTE_KEYS: ReadonlySet<string> = new Set([
+  "url",
+  "serving",
+  "dns",
+  "resolved_addresses",
+  "dns_fix_command",
+  "loopback_url",
+  "hint",
+]);
+
 export function expectOpenPayload(stdout: string, url: string): void {
   const payload = JSON.parse(stdout) as Record<string, unknown>;
   expect(payload.url).toBe(url);
+  if ("serving" in payload) {
+    for (const key of Object.keys(payload)) {
+      expect(ALLOWED_ROUTE_KEYS.has(key), `unexpected key: ${key}`).toBe(true);
+    }
+    expect(typeof payload.serving).toBe("boolean");
+    expect(["resolves", "unconfigured", "wrong_address"]).toContain(
+      payload.dns as string
+    );
+    if ("resolved_addresses" in payload) {
+      expect(Array.isArray(payload.resolved_addresses)).toBe(true);
+    }
+    if ("dns_fix_command" in payload) {
+      expect(typeof payload.dns_fix_command).toBe("string");
+    }
+    if ("loopback_url" in payload) {
+      expect(typeof payload.loopback_url).toBe("string");
+    }
+    if ("hint" in payload) {
+      expect(typeof payload.hint).toBe("string");
+    }
+    return;
+  }
   const extra = Object.keys(payload)
     .filter((key) => key !== "url")
     .sort();

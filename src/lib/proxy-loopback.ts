@@ -430,6 +430,10 @@ function sameLoopbackAddress(address: string, binding: string): boolean {
     : address === binding || v4 === binding;
 }
 
+export function isLoopbackAddress(address: string): boolean {
+  return isLoopback(address);
+}
+
 function isLoopback(address: string): boolean {
   return (
     address === "::1" ||
@@ -624,7 +628,7 @@ export function linuxDnsFix(opts: {
 }
 
 /** How the rendered proxy Compose file publishes ports, or null when absent. */
-async function renderedProxyBind(): Promise<ProxyBindScope | null> {
+export async function renderedProxyBind(): Promise<ProxyBindScope | null> {
   const text = await readTextFile(
     resolvePath(
       resolveGlobalHackDir(),

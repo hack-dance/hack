@@ -70,14 +70,11 @@ export function createLifecycleStderrTailBuffer(opts?: {
 }
 
 /**
- * Derive an actionable human hint from a hook's trailing stderr lines.
- *
- * If the hook emitted one or more `HACK_HINT: <text>` lines on stderr, the
- * last such line wins. Otherwise the last few non-empty stderr lines are
- * joined cleanly so existing hooks that print a sign-in command work out of
- * the box.
+ * Extract only an explicit `HACK_HINT: <text>` line from a hook's stderr tail.
+ * Used by native-engine paths that must omit raw hook stderr while still
+ * allowing a hook author to surface an explicit human-action hint on exit 80.
  */
-export function extractLifecycleHookHint(
+export function extractExplicitLifecycleHookHint(
   stderrTail: readonly string[]
 ): string | null {
   let explicitHint: string | null = null;
@@ -88,8 +85,25 @@ export function extractLifecycleHookHint(
       explicitHint = body;
     }
   }
+  return explicitHint
+    ? explicitHint.slice(0, LIFECYCLE_STDERR_LINE_CHARS)
+    : null;
+}
+
+/**
+ * Derive an actionable human hint from a hook's trailing stderr lines.
+ *
+ * If the hook emitted one or more `HACK_HINT: <text>` lines on stderr, the
+ * last such line wins. Otherwise the last few non-empty stderr lines are
+ * joined cleanly so existing hooks that print a sign-in command work out of
+ * the box.
+ */
+export function extractLifecycleHookHint(
+  stderrTail: readonly string[]
+): string | null {
+  const explicitHint = extractExplicitLifecycleHookHint(stderrTail);
   if (explicitHint) {
-    return explicitHint.slice(0, LIFECYCLE_STDERR_LINE_CHARS);
+    return explicitHint;
   }
   const nonEmpty = stderrTail
     .map((line) => line.trim())
@@ -152,10 +166,12 @@ export function buildLifecycleHookErrorDetail(opts: {
   readonly exitCode: number;
   readonly failure?: LifecycleHookFailureInfo;
   readonly phase?: string;
+  readonly hint?: string | null;
 }): Record<string, unknown> {
   const humanActionRequired =
     opts.failure?.humanActionRequired ??
     isHumanActionLifecycleExitCode(opts.exitCode);
+  const hint = opts.hint ?? opts.failure?.hint ?? null;
   return {
     exitCode: opts.exitCode,
     ...(opts.phase ? { phase: opts.phase } : {}),
@@ -163,7 +179,7 @@ export function buildLifecycleHookErrorDetail(opts: {
     ...(humanActionRequired
       ? { humanActionRequired: true, retryable: false }
       : {}),
-    ...(opts.failure?.hint ? { hint: opts.failure.hint } : {}),
+    ...(hint ? { hint } : {}),
     ...(opts.failure && opts.failure.stderrTail.length > 0
       ? { stderrTail: [...opts.failure.stderrTail] }
       : {}),

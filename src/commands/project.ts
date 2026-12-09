@@ -510,6 +510,7 @@ import {
   buildLifecycleHookErrorDetail,
   buildLifecycleHookFailureInfo,
   createLifecycleStderrTailBuffer,
+  extractExplicitLifecycleHookHint,
   formatLifecycleHookErrorMessage,
   isHumanActionLifecycleExitCode,
   type LifecycleHookFailureInfo,
@@ -3243,8 +3244,9 @@ export async function runLifecycleCommands(opts: {
         stderrTail: stderrTail.lines(),
       });
       opts.onFailureDetail?.(failureInfo);
+      const shortFailure = `${opts.title} failed (exit ${exitCode}): ${label}`;
       const failure = formatLifecycleHookErrorMessage({
-        fallbackMessage: `${opts.title} failed (exit ${exitCode}): ${label}`,
+        fallbackMessage: shortFailure,
         failure: failureInfo,
       });
       if (opts.summarizeFailure) {
@@ -3255,7 +3257,7 @@ export async function runLifecycleCommands(opts: {
       nativeDetachedUpHookFailed({
         step: `${opts.title}: ${label}`,
         output: tail.lines.length > 0 ? tail.lines : failureInfo.stderrTail,
-        failure,
+        failure: shortFailure,
       });
       return exitCode;
     }
@@ -8330,20 +8332,25 @@ async function handleNativeUp({
       if (lifecycle.code !== 0) {
         await cleanup();
         const humanRequired = isHumanActionLifecycleExitCode(lifecycle.code);
+        const explicitHint =
+          humanRequired && lifecycle.hookFailure
+            ? extractExplicitLifecycleHookHint(lifecycle.hookFailure.stderrTail)
+            : null;
+        let message = `Lifecycle (native up before) failed (exit ${lifecycle.code}); values omitted.`;
+        if (humanRequired) {
+          message = explicitHint
+            ? `Lifecycle (native up before) requires human action (exit ${lifecycle.code}); do not retry automatically. ${explicitHint}`
+            : `Lifecycle (native up before) requires human action (exit ${lifecycle.code}); values omitted.`;
+        }
         throw new HackCliError({
           code: lifecycleHookErrorCode(lifecycle.code),
-          message: humanRequired
-            ? formatLifecycleHookErrorMessage({
-                fallbackMessage: `Lifecycle (native up before) requires human action (exit ${lifecycle.code}).`,
-                failure: lifecycle.hookFailure,
-              })
-            : `Lifecycle (native up before) failed (exit ${lifecycle.code}); values omitted.`,
+          message,
           ...(humanRequired
             ? {
                 detail: buildLifecycleHookErrorDetail({
                   exitCode: lifecycle.code,
-                  failure: lifecycle.hookFailure,
                   phase: "before",
+                  ...(explicitHint ? { hint: explicitHint } : {}),
                 }),
               }
             : {}),

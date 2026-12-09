@@ -2,12 +2,19 @@ import { posix } from "node:path";
 import type { EnvironmentBinding } from "../../packages/config-compiler/generated/native-config.ts";
 import { isRecord } from "./guards.ts";
 import {
+  createLifecycleStderrTailBuffer,
+  extractExplicitLifecycleHookHint,
+  isHumanActionLifecycleExitCode,
+  LIFECYCLE_STDERR_LINE_CHARS,
+} from "./lifecycle-hook-failure.ts";
+import {
   assertHostHookContract,
   hostInvocationUnsetKeys,
   type NativeComposeHook,
 } from "./native-compose-host-contract.ts";
 import { resolveNativeComposeEnvironment } from "./native-compose-renderer.ts";
 import type { NativeEnvironmentPlan } from "./native-env-plan-protocol.ts";
+import type { OutputSink } from "./output-sink.ts";
 import { run } from "./shell.ts";
 
 function externalEndpoint(
@@ -85,6 +92,13 @@ async function groupAbsent(group: number): Promise<boolean> {
   return false;
 }
 
+export type NativeComposeBeforeHooksResult = {
+  readonly outcome: "complete" | "uncertain";
+  readonly value: number;
+  /** Explicit `HACK_HINT:` line from stderr when a hook exited with code 80. */
+  readonly hint?: string;
+};
+
 /** Ordered, bounded, inherited-stdin execution; a surviving descendant retains durable uncertainty. */
 export async function runNativeComposeBeforeHooks(opts: {
   readonly hooks: readonly NativeComposeHook[];
@@ -96,10 +110,7 @@ export async function runNativeComposeBeforeHooks(opts: {
   readonly signal: AbortSignal;
   readonly timeoutMs: number;
   readonly json: boolean;
-}): Promise<{
-  readonly outcome: "complete" | "uncertain";
-  readonly value: number;
-}> {
+}): Promise<NativeComposeBeforeHooksResult> {
   const prepared: {
     readonly hook: NativeComposeHook;
     readonly env: Record<string, string>;
@@ -120,6 +131,56 @@ export async function runNativeComposeBeforeHooks(opts: {
   }
   return { outcome: "complete", value: 0 };
 }
+
+function createNativeHookOutputSink(opts: { readonly json: boolean }): {
+  readonly sink: OutputSink;
+  readonly explicitHint: () => string | null;
+} {
+  const decoder = new TextDecoder();
+  const stderrTail = createLifecycleStderrTailBuffer();
+  const maxPartialChars = LIFECYCLE_STDERR_LINE_CHARS * 4;
+  let partial = "";
+  const pushLines = (text: string, flush: boolean) => {
+    let start = 0;
+    let newlineIndex = text.indexOf("\n", start);
+    while (newlineIndex !== -1) {
+      stderrTail.push(partial + text.slice(start, newlineIndex));
+      partial = "";
+      start = newlineIndex + 1;
+      newlineIndex = text.indexOf("\n", start);
+    }
+    if (start < text.length) {
+      const remaining = text.slice(start);
+      if (partial.length < maxPartialChars) {
+        partial += remaining.slice(0, maxPartialChars - partial.length);
+      }
+    }
+    if (flush && partial.length > 0) {
+      stderrTail.push(partial);
+      partial = "";
+    }
+  };
+  return {
+    sink: {
+      write(chunk, stream) {
+        if (stream === "stdout") {
+          (opts.json ? process.stderr : process.stdout).write(chunk);
+          return;
+        }
+        process.stderr.write(chunk);
+        pushLines(decoder.decode(chunk, { stream: true }), false);
+      },
+      end(stream) {
+        if (stream !== "stderr") {
+          return;
+        }
+        pushLines(decoder.decode(), true);
+      },
+    },
+    explicitHint: () => extractExplicitLifecycleHookHint(stderrTail.lines()),
+  };
+}
+
 async function runPreparedHook(opts: {
   readonly hook: NativeComposeHook;
   readonly env: Record<string, string>;
@@ -127,12 +188,10 @@ async function runPreparedHook(opts: {
   readonly deadline: number;
   readonly signal: AbortSignal;
   readonly json: boolean;
-}): Promise<{
-  readonly outcome: "complete" | "uncertain";
-  readonly value: number;
-}> {
+}): Promise<NativeComposeBeforeHooksResult> {
   const { hook, env } = opts;
   let group: number | undefined;
+  const output = createNativeHookOutputSink({ json: opts.json });
   const code = await run(
     "exec" in hook.command
       ? hook.command.exec
@@ -142,7 +201,7 @@ async function runPreparedHook(opts: {
       env,
       unsetEnvKeys: hostInvocationUnsetKeys(hook),
       stdin: "inherit",
-      stdout: opts.json ? "stderr" : "inherit",
+      outputSink: output.sink,
       forwardSignals: true,
       timeoutMs: Math.max(1, opts.deadline - Date.now()),
       onSpawn: (event) => {
@@ -155,8 +214,13 @@ async function runPreparedHook(opts: {
   if (group === undefined || !(await groupAbsent(group))) {
     return { outcome: "uncertain", value: code || 1 };
   }
+  const value = code || (opts.signal.aborted ? 130 : 0);
+  const hint = isHumanActionLifecycleExitCode(value)
+    ? output.explicitHint()
+    : null;
   return {
     outcome: "complete",
-    value: code || (opts.signal.aborted ? 130 : 0),
+    value,
+    ...(hint ? { hint } : {}),
   };
 }

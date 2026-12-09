@@ -2872,10 +2872,11 @@ async function prepareBeforeHooks(opts: {
     environmentPlan: inputs.result.environment_plan,
     managedValues,
   });
+  let hookHint: string | undefined;
   const result = await mutation.runBeforeHooks({
     assertFresh: inputs.assertFresh,
-    effect: () =>
-      runNativeComposeBeforeHooks({
+    effect: async () => {
+      const hookResult = await runNativeComposeBeforeHooks({
         hooks,
         projectRoot,
         environmentPlan: inputs.result.environment_plan,
@@ -2889,7 +2890,10 @@ async function prepareBeforeHooks(opts: {
         signal,
         timeoutMs: resolveComposeStartupTimeoutMs(),
         json: options.json === true,
-      }),
+      });
+      hookHint = hookResult.hint;
+      return hookResult;
+    },
   });
   if (result.outcome !== "complete") {
     throw new HackCliError({
@@ -2902,9 +2906,14 @@ async function prepareBeforeHooks(opts: {
   if (result.value !== 0) {
     const code = lifecycleHookErrorCode(result.value);
     const humanActionRequired = code === "E_LIFECYCLE_HUMAN_REQUIRED";
-    const message = humanActionRequired
-      ? "Native host before hook requires human action; no engine startup ran. Values omitted."
-      : "Native host before hook failed; no engine startup ran. Values omitted.";
+    const explicitHint = humanActionRequired ? hookHint : undefined;
+    let message =
+      "Native host before hook failed; no engine startup ran. Values omitted.";
+    if (humanActionRequired) {
+      message = explicitHint
+        ? `Native host before hook requires human action; no engine startup ran. ${explicitHint}`
+        : "Native host before hook requires human action; no engine startup ran. Values omitted.";
+    }
     if (options.json) {
       emitCliResult({
         result: errorResult({
@@ -2913,6 +2922,7 @@ async function prepareBeforeHooks(opts: {
           detail: buildLifecycleHookErrorDetail({
             exitCode: result.value,
             phase: "before",
+            ...(explicitHint ? { hint: explicitHint } : {}),
           }),
         }),
       });
@@ -2921,7 +2931,18 @@ async function prepareBeforeHooks(opts: {
         "before",
         result.value,
         undefined,
-        nativeComposeHookCommand("up", options)
+        nativeComposeHookCommand("up", options),
+        undefined,
+        explicitHint
+          ? {
+              phaseTitle: "Native host before hook",
+              hookName: "",
+              exitCode: result.value,
+              humanActionRequired: true,
+              stderrTail: [],
+              hint: explicitHint,
+            }
+          : undefined
       );
     }
     return { inputs, code: result.value };

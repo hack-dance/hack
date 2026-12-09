@@ -335,3 +335,35 @@ test("wrong target report and unavailable endpoint owners refuse before value de
     })
   ).toThrow();
 });
+
+test("exit 80 forwards only an explicit HACK_HINT line and omits raw stderr", async () => {
+  const root = await fixture();
+
+  const withHint = await execute(root, [
+    hook("sso", {
+      shell:
+        'echo "private-token-canary" >&2; echo "HACK_HINT: Run sso login --profile dev" >&2; exit 80',
+    }),
+    hook("later", { shell: "touch later" }),
+  ]);
+  expect(withHint).toEqual({
+    outcome: "complete",
+    value: 80,
+    hint: "Run sso login --profile dev",
+  });
+  expect(await Bun.file(join(root, "later")).exists()).toBe(false);
+
+  const withoutHint = await execute(root, [
+    hook("sso-no-hint", {
+      shell: 'echo "private-token-canary" >&2; exit 80',
+    }),
+  ]);
+  expect(withoutHint).toEqual({ outcome: "complete", value: 80 });
+
+  const regularFailure = await execute(root, [
+    hook("regular-fail", {
+      shell: 'echo "HACK_HINT: should not leak on exit 1" >&2; exit 1',
+    }),
+  ]);
+  expect(regularFailure).toEqual({ outcome: "complete", value: 1 });
+});

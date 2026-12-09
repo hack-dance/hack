@@ -955,6 +955,38 @@ impl MachineSpec {
         for cidr in &self.allow_cidrs {
             validate_allow_cidr(cidr)?;
         }
+        match self.net_mode {
+            NetworkMode::Isolated | NetworkMode::Internet => {
+                if !self.allow_hosts.is_empty() || !self.allow_cidrs.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "net_mode",
+                        "allow_hosts and allow_cidrs are only valid for host-gateway or approved-hosts network modes",
+                    ));
+                }
+            }
+            NetworkMode::HostGateway => {
+                if !self.allow_hosts.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "allow_hosts",
+                        "host-gateway network mode does not accept allow_hosts; use approved-hosts instead",
+                    ));
+                }
+                if self.allow_cidrs.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "allow_cidrs",
+                        "host-gateway network mode requires at least one allow_cidr",
+                    ));
+                }
+            }
+            NetworkMode::ApprovedHosts => {
+                if self.allow_hosts.is_empty() && self.allow_cidrs.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "allow_hosts",
+                        "approved-hosts network mode requires at least one allow_host or allow_cidr",
+                    ));
+                }
+            }
+        }
 
         Ok(())
     }
@@ -1911,26 +1943,38 @@ pub fn build_vm_config(
     };
     let egress_policy = match spec.net_mode {
         NetworkMode::Isolated | NetworkMode::Internet => None,
-        NetworkMode::HostGateway => (!spec.allow_cidrs.is_empty()).then(|| EgressPolicySpec {
-            cidrs: spec.allow_cidrs.clone(),
-            egress_hosts: Vec::new(),
-            dns_resolvers: Vec::new(),
-        }),
+        NetworkMode::HostGateway => {
+            if spec.allow_cidrs.is_empty() {
+                return Err(VmmError::invalid_input(
+                    "allow_cidrs",
+                    "host-gateway network mode requires at least one allow_cidr",
+                ));
+            }
+            Some(EgressPolicySpec {
+                cidrs: spec.allow_cidrs.clone(),
+                egress_hosts: Vec::new(),
+                dns_resolvers: Vec::new(),
+            })
+        }
         NetworkMode::ApprovedHosts => {
-            (!spec.allow_cidrs.is_empty() || !spec.allow_hosts.is_empty()).then(|| {
-                let dns_resolvers = if spec.allow_hosts.is_empty() {
-                    Vec::new()
-                } else {
-                    DEFAULT_EGRESS_DNS_RESOLVERS
-                        .iter()
-                        .map(|addr| (*addr).to_owned())
-                        .collect()
-                };
-                EgressPolicySpec {
-                    cidrs: spec.allow_cidrs.clone(),
-                    egress_hosts: spec.allow_hosts.clone(),
-                    dns_resolvers,
-                }
+            if spec.allow_cidrs.is_empty() && spec.allow_hosts.is_empty() {
+                return Err(VmmError::invalid_input(
+                    "allow_hosts",
+                    "approved-hosts network mode requires at least one allow_host or allow_cidr",
+                ));
+            }
+            let dns_resolvers = if spec.allow_hosts.is_empty() {
+                Vec::new()
+            } else {
+                DEFAULT_EGRESS_DNS_RESOLVERS
+                    .iter()
+                    .map(|addr| (*addr).to_owned())
+                    .collect()
+            };
+            Some(EgressPolicySpec {
+                cidrs: spec.allow_cidrs.clone(),
+                egress_hosts: spec.allow_hosts.clone(),
+                dns_resolvers,
             })
         }
     };
@@ -4011,6 +4055,88 @@ mod tests {
         })
         .expect_err("update after delete must fail");
         assert!(upd_err.to_string().contains("does not exist"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn machine_network_modes_fail_closed_on_empty_or_mismatched_allowlists() {
+        let root = short_temp_dir("hvmm-netmode");
+
+        // 1. ApprovedHosts with neither allow_hosts nor allow_cidrs must be rejected.
+        let mut empty_approved = base_create_req(&root, "empty-approved");
+        empty_approved.net_mode = NetworkMode::ApprovedHosts;
+        empty_approved.allow_hosts.clear();
+        empty_approved.allow_cidrs.clear();
+        let err = create_machine(&empty_approved)
+            .expect_err("approved-hosts without allowlists must fail");
+        assert!(matches!(
+            err,
+            VmmError::InvalidInput {
+                field: "allow_hosts",
+                ..
+            }
+        ));
+
+        // 2. HostGateway without allow_cidrs must be rejected.
+        let mut empty_gw = base_create_req(&root, "empty-gw");
+        empty_gw.net_mode = NetworkMode::HostGateway;
+        empty_gw.allow_hosts.clear();
+        empty_gw.allow_cidrs.clear();
+        let err =
+            create_machine(&empty_gw).expect_err("host-gateway without allow_cidrs must fail");
+        assert!(matches!(
+            err,
+            VmmError::InvalidInput {
+                field: "allow_cidrs",
+                ..
+            }
+        ));
+
+        // 3. Isolated or Internet with allow_cidrs/allow_hosts must be rejected so no ignored policy is persisted.
+        let mut isolated_with_cidr = base_create_req(&root, "iso-cidr");
+        isolated_with_cidr.net_mode = NetworkMode::Isolated;
+        isolated_with_cidr.allow_hosts.clear();
+        isolated_with_cidr.allow_cidrs = vec!["100.96.0.1/32".to_owned()];
+        assert!(matches!(
+            create_machine(&isolated_with_cidr),
+            Err(VmmError::InvalidInput {
+                field: "net_mode",
+                ..
+            })
+        ));
+
+        let mut internet_with_host = base_create_req(&root, "inet-host");
+        internet_with_host.net_mode = NetworkMode::Internet;
+        internet_with_host.allow_hosts = vec!["example.com".to_owned()];
+        internet_with_host.allow_cidrs.clear();
+        assert!(matches!(
+            create_machine(&internet_with_host),
+            Err(VmmError::InvalidInput {
+                field: "net_mode",
+                ..
+            })
+        ));
+
+        // 4. Valid HostGateway produces an enforced egress_policy and fails closed if libkrun lacks krun_set_egress_policy.
+        let mut valid_gw = base_create_req(&root, "valid-gw");
+        valid_gw.net_mode = NetworkMode::HostGateway;
+        valid_gw.allow_hosts.clear();
+        valid_gw.allow_cidrs = vec!["100.96.0.1/32".to_owned()];
+        let gw_spec = create_machine(&valid_gw).expect("valid host-gateway creates cleanly");
+        let gw_dir = machine_dir_for(&root, "valid-gw").unwrap();
+        let vm_cfg = build_vm_config(&gw_spec, &gw_dir, Path::new("/tmp/rootfs"))
+            .expect("build_vm_config succeeds");
+        assert_eq!(vm_cfg.tsi_features, KRUN_TSI_HIJACK_INET);
+        assert!(vm_cfg.egress_policy.is_some());
+
+        let api = crate::krun::MockKrunApi::new();
+        api.disable_optional_symbol("krun_set_egress_policy");
+        let err = crate::config::VmmLauncher::new()
+            .configure(&api, &vm_cfg)
+            .expect_err("must fail closed without krun_set_egress_policy");
+        assert!(err.to_string().contains("krun_set_egress_policy"));
+        assert!(api.live_contexts().is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

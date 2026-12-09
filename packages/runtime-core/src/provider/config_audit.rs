@@ -13,13 +13,141 @@ fn invalid() -> CandidateError {
     )
 }
 
+pub(super) fn hack_vmm_machine_path(candidate: &Candidate, machine: &str) -> std::path::PathBuf {
+    candidate
+        .state_root
+        .join("run/smolvm/hack-vmm/machines")
+        .join(machine)
+        .join("machine.json")
+}
+
+fn read_machine_record(candidate: &Candidate, owner: &Owner) -> Result<Value, CandidateError> {
+    match super::lifecycle::pool_backend_kind(candidate, owner)? {
+        super::vm_backend::VmBackendKind::HackVmm => {
+            let hack_vmm_path = hack_vmm_machine_path(candidate, &owner.machine);
+            read_hack_vmm_machine(&hack_vmm_path, &owner.machine)
+        }
+        super::vm_backend::VmBackendKind::SmolVm => {
+            let database = super::lifecycle::smolvm_database_path(candidate);
+            read_database(&database, &owner.machine)
+        }
+    }
+}
+
+pub(super) fn read_hack_vmm_raw(path: &Path, machine: &str) -> Result<Value, CandidateError> {
+    reject_aliased_state(path.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let before = metadata(path)?;
+    if before.len() == 0 || before.len() > 65536 {
+        return Err(invalid());
+    }
+    let bytes = fs::read(path).map_err(|_| invalid())?;
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let after = metadata(path)?;
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(invalid());
+    }
+    if raw["name"].as_str() != Some(machine) {
+        return Err(invalid());
+    }
+    Ok(raw)
+}
+
+pub(super) fn read_hack_vmm_machine(path: &Path, machine: &str) -> Result<Value, CandidateError> {
+    let raw = read_hack_vmm_raw(path, machine)?;
+    normalize_hack_vmm_record(&raw)
+}
+
+pub(super) fn normalize_hack_vmm_record(raw: &Value) -> Result<Value, CandidateError> {
+    let name = raw["name"].as_str().ok_or_else(invalid)?;
+    let rosetta = raw["rosetta"].as_bool().unwrap_or(false);
+    let labels = raw.get("labels").cloned().unwrap_or_else(|| json!({}));
+    let mut mounts = Vec::new();
+    if let Some(vols) = raw.get("volumes").and_then(Value::as_array) {
+        for vol in vols {
+            let host = vol["host_path"].as_str().ok_or_else(invalid)?;
+            let guest = vol["guest_path"].as_str().ok_or_else(invalid)?;
+            let ro = vol
+                .get("readonly")
+                .or_else(|| vol.get("read_only"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            mounts.push(json!([host, guest, ro]));
+        }
+    }
+    let mut has_docker_socket = false;
+    let mut published_sockets = Vec::new();
+    if let Some(exposed) = raw.get("exposed_sockets").and_then(Value::as_array) {
+        for sock in exposed {
+            let guest = sock["guest_path"].as_str().ok_or_else(invalid)?;
+            if guest == "/run/hack-local/docker.sock" {
+                has_docker_socket = true;
+                continue;
+            }
+            published_sockets.push(json!({"guest_path": guest, "direction": "expose"}));
+        }
+    }
+    if let Some(mounted) = raw.get("mounted_sockets").and_then(Value::as_array) {
+        for sock in mounted {
+            let host = sock
+                .get("host_socket_path")
+                .or_else(|| sock.get("host_path"))
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            let guest = sock["guest_path"].as_str().ok_or_else(invalid)?;
+            published_sockets.push(json!({
+                "host_path": host,
+                "guest_path": guest,
+                "direction": "mount"
+            }));
+        }
+    }
+    let net_mode = raw["net_mode"].as_str().unwrap_or("isolated");
+    let allow_hosts = raw
+        .get("allow_hosts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let allow_cidrs = raw
+        .get("allow_cidrs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (network, network_backend, allowed_cidrs, dns_filter_hosts) = match net_mode {
+        "isolated" => (false, Value::Null, Value::Null, Value::Null),
+        "internet" => (true, json!("virtio-net"), Value::Null, Value::Null),
+        "host-gateway" => (true, json!("virtio-net"), json!(allow_cidrs), Value::Null),
+        "approved-hosts" => (
+            true,
+            json!("virtio-net"),
+            json!(allow_cidrs),
+            json!(allow_hosts),
+        ),
+        _ => return Err(invalid()),
+    };
+    Ok(json!({
+        "name": name,
+        "labels": labels,
+        "rosetta": rosetta,
+        "mounts": mounts,
+        "ssh_agent": false,
+        "ports": [],
+        "published_sockets": published_sockets,
+        "docker_socket": has_docker_socket,
+        "network": network,
+        "network_backend": network_backend,
+        "dns_filter_hosts": dns_filter_hosts,
+        "allowed_cidrs": allowed_cidrs,
+        "staged_mounts": [],
+        "remote_volumes": [],
+        "init": [],
+        "env": [],
+        "entrypoint": [],
+        "cmd": [],
+    }))
+}
+
 pub(super) fn verify(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateError> {
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    let record = read_machine_record(candidate, owner)?;
     verify_value(candidate, owner, &record)
 }
 
@@ -33,12 +161,7 @@ pub(super) fn verify_before_translation_repair(
     candidate: &Candidate,
     owner: &Owner,
 ) -> Result<(), CandidateError> {
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    let record = read_machine_record(candidate, owner)?;
     if owner.amd64_emulation && !record_amd64_emulation(&record)? {
         let mut pending = owner.clone();
         pending.amd64_emulation = false;
@@ -76,6 +199,22 @@ pub(super) fn machine_recorded(
     candidate: &Candidate,
     owner: &Owner,
 ) -> Result<bool, CandidateError> {
+    let machines_dir = candidate.state_root.join("run/smolvm/hack-vmm/machines");
+    if machines_dir.exists() {
+        reject_aliased_state(&machines_dir).map_err(|_| invalid())?;
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&machines_dir).map_err(|_| invalid())? {
+            let entry = entry.map_err(|_| invalid())?;
+            if entry.path().join("machine.json").is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        return match names.as_slice() {
+            [] => Ok(false),
+            [name] if *name == owner.machine => Ok(true),
+            _ => Err(invalid()),
+        };
+    }
     let home = candidate.state_root.join("run/smolvm/home");
     #[cfg(target_os = "macos")]
     let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
@@ -116,12 +255,7 @@ pub(super) fn pin_created_network(
     candidate: &Candidate,
     owner: &mut Owner,
 ) -> Result<(), CandidateError> {
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    let record = read_machine_record(candidate, owner)?;
     verify_mounts(candidate, owner, &record)?;
     if record_amd64_emulation(&record)? != owner.amd64_emulation {
         return Err(invalid());
@@ -142,7 +276,7 @@ pub(super) fn pin_created_network(
     Ok(())
 }
 
-/// SmolVM's stored `rosetta` setting. The pinned default record may omit it (disabled); any
+/// Stored `rosetta` setting. The pinned default record may omit it (disabled); any
 /// value other than a boolean is refused.
 fn record_amd64_emulation(record: &Value) -> Result<bool, CandidateError> {
     match record.get("rosetta") {
@@ -157,12 +291,7 @@ pub(super) fn recorded_amd64_emulation(
     candidate: &Candidate,
     owner: &Owner,
 ) -> Result<bool, CandidateError> {
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
-    let record = read_database(&database, &owner.machine)?;
+    let record = read_machine_record(candidate, owner)?;
     verify_mounts(candidate, owner, &record)?;
     record_amd64_emulation(&record)
 }
@@ -1148,5 +1277,203 @@ mod tests {
         };
         verify(PoolLayout::CompactV1).unwrap();
         assert!(verify(PoolLayout::Legacy).is_err());
+    }
+
+    #[test]
+    fn hack_vmm_machine_json_passes_config_audit_across_network_modes_and_sockets() {
+        let engine_dir = "/tmp/fixture-engine";
+        let bridge = Some(crate::provider::BridgeIntent::new(2).unwrap());
+        let dependencies = crate::provider::DependencySocketIntent::new(1).unwrap();
+        let home = Path::new("/private/tmp/hkl-fixture");
+
+        let make_raw = |net_mode: &str, allow_hosts: Value, allow_cidrs: Value| {
+            json!({
+                "schema_version": 1,
+                "name": "owned",
+                "cpus": 4,
+                "memory_mib": 6144,
+                "storage_gib": 32,
+                "overlay_gib": 10,
+                "rosetta": false,
+                "labels": {"hack-local.owner": "token"},
+                "volumes": [
+                    {
+                        "host_path": engine_dir,
+                        "guest_path": "/opt/hack-engine",
+                        "tag": "share-0",
+                        "readonly": true
+                    }
+                ],
+                "exposed_sockets": [
+                    {
+                        "guest_path": "/run/hack-local/docker.sock",
+                        "host_socket_path": "/private/tmp/hkl-fixture/Library/Caches/smolvm/vms/0123456789abcdef/docker.sock",
+                        "vsock_port": 5001
+                    },
+                    {
+                        "guest_path": "/run/hb/00",
+                        "host_socket_path": "/private/tmp/hkl-fixture/Library/Caches/smolvm/vms/0123456789abcdef/00",
+                        "vsock_port": 5002
+                    },
+                    {
+                        "guest_path": "/run/hb/01",
+                        "host_socket_path": "/private/tmp/hkl-fixture/Library/Caches/smolvm/vms/0123456789abcdef/01",
+                        "vsock_port": 5003
+                    }
+                ],
+                "mounted_sockets": [
+                    {
+                        "host_socket_path": "/private/tmp/hkl-fixture/dependency-00.sock",
+                        "guest_path": "/run/hd/00",
+                        "vsock_port": 5100
+                    }
+                ],
+                "net_mode": net_mode,
+                "allow_hosts": allow_hosts,
+                "allow_cidrs": allow_cidrs
+            })
+        };
+
+        // 1. Isolated
+        let isolated =
+            normalize_hack_vmm_record(&make_raw("isolated", json!([]), json!([]))).unwrap();
+        assert_eq!(
+            isolated["mounts"],
+            json!([[engine_dir, "/opt/hack-engine", true]])
+        );
+        verify_record(
+            PoolLayout::CompactV1,
+            &isolated,
+            "owned",
+            "token",
+            bridge,
+            Some((dependencies, home)),
+            crate::provider::NetworkIntent::Isolated,
+        )
+        .unwrap();
+
+        // 2. Internet
+        let internet =
+            normalize_hack_vmm_record(&make_raw("internet", json!([]), json!([]))).unwrap();
+        verify_record(
+            PoolLayout::CompactV1,
+            &internet,
+            "owned",
+            "token",
+            bridge,
+            Some((dependencies, home)),
+            crate::provider::NetworkIntent::Internet,
+        )
+        .unwrap();
+
+        // 3. HostGateway
+        let gateway = normalize_hack_vmm_record(&make_raw(
+            "host-gateway",
+            json!([]),
+            json!(["100.96.0.1/32"]),
+        ))
+        .unwrap();
+        verify_record(
+            PoolLayout::CompactV1,
+            &gateway,
+            "owned",
+            "token",
+            bridge,
+            Some((dependencies, home)),
+            crate::provider::NetworkIntent::HostGateway,
+        )
+        .unwrap();
+
+        // 4. ApprovedHosts (including pin_created_network flow)
+        let approved_raw = make_raw(
+            "approved-hosts",
+            json!(["registry-1.docker.io"]),
+            json!(["1.1.1.1/32"]),
+        );
+        let approved = normalize_hack_vmm_record(&approved_raw).unwrap();
+        let unpinned =
+            crate::provider::NetworkIntent::approved_hosts(vec!["registry-1.docker.io".to_owned()])
+                .unwrap();
+        let pinned = unpinned.pin(&approved).unwrap();
+        verify_record(
+            PoolLayout::CompactV1,
+            &approved,
+            "owned",
+            "token",
+            bridge,
+            Some((dependencies, home)),
+            pinned,
+        )
+        .unwrap();
+
+        // Missing docker.sock exposure must fail closed.
+        let mut no_docker = make_raw("isolated", json!([]), json!([]));
+        no_docker["exposed_sockets"] = json!([]);
+        let normalized_no_docker = normalize_hack_vmm_record(&no_docker).unwrap();
+        assert!(
+            verify_record(
+                PoolLayout::CompactV1,
+                &normalized_no_docker,
+                "owned",
+                "token",
+                None,
+                None,
+                crate::provider::NetworkIntent::Isolated,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_machine_record_reads_smolvm_db_for_existing_smolvm_pool() {
+        let checkout = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-config-audit-smolvm-upgrade-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir(&checkout).unwrap();
+        let candidate = Candidate::discover(&checkout).unwrap();
+        let owner: Owner = serde_json::from_value(json!({
+            "version": 1,
+            "checkout": "/fixture",
+            "token": "token",
+            "machine": "owned",
+            "short_home": "/private/tmp/hkl-fixture",
+            "created": true,
+            "phase": "stopped",
+            "process": null,
+            "storage": null,
+            "overlay": null,
+            "guest_boot_id": null,
+            "daemon_pid": null,
+            "daemon_start": null,
+            "rootfs_digest": null
+        }))
+        .unwrap();
+        let db_path = super::super::lifecycle::smolvm_database_path(&candidate);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch("CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL)")
+            .unwrap();
+        let payload = serde_json::to_vec(&fixture()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO vms VALUES (?1, ?2)",
+                rusqlite::params!["owned", payload],
+            )
+            .unwrap();
+        drop(connection);
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let record = read_machine_record(&candidate, &owner)
+            .expect("existing smolvm.db pool must remain readable under default hack-vmm");
+        verify_isolated_record(&record, "owned", "token", None).unwrap();
+
+        fs::remove_dir_all(&checkout).unwrap();
     }
 }

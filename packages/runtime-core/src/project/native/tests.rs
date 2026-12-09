@@ -1693,3 +1693,77 @@ fn a_hook_owner_admits_the_supported_route_and_a_host_process_owner_refuses_it()
         .is_ok()
     );
 }
+
+#[test]
+fn default_init_plain_node_project_passes_native_plan_review() {
+    // HACK-3074: the native-format `.hack/hack.config.json` that `hack init --auto`
+    // writes for a single-service Node project (no explicit `open`, no disabled
+    // `oauth`, read-only checkout mount at `/app`, one route on `project`) must
+    // pass the routed native plan check that `hack up` runs.
+    let permit = RoutePermit::publishing_owner();
+    let empty = BTreeMap::new();
+    let pin = BTreeMap::from([(
+        "imbios/bun-node:latest".to_owned(),
+        format!("sha256:{}", "a".repeat(64)),
+    )]);
+    let project = json!({
+        "schema_version": 1,
+        "name": "node-demo",
+        "dev_host": "node-demo.hack.local",
+        "services": {
+            "node-demo": {
+                "image": "imbios/bun-node:latest",
+                "working_directory": "/app",
+                "command": { "shell": "bun run dev -- --port 3000 --host 0.0.0.0" },
+                "mounts": [{ "source": ".", "target": "/app", "access": "read-only" }]
+            }
+        },
+        "routes": {
+            "http": {
+                "node-demo": { "service": "node-demo", "port": 3000, "hostname": "project" }
+            }
+        }
+    });
+    let bytes = request(&project, json!({"node-demo":{}}));
+    let mut reviewed = review_routed(&bytes, &[], &permit).unwrap();
+    let compiled = compile_routed(
+        CompileOptions {
+            request: &bytes,
+            profiles: &[],
+            managed_values: &empty,
+        },
+        &permit,
+    )
+    .unwrap();
+    assert_eq!(reviewed.review_identity(), compiled.review_identity());
+    assert_eq!(
+        reviewed.workloads["node-demo"].source_mount,
+        Some(SourceMount {
+            source: ".".into(),
+            target: "/app".into(),
+        })
+    );
+    assert_eq!(
+        reviewed.route.as_ref().unwrap().routing.hostnames,
+        vec!["node-demo.hack.local".to_owned()]
+    );
+    reviewed.pin_images(&pin).unwrap();
+    assert_eq!(
+        reviewed.workloads["node-demo"].image,
+        pin["imbios/bun-node:latest"]
+    );
+
+    // With `--oauth`, `oauth` is emitted as enabled and still admitted.
+    let mut with_oauth = project.clone();
+    with_oauth["oauth"] = json!({"enabled": true, "tld": "gy"});
+    let oauth_bytes = request(&with_oauth, json!({"node-demo":{}}));
+    let mut oauth_reviewed = review_routed(&oauth_bytes, &[], &permit).unwrap();
+    assert_eq!(
+        oauth_reviewed.route.as_ref().unwrap().routing.hostnames,
+        vec![
+            "node-demo.hack.gy".to_owned(),
+            "node-demo.hack.local".to_owned(),
+        ]
+    );
+    oauth_reviewed.pin_images(&pin).unwrap();
+}

@@ -173,9 +173,13 @@ test("TTY listings hide values by default and reveal only with an explicit flag"
   }
 });
 
-test("secret values in arguments are refused before writes; explicit compatibility is available for sentinel fixtures", async () => {
-  const root = await fixture(false);
-  for (const command of ["add", "set"]) {
+test("secret values in arguments are stored encrypted with a value-free shell-history warning", async () => {
+  // `set` replaces the fixture's plaintext entry; `add` writes a new project file.
+  for (const [command, modern] of [
+    ["add", false],
+    ["set", true],
+  ] as const) {
+    const root = await fixture(modern);
     const result = await cli(root, [
       "env",
       command,
@@ -183,15 +187,16 @@ test("secret values in arguments are refused before writes; explicit compatibili
       SENTINEL,
       "--secret",
     ]);
-    expect(result.code).not.toBe(0);
-    expect(result.stdout + result.stderr).toContain("--value-stdin");
+    expect(result.code).toBe(0);
+    expect(result.stdout + result.stderr).toContain("shell history");
     expect(result.stdout + result.stderr).not.toContain(SENTINEL);
     expect(
-      await Bun.file(join(root, ".hack/hack.env.default.yaml")).exists()
-    ).toBe(false);
-    expect(await Bun.file(join(root, ".hack.secret.key")).exists()).toBe(false);
+      await readFile(join(root, ".hack/hack.env.default.yaml"), "utf8")
+    ).not.toContain(SENTINEL);
+    expect((await cli(root, ["env", "get", "TOKEN"])).stdout).toBe(SENTINEL);
   }
-  const compat = await cli(root, [
+  const root = await fixture(false);
+  const quiet = await cli(root, [
     "env",
     "add",
     "TOKEN",
@@ -199,7 +204,8 @@ test("secret values in arguments are refused before writes; explicit compatibili
     "--secret",
     "--allow-secret-argv",
   ]);
-  expect(compat.code).toBe(0);
+  expect(quiet.code).toBe(0);
+  expect(quiet.stdout + quiet.stderr).not.toContain("shell history");
   expect(
     await readFile(join(root, ".hack/hack.env.default.yaml"), "utf8")
   ).not.toContain(SENTINEL);

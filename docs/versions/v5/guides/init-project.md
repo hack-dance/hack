@@ -12,46 +12,30 @@ hack init
 ```
 
 `hack init` discovers app packages, asks about services and domains, and writes
-`.hack/`: the Compose file Hack manages, `hack.config.json`,
-the default env YAML and a `.gitignore` for machine-local state. Review the files
-and commit them. To hand setup to an agent instead, run
-`hack init --with claude` or `hack init --with codex`.
+one native-format project file, `.hack/hack.config.json` with
+`"schema_version": 1`, and no Compose file: services, routes and project
+settings all live in that file. It also writes `.hack/README.md`, the default
+env YAML and a `.gitignore` for machine-local state, and registers the project.
+Review the files and commit them.
 
-It does not automatically adopt an existing Compose file. Use `hack init --manual`
-for a scaffold, then copy the needed service definitions into
-`.hack/docker-compose.yml`. Review relative build and mount paths, env delivery
-and Hack routing labels before starting; keep the old file until the app works.
-
-For an existing project, `hack agent onboard` prints an onboarding prompt that
-describes the services, env and routing a Hack setup should cover. See
-[Explicit agent setup](agent-first-setup.md).
-
-## Native-format project file
-
-```sh
-hack init --auto --native
-```
-
-`--native` is opt-in and experimental. It writes one project file,
-`.hack/hack.config.json` with `"schema_version": 1`, and no Compose file:
-services, routes and project settings all live in that file. It also writes the
-`.hack/README.md`, env YAML and `.gitignore`, and registers the project. Without
-the flag `hack init` writes the Compose format as before. The flag works with
-the interactive prompts and with `--auto`, `--manual`, `--name`, `--dev-host`
-and `--oauth`.
+`--native` remains accepted as a compatibility alias for this default. It works
+with the interactive prompts and with `--auto`, `--manual`, `--name`,
+`--dev-host` and `--oauth`.
 
 Init checks the file with the config compiler before it writes anything, and
 refuses without writing when:
 
 - a Compose file in the repository root sets `ports`, `env_file` or build
   `args`. The native format cannot express these, so init names the file,
-  service and field instead of writing a partial file. Run `hack init` without
-  `--native`, or remove those fields or move the file aside and rerun;
-- `.hack/` or another Hack project file already exists. `--native` starts a new
+  service and field instead of writing a partial file. Run
+  `hack init --compose` for the legacy Compose layout, or remove those fields
+  or move the file aside and rerun;
+- `.hack/` or another Hack project file already exists. `hack init` starts a new
   project; it does not convert or overwrite one. See
   [Native config import](../../reference/native-config-import.md) for the
   read-only conversion preview;
-- `--with` is also given. The onboarding prompt covers the Compose format only;
+- `--with` is given without `--compose`. The onboarding prompt covers the
+  Compose format only;
 - the compiler rejects a value, for example a dev host that is not a valid
   hostname.
 
@@ -63,12 +47,13 @@ hack up --detach
 hack open
 ```
 
-A native-format project starts with `hack up --detach`. Its routes go through
-the global proxy, which `hack global install` sets up; start it before `hack up`.
-When discovery found nothing to run, init writes a placeholder service and says
-so: set its image and command before `hack up`. When no service serves HTTP,
-the file has no `routes` and no `open` preference, and the steps end with
-`hack ps` in place of `hack open`.
+A native-format project starts with `hack up` (foreground; Ctrl-C stops the
+project) or `hack up --detach`. Its routes go through the global proxy, which
+`hack global install` sets up; start it before `hack up`. When discovery found
+nothing to run, init writes a placeholder service and says so: set its image
+and command in `.hack/hack.config.json` before `hack up`. When no service
+serves HTTP, the file has no `routes` and no `open` preference, and the steps
+end with `hack ps` in place of `hack open`.
 [Native configuration with Compose](../../reference/native-compose-commands.md)
 lists the commands this format supports. `hack status` and `hack projects` list
 the project with the services its file declares and its state: on the Compose
@@ -79,9 +64,33 @@ shows), on the native backend from the native runtime. A native-format
 it running. Branch instances of a native-format project are not counted in
 that state; run `hack ps` in the checkout for them.
 
+## Legacy Compose layout (`--compose`)
+
+```sh
+hack init --compose
+```
+
+`--compose` writes the legacy Compose-format layout: `.hack/docker-compose.yml`
+beside a settings-only `.hack/hack.config.json` (without `schema_version`),
+plus the default env YAML and `.gitignore`. Existing Compose-format projects
+keep working without changes.
+
+`hack init --compose` does not automatically adopt an existing Compose file.
+Use `hack init --compose --manual` for a scaffold, then copy the needed service
+definitions into `.hack/docker-compose.yml`. Review relative build and mount
+paths, env delivery and Hack routing labels before starting; keep the old file
+until the app works.
+
+To hand a new Compose-format setup to an agent instead, run
+`hack init --compose --with claude` or `hack init --compose --with codex`. For
+an existing Compose project, `hack agent onboard` prints an onboarding prompt
+that describes the services, env and routing a Hack setup should cover. See
+[Explicit agent setup](agent-first-setup.md).
+
 ## Check the result
 
 ```sh
+hack config validate
 hack up --detach
 hack open
 hack doctor

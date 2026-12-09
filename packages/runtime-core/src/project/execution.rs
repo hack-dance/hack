@@ -587,9 +587,15 @@ fn run_with_clock_seeded(
     let all_ready = timings::start(Step::ServicesReady, None);
     let mut started = existing.clone();
     let mut seen = Seen::default();
-    const POLL_BACKOFF_INITIAL: Duration = Duration::from_millis(15);
-    const POLL_BACKOFF_MAX: Duration = Duration::from_millis(100);
-    let mut poll_delay = POLL_BACKOFF_INITIAL;
+    // Ramp quickly on fresh waves (15ms -> 35ms -> 50ms = 100ms total), then
+    // settle on 100ms ticks so cumulative waits stay aligned to 100ms boundaries.
+    const POLL_BACKOFF_STEPS: &[Duration] = &[
+        Duration::from_millis(15),
+        Duration::from_millis(35),
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    ];
+    let mut poll_step: usize = 0;
     let parallel_waves = driver.supports_parallel_waves();
     let result = (|| loop {
         before_deadline(deadline, now())?;
@@ -803,10 +809,11 @@ fn run_with_clock_seeded(
             }
         }
         if started_any {
-            poll_delay = POLL_BACKOFF_INITIAL;
+            poll_step = 0;
         }
+        let poll_delay = POLL_BACKOFF_STEPS[poll_step];
         wait(poll_delay.min(deadline.saturating_duration_since(now())));
-        poll_delay = poll_delay.saturating_mul(2).min(POLL_BACKOFF_MAX);
+        poll_step = (poll_step + 1).min(POLL_BACKOFF_STEPS.len() - 1);
     })();
     let Err(failure) = result else {
         return Ok(());
@@ -2314,8 +2321,8 @@ mod parallel_wave_gate_tests {
             waits,
             vec![
                 Duration::from_millis(15),
-                Duration::from_millis(30),
-                Duration::from_millis(60),
+                Duration::from_millis(35),
+                Duration::from_millis(50),
                 Duration::from_millis(100),
                 Duration::from_millis(100),
                 Duration::from_millis(15),

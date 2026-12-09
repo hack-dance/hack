@@ -304,6 +304,7 @@ fn validate_sides(j: &Journal, owner: &Value, record: &Value) -> Result<(), Cand
     }
     Ok(())
 }
+#[cfg(test)]
 fn verify_record_process(owner: &Owner, record: &Value) -> Result<(), CandidateError> {
     verify_record_process_with(owner, record, refused)
 }
@@ -320,6 +321,7 @@ pub(super) fn verify_record_process_with(
     }
     Ok(())
 }
+#[cfg(test)]
 fn apply_database(path: &Path, machine: &str, j: &Journal) -> Result<(), CandidateError> {
     apply_record(
         path,
@@ -330,6 +332,177 @@ fn apply_database(path: &Path, machine: &str, j: &Journal) -> Result<(), Candida
         refused,
     )
 }
+pub(super) enum RecordStore {
+    SmolVm(PathBuf),
+    HackVmm(PathBuf),
+}
+
+impl RecordStore {
+    pub(super) fn for_owner(candidate: &Candidate, owner: &Owner) -> Result<Self, CandidateError> {
+        match lifecycle::pool_backend_kind(candidate, owner)? {
+            super::vm_backend::VmBackendKind::HackVmm => Ok(Self::HackVmm(
+                config_audit::hack_vmm_machine_path(candidate, &owner.machine),
+            )),
+            super::vm_backend::VmBackendKind::SmolVm => Ok(Self::SmolVm(database(candidate))),
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::SmolVm(path) | Self::HackVmm(path) => path.as_path(),
+        }
+    }
+
+    pub(super) fn read(&self, machine: &str) -> Result<Value, CandidateError> {
+        match self {
+            Self::SmolVm(path) => config_audit::read_database(path, machine),
+            Self::HackVmm(path) => config_audit::read_hack_vmm_machine(path, machine),
+        }
+    }
+
+    pub(super) fn verify_process(
+        &self,
+        owner: &Owner,
+        record: &Value,
+        refused: fn() -> CandidateError,
+    ) -> Result<(), CandidateError> {
+        match self {
+            Self::SmolVm(_) => verify_record_process_with(owner, record, refused),
+            // `stopped_with` already verified `lifecycle::recorded_process` against `state.json`.
+            Self::HackVmm(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn apply(
+        &self,
+        machine: &str,
+        database_identity: (u64, u64),
+        record_before: &Value,
+        record_after: &Value,
+        refused: fn() -> CandidateError,
+    ) -> Result<(), CandidateError> {
+        match self {
+            Self::SmolVm(path) => apply_record(
+                path,
+                machine,
+                database_identity,
+                record_before,
+                record_after,
+                refused,
+            ),
+            Self::HackVmm(path) => apply_hack_vmm_record(
+                path,
+                machine,
+                database_identity,
+                record_before,
+                record_after,
+                refused,
+            ),
+        }
+    }
+}
+
+fn apply_hack_vmm_record(
+    path: &Path,
+    machine: &str,
+    database_identity: (u64, u64),
+    record_before: &Value,
+    record_after: &Value,
+    refused: fn() -> CandidateError,
+) -> Result<(), CandidateError> {
+    use std::io::Write;
+    let mut raw = config_audit::read_hack_vmm_raw(path, machine).map_err(|_| refused())?;
+    let current = config_audit::normalize_hack_vmm_record(&raw).map_err(|_| refused())?;
+    if current == *record_after {
+        return Ok(());
+    }
+    if current != *record_before {
+        return Err(refused());
+    }
+    if file_identity_with(path, refused)? != database_identity {
+        return Err(refused());
+    }
+    if record_before["mounts"] != record_after["mounts"] {
+        let mounts = record_after["mounts"].as_array().ok_or_else(refused)?;
+        let mut volumes = Vec::with_capacity(mounts.len());
+        for (idx, item) in mounts.iter().enumerate() {
+            let tuple = item.as_array().ok_or_else(refused)?;
+            if tuple.len() != 3 {
+                return Err(refused());
+            }
+            let host = tuple[0].as_str().ok_or_else(refused)?;
+            let guest = tuple[1].as_str().ok_or_else(refused)?;
+            let readonly = tuple[2].as_bool().ok_or_else(refused)?;
+            volumes.push(json!({
+                "tag": format!("share-{idx}"),
+                "host_path": host,
+                "guest_path": guest,
+                "readonly": readonly,
+            }));
+        }
+        raw["volumes"] = Value::Array(volumes);
+    }
+    if record_before["network"] != record_after["network"]
+        || record_before["network_backend"] != record_after["network_backend"]
+        || record_before["dns_filter_hosts"] != record_after["dns_filter_hosts"]
+        || record_before["allowed_cidrs"] != record_after["allowed_cidrs"]
+    {
+        if record_after["network"] == json!(true)
+            && record_after["network_backend"] == json!("virtio-net")
+            && record_after["dns_filter_hosts"].is_null()
+            && record_after["allowed_cidrs"].is_null()
+        {
+            raw["net_mode"] = json!("internet");
+            raw["allow_hosts"] = json!([]);
+            raw["allow_cidrs"] = json!([]);
+        } else if record_after["network"] == json!(true)
+            && record_after["network_backend"] == json!("virtio-net")
+            && record_after["dns_filter_hosts"].is_array()
+            && record_after["allowed_cidrs"].is_array()
+        {
+            raw["net_mode"] = json!("approved-hosts");
+            raw["allow_hosts"] = record_after["dns_filter_hosts"].clone();
+            raw["allow_cidrs"] = record_after["allowed_cidrs"].clone();
+        } else {
+            return Err(refused());
+        }
+    }
+    let normalized_after = config_audit::normalize_hack_vmm_record(&raw).map_err(|_| refused())?;
+    if normalized_after != *record_after {
+        return Err(refused());
+    }
+    let bytes = serde_json::to_vec_pretty(&raw).map_err(|_| refused())?;
+    if bytes.len() > 65536 {
+        return Err(refused());
+    }
+    let parent = path.parent().ok_or_else(refused)?;
+    let pending = parent.join("machine.json.pending");
+    let _ = fs::remove_file(&pending);
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&pending)
+            .map_err(|_| refused())?;
+        file.write_all(&bytes).map_err(|_| refused())?;
+        file.sync_all().map_err(|_| refused())?;
+    }
+    if file_identity_with(path, refused)? != database_identity {
+        let _ = fs::remove_file(&pending);
+        return Err(refused());
+    }
+    fs::rename(&pending, path).map_err(|_| {
+        let _ = fs::remove_file(&pending);
+        refused()
+    })?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| refused())?;
+    Ok(())
+}
+
 /// Move this pool's single provider record from exactly `before` to exactly `after`
 /// inside one immediate transaction. Repeating after a commit is a no-op; any other
 /// record, row count or database replacement refuses without writes.
@@ -429,9 +602,9 @@ fn update_network(
     let owner = Owner::load(candidate)?;
     let _vm_lock = stopped(candidate, &owner)?;
     let path = root(candidate).join("network-update.json");
-    let db = database(candidate);
-    let record = config_audit::read_database(&db, &owner.machine)?;
-    verify_record_process(&owner, &record)?;
+    let store = RecordStore::for_owner(candidate, &owner)?;
+    let record = store.read(&owner.machine)?;
+    store.verify_process(&owner, &record, refused)?;
     let j: Journal = match fs::symlink_metadata(&path) {
         Ok(_) => {
             file_identity(&path)?;
@@ -441,7 +614,7 @@ fn update_network(
             require_complete(candidate)?;
             config_audit::verify_value(candidate, &owner, &record)?;
             let j = if internet {
-                internet_plan(&owner, record.clone(), file_identity(&db)?)?
+                internet_plan(&owner, record.clone(), file_identity(store.path())?)?
             } else {
                 let NetworkIntent::ApprovedHosts {
                     hosts: existing, ..
@@ -459,7 +632,7 @@ fn update_network(
                     record.clone(),
                     hosts.clone(),
                     resolve(&added)?,
-                    file_identity(&db)?,
+                    file_identity(store.path())?,
                 )?
             };
             state::write(&path, &j)?;
@@ -483,12 +656,14 @@ fn update_network(
         return Err(refused());
     }
     lifecycle::verify_disks(candidate, &owner)?;
-    apply_database(&db, &owner.machine, &j)?;
-    config_audit::verify_value(
-        candidate,
-        &after,
-        &config_audit::read_database(&db, &owner.machine)?,
+    store.apply(
+        &owner.machine,
+        j.database_identity,
+        &j.record_before,
+        &j.record_after,
+        refused,
     )?;
+    config_audit::verify_value(candidate, &after, &store.read(&owner.machine)?)?;
     lifecycle::verify_disks(candidate, &owner)?;
     // A fully written interrupted owner staging file is removable only if exact.
     let pending = root(candidate).join("owner.pending");
@@ -785,5 +960,98 @@ mod tests {
             config_audit::read_database(&f.db, "fixture").unwrap(),
             f.journal.record_before
         );
+    }
+
+    #[test]
+    fn hack_vmm_record_updates_mounts_and_network_atomically_and_idempotently() {
+        // The record audit refuses aliased state, and macOS temp_dir() is under the
+        // /var -> /private/var symlink, so build the fixture under the resolved directory.
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "hack-vmm-record-update-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&dir)
+            .unwrap();
+        let path = dir.join("machine.json");
+        let initial = json!({
+            "name": "fixture",
+            "cpus": 2,
+            "memory_mib": 2048,
+            "storage_gib": 20,
+            "overlay_gib": 4,
+            "rosetta": false,
+            "labels": {"hack.owner": "tok"},
+            "volumes": [
+                {"tag": "share-0", "host_path": "/opt/engine", "guest_path": "/opt/hack-engine", "readonly": true},
+                {"tag": "share-1", "host_path": "/work/a", "guest_path": "/mnt/hp/a", "readonly": false}
+            ],
+            "exposed_sockets": [
+                {"guest_path": "/run/hack-local/docker.sock", "vsock_port": 5001, "host_socket_path": "/tmp/docker.sock", "mode": 384}
+            ],
+            "mounted_sockets": [],
+            "net_mode": "approved-hosts",
+            "allow_hosts": ["example.com"],
+            "allow_cidrs": ["93.184.216.34/32"],
+            "created_unix_ms": 1234
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        let before = config_audit::read_hack_vmm_machine(&path, "fixture").unwrap();
+        let id = file_identity(&path).unwrap();
+
+        // 1. Add a second project share mount.
+        let mut after_mounts = before.clone();
+        after_mounts["mounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["/work/b", "/mnt/hp/b", false]));
+        apply_hack_vmm_record(&path, "fixture", id, &before, &after_mounts, refused).unwrap();
+        assert_eq!(
+            config_audit::read_hack_vmm_machine(&path, "fixture").unwrap(),
+            after_mounts
+        );
+        // Repeating after commit is idempotent even though atomic rename changed the inode.
+        apply_hack_vmm_record(&path, "fixture", id, &before, &after_mounts, refused).unwrap();
+        // Raw machine.json preserves untouched fields and assigns share-2 tag.
+        let raw_after_mounts = config_audit::read_hack_vmm_raw(&path, "fixture").unwrap();
+        assert_eq!(raw_after_mounts["cpus"], json!(2));
+        assert_eq!(raw_after_mounts["volumes"][2]["tag"], json!("share-2"));
+        assert_eq!(
+            raw_after_mounts["volumes"][2]["host_path"],
+            json!("/work/b")
+        );
+
+        // 2. Enable internet egress.
+        let id2 = file_identity(&path).unwrap();
+        let mut after_net = after_mounts.clone();
+        after_net["network"] = json!(true);
+        after_net["network_backend"] = json!("virtio-net");
+        after_net["dns_filter_hosts"] = Value::Null;
+        after_net["allowed_cidrs"] = Value::Null;
+        apply_hack_vmm_record(&path, "fixture", id2, &after_mounts, &after_net, refused).unwrap();
+        let raw_after_net = config_audit::read_hack_vmm_raw(&path, "fixture").unwrap();
+        assert_eq!(raw_after_net["net_mode"], json!("internet"));
+        assert_eq!(raw_after_net["allow_hosts"], json!([]));
+        assert_eq!(raw_after_net["allow_cidrs"], json!([]));
+        assert_eq!(
+            config_audit::read_hack_vmm_machine(&path, "fixture").unwrap(),
+            after_net
+        );
+
+        // 3. Stale expected record refuses without modifying machine.json.
+        assert!(
+            apply_hack_vmm_record(&path, "fixture", id2, &before, &after_mounts, refused).is_err()
+        );
+        assert_eq!(
+            config_audit::read_hack_vmm_machine(&path, "fixture").unwrap(),
+            after_net
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

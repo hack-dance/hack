@@ -13,7 +13,7 @@
 
 use crate::{
     VmmError,
-    krun::{AbiInspection, DiskFormat, KernelFormat, KrunApi, to_c_string},
+    krun::{AbiInspection, DiskFormat, KRUN_TSI_HIJACK_INET, KernelFormat, KrunApi, to_c_string},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -195,6 +195,20 @@ impl Default for AgentLaunchSpec {
     }
 }
 
+/// Outbound TSI egress filtering policy passed to `krun_set_egress_policy`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressPolicySpec {
+    /// Allowed destination CIDRs (e.g. `"1.1.1.1/32"`, `"100.96.0.1/32"`).
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+    /// Allowed DNS hostnames intercepted on UDP/53 (`krun_set_egress_policy`).
+    #[serde(default)]
+    pub egress_hosts: Vec<String>,
+    /// Trusted upstream DNS resolver IPs used when `egress_hosts` is non-empty.
+    #[serde(default)]
+    pub dns_resolvers: Vec<String>,
+}
+
 /// Complete typed configuration for a Hack-owned `libkrun` microVM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -239,6 +253,13 @@ pub struct VmConfig {
     /// Guest vsock ports bridged to host Unix sockets.
     #[serde(default)]
     pub vsock_bridges: Vec<VsockBridge>,
+    /// Optional TSI feature bitmask passed to `krun_add_vsock` (0 = isolated,
+    /// `KRUN_TSI_HIJACK_INET` = outbound `AF_INET` networking).
+    #[serde(default)]
+    pub tsi_features: u32,
+    /// Optional TSI egress filtering policy passed to `krun_set_egress_policy`.
+    #[serde(default)]
+    pub egress_policy: Option<EgressPolicySpec>,
     /// Optional host-to-guest TCP port mappings (`"host:guest"`).
     #[serde(default)]
     pub port_map: Vec<String>,
@@ -285,6 +306,8 @@ impl Default for VmConfig {
             shares: Vec::new(),
             share_umask: DEFAULT_SHARE_UMASK,
             vsock_bridges: Vec::new(),
+            tsi_features: 0,
+            egress_policy: None,
             port_map: Vec::new(),
             agent_launch: AgentLaunchSpec::default(),
             control_socket: None,
@@ -461,6 +484,24 @@ impl VmConfig {
                         sock_str.len(),
                         MAX_UNIX_SOCKET_PATH_BYTES
                     ),
+                ));
+            }
+        }
+
+        if let Some(policy) = &self.egress_policy {
+            for cidr in &policy.cidrs {
+                validate_non_empty_str("egress_policy.cidrs", cidr)?;
+            }
+            for host in &policy.egress_hosts {
+                validate_non_empty_str("egress_policy.egress_hosts", host)?;
+            }
+            for resolver in &policy.dns_resolvers {
+                validate_non_empty_str("egress_policy.dns_resolvers", resolver)?;
+            }
+            if !policy.egress_hosts.is_empty() && policy.dns_resolvers.is_empty() {
+                return Err(VmmError::invalid_input(
+                    "egress_policy.dns_resolvers",
+                    "dns_resolvers is required when egress_hosts is non-empty",
                 ));
             }
         }
@@ -927,8 +968,19 @@ impl VmmLauncher {
             api.krun_add_virtiofs(guard.ctx_id(), &share.tag, share_str)?;
         }
 
-        if !cfg.vsock_bridges.is_empty() && api.supports_add_vsock() {
-            api.add_vsock(guard.ctx_id(), 0)?;
+        if (!cfg.vsock_bridges.is_empty() || cfg.tsi_features != 0) && api.supports_add_vsock() {
+            api.add_vsock(guard.ctx_id(), cfg.tsi_features)?;
+        }
+
+        if let Some(policy) = &cfg.egress_policy
+            && (!policy.cidrs.is_empty() || !policy.egress_hosts.is_empty())
+            && api.supports_egress_policy()
+        {
+            let cidrs = (!policy.cidrs.is_empty()).then_some(policy.cidrs.as_slice());
+            let hosts = (!policy.egress_hosts.is_empty()).then_some(policy.egress_hosts.as_slice());
+            let resolvers =
+                (!policy.dns_resolvers.is_empty()).then_some(policy.dns_resolvers.as_slice());
+            api.set_egress_policy(guard.ctx_id(), cidrs, hosts, resolvers)?;
         }
 
         for bridge in &cfg.vsock_bridges {
@@ -939,7 +991,7 @@ impl VmmLauncher {
             api.krun_add_vsock_port2(guard.ctx_id(), bridge.port, sock_str, bridge.listen)?;
         }
 
-        if !cfg.port_map.is_empty() {
+        if !cfg.port_map.is_empty() || (cfg.tsi_features & KRUN_TSI_HIJACK_INET) != 0 {
             api.krun_set_port_map(guard.ctx_id(), &cfg.port_map)?;
         }
 

@@ -204,7 +204,7 @@ fn cold_boot_observation_includes_provider_start_and_its_early_errors() {
         .find("crate::timings::measure(crate::timings::Step::VmBoot")
         .unwrap();
     let provider = cold
-        .find("start_machine(&SmolvmCli::new(candidate, &owner), permit)?;")
+        .find("start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n        )?;")
         .unwrap();
     let readiness = cold.find("finish_boot(candidate, &mut owner").unwrap();
     let cleanup = cold

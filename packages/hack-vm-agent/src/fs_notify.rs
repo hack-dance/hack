@@ -99,6 +99,62 @@ impl OsFsNotify {
     }
 }
 
+/// Linux `<linux/inotify.h>` masks for kernel `/proc/smolvm-fsnotify` injection.
+pub const IN_MODIFY: u32 = 0x0000_0002;
+pub const IN_ATTRIB: u32 = 0x0000_0004;
+pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+pub const IN_MOVED_TO: u32 = 0x0000_0080;
+pub const IN_DELETE: u32 = 0x0000_0200;
+
+/// Combined mask emitted for existing changed/replaced paths so both file-level
+/// watchers (`bun --watch`, `IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO`) and
+/// directory watchers (`fs.watch`) fire immediately.
+const EXISTING_PATH_NOTIFY_MASK: u32 = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_TO;
+
+/// Attempt to inject a VFS fsnotify event directly via `<proc_root>/smolvm-fsnotify`.
+///
+/// Returns `Ok(true)` if the kernel procfs hook accepted the event, `Ok(false)` if the
+/// hook is unavailable (`ENOENT`), or `Err` if opening/writing failed unexpectedly.
+pub fn try_inject_kernel_fsnotify(
+    proc_root: &Path,
+    full_path: &Path,
+    mask: u32,
+) -> io::Result<bool> {
+    use std::{fs::OpenOptions, io::Write};
+
+    let raw = full_path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() || raw.contains(&b'\n') || raw.contains(&b'\0') {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+
+    let hook = proc_root.join("smolvm-fsnotify");
+    let mut file = match OpenOptions::new().write(true).open(&hook) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+
+    let write_event = |f: &mut File, m: u32| -> io::Result<()> {
+        let mut buf = Vec::with_capacity(16 + raw.len());
+        let _ = write!(&mut buf, "{m:x} ");
+        buf.extend_from_slice(raw);
+        buf.push(b'\n');
+        f.write_all(&buf)
+    };
+
+    match write_event(&mut file, mask) {
+        Ok(()) => Ok(true),
+        Err(err)
+            if err.raw_os_error() == Some(libc::EINVAL) && mask == EXISTING_PATH_NOTIFY_MASK =>
+        {
+            // Fall back to the minimal universally accepted `IN_MODIFY | IN_CLOSE_WRITE` mask.
+            write_event(&mut file, IN_MODIFY | IN_CLOSE_WRITE)?;
+            Ok(true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 impl FsNotifyOps for OsFsNotify {
     fn resolve_mount_root(&self, mount_tag: &str) -> Option<PathBuf> {
         let file = File::open(self.proc_root.join("mounts")).ok()?;
@@ -113,29 +169,104 @@ impl FsNotifyOps for OsFsNotify {
     fn revalidate_path(&self, full_path: &Path) -> io::Result<()> {
         use std::ffi::CString;
 
+        let statx_force_sync = |path: &Path| -> io::Result<libc::statx> {
+            let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: `libc::statx` is a C POD struct valid when zero-initialized.
+            let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is a valid NUL-terminated C string and `stx` is writable for `statx`.
+            let rc = unsafe {
+                libc::statx(
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC,
+                    libc::STATX_BASIC_STATS,
+                    &mut stx,
+                )
+            };
+            if rc == 0 {
+                Ok(stx)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+
+        // Revalidate parent dentry first so host atomic renames replace stale guest dentries
+        // before looking up `full_path`.
+        if let Some(parent) = full_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = statx_force_sync(parent);
+        }
+
+        let stx = match statx_force_sync(full_path) {
+            Ok(stx) => stx,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Deliver IN_DELETE via the kernel procfs hook when available so directory
+                // watchers observe host deletions immediately.
+                let _ = try_inject_kernel_fsnotify(&self.proc_root, full_path, IN_DELETE);
+                return Err(err);
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+                fs::symlink_metadata(full_path)?;
+                let _ = try_inject_kernel_fsnotify(
+                    &self.proc_root,
+                    full_path,
+                    EXISTING_PATH_NOTIFY_MASK,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+
         let c_path = CString::new(full_path.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: `libc::statx` is a C POD struct valid when zero-initialized.
-        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-        // SAFETY: `c_path` is a valid NUL-terminated C string and `stx` is writable for `statx`.
-        let rc = unsafe {
-            libc::statx(
+
+        // For regular files, drop cached pages unconditionally BEFORE delivering fsnotify
+        // so immediate in-place edits are never served stale from FUSE/VirtioFS page cache
+        // even if mtime/size collide.
+        if (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFREG {
+            // SAFETY: `c_path` is a valid NUL-terminated C string.
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is a valid open file descriptor; `posix_fadvise` is advisory.
+                unsafe {
+                    let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+
+        // Refresh guest VFS/FUSE metadata via exact-mtime `utimensat` (host stamp deduplication
+        // suppresses any FSEvents echo) AND inject direct kernel fsnotify (`/proc/smolvm-fsnotify`)
+        // when available so both file-level (`bun --watch`) and directory-level (`fs.watch`)
+        // watchers observe in-place edits and atomic renames immediately.
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: stx.stx_mtime.tv_sec as _,
+                tv_nsec: stx.stx_mtime.tv_nsec as _,
+            },
+        ];
+        // SAFETY: `c_path` is NUL-terminated and `times` points to a 2-element `timespec` array.
+        let _ = unsafe {
+            libc::utimensat(
                 libc::AT_FDCWD,
                 c_path.as_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC,
-                libc::STATX_BASIC_STATS,
-                &mut stx,
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
             )
         };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOSYS) {
-            fs::symlink_metadata(full_path).map(|_| ())
-        } else {
-            Err(err)
-        }
+        let _ = try_inject_kernel_fsnotify(&self.proc_root, full_path, EXISTING_PATH_NOTIFY_MASK);
+        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -197,6 +328,41 @@ mod tests {
         assert_eq!(
             invalidate_paths(&ops, &mounts, "ws0", &["../escape".into()]),
             Response::Invalid {}
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kernel_fsnotify_hook_formats_hex_mask_and_handles_absent_hook() {
+        let dir = std::env::temp_dir().join(format!("hva-fsnotify-hook-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing procfs hook returns Ok(false) cleanly.
+        assert!(
+            !try_inject_kernel_fsnotify(&dir, Path::new("/workspace/a.ts"), IN_MODIFY).unwrap()
+        );
+
+        // Present hook receives "<hex-mask> <path>\n".
+        let hook = dir.join("smolvm-fsnotify");
+        fs::write(&hook, b"").unwrap();
+        assert!(
+            try_inject_kernel_fsnotify(
+                &dir,
+                Path::new("/workspace/web/src/token.ts"),
+                EXISTING_PATH_NOTIFY_MASK
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(&hook).unwrap(),
+            format!("{EXISTING_PATH_NOTIFY_MASK:x} /workspace/web/src/token.ts\n")
+        );
+
+        // Paths containing newlines or NULs are rejected before writing.
+        assert!(
+            try_inject_kernel_fsnotify(&dir, Path::new("/workspace/bad\npath"), IN_MODIFY).is_err()
         );
 
         let _ = fs::remove_dir_all(&dir);

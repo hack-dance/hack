@@ -1,6 +1,7 @@
 import { lstat, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { inspectCaddyCaIdentity } from "./caddy-ca-identity.ts";
+import { ensurePublicTrustFileReadable } from "./public-trust-file-mode.ts";
 
 export const NON_REGULAR_EXPORT_MESSAGE =
   "Refusing to replace a non-regular Caddy CA export";
@@ -25,6 +26,39 @@ export async function caddyCaExportReplaceable(
     }
     throw error;
   }
+}
+
+/** Where Caddy keeps its local root certificate inside its container. */
+const CADDY_ROOT_CERT_CONTAINER_PATH =
+  "/data/caddy/pki/authorities/local/root.crt";
+
+/**
+ * Copies the Caddy container's local root certificate to `certPath` with
+ * `docker cp`, then makes the export readable by others.
+ *
+ * `docker cp` keeps the mode the file has in the container (0600), and
+ * project services mount this export: one that runs as a non-root user
+ * could not read it. An existing export is replaced by the copy, so a file
+ * an earlier Hack left 0600 is repaired by the next export.
+ *
+ * Returns the `docker cp` exit code; the mode is touched only after a
+ * successful copy. `copy` runs the given argv and returns its exit code.
+ */
+export async function exportCaddyCaFromContainer(opts: {
+  readonly containerId: string;
+  readonly certPath: string;
+  readonly copy: (argv: readonly string[]) => Promise<number>;
+}): Promise<number> {
+  const exitCode = await opts.copy([
+    "docker",
+    "cp",
+    `${opts.containerId}:${CADDY_ROOT_CERT_CONTAINER_PATH}`,
+    opts.certPath,
+  ]);
+  if (exitCode === 0) {
+    await ensurePublicTrustFileReadable(opts.certPath);
+  }
+  return exitCode;
 }
 
 /** Refresh only the public export after explicit repair confirmation; never changes native trust. */

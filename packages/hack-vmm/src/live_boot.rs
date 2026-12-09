@@ -3737,9 +3737,58 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_cloexec_unix_socket(nonblocking: bool) -> std::os::fd::OwnedFd {
+        #[cfg(not(target_os = "linux"))]
+        use std::os::fd::AsRawFd;
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        #[cfg(target_os = "linux")]
+        let sock_type = libc::SOCK_STREAM
+            | libc::SOCK_CLOEXEC
+            | if nonblocking { libc::SOCK_NONBLOCK } else { 0 };
+        #[cfg(not(target_os = "linux"))]
+        let sock_type = libc::SOCK_STREAM;
+
+        // SAFETY: creates an AF_UNIX stream socket with standard POSIX arguments.
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+        assert!(
+            raw_fd >= 0,
+            "socket() failed: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: freshly created unique socket fd.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+            assert!(fd_flags >= 0, "F_GETFD failed");
+            assert!(
+                unsafe {
+                    libc::fcntl(
+                        owned.as_raw_fd(),
+                        libc::F_SETFD,
+                        fd_flags | libc::FD_CLOEXEC,
+                    )
+                } >= 0,
+                "F_SETFD(FD_CLOEXEC) failed"
+            );
+            if nonblocking {
+                let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+                assert!(flags >= 0, "F_GETFL failed");
+                assert!(
+                    unsafe {
+                        libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                    } >= 0,
+                    "F_SETFL(O_NONBLOCK) failed"
+                );
+            }
+        }
+        owned
+    }
+
     #[test]
     fn claim_unix_socket_preserves_saturated_and_replacement_listeners() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::fd::OwnedFd;
 
         let dir = temp_test_dir("hack-vmm-saturated-sock");
         let sock_path = dir.join("saturated.sock");
@@ -3747,9 +3796,7 @@ mod tests {
         // Helper that binds a raw AF_UNIX listener with backlog = 1 and saturates
         // its accept queue so connect() hits ECONNREFUSED (macOS) or EAGAIN (Linux).
         let bind_and_saturate = |path: &Path| -> (OwnedFd, Vec<OwnedFd>) {
-            let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-            assert!(raw_fd >= 0, "socket() failed");
-            let listener_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let listener_fd = test_cloexec_unix_socket(false);
             let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
             addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
             let path_bytes = path.as_os_str().as_encoded_bytes();
@@ -3779,11 +3826,7 @@ mod tests {
 
             let mut fillers = Vec::new();
             for _ in 0..32 {
-                let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-                assert!(cfd >= 0);
-                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
-                assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
-                let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let sock = test_cloexec_unix_socket(true);
                 let rc = unsafe {
                     libc::connect(
                         sock.as_raw_fd(),
@@ -4045,8 +4088,6 @@ mod tests {
     #[test]
     #[ignore = "helper subprocess invoked by competing_listener_replacement_is_never_unlinked_across_worker_claims"]
     fn competing_listener_helper_child() {
-        use std::os::fd::{FromRawFd, OwnedFd};
-
         let Ok(sock_path) = std::env::var("HACK_VMM_TEST_COMPETING_SOCK") else {
             return;
         };
@@ -4054,9 +4095,7 @@ mod tests {
             return;
         };
         let path = PathBuf::from(sock_path);
-        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-        assert!(raw_fd >= 0, "socket() failed");
-        let listener_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let listener_fd = test_cloexec_unix_socket(false);
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         let path_bytes = path.as_os_str().as_encoded_bytes();
@@ -4089,11 +4128,7 @@ mod tests {
         let mut fillers = Vec::new();
         if saturate {
             for _ in 0..32 {
-                let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-                assert!(cfd >= 0);
-                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
-                assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
-                let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let sock = test_cloexec_unix_socket(true);
                 let rc = unsafe {
                     libc::connect(
                         sock.as_raw_fd(),

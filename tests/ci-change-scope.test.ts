@@ -478,7 +478,7 @@ describe("CI workflow wiring", () => {
       include: "${{ fromJSON(needs.changes.outputs.guest_hosts) }}",
     });
     expect(jobs.changes?.outputs?.guest_hosts).toBe(
-      '${{ steps.scope.outputs.defer_macos == \'true\' && \'[{"os":"ubuntu-latest"}]\' || \'[{"os":"ubuntu-latest"},{"os":"macos-latest"}]\' }}'
+      '${{ (steps.scope.outputs.defer_macos == \'true\' && steps.scope.outputs.guest_macos != \'true\') && \'[{"os":"ubuntu-latest"}]\' || \'[{"os":"ubuntu-latest"},{"os":"macos-latest"}]\' }}'
     );
     expect(
       guest?.steps?.some((step) => step.name === "Test bounded guest protocol")

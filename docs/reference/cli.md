@@ -3703,7 +3703,7 @@ Non-secret values may be passed as arguments. For secrets, pipe the value with -
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |
@@ -3741,7 +3741,7 @@ Same value rules as `hack env add`: pipe secrets with --value-stdin or use the h
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
 | `--ref` | Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |

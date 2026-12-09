@@ -4,7 +4,12 @@
 //! time, unchanged inode/size/ext4 UUID and exact paths constrain this migration, but cannot
 //! establish original volume continuity. Only an explicitly accepted, hash-selected inspection
 //! may update the owner. Normal runtime operations retain their strict identity comparisons.
-use super::{Owner, binary, identity, lock_absent_disks, root, state};
+#[cfg(all(test, target_os = "macos"))]
+use super::binary;
+use super::{
+    Owner, any_provider_executable_running, identity, lock_absent_disks, provider_binary_for_owner,
+    root, state,
+};
 use crate::{Candidate, CandidateError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -99,14 +104,17 @@ fn dead_provider(candidate: &Candidate, owner: &Owner, boot: u64) -> Result<(), 
         .as_ref()
         .ok_or_else(|| refused("No recorded provider identity"))?;
     // SAFETY: geteuid has no preconditions.
-    identity::verify(process, process, &binary(candidate), unsafe {
-        libc::geteuid()
-    })?;
+    identity::verify(
+        process,
+        process,
+        &provider_binary_for_owner(candidate, owner),
+        unsafe { libc::geteuid() },
+    )?;
     if !owner.created
         || process.has_linux_identity()
         || process.start_micros >= boot
         || identity::alive(process.pid)?
-        || identity::executable_running(&binary(candidate))?
+        || any_provider_executable_running(candidate)?
     {
         return Err(refused(
             "Provider must be absent and its recorded start must predate this host boot",

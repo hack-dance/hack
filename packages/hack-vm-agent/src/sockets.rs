@@ -289,6 +289,24 @@ impl SocketManager {
 #[derive(Debug, Default)]
 pub struct OsSocketOps;
 
+#[cfg(any(target_os = "linux", test))]
+const RELAY_BUF_SIZE: usize = 65_536;
+
+/// Returns true iff poll readiness warrants driving the `src -> dst` relay direction:
+/// either `src` is readable/hung up/errored, or `dst` is writable/errored while bytes are buffered.
+#[cfg(any(target_os = "linux", test))]
+const fn should_step_direction(
+    src_revents: libc::c_short,
+    dst_revents: libc::c_short,
+    has_buffered: bool,
+) -> bool {
+    let src_ready =
+        (src_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+    let dst_ready = has_buffered
+        && (dst_revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+    src_ready || dst_ready
+}
+
 #[cfg(target_os = "linux")]
 mod linux_vsock {
     use super::*;
@@ -395,6 +413,7 @@ mod linux_vsock {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        set_nonblocking(fd.as_raw_fd())?;
         Ok(fd)
     }
 
@@ -435,12 +454,11 @@ mod linux_vsock {
         Ok(fd)
     }
 
+    /// Bidirectional nonblocking relay between `a` and `b`.
+    /// Callers provide descriptors already marked `O_NONBLOCK` (e.g. via `accept4(SOCK_NONBLOCK)`).
     fn relay_fds(a: OwnedFd, b: OwnedFd, stop: &AtomicBool, wake: &WakeFd) {
-        if set_nonblocking(a.as_raw_fd()).is_err() || set_nonblocking(b.as_raw_fd()).is_err() {
-            return;
-        }
         struct Half {
-            buf: [u8; 8192],
+            buf: Box<[u8]>,
             start: usize,
             end: usize,
             eof: bool,
@@ -449,7 +467,7 @@ mod linux_vsock {
         impl Half {
             fn new() -> Self {
                 Self {
-                    buf: [0; 8192],
+                    buf: vec![0u8; RELAY_BUF_SIZE].into_boxed_slice(),
                     start: 0,
                     end: 0,
                     eof: false,
@@ -465,23 +483,26 @@ mod linux_vsock {
         let mut b_to_a = Half::new();
 
         while !stop.load(Ordering::Acquire) && !(a_to_b.shut && b_to_a.shut) {
+            let a_events = (if !a_to_b.eof && !a_to_b.has_data() {
+                libc::POLLIN
+            } else {
+                0
+            }) | (if b_to_a.has_data() { libc::POLLOUT } else { 0 });
+            let b_events = (if !b_to_a.eof && !b_to_a.has_data() {
+                libc::POLLIN
+            } else {
+                0
+            }) | (if a_to_b.has_data() { libc::POLLOUT } else { 0 });
+
             let mut pfds = [
                 libc::pollfd {
-                    fd: a.as_raw_fd(),
-                    events: (if !a_to_b.eof && !a_to_b.has_data() {
-                        libc::POLLIN
-                    } else {
-                        0
-                    }) | (if b_to_a.has_data() { libc::POLLOUT } else { 0 }),
+                    fd: if a_events == 0 { -1 } else { a.as_raw_fd() },
+                    events: a_events,
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: b.as_raw_fd(),
-                    events: (if !b_to_a.eof && !b_to_a.has_data() {
-                        libc::POLLIN
-                    } else {
-                        0
-                    }) | (if a_to_b.has_data() { libc::POLLOUT } else { 0 }),
+                    fd: if b_events == 0 { -1 } else { b.as_raw_fd() },
+                    events: b_events,
                     revents: 0,
                 },
                 libc::pollfd {
@@ -490,7 +511,7 @@ mod linux_vsock {
                     revents: 0,
                 },
             ];
-            // SAFETY: All three descriptors are owned by `a`, `b`, and `wake` across `poll`.
+            // SAFETY: All live descriptors are owned by `a`, `b`, and `wake` across `poll`.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, -1) };
             if rc < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -559,8 +580,13 @@ mod linux_vsock {
                 true
             };
 
-            if !step(a.as_raw_fd(), b.as_raw_fd(), &mut a_to_b)
-                || !step(b.as_raw_fd(), a.as_raw_fd(), &mut b_to_a)
+            let step_a_to_b =
+                should_step_direction(pfds[0].revents, pfds[1].revents, a_to_b.has_data());
+            let step_b_to_a =
+                should_step_direction(pfds[1].revents, pfds[0].revents, b_to_a.has_data());
+
+            if (step_a_to_b && !step(a.as_raw_fd(), b.as_raw_fd(), &mut a_to_b))
+                || (step_b_to_a && !step(b.as_raw_fd(), a.as_raw_fd(), &mut b_to_a))
             {
                 break;
             }
@@ -599,17 +625,27 @@ mod linux_vsock {
                     continue;
                 }
                 while !stop_loop.load(Ordering::Acquire) {
-                    let client = match listener.accept() {
-                        Ok((client, _)) => client,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                    // SAFETY: `listener` is a live nonblocking listening socket; null peer addr is valid.
+                    let raw = unsafe {
+                        libc::accept4(
+                            listener.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        )
                     };
+                    if raw < 0 {
+                        let kind = io::Error::last_os_error().kind();
+                        if kind == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    // SAFETY: `raw` is a newly accepted valid fd owned exclusively here.
+                    let client_fd = unsafe { OwnedFd::from_raw_fd(raw) };
                     if active.load(Ordering::Relaxed) >= MAX_BRIDGE_PEERS {
                         continue;
                     }
-                    // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
-                    let client_fd = unsafe { OwnedFd::from_raw_fd(client.into_raw_fd()) };
                     active.fetch_add(1, Ordering::Relaxed);
                     let peers = active.clone();
                     let worker_stop = stop_loop.clone();
@@ -686,7 +722,7 @@ mod linux_vsock {
                             listener.as_raw_fd(),
                             std::ptr::null_mut(),
                             std::ptr::null_mut(),
-                            libc::SOCK_CLOEXEC,
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                         )
                     };
                     if raw < 0 {
@@ -708,7 +744,9 @@ mod linux_vsock {
                     let worker_target = Arc::clone(&target);
                     if thread::Builder::new()
                         .spawn(move || {
-                            if let Ok(unix_stream) = UnixStream::connect(worker_target.as_path()) {
+                            if let Ok(unix_stream) = UnixStream::connect(worker_target.as_path())
+                                && unix_stream.set_nonblocking(true).is_ok()
+                            {
                                 // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
                                 let unix_fd =
                                     unsafe { OwnedFd::from_raw_fd(unix_stream.into_raw_fd()) };
@@ -821,5 +859,22 @@ mod tests {
         assert_eq!(fs::read_to_string(&regular).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_direction_predicate_skips_idle_direction() {
+        assert_eq!(RELAY_BUF_SIZE, 65_536);
+        // Idle direction with no revents is skipped (avoids failing MSG_DONTWAIT recv).
+        assert!(!should_step_direction(0, 0, false));
+        // Writable destination alone does not trigger a step unless bytes are buffered.
+        assert!(!should_step_direction(0, libc::POLLOUT, false));
+        assert!(should_step_direction(0, libc::POLLOUT, true));
+        // Readable/hangup/error source always triggers a step.
+        assert!(should_step_direction(libc::POLLIN, 0, false));
+        assert!(should_step_direction(libc::POLLHUP, 0, false));
+        assert!(should_step_direction(libc::POLLERR, 0, false));
+        // Destination error triggers flush/teardown when buffered bytes are pending.
+        assert!(should_step_direction(0, libc::POLLERR, true));
+        assert!(!should_step_direction(0, libc::POLLERR, false));
     }
 }

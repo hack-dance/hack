@@ -51,12 +51,15 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::PermissionsExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -90,9 +93,21 @@ const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 /// Global termination flag toggled by the async-signal-safe SIGTERM/SIGINT handler in
 /// `--internal-vmm-port-proxy`.
 static PORT_PROXY_STOP: AtomicBool = AtomicBool::new(false);
+/// Nonblocking wakeup pipe write descriptor signaled by `handle_port_proxy_signal` so the
+/// blocking `poll(2)` accept loop exits immediately without idle wakeups.
+static PORT_PROXY_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_port_proxy_signal(_sig: libc::c_int) {
     PORT_PROXY_STOP.store(true, Ordering::SeqCst);
+    let fd = PORT_PROXY_WAKE_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is POSIX async-signal-safe; `fd` is a nonblocking pipe write end
+        // whose atomic slot is cleared back to `-1` before close by `SignalWakeGuard`.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
 }
 
 const fn default_stack_cpus() -> u8 {
@@ -900,6 +915,62 @@ fn splice_tcp_and_unix(mut tcp: TcpStream, uds_path: &Path) {
     let _ = t2u.join();
 }
 
+fn create_wakeup_pipe() -> Result<(OwnedFd, OwnedFd), VmmError> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is valid writable storage for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(VmmError::Io {
+            context: "creating port-proxy shutdown wakeup pipe",
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two freshly owned descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe(2)` succeeded and returned two freshly owned descriptors.
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        // SAFETY: `fd` is a live pipe descriptor owned by this function.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+        {
+            return Err(VmmError::Io {
+                context: "configuring port-proxy shutdown wakeup pipe",
+                source: io::Error::last_os_error(),
+            });
+        }
+    }
+    Ok((read_fd, write_fd))
+}
+
+struct SignalWakeGuard {
+    registered: bool,
+    _write_fd: OwnedFd,
+}
+
+impl SignalWakeGuard {
+    fn new(write_fd: OwnedFd, register_signal_wake: bool) -> Self {
+        if register_signal_wake {
+            PORT_PROXY_WAKE_WRITE_FD.store(write_fd.as_raw_fd(), Ordering::Release);
+        }
+        Self {
+            registered: register_signal_wake,
+            _write_fd: write_fd,
+        }
+    }
+}
+
+impl Drop for SignalWakeGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            // Clear the global descriptor BEFORE `_write_fd` closes so the signal handler
+            // never writes to a closed or reused descriptor.
+            PORT_PROXY_WAKE_WRITE_FD.store(-1, Ordering::Release);
+        }
+    }
+}
+
 /// Bind all configured `127.0.0.1:<host_port>` listeners, publish `ready_path` atomically,
 /// and proxy accepted TCP streams to each corresponding `libkrun` vsock Unix socket until
 /// `stop_flag` becomes true.
@@ -907,6 +978,18 @@ pub fn run_port_proxy_loop(
     spec: &ProxySpec,
     ready_path: &Path,
     stop_flag: &Arc<AtomicBool>,
+) -> Result<(), VmmError> {
+    // External callers toggle `stop_flag` directly without signaling the wakeup pipe,
+    // so bound `poll(2)` wait to 50ms while keeping accept latency event-driven (0ms).
+    run_port_proxy_loop_inner(spec, ready_path, stop_flag, 50, false)
+}
+
+fn run_port_proxy_loop_inner(
+    spec: &ProxySpec,
+    ready_path: &Path,
+    stop_flag: &Arc<AtomicBool>,
+    poll_timeout_ms: libc::c_int,
+    register_signal_wake: bool,
 ) -> Result<(), VmmError> {
     let mut listeners: Vec<(TcpListener, PathBuf)> = Vec::with_capacity(spec.bindings.len());
     let mut bound: Vec<BoundForward> = Vec::with_capacity(spec.bindings.len());
@@ -940,6 +1023,9 @@ pub fn run_port_proxy_loop(
         listeners.push((listener, entry.host_socket_path.clone()));
     }
 
+    let (wake_read, wake_write) = create_wakeup_pipe()?;
+    let _wake_guard = SignalWakeGuard::new(wake_write, register_signal_wake);
+
     let pid = std::process::id();
     let start_token = process_start_token(pid).unwrap_or(0);
     let report = ProxyReadyReport {
@@ -949,13 +1035,67 @@ pub fn run_port_proxy_loop(
     };
     write_atomic_json_file(ready_path, &report, 0o600)?;
 
+    let wake_index = listeners.len();
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(listeners.len() + 1);
+    for (listener, _) in &listeners {
+        pfds.push(libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    pfds.push(libc::pollfd {
+        fd: wake_read.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+
     while !stop_flag.load(Ordering::SeqCst) && !PORT_PROXY_STOP.load(Ordering::SeqCst) {
-        let mut accepted_any = false;
-        for (listener, uds_path) in &listeners {
+        for pfd in &mut pfds {
+            pfd.revents = 0;
+        }
+        // SAFETY: All listener fds and `wake_read` remain owned and live across `poll(2)`.
+        let ready = unsafe {
+            libc::poll(
+                pfds.as_mut_ptr(),
+                pfds.len() as libc::nfds_t,
+                poll_timeout_ms,
+            )
+        };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "polling stack port-proxy listeners",
+                source: err,
+            });
+        }
+        if ready == 0 {
+            continue;
+        }
+        if (pfds[wake_index].revents & libc::POLLIN) != 0 {
+            let mut drain = [0u8; 64];
+            // SAFETY: `wake_read` is a live nonblocking pipe descriptor.
+            unsafe {
+                let _ = libc::read(
+                    wake_read.as_raw_fd(),
+                    drain.as_mut_ptr().cast(),
+                    drain.len(),
+                );
+            }
+            continue;
+        }
+        for (idx, (listener, uds_path)) in listeners.iter().enumerate() {
+            if (pfds[idx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) == 0 {
+                continue;
+            }
             loop {
                 match listener.accept() {
                     Ok((tcp, _peer)) => {
-                        accepted_any = true;
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
                         let target = uds_path.clone();
                         let _ = thread::Builder::new()
                             .name("stack-port-splice".to_owned())
@@ -966,9 +1106,6 @@ pub fn run_port_proxy_loop(
                     Err(_) => break,
                 }
             }
-        }
-        if !accepted_any {
-            thread::sleep(Duration::from_millis(15));
         }
     }
 
@@ -981,8 +1118,8 @@ pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmErro
     let _ = validate_absolute_host_path("ready", ready_path)?;
     PORT_PROXY_STOP.store(false, Ordering::SeqCst);
 
-    // SAFETY: `handle_port_proxy_signal` only calls `AtomicBool::store`, which is
-    // strictly async-signal-safe.
+    // SAFETY: `handle_port_proxy_signal` only touches atomics and calls async-signal-safe
+    // `write(2)` on a nonblocking pipe write fd.
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -1000,7 +1137,9 @@ pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmErro
         "reading stack port-proxy spec",
     )?;
     let stop_flag = Arc::new(AtomicBool::new(false));
-    run_port_proxy_loop(&spec, ready_path, &stop_flag)
+    // Production proxy blocks indefinitely in `poll(2)` with zero idle wakeups;
+    // SIGTERM/SIGINT wakes `poll(2)` immediately through the shutdown pipe.
+    run_port_proxy_loop_inner(&spec, ready_path, &stop_flag, -1, true)
 }
 
 /// Entrypoint for `--internal-vmm-stack-worker --state-dir <dir> --libkrun <path>`.
@@ -2186,6 +2325,115 @@ mod tests {
         proxy_thread.join().unwrap().expect("proxy exits cleanly");
         backend_thread.join().unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_event_driven_accept_handles_delayed_write_and_wakeup_pipe() {
+        // Verify the nonblocking wakeup pipe wakes a blocking poll(-1) immediately.
+        let (wake_read, wake_write) = create_wakeup_pipe().unwrap();
+        let wake_thread = thread::spawn(move || {
+            let mut pfd = libc::pollfd {
+                fd: wake_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `wake_read` is owned by this thread across `poll(2)`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            assert_eq!(rc, 1);
+            assert_ne!(pfd.revents & libc::POLLIN, 0);
+        });
+        thread::sleep(Duration::from_millis(10));
+        let wake_start = Instant::now();
+        let byte: u8 = 1;
+        // SAFETY: `wake_write` is a live nonblocking pipe descriptor.
+        assert_eq!(
+            unsafe { libc::write(wake_write.as_raw_fd(), (&byte as *const u8).cast(), 1) },
+            1
+        );
+        wake_thread.join().unwrap();
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(200),
+            "wakeup pipe took too long: {:?}",
+            wake_start.elapsed()
+        );
+
+        // Verify event-driven accept handles delayed client writes and fast sequential accepts.
+        let dir = short_temp_dir("hvm-px-ev");
+        let uds_path = dir.join("f6001.sock");
+        let ready_path = dir.join("proxy-ready.json");
+
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+        let backend_thread = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = uds_listener.accept() {
+                    let mut req_buf = [0u8; 4];
+                    if stream.read_exact(&mut req_buf).is_ok() {
+                        assert_eq!(&req_buf, b"ping");
+                        let _ = stream.write_all(b"pong");
+                        let _ = stream.flush();
+                    }
+                }
+            }
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "api".to_owned(),
+                host_port: 0,
+                guest_port: 8081,
+                vsock_port: 6001,
+                host_socket_path: uds_path,
+            }],
+        };
+
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        let bound_port = ready.bindings[0].host_port;
+
+        // First connection delays writing after connect to ensure blocking mode is restored on accept.
+        let mut delayed = TcpStream::connect(("127.0.0.1", bound_port)).unwrap();
+        delayed
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        delayed.write_all(b"ping").unwrap();
+        let mut reply = [0u8; 4];
+        delayed.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"pong");
+        drop(delayed);
+
+        // Next 3 back-to-back connections should be accepted without 15ms polling sleep jitter.
+        let burst_start = Instant::now();
+        for _ in 0..3 {
+            let mut client = TcpStream::connect(("127.0.0.1", bound_port)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client.write_all(b"ping").unwrap();
+            let mut buf = [0u8; 4];
+            client.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"pong");
+        }
+        assert!(
+            burst_start.elapsed() < Duration::from_millis(250),
+            "event-driven port-proxy burst took too long: {:?}",
+            burst_start.elapsed()
+        );
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        backend_thread.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

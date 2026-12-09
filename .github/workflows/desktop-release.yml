@@ -103,14 +103,24 @@ jobs:
         env:
           GHOSTTY_RELEASE_DIR: ${{ github.workspace }}/apps/desktop/target/ghostty-inputs
         run: bash scripts/build.sh --release
-      - name: Exercise the native binary and stage signing inputs
+      - name: Test and build the macOS menu bar helper
+        working-directory: apps/desktop/menubar
+        env:
+          HACK_DAEMON_AUTOSTART_DISABLE: "1"
+        run: |
+          xcrun swift test
+          xcrun swift build -c release
+      - name: Exercise the native binaries and stage signing inputs
         working-directory: apps/desktop
         run: |
           mkdir "$RUNNER_TEMP/test-home" "$RUNNER_TEMP/sign-inputs"
           HOME="$RUNNER_TEMP/test-home" HACK_DAEMON_AUTOSTART_DISABLE=1 \
             target/release/hack-desktop --list-fixtures > "$RUNNER_TEMP/fixtures"
           grep -qx loading "$RUNNER_TEMP/fixtures"
-          cp target/release/hack-desktop app/assets/app-icon-dark.png assets/licenses/LICENSE-GHOSTTY \
+          HOME="$RUNNER_TEMP/test-home" HACK_DAEMON_AUTOSTART_DISABLE=1 \
+            menubar/.build/release/hack-menubar --print-status >/dev/null
+          cp target/release/hack-desktop menubar/.build/release/hack-menubar \
+            app/assets/app-icon-dark.png assets/licenses/LICENSE-GHOSTTY \
             target/ghostty-inputs/nerd-fonts-symbols-*/{LICENSE,README.md} "$RUNNER_TEMP/sign-inputs/"
           cp ../../LICENSE "$RUNNER_TEMP/sign-inputs/LICENSE-Hack"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

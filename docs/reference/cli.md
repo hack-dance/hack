@@ -2016,6 +2016,34 @@ hack global authorize [options]
 | `--version, -v` | Show version |
 
 
+## `hack desktop`
+
+Open or install Hack Desktop and its menu bar app
+
+### Usage
+
+```bash
+hack desktop [options]
+```
+
+Opens the installed Hack Desktop app, starts the menu bar helper (`--menubar`),
+or inspects the current desktop installation (`--json`).
+
+If Hack Desktop is not installed, prints installation guidance and—when running
+interactively—offers to download, verify (SHA-256 against SHA256SUMS-desktop),
+and install the desktop release matching this CLI version after confirmation.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--menubar` | Start the Hack menu bar app (macOS only) |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+
 ## `hack status`
 
 Show project status (shortcut for `hack projects --details`)

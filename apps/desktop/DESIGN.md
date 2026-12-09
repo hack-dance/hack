@@ -405,9 +405,8 @@ The 24 numbered requests (R1–R18) this design needs from the CLI and daemon ar
 | Config | Edit the project's `hack.config.json` (and, on a legacy project, its `docker-compose.yml`) directly on disk: text patches that keep the file's formatting, an atomic save that refuses when the file changed since it was read, and Reload, Keep mine or Merge when it did. The CLI only checks (`hack config validate`). Source edits only Hack's own files. Convert to Hack config. |
 | Never | Write the generated Compose output; export or bulk-reveal Hack's secret values, or read one except by name through the CLI when the user asks; install, start or manage Docker itself; ask for or store a password; an embedded terminal, general code editor or agent; remote/gateway/tickets; its own database. |
 
-Menu bar: gpui-kit 0.9.1 and GPUI have no tray or status item API (only the app
-menu, dock menu and in-window menus). The popover needs a separate crate such as
-`tray-icon`, not yet checked against GPUI's event loop; hence "later".
+Menu bar: see [Section 11](#11-menu-bar-hack-3258) for the native macOS helper
+decision and Linux status.
 
 ## 9. Distribution
 
@@ -451,6 +450,60 @@ Requests (Appendix C): **R28** `emulated` (and the image and engine
 architectures) on each `usage --by-service` row, so one read gives both;
 **R29** native-backend usage per service; **R30** engine capacity (CPUs and
 memory) in the same payload, so a total can read as a share of the machine.
+
+## 11. Menu bar (HACK-3258)
+
+### Decision
+
+Ship a small, standalone native Swift AppKit/SwiftUI status-item helper
+(`apps/desktop/menubar`, bundle ID `dance.hack.menubar`, `LSUIElement = true`)
+embedded inside `Hack Desktop.app/Contents/Library/LoginItems/HackMenuBar.app`.
+
+| Criterion | Native Swift helper (`apps/desktop/menubar`) | Rust `tray-icon` in `apps/desktop` |
+|---|---|---|
+| Always-on footprint | Separate ~15 MB RSS process with no Metal, GPUI, or `libghostty-vt` context; stays resident after Hack Desktop quits. | Same-process keeps the full GPUI window app resident; separate Rust binary still duplicates runtime/event-loop plumbing and ~30+ crates in `Cargo.lock`. |
+| GPUI event loop | Zero coupling: GPUI keeps owning `hack-desktop`'s `NSApplication` loop untouched. | `tray-icon` requires main-thread `NSApplication` ownership and is untested alongside GPUI's event loop. |
+| Visual polish & macOS UX | Native `NSStatusItem` with crisp monochrome template Hack mark + subtle status indicator, plus a transient `NSPopover` styled with `DESIGN-V1.md` tokens (Builtin Light & Merino Dark). | `tray-icon` / `muda` only provides standard text-only `NSMenu` items (no popover or DESIGN-V1 rows/dots). |
+| Start at login | Native `SMAppService.loginItem(identifier: "dance.hack.menubar")` (opt-in, no hand-written LaunchAgent plist). | Requires raw Objective-C FFI or a manual LaunchAgent plist. |
+| Release signing & notarization | Built with system Swift in `desktop-release.yml` (`macos-15` / `macos-15-intel`), signed inside-out before `Hack Desktop.app` in `package-macos.sh`, notarized and stapled with existing secrets and no extra release downloads. | Signs inside the same bundle, but adds Rust crate lockfile churn and cross-platform conditional deps. |
+
+Retained `apps/macos/` check: `apps/macos/Packages/Features/DashboardFeature/Sources/DashboardFeature/MenuBarView.swift`
+was reviewed for menu structure reference only. It is tightly coupled to the
+retired 13,800-line `DashboardModel`, `HackCLIService`, and Sparkle stack, so
+nothing from `apps/macos/` is reused or revived.
+
+### Linux
+
+No system tray in v1. Pulling `tray-icon` on Linux would add GTK3 and
+`libayatana-appindicator` runtime dependencies to the `.deb` and tarball while
+GNOME hides AppIndicators by default. On Linux, `hack desktop` opens Hack
+Desktop and `hack desktop --menubar` exits with a clear message noting that
+the menu bar helper is currently macOS-only. A future native StatusNotifierItem
+(D-Bus) helper can be added without changing the CLI contract.
+
+### Architecture, data contract and security
+
+The menu bar helper follows the same principles as Hack Desktop:
+
+- **View over `hack` and `hackd` only**: no stored project state, no database,
+  no credentials. It reads the same CLI selection file
+  (`~/Library/Application Support/dance.hack.desktop/settings.json`) and checks
+  that the resolved `hack` / `hack-next` executable and its parent directories
+  are not writable by other users.
+- **Cheap refresh**: connects read-only to the owner-verified `hackd` Unix
+  socket (`getpeereid` UID check + private directory permission check) and uses
+  R9 long-polling (`GET /v1/projects?wait=<state_token>&wait_timeout_ms=25000`)
+  when a compatible `hackd` is running, falling back to a 10-second retry timer
+  when `hackd` is off or unreachable. Observation passes
+  `HACK_DAEMON_AUTOSTART_DISABLE=1` so polls never start `hackd` or Docker.
+- **CLI as sole writer**: Start/Stop/Open project actions and Start/Stop/Restart
+  `hackd` invoke the selected CLI with `--no-interactive` (passing
+  `HACK_MCP_COMMAND` for daemon actions so `hackd` starts from the same CLI).
+- **Status icon states**: monochrome template Hack mark (`hack-mark.svg`) with
+  four quiet states: daemon off (dimmed outline), idle (clean mark), N running
+  (mark + compact running count), and attention/failure (mark + subtle warning
+  dot).
+- **Start at login**: opt-in toggle backed by `SMAppService` (off by default).
 
 ## Open questions for the lead
 

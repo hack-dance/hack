@@ -490,7 +490,8 @@ The menu bar helper follows the same principles as Hack Desktop:
   (`~/Library/Application Support/dance.hack.desktop/settings.json`), checks
   every symlink hop, resolved executable, `#!` script interpreter, ancestor
   directory permissions, and macOS extended ACLs so another user cannot modify
-  the target, and executes the verified canonical path.
+  the target, while keeping the verified launcher path so Homebrew symlinks
+  stay valid in `launchd` across upgrades.
 - **Cheap refresh**: connects read-only to the owner-verified `hackd` Unix
   socket (`getpeereid` UID check + private directory permission check) and uses
   R9 long-polling (`GET /v1/projects?wait=<state_token>&wait_timeout_ms=25000`)

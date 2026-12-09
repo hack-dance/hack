@@ -23,7 +23,10 @@ const SUMS_LINE_PATTERN = /^([a-f0-9]{64}) {2}([^\s/]+)$/;
 const LINE_SPLIT_PATTERN = /\r?\n/;
 const REGEX_ESCAPE_PATTERN = /[.*+?^${}()|[\]\\]/g;
 const LINUX_ARCHIVE_NAME_PATTERN = /^[A-Za-z0-9._/-]+$/;
+const BUNDLE_ID_LINE_PATTERN = /^Identifier=dance\.hack\.desktop$/m;
+const AUTHORITY_LINE_PATTERN = /^Authority=Developer ID Application:/m;
 const TEAM_ID_LINE_PATTERN = /^TeamIdentifier=([A-Z0-9]{10})$/m;
+const ZIPINFO_SYMLINK_PATTERN = /^l[rwxstST-]{9}\s/;
 const TRAILING_SLASH_PATTERN = /\/+$/;
 
 export type DesktopPlatform = "darwin" | "linux" | "unsupported";
@@ -525,6 +528,21 @@ function validateDarwinZipArchive(archivePath: string): void {
       hasExecutable = true;
     }
   }
+  const modeProc = Bun.spawnSync(["unzip", "-Z", "-l", archivePath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (modeProc.exitCode !== 0) {
+    throw new Error("Unsafe release archive layout; installation unchanged.");
+  }
+  const modeLines = modeProc.stdout
+    .toString("utf8")
+    .split(LINE_SPLIT_PATTERN)
+    .map((line) => line.trimStart());
+  if (modeLines.some((line) => ZIPINFO_SYMLINK_PATTERN.test(line))) {
+    throw new Error("Unsafe release archive layout; installation unchanged.");
+  }
+
   if (!hasExecutable) {
     throw new Error(
       "Downloaded archive did not contain Hack Desktop.app; installation unchanged."
@@ -551,8 +569,8 @@ function verifyMacBundleSignature(appPath: string): void {
   const infoText = `${infoProc.stdout.toString("utf8")}\n${infoProc.stderr.toString("utf8")}`;
   if (
     infoProc.exitCode !== 0 ||
-    !infoText.includes("Identifier=dance.hack.desktop") ||
-    !infoText.includes("Authority=Developer ID Application:") ||
+    !BUNDLE_ID_LINE_PATTERN.test(infoText) ||
+    !AUTHORITY_LINE_PATTERN.test(infoText) ||
     !TEAM_ID_LINE_PATTERN.test(infoText)
   ) {
     throw new Error(

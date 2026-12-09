@@ -117,8 +117,9 @@ public enum CliDiscovery {
                 continue
             }
             seenReal.insert(real)
-            // Store and execute the verified canonical path to avoid symlink TOCTOU.
-            installs.append(CliInstall(name: candidate.name, channel: candidate.channel, path: real))
+            // Keep the verified launcher path (not the versioned symlink target) so
+            // Homebrew symlinks remain valid in launchd across `brew upgrade`.
+            installs.append(candidate)
         }
 
         let resolvedSaved: String? = savedCliPath ?? desktopSettingsPath(home: home).flatMap { readSavedCliPath(settingsFile: $0) }
@@ -234,6 +235,15 @@ public enum CliDiscovery {
         return true
     }
 
+    private static let optionShells: Set<String> = [
+        "/bin/bash",
+        "/bin/sh",
+        "/bin/dash",
+        "/usr/bin/bash",
+        "/usr/bin/sh",
+        "/usr/bin/dash",
+    ]
+
     private static func isTrustedInterpreter(_ real: String, uid: uid_t, depth: Int) -> Bool {
         let fd = open(real, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else {
@@ -275,6 +285,19 @@ public enum CliDiscovery {
         let interpReal = canonicalPath(interpreter) ?? interpreter
         if interpReal == "/usr/bin/env" || interpReal == "/bin/env" {
             return false
+        }
+        // Only allow short safe flags (-e, -u, -p) on known POSIX shells, matching Rust source.rs.
+        if tokens.count > 1 {
+            guard Self.optionShells.contains(interpReal) else {
+                return false
+            }
+            for arg in tokens.dropFirst() {
+                guard arg.hasPrefix("-"), arg.count > 1,
+                      arg.dropFirst().allSatisfy({ $0 == "e" || $0 == "u" || $0 == "p" })
+                else {
+                    return false
+                }
+            }
         }
         return isTrustedExecutable(at: interpreter, uid: uid, depth: depth - 1)
     }

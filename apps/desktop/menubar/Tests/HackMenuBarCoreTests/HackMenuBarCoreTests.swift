@@ -109,40 +109,44 @@ struct StateReducerTests {
 
 @Suite("CliDiscovery")
 struct CliDiscoveryTests {
-    @Test("Discovers hack and hack-next, honors saved settings, and enforces trust boundary")
+    @Test("Discovers hack and hack-next, preserves launcher symlinks, and enforces trust boundary")
     func discoveryAndTrust() throws {
         let dir = try makePrivateTempDir(prefix: "hack-mb-cli")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let binDir = dir.appendingPathComponent("bin", isDirectory: true)
+        let cellarBinDir = dir.appendingPathComponent("Cellar/hack/5.0.0/bin", isDirectory: true)
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let hackBin = binDir.appendingPathComponent("hack")
-        let nextBin = binDir.appendingPathComponent("hack-next")
-        try makeExecutable(at: hackBin)
-        try makeExecutable(at: nextBin)
-        let hackReal = CliDiscovery.canonicalPath(hackBin.path)!
-        let nextReal = CliDiscovery.canonicalPath(nextBin.path)!
+        try FileManager.default.createDirectory(at: cellarBinDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
-        // Default selection prefers stable `hack` over `hack-next` and stores canonical path.
+        let cellarHack = cellarBinDir.appendingPathComponent("hack")
+        try makeExecutable(at: cellarHack, body: "#!/bin/sh -eu\nprintf '%s' \"$HACK_MCP_COMMAND\"\n")
+        let hackLink = binDir.appendingPathComponent("hack")
+        try FileManager.default.createSymbolicLink(atPath: hackLink.path, withDestinationPath: "../Cellar/hack/5.0.0/bin/hack")
+
+        let nextBin = binDir.appendingPathComponent("hack-next")
+        try makeExecutable(at: nextBin)
+
+        // Default selection prefers stable `hack` and keeps the symlink launcher path (not Cellar target).
         let defaultResult = CliDiscovery.discover(
             pathEnv: binDir.path,
             home: dir.path,
-            savedCliPath: nil,
-            trustCheck: { _ in true }
+            savedCliPath: nil
         )
-        #expect(defaultResult.selected?.path == hackReal)
+        #expect(defaultResult.selected?.path == hackLink.path)
+
+        // Daemon start passes the launcher symlink path as HACK_MCP_COMMAND so launchd survives upgrades.
+        let runner = CliRunner(cliPath: defaultResult.selected!.path)
+        let startOut = try runner.startDaemon(timeoutSeconds: 5.0)
+        #expect(startOut.stdoutText == hackLink.path)
 
         // Saved CLI choice selects `hack-next` (matched by original or canonical path).
         let savedResult = CliDiscovery.discover(
             pathEnv: binDir.path,
             home: dir.path,
-            savedCliPath: nextBin.path,
-            trustCheck: { _ in true }
+            savedCliPath: nextBin.path
         )
-        #expect(savedResult.selected?.path == nextReal)
-
-        // Trusted script with #!/bin/sh passes real trust check.
-        #expect(CliDiscovery.isTrustedExecutable(at: hackBin.path) == true)
+        #expect(savedResult.selected?.path == nextBin.path)
 
         // World-writable and group-writable files both fail real trust check.
         let worldWritable = binDir.appendingPathComponent("unsafe-world")
@@ -155,10 +159,14 @@ struct CliDiscoveryTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: groupWritable.path)
         #expect(CliDiscovery.isTrustedExecutable(at: groupWritable.path) == false)
 
-        // #!/usr/bin/env scripts are refused (matching Rust cli_choice.rs).
+        // #!/usr/bin/env scripts and arbitrary #! interpreter arguments are refused.
         let envScript = binDir.appendingPathComponent("unsafe-env")
         try makeExecutable(at: envScript, body: "#!/usr/bin/env sh\nexit 0\n")
         #expect(CliDiscovery.isTrustedExecutable(at: envScript.path) == false)
+
+        let argScript = binDir.appendingPathComponent("unsafe-args")
+        try makeExecutable(at: argScript, body: "#!/bin/sh /tmp/other.sh\nexit 0\n")
+        #expect(CliDiscovery.isTrustedExecutable(at: argScript.path) == false)
     }
 }
 

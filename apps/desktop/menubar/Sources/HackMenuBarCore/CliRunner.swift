@@ -234,10 +234,10 @@ public struct CliRunner: Sendable {
     }
 
     public func startProject(repoRoot: String, backend: String?, timeoutSeconds: TimeInterval = 300.0) throws -> CliRunOutput {
-        var extra: [String: String] = ["HACK_ORIGIN": "app"]
-        if backend == "native" {
-            extra["HACK_RUNTIME_BACKEND"] = "native"
-        }
+        let extra: [String: String] = [
+            "HACK_ORIGIN": "app",
+            "HACK_RUNTIME_BACKEND": backend == "native" ? "native" : "compose",
+        ]
         return try run(
             args: ["up", "-d", "--json", "--no-interactive", "--path", repoRoot],
             extraEnv: extra,
@@ -246,10 +246,10 @@ public struct CliRunner: Sendable {
     }
 
     public func stopProject(repoRoot: String, backend: String?, timeoutSeconds: TimeInterval = 180.0) throws -> CliRunOutput {
-        var extra: [String: String] = ["HACK_ORIGIN": "app"]
-        if backend == "native" {
-            extra["HACK_RUNTIME_BACKEND"] = "native"
-        }
+        let extra: [String: String] = [
+            "HACK_ORIGIN": "app",
+            "HACK_RUNTIME_BACKEND": backend == "native" ? "native" : "compose",
+        ]
         return try run(
             args: ["down", "--json", "--no-interactive", "--path", repoRoot],
             extraEnv: extra,

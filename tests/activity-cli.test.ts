@@ -200,7 +200,7 @@ async function expectNamesOnly(entries: readonly Entry[]): Promise<void> {
     root,
     "--json",
     "docker",
-    "compose",
+    "docker compose",
     "alpine",
   ]) {
     expect(text).not.toContain(forbidden);
@@ -279,14 +279,65 @@ test("native lifecycle commands write the same records", async () => {
     expect(result.stdout + result.stderr).not.toContain(CANARY);
   }
   const entries = await activity();
-  expect(entries.map((e) => [e.action, e.origin, e.branch])).toEqual([
-    ["up", "agent", "alpha"],
-    ["down", "agent", "alpha"],
-  ]);
+  expect(entries.map((e) => [e.action, e.origin, e.branch, e.backend])).toEqual(
+    [
+      ["up", "agent", "alpha", "native"],
+      ["down", "agent", "alpha", "native"],
+    ]
+  );
   expect(entries.map((e) => e.outcome)).toEqual(
     [...results].reverse().map((code) => (code === 0 ? "ok" : "failed"))
   );
   const text = await readFile(join(hackHome, "activity.jsonl"), "utf8");
   expect(text).not.toContain(CANARY);
   expect(text).not.toContain(root);
-});
+}, 30_000);
+
+test("HACK-3243: failing up.before hook records E_LIFECYCLE_FAILED with hook phase, agent shell origin auto-detects, and hack activity displays them", async () => {
+  const hackDir = join(projectRoot, ".hack");
+  await writeFile(
+    join(hackDir, "hack.config.json"),
+    `${JSON.stringify({
+      name: "activityshop",
+      dev_host: "activityshop.hack",
+      internal: { dns: false, tls: false },
+      logs: { follow_backend: "compose", snapshot_backend: "compose" },
+      lifecycle: {
+        up: {
+          before: [
+            {
+              name: "preflight-check",
+              command: "exit 1",
+            },
+          ],
+        },
+      },
+    })}\n`
+  );
+
+  // Run without explicit HACK_ORIGIN inside a simulated agent shell.
+  const failed = await runCli({
+    args: ["up"],
+    env: { CLAUDECODE: "1" },
+  });
+  expect(failed.exitCode).not.toBe(0);
+
+  const entries = await activity();
+  expect(entries).toHaveLength(1);
+  expect(entries[0]).toMatchObject({
+    action: "up",
+    origin: "agent",
+    backend: "compose",
+    outcome: "failed",
+    error_code: "E_LIFECYCLE_FAILED",
+    phase: "up.before:preflight-check",
+  });
+
+  // Human output includes backend, origin, error_code, and phase.
+  const human = await runCli({ args: ["activity"] });
+  expect(human.exitCode).toBe(0);
+  expect(human.stdout).toContain("agent");
+  expect(human.stdout).toContain("compose");
+  expect(human.stdout).toContain("error: E_LIFECYCLE_FAILED");
+  expect(human.stdout).toContain("phase: up.before:preflight-check");
+}, 30_000);

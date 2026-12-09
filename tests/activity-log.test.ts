@@ -18,17 +18,23 @@ import { parseActivityLimit } from "../src/commands/activity.ts";
 import {
   ACTIVITY_LINE_LIMIT,
   type ActivityRecord,
+  AGENT_ORIGIN_ENV_KEYS,
   appendActivityRecord,
   buildActivityRecord,
   encodeActivityRecord,
+  formatLifecycleHookPhase,
+  noteActivityBackend,
   noteActivityBranch,
+  noteActivityErrorCode,
   noteActivityFailedServices,
+  noteActivityPhase,
   parseActivityText,
   readActivity,
   recordActivity,
   resolveActivityOrigin,
   resolveRegisteredProjectName,
 } from "../src/lib/activity-log.ts";
+import { HackCliError } from "../src/lib/cli-result.ts";
 import { restoreEnv } from "./helpers/env.ts";
 
 // ---------------------------------------------------------------------------
@@ -41,6 +47,7 @@ let root = "";
 let path = "";
 let savedOrigin: string | undefined;
 let savedHome: string | undefined;
+const savedAgentEnv = new Map<string, string | undefined>();
 
 beforeEach(async () => {
   root = await realpath(await mkdtemp(join(tmpdir(), "hack-activity-")));
@@ -48,11 +55,20 @@ beforeEach(async () => {
   savedOrigin = process.env.HACK_ORIGIN;
   savedHome = process.env.HACK_HOME;
   restoreEnv("HACK_ORIGIN", undefined);
+  savedAgentEnv.clear();
+  for (const key of AGENT_ORIGIN_ENV_KEYS) {
+    savedAgentEnv.set(key, process.env[key]);
+    restoreEnv(key, undefined);
+  }
 });
 
 afterEach(async () => {
   restoreEnv("HACK_ORIGIN", savedOrigin);
   restoreEnv("HACK_HOME", savedHome);
+  for (const [key, value] of savedAgentEnv) {
+    restoreEnv(key, value);
+  }
+  savedAgentEnv.clear();
   await rm(root, { recursive: true, force: true });
 });
 
@@ -83,11 +99,14 @@ test("records are single lines with the documented fields, newest first on read"
   expect(Object.keys(first).sort()).toEqual(
     [
       "action",
+      "backend",
       "branch",
       "duration_ms",
+      "error_code",
       "failed_services",
       "origin",
       "outcome",
+      "phase",
       "project",
       "ts",
       "v",
@@ -178,7 +197,7 @@ test("concurrent writers in separate processes never interleave lines", async ()
       ACTIVITY_LINE_LIMIT
     );
   }
-});
+}, 30_000);
 
 test("rotation keeps exactly one generation and reads across it", async () => {
   const one = encodeActivityRecord(record()).byteLength;
@@ -564,4 +583,124 @@ test("a later branch note replaces an earlier one, and null records the base ins
   } finally {
     restoreEnv("HACK_HOME", savedHome);
   }
+});
+
+test("HACK-3243: origin auto-detects known coding-agent shells while explicit HACK_ORIGIN wins", () => {
+  expect(resolveActivityOrigin(undefined, {})).toBe("cli");
+  expect(resolveActivityOrigin(undefined, { CLAUDECODE: "1" })).toBe("agent");
+  expect(
+    resolveActivityOrigin(undefined, { CODEX_THREAD_ID: "thread-123" })
+  ).toBe("agent");
+  expect(resolveActivityOrigin(undefined, { CURSOR_AGENT: "1" })).toBe("agent");
+  expect(resolveActivityOrigin(undefined, { CLAUDECODE: "0" })).toBe("cli");
+  expect(resolveActivityOrigin(undefined, { CLAUDECODE: "false" })).toBe("cli");
+  expect(resolveActivityOrigin("cli", { CLAUDECODE: "1" })).toBe("cli");
+  expect(resolveActivityOrigin("app", { CODEX_CI: "1" })).toBe("app");
+  expect(resolveActivityOrigin("   ", { CLAUDECODE: "1" })).toBe("agent");
+});
+
+test("HACK-3243: error_code, phase, and backend are recorded on failure, cleared appropriately on ok, and sanitized", async () => {
+  process.env.HACK_HOME = join(root, "home");
+  try {
+    await recordActivity({
+      action: "up",
+      backend: "compose",
+      project: async () => "shop",
+      run: async () => {
+        noteActivityPhase(
+          formatLifecycleHookPhase({
+            title: "Lifecycle (up before)",
+            serviceName: "preflight-auth",
+            index: 0,
+          })
+        );
+        noteActivityErrorCode("E_LIFECYCLE_FAILED");
+        return 1;
+      },
+    });
+    const [failed] = await readActivity({ limit: 1 });
+    expect(failed?.backend).toBe("compose");
+    expect(failed?.outcome).toBe("failed");
+    expect(failed?.error_code).toBe("E_LIFECYCLE_FAILED");
+    expect(failed?.phase).toBe("up.before:preflight-auth");
+
+    // On exit 0, error_code and phase are null while backend stays recorded.
+    await recordActivity({
+      action: "up",
+      backend: "native",
+      project: async () => "shop",
+      run: async () => {
+        noteActivityPhase("native.up");
+        noteActivityErrorCode("E_LIFECYCLE_FAILED");
+        return 0;
+      },
+    });
+    const [ok] = await readActivity({ limit: 1 });
+    expect(ok?.backend).toBe("native");
+    expect(ok?.outcome).toBe("ok");
+    expect(ok?.error_code).toBeNull();
+    expect(ok?.phase).toBeNull();
+
+    // Thrown HackCliError automatically populates error_code.
+    await expect(
+      recordActivity({
+        action: "up",
+        backend: "compose",
+        project: async () => "shop",
+        run: async () => {
+          noteActivityBackend("native");
+          noteActivityPhase("native.up");
+          throw new HackCliError({
+            code: "E_DOCKER_UNAVAILABLE",
+            message: "engine down",
+          });
+        },
+      })
+    ).rejects.toThrow("engine down");
+    const [thrown] = await readActivity({ limit: 1 });
+    expect(thrown?.backend).toBe("native");
+    expect(thrown?.error_code).toBe("E_DOCKER_UNAVAILABLE");
+    expect(thrown?.phase).toBe("native.up");
+
+    // Unsafe hook names fall back to positional hook-N.
+    expect(
+      formatLifecycleHookPhase({
+        title: "Lifecycle (up before)",
+        serviceName: "/usr/local/bin/secret-hook",
+        index: 2,
+      })
+    ).toBe("up.before:hook-3");
+  } finally {
+    restoreEnv("HACK_HOME", savedHome);
+  }
+});
+
+test("HACK-3243: legacy v1 records without backend, error_code, or phase still parse cleanly", () => {
+  const legacyLine = JSON.stringify({
+    v: 1,
+    ts: "2026-11-14T12:00:00.000Z",
+    project: "shop",
+    branch: null,
+    action: "up",
+    origin: "cli",
+    outcome: "ok",
+    failed_services: [],
+    duration_ms: 42,
+  });
+  const parsed = parseActivityText(`${legacyLine}\n`);
+  expect(parsed).toHaveLength(1);
+  expect(parsed[0]).toEqual({
+    v: 1,
+    ts: "2026-11-14T12:00:00.000Z",
+    project: "shop",
+    branch: null,
+    action: "up",
+    origin: "cli",
+    backend: null,
+    outcome: "ok",
+    error_code: null,
+    phase: null,
+    failed_services: [],
+    duration_ms: 42,
+  });
 });

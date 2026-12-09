@@ -888,8 +888,9 @@ access. Treat explicit reads as plaintext sinks.
   `hack env get KEY` reads for the keys the script needs. Keep the same `--env`
   and `--service` selection; do not log the resulting plaintext. For availability
   checks, use ordinary `env list --json` and `has_value` instead of `value`.
-- Send secret writes through `--value-stdin` or the hidden terminal prompt;
-  positional values with `--secret` are refused.
+- Prefer the hidden terminal prompt or `--value-stdin` for secret writes. A
+  secret value passed as an argument still works, with a warning that it is in
+  your shell history.
 - Legacy lifecycle hooks and processes receive **only global contract
   values**, rather than every service's values. Put only the values those hooks
   actually need in global scope. Service-scoped values remain with their service.
@@ -957,8 +958,14 @@ The two differ on an in-project dangling layer link: `set` refuses it and `add` 
 
 ### Entering secret values
 
-Never pass a secret value as a command argument: arguments land in shell history and are
-visible to other local users and tools through process listings. Use one of these instead:
+You can pass a secret value as an argument, as with any other value:
+
+```bash
+hack env add SERVICE_TOKEN tok_example --service api --secret
+```
+
+Hack stores it and prints a warning, because an argument lands in shell history and is
+briefly visible to other local tools through process listings. These forms avoid both:
 
 ```bash
 # Pipe the value from a secret manager or file; it never appears in argv.
@@ -969,7 +976,7 @@ hack env add SERVICE_TOKEN --service api --secret --value-stdin < token.txt
 hack env add SERVICE_TOKEN --service api --secret
 ```
 
-Secret positional values are refused before any write, with guidance for `--value-stdin`. The explicitly unsafe `--allow-secret-argv` compatibility flag exists for controlled test/script fixtures that cannot supply stdin; it puts the value in process arguments and shell history and should never be used with real secrets.
+`--allow-secret-argv` accepts an argument value without the warning, for scripts that have chosen that trade-off. Agents should use `--value-stdin`, so the value never appears in a command line or transcript.
 
 `--value-stdin` works on `hack env add` and `hack env set`, with or without `--secret`.
 It reads all of stdin, up to 64 KiB, and strips exactly one trailing newline (`\n` or

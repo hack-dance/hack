@@ -1844,7 +1844,7 @@ export async function pruneMissingTempRootProjects(opts?: {
         );
         return { registry: nextRegistry, removed };
       },
-      { signal: opts?.signal }
+      { waitForLock: false, signal: opts?.signal }
     );
   } catch {
     return { registry: observed, removed: [] };

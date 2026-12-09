@@ -138,6 +138,56 @@ test("pruneMissingTempRootProjects drops vanished temp fixtures while keeping li
   ]);
 });
 
+test("pruneMissingTempRootProjects defers immediately when the registry lock is busy (HACK-3245)", async () => {
+  const hackHome = await makeTempDir("hack-home-temp-prune-busy-");
+  const goneTempRoot = await makeTempDir("hack-gone-busy-temp-");
+  await rm(goneTempRoot, { recursive: true, force: true });
+
+  process.env.HACK_HOME = hackHome;
+  process.env.HACK_GLOBAL_CONFIG_PATH = join(hackHome, "hack.config.json");
+
+  await writeFile(
+    join(hackHome, "projects.json"),
+    `${JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          {
+            id: "gone-busy-id",
+            name: "gone-busy",
+            repoRoot: goneTempRoot,
+            projectDirName: ".hack",
+            projectDir: join(goneTempRoot, ".hack"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+      null,
+      2
+    )}\n`
+  );
+  // Hold the registry lock with our own live PID so pruning sees active contention.
+  await writeFile(
+    join(hackHome, "projects.json.lock"),
+    `${JSON.stringify({
+      version: 1,
+      pid: process.pid,
+      token: "test-busy-lock",
+      createdAt: new Date().toISOString(),
+    })}\n`
+  );
+
+  const startedAt = performance.now();
+  const result = await pruneMissingTempRootProjects();
+  const elapsedMs = performance.now() - startedAt;
+
+  expect(elapsedMs).toBeLessThan(2000);
+  expect(result.removed).toEqual([]);
+  expect(result.registry.projects.map((project) => project.id)).toEqual([
+    "gone-busy-id",
+  ]);
+});
+
 test("hack projects --json drops a deleted temp fixture with no prompt (HACK-3245)", async () => {
   const hackHome = await makeTempDir("hack-cli-temp-prune-home-");
   const childTmp = await makeTempDir("hack-cli-temp-prune-tmp-");

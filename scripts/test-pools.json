@@ -129,6 +129,7 @@
     "tests/internal-extra-hosts-worktree.test.ts",
     "tests/launchd-isolation.test.ts",
     "tests/lifecycle-git-status-clean.test.ts",
+    "tests/lifecycle-hook-failure.test.ts",
     "tests/local-network-hint-call-sites.test.ts",
     "tests/native-authored-start-admission.test.ts",
     "tests/native-compose-adoption-search-depth.test.ts",

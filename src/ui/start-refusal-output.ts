@@ -48,6 +48,7 @@ const blockers: Partial<Record<HackErrorCode, StartBlocker>> = {
     problem: "human action required",
     needs:
       "complete the required step before retrying (do not retry automatically)",
+    alwaysPrintNeeds: true,
   },
 };
 
@@ -94,6 +95,7 @@ export function writeUpHookBlocker(
       needs: failure?.hint
         ? `do not retry automatically. ${failure.hint}`
         : "a person must complete the required step before retrying",
+      alwaysPrintNeeds: true,
     });
   } else {
     writeStartBlocker({

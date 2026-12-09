@@ -35,12 +35,21 @@ const INITIAL_HANDLE_ID: u128 = 0x100;
 const FULL_RETRY_INITIAL: Duration = Duration::from_millis(10);
 const FULL_RETRY_MAX: Duration = Duration::from_millis(50);
 
-// Read exactly the script bytes from the pipe, leaving the caller's input for the child.
-// The sentinel preserves trailing newlines through shell command substitution.
+// Read exactly the script bytes from the pipe without over-reading caller stdin
+// or falling back to byte-at-a-time syscalls (`dd bs=1`). Requesting `bs="$rem" count=1`
+// performs a single raw read(2) capped at the remaining script bytes, looping only on
+// short pipe reads so caller stdin immediately following the script stays intact.
 const SCRIPT_LAUNCHER: &str = r#"IFS= read -r size || exit 1
-script=$(dd bs=1 count="$size" 2>/dev/null && printf .) || exit 1
-script=${script%.}
 LC_ALL=C
+script=''
+rem=$size
+while [ "$rem" -gt 0 ]; do
+  chunk=$(dd bs="$rem" count=1 2>/dev/null && printf .) || exit 1
+  chunk=${chunk%.}
+  [ -n "$chunk" ] || exit 1
+  script="$script$chunk"
+  rem=$((rem - ${#chunk}))
+done
 [ "${#script}" -eq "$size" ] || exit 1
 unset LC_ALL
 exec /bin/sh -c "$script" "$0" "$@"
@@ -1346,5 +1355,50 @@ mod tests {
         );
         srv_sig.join().unwrap();
         let _ = std::fs::remove_dir_all(sock_sig.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_script_launcher_handles_short_pipe_reads_and_preserves_binary_stdin() {
+        let script = "printf 'arg=%s;stdin=' \"$1\"; cat";
+        let payload = b"lead\0mid\n  tail";
+        let framed = format!("{}\n{}", script.len(), script);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", SCRIPT_LAUNCHER, "hack-local", "v1"])
+            .env_clear()
+            .env("PATH", GUEST_PATH)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = thread::spawn(move || {
+            // Trickle small chunks across sleeps to force multiple short read(2) returns.
+            for chunk in framed.as_bytes().chunks(5) {
+                stdin.write_all(chunk).unwrap();
+                stdin.flush().unwrap();
+                thread::sleep(Duration::from_millis(2));
+            }
+            stdin.write_all(payload).unwrap();
+        });
+        let output = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(output.status.success());
+        let mut expected = b"arg=v1;stdin=".to_vec();
+        expected.extend_from_slice(payload);
+        assert_eq!(output.stdout, expected);
+
+        // Truncated EOF before declared script size must exit non-zero.
+        let mut trunc = Command::new("/bin/sh")
+            .args(["-c", SCRIPT_LAUNCHER, "hack-local"])
+            .env_clear()
+            .env("PATH", GUEST_PATH)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        trunc.stdin.take().unwrap().write_all(b"20\nabc").unwrap();
+        let trunc_out = trunc.wait_with_output().unwrap();
+        assert!(!trunc_out.status.success());
     }
 }

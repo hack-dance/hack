@@ -118,6 +118,7 @@ async function runHackCli(opts: {
     PATH: SAFE_PATH,
     HOME: opts.home,
     HACK_HOME: opts.hackHome,
+    DOCKER_HOST: `unix://${join(opts.home, "docker.sock")}`,
     HACK_LAUNCHD_DISABLE: "1",
     HACK_SYSTEMD_DISABLE: "1",
     HACK_DAEMON_DISABLE_DOCKER_EVENTS: "1",

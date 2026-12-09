@@ -60,7 +60,10 @@ beforeEach(async () => {
   root = await realpath(root);
   state = join(root, "state");
   expect(
-    daemonSocketsFitInDir({ dir: join(state, GLOBAL_DAEMON_DIR_NAME) })
+    daemonSocketsFitInDir({
+      dir: join(state, GLOBAL_DAEMON_DIR_NAME),
+      platform: "darwin",
+    })
   ).toBe(true);
   bin = join(root, "bin");
   await mkdir(state);

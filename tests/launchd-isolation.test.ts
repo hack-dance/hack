@@ -66,13 +66,14 @@ const SEEDED_MTIME = new Date("2026-01-01T00:00:00Z");
 // inspect a real host process if a test makes the stub report a running job.
 const STUB_LAUNCHD_PID = 2_147_483_647;
 
-let cleanupRoot: string | null = null;
+const cleanupRoots: string[] = [];
 
 afterEach(async () => {
-  if (cleanupRoot) {
-    await rm(cleanupRoot, { recursive: true, force: true });
-    cleanupRoot = null;
-  }
+  await Promise.all(
+    cleanupRoots
+      .splice(0)
+      .map((root) => rm(root, { recursive: true, force: true }))
+  );
 });
 
 type Fixture = {
@@ -95,8 +96,9 @@ async function writeStub(path: string, body: string): Promise<void> {
 async function makeFixture(): Promise<Fixture> {
   // The launchctl and hack stubs put their socket marker inside HACK_HOME.
   // Keep both homes short enough to avoid the shared runtime socket directory.
-  cleanupRoot = await mkdtemp("/tmp/hack-launchd-test-");
-  const root = await realpath(cleanupRoot);
+  const tempRoot = await mkdtemp("/tmp/hack-launchd-test-");
+  cleanupRoots.push(tempRoot);
+  const root = await realpath(tempRoot);
   const home = join(root, "user-home");
   const isolatedHackHome = join(root, "isolated-hack-home");
   for (const hackHome of [join(home, GLOBAL_HACK_DIR_NAME), isolatedHackHome]) {

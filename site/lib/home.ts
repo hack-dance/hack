@@ -73,17 +73,6 @@ export function stableTag(version: string): string | undefined {
   return stableVersion.test(version) ? `v${version}` : undefined;
 }
 
-/**
- * The stable eyebrow for this site, which documents Hack 5: a plain 5.x (or
- * later) release. An older line, such as the `4.3.1` the root package carries
- * before the 5.0.0 release bump, shows no stable eyebrow rather than a v4
- * version on the v5 homepage.
- */
-export function currentStableTag(version: string): string | undefined {
-  const major = Number(version.split(".")[0]);
-  return major >= 5 ? stableTag(version) : undefined;
-}
-
 /** The GitHub release page for a tag. */
 export function releaseUrl(tag: string): string {
   return `https://github.com/hack-dance/hack/releases/tag/${tag}`;

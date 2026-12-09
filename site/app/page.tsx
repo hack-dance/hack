@@ -26,11 +26,11 @@ import {
 } from "@/components/home-page/panels";
 import { Term } from "@/components/home-page/term";
 import {
-  currentStableTag,
   descriptionParts,
   installCommand,
   prereleaseTag,
   releaseUrl,
+  stableTag,
   taglineLines,
 } from "@/lib/home";
 import {
@@ -61,15 +61,15 @@ const dots = Doto({
 
 const GITHUB = "https://github.com/hack-dance/hack";
 const CHANGELOG = `${GITHUB}/releases`;
-/** The desktop app downloads, on the install page. */
-const DESKTOP_DOWNLOAD = "/docs/v5/install#desktop-app";
+/** The desktop app downloads guide. */
+const DESKTOP_DOWNLOAD = "/docs/v5/guides/install-desktop";
 
 /** The native preview release the v5 install page is pinned to. */
 const nextTag = prereleaseTag(versions.v5.label);
 const install = installCommand();
 
 /** The stable line, from the root package; absent if it is not a plain release. */
-const stable = currentStableTag(rootPackage.version);
+const stable = stableTag(rootPackage.version);
 
 /** Splits a line into words and the runs of space between them. */
 const spaces = /(\s+)/;

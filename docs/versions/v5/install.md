@@ -113,36 +113,10 @@ If something looks wrong, run `hack doctor`. Then continue to
 
 ## Desktop app
 
-The desktop app is a preview: a window over the `hack` CLI that shows your
-projects, services, logs and env. It uses the CLI and `hackd` you installed
-above, so install the CLI first.
-
-Download it from the **Assets** of the
-[latest release](https://github.com/hack-dance/hack/releases/latest). Replace
-`VERSION` with the release's version:
-
-| Platform | Download |
-| --- | --- |
-| macOS, Apple Silicon | `hack-desktop-VERSION-darwin-arm64.dmg` |
-| macOS, Intel | `hack-desktop-VERSION-darwin-x86_64.dmg` |
-| Linux x86_64 | `hack-desktop-VERSION-linux-x86_64.deb` or `.tar.gz` |
-| Linux arm64 | `hack-desktop-VERSION-linux-arm64.deb` or `.tar.gz` |
-
-- **macOS** (15 or newer): open the disk image and drag **Hack Desktop** to
-  **Applications**. The disk image and the app are signed and notarized.
-- **Linux** (Wayland or X11, with a Vulkan driver): on Ubuntu, run
-  `sudo apt install ./hack-desktop-VERSION-linux-ARCH.deb` in the download
-  folder. For the tarball, extract it under your user prefix and start it:
-
-  ```sh
-  mkdir -p "$HOME/.local"
-  tar -xzf hack-desktop-VERSION-linux-ARCH.tar.gz -C "$HOME/.local"
-  "$HOME/.local/bin/hack-desktop"
-  ```
-
-To check a download, compare `shasum -a 256 FILE` (macOS) or
-`sha256sum FILE` (Linux) with its line in `SHA256SUMS-desktop` from the same
-release. See [Desktop app](guides/desktop-app.md) for what the window does.
+Hack Desktop is a preview app for macOS and Linux. It is a window over the
+`hack` CLI and `hackd` you installed above, so install the CLI first.
+[Install Hack Desktop](guides/install-desktop.md) shows which download to pick,
+how to install it and how to check it.
 
 ## Update
 

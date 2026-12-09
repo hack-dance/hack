@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import rootPackage from "../../package.json";
 import versions from "../../scripts/docs/versions.json";
 import {
-  currentStableTag,
   description,
   descriptionParts,
   installCommand,
@@ -81,13 +80,6 @@ test("a version that is not a plain release gives no stable tag", () => {
   ]) {
     expect(stableTag(version)).toBeUndefined();
   }
-});
-
-test("the homepage shows only a Hack 5 or later stable version", () => {
-  expect(currentStableTag("4.3.1")).toBeUndefined();
-  expect(currentStableTag("5.0.0")).toBe("v5.0.0");
-  expect(currentStableTag("5.1.2")).toBe("v5.1.2");
-  expect(currentStableTag("5.0.0-next.35")).toBeUndefined();
 });
 
 test("the root package gives the stable eyebrow, or none", () => {

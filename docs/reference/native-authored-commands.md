@@ -7,22 +7,26 @@ owner-mediated `down` and explicit stored-generation `down --recover`, saved-run
 `ps`, live service `logs --follow`, finite `logs --no-follow`, terminal or finite service `exec` and one-off
 service `run` on macOS with an absolute `HACK_NATIVE_BINARY` and private canonical
 `HACK_NATIVE_HOME`. It requires
-the caller's separately prepared native provider pool and matching runtime binary.
+the caller's separately prepared native home and matching runtime binary. `up` and
+the start half of `restart` start that home's VM when it is not running (see
+[the VM for a start](#the-vm-for-a-start)); every other command needs it running.
 It does not install or select a runtime automatically. Hack defaults to the
 [Compose command owner](native-compose-commands.md). The native preview's
 `hack-next` launcher selects native by default on Apple Silicon macOS.
 
-This bounded native consumer requires each service's `image` to be an immutable
-`sha256:` image **content ID**, such as the `image_id` returned by a successful
+A service's `image` is a `name:tag`, a name with a registry host, a
+`repository@sha256:manifest-digest` or an immutable `sha256:` image **content ID**.
+The bounded native consumer still runs content IDs only and pulls nothing. `up`
+resolves every other reference to its content ID before the plan stage, with the
 [`runtime ensure-image`](../guides/native-candidate.md#registry-image-acquisition-without-docker)
-acquisition. Keep that acquisition's pinned-reference and archive evidence. A
-registry tag or `repository@sha256:manifest-digest` is not the content ID. The
-native planner (`graph native plan` and `frontend-plan`) refuses it with the same
-closed `native_graph_admission` code that execution uses, so `up` fails at its
-`native-plan` stage before it reserves a startup intent. `config validate` reports the
-same refusal when `HACK_RUNTIME_BACKEND=native` is set; without it, validation stays
-backend-neutral because Compose runs tags and digests. Do not substitute a mutable
-image or bypass the image identity guard.
+request a Compose-format start makes, and hands the result to the planner as image
+pins (see [Image references](#image-references)). The native planner
+(`graph native plan` and `frontend-plan`) still refuses a reference that no pin
+resolves with the closed `native_graph_admission` code; `up` no longer reaches that
+refusal for an image, because it names the image and the cause first. `config
+validate` with the native engine selected accepts the same four forms and refuses
+any other by service and reference; without the native engine, validation stays
+backend-neutral.
 
 ```sh
 HACK_RUNTIME_BACKEND=native \
@@ -81,9 +85,9 @@ path or project detail. The two refusal columns are separate, stable contracts:
 
 | Command | Supported form | `E_NATIVE_PROJECT_UNSUPPORTED` | `E_USAGE` |
 | --- | --- | --- | --- |
-| `up` | Whole-project foreground or detached (`-d`, `--detach`, or `--json`); `--branch`, `--profile` and `--env` (including `--env base`) keep their compiler contracts. A second detached `up` of a running project exits 0 and reports it as already running, in the same JSON shape as a Compose-file project. With `--env` or `--profile`, that answer needs the selection the run started with, compared as given (an explicit `--env` naming the default overlay does not match a run started without `--env`); a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE` and names the `down` to run first. A detached start refused before anything was started or reserved reports the same code and sentence as the foreground `up` (for example `E_NATIVE_PROJECT_UNSUPPORTED`); `Native detached startup was not confirmed` is kept for an owner whose outcome is unknown. An `Owner stderr:` path is printed only when the owner wrote something. `--refresh-images` and `--offline` are not applied to authored projects | Service subsets (`up SERVICE...`, which Compose-file projects accept) | `--recover`; single-service selection; `--target` and `--progress`; command, workdir, follow, tail and format options |
-| `down` | Whole-project owner-mediated stop of a ready generation through its live foreground owner or private no-host endpoint | `--json`; `--profile` and `--env` overrides; `--remove-data`, `--prune-caches`, `--yes` and `--target` | `--detach`; `--timeout`; service subsets, including an empty selection; single-service, command, workdir, follow, tail and format options |
-| `down --recover` | Explicit retirement of a complete stored generation whose owners are dead, or of a pending startup intent that never reserved runtime state; omit `--profile` | `--json`; explicit empty or named `--profile`; `--env` overrides | `--detach`; `--timeout`; service subsets; single-service, command, workdir, follow, tail and format options |
+| `up` | Whole-project foreground or detached (`-d`, `--detach`, or `--json`); `--branch`, `--profile` and `--env` (including `--env base`) keep their compiler contracts. A second detached `up` of a running project exits 0 and reports it as already running, in the same JSON shape as a Compose-file project. With `--env` or `--profile`, that answer needs the selection the run started with, compared as given (an explicit `--env` naming the default overlay does not match a run started without `--env`); a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE` and names the `down` to run first. A detached start that fails reports the same code, sentences and detail as the foreground `up`, for every outcome: a refusal before anything was started (for example `E_NATIVE_PROJECT_UNSUPPORTED`) and [a failure after the VM is up](#a-failure-after-the-vm-is-up); `Native detached startup was not confirmed` is kept for an owner that ended without reporting anything. An `Owner stderr:` path is printed only when the owner wrote something. `--refresh-images` looks every image tag up again and `--offline` makes no registry request ([image references](#image-references)) | Service subsets (`up SERVICE...`, which Compose-file projects accept) | `--recover`; single-service selection; `--target` and `--progress`; command, workdir, follow, tail and format options |
+| `down` | Whole-project owner-mediated stop of a ready generation through its live foreground owner or private no-host endpoint; plain or `--json` ([JSON forms](#json-forms)) | `--profile` and `--env` overrides; `--remove-data`, `--prune-caches`, `--yes` and `--target` | `--detach`; `--timeout`; service subsets, including an empty selection; single-service, command, workdir, follow, tail and format options |
+| `down --recover` | Explicit retirement of a complete stored generation whose owners are dead, or of a pending startup intent that never reserved runtime state; plain or `--json`; omit `--profile` | Explicit empty or named `--profile`; `--env` overrides | `--detach`; `--timeout`; service subsets; single-service, command, workdir, follow, tail and format options |
 | `ps` | `ps` and `ps --json` for the exact saved project and explicit `--branch`. A project with no saved attempt, including one whose only remaining record is authenticated completed recovery history, reports `not_started` and exits 0 | `--profile` | `--env`; service subsets or a single service; `--recover`, `--detach`, command, workdir, follow, tail and format options |
 | `logs` | `logs SERVICE --follow` (the default), or `--no-follow`; `--tail` from 0 through 1000 with follow, 1 through 1000 with no-follow (default 200), plain or `--json`; `--since` and `--timestamps` with follow | Omitted or malformed service selection; out-of-range `--tail`; TTY-configured services in follow mode | More than one service; non-integer `--tail`; pretty format, `--until`, query filters and `--profile` (native logs refuse them for every project); `--env`, `--recover`, `--detach`, command and workdir options |
 | `exec` | `exec SERVICE -- COMMAND ARG...`; terminal input/output selects a TTY session, otherwise finite exec with closed stdin; optional absolute `--workdir` | Empty command or empty first argument, NUL bytes, more than 256 arguments, an argument over 16 KiB or 64 KiB in total, relative `--workdir`, `--profile`, `--env` | `--detach` (background commands do not run authored projects yet); `--json` (it requires `--detach`); service subsets, follow, tail and format options, `--recover` |
@@ -93,6 +97,72 @@ path or project detail. The two refusal columns are separate, stable contracts:
 Both backends remain experimental. This table records the refusal boundary of the
 current slices; it is not a parity claim against the Compose owner and does not
 report installed live acceptance.
+
+On macOS an `E_NATIVE_PROJECT_UNSUPPORTED` refusal of a command form names the
+flag or the form that is not supported, and then says that nothing ran:
+
+```text
+hack down: --env is not supported for a native-format project on the native engine yet. This request ran no input or runtime operation.
+hack up: chosen services are not supported for a native-format project on the native engine yet. Run hack up for the whole project. This request ran no input or runtime operation.
+hack logs: it needs one service, as in hack logs <service>. This request ran no input or runtime operation.
+```
+
+On any other host the sentence is "hack <command>: a native-format project runs on
+the native engine on macOS only." with the same closing sentence.
+
+## JSON forms
+
+A native-format project on the native engine takes `--json` on these commands.
+With `--json`, stdout carries only the result; notes and progress go to stderr.
+
+| Command | `--json` | Result on stdout |
+| --- | --- | --- |
+| `up` | Yes; starts detached, as `up -d` does | The lifecycle result of a start (`action: "up"`) |
+| `restart` | Yes; restarts detached | The lifecycle result of a start (`action: "restart"`) |
+| `down` | Yes | The lifecycle result of a stop, with `outcome` (below) |
+| `down --recover` | Yes | The same result as `down` |
+| `ps` | Yes | The saved run and its services |
+| `open` | Yes | `{ "url": "<address>" }`; no runtime request (see [`open`](#open)) |
+| `logs SERVICE` | Yes, with `--follow` or `--no-follow` | Log lines, or separate stdout and stderr strings with `--no-follow` |
+| `exec`, `run` | No | The command's own output. A `--json` after the service name belongs to the command |
+
+`hack down --json` prints the fields a Compose-file project's `down --json` prints,
+and one more, `outcome`:
+
+```json
+{
+  "ok": true,
+  "data": {
+    "action": "down",
+    "project": "example",
+    "branch": null,
+    "composeProject": "example",
+    "services": {
+      "started": [],
+      "completed": [],
+      "stopped": ["db", "web"],
+      "failed": []
+    },
+    "outcome": "stopped",
+    "durationMs": 812
+  }
+}
+```
+
+| `outcome` | Meaning | `services.stopped` |
+| --- | --- | --- |
+| `stopped` | The run's owner stopped the project; data is retained | The services of the run that were not finished jobs |
+| `recovered` | A run whose owner was lost was ended by this command; data is retained | The same |
+| `start_retired` | A start that never reserved runtime state was retired | Empty |
+| `lease_released` | Only a recorded HTTPS lease of an earlier run was left, and it was released | Empty |
+| `nothing_retained` | The project was never started or is already stopped; nothing was changed | Empty |
+
+Every outcome exits 0 with `ok: true`, so a teardown step can run
+`hack down --json` in every project and parse the result. `services.stopped` is
+read from the saved run before the stop; a run without a readable saved record
+reports an empty list and the same `outcome`. A stop that fails, or that cannot
+be confirmed, prints `{"ok": false, "error": {"code", "message"}}` and exits
+non-zero, as every `--json` command does.
 
 ## Native run journal
 
@@ -160,7 +230,7 @@ These diagnostics do not grant retry or cleanup authority.
 A native consumer can refuse after the startup intent is reserved but before it
 reserves any runtime journal, for example when its review changes, the engine
 cannot be reached or startup is canceled. (A `repository@sha256:` image used to
-reach execution this way; the planner now refuses it first.) Such a run has no receipt, so the
+reach execution this way; `up` now resolves it to its content ID before the plan.) Such a run has no receipt, so the
 Removed retirement inspection can never succeed. After the consumer process has
 settled, startup asks the native runtime to inspect the exact run. Startup retires
 the startup intent and its source envelope only when the runtime refuses
@@ -173,7 +243,9 @@ Examples include `native_graph_receipt` for damaged or foreign evidence,
 applies only to attempts without lifecycle hooks, host processes or a live-stop
 owner. A canceled startup that retains nothing (`not-started`, such as Ctrl-C
 during preflight, `unreserved`, or confirmed removal) prints a cancellation note
-and exits 130; a canceled start that retained evidence still fails.
+and exits 130; a canceled start that retained evidence still fails. Ctrl-C reaches
+this command and the runtime request it is waiting for together; the start reports
+the same cancel whichever of the two sees the signal first.
 Readiness requires authenticated current observations and unchanged input before
 publication. The foreground owner remains attached until owned shutdown finishes;
 Ctrl-C requests that shutdown. Exact durable Removed evidence retires the tagged
@@ -191,15 +263,235 @@ available through `logs SERVICE --follow` or `logs SERVICE --no-follow`.
 `restart --detach` remains unsupported. See the
 [native candidate guide](../guides/native-candidate.md) for ownership and recovery limits.
 
-After native review and before it reserves the startup intent, `up` asks the runtime
-for its read-only status. A stopped runtime (any phase other than `running`, or a dead
-runtime process) refuses at stage `reservation` with native code `runtime_not_running`.
-The CLI reports `E_DOCKER_UNAVAILABLE`: "Native runtime is not running; nothing was
-started." No intent is retained, so `ps` keeps reporting `not_started`. An inconclusive
-status reply does not refuse. The check is advisory: if the runtime stops after it,
-the start fails later and, when its intent was already reserved, keeps that evidence;
-the CLI then still reports `E_DOCKER_UNAVAILABLE`, and `ps` reports `pending` until the
-retained attempt is inspected.
+### The VM for a start
+
+After native review, and before any lifecycle hook, host process or startup intent,
+`up` makes sure the VM runs. When the project has an image reference to resolve, it
+does this earlier, before the plan stage, because a pull needs the running VM
+([Image references](#image-references)); the later check then finds the VM running.
+`up` asks the runtime for its read-only status (`runtime status --json`, bounded at
+five seconds) and starts the VM when that status proves it is not running:
+
+| Status | What `up` does |
+| --- | --- |
+| `running` with a live provider | Nothing. |
+| Unreadable, or without a phase | Nothing here; the check before the startup intent (below) decides. |
+| `uninitialized` (the home has no VM yet) | Creates the VM: `runtime up --profile development`, with `--minimum-bridge-sockets 16 --minimum-dependency-sockets 8` (the capacity a Compose-format project's new VM has, so a later project in this home can publish routes and ports; a VM is never resized), `--project-share <root> --unfiltered-source` when a workload mounts project source and the machine grants source sharing, the machine's approved hosts (`--allow-host`) or else `--internet`, and the machine's prepared-base choice. |
+| Any other phase, or a dead provider | Starts the existing VM exactly as its record describes: `runtime up --json`, with no other flag. The runtime does not resize or re-share an existing VM for a start. |
+| `process-exited` (the provider exited while its record says running) | Runs `runtime recover --json` first, then starts the VM as above. |
+
+The machine's choices are the ones a Compose-format start uses: `HACK_NATIVE_SHARED_SOURCE`,
+`HACK_NATIVE_ALLOW_HOSTS`, `HACK_NATIVE_PREPARED_BASE` and
+`HACK_NATIVE_PREPARED_BASE_STORE`, else the same fields of the same machine settings file,
+`${XDG_CONFIG_HOME:-$HOME/.config}/hack/native/<project>/settings.json`, kept under the
+project's `name`. A file that is present and cannot be used refuses the command before
+anything starts. A start that cannot read the project's name cannot look the file up, so
+it creates no VM: in a home that has none it fails at stage `runtime-start` and says that
+no VM was created, instead of creating one with unrestricted outbound access.
+`up` prints one line before the request ("The native runtime has no VM yet; creating
+and starting it for this project. The first start takes longer." or "The native
+runtime is not running; starting it for this project."). A detached owner reports the
+phase to its launcher, which prints `Pool: ready` once the VM is up. The VM's start
+does not count against the project's startup budget
+(`HACK_COMPOSE_STARTUP_TIMEOUT_MS`); Ctrl-C cancels it.
+
+If the VM cannot be started, the start fails at stage `runtime-start` with outcome
+`not-started` and the runtime's own code. The CLI reports `E_STARTUP_INCOMPLETE`:
+"The native runtime could not be started (<code>), so this project was not started.",
+the runtime's fixed sentence when it gave one, and "Run hack doctor for the native
+runtime's state, then run this command again." Nothing of the project exists at that
+point, so `up -d` and `up --json` report the same code, sentence and detail, and
+`ps` keeps reporting `not_started`. A start canceled while the VM was starting exits
+130 and says that the native runtime may be running.
+
+When the runtime refused to boot the VM for free disk, available memory or host
+state (`admission_rejected`), the message is the one a Compose-format start prints:
+"Native start refused (admission_rejected): the native VM was not started. Free disk
+is 56.4 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus
+a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk
+space, then run the command again." `error.detail.admission.reasons` lists each
+reason with its byte counts, and `error.detail.nativeCode` is `admission_rejected`.
+
+Right before it reserves the startup intent, `up` asks for the status again when the
+first reply proved nothing or an `up.before` hook ran in between. A stopped runtime
+(any phase other than `running`, or a dead runtime process) refuses at stage
+`reservation` with native code `runtime_not_running`. The CLI reports
+`E_DOCKER_UNAVAILABLE`: "Native runtime is not running; nothing was started. Run this
+command again: it starts the native runtime." No intent is retained, so `ps` keeps
+reporting `not_started`. An inconclusive status reply does not refuse. The check is
+advisory: if the runtime stops after it, the start fails later and, when its intent
+was already reserved, keeps that evidence; the CLI then still reports
+`E_DOCKER_UNAVAILABLE`, and `ps` reports `pending` until the retained attempt is
+inspected.
+
+### Image references
+
+A project whose images are all content IDs skips this step. For any other project,
+`up` resolves the images at stage `images`, after its static checks and before the
+plan stage:
+
+1. Without any runtime request, it refuses an image workload that sets `pull_policy`
+   (`native_image_pull_policy`) and an image that is not one of the four forms
+   (`native_image_reference`), by service.
+2. It asks the runtime whether it can pull each distinct reference:
+   `runtime admit-image --reference R --json` with the machine's image policy. This
+   check uses no VM and no registry and is bounded at 10 seconds. A form the runtime
+   refuses is `native_image_reference` too.
+3. It starts the VM when it is not running ([the VM for a start](#the-vm-for-a-start)).
+4. It writes "Resolving N image references." and resolves each distinct reference,
+   in the order of its text, with
+   `runtime ensure-image --reference R --json --report-download` and the machine's
+   image policy. An image that is not in the VM is pulled; one that is there is not
+   pulled again. Two spellings of one image (`busybox:1.37.0` and
+   `docker.io/library/busybox:1.37.0`) share one request. Each request is bounded at
+   10 minutes. The pulls do not count against the project's startup budget.
+   `--report-download` is an argument of this request alone. With it the runtime
+   writes `hack.image-wait:working <pinned reference>` to stderr just before it
+   downloads an image archive from the registry and `hack.image-wait:finished
+   <pinned reference>` when that download ends, whatever its result. `up` then
+   writes "Image <reference>: not in the native VM; pulling it." once for the
+   reference the project names. An image that is loaded in the VM, and one whose
+   archive this Mac already holds, is not downloaded and gets no such line.
+5. It writes "Image <reference>: ready, resolved to sha256:<id>" for each reference
+   (a detached owner hands this line and the pull line to its launcher) and passes
+   the map from reference to content ID to the planner as `image_pins`. The review
+   is bound to that map (`image_pins_hash`), the lowered workloads run the content
+   IDs, and the run's source envelope keeps the map.
+
+**A tag that moved upstream.** `ensure-image` keeps a verified tag resolution for
+the tag lifetime: 24 hours, or `HACK_NATIVE_IMAGE_TAG_TTL_SECONDS` (0 to 2592000).
+Inside it a later `up` makes no registry request for the tag and runs the image
+found last. After it, the next `up` looks the tag up once and pulls the new image if
+the tag moved. If that lookup fails and the image found last is loaded, the start
+uses it. A `repository@sha256:` reference that is loaded is never looked up again.
+`up --refresh-images` looks every tag up now and `up --offline` makes no registry
+request (`--image-tag-mode refresh|offline`, as for a Compose-format start). This is
+the rule a Compose-format project has on the native engine, so the two formats give
+the same image for the same reference. It differs from Docker Compose, which never
+looks a present tag up again: see
+[mutable image tags](../guides/native-candidate.md#mutable-image-tags).
+
+**Credentials.** `ensure-image` reads the user's Docker configuration read-only
+(`DOCKER_CONFIG`, else `~/.docker`) and tries anonymous access first, as for a
+Compose-format start. The start handles no credential itself. A registry that refuses
+access is a named refusal that says to sign in with `docker login`: the runtime
+reports the registry's 401 or 403 as the cause (`registry_http_401`,
+`registry_http_403`) whether it had credentials the registry refused or none to
+answer with. Docker Hub answers 401 for a repository that does not exist, so a
+misspelled Docker Hub name reads as refused access; the line says to check the
+name too.
+
+**Refusals.** Each one is a line "Service <name>: image <reference> <reason>
+(<code>)." (several services that share the image are listed together), and `--json`
+carries the same entries in `error.detail.images`. Nothing of the project is started
+and nothing is retained, so `up -d` and `up --json` report the same code and lines.
+
+| Cause | `nativeCode` | CLI code |
+| --- | --- | --- |
+| A workload sets `pull_policy` | `native_image_pull_policy` | `E_NATIVE_PROJECT_UNSUPPORTED` |
+| The reference is not one of the four forms, or the runtime cannot pull that form (a local registry needs `HACK_NATIVE_LOCAL_REGISTRIES`) | `native_image_reference` | `E_NATIVE_PROJECT_UNSUPPORTED` |
+| More than 256 distinct references | `native_image_reference_limit` | `E_NATIVE_PROJECT_UNSUPPORTED` |
+| An image setting of this machine is invalid (the line names the variable) | `native_image_policy` | `E_STARTUP_INCOMPLETE` |
+| The registry does not have the image | `registry_image_not_found` | `E_STARTUP_INCOMPLETE` |
+| The registry refused access, limited the rate, could not be reached or failed in another way; the line says which and what to do | `image_tag_offline_missing` for a tag that is not loaded, else the runtime's `registry_…` code | `E_STARTUP_INCOMPLETE` |
+| `--offline` was given and the image is not loaded | `image_tag_offline_missing` or `image_archive_offline_missing` | `E_STARTUP_INCOMPLETE` |
+| Another start is downloading the same image | `image_tag_download_busy` | `E_STARTUP_INCOMPLETE` |
+| The image has no linux/arm64 variant | `native_image_platform` | `E_STARTUP_INCOMPLETE` |
+| Any other coded runtime failure | the runtime's code | `E_STARTUP_INCOMPLETE` |
+
+A start canceled while its images are resolved exits 130 and says that no project
+service was started, that the native runtime stays as it is, and that an image that
+finished downloading is kept.
+
+**Not offered for a native-format project.** `pull_policy` and amd64 emulation: a
+native-format project runs linux/arm64 images only. This change adds nothing to
+`hack pull`, and a refresh applies when a project starts, so stop a running project
+with `hack down` before `hack up --refresh-images`.
+
+### A failure after the VM is up
+
+A start can fail once the native VM runs and its images are resolved: the
+runtime's graph owner refuses the run or ends it before it is ready. `up` then
+reports what the start left and the cause the owner named (HACK-3012):
+
+```text
+Native authored startup failed (<code>); stage runtime; <what the start left>. Values omitted.
+<cause>
+```
+
+What the start left is one of "no native consumer was started", "exact native
+cleanup was confirmed", "native runtime state was never reserved; the startup
+intent was retired and nothing is retained" and "startup evidence is retained;
+inspect owned state before retrying". The cause is one line, built only from the
+runtime's fixed sentence, the service it named and, for an image, the reference
+in the project configuration:
+
+| Cause | `nativeCode` | Line |
+| --- | --- | --- |
+| A service's image is named by content ID and is not in the native VM | `graph_image_not_loaded` | "Service web: image sha256:… is not loaded in the native VM, and an image named by its content ID cannot be pulled. Name the image by tag or as name@sha256:<digest> in the project configuration; the start then pulls it." |
+| A tag or digest this start resolved left the VM before the run was created | `graph_image_not_loaded` | "Service web: image busybox:1.37.0 (resolved to sha256:…) is no longer loaded in the native VM. Run the command again: a start pulls an image that is not in the native VM." |
+| The VM was created without capacity for a route or a published port | `bridge_unavailable` | "Runtime: The pool has no application bridge capacity. The native VM of this home was created without capacity for routes and published ports, and an existing VM is not given more. To start with fresh volumes, …": a new native home, as for a project larger than its pool |
+| Every bridge socket is in use by other projects | `bridge_capacity_exhausted` | The runtime's sentence, then "Run hack down in a project using the bridge sockets, then retry this command. Its data is retained." |
+| Any other failure the owner named | the runtime's code | "Service <name>: <sentence>" or "Runtime: <sentence>", with the runtime's fixed sentence |
+
+`--json` carries the line as `error.detail.cause`: `{ code, service, image,
+reason }`, with `service` and `image` only when they are known. An owner that
+named no cause, or whose sentence is not one of the runtime's fixed ones, leaves
+the first line alone. A start the user canceled carries no cause, and neither
+does a start whose published route did not answer, which has its own line.
+
+`up -d` and `up --json` start through a background owner. That owner sends its
+launcher the closed error of a failed start for every outcome, so the detached
+output has the same code, lines and detail. Before, only a start that reserved
+nothing was sent, and every failure after `Pool: ready` read "Native detached
+startup was not confirmed" with no cause. That sentence is now printed only when
+the owner ended without reporting anything (it was killed, crashed, or failed
+with an error that has no closed report): "Native detached startup was not
+confirmed: the start ended without reporting a result. Run hack ps to see what
+it left. If hack ps shows a run or retained state of this project, run hack down
+first, then start again." It makes no claim about what was kept. A detached
+`restart` keeps its own report.
+
+![Owner report state chart](../diagrams/native-owner-report.png)
+[SVG](../diagrams/native-owner-report.svg) ·
+[Source](../diagrams/native-owner-report.mmd) ·
+[Model](../../tests/models/tla/native-owner-report/COVERAGE.md)
+
+A runtime request that is refused before the graph owner starts (the plan, the
+review or the reservation) keeps its code in the first line and adds no cause
+line.
+
+## `open`
+
+`hack open` and `hack open --json` resolve the address of a native-format project
+on the native engine from its configuration and the machine's native HTTPS
+selection (the environment, then the machine settings file, then the setup
+Caddy), the same inputs a start reads. They make no runtime request, read no
+saved run and start nothing, so the answer does not depend on whether the
+project runs. For the one route shape the native engine serves, the address is
+`https://<project hostname>` with the native HTTPS port unless that is 443: the
+value `ps` shows as `address` and `up -d` prints in its closing line for a ready
+run. `--json` prints `{ "url": "<address>" }`. With `--branch <name>` it is the
+branch instance's own address, `https://<name>.<project>.<domain>` (HACK-3048).
+
+| Case | Result |
+| --- | --- |
+| No target, `www`, or the name of the route | The address; exit 0 |
+| The project has no `routes.http` entry | `E_NATIVE_PROJECT_UNSUPPORTED`: "This project has no HTTP route, so it has no address to open. Add one under routes.http in the project configuration."; exit 1 |
+| A route of another shape, an `open` preference, or a linked worktree's own branch instance without `--branch` | `E_NATIVE_PROJECT_UNSUPPORTED`: "This project has no address on the native engine yet: <reason>.", with the reason `hack up` and `config validate` give; exit 1 |
+| The machine has no native HTTPS | The same refusal, with "its route needs native HTTPS, which is not configured on this machine"; exit 1 |
+| Any other target, including `logs` and a full URL | `E_NATIVE_PROJECT_UNSUPPORTED`: the target is not the project's route; exit 1 |
+| `--prefer alias` | `E_USAGE`: the served route has no OAuth alias; `--prefer auto` and `--prefer dev` give the address |
+| The configuration does not compile | `E_CONFIG_INVALID`, pointing to `hack config validate`; exit 1 |
+
+`open` does not check host processes or host bindings: a project that has a
+route beside them gets its address here, and `hack up` refuses the route and
+says so. On the Compose backend a native-format project still opens from its
+saved run.
+
+![How hack open finds the address](../diagrams/native-open-address.png)
+[SVG](../diagrams/native-open-address.svg) ·
+[Source](../diagrams/native-open-address.mmd)
 
 ## Saved-run `ps`
 
@@ -208,6 +500,13 @@ saved project and explicit branch selection. Text output lists service, containe
 current state and current health. JSON uses the ordinary result envelope with
 `data.backend: "native"`, `data.status`, `data.run`, historical `data.phase`, and
 `data.items`; each item includes service, container, state, health and exitCode.
+The item of a service whose route the run published also has `address`:
+`https://<hostname>` with the machine's native HTTPS port unless that is 443, read
+from the saved run's receipt and the machine's HTTPS selection (the environment,
+then the machine settings file). It is the address `up -d` prints in its closing
+line and a detached `restart` prints with its readiness message. Without a
+published route, or when the machine has no readable HTTPS selection, the item has
+no `address` and the table says "no address"; `ps` never fails for that reason.
 Only fresh runtime observations supply state and health. Stored readiness and phase
 do not prove that a service is still live.
 
@@ -295,8 +594,9 @@ boot. New version 4 native publications use the kernel boot-session UUID, which
 remains independent of calendar clock correction. Ready recovery requires the exact stored Ready,
 startup intent and private source envelope, and the original guest incarnation.
 The absent-Ready case below has a separate selection. Live owners, older version 2 dead publications, unsettled startup effects, pending writes,
-changed files and rebooted guests refuse. Env/profile changes, service subsets and
-`--json` are unsupported for this operation. It neither recompiles authored input
+changed files and rebooted guests refuse. Env/profile changes and service subsets
+are unsupported for this operation; `--json` prints the result described under
+[JSON forms](#json-forms). It neither recompiles authored input
 nor acquires managed values or starts a provider.
 Omit `--profile` to recover the stored generation; explicit empty or named profile
 overrides both refuse.
@@ -422,8 +722,9 @@ half is `up`, `host.up.before`, `host.up.after` and `host.processes` run again
 exactly as on `up`, after the stopped generation's `host.down.before`,
 `host.down.after` and process stop completed. Startup refusals keep the `up`
 contract: a fixed owning stage, a closed compiler or native code and
-`E_STARTUP_INCOMPLETE`, `E_NATIVE_PROJECT_UNSUPPORTED` or, for a stopped runtime,
-`E_DOCKER_UNAVAILABLE`. Retained startup evidence
+`E_STARTUP_INCOMPLETE`, `E_NATIVE_PROJECT_UNSUPPORTED` or, for a runtime that
+stopped while the start was under way, `E_DOCKER_UNAVAILABLE`. The start half starts
+a VM that is not running, as `up` does. Retained startup evidence
 from an incomplete retirement refuses the fresh start without replay. A Ctrl-C that
 arrives after the proven stop and before the fresh start returns 130 with nothing
 restarted. Each half uses the configured `HACK_COMPOSE_STARTUP_TIMEOUT_MS` budget

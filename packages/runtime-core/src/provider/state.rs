@@ -26,6 +26,14 @@ fn replaced_alias() -> CandidateError {
     CandidateError::new("foreign_state", "Short provider HOME alias was replaced.")
 }
 
+/// Report a failed exclusive creation of a HOME alias.
+///
+/// The alias name is random, so an entry already at that path is the only real
+/// collision. Taking the sweep lease or creating the link can fail for other
+/// reasons, and the refusal keeps its code for them. `cause_code` says which
+/// error it was, so a failure names its cause without a path or a value
+/// (HACK-3039): `already_exists`, `os_error_<errno>`, or `io_<kind>` for an
+/// error that has no OS error number.
 fn alias_creation_error(error: std::io::Error, message: &'static str) -> CandidateError {
     if error.kind() == std::io::ErrorKind::TimedOut {
         CandidateError::new(
@@ -34,7 +42,25 @@ fn alias_creation_error(error: std::io::Error, message: &'static str) -> Candida
         )
     } else {
         CandidateError::new("socket_alias_collision", message)
+            .with_cause_code(alias_creation_cause(&error))
     }
+}
+
+fn alias_creation_cause(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return "already_exists".to_owned();
+    }
+    if let Some(errno) = error.raw_os_error() {
+        return format!("os_error_{errno}");
+    }
+    let mut cause = String::from("io");
+    for letter in format!("{:?}", error.kind()).chars() {
+        if letter.is_ascii_uppercase() {
+            cause.push('_');
+        }
+        cause.push(letter.to_ascii_lowercase());
+    }
+    cause
 }
 
 pub fn private_directory(path: &Path) -> Result<(), CandidateError> {
@@ -157,7 +183,6 @@ impl Lock {
     }
 
     /// Retry acquisition without creating the lock file.
-    #[cfg(target_os = "macos")]
     pub fn acquire_existing_waiting(root: &Path, wait: Duration) -> Result<Self, CandidateError> {
         wait_for_acquisition(
             Instant::now() + wait,
@@ -215,7 +240,30 @@ pub(super) fn wait_for_acquisition<T>(
     acquire: impl FnMut() -> Result<T, CandidateError>,
     expired: impl FnOnce() -> CandidateError,
 ) -> Result<T, CandidateError> {
-    if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
+    if let Some(fallback_after) = LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get) {
+        let mut acquire = acquire;
+        let mut contended: Option<Instant> = None;
+        wait_quietly(
+            deadline,
+            before_attempt,
+            || {
+                let result = acquire();
+                if let Err(error) = &result
+                    && error.code == "provider_busy"
+                {
+                    let since = *contended.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= fallback_after {
+                        return Err(CandidateError::new(
+                            SERVICE_LEASE_WAIT_FALLBACK_CODE,
+                            "Provider lease contention requires direct client wait reporting.",
+                        ));
+                    }
+                }
+                result
+            },
+            expired,
+        )
+    } else if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
         wait_reporting(
             deadline,
             before_attempt,
@@ -236,6 +284,28 @@ pub(super) fn wait_for_acquisition<T>(
     } else {
         wait_quietly(deadline, before_attempt, acquire, expired)
     }
+}
+
+thread_local! {
+    static LEASE_WAIT_FALLBACK_AFTER: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) const SERVICE_LEASE_WAIT_FALLBACK_CODE: &str = "service_lease_wait_fallback";
+
+/// Run `f` with a thread-local cap on silent provider-lease contention so a
+/// runtime-service read whose caller wants lease-wait progress can fall back
+/// to the direct CLI path before `LEASE_WAIT_REPORT_AFTER` elapses.
+pub(crate) fn with_lease_wait_fallback<T>(after: Duration, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<Duration>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LEASE_WAIT_FALLBACK_AFTER.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = LEASE_WAIT_FALLBACK_AFTER.with(|cell| cell.replace(Some(after)));
+    let _guard = Guard(previous);
+    f()
 }
 
 type LeaseWaitSink = Box<dyn Fn(&str) + Send + Sync>;
@@ -369,6 +439,47 @@ pub(crate) fn flock(file: &File, operation: libc::c_int) -> std::io::Result<()> 
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
+    }
+}
+
+/// A lock file whose `flock` is released when this value is dropped (HACK-3002).
+///
+/// Closing a descriptor releases a `flock` only once every copy of its open file
+/// description is closed. A child that another thread of this process has just
+/// forked holds such a copy until it execs: close-on-exec takes effect at exec,
+/// not at fork. For that moment a lock whose descriptor was only closed still
+/// looks held, and the next non-blocking attempt gets `EWOULDBLOCK`. Unlocking
+/// the description releases the lock at once, whoever still holds a copy.
+///
+/// Dropping a value that never took the lock unlocks nothing: an unlock applies
+/// to this open file description only, never to another holder's.
+pub(crate) struct LockFile(File);
+
+impl LockFile {
+    pub(crate) fn new(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl std::ops::Deref for LockFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // SAFETY: the owned descriptor stays open until this value's field drops.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
     }
 }
 
@@ -880,8 +991,14 @@ impl Drop for LinuxTestAliasDir {
     }
 }
 
+pub(crate) const SHORT_HOME_PARENT: &str = if cfg!(target_os = "macos") {
+    "/private/tmp"
+} else {
+    "/tmp"
+};
+
 fn valid_short_home_parent(parent: Option<&Path>) -> bool {
-    if parent == Some(Path::new("/private/tmp")) {
+    if parent == Some(Path::new(SHORT_HOME_PARENT)) {
         return true;
     }
     #[cfg(all(test, not(target_os = "macos")))]
@@ -894,7 +1011,7 @@ fn valid_short_home_parent(parent: Option<&Path>) -> bool {
     false
 }
 
-/// The only accepted alias shape: `/private/tmp/hkl-` and 12 lowercase hex digits. Pool
+/// The only accepted alias shape: the host temporary root plus `hkl-` and 12 lowercase hex digits. Pool
 /// creation derives the name from the token; a squatted name is replaced by a fresh one.
 fn valid_short_home(path: &Path) -> bool {
     valid_short_home_parent(path.parent())
@@ -918,7 +1035,7 @@ fn fresh_short_home() -> Result<PathBuf, CandidateError> {
         .read_exact(&mut bytes)
         .map_err(io)?;
     let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Path::new("/private/tmp").join(format!("hkl-{suffix}")))
+    Ok(Path::new(SHORT_HOME_PARENT).join(format!("hkl-{suffix}")))
 }
 
 /// Attempts at a fresh alias name before a squatted restore gives up.
@@ -1218,7 +1335,7 @@ impl Owner {
             network,
             dependency_sockets,
             project_share,
-            Path::new("/private/tmp"),
+            Path::new(SHORT_HOME_PARENT),
         )
     }
 
@@ -1384,6 +1501,40 @@ impl Owner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_alias_creation_names_its_cause() {
+        use std::io::{Error, ErrorKind};
+        let message = "Cannot exclusively create the fixture alias.";
+        let report = |error: Error| super::alias_creation_error(error, message);
+
+        let collision = report(Error::from_raw_os_error(libc::EEXIST));
+        assert_eq!(collision.code, "socket_alias_collision");
+        assert_eq!(collision.cause_code.as_deref(), Some("already_exists"));
+
+        // Any other error keeps the refusal and names itself.
+        let denied = report(Error::from_raw_os_error(libc::EACCES));
+        assert_eq!(denied.code, "socket_alias_collision");
+        assert_eq!(
+            denied.cause_code.as_deref(),
+            Some(format!("os_error_{}", libc::EACCES).as_str())
+        );
+        // What a failed `unwrap` of the refusal prints.
+        assert!(format!("{denied:?}").contains("os_error_"));
+
+        // The sweep lease's own check has no OS error number.
+        let lease = report(Error::new(
+            ErrorKind::PermissionDenied,
+            "invalid alias sweep lock",
+        ));
+        assert_eq!(lease.code, "socket_alias_collision");
+        assert_eq!(lease.cause_code.as_deref(), Some("io_permission_denied"));
+        assert_eq!(lease.message, message);
+
+        let busy = report(Error::new(ErrorKind::TimedOut, "lease held"));
+        assert_eq!(busy.code, "temp_alias_sweep_busy");
+        assert_eq!(busy.cause_code, None);
+    }
+
     #[test]
     fn omitted_pool_layout_round_trips_as_absent() {
         let owner: Owner = serde_json::from_value(serde_json::json!({
@@ -2103,6 +2254,39 @@ mod tests {
         assert_eq!(Owner::load(&candidate).unwrap_err().code, "foreign_state");
         fs::remove_file(&owner.short_home).unwrap();
         drop(_lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lease_wait_fallback_refuses_contended_acquire_and_restores_on_exit() {
+        let root = fixture();
+        let dir = root.join("pool");
+        private_directory(&dir).unwrap();
+        // Uncontended acquisition succeeds under the fallback cap.
+        let acquired = with_lease_wait_fallback(Duration::from_millis(20), || {
+            Lock::acquire_until(&dir, Instant::now() + Duration::from_secs(2))
+        })
+        .unwrap();
+
+        // While the lock is held, a waiter with the fallback cap refuses with
+        // SERVICE_LEASE_WAIT_FALLBACK_CODE well before the full wait deadline.
+        let err = with_lease_wait_fallback(Duration::from_millis(25), || {
+            Lock::acquire_until(&dir, Instant::now() + Duration::from_secs(5))
+        })
+        .err()
+        .expect("contended acquire must refuse");
+        assert_eq!(err.code, SERVICE_LEASE_WAIT_FALLBACK_CODE);
+
+        // Even after a panic inside the closure, the thread-local cap is cleared.
+        let panicked = std::panic::catch_unwind(|| {
+            with_lease_wait_fallback(Duration::from_millis(10), || -> () {
+                panic!("simulated panic");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get), None);
+
+        drop(acquired);
         fs::remove_dir_all(root).unwrap();
     }
 }

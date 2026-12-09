@@ -1166,6 +1166,95 @@ fn one_project_hostname_route_lowers_to_the_compose_routing_shape() {
 }
 
 #[test]
+fn the_alias_derived_from_oauth_is_the_second_host_of_the_route() {
+    // HACK-3048: the project host and the derived alias host, sorted.
+    let aliased = route(&routed(json!({"oauth":{"enabled":true}})))
+        .unwrap()
+        .unwrap();
+    assert_eq!(aliased.service, "web");
+    assert_eq!(aliased.routing.port, 80);
+    assert_eq!(
+        aliased.routing.hostnames,
+        vec![
+            "fixture.hack.gy".to_owned(),
+            "fixture.hack.local".to_owned()
+        ]
+    );
+    // Another alias suffix is still the one derived alias.
+    assert_eq!(
+        route(&routed(json!({"oauth":{"enabled":true,"tld":"dev"}})))
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames,
+        vec![
+            "fixture.hack.dev".to_owned(),
+            "fixture.hack.local".to_owned()
+        ]
+    );
+    // `oauth` that is off, or absent, derives nothing.
+    for extra in [json!({"oauth":{"enabled":false}}), json!({"oauth":{}})] {
+        assert_eq!(
+            route(&routed(extra)).unwrap().unwrap().routing.hostnames,
+            vec!["fixture.hack.local".to_owned()]
+        );
+    }
+    // An alias equal to the project origin is the same host, claimed once.
+    assert_eq!(
+        route(&routed(
+            json!({"oauth":{"enabled":true},"routes":{"domain":"hack.gy"}})
+        ))
+        .unwrap()
+        .unwrap()
+        .routing
+        .hostnames,
+        vec!["fixture.hack.gy".to_owned()]
+    );
+}
+
+#[test]
+fn a_derived_alias_is_bound_to_the_authored_plan_and_to_the_route() {
+    let compiled = |project: &Value| {
+        let PlanResult::Success {
+            plan,
+            routing_resolution,
+            ..
+        } = hack_config_compiler::environment::plan(&request(project, json!({"web":{}})), &[])
+        else {
+            panic!("expected a plan");
+        };
+        (plan, routing_resolution)
+    };
+    let (plain, plain_resolution) = compiled(&routed(json!({})));
+    let (aliased, aliased_resolution) = compiled(&routed(json!({"oauth":{"enabled":true}})));
+    assert_eq!(
+        route_intent(&aliased, aliased_resolution.as_deref())
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames
+            .len(),
+        2
+    );
+    // A plan without oauth never takes an alias from another resolution.
+    assert_eq!(
+        route_intent(&plain, aliased_resolution.as_deref())
+            .unwrap_err()
+            .code,
+        "native_graph_subset"
+    );
+    // A resolution without the alias adds no host the plan did not resolve.
+    assert_eq!(
+        route_intent(&aliased, plain_resolution.as_deref())
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames,
+        vec!["fixture.hack.local".to_owned()]
+    );
+}
+
+#[test]
 fn every_other_route_shape_refuses_as_the_native_subset() {
     for extra in [
         // A second route, a service hostname, an HTTPS upstream.
@@ -1173,10 +1262,14 @@ fn every_other_route_shape_refuses_as_the_native_subset() {
             "routes":{"http":{"api":{"service":"api","port":81,"hostname":"api"}}}}),
         json!({"routes":{"http":{"web":{"hostname":"web"}}}}),
         json!({"routes":{"http":{"web":{"protocol":"https"}}}}),
-        // Aliases, authored or derived from oauth, and an open preference.
+        // Authored aliases, with and without oauth, and an open preference.
         json!({"routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
-        json!({"oauth":{"enabled":true}}),
+        json!({"oauth":{"enabled":true},
+            "routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
+        json!({"oauth":{"enabled":true},
+            "routes":{"aliases":{"oauth":{"domain":"login.test"}}}}),
         json!({"open":{"prefer":"dev"}}),
+        json!({"oauth":{"enabled":true},"open":{"prefer":"dev"}}),
         // An origin with a port is not a canonical hostname on the default port.
         json!({"routes":{"origin":"https://fixture.dev.test:8443"}}),
     ] {
@@ -1193,17 +1286,119 @@ fn every_other_route_shape_refuses_as_the_native_subset() {
     assert_eq!(route(&open).unwrap_err().code, "native_graph_subset");
 }
 
+fn branch_route(project: &Value, branch: &str) -> Result<Option<RouteIntent>, CandidateError> {
+    let mut bytes: Value = serde_json::from_slice(&request(project, json!({"web":{}}))).unwrap();
+    bytes["branch"] = json!(branch);
+    review_route(&serde_json::to_vec(&bytes).unwrap(), &[])
+}
+
 #[test]
-fn a_branch_instance_and_a_disagreeing_resolution_refuse() {
-    let mut bytes: Value =
-        serde_json::from_slice(&request(&routed(json!({})), json!({"web":{}}))).unwrap();
-    bytes["branch"] = json!("feature-one");
+fn a_branch_instance_routes_on_its_own_branch_qualified_hosts() {
+    // HACK-3048: the compiler qualifies the generated project host with the
+    // branch, as the Compose backend names a branch instance's hosts.
+    let hosts = |project: &Value| {
+        branch_route(project, "feature-one")
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames
+    };
     assert_eq!(
-        review_route(&serde_json::to_vec(&bytes).unwrap(), &[])
-            .unwrap_err()
-            .code,
-        "native_graph_subset"
+        branch_route(&routed(json!({})), "feature-one").unwrap(),
+        Some(RouteIntent {
+            service: "web".into(),
+            routing: crate::project::RoutingPlan {
+                hostnames: vec!["feature-one.fixture.hack.local".into()],
+                port: 80,
+            },
+        })
     );
+    // An authored domain and a dev_host are qualified the same way.
+    assert_eq!(
+        hosts(&routed(json!({"routes":{"domain":"dev.test"}}))),
+        vec!["feature-one.fixture.dev.test".to_owned()]
+    );
+    assert_eq!(
+        hosts(&routed(json!({"dev_host":"web.example.test"}))),
+        vec!["feature-one.web.example.test".to_owned()]
+    );
+    // The derived OAuth alias is qualified too: two hosts, neither the base's.
+    assert_eq!(
+        hosts(&routed(json!({"oauth":{"enabled":true}}))),
+        vec![
+            "feature-one.fixture.hack.gy".to_owned(),
+            "feature-one.fixture.hack.local".to_owned()
+        ]
+    );
+    // A pinned routes.origin stays pinned for every instance, as on Compose.
+    assert_eq!(
+        hosts(&routed(
+            json!({"routes":{"origin":"https://pinned.example.test"}})
+        )),
+        vec!["pinned.example.test".to_owned()]
+    );
+    // Shapes refused for the base instance stay refused for a branch instance.
+    for extra in [
+        json!({"open":{"prefer":"dev"}}),
+        json!({"routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
+        json!({"routes":{"http":{"web":{"hostname":"web"}}}}),
+    ] {
+        assert_eq!(
+            branch_route(&routed(extra.clone()), "feature-one")
+                .unwrap_err()
+                .code,
+            "native_graph_subset",
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn a_branch_resolution_never_admits_another_instance_hosts() {
+    let compiled = |branch: Option<&str>| {
+        let mut bytes: Value =
+            serde_json::from_slice(&request(&routed(json!({})), json!({"web":{}}))).unwrap();
+        if let Some(branch) = branch {
+            bytes["branch"] = json!(branch);
+        }
+        let PlanResult::Success {
+            plan,
+            routing_resolution,
+            ..
+        } = hack_config_compiler::environment::plan(&serde_json::to_vec(&bytes).unwrap(), &[])
+        else {
+            panic!("expected a plan");
+        };
+        (plan, routing_resolution)
+    };
+    let (base, base_resolution) = compiled(None);
+    let (branched, branch_resolution) = compiled(Some("feature-one"));
+    // Each instance's plan with its own resolution names only its own host.
+    let host = |plan: &Plan, resolution: &Option<Box<RoutingResolution>>| {
+        route_intent(plan, resolution.as_deref())
+            .unwrap()
+            .unwrap()
+            .routing
+            .hostnames
+    };
+    assert_eq!(
+        host(&base, &base_resolution),
+        vec!["fixture.hack.local".to_owned()]
+    );
+    assert_eq!(
+        host(&branched, &branch_resolution),
+        vec!["feature-one.fixture.hack.local".to_owned()]
+    );
+    // Each resolution names its own instance.
+    assert_eq!(base_resolution.as_deref().unwrap().branch, None);
+    assert_eq!(
+        branch_resolution.as_deref().unwrap().branch.as_deref(),
+        Some("feature-one")
+    );
+}
+
+#[test]
+fn a_disagreeing_resolution_refuses() {
     // A worktree-local open preference is absent from `plan.open` but resolved.
     for local in ["primary_local", "checkout_local"] {
         let mut bytes: Value =
@@ -1308,9 +1503,40 @@ fn only_a_publishing_owner_admits_the_supported_route_into_native_inputs() {
     );
     // Without the permit the same project refuses, as before.
     refusal(compile(options()), "native_graph_subset");
+    // HACK-3048: the alias derived from oauth is part of the admitted shape,
+    // and a different review from the same project without it.
+    let aliased = request(
+        &routed(json!({"oauth":{"enabled":true}})),
+        json!({"web":{}}),
+    );
+    let with_alias = compile_routed(
+        CompileOptions {
+            request: &aliased,
+            profiles: &[],
+            managed_values: &empty,
+        },
+        &permit,
+    )
+    .unwrap();
+    assert_eq!(
+        with_alias.route.as_ref().unwrap().routing.hostnames,
+        vec![
+            "fixture.hack.gy".to_owned(),
+            "fixture.hack.local".to_owned()
+        ]
+    );
+    assert_ne!(with_alias.review_identity(), inputs.review_identity());
+    refusal(
+        compile(CompileOptions {
+            request: &aliased,
+            profiles: &[],
+            managed_values: &empty,
+        }),
+        "native_graph_subset",
+    );
     // A permit does not widen the shape, and an unrouted project has no route.
     for extra in [
-        json!({"oauth":{"enabled":true}}),
+        json!({"routes":{"aliases":{"preview":{"domain":"preview.test"}}}}),
         json!({"open":{"prefer":"dev"}}),
         json!({"routes":{"http":{"web":{"hostname":"web"}}}}),
     ] {
@@ -1341,4 +1567,203 @@ fn only_a_publishing_owner_admits_the_supported_route_into_native_inputs() {
         .route
         .is_none()
     );
+}
+
+#[test]
+fn a_hook_owner_admits_the_supported_route_and_a_host_process_owner_refuses_it() {
+    // HACK-2947: the hook capability and the route permit combine; neither
+    // admits the other's intent, and host processes with a route stay refused.
+    let empty = BTreeMap::new();
+    let permit = RoutePermit::publishing_owner();
+    let host_request = |project: &Value| {
+        let mut value: Value =
+            serde_json::from_slice(&request(project, json!({"web":{}}))).unwrap();
+        value["env_metadata"]["host"] = json!({"default":{},"workloads":{}});
+        serde_json::to_vec(&value).unwrap()
+    };
+    let semantic = |bytes: &[u8]| {
+        let PlanResult::Success { semantic_hash, .. } =
+            hack_config_compiler::environment::plan(bytes, &[])
+        else {
+            panic!("fixture must compile")
+        };
+        semantic_hash
+    };
+    let project = routed(json!({"host":{
+        "up":{"before":[{"name":"prepare","command":{"exec":["true"]}}]},
+        "down":{"after":[{"name":"done","command":{"shell":"true"}}]}
+    }}));
+    let bytes = host_request(&project);
+    let hooks = FrontendHooks::verified(semantic(&bytes));
+    // Each capability alone still refuses the project.
+    refusal(review_frontend(&bytes, &[], &hooks), "native_graph_subset");
+    refusal(review_routed(&bytes, &[], &permit), "native_graph_subset");
+    refusal(review_inputs(&bytes, &[]), "native_graph_subset");
+    let reviewed = review_frontend_routed(&bytes, &[], &hooks, &permit).unwrap();
+    assert_eq!(reviewed.host.as_ref().unwrap().up.before[0].name, "prepare");
+    assert_eq!(reviewed.route, review_route(&bytes, &[]).unwrap());
+    assert!(reviewed.route.is_some());
+    let compiled = compile_frontend_routed(
+        CompileOptions {
+            request: &bytes,
+            profiles: &[],
+            managed_values: &empty,
+        },
+        &hooks,
+        &permit,
+    )
+    .unwrap();
+    assert_eq!(compiled.route, reviewed.route);
+    assert_eq!(compiled.review_identity(), reviewed.review_identity());
+    // The hook permit still binds the compiled plan.
+    refusal(
+        review_frontend_routed(
+            &bytes,
+            &[],
+            &FrontendHooks::verified("f".repeat(64)),
+            &permit,
+        ),
+        "native_graph_subset",
+    );
+    // The route permit does not widen the route shape for a hook owner.
+    let mut widened = project.clone();
+    widened["open"] = json!({"prefer":"dev"});
+    let other = host_request(&widened);
+    refusal(
+        review_frontend_routed(
+            &other,
+            &[],
+            &FrontendHooks::verified(semantic(&other)),
+            &permit,
+        ),
+        "native_graph_subset",
+    );
+    // An unrouted hook project has no route under both capabilities.
+    let mut unrouted = project.clone();
+    unrouted.as_object_mut().unwrap().remove("routes");
+    let plain = host_request(&unrouted);
+    assert!(
+        review_frontend_routed(
+            &plain,
+            &[],
+            &FrontendHooks::verified(semantic(&plain)),
+            &permit,
+        )
+        .unwrap()
+        .route
+        .is_none()
+    );
+    // Host processes with a route refuse, with or without the process names.
+    let mut persistent = project.clone();
+    persistent["host"]["processes"] = json!({"tunnel":{"command":{"exec":["sleep","60"]}}});
+    let persistent_bytes = host_request(&persistent);
+    let persistent_hash = semantic(&persistent_bytes);
+    let processes =
+        FrontendHooks::verified_processes(persistent_hash.clone(), Some(vec!["tunnel".into()]));
+    refusal(
+        review_frontend_routed(&persistent_bytes, &[], &processes, &permit),
+        "native_graph_subset",
+    );
+    refusal(
+        review_frontend_routed(
+            &persistent_bytes,
+            &[],
+            &FrontendHooks::verified(persistent_hash),
+            &permit,
+        ),
+        "native_graph_subset",
+    );
+    // The same host-process project without its route is admitted as before,
+    // so the refusal above is the route's.
+    let mut unrouted_persistent = persistent.clone();
+    unrouted_persistent
+        .as_object_mut()
+        .unwrap()
+        .remove("routes");
+    let unrouted_bytes = host_request(&unrouted_persistent);
+    assert!(
+        review_frontend(
+            &unrouted_bytes,
+            &[],
+            &FrontendHooks::verified_processes(
+                semantic(&unrouted_bytes),
+                Some(vec!["tunnel".into()])
+            ),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn default_init_plain_node_project_passes_native_plan_review() {
+    // HACK-3074: the native-format `.hack/hack.config.json` that `hack init --auto`
+    // writes for a single-service Node project (no explicit `open`, no disabled
+    // `oauth`, read-only checkout mount at `/app`, one route on `project`) must
+    // pass the routed native plan check that `hack up` runs.
+    let permit = RoutePermit::publishing_owner();
+    let empty = BTreeMap::new();
+    let pin = BTreeMap::from([(
+        "imbios/bun-node:latest".to_owned(),
+        format!("sha256:{}", "a".repeat(64)),
+    )]);
+    let project = json!({
+        "schema_version": 1,
+        "name": "node-demo",
+        "dev_host": "node-demo.hack.local",
+        "services": {
+            "node-demo": {
+                "image": "imbios/bun-node:latest",
+                "working_directory": "/app",
+                "command": { "shell": "bun run dev -- --port 3000 --host 0.0.0.0" },
+                "mounts": [{ "source": ".", "target": "/app", "access": "read-only" }]
+            }
+        },
+        "routes": {
+            "http": {
+                "node-demo": { "service": "node-demo", "port": 3000, "hostname": "project" }
+            }
+        }
+    });
+    let bytes = request(&project, json!({"node-demo":{}}));
+    let mut reviewed = review_routed(&bytes, &[], &permit).unwrap();
+    let compiled = compile_routed(
+        CompileOptions {
+            request: &bytes,
+            profiles: &[],
+            managed_values: &empty,
+        },
+        &permit,
+    )
+    .unwrap();
+    assert_eq!(reviewed.review_identity(), compiled.review_identity());
+    assert_eq!(
+        reviewed.workloads["node-demo"].source_mount,
+        Some(SourceMount {
+            source: ".".into(),
+            target: "/app".into(),
+        })
+    );
+    assert_eq!(
+        reviewed.route.as_ref().unwrap().routing.hostnames,
+        vec!["node-demo.hack.local".to_owned()]
+    );
+    reviewed.pin_images(&pin).unwrap();
+    assert_eq!(
+        reviewed.workloads["node-demo"].image,
+        pin["imbios/bun-node:latest"]
+    );
+
+    // With `--oauth`, `oauth` is emitted as enabled and still admitted.
+    let mut with_oauth = project.clone();
+    with_oauth["oauth"] = json!({"enabled": true, "tld": "gy"});
+    let oauth_bytes = request(&with_oauth, json!({"node-demo":{}}));
+    let mut oauth_reviewed = review_routed(&oauth_bytes, &[], &permit).unwrap();
+    assert_eq!(
+        oauth_reviewed.route.as_ref().unwrap().routing.hostnames,
+        vec![
+            "node-demo.hack.gy".to_owned(),
+            "node-demo.hack.local".to_owned(),
+        ]
+    );
+    oauth_reviewed.pin_images(&pin).unwrap();
 }

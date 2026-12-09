@@ -202,7 +202,7 @@ fn requests_are_refused_before_admission_for_every_protocol_error() {
                 "E_FRAME_VERSION",
             ),
             (
-                json!({"v": 1, "id": "1", "op": "graph.status"}),
+                json!({"v": 1, "id": "1", "op": "graph.unknown"}),
                 "E_UNKNOWN_OP",
             ),
             (
@@ -1270,5 +1270,996 @@ fn no_refusal_starts_after_shutdown_closed_the_sessions() {
         );
         drop(stream);
         drop((listener, lock));
+    });
+}
+
+#[test]
+fn runtime_admit_images_rpc_evaluates_batches_and_bounds() {
+    within(move || {
+        let root = Root::new();
+        let (handle, _) = spawn(&root.0, Duration::from_secs(30));
+        let admitted = call(
+            &root.0,
+            "runtime.admit_images",
+            json!({
+                "references": ["alpine:3.20", "nginx:1.27"],
+                "policy_flags": []
+            }),
+        )
+        .unwrap();
+        assert_eq!(admitted["ok"], true);
+        let items = admitted["value"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["reference"], "docker.io/library/alpine:3.20");
+        assert_eq!(items[0]["kind"], "docker_hub");
+        assert_eq!(items[1]["reference"], "docker.io/library/nginx:1.27");
+        assert_eq!(items[1]["kind"], "docker_hub");
+
+        // Local registry without allowlist returns structured CandidateError envelope.
+        let refused = call(
+            &root.0,
+            "runtime.admit_images",
+            json!({
+                "references": ["localhost:5000/private-canary:latest"],
+                "policy_flags": []
+            }),
+        )
+        .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["code"], "registry_image");
+        assert!(!refused.to_string().contains("canary"));
+
+        // Local registry succeeds when allowed via policy_flags.
+        let allowed = call(
+            &root.0,
+            "runtime.admit_images",
+            json!({
+                "references": ["localhost:5000/app:latest"],
+                "policy_flags": ["--allow-local-registry", "http://localhost:5000"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(allowed["ok"], true);
+        assert_eq!(allowed["value"][0]["kind"], "registry");
+
+        // Oversized batch is refused at the protocol boundary.
+        let mut stream = connect(&root.0);
+        hello(&mut stream);
+        let too_many: Vec<String> = (0..65).map(|i| format!("alpine:{i}")).collect();
+        let over = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "over",
+                "op": "runtime.admit_images",
+                "args": {"references": too_many}
+            }),
+        );
+        assert_eq!(code(&over), "E_BAD_REQUEST");
+        // Candidate-dependent ops validate run_id first and refuse without candidate context.
+        let bad_run = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "bad-run",
+                "op": "graph.status",
+                "args": {"run_id": "not-a-run-id"}
+            }),
+        );
+        assert_eq!(code(&bad_run), "E_BAD_REQUEST");
+        let missing_candidate = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "no-cand",
+                "op": "graph.status",
+                "args": {"run_id": "a".repeat(32)}
+            }),
+        );
+        assert_eq!(code(&missing_candidate), "E_SERVICE_UNAVAILABLE");
+
+        drop(stream);
+        call(&root.0, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}
+
+#[test]
+fn retire_best_effort_retires_live_service_and_is_noop_when_absent() {
+    within(move || {
+        let root = Root::new();
+        // Absent service: no-op and creates no directory.
+        retire_best_effort(&root.0, Duration::from_millis(200));
+        assert!(!paths(&root.0).dir.exists());
+
+        // Live service: cleanly retired and socket removed.
+        let (handle, _) = spawn(&root.0, Duration::from_secs(30));
+        assert!(paths(&root.0).socket.exists());
+        retire_best_effort(&root.0, Duration::from_millis(500));
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+        assert!(!paths(&root.0).socket.exists());
+    });
+}
+
+#[test]
+fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bounds() {
+    within(move || {
+        let home = Root::new();
+        let project = Root::new();
+        let compose_dir = project.0.join(".hack");
+        std::fs::create_dir_all(&compose_dir).unwrap();
+        let compose_body = "services:\n  web:\n    image: alpine:3.20\n";
+        std::fs::write(compose_dir.join("docker-compose.yml"), compose_body).unwrap();
+
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: DEFAULT_DRAIN,
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        // 1. runtime.setup_inspect
+        let setup = call(&state_root, "runtime.setup_inspect", json!({})).unwrap();
+        assert_eq!(setup["ok"], true, "{setup}");
+        assert!(setup["value"]["installation_state"].is_string());
+
+        // 2. runtime.managed_hostname_authority (uninitialized home reports provider_state)
+        let authority = call(&state_root, "runtime.managed_hostname_authority", json!({})).unwrap();
+        assert_eq!(authority["ok"], false, "{authority}");
+        assert_eq!(authority["error"]["code"], "provider_state", "{authority}");
+
+        // 3. runtime.check_project_share
+        let share = call(
+            &state_root,
+            "runtime.check_project_share",
+            json!({
+                "project_share": project.0.to_str().unwrap(),
+                "unfiltered_source": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(share["ok"], true, "{share}");
+
+        // 4. project.source_size
+        let size = call(
+            &state_root,
+            "project.source_size",
+            json!({
+                "project": project.0.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(size["ok"], true, "{size}");
+        assert!(size["value"]["total_bytes"].as_u64().is_some());
+
+        // 5. project.plan (plain and normalized)
+        let planned = call(
+            &state_root,
+            "project.plan",
+            json!({
+                "project": project.0.to_str().unwrap(),
+                "file": ".hack/docker-compose.yml",
+            }),
+        )
+        .unwrap();
+        assert_eq!(planned["ok"], true, "{planned}");
+        let original_sha = planned["value"]["plan"]["compose_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let namespace = planned["value"]["plan"]["namespace"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let normalized_path = project.0.join("normalized.json");
+        std::fs::write(&normalized_path, compose_body).unwrap();
+        let planned_norm = call(
+            &state_root,
+            "project.plan",
+            json!({
+                "project": project.0.to_str().unwrap(),
+                "file": ".hack/docker-compose.yml",
+                "normalized_file": normalized_path.to_str().unwrap(),
+                "expect_original": original_sha,
+                "expect_namespace": namespace,
+            }),
+        )
+        .unwrap();
+        assert_eq!(planned_norm["ok"], true, "{planned_norm}");
+        assert_eq!(
+            planned_norm["value"]["plan"]["namespace"],
+            planned["value"]["plan"]["namespace"]
+        );
+
+        // 6. graph.inspect (with optional startup_wait/report_lease_wait),
+        //    graph.retained_preflight, graph.restore_selection, graph.source_compatibility,
+        //    and graph.foreground_owner on an unreserved run id.
+        let run_id = "a".repeat(32);
+        let inspected = call(&state_root, "graph.inspect", json!({ "run_id": run_id })).unwrap();
+        assert!(inspected["ok"].is_boolean(), "{inspected}");
+        let inspected_startup = call(
+            &state_root,
+            "graph.inspect",
+            json!({ "run_id": run_id, "startup_wait": true, "report_lease_wait": true }),
+        )
+        .unwrap();
+        assert!(inspected_startup["ok"].is_boolean(), "{inspected_startup}");
+        #[cfg(target_os = "macos")]
+        {
+            let preflight = call(
+                &state_root,
+                "graph.retained_preflight",
+                json!({ "run_id": run_id, "report_lease_wait": true }),
+            )
+            .unwrap();
+            assert!(preflight["ok"].is_boolean(), "{preflight}");
+            let selection = call(
+                &state_root,
+                "graph.restore_selection",
+                json!({ "run_id": run_id, "report_lease_wait": true }),
+            )
+            .unwrap();
+            assert!(selection["ok"].is_boolean(), "{selection}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for op in ["graph.retained_preflight", "graph.restore_selection"] {
+                let err = call(
+                    &state_root,
+                    op,
+                    json!({ "run_id": run_id, "report_lease_wait": true }),
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "service_refused");
+                assert!(err.message.contains("E_UNSUPPORTED_HOST"), "{err:?}");
+            }
+        }
+        let expect_plan = planned_norm["value"]["plan_id"].as_str().unwrap();
+        let compat = call(
+            &state_root,
+            "graph.source_compatibility",
+            json!({
+                "run_id": run_id,
+                "project": project.0.to_str().unwrap(),
+                "file": ".hack/docker-compose.yml",
+                "normalized_file": normalized_path.to_str().unwrap(),
+                "expect_original": original_sha,
+                "expect_namespace": namespace,
+                "expect_plan": expect_plan,
+                "report_lease_wait": true,
+            }),
+        )
+        .unwrap();
+        assert!(compat["ok"].is_boolean(), "{compat}");
+        #[cfg(target_os = "macos")]
+        {
+            let owner = call(
+                &state_root,
+                "graph.foreground_owner",
+                json!({ "run_id": run_id }),
+            )
+            .unwrap();
+            assert!(owner["ok"].is_boolean(), "{owner}");
+            let cleanup = call(&state_root, "graph.cleanup", json!({ "run_id": run_id })).unwrap();
+            assert!(cleanup["ok"].is_boolean(), "{cleanup}");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let err = call(
+                &state_root,
+                "graph.foreground_owner",
+                json!({ "run_id": run_id }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "service_refused");
+            assert!(err.message.contains("E_UNSUPPORTED_HOST"), "{err:?}");
+        }
+
+        // Reuse a single session across multiple calls and verify strict protocol bounds.
+        let mut stream = connect(&state_root);
+        let greeting = hello(&mut stream);
+        let op_names: Vec<&str> = greeting["result"]["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        for expected in [
+            "runtime.setup_inspect",
+            "runtime.check_project_share",
+            "runtime.managed_hostname_authority",
+            "graph.inspect",
+            "graph.retained_preflight",
+            "graph.restore_selection",
+            "graph.source_compatibility",
+            "graph.foreground_owner",
+            "graph.sleep",
+            "graph.wake",
+            "graph.cleanup",
+            "project.plan",
+            "project.source_size",
+        ] {
+            assert!(op_names.contains(&expected), "missing op {expected}");
+        }
+        for (op, args) in [
+            ("runtime.setup_inspect", json!({ "quiescence": true })),
+            ("runtime.setup_inspect", json!({ "unknown": true })),
+            (
+                "runtime.check_project_share",
+                json!({ "project_share": "relative/path", "unfiltered_source": true }),
+            ),
+            (
+                "runtime.check_project_share",
+                json!({ "project_share": project.0.to_str().unwrap(), "unfiltered_source": false }),
+            ),
+            ("runtime.managed_hostname_authority", json!({ "extra": 1 })),
+            (
+                "project.plan",
+                json!({ "project": "relative/path", "file": "docker-compose.yml" }),
+            ),
+            (
+                "project.plan",
+                json!({
+                    "project": project.0.to_str().unwrap(),
+                    "file": ".hack/docker-compose.yml",
+                    "normalized_file": normalized_path.to_str().unwrap()
+                }),
+            ),
+            ("project.source_size", json!({ "project": "relative/path" })),
+            ("graph.inspect", json!({ "run_id": "invalid" })),
+            (
+                "graph.inspect",
+                json!({ "run_id": run_id, "startup_wait": "yes" }),
+            ),
+            ("graph.retained_preflight", json!({ "run_id": "invalid" })),
+            (
+                "graph.retained_preflight",
+                json!({ "run_id": run_id, "extra": 1 }),
+            ),
+            ("graph.restore_selection", json!({ "run_id": "invalid" })),
+            (
+                "graph.source_compatibility",
+                json!({
+                    "run_id": run_id,
+                    "project": "relative/path",
+                    "file": ".hack/docker-compose.yml",
+                    "normalized_file": normalized_path.to_str().unwrap(),
+                    "expect_original": original_sha,
+                    "expect_namespace": namespace,
+                    "expect_plan": expect_plan,
+                }),
+            ),
+            (
+                "graph.source_compatibility",
+                json!({
+                    "run_id": run_id,
+                    "project": project.0.to_str().unwrap(),
+                    "file": ".hack/docker-compose.yml",
+                    "normalized_file": normalized_path.to_str().unwrap(),
+                    "expect_original": original_sha,
+                    "expect_namespace": namespace,
+                    "expect_plan": "not-a-hash",
+                }),
+            ),
+            ("graph.foreground_owner", json!({ "run_id": "invalid" })),
+            ("graph.sleep", json!({ "run_id": "invalid" })),
+            ("graph.wake", json!({ "run_id": "invalid" })),
+            (
+                "graph.wake",
+                json!({ "run_id": run_id, "expected_containers": {} }),
+            ),
+            (
+                "graph.wake",
+                json!({ "run_id": run_id, "expected_containers": { "web": "not-64-hex" } }),
+            ),
+            (
+                "graph.wake",
+                json!({ "run_id": run_id, "expected_containers": { "bad/service": "a".repeat(64) } }),
+            ),
+            ("graph.cleanup", json!({ "run_id": "invalid" })),
+            (
+                "graph.cleanup",
+                json!({ "run_id": run_id, "remove_data": true }),
+            ),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "bound", "op": op, "args": args }),
+            );
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
+        }
+
+        // Holding the provider lease causes report_lease_wait reads to refuse with
+        // E_LEASE_WAIT_FALLBACK without closing the session.
+        let test_candidate = crate::Candidate::discover(&home.0).unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let _alias_dir = crate::provider::state::LinuxTestAliasDir::new();
+        #[cfg(target_os = "macos")]
+        let mut owner = crate::provider::state::Owner::create(
+            &test_candidate,
+            crate::provider::Profile::Research,
+            None,
+            crate::provider::NetworkIntent::Isolated,
+        )
+        .unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let mut owner = crate::provider::state::Owner::create_in_alias_dir_for_test(
+            &test_candidate,
+            crate::provider::Profile::Research,
+            None,
+            crate::provider::NetworkIntent::Isolated,
+            None,
+            None,
+            &_alias_dir,
+        )
+        .unwrap();
+        owner.phase = "running".into();
+        owner.guest_boot_id = Some("00000000-0000-4000-8000-000000000001".into());
+        owner.save(&test_candidate).unwrap();
+        let pool_dir = state_root.join("run/smolvm");
+        let reserved_run_dir = state_root.join("run/graphs").join(&run_id);
+        crate::provider::state::private_directory(&reserved_run_dir).unwrap();
+        let _held_lease = crate::provider::state::Lock::acquire(&pool_dir).unwrap();
+        let contended = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "lw",
+                "op": "graph.inspect",
+                "args": { "run_id": run_id, "startup_wait": true, "report_lease_wait": true }
+            }),
+        );
+        assert_eq!(code(&contended), "E_LEASE_WAIT_FALLBACK", "{contended}");
+        // Session stays open and usable after E_LEASE_WAIT_FALLBACK.
+        let status_after = ask(
+            &mut stream,
+            json!({ "v": 1, "id": "st", "op": "service.status" }),
+        );
+        assert_eq!(status_after["ok"], true, "{status_after}");
+        drop(_held_lease);
+        let _ = std::fs::remove_file(&owner.short_home);
+
+        drop(stream);
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}
+
+#[test]
+fn warm_up_and_image_ensure_warm_ops_advertise_validate_and_fallback_cleanly() {
+    within(move || {
+        let home = Root::new();
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: DEFAULT_DRAIN,
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        let mut stream = connect(&state_root);
+        let greeting = hello(&mut stream);
+        let op_names: Vec<&str> = greeting["result"]["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(op_names.contains(&"runtime.up_warm"));
+        assert!(op_names.contains(&"image.ensure_warm"));
+
+        // Uninitialized pool -> E_NEEDS_FULL_UP, keeping session alive.
+        let cold_up = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "cold-up",
+                "op": "runtime.up_warm",
+                "args": {
+                    "profile": "development",
+                    "internet": true,
+                    "report_lease_wait": true
+                }
+            }),
+        );
+        assert_eq!(code(&cold_up), "E_NEEDS_FULL_UP", "{cold_up}");
+
+        // Empty batch succeeds immediately on image.ensure_warm.
+        let empty_images = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "empty-img",
+                "op": "image.ensure_warm",
+                "args": { "jobs": [], "policy_flags": [] }
+            }),
+        );
+        assert_eq!(empty_images["ok"], true, "{empty_images}");
+        assert_eq!(empty_images["result"]["ok"], true, "{empty_images}");
+        assert_eq!(empty_images["result"]["value"], json!([]));
+
+        // Unloaded image (batch & single) and refresh mode -> E_NEEDS_FULL_IMAGE_ENSURE,
+        // without creating run/image-builds on an uninitialized state root.
+        let batch_miss = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "batch-miss",
+                "op": "image.ensure_warm",
+                "args": {
+                    "jobs": [["alpine:3.20", "native"]],
+                    "policy_flags": []
+                }
+            }),
+        );
+        assert_eq!(
+            code(&batch_miss),
+            "E_NEEDS_FULL_IMAGE_ENSURE",
+            "{batch_miss}"
+        );
+        assert!(!state_root.join("run/image-builds").exists());
+
+        let single_miss = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "single-miss",
+                "op": "image.ensure_warm",
+                "args": {
+                    "jobs": [["alpine:3.20", "native"]],
+                    "policy_flags": [],
+                    "single": true
+                }
+            }),
+        );
+        assert_eq!(
+            code(&single_miss),
+            "E_NEEDS_FULL_IMAGE_ENSURE",
+            "{single_miss}"
+        );
+
+        let refresh_miss = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "refresh-miss",
+                "op": "image.ensure_warm",
+                "args": {
+                    "jobs": [["alpine:3.20", "native"]],
+                    "policy_flags": ["--image-tag-mode", "refresh"]
+                }
+            }),
+        );
+        assert_eq!(
+            code(&refresh_miss),
+            "E_NEEDS_FULL_IMAGE_ENSURE",
+            "{refresh_miss}"
+        );
+
+        // Strict argument validation -> E_BAD_REQUEST.
+        let too_many: Vec<Value> = (0..65)
+            .map(|i| json!([format!("alpine:{i}"), "native"]))
+            .collect();
+        for (op, args) in [
+            ("runtime.up_warm", json!({ "profile": "invalid" })),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "bridges": 1, "minimum_bridges": 1 }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "internet": true, "allow_hosts": ["example.com"] }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "project_share": "/tmp/p" }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "project_share": "relative", "unfiltered_source": true }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "prepared_base": "off" }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "retained_run": "a".repeat(32) }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "unknown": 1 }),
+            ),
+            ("image.ensure_warm", json!({ "jobs": [], "single": true })),
+            (
+                "image.ensure_warm",
+                json!({ "jobs": [["alpine:3.20", "native"], ["nginx:1.27", "native"]], "single": true }),
+            ),
+            ("image.ensure_warm", json!({ "jobs": too_many })),
+            ("image.ensure_warm", json!({ "jobs": [["", "native"]] })),
+            ("image.ensure_warm", json!({ "jobs": [], "unknown": true })),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "bad", "op": op, "args": args }),
+            );
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
+        }
+
+        // Session stays open after all fallback and bad-request replies.
+        let status = ask(
+            &mut stream,
+            json!({ "v": 1, "id": "st", "op": "service.status" }),
+        );
+        assert_eq!(status["ok"], true, "{status}");
+
+        drop(stream);
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}
+
+#[test]
+fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
+    within(move || {
+        let home = Root::new();
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: DEFAULT_DRAIN,
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        let mut stream = connect(&state_root);
+        let greeting = hello(&mut stream);
+        let op_names: Vec<&str> = greeting["result"]["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        for expected in ["runtime.probe", "graph.run_selection", "graph.exec"] {
+            assert!(
+                op_names.contains(&expected),
+                "missing {expected} in {op_names:?}"
+            );
+        }
+        assert!(
+            !op_names.contains(&"graph.refresh_dependencies"),
+            "graph.refresh_dependencies must stay on direct subprocess path: {op_names:?}"
+        );
+
+        let refresh_reply = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "refresh-unknown",
+                "op": "graph.refresh_dependencies",
+                "args": { "run_id": "a".repeat(32) }
+            }),
+        );
+        assert_eq!(code(&refresh_reply), "E_UNKNOWN_OP", "{refresh_reply}");
+
+        // runtime.probe works with default and explicit profiles.
+        for args in [
+            json!({}),
+            json!({ "profile": "development" }),
+            json!({ "profile": "research" }),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "probe", "op": "runtime.probe", "args": args }),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(reply["result"]["ok"].is_boolean(), "{reply}");
+        }
+
+        // Strict validation -> E_BAD_REQUEST for all three ops.
+        let run_id = "a".repeat(32);
+        let hex64 = "b".repeat(64);
+        for (op, args) in [
+            ("runtime.probe", json!({ "profile": "invalid" })),
+            ("runtime.probe", json!({ "unknown": true })),
+            (
+                "graph.run_selection",
+                json!({ "run_id": "bad", "service": "api" }),
+            ),
+            (
+                "graph.run_selection",
+                json!({ "run_id": run_id, "service": "../api" }),
+            ),
+            (
+                "graph.run_selection",
+                json!({ "run_id": run_id, "service": "api", "extra": 1 }),
+            ),
+            ("graph.exec", json!(["non-object-positional-args"])),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": "short",
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["true"],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": [],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["echo", "bad\0arg"],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["a".repeat(16 * 1024 + 1)],
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["true"],
+                    "timeout_seconds": 121,
+                }),
+            ),
+            (
+                "graph.exec",
+                json!({
+                    "run_id": run_id,
+                    "service": "api",
+                    "expect_plan": hex64,
+                    "expect_container": hex64,
+                    "expect_generation": hex64,
+                    "argv": ["true"],
+                    "workdir": "relative/path",
+                }),
+            ),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "bad", "op": op, "args": args }),
+            );
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
+        }
+
+        // Duplicate JSON keys inside raw wire `graph.exec` args must fail closed
+        // with E_BAD_REQUEST (never silently last-key-wins through serde_json::Value).
+        let other_hex64 = "c".repeat(64);
+        for raw_request in [
+            format!(
+                r#"{{"v":1,"id":"dup-plan","op":"graph.exec","args":{{"run_id":"{run_id}","service":"api","expect_plan":"{hex64}","expect_plan":"{other_hex64}","expect_container":"{hex64}","expect_generation":"{hex64}","argv":["true"]}}}}"#
+            ),
+            format!(
+                r#"{{"v":1,"id":"dup-argv","op":"graph.exec","args":{{"run_id":"{run_id}","service":"api","expect_plan":"{hex64}","expect_container":"{hex64}","expect_generation":"{hex64}","argv":["true"],"argv":["false"]}}}}"#
+            ),
+        ] {
+            frame::write(&mut stream, raw_request.as_bytes(), CONTROL_FRAME_LIMIT).unwrap();
+            let raw_reply = frame::read(
+                &mut stream,
+                Duration::from_secs(2),
+                frame::EXEC_RESPONSE_FRAME_LIMIT,
+            )
+            .unwrap();
+            let reply: Value = serde_json::from_slice(&raw_reply).unwrap();
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "raw={raw_request}: {reply}");
+        }
+
+        // Response frame limit is raised only for graph.exec.
+        assert_eq!(
+            response_frame_limit("graph.exec"),
+            frame::EXEC_RESPONSE_FRAME_LIMIT
+        );
+        assert_eq!(
+            response_frame_limit("graph.exec@1"),
+            frame::EXEC_RESPONSE_FRAME_LIMIT
+        );
+        assert_eq!(response_frame_limit("graph.status"), CONTROL_FRAME_LIMIT);
+        assert_eq!(response_frame_limit("runtime.probe"), CONTROL_FRAME_LIMIT);
+
+        // Large (>128 KiB) exec reply round-trips under EXEC_RESPONSE_FRAME_LIMIT
+        // while staying refused under CONTROL_FRAME_LIMIT.
+        let payload = vec![b'x'; CONTROL_FRAME_LIMIT + 32 * 1024];
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let writer_payload = payload.clone();
+        let writer_thread = std::thread::spawn(move || {
+            frame::write(&mut tx, &writer_payload, frame::EXEC_RESPONSE_FRAME_LIMIT).unwrap();
+        });
+        let received = frame::read(
+            &mut rx,
+            Duration::from_secs(2),
+            frame::EXEC_RESPONSE_FRAME_LIMIT,
+        )
+        .unwrap();
+        writer_thread.join().unwrap();
+        assert_eq!(received.len(), payload.len());
+
+        let (mut tx2, mut rx2) = UnixStream::pair().unwrap();
+        let writer_thread2 = std::thread::spawn(move || {
+            let _ = frame::write(&mut tx2, &payload, frame::EXEC_RESPONSE_FRAME_LIMIT);
+        });
+        assert!(matches!(
+            frame::read(&mut rx2, Duration::from_secs(2), CONTROL_FRAME_LIMIT),
+            Err(frame::FrameError::TooLarge(_))
+        ));
+        let _ = writer_thread2.join();
+
+        drop(stream);
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}
+
+#[test]
+fn graph_exec_cancels_on_client_disconnect_while_provider_lease_is_held() {
+    within(move || {
+        // Direct liveness probe check on a UnixStream pair.
+        let (client_pair, server_pair) = UnixStream::pair().unwrap();
+        assert!(!peer_disconnected(&server_pair));
+        drop(client_pair);
+        assert!(peer_disconnected(&server_pair));
+
+        let home = Root::new();
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let _alias_dir = crate::provider::state::LinuxTestAliasDir::new();
+        #[cfg(not(target_os = "macos"))]
+        let mut owner = crate::provider::state::Owner::create_in_alias_dir_for_test(
+            &candidate,
+            crate::provider::Profile::Development,
+            None,
+            Default::default(),
+            None,
+            None,
+            &_alias_dir,
+        )
+        .unwrap();
+        #[cfg(target_os = "macos")]
+        let mut owner = crate::provider::state::Owner::create(
+            &candidate,
+            crate::provider::Profile::Development,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        struct AliasCleanup(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for AliasCleanup {
+            fn drop(&mut self) {
+                if std::fs::read_link(&self.0).is_ok_and(|target| target == self.1) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+        }
+        let _alias_cleanup = AliasCleanup(
+            owner.short_home.clone(),
+            candidate.state_root.join("run/smolvm/home"),
+        );
+        owner.phase = "running".into();
+        owner.guest_boot_id = Some("a1234567-1234-4123-8123-a12345678901".into());
+        owner.save(&candidate).unwrap();
+
+        // Hold the provider lease so graph.exec enters wait_for_acquisition.
+        let held_lease =
+            crate::provider::state::Lock::acquire(&candidate.state_root.join("run/smolvm"))
+                .unwrap();
+
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: Duration::from_secs(10),
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        // Send a valid graph.exec request and immediately disconnect while the
+        // provider lease is held.
+        let mut stream = connect(&state_root);
+        let _ = hello(&mut stream);
+        let req = serde_json::to_vec(&json!({
+            "v": 1,
+            "id": "exec-cancel",
+            "op": "graph.exec",
+            "args": {
+                "run_id": "a".repeat(32),
+                "service": "api",
+                "expect_plan": "b".repeat(64),
+                "expect_container": "c".repeat(64),
+                "expect_generation": "d".repeat(64),
+                "argv": ["true"],
+                "timeout_seconds": 30,
+            }
+        }))
+        .unwrap();
+        frame::write(&mut stream, &req, CONTROL_FRAME_LIMIT).unwrap();
+        // Give the service thread a brief moment to read the frame and enter
+        // provider lease wait, then close the client socket while the lease is
+        // still held.
+        std::thread::sleep(Duration::from_millis(60));
+        drop(stream);
+
+        // Retire the service WHILE the provider lease is still held: because
+        // graph.exec cancels on peer disconnect inside the lease wait loop,
+        // drain completes promptly rather than waiting for COMMAND_REQUEST_LEASE_WAIT.
+        let retire_started = Instant::now();
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+        assert!(
+            retire_started.elapsed() < Duration::from_secs(3),
+            "disconnected graph.exec must cancel during lease wait, took {:?}",
+            retire_started.elapsed()
+        );
+        drop(held_lease);
     });
 }

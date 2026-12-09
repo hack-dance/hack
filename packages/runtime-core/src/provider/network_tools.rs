@@ -4,11 +4,102 @@ use crate::{Candidate, CandidateError};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
+
+const VERIFY_CACHE_CAPACITY: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArchiveStatSnapshot {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
+}
+
+impl ArchiveStatSnapshot {
+    fn from_metadata(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            nlink: m.nlink(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifyCacheKey {
+    path: PathBuf,
+    expected_sha256: String,
+}
+
+#[derive(Default)]
+struct VerifyCache {
+    entries: HashMap<VerifyCacheKey, (ArchiveStatSnapshot, u64)>,
+    clock: u64,
+}
+
+impl VerifyCache {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn matches(&mut self, key: &VerifyCacheKey, stat: ArchiveStatSnapshot) -> bool {
+        let tick = self.next_tick();
+        match self.entries.get_mut(key) {
+            Some((cached, last_used)) if *cached == stat => {
+                *last_used = tick;
+                true
+            }
+            Some(_) => {
+                self.entries.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn insert(&mut self, key: VerifyCacheKey, stat: ArchiveStatSnapshot) {
+        let tick = self.next_tick();
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= VERIFY_CACHE_CAPACITY
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (stat, tick));
+    }
+}
+
+fn verify_cache() -> &'static Mutex<VerifyCache> {
+    static CACHE: OnceLock<Mutex<VerifyCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VerifyCache::default()))
+}
 
 /// Alpine v3.24 `main`/`aarch64` packages, matching the pinned SmolVM agent rootfs
 /// (Alpine 3.24.4, apk-tools 3). Re-pin these with the rootfs whenever the SmolVM pin
@@ -63,6 +154,47 @@ fn read_archive(path: &Path, expected: &str) -> Result<Vec<u8>, CandidateError> 
         return Err(error("Networking archive size or pinned digest mismatch."));
     }
     Ok(bytes)
+}
+
+fn verify_archive_cached(path: &Path, expected: &str) -> Result<(), CandidateError> {
+    let parent = path.parent().expect("archive parent");
+    state::check_private_directory(parent)?;
+    let meta = fs::symlink_metadata(path).map_err(state::io)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.len() > 2 * 1024 * 1024
+    {
+        return Err(error(
+            "Expected a private, singly linked networking archive under 2 MiB.",
+        ));
+    }
+    let stat = ArchiveStatSnapshot::from_metadata(&meta);
+    let cache_key = fs::canonicalize(path).ok().map(|canonical| VerifyCacheKey {
+        path: canonical,
+        expected_sha256: expected.to_owned(),
+    });
+    if let Some(key) = &cache_key
+        && verify_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .matches(key, stat)
+    {
+        return Ok(());
+    }
+    let _ = read_archive(path, expected)?;
+    if let Some(key) = cache_key
+        && fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|after| ArchiveStatSnapshot::from_metadata(&after) == stat)
+    {
+        verify_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, stat);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -151,8 +283,9 @@ fn prepare_packages(
 
 /// Refuse missing or invalid setup before VM creation/start; guest provisioning rechecks bytes.
 pub(super) fn verify(candidate: &Candidate) -> Result<(), CandidateError> {
+    let dir = candidate.state_root.join("providers/network-tools");
     for (name, hash) in PACKAGES {
-        read_archive(&candidate.state_root.join("providers/network-tools").join(name), hash)
+        verify_archive_cached(&dir.join(name), hash)
             .map_err(|_| error("Pinned network tools are missing or invalid. Run runtime prepare-network-tools --directory <private-pinned-apk-directory> before runtime up."))?;
     }
     Ok(())

@@ -1,0 +1,13 @@
+flowchart TD
+  A["hack open in a native-format project"] --> B{"Engine"}
+  B -- "Compose backend" --> C["Saved run, as before"]
+  B -- "native" --> D["Compile the configuration"]
+  D -- "not valid" --> E["E_CONFIG_INVALID"]:::fail
+  D -- "valid" --> F{"routes.http declared?"}
+  F -- "no" --> G["No HTTP route: one line, exit 1"]:::fail
+  F -- "yes" --> H["Read the native HTTPS port"]
+  H --> I{"Route served, HTTPS set?"}
+  I -- "no" --> J["No address yet: the reason hack up gives"]:::fail
+  I -- "yes" --> K{"Target"}
+  K -- "none, www or the route name" --> L["Print or open the address"]:::ok
+  K -- "anything else" --> M["Refused: not the project's route"]:::fail

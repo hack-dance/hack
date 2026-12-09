@@ -224,23 +224,45 @@ test("authored logs refuses --since with --no-follow by name before input or run
 // refused on macOS too, not only by the off-macOS platform gate. `restart
 // --json` is supported on macOS (HACK-2927);
 // tests/native-authored-refusal-codes-cli.test.ts pins it.
+// HACK-3003: the refusal names the flag or form on macOS, and the platform
+// off macOS.
+const RUN_NEEDS =
+  "hack run: it needs one service and a command, as in hack run <service> -- <command>, and --workdir must be an absolute path.";
 test.each(
   [
-    ["run", "web"],
-    ["run", "--profile", "dev", "web", "--", "true"],
-    ["run", "--env", "base", "web", "--", "true"],
-    ["run", "--workdir", "relative", "web", "--", "true"],
-  ].flatMap((args) => PLATFORMS.map((platform) => ({ args, platform })))
+    { args: ["run", "web"], onMacos: RUN_NEEDS },
+    {
+      args: ["run", "--profile", "dev", "web", "--", "true"],
+      onMacos:
+        "hack run: --profile is not supported for a native-format project on the native engine yet.",
+    },
+    {
+      args: ["run", "--env", "base", "web", "--", "true"],
+      onMacos:
+        "hack run: --env is not supported for a native-format project on the native engine yet.",
+    },
+    {
+      args: ["run", "--workdir", "relative", "web", "--", "true"],
+      onMacos: RUN_NEEDS,
+    },
+  ].flatMap((row) => PLATFORMS.map((platform) => ({ ...row, platform })))
 )("source CLI native $args on $platform refuses before compiler or runtime work", async ({
   args,
+  onMacos,
   platform,
 }) => {
   const selected = await fixture();
   const value = await invoke({ selected, args, backend: "native", platform });
   expect(value.code).toBe(1);
   expect(value.stdout + value.stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
+  const onDarwin = platform === "darwin" || process.platform === "darwin";
   expect(value.stdout + value.stderr).toContain(
-    "whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS"
+    onDarwin
+      ? onMacos
+      : "hack run: a native-format project runs on the native engine on macOS only."
+  );
+  expect(value.stdout + value.stderr).toContain(
+    "This request ran no input or runtime operation."
   );
   expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
     false
@@ -400,7 +422,7 @@ test.each([
   expect(refusal[1]).toStartWith(
     process.platform === "darwin"
       ? "E_STARTUP_INCOMPLETE: Native authored startup failed"
-      : "E_NATIVE_PROJECT_UNSUPPORTED: Native authored execution requires"
+      : "E_NATIVE_PROJECT_UNSUPPORTED: hack up: a native-format project runs on the native engine on macOS only."
   );
   const [code, ...sentence] = refusal[1].split(": ");
   expect(value.stdout + value.stderr).toContain(code ?? "missing");
@@ -452,14 +474,18 @@ test.each([
   }
 });
 
-test("source CLI omitted backend retains the existing Compose foreground refusal", async () => {
+test("source CLI omitted backend takes a foreground up to the Compose start, not the native runtime (HACK-3014)", async () => {
   const selected = await fixture();
   const value = await invoke({ selected, args: ["up"] });
   expect(value.code).toBe(1);
-  expect(value.stdout + value.stderr).toContain(
-    "whole-project detached startup"
-  );
+  expect(value.stdout + value.stderr).toContain("E_CONFIG_INVALID");
+  expect(value.stdout + value.stderr).not.toContain(PRIVATE);
+  // The start reads the project: the fixture's file is malformed, so it stops
+  // there, as `hack up --detach` does.
   expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
+    true
+  );
+  expect(await Bun.file(join(selected.root, "runtime-called")).exists()).toBe(
     false
   );
   expect(await readdir(join(selected.root, ".hack"))).toEqual([
@@ -482,21 +508,35 @@ test("source CLI mixed authored families refuse before native dispatch", async (
 });
 
 const macTest = process.platform === "darwin" ? test : test.skip;
-macTest(
-  "ordinary source CLI down with no live hook owner refuses without compiler or runtime work",
-  async () => {
-    const selected = await fixture();
-    const value = await invoke({ selected, args: ["down"], backend: "native" });
-    expect(value.code).toBe(1);
-    expect(value.stdout + value.stderr).toContain("E_LIFECYCLE_FAILED");
-    expect(
-      await Bun.file(join(selected.root, "compiler-called")).exists()
-    ).toBe(false);
-    expect(await readdir(join(selected.root, ".hack"))).toEqual([
-      "hack.project.json",
-    ]);
-  }
-);
+// HACK-2997: a project that was never started has no run folder, and its plain
+// `hack down` says so and exits 0, as it does after an earlier stop. It used to
+// exit 1 with the catch-all stop refusal, which failed a teardown step that
+// runs `hack down` in every project. The stop reads no project input (the
+// fixture's is malformed and the compiler is never called), so a routed and an
+// unrouted project take this same path. The darwin child takes the macOS
+// branches on any host; nothing here needs a runtime.
+test("ordinary source CLI down in a project that was never started says nothing is retained, without compiler or runtime work", async () => {
+  const selected = await fixture();
+  const value = await invoke({
+    selected,
+    args: ["down"],
+    backend: "native",
+    logger: "console",
+    platform: "darwin",
+  });
+  expect(value.stdout + value.stderr).toContain(
+    "Nothing to recover: no native project state is retained for this selection; nothing was changed."
+  );
+  expect(value.stdout + value.stderr).not.toContain("ERROR:");
+  expect(value.stdout + value.stderr).not.toContain("E_LIFECYCLE_FAILED");
+  expect(value.code).toBe(0);
+  expect(await Bun.file(join(selected.root, "compiler-called")).exists()).toBe(
+    false
+  );
+  expect(await readdir(join(selected.root, ".hack"))).toEqual([
+    "hack.project.json",
+  ]);
+});
 
 macTest(
   "source CLI restart with no live hook owner refuses the stop half without compiler or runtime work",

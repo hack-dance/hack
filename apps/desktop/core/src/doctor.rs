@@ -156,7 +156,8 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "native https route"
         | "native disk usage"
         | "native temporary aliases"
-        | "native pool idle" => (Native, Machine),
+        | "native pool idle"
+        | "native start capacity" => (Native, Machine),
         "native settings"
         | "native source size"
         | "amd64 emulation"
@@ -2165,6 +2166,7 @@ mod tests {
             ("native runtime setup", Area::Native, Scope::Machine),
             ("native temporary aliases", Area::Native, Scope::Machine),
             ("native pool idle", Area::Native, Scope::Machine),
+            ("native start capacity", Area::Native, Scope::Machine),
             ("native image builder", Area::Native, Scope::Project),
             ("autostart login service", Area::Daemon, Scope::Machine),
         ] {

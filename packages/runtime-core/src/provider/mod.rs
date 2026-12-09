@@ -98,7 +98,7 @@ pub(crate) use test_executable::{ISOLATED_HANG_GUARD, run_isolated};
 mod test_socket;
 pub use image_load::{load as load_image, load_with as load_image_with};
 mod lifecycle;
-pub use lifecycle::host_filesystem;
+pub use lifecycle::{host_filesystem, run_memory_return_worker};
 mod network_intent;
 mod network_update;
 pub use network_update::{enable_internet, extend_network};
@@ -152,10 +152,10 @@ mod socket_requests;
 pub(crate) mod state;
 mod tree_witness;
 pub use lifecycle::{
-    AfterForcedStop, InterruptedOwners, LiveRuns, PreparedBaseBuilt, RuntimeStatus,
+    AfterForcedStop, InterruptedOwners, LiveRuns, PreparedBaseBuilt, RuntimeStatus, WarmUpOutcome,
     after_forced_stop, build_prepared_base, check_project_share, check_project_share_with_bridges,
     down, prepared_base_status, probe_with_profile, recover, remove_prepared_base,
-    repair_provider_trees, run_project, status, up, up_with_bridge, up_with_capabilities,
+    repair_provider_trees, run_project, status, up, up_warm, up_with_bridge, up_with_capabilities,
     up_with_minimum_bridges, up_with_network_sockets, up_with_prepared_base, up_with_profile,
     up_with_project_share, up_with_retained_project_share, up_with_socket_requests,
     up_with_sockets, upgrade_provider_tree, verify_prepared_base,
@@ -163,6 +163,12 @@ pub use lifecycle::{
 pub use socket_requests::SocketRequests;
 pub use source_transfer::{
     TransferReceipt, publish as publish_source, reconcile as reconcile_source_publication,
+};
+pub mod vm_backend;
+pub use vm_backend::{
+    HackVmmBackend, SelectedVmBackend, SmolVmBackend, VmBackend, VmBackendIdentity, VmBackendKind,
+    VmCommandSpec, VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport,
+    VmStopRequest,
 };
 
 use crate::{Candidate, CandidateError};

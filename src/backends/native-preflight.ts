@@ -655,6 +655,8 @@ export const REVIEW_FAILURE_CODES: ReadonlySet<string> = new Set([
   "native_graph_compile",
   "native_graph_environment",
   "native_graph_subset",
+  // HACK-3008: a refusal of the caller's image pins, which a review never sends.
+  "native_image_pins",
   "normalized_compose_input",
   "registry_changed",
   "serialization_failed",

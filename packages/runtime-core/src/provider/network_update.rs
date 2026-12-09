@@ -739,6 +739,9 @@ mod tests {
         let f = fixture();
         let (mut owner, _) = validate(&f.journal).unwrap();
         owner.process = Some(identity::ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 123,
             start_micros: 456,
             uid: 0,
@@ -767,6 +770,9 @@ mod tests {
         owner.overlay = Some(disk);
         assert!(stopped(&candidate, &owner).is_err());
         owner.process = Some(identity::ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: std::process::id() as i32,
             start_micros: 1,
             uid: 0,

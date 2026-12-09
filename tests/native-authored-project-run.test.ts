@@ -26,6 +26,7 @@ import {
 import { parseNativeAuthoredReceipt } from "../src/backends/native-authored-graph-protocol.ts";
 import {
   withNativeAuthoredProjectAdmission as admit,
+  nativeAuthoredHomeAbsentNothingRetained as homeAbsent,
   loadNativeAuthoredProjectRun as load,
   nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover as nothingToRecover,
@@ -168,6 +169,144 @@ test("missing Ready reaches the stop caller as an unavailable owner through real
     timeoutMs: 5000,
   }).catch((error: unknown) => error);
   expect(failure).toBeInstanceOf(NativeAuthoredStopUnavailableError);
+});
+
+// HACK-2997: a project that was never started has no run folder. Its stop
+// raises the same hint as a folder with no Ready file, so `hack down` answers
+// from its own check of what is retained instead of the catch-all refusal.
+test.each([
+  { name: "no .internal folder", internal: false },
+  { name: "an .internal folder without the run folder", internal: true },
+])("a stop with $name reaches the caller as an unavailable owner and creates nothing", async ({
+  internal,
+}) => {
+  const scope = await fixture();
+  if (internal) {
+    await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  }
+  const failure = await stopNativeAuthoredProject({
+    scope,
+    timeoutMs: 5000,
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(NativeAuthoredStopUnavailableError);
+  expect(await nothingToRecover(scope)).toBe(true);
+  expect(await readdir(scope.projectDir)).toEqual(
+    internal ? [".internal"] : []
+  );
+});
+
+// HACK-2997: only an absent folder is "never started". One that exists but
+// cannot be held as the private store keeps the stop's refusal.
+test.each([
+  {
+    name: "a file",
+    make: (path: string) => writeFile(path, "", { mode: 0o600 }),
+  },
+  {
+    name: "a link to a folder",
+    make: async (path: string) => {
+      await mkdir(`${path}-target`, { mode: 0o700 });
+      await symlink(`${path}-target`, path);
+    },
+  },
+])("a stop whose run folder is $name still refuses as an unsafe artifact", async ({
+  make,
+}) => {
+  const scope = await fixture();
+  await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  await make(join(scope.projectDir, ".internal", "native-authored-runs"));
+  const failure = await stopNativeAuthoredProject({
+    scope,
+    timeoutMs: 5000,
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(NativeAuthoredArtifactError);
+  expect(failure).not.toBeInstanceOf(NativeAuthoredStopUnavailableError);
+});
+
+// HACK-3034: a native home that does not exist yet (no `hack native setup`)
+// holds nothing, so a project with no native run state has nothing for `hack
+// down` to stop. The check only reads: it creates neither the home nor the
+// project's run folder.
+test.each([
+  { name: "no .internal folder", entries: null },
+  { name: "an .internal folder without the run folder", entries: [] },
+  {
+    name: "a run folder with only its ignore file and failed-launch stderr",
+    entries: [
+      ".gitignore",
+      "failed-start-0190a1b2-c3d4-7e5f-8a6b-0c1d2e3f4a5b",
+    ],
+  },
+])("a missing native home with $name retains nothing", async ({ entries }) => {
+  const scope = await fixture();
+  await rm(scope.nativeHome, { recursive: true });
+  if (entries) {
+    await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  }
+  if (entries?.length) {
+    const runs = join(scope.projectDir, ".internal", "native-authored-runs");
+    await mkdir(runs, { mode: 0o700 });
+    await writeFile(join(runs, ".gitignore"), "*\n", { mode: 0o600 });
+    await mkdir(join(runs, entries[1] ?? ""), { mode: 0o700 });
+  }
+  const before = await readdir(scope.projectDir, { recursive: true });
+  expect(await homeAbsent(scope)).toBe(true);
+  expect(await readdir(scope.projectDir, { recursive: true })).toEqual(before);
+  await expect(stat(scope.nativeHome)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+// HACK-3034: only a missing home with no run state qualifies. An existing home
+// keeps the HACK-2997 path, and any other run-folder entry, or a file or link
+// in place of the run folder, is left to the stop and recovery owners.
+test.each([
+  { name: "an existing home", home: true, make: null },
+  {
+    name: "a recorded HTTPS lease",
+    home: false,
+    make: (runs: string) =>
+      writeFile(
+        join(runs, `${"a".repeat(64)}.${"b".repeat(32)}.https-lease.json`),
+        "{}",
+        { mode: 0o600 }
+      ),
+  },
+  {
+    name: "a saved run file",
+    home: false,
+    make: (runs: string) =>
+      writeFile(join(runs, `${"c".repeat(64)}.json`), "{}", { mode: 0o600 }),
+  },
+  {
+    name: "a file in place of the run folder",
+    home: false,
+    make: async (runs: string) => {
+      await rm(runs, { recursive: true });
+      await writeFile(runs, "", { mode: 0o600 });
+    },
+  },
+  {
+    name: "a link in place of the run folder",
+    home: false,
+    make: async (runs: string) => {
+      await rm(runs, { recursive: true });
+      await mkdir(`${runs}-target`, { mode: 0o700 });
+      await symlink(`${runs}-target`, runs);
+    },
+  },
+])("a scope with $name is not reported as retaining nothing", async ({
+  home,
+  make,
+}) => {
+  const scope = await fixture();
+  if (!home) {
+    await rm(scope.nativeHome, { recursive: true });
+  }
+  const runs = join(scope.projectDir, ".internal", "native-authored-runs");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  await make?.(runs);
+  expect(await homeAbsent(scope)).toBe(false);
 });
 
 // HACK-2715 (Codex P2): the live stop raises the owner-exited hint inside the
@@ -1068,6 +1207,61 @@ test("source remains with retained startup or ready evidence and retires after e
     await source.remove();
     expect(await Bun.file(source.path).exists()).toBe(false);
   });
+});
+
+test("HACK-3008: a source carries the image pins it is given, and only well-formed ones", async () => {
+  const pins = {
+    "busybox:1.37.0": `sha256:${"1".repeat(64)}`,
+    [`ghcr.io/example/app@sha256:${"e".repeat(64)}`]: `sha256:${"2".repeat(64)}`,
+  };
+  const pinned = await fixture();
+  await admit(pinned, async (admission) => {
+    const source = await admission.prepareSource({
+      run: "a".repeat(32),
+      metadata: metadata(),
+      imagePins: pins,
+    });
+    expect(JSON.parse(await Bun.file(source.path).text()).image_pins).toEqual(
+      pins
+    );
+    await source.assertFresh();
+  });
+  const plain = await fixture();
+  await admit(plain, async (admission) => {
+    const source = await admission.prepareSource({
+      run: "a".repeat(32),
+      metadata: metadata(),
+    });
+    // Without pins the envelope is what it was: the runtime sees no member.
+    expect(
+      Object.hasOwn(
+        JSON.parse(await Bun.file(source.path).text()),
+        "image_pins"
+      )
+    ).toBe(false);
+  });
+  for (const malformed of [
+    {},
+    { "busybox:1.37.0": "busybox:1.36" },
+    { [`sha256:${"d".repeat(64)}`]: `sha256:${"1".repeat(64)}` },
+    { "bus box": `sha256:${"1".repeat(64)}` },
+    { "busybox:1.37.0": `sha256:${"D".repeat(64)}` },
+  ]) {
+    const opts = await fixture();
+    await admit(opts, async (admission) => {
+      await expect(
+        admission.prepareSource({
+          run: "a".repeat(32),
+          metadata: metadata(),
+          imagePins: malformed as Record<string, string>,
+        })
+      ).rejects.toThrow("unsafe");
+      const root = join(opts.projectDir, ".internal", "native-authored-runs");
+      expect(
+        (await readdir(root)).filter((name) => name.endsWith(".json"))
+      ).toEqual([]);
+    });
+  }
 });
 
 test("source capabilities cannot escape the admission lifetime or replace a same-run source", async () => {

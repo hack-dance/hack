@@ -10,7 +10,10 @@ use hack_config_compiler::{
         Source, SourceMode, Workload, WorktreePolicy,
     },
     process::{Entrypoint, Restart, ShutdownSignal},
-    routing::{HttpProtocol, OpenPreferenceOrigin, RoutingResolution},
+    routing::{
+        DERIVED_OAUTH_ALIAS, HttpProtocol, OpenPreferenceOrigin, ResolvedHttpRoute,
+        RoutingResolution,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +22,17 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Caller-selected private values keyed by workload, then the compiler binding's source key.
 /// Never serialize, log or hash this map into a public identity.
 pub type ManagedValues = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Authored image references the caller resolved, each to the immutable
+/// `sha256:` content ID it found or pulled (HACK-3008). The consumer runs
+/// content IDs only; a caller that resolved a tag or a `repository@sha256:`
+/// digest hands the result over here, and the review binds it (see
+/// [`ReviewIdentity::image_pins_hash`]). Never a credential or a registry
+/// request: the consumer pulls nothing.
+pub type ImagePins = BTreeMap<String, String>;
+
+const MAX_IMAGE_PINS: usize = 256;
+const MAX_IMAGE_REFERENCE_BYTES: usize = 512;
 
 /// Compiler metadata request and private delivery remain independent inputs.
 pub struct CompileOptions<'a> {
@@ -50,6 +64,9 @@ pub struct NativeInputs {
     pub managed_environment: ManagedValues,
     /// The one route a publishing graph owner admitted; see [`RoutePermit`].
     pub route: Option<RouteIntent>,
+    /// Set once [`NativeInputs::pin_images`] replaced authored references
+    /// with the caller's content IDs; the hash of exactly those pins.
+    pub image_pins_hash: Option<String>,
 }
 
 /// Compiler-selected logical topology, without physical engine identities.
@@ -70,6 +87,13 @@ pub struct ReviewIdentity {
     pub local_resolution_hash: String,
     pub environment_policy_hash: String,
     pub selected_profiles: Vec<String>,
+    /// Present only when the caller pinned authored image references to
+    /// content IDs (HACK-3008): the hash of the reference-to-ID map. A review
+    /// with other pins, or with none, is a different review, so an owner that
+    /// was told one review cannot run another image for the same authored
+    /// files. Absent, the identity serializes exactly as it did before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pins_hash: Option<String>,
 }
 impl NativeInputs {
     pub fn review_identity(&self) -> ReviewIdentity {
@@ -78,8 +102,73 @@ impl NativeInputs {
             local_resolution_hash: self.local_resolution.resolution_hash.clone(),
             environment_policy_hash: self.environment_policy_hash.clone(),
             selected_profiles: self.selected_profiles.clone(),
+            image_pins_hash: self.image_pins_hash.clone(),
         }
     }
+    /// Run each workload whose authored image is a pinned reference from the
+    /// caller's content ID, and bind the pins into the review identity.
+    ///
+    /// Every pin must name the authored image of a selected workload; a pin
+    /// that names none is stale or mistaken and refuses. A workload that is
+    /// not pinned keeps its authored image, and the consumer still refuses
+    /// one that is not a content ID. An empty map changes nothing.
+    pub(crate) fn pin_images(&mut self, pins: &ImagePins) -> Result<(), CandidateError> {
+        if pins.is_empty() {
+            return Ok(());
+        }
+        if self.image_pins_hash.is_some() || !valid_image_pins(pins) {
+            return Err(image_pins_refused());
+        }
+        let mut used = BTreeSet::new();
+        for workload in self.workloads.values_mut() {
+            if let Some((reference, id)) = pins.get_key_value(&workload.image) {
+                used.insert(reference);
+                workload.image = id.clone();
+            }
+        }
+        if used.len() != pins.len() {
+            return Err(image_pins_refused());
+        }
+        let bytes = serde_json::to_vec(pins).map_err(|_| image_pins_refused())?;
+        let mut hash = Sha256::new();
+        hash.update(b"hack.native-image-pins/v1\0");
+        hash.update(bytes);
+        self.image_pins_hash = Some(format!("{:x}", crate::Hex(hash.finalize())));
+        Ok(())
+    }
+}
+
+fn image_pins_refused() -> CandidateError {
+    CandidateError::new(
+        "native_image_pins",
+        "Native image pins require one immutable sha256 content ID for each authored image reference of a selected workload, and no other entry; values omitted.",
+    )
+}
+fn content_id(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+/// A tag or repository-digest reference a caller may pin: bounded, plain
+/// reference characters, and never text that reads as a content ID.
+fn pinnable_reference(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IMAGE_REFERENCE_BYTES
+        && !value.starts_with("sha256:")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/@-_".contains(&byte))
+}
+/// Whether a caller's pins have the closed shape. Which workloads they name
+/// is checked when they are applied ([`NativeInputs::pin_images`]).
+pub fn valid_image_pins(pins: &ImagePins) -> bool {
+    pins.len() <= MAX_IMAGE_PINS
+        && pins
+            .iter()
+            .all(|(reference, id)| pinnable_reference(reference) && content_id(id))
 }
 
 fn policy_hash(plan: &Plan, bindings: &EnvironmentPlan) -> Result<String, CandidateError> {
@@ -163,8 +252,9 @@ fn refused() -> CandidateError {
 ///
 /// This is intent only. It claims no slot, publication, readiness or HTTPS
 /// lease, and [`compile`] and [`review`] still refuse a project that sets
-/// `routes`: no native graph owner publishes a route yet, and a start whose
-/// host never answers is worse than the refusal.
+/// `routes`: only a graph owner that publishes the route admits it (see
+/// [`RoutePermit`]), because a start whose host never answers is worse than
+/// the refusal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteIntent {
@@ -173,22 +263,93 @@ pub struct RouteIntent {
     pub routing: super::RoutingPlan,
 }
 
-/// Lower the compiler's resolved routing into the one route shape the native
-/// graph will publish first: exactly one `routes.http` entry, on the project
-/// hostname, to a plain-HTTP port of a selected service, on an HTTPS origin
-/// with the default port.
+/// The second origin of the supported route (HACK-3048): the alias the
+/// compiler derives from `oauth.enabled`, or `None` when the route has the
+/// project origin only.
+///
+/// Admitted is exactly what the compiler writes for a derived alias: the
+/// resolution names it under `oauth`, selects it as the OAuth alias, and the
+/// route carries it under the same name with the same origin. A derived alias
+/// equal to the project origin is the same host and adds nothing. Every other
+/// alias refuses: one the project authors (`routes.aliases`,
+/// `routes.oauth_alias`), an alias in the resolution of a plan that does not
+/// enable `oauth`, and a resolution that disagrees with itself. A resolution
+/// without a derived alias adds no host, whatever the plan says.
+fn derived_alias_origin<'a>(
+    plan: &Plan,
+    resolution: &'a RoutingResolution,
+    resolved: &ResolvedHttpRoute,
+) -> Result<Option<&'a str>, CandidateError> {
+    let unaliased = resolution.aliases.is_empty()
+        && resolution.oauth_alias.is_none()
+        && resolved.aliases.is_empty();
+    let Some(derived) = resolution.derived_oauth_alias.as_deref() else {
+        return if unaliased { Ok(None) } else { Err(refused()) };
+    };
+    // Bind the alias to the authored plan, not only to the resolution.
+    if plan
+        .oauth
+        .as_ref()
+        .is_none_or(|oauth| oauth.enabled != Some(true))
+    {
+        return Err(refused());
+    }
+    if derived == resolution.project_origin {
+        return if unaliased { Ok(None) } else { Err(refused()) };
+    }
+    let only_derived = |aliases: &BTreeMap<String, String>| {
+        aliases.len() == 1 && aliases.get(DERIVED_OAUTH_ALIAS).map(String::as_str) == Some(derived)
+    };
+    if resolution.oauth_alias.as_deref() != Some(DERIVED_OAUTH_ALIAS)
+        || !only_derived(&resolution.aliases)
+        || !only_derived(&resolved.aliases)
+    {
+        return Err(refused());
+    }
+    Ok(Some(derived))
+}
+
+/// The canonical DNS name of an HTTPS origin on the default port. An origin
+/// with a port, path, userinfo, wildcard or IP address is not one, so the
+/// publication normalizer refuses it.
+fn origin_hostname(origin: &str) -> Result<&str, CandidateError> {
+    let host = origin.strip_prefix("https://").ok_or_else(refused)?;
+    if crate::provider::publication::normalize_hostname(host)
+        .ok()
+        .as_deref()
+        != Some(host)
+    {
+        return Err(refused());
+    }
+    Ok(host)
+}
+
+/// Lower the compiler's resolved routing into the route shape the native
+/// graph publishes: exactly one `routes.http` entry, on the project hostname,
+/// to a plain-HTTP port of a selected service, on an HTTPS origin with the
+/// default port. With `oauth.enabled` the route also has the alias origin the
+/// compiler derives (HACK-3048), so its hostnames are the project host and
+/// the alias host, sorted; see [`derived_alias_origin`].
+///
+/// A branch instance (HACK-3048) has the same shape on its own hosts: the
+/// compiler qualifies the project origin and the derived alias with the
+/// branch (`<branch>.<project>.<domain>`, `<branch>.<dev_host>`), and a
+/// pinned `routes.origin` stays pinned. The request's branch is the run's
+/// own (the selection writes `branch` from the instance it plans), so the
+/// hosts never name another instance of the project.
 ///
 /// `Ok(None)` means the project declares no routing at all. Every other shape
 /// refuses with `native_graph_subset`: more than one route, another hostname,
-/// an alias (authored or derived from `oauth`), an `open` preference (authored
-/// or worktree-local), a branch instance, an HTTPS upstream, an inactive or job
-/// target, or a missing resolution.
+/// an authored alias (`routes.aliases`, `routes.oauth_alias`), an `open`
+/// preference (authored or worktree-local), an HTTPS upstream, an inactive or
+/// job target, or a missing resolution.
 ///
 /// `plan` and `resolution` must come from the same compiler call, as
 /// [`review_route`] supplies them. The checks catch a pair that disagrees on
-/// the route's name, service, port, protocol or hostname kind, but two plans
-/// that differ only in their project origin accept each other's resolution;
-/// the caller's review identity binds that. Pure: no provider, DNS or TLS effect.
+/// the route's name, service, port, protocol, hostname kind or alias, but two
+/// plans that differ only in their project origin accept each other's
+/// resolution; the caller's review identity binds that. Pure: no provider,
+/// DNS or TLS effect.
 pub fn route_intent(
     plan: &Plan,
     resolution: Option<&RoutingResolution>,
@@ -212,10 +373,6 @@ pub fn route_intent(
         || name != resolved_name
         || !routes.aliases.is_empty()
         || routes.oauth_alias.is_some()
-        || !resolution.aliases.is_empty()
-        || resolution.oauth_alias.is_some()
-        || resolution.derived_oauth_alias.is_some()
-        || resolution.branch.is_some()
         // A worktree-local `open` preference never reaches `plan.open`.
         || !matches!(
             resolution.open_preference_origin,
@@ -223,7 +380,6 @@ pub fn route_intent(
         )
         // Bind the hostname to the authored plan, not only to the resolution.
         || authored.hostname != "project"
-        || !resolved.aliases.is_empty()
         || !matches!(authored.protocol, HttpProtocol::Http)
         || !matches!(resolved.protocol, HttpProtocol::Http)
         || authored.service != resolved.service
@@ -234,23 +390,17 @@ pub fn route_intent(
     {
         return Err(refused());
     }
-    // An origin with a port, path, userinfo, wildcard or IP address is not a
-    // canonical DNS name, so the publication normalizer refuses it.
-    let host = resolved
-        .origin
-        .strip_prefix("https://")
-        .ok_or_else(refused)?;
-    if crate::provider::publication::normalize_hostname(host)
-        .ok()
-        .as_deref()
-        != Some(host)
-    {
-        return Err(refused());
-    }
+    let alias = derived_alias_origin(plan, resolution, resolved)?;
+    // Sorted and distinct, as the publication and the frontend require them.
+    let hostnames: BTreeSet<String> = [Some(resolved.origin.as_str()), alias]
+        .into_iter()
+        .flatten()
+        .map(|origin| origin_hostname(origin).map(str::to_owned))
+        .collect::<Result<_, _>>()?;
     Ok(Some(RouteIntent {
         service: resolved.service.clone(),
         routing: super::RoutingPlan {
-            hostnames: vec![host.to_owned()],
+            hostnames: hostnames.into_iter().collect(),
             port: resolved.port,
         },
     }))
@@ -457,7 +607,8 @@ pub(crate) fn review_inputs(
 /// Admits the one supported route shape (see [`route_intent`]) into
 /// [`NativeInputs`]. Issued only by a graph owner that publishes the route and
 /// reports ready after it, so the ordinary [`compile`] and [`review`] entry
-/// points keep refusing every project that sets `routes`.
+/// points keep refusing every project that sets `routes`. A hook owner is such
+/// an owner too (see [`compile_frontend_routed`]).
 pub(crate) struct RoutePermit(());
 impl RoutePermit {
     pub(crate) fn publishing_owner() -> Self {
@@ -529,6 +680,31 @@ pub(crate) fn review_frontend(
     hooks: &FrontendHooks,
 ) -> Result<NativeInputs, CandidateError> {
     compile_inputs(request, profiles, None, Some(hooks), None)
+}
+/// [`compile_frontend`] for a hook owner that also publishes the project's
+/// one route (HACK-2947). The hook capability and the route permit are
+/// checked independently; a capability with host processes refuses.
+pub(crate) fn compile_frontend_routed(
+    options: CompileOptions<'_>,
+    hooks: &FrontendHooks,
+    permit: &RoutePermit,
+) -> Result<NativeInputs, CandidateError> {
+    compile_inputs(
+        options.request,
+        options.profiles,
+        Some(options.managed_values),
+        Some(hooks),
+        Some(permit),
+    )
+}
+/// [`review_frontend`] for a hook owner that also publishes the project's route.
+pub(crate) fn review_frontend_routed(
+    request: &[u8],
+    profiles: &[String],
+    hooks: &FrontendHooks,
+    permit: &RoutePermit,
+) -> Result<NativeInputs, CandidateError> {
+    compile_inputs(request, profiles, None, Some(hooks), Some(permit))
 }
 
 #[cfg(test)]
@@ -607,7 +783,11 @@ fn compile_inputs(
         return Err(refused());
     }
     // Only a publishing owner admits a route, and only the one supported shape;
-    // any other routing refuses here before a private copy is made.
+    // any other routing refuses here before a private copy is made. A hook
+    // owner may publish too (HACK-2947); an owner with host processes may not.
+    if publishing.is_some() && frontend.is_some_and(|owner| owner.processes.is_some()) {
+        return Err(refused());
+    }
     let route = match publishing {
         Some(_) => route_intent(&plan, routing_resolution.as_deref())?,
         None => None,
@@ -787,6 +967,7 @@ fn compile_inputs(
         host: plan.host,
         managed_environment,
         route,
+        image_pins_hash: None,
     })
 }
 

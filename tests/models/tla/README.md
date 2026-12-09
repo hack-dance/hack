@@ -960,6 +960,16 @@ whatever its owner or boot) and changes nothing (`RuntimeDownRefused`). Only
 every `runtime down` did before. The refusal is checked under the provider lease, which
 graph starts take before they write a live receipt, so the check and the stop are one
 step. `NoDownOverLiveRun` says a plain down never stopped the pool under a live run.
+In code, opt-in Compose sleep phases (`sleep-intent`, `sleeping`, `wake-intent`) are
+likewise treated as live runs by plain `runtime down` refusal (`Stop`) and by cross-boot
+dead-owner recovery (`RecoverStopped`): same-boot `graph wake` refuses ended boots so
+ended-boot sleeping receipts route through recovery, and cross-boot cleanup clears
+prior-boot `sleep_pending`/`wake_pending` markers (admitted as monotonic cleanup progress
+by `cleanup_enrollment::matches_cleanup_progress` so interrupted cross-boot recovery can
+retry cleanly) before thawing/removing containers (because the prior boot's Docker engine
+cannot deliver late pause/unpause requests after reboot). Those sleep phases are outside
+the 210-state model and covered by `provider::graph::sleep::tests`,
+`provider::graph::cleanup_enrollment::tests`, and `provider::graph::dead_owner_cleanup::tests`.
 
 What this part of the model does and does not prove:
 
@@ -1014,7 +1024,8 @@ boot (`OwnerStopsEndedBoot`); and `hack down` starts a stopped pool only when th
 run's receipt shows its cleanup can proceed (`NativeChecksFirst`, invariant
 `NoWastedPoolStart`). A native run of an ended boot is not live (`NativeLive`), so it
 keeps no plain `runtime down` refused and no idle check failing. `NativeRuntimeUp`
-fires only where the code names `runtime up`: a start refused on a stopped pool.
+fires only where a start on a stopped pool could go on: nothing of an earlier run is
+left.
 
 The second review round adds two switches, from the review and from a real-VM run at
 `c1dfac73` where a native owner outlived `runtime down --force`.
@@ -1055,6 +1066,26 @@ The second review round adds two switches, from the review and from a real-VM ru
   runs no down hook on the ended pool, and the recovery after Removed retires its host
   processes and hook journal as after any crash.
 
+HACK-3007 (seen on a real VM): a native-authored `hack up` needed a pool that was
+already running. On a stopped one, and in a home with no VM yet, it refused with
+"Native runtime is not running" and named no command that starts it, while a
+Compose-format project in the same home started the VM. Until then the model
+counted a `runtime up` typed by hand as that step. `NativeUpStartsPool` is the
+change: the start itself starts a pool that is not running (`NativeRuntimeUp`:
+`runtime up`, which creates the VM when `boot = 0`), after the existing
+`runtime recover` when the provider died (`NativeUpRecoversCrash`), and then starts
+as on a running pool (`NativeStart`). These are separate requests in the CLI and
+separate steps here, so a fault may stop the pool between them; the start then
+refuses and the same command starts the pool again. Invariant `NativeUpActs`:
+whenever nothing of the native project's run is left, its own `hack up` acts,
+whatever the pool's state. The control `native-up-stopped-pool` keeps the first
+boot of a home and refuses every later stopped or crashed pool. It cannot refuse
+the first boot as the code before HACK-3007 did: that violation is in the initial
+state, which the runner does not take as a witness. A `runtime up` that fails (the
+host has too little free disk or memory, or the pool needs `hack native recover`)
+is not a state here: the start refuses with nothing of the project started and the
+pool as it was.
+
 `NoDeadEnd` says that from every reachable state some named command can act, or
 the owner is still noticing its guest is gone. `Recovers` (`[]<>Settled` under weak
 fairness of the user commands) says the project keeps reaching up or down. Up means
@@ -1064,7 +1095,7 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | Control | Switches | Result |
 | --- | --- | --- |
 | `positive` | stopped-pool recovery and recovery from any earlier boot; something else may boot the pool; a fault may strike between a recovery's boot and its graph recovery | 210 states; `NoDeadEnd`, `CanComeUp`, `BootBoundUnreached`, `NoDownOverLiveRun` and `Recovers` hold |
-| `two-projects` | `positive` plus the native-authored project, with every HACK-2715 part and its review fixes; the native run may start, be caught mid-start, and keep boot-bound state | 12290 states; `NoDeadEnd`, `CanComeUp`, `NativeCanComeUp`, `NoWastedPoolStart`, `DownConfirms`, `NoOwnerLeftByForce`, `NativeDownActs`, `BootBoundUnreached`, `NoDownOverLiveRun`, `Recovers` and `NativeRecovers` hold |
+| `two-projects` | `positive` plus the native-authored project, with every HACK-2715 part and its review fixes; the native run may start, be caught mid-start, and keep boot-bound state | 12290 states; `NoDeadEnd`, `CanComeUp`, `NativeCanComeUp`, `NoWastedPoolStart`, `DownConfirms`, `NoOwnerLeftByForce`, `NativeDownActs`, `NativeUpActs`, `BootBoundUnreached`, `NoDownOverLiveRun`, `Recovers` and `NativeRecovers` hold |
 | `admission-ended-boot` | `two-projects`, but admission refuses the native run of an ended boot (`AdmitEndedBoot = FALSE`, `next` before HACK-2715) | `CanComeUp` fails: the native run (ready or mid-start) of an earlier boot, and the Compose start is refused |
 | `native-same-boot` | `two-projects`, but the native recovery accepts only its own boot (`NativeCrossBoot = FALSE`) | `NativeCanComeUp` fails: pool running in a later boot, the native run left, `nowner = "dead"` |
 | `native-stopped-pool` | `two-projects`, but the native `hack down` does not start a stopped pool (`NativeStartsPool = FALSE`) | `NativeCanComeUp` fails: pool stopped, the native run left |
@@ -1077,6 +1108,7 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | `hook-owner-exits-released` | `two-projects`, but a project with lifecycle hooks (`nhooks`) still returns through its hook path and releases its admission lock (`HookExitsAsCrash = FALSE`, c0e29741) | `NativeCanComeUp` fails: `nowner = "gone"`, `nrun = "ready"`, `nhooks = TRUE` |
 | `owner-exits-released` | `two-projects`, but an owner whose pool boot ended returns normally and releases its admission lock (`ExitsAsCrash = FALSE`, 3c88966f) | `NativeCanComeUp` fails: `nowner = "gone"`, `nrun = "ready"`, and nothing recovers the run |
 | `native-down-on-crash` | `two-projects`, but `hack down` does not recover a pool whose provider died, and owners do not see a dead provider (`CrashSeen = FALSE`) | `NativeDownActs` fails: `pool = "crashed"` with the native run left, and only `hack native recover` acts |
+| `native-up-stopped-pool` | `two-projects`, but the native `hack up` does not start a stopped pool or recover a crashed one after the first boot (`NativeUpStartsPool = FALSE`, the code before HACK-3007 for a VM that exists) | `NativeUpActs` fails: pool stopped (or crashed) in boot 1, nothing of the native run left, and its `hack up` cannot act |
 | `negative` | `next` before HACK-2456 | `NoDeadEnd` fails in an `OwnerCrash` or `OwnerNotices` state: stopped pool, ready run, dead owner, publication left |
 | `by-hand` | `next`, counting an unnamed `runtime up` | fails in a `RuntimeUp` state with `boot = 3`, `runBoot = 1` |
 | `strict` | stopped-pool recovery with the old predecessor-only rule, while something else boots the pool | fails in `RecoverStopped` (or `RuntimeUp`) with `boot = 3`, `runBoot = 1` |
@@ -1090,6 +1122,9 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | `idle-restart` | `positive`, plus another project's `up` that stops the running pool to add its share when the pool is idle (`IdleRestart`, HACK-2535) | passes: `NoDeadEnd`, `Recovers` and `NoRestartOverLiveRun` (a run that became live before the stop is never stopped by it) |
 | `down-no-refusal` | `positive`, but a plain `runtime down` stops the pool under a live run (`DownRefuses = FALSE`, `next` before HACK-2477) | `NoDownOverLiveRun` fails in a `RuntimeDown` state: pool stopped, run ready, `downOverLive = TRUE` |
 | `idle-restart-one-check` | `idle-restart` without the second idle check right before the guest stops (`SecondCheck = FALSE`) | `NoRestartOverLiveRun` fails: a start that took no lease and turned live between the first check and the stop is stopped. In the code every start takes the lease the stop holds, so this shows what the second check guards on its own, not a race the code has |
+| `delayed-reclaim` | `positive`, plus delayed post-down guest memory return with separated dispatch and guest completion (`DelayedReclaim`, `ReclaimRecheck`, `ReclaimFence`, PR #1378) | 471 states; passes: `NoDeadEnd`, `Recovers` and `NoReclaimOverLiveRun` (a delayed reclaim never executes over a live run or a later boot, even if the host worker times out or dies before guest completion) |
+| `delayed-reclaim-no-recheck` | `delayed-reclaim` without the effect-boundary idle and boot recheck (`ReclaimRecheck = FALSE`) | `NoReclaimOverLiveRun` fails: a project that started during the 15 s debounce window has its shared file cache dropped and memory compacted underneath it |
+| `delayed-reclaim-no-fence` | `delayed-reclaim` without the same-boot `dispatched` admission fence (`ReclaimFence = FALSE`) | `NoReclaimOverLiveRun` fails: a worker that times out or exits while kernel-blocked reclaim is in flight lets a new run enter on the same boot before the guest reclaim finishes |
 
 `Recovers` also fails on `next` (TLC exit 13: the behavior stutters in the dead end).
 That is checked by hand, because the runner's controls are invariant violations only.
@@ -1126,6 +1161,7 @@ and absent-publication cleanup after a host reboot.
 | `OwnerRetire` | `native-https-owner-server.ts` pool-boot check (`native-https-pool-boot.ts`), which retires through `failOwner` and keeps the configuration and lease |
 | `TimeWaitEnds`, `Listen`, `ListenerExits`, `PortClaimable` | the shared HTTPS port after the owner's Caddy stops: TIME_WAIT expires on its own, or another process listens and later stops. The archive claims the port through `https_recovery::port_absent`: with `ReuseBind` (HACK-2550) it binds with `SO_REUSEADDR` (never `SO_REUSEPORT`), so TIME_WAIT does not block it, and it binds the wildcard, the loopback and every interface address from `getifaddrs` exactly, so another listener on any of them refuses it; the addresses are listed again after binding and must match. Otherwise it falls back to the strict claim, which waits for TIME_WAIT to end |
 | `RestartCheck`, `RestartStop`, `RestartRefused` | another project's `up` needs a share the running pool lacks (HACK-2535). `share_update::add_project_share_stopping_idle_pool` stops the pool through `lifecycle::stop_idle_pool`, which checks `pool_users::require_idle` under the provider lease and again right before `guest_stop`, and releases the host side (managed hostname authority, publishers) only after that second check; the lease is held from the first check to the stop, and graph starts take it before they write a live receipt. The model is deliberately more permissive: it lets a start turn live between the checks, so `idle-restart-one-check` shows what the second check guards on its own. The share is then added to the stopped pool and that `up` boots it (`RuntimeUp`) |
+| `ReclaimSchedule`, `ReclaimDispatch`, `ReclaimEffectFinish`, `ReclaimAck`, `ReclaimCancel`, `ReclaimClearEnded` | delayed post-down memory return (PR #1378). `OwnedGuest::drop` schedules `memory-return.json` (`phase = "scheduled"`, `lifecycle/memory_return.rs::schedule_if_idle`) under the provider lease when a cleanup connection leaves the pool idle and launches `--internal-memory-return-worker`; read-only/cleanup connections (`enforce_budget == false`, including `hack down`'s final `graph inspect`) preserve the scheduled timer. After the 15 s debounce (extended on re-trigger), `execute_reclaim_if_idle` acquires the host provider lease non-blockingly, re-verifies owner/boot identity and live idleness (`pool_users::require_idle` + `image_build::require_no_active_build`), persists a durable boot-bound `phase = "dispatched"` fence BEFORE sending the guest RPC, and clears that fence ONLY after receiving the affirmative `memory-return-reclaimed-v1` reply (after `sync` + writable kernel knob) or after the VM boot ends (`finish_stopped`, `down_observed` on a stopped pool, or fresh boot). Work-admitting connections (`OwnedGuest::connect`, `running_start::resume_leased_inner`, `start_pool` reattach) call `require_settled_for_admission`, which cancels `scheduled` timers and fails closed (`memory_return_uncertain`) if a same-boot `dispatched` fence remains unsettled |
 | `FinishCompleted` | the same archive after the recovery's boot ended (HACK-2550, z338, z282): `HttpsArchiveGuard` admits the completed intent from any boot, and `host_relay::inspect_cleanup_completed` with `bridges::cleanup::read_completed_recovery` admit its bridge selection by the run's own evidence; everything else is observed in the current boot |
 | `Finalize` | the frontend finalization's `recoverNativeHttpsLease`: release through a live owner of this boot, or `runtime archive-previous-boot-shared-https` (`provider/shared_https_recovery.rs`), whose quiescence proof is `prove_quiescence` plus `await_owner_exit` |
 | `RecoverStopped` (finalization) | `deadOwnerOfLiveRun` in `native-project-down.ts`: a retained stop with no owner and an interrupted frontend lifetime |
@@ -2251,7 +2287,20 @@ exact child reaping plus durable journal publication are atomic assumptions; nat
 No fairness/eventual recovery is claimed.
 Atomic journal steps, identity and exit observations are assumptions here; real
 process tests, legacy journal and opt-in published-port VM fixtures, source
-compilation and Apple Silicon VM qualification remain separate evidence. This
+compilation and Apple Silicon VM qualification remain separate evidence.
+For opt-in sleeping Compose runs (`sleep-intent`, `sleeping`, `wake-intent`,
+`reconciled-cleanup-only`, or unsettled `sleep_pending`/`wake_pending`),
+`HostRelayRuntime::cleanup` runs `sleep::thaw_for_cleanup` under the held provider
+lease before `StopPublisher` (`stop_relay_listener`) and `CleanupGuest`
+(`cleanup-intent`/container removal): when crash-ambiguous `sleep_pending`/`wake_pending`
+entries remain, it commits `reconciled-cleanup-only` before relay cleanup enrollment (so
+an empty pending set in `reconciled-cleanup-only` still enters the thaw gate), defers
+pending-set clearing on non-sleep cleanup phases such as `cleanup-intent` until
+inspection confirms no container is paused, and settles those markers once containers are
+confirmed removed, while `private_child.rs` refuses `docker exec` stop against a paused
+container; those sleep transitions are outside this 168-state model and covered by
+`startup::runtime::sleep_cleanup_tests`, `private_child::tests`,
+`cleanup_enrollment::tests`, `dead_owner_cleanup::tests`, and `sleep::tests`. This
 model abstracts the audited predecessor-boot proof and does not cover provider-loss
 detection, concrete boot identity, host frontend hooks or filesystem power-loss
 durability.
@@ -2515,41 +2564,66 @@ and report confirmed cancellation without an owner reply.
 
 `native-route-publication/RoutePublication.tla` (HACK-2908) bounds one
 native-format run with one HTTP route, its foreground owner, one publisher
-child and the run's cleanup. `GraphReady` is the committed `ReadyObserved`
+child and the run's cleanup. The route has the hosts in `Hosts`, checked with
+two: the project host and the OAuth alias host that `oauth.enabled` derives
+(HACK-3048). One reservation, one relay slot and one publisher serve both. `GraphReady` is the committed `ReadyObserved`
 receipt of `runtime::run_guarded`. `Reserve` is `bridges::reserve_native_route`,
 which admits only a ready run; `Relay` is `bridges::start_bridges`; `Launch` is
 the owner spawning the same `graph publish-bridge` child a Compose-format owner
-spawns; `Observe` is `publication::lookup_hostname` naming this run and
-reservation. `Report` is the owner's ready line in
-`native/foreground.rs` `serve_with_storage_tool`, which runs only after
-`native/foreground/route.rs` `publish` returns. `PublisherExit` is the child
+spawns, with every host of the route; `Observe(h)` is
+`publication::lookup_hostname` naming this run and reservation for host `h`.
+`Report` is the owner's ready line in `native/foreground.rs`
+`serve_with_storage_tool`, which runs only after `native/foreground/route.rs`
+`publish` returns, and `publish` returns only once every host was observed. `PublisherExit` is the child
 exiting on its own; `OwnerLost` is the owner process being killed.
 
 `BeginCleanup` is the start of the run's cleanup, by the owner (signal, refused
 publication, lost route) or by the dead-owner recovery; a live owner first binds
 an already-observed exit to the publication journal (`Published::before_cleanup`,
 `publication::reap_child`). `Release` is `bridges::release_native_route` inside
-`runtime::cleanup_inner`, under the cleanup's provider lease: the host
-publication retires, then the relay stops and the slot is dropped.
+`runtime::cleanup_inner`, under the cleanup's provider lease: the publication
+of every host of the reservation retires, then the relay stops and the slot is
+dropped.
 `StopContainers` is `cleanup_using_guarded`. `Reap` is `Published::reap`, after
 the cleanup returned; the owner never signals the publisher.
 
-The positive configuration explores 83 states and checks `TypeOK`,
-`NoReadyWithoutRoute` (the ready line follows an observed publication),
-`NoStopBeforeRelease` (no container stops while the run holds a slot or a host
-publication) and `NoUnboundExit` (a live owner's cleanup never passes a
-publisher that exited on its own without its bound exit). `negative.cfg` drops
+Another instance of the same project runs beside this one (HACK-3048 slice 2):
+the base instance, or a branch instance started with `hack up --branch`. Its
+hosts are `OtherHosts`; `OtherClaim` and `OtherRelease` are its own launch and
+cleanup, under its own reservation and slot. The compiler qualifies a branch
+instance's hosts with its branch (`<branch>.<project>.<domain>`), so the
+positive configuration checks two disjoint host sets. `ClaimGuard` is the
+registry's claim check at launch (`check_hostname_change`, the
+`hostname_claim_conflict` refusal): neither instance launches a host the other
+graph owns.
+
+The positive configuration explores 210 states (105 for the run alone, 83 with
+one host, as before HACK-3048) and checks `TypeOK`,
+`NoReadyWithoutRoute` (the ready line follows an observed publication of every
+host), `NoStopBeforeRelease` (no container stops while the run holds a slot or
+any host publication), `NoUnboundExit` (a live owner's cleanup never passes a
+publisher that exited on its own without its bound exit) and `NoSharedHost` (no
+host is published for both instances). `negative.cfg` drops
 the publish-before-ready guard and must violate `NoReadyWithoutRoute` at
-`Report`. `stop-before-release.cfg` lets containers stop first and must violate
+`Report`. `one-host-ready.cfg` lets the ready line follow the publication of
+one host only and must violate `NoReadyWithoutRoute` at `Report`, with the
+other host still launched. `stop-before-release.cfg` lets containers stop first and must violate
 `NoStopBeforeRelease` at `StopContainers`. `unbound-exit.cfg` drops the bind and
 must violate `NoUnboundExit` at `Release`. `retirement-reachable.cfg` must reach
-a complete retirement, so the guards do not block it.
+a complete retirement, so the guards do not block it. `shared-host.cfg` gives
+the other instance this run's own hosts and drops the claim check, and must
+violate `NoSharedHost`. `unqualified-alone.cfg` keeps the check with the shared
+hosts and passes in 155 states, `NeverSideBySide` included: a branch instance
+whose hosts were not qualified would never be ready beside the base.
+`side-by-side-reachable.cfg` must reach both instances ready together with
+qualified hosts.
 
 Outside the model: the bridge slot store shared with other runs (see
 `bridge-slots`), the publisher's own journal and exit proofs (see
 `publication` and `native-publisher-stop`), the HTTPS lease the frontend takes
-after ready, a pool boot ending under the run, more than one route, and every
-interleaving inside `Release`, which the model treats as one step. `Launch`
+after ready, a pool boot ending under the run, more than one route, more than
+two instances, the other instance's own ready and cleanup ordering (it is this
+model with the roles swapped), and every interleaving inside `Release`, which the model treats as one step. `Launch`
 makes the child and its claim appear together, so the window in which a spawned
 publisher has not yet written its entry is not modelled; there the implementation
 relies on the publisher's own fence, which refuses once the slot is released. A dead
@@ -2561,36 +2635,171 @@ identity, which the model does not represent. Nothing here ran on a real VM.
 
 `native-route-lease/RouteLease.tla` (HACK-2908) bounds the frontend of one routed
 native-format run, after its graph owner published the route and reported ready
-(`native-route-publication`). `Record` is `admission.httpsLease.record`, called
-from the lease request's `onIntent` in
-`src/backends/native-authored-route-https.ts`; `Request` is
-`acquireNativeHttpsLease` delivering the request; `Grant` is the shared owner
-admitting it after `verifyNativeHttpsLeaseGraph` saw the ready run through
-`graph native inspect`. `Announce` is `publishAuthoredReady`, which the start
-calls only after `routeHttps.acquire` returned with the host answering.
-`FrontLost` is the frontend process being killed. `Remove` is the run proven
-removed (`confirmRemoved`, or the recovery's `inspect`). `Release` is
-`releaseAfterCleanup` in the frontend's `beforeRetire`, or
-`recoverNativeHttpsLease` by the recorded identity in
-`native-authored-project-recovery.ts`; `Clear` is the record's removal after
-that; `Retire` is `admission.retire` or the recovery's `retireAdmission`.
+(`native-route-publication`): the lease identity is recorded before the request,
+the lease is held before ready and released only after removal, and the
+frontend's records retire only after the release. A refused release (HACK-2959)
+is modelled too: the frontend keeps only the lease record (`KeepLease`), and
+`hack down` with nothing else retained (`DownRelease`) or the next start
+(`StartRelease`) releases by that record; a refused `hack down` (`DownRefused`)
+keeps the record so the step can be tried again. With `oauth.enabled` the
+route has two hosts (HACK-3048): one lease serves both, and `Answer(h)` for
+each host is a guard of `Announce`. Another instance of the project (the base,
+or a `hack up --branch` instance) holds its own lease beside this one
+(`OtherTake`, `OtherDone`). Lease records are keyed by the instance's branch
+(`httpsLeasePath`), so the sweeps of `hack down`, the next start and the
+dead-frontend recovery select only this instance's records.
 
-The positive configuration explores 34 states and checks `TypeOK`,
-`NoReadyWithoutLease`, `NoReleaseBeforeRemoval`, `NoStrandedLease` (a lease
-whose frontend is gone is always found again by its record) and
-`NoRetireOverLease`. `negative.cfg` lets the request precede the record and
-must violate `NoStrandedLease` at `FrontLost`. `ready-without-lease.cfg` must
-violate `NoReadyWithoutLease` at `Announce`; `release-before-removal.cfg` must
-violate `NoReleaseBeforeRemoval` at `Release`; `retire-over-lease.cfg` must
-violate `NoRetireOverLease` at `Retire`. `settlement-reachable.cfg` must reach
-a complete settlement.
+![Route lease state chart](../../../docs/diagrams/native-route-lease.png)
+[SVG](../../../docs/diagrams/native-route-lease.svg) ·
+[Source](../../../docs/diagrams/native-route-lease.mmd)
 
-Outside the model: the shared owner's own lifetime and other projects' leases
-(see `shared-https-lifetime`), and the host check between the grant and ready.
-A refused release is not modelled: the frontend then retires its other records
-and keeps only the lease record, and the next start in the project releases it
-first (`releasePendingRouteLeases`), so `NoRetireOverLease` describes the
-ordinary path only while `NoStrandedLease` still holds. A pool boot that ended under the run is
-not modelled: the recovery's release then archives the earlier boot's shared
-owner, and the runtime's archive proves a native-format run from its own
-`removed` journal (`verify_removed_ended_boot`). Nothing here ran on a real VM.
+The positive configuration explores 470 states (235 for the run alone) and
+checks `TypeOK`, `NoReadyWithoutLease`, `NoReleaseBeforeRemoval`,
+`NoStrandedLease`, `NoRetireOverLease`, `LeftoverOnlyAfterRefusal` and
+`NoForeignRelease`. Seven negative controls each break one guard, and three
+reachability controls reach a complete settlement, a `hack down` that settles
+the lease after an earlier refused one, and both instances ready together.
+[native-route-lease/COVERAGE.md](native-route-lease/COVERAGE.md) has the source
+mapping, the controls, the regressions, the bounds and what is not modelled.
+Nothing here ran on a real VM.
+
+## Image references of a native-format start
+
+`native-image-resolve/ImageResolve.tla` (HACK-3008) bounds the step a
+native-format `hack up` runs before its plan stage when a service names its
+image by tag or by repository digest. The frontend refuses a `pull_policy` and
+a form it does not take, asks the runtime's pure form check for every
+reference, makes sure the VM runs, resolves each reference to a content ID in
+the order of its text and stops at the first failure. The planner's review is
+bound to the pins, and the serving request refuses other pins.
+
+![Image references state chart](../../../docs/diagrams/native-image-resolve.png)
+[SVG](../../../docs/diagrams/native-image-resolve.svg) ·
+[Source](../../../docs/diagrams/native-image-resolve.mmd)
+
+The positive configuration explores 125 states and checks `TypeOK`,
+`FormsBeforeEffects`, `PullsNeedRunningPool`, `StopsAtFirstFailure`,
+`PlanHasEveryPin`, `RunsWhatWasReviewed` and `RefusedStartsNothing`.
+`negative.cfg` removes the form check before the VM step and must violate
+`FormsBeforeEffects`. `rebound` (173 states) lets the serving pins change and
+keeps the review binding; `unbound` and `keep-pulling` each remove one guard,
+and `reachable` reaches a completed start.
+[native-image-resolve/COVERAGE.md](native-image-resolve/COVERAGE.md) has the
+source mapping, the controls, the regressions and what is not modelled. Nothing
+here ran on a real VM or against a real registry.
+
+## The failure report of a detached native-format start
+
+`native-owner-report/OwnerReport.tla` (HACK-3012) bounds what the launcher of
+a detached native-format `hack up` prints for a start that does not become
+ready. The background owner runs the start and sends one message. A start that
+fails, before or after the VM is up, sends its closed error for every outcome,
+and the launcher prints it as the foreground does. Only an owner that sent
+nothing is reported as "not confirmed", and that text makes no claim about
+what was kept.
+
+![Owner report state chart](../../../docs/diagrams/native-owner-report.png)
+[SVG](../../../docs/diagrams/native-owner-report.svg) ·
+[Source](../../../docs/diagrams/native-owner-report.mmd)
+
+The positive configuration explores 32 states and checks `TypeOK`,
+`FailureIsReported`, `UnconfirmedMeansSilent`, `ClaimsOnlyWhatWasKept` and
+`ReadyMeansReady`. `negative.cfg` restores the earlier gate (only a start that
+reserved nothing is sent) and must violate `FailureIsReported`. `claims-kept`
+and `no-drain` each remove one guard; `reachable` and `silent` reach a printed
+cause and an unconfirmed start.
+[native-owner-report/COVERAGE.md](native-owner-report/COVERAGE.md) has the
+source mapping, the controls, the regressions and what is not modelled. Nothing
+here ran on a real VM.
+
+## A routed native-format run with lifecycle hooks
+
+`native-route-hooks/RouteHooks.tla` (HACK-2947) bounds one native-format run
+that has lifecycle hooks and the one served route. Its graph owner publishes
+the route as in `native-route-publication` and its frontend takes the lease of
+`native-route-lease`; this model adds the order of the hooks around them and
+who stops a ready run after a loss. A failed `up.before` starts no owner, so
+nothing is published. The lease is held before `up.after` and the ready
+report, and released only after `down.after`. A frontend killed after ready
+leaves its graph owner serving, and `hack down` takes the stop over in the
+same order. A graph owner killed after ready leaves the run up: the frontend
+ends as a crash would (`FrontExit`), so `hack down` selects the run by its
+interrupted admission lock, removes it without a down hook and releases the
+lease.
+
+![Hooks and a route state chart](../../../docs/diagrams/native-route-hooks.png)
+[SVG](../../../docs/diagrams/native-route-hooks.svg) ·
+[Source](../../../docs/diagrams/native-route-hooks.mmd)
+
+The positive configuration explores 42 states and checks `TypeOK`,
+`NoPublishAfterFailedHook`, `NoHookedReadyWithoutLease`,
+`NoReleaseBeforeDownAfter`, `NoDownHookAfterOwnerLoss`, `NoStrandedRun` and
+`NoRetireOverRun`. `negative.cfg` restores the behaviour before HACK-2947 (the
+frontend unwinds and releases its admission lock) and must violate
+`NoStrandedRun` at `FrontUnwind`. Four more negative controls each break one
+guard, and three reachability controls reach a settled stop, a settled
+takeover and a settled recovery.
+[native-route-hooks/COVERAGE.md](native-route-hooks/COVERAGE.md) has the source
+mapping, the controls, the regressions, the bounds and what is not modelled.
+Nothing here ran on a real VM.
+
+## Removing a native-format project's data on Compose
+
+`native-compose-remove-data/RemoveData.tla` checks HACK-3019: `hack down --remove-data` for a native-format project on the Compose backend. The model covers the user's answer (confirmed or declined), the owned stop (confirmed or not), each retained volume (present, removed, or replaced by another owner at the same name), a foreign volume with a similar name, the receipt's retained facts, each volume's private witness slot, an interruption between a target's two writes, and what the command reports.
+
+`OnlyOwned` says the command never removes a volume the project does not own. `NoRemovalWithoutStop` says nothing is removed unless the stop was confirmed. `KeptWhenNotConfirmed` says a declined prompt, an unconfirmed stop or a refused check removes nothing. `ReportExact` says the report names exactly what was removed. `ReceiptMatches` says the receipt keeps the fact of every volume not removed and none of a removed one. `WitnessHasSlot` says every witness the receipt records keeps its slot, even when interrupted: a recorded v3 witness with no slot reads as pending carrier work, so the stop would never settle and a retry could neither forget nor remove the volume. `DoneIsEmpty` says a finished removal leaves no fact and no slot behind. `Safe` is all of them with `TypeOK`.
+
+| Control | Switches | Result |
+| --- | --- | --- |
+| `positive` | the change: targets are the receipt's facts, each is checked before any removal and again at its own removal, removal starts only after a confirmed stop, and the receipt is saved before the slot is retired | 69 states; `Safe` holds |
+| `negative` | no label or birth check | `OnlyOwned` fails: a replaced volume is removed |
+| `by-name` | targets also selected by name prefix | `OnlyOwned` fails: the similar foreign volume is removed |
+| `no-stop` | removal after an unconfirmed stop | `NoRemovalWithoutStop` fails |
+| `slot-first` | the slot retired before the receipt save (the order before the fix) | `WitnessHasSlot` fails: the receipt still records a witness whose slot is gone |
+| `done-reachable` | positive switches, `NeverDone` | fails: a full removal is reachable |
+| `partial-reachable` | positive switches, `NeverPartial` | fails: a partial removal with something removed is reachable |
+
+| Model action | Implementation boundary |
+| --- | --- |
+| `Confirm`, `Decline` | `confirmRemoveData` and `validateNativeOptions` in `src/lib/native-compose-command.ts` (`--yes`, the prompt, `--json` without `--yes` refused) |
+| `StopComplete`, `StopUncertain` | the saved `down` branch of `savedCommand`: removal runs only when the owned stop's outcome is `complete` |
+| `Verify` | `removeNativeComposeStoppedData` in `src/lib/native-compose-remove-data.ts`: every target checked by `dockerNativeComposeDataVolumes.check` before the first removal |
+| `RemoveOne`, `RemoveFails` | `removeRetainedData` in `src/lib/native-compose-generation.ts`: the receipt is rechecked, the volume checked again and removed without force, then the receipt saved without its fact and witness |
+| `RetireSlot`, `SaveRecord`, `Interrupt` | `retireSlots` after the save (`SaveRecord` is the broken order's late save); `Interrupt` is a crash or a failed store write between them. `forgetAbsentRetainedData` uses the same order |
+| `Finish` | `removeRetainedData` saves a fresh receipt, so the next `up` seeds new volumes |
+| `Replace` | another Docker client replacing a volume at an owned name; the mutation lock serializes Hack commands only |
+
+Regressions: `tests/native-compose-down-remove-data-command.test.ts` (running, stopped, never started, a branch instance, a similar foreign volume, a container still using a volume, an unconfirmed stop, a partial removal and its retry, a lost removal response, a volume removed before its record was dropped, a receipt save that fails after a removal, a slot left after its record was saved) and `tests/native-compose-option-refusal.test.ts`, on the fake Docker engine. Bounds: two owned volumes and one similar foreign volume. A removal whose outcome is lost (a failed or cancelled `volume rm`, or a crash before the receipt save) is not modelled; the source reads the volume back after a failed removal, and a retry drops the facts of recorded volumes the engine no longer lists before its stop (`forgetAbsentRetainedData`). The retry is not modelled either: it retires every slot the receipt no longer records (`retireUnrecordedSlots`) before removing, so a slot left by an interruption after the save cannot refuse the next seed. Regressions cover all three. **Uncovered:** a container created between the check and `volume rm` (Docker itself refuses to remove a volume in use); fsync ordering; a real Docker engine. Nothing here ran against real Docker.
+
+## Opt-in Compose project sleep, wake and cleanup thaw
+
+`native-project-sleep/ProjectSleep.tla` bounds the opt-in Compose-format
+project sleep/wake protocol (`HACK_NATIVE_SLEEP=1`) and its cleanup thaw gate.
+A sleeping run keeps its foreground graph owner alive, its HTTPS routes
+published, and its containers paused in guest memory. Durable `sleep-intent`
+and `sleep_pending` markers precede `POST /pause`, durable `wake-intent` and
+`wake_pending` markers precede `POST /unpause`, and `sleeping` or
+`ready-observed` is committed only after independent post-effect container
+inspection. Any cleanup (`hack down`, dead-owner recovery, or cross-boot
+recovery) enters `thaw_for_cleanup` whenever the receipt is in a sleep phase,
+`reconciled-cleanup-only`, or holds unsettled pending markers; crash-ambiguous
+pending state locks out future sleep/wake via `reconciled-cleanup-only`, and
+non-sleep cleanup phases such as `cleanup-intent` defer clearing settled
+pending markers until `verify_none_paused` succeeds.
+
+![Project sleep, wake and cleanup thaw state chart](../../../docs/diagrams/native-project-sleep.png)
+[SVG](../../../docs/diagrams/native-project-sleep.svg) ·
+[Source](../../../docs/diagrams/native-project-sleep.mmd)
+
+The positive configuration explores 226 states and checks `TypeOK`,
+`NoStopWhilePaused`, `SleepingImpliesPaused`, `ReadyImpliesNotPaused`,
+`IntentBeforeEffect`, `CleanupOnlyLocksOutSleepWake`, and
+`DeadOwnerBlocksSleepWake`. `negative.cfg` skips `thaw_for_cleanup` before
+stopping and violates `NoStopWhilePaused`; four more negative controls
+(`no-pending-fence`, `early-cleanup-clear`, `no-ambiguous-lockout`,
+`dead-owner-wake`) each break one guard, and three reachability controls
+(`reach-sleep-wake`, `reach-ambiguous-cleanup`, `reach-cross-boot-cleanup`)
+witness a full sleep/wake cycle, same-boot ambiguous cleanup recovery, and
+cross-boot cleanup from `sleeping`.
+[native-project-sleep/COVERAGE.md](native-project-sleep/COVERAGE.md) has the
+source mapping, controls, regressions, bounds, and omissions.

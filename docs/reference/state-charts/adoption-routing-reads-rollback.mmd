@@ -1,0 +1,50 @@
+---
+title: RoutingReads · adopt --rollback
+---
+stateDiagram-v2
+  direction TB
+  [*] --> rolling_back : lock, K0 + rolling-back
+  state "rolling-back" as rolling_back
+  rolling_back --> restored : K1 + restore
+  restored --> observed : K2, stage
+  observed --> releasing : K3 = K2, Wk1, K4 + releasing
+  releasing --> released : K4e, Wk2, K5 + release
+  released --> rolled_back : K5e, Wk3, K6 + rolled-back
+  state "rolled-back" as rolled_back
+  rolled_back --> [*] : unlock
+  state refusal <<choice>>
+  rolling_back --> refusal : K1 fails
+  restored --> refusal : K2 fails
+  observed --> refusal : Wk1 or K4 fails
+  releasing --> refusal : Wk2 or K5 fails
+  released --> refusal : Wk3 or K6 fails
+  refusal --> refused : Refuse
+  refused --> [*] : lock left
+  note right of rolling_back
+    K1 stays complete: it is the
+    read nearest the file
+    restore (x1-candidate).
+    INV NoUnprovenEffect
+  end note
+  note right of observed
+    K2 is complete and follows
+    the restore. Wk1 enters
+    with it (x2). Wk2 and Wk3
+    enter with the proof before
+    them (HACK-2981).
+    INV ReuseRule
+  end note
+  note right of releasing
+    The receipt records the
+    handoff before any claim is
+    released.
+    INV HandoffOrder
+  end note
+  classDef live stroke-width:1.6px
+  classDef wait stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  classDef idle stroke-width:1.6px
+  class rolling_back,restored,observed,releasing,released live
+  class rolled_back ok
+  class refused fail

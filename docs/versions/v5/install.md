@@ -76,7 +76,7 @@ Releases published before this check have no checksum file, and their own
 installers do not verify the archive. To install one, run the current installer
 with `HACK_INSTALL_VERSION` and a `HACK_INSTALL_SHA256` from a source you trust.
 
-The installer keeps its download in a scratch folder under `TMPDIR` (`/tmp` when
+The installer keeps its download in a temporary folder under `TMPDIR` (`/tmp` when
 unset), on Linux and macOS, and removes it when it exits.
 
 Check the install:
@@ -157,6 +157,31 @@ Native projects do not need Docker. Without a `docker` executable on the current
 `hack global install` skips its Docker steps (networks, proxy, DNS and logging
 containers) in one line and still succeeds. Until `hack native setup` has run,
 `hack status` and `hack doctor` say the native runtime is not set up yet.
+
+### What the native engine needs
+
+Native runs every native project in one Linux VM. Before it starts that VM, Hack
+checks the Mac and refuses the start if there is not enough room:
+
+| What | Needs | Why |
+| --- | --- | --- |
+| Free disk, first start | 58 GiB | 42 GiB reserved for the VM's two disks (32 GiB storage and 10 GiB overlay), plus a 16 GiB reserve for macOS. |
+| Free disk, later starts | 16 GiB | The VM's disks are already in place, so only the reserve is needed. |
+| Available memory | 10 GiB | Free memory plus file cache: 6 GiB for the VM, 2 GiB for the process that runs it and 2 GiB left for macOS. |
+| Machine state | settled | Critical or unreadable memory pressure, a thermal or performance warning, or swapping while the start is checked refuses it. |
+
+A VM that is already running is not checked again: a start joins it and needs
+no new disk or memory.
+
+A refused start says which number fell short, and starts nothing:
+
+```text
+Native start refused (admission_rejected): the native VM was not started. Free disk is 55.7 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.
+```
+
+`hack doctor` reports the same check, with the same numbers, as
+`native start capacity`, so you can see it before you try a start. The numbers
+are fixed in this release; there is no setting or flag that skips the check.
 
 Use `hack config set --global runtime.engine native` to set the machine default.
 A project setting overrides the machine default. Set

@@ -18,6 +18,15 @@ import {
   nativeForeignHomeRefusal,
   normalizeNativeProfiles,
 } from "../backends/native-project-run.ts";
+import {
+  extractWokenContainerIdentity,
+  isNativeWakeContainersChangedError,
+  isSleepingReceiptPhase,
+  matchesWokenContainerIdentity,
+  type WokenContainerIdentity,
+  waitForWokenReadiness,
+  wakeNativeProjectRun,
+} from "../backends/native-project-sleep.ts";
 import type { NativeRuntimeSelection } from "../backends/native-runtime-client.ts";
 import { emitCliResult, HackCliError, okResult } from "../lib/cli-result.ts";
 import { beginUpTiming, completeUpTimings } from "../lib/command-timings.ts";
@@ -25,7 +34,7 @@ import { resolveComposeProjectName } from "../lib/compose-project-name.ts";
 import { getString, isRecord } from "../lib/guards.ts";
 import { resolveLifecycleComposeProjectName } from "../lib/lifecycle-runtime.ts";
 import { quoteShellWord } from "../lib/logs.ts";
-import { nativeAuthoredUnsupportedError } from "../lib/native-authored-command.ts";
+import { nativeAuthoredFormRefusalMessage } from "../lib/native-authored-form-refusal.ts";
 import { readNativeComposeDocument } from "../lib/native-compose-backend-features.ts";
 import { selectNativeComposeProject } from "../lib/native-compose-selection.ts";
 import {
@@ -77,7 +86,9 @@ export type NativeAlreadyRunning =
       readonly kind: "partial";
       readonly down: string[];
       readonly resumable: boolean;
-    };
+    }
+  /** The graph is cgroup-frozen (`sleeping`, `sleep-intent`, or `wake-intent`) and ready to wake. */
+  | { readonly kind: "sleeping" };
 
 /** Byte-wise order, so output does not depend on the caller's locale. */
 function byCodePoint(a: string, b: string): number {
@@ -125,6 +136,13 @@ function classifyItem(
 export function classifyNativeAlreadyRunning(
   result: NativeProjectPsResult
 ): NativeAlreadyRunning {
+  if (
+    result.status === "observed" &&
+    isSleepingReceiptPhase(result.phase) &&
+    result.items.length > 0
+  ) {
+    return { kind: "sleeping" };
+  }
   const startedRun = result.phase === "started-observed";
   if (
     result.status !== "observed" ||
@@ -155,6 +173,66 @@ export function classifyNativeAlreadyRunning(
         completed: by.completed.sort(byCodePoint),
         warming: by.warming.sort(byCodePoint),
         readiness: startedRun ? "warming" : "ready",
+      };
+}
+
+/**
+ * Classify a graph immediately after `graph wake` unpauses its containers.
+ *
+ * Docker's periodic `HEALTHCHECK` timer continues ticking while a container's
+ * cgroup is frozen, so a healthy service (e.g. Postgres or Redis) commonly
+ * reports stale `health: "unhealthy"` or `"starting"` immediately after thaw
+ * until the next healthcheck interval fires. Because `wakeNativeProjectRun`
+ * already proved every live owned container is running and unpaused, any
+ * `state === "running"` service whose healthcheck has not refreshed yet is
+ * reported as `warming` rather than `down`; genuinely stopped/dead/absent
+ * containers still classify as `partial`/`down`.
+ */
+export function classifyPostWake(
+  result: NativeProjectPsResult
+): NativeAlreadyRunning {
+  if (
+    result.status !== "observed" ||
+    !(
+      result.phase === "ready-observed" || result.phase === "started-observed"
+    ) ||
+    result.items.length === 0
+  ) {
+    return { kind: "launch" };
+  }
+  const by = { started: [], completed: [], warming: [], down: [] } as Record<
+    "started" | "completed" | "warming" | "down",
+    string[]
+  >;
+  let resumable = result.phase === "ready-observed";
+  for (const item of result.items) {
+    let status: "started" | "completed" | "warming" | "down";
+    if (startedItem(item)) {
+      status = "started";
+    } else if (item.state === "running" && item.readiness !== "completed") {
+      status = "warming";
+    } else if (
+      item.readiness === "completed" &&
+      item.state === "exited" &&
+      item.exitCode === 0
+    ) {
+      status = "completed";
+    } else {
+      status = "down";
+    }
+    by[status].push(item.service);
+    if (status === "down" && item.state !== "exited") {
+      resumable = false;
+    }
+  }
+  return by.down.length > 0
+    ? { kind: "partial", down: by.down.sort(byCodePoint), resumable }
+    : {
+        kind: "running",
+        started: by.started.sort(byCodePoint),
+        completed: by.completed.sort(byCodePoint),
+        warming: by.warming.sort(byCodePoint),
+        readiness: by.warming.length > 0 ? "warming" : "ready",
       };
 }
 
@@ -259,6 +337,55 @@ export function reportNativeAlreadyRunning(opts: {
   });
 }
 
+/** Report a sleeping project woken in place without relaunching its owner. */
+export function reportNativeWoken(opts: {
+  readonly json: boolean;
+  readonly project: string;
+  readonly branch: string | null;
+  readonly composeProject: string;
+  readonly started: readonly string[];
+  readonly completed: readonly string[];
+  readonly warming?: readonly string[];
+  readonly readiness?: "warming" | "ready";
+  readonly startedAtMs: number;
+  readonly wakeElapsedMs: number;
+  readonly containersUnpaused: number;
+}): void {
+  const warming = opts.warming ?? [];
+  if (!opts.json) {
+    const still =
+      warming.length > 0 ? ` ${warming.join(", ")} still warming.` : "";
+    process.stdout.write(
+      `Project woken from sleep (${opts.wakeElapsedMs}ms).${still}\n`
+    );
+    return;
+  }
+  emitCliResult({
+    result: okResult({
+      data: {
+        action: "up",
+        alreadyRunning: false,
+        woken: true,
+        wakeElapsedMs: opts.wakeElapsedMs,
+        containersUnpaused: opts.containersUnpaused,
+        project: opts.project,
+        branch: opts.branch,
+        composeProject: opts.composeProject,
+        services: {
+          started: [...opts.started],
+          completed: [...opts.completed],
+          warming: [...warming],
+          stopped: [],
+          failed: [],
+        },
+        readiness: opts.readiness ?? "ready",
+        timings: completeUpTimings(),
+        durationMs: Date.now() - opts.startedAtMs,
+      },
+    }),
+  });
+}
+
 export type NativeUpSelection = {
   readonly path?: string;
   readonly project?: string;
@@ -340,6 +467,12 @@ export async function explainUnconfirmedNativeDetachedStart(opts: {
 export async function answerNativeAlreadyRunning(opts: {
   readonly native: NativeRuntimeSelection;
   readonly json: boolean;
+  /** When true (`up --wait`), wait for refreshed post-wake readiness before returning. */
+  readonly wait?: boolean;
+  /** Test seam for `--wait` post-wake readiness polling timeout. */
+  readonly waitTimeoutMs?: number;
+  /** Test seam for `--wait` post-wake readiness polling interval. */
+  readonly waitPollIntervalMs?: number;
   readonly selection: NativeUpSelection;
   readonly resolveProject: () => Promise<ProjectContext>;
   readonly resolveBranch: (project: ProjectContext) => Promise<string | null>;
@@ -363,6 +496,12 @@ export async function answerNativeAlreadyRunning(opts: {
   readonly authoredPs?: typeof nativeAuthoredProjectPs;
   /** Test seam for the env and profile selectors the authored run started with. */
   readonly authoredSelection?: typeof savedAuthoredSelection;
+  /** Test seam for Compose-file read-only observation. */
+  readonly ps?: typeof nativeProjectPs;
+  /** Test seam for saved run mapping lookup. */
+  readonly loadRun?: typeof loadNativeProjectRun;
+  /** Test seam for waking a sleeping graph run. */
+  readonly wake?: typeof wakeNativeProjectRun;
 }): Promise<number | null> {
   const startedAtMs = Date.now();
   const authored = await opts.resolveAuthored?.().catch(() => null);
@@ -373,8 +512,11 @@ export async function answerNativeAlreadyRunning(opts: {
       startedAtMs,
     });
   }
+  const observePs = opts.ps ?? nativeProjectPs;
+  const loadRun = opts.loadRun ?? loadNativeProjectRun;
   let observed: {
     state: NativeAlreadyRunning;
+    sleepingContainers: WokenContainerIdentity | null;
     projectName: string;
     branch: string | null;
     matches: boolean;
@@ -394,7 +536,7 @@ export async function answerNativeAlreadyRunning(opts: {
       branch,
     };
     selectionTiming?.();
-    const result = await nativeProjectPs({
+    const result = await observePs({
       runtime: opts.native,
       scope,
       includeReadiness: true,
@@ -403,14 +545,15 @@ export async function answerNativeAlreadyRunning(opts: {
     if (state.kind === "launch") {
       return null;
     }
-    const saved = await loadNativeProjectRun(scope);
+    const saved = await loadRun(scope);
     if (!saved || saved.run !== result.run) {
       return null;
     }
     const compose = await readNativeComposeDocument(project.composeFile);
     const names = new Set(result.items.map((item) => item.service));
     if (
-      result.phase === "ready-observed" &&
+      (result.phase === "ready-observed" ||
+        isSleepingReceiptPhase(result.phase)) &&
       isRecord(compose) &&
       isRecord(compose.services) &&
       Object.entries(compose.services).some(
@@ -424,6 +567,10 @@ export async function answerNativeAlreadyRunning(opts: {
     }
     observed = {
       state,
+      sleepingContainers:
+        state.kind === "sleeping"
+          ? extractWokenContainerIdentity(result.items)
+          : null,
       branch,
       saved,
       project,
@@ -459,6 +606,144 @@ export async function answerNativeAlreadyRunning(opts: {
   const restartCommand = nativeScopedCommand({ action: "restart", selection });
   if (!observed.matches) {
     throw nativeSelectionMismatchRefusal(selection, opts.selection);
+  }
+  if (observed.state.kind === "sleeping") {
+    const expectedContainers = observed.sleepingContainers;
+    if (!expectedContainers) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (containers_changed).",
+      });
+    }
+    let woken: Awaited<ReturnType<typeof wakeNativeProjectRun>>;
+    try {
+      woken = await (opts.wake ?? wakeNativeProjectRun)({
+        runtime: opts.native,
+        projectRoot: observed.project.projectRoot,
+        run: observed.saved.run,
+        expectedContainers,
+      });
+    } catch (error) {
+      if (isNativeWakeContainersChangedError(error)) {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message:
+            "Native project containers changed before wake; nothing was unpaused (containers_changed).",
+        });
+      }
+      throw error;
+    }
+    if (woken.run !== observed.saved.run) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (run_changed).",
+      });
+    }
+    const afterWake: NativeProjectPsResult =
+      woken.services && woken.services.length > 0
+        ? {
+            backend: "native",
+            status: "observed",
+            run: woken.run,
+            phase: woken.phase,
+            items: woken.services.map((svc) => ({
+              service: svc.service,
+              container: svc.container,
+              phase: "started",
+              state: svc.state,
+              health: svc.health,
+              exitCode: svc.exitCode,
+              ...(svc.readiness !== undefined
+                ? { readiness: svc.readiness }
+                : {}),
+            })),
+          }
+        : await observePs({
+            runtime: opts.native,
+            scope: observed.scope,
+            includeReadiness: true,
+          });
+    if (afterWake.status === "observed" && afterWake.run !== woken.run) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (run_changed).",
+      });
+    }
+    if (
+      afterWake.status === "observed" &&
+      !matchesWokenContainerIdentity(afterWake.items, expectedContainers)
+    ) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (containers_changed).",
+      });
+    }
+    let postState = classifyPostWake(afterWake);
+    if (postState.kind === "partial") {
+      if (postState.resumable) {
+        return null;
+      }
+      throw nativePartiallyRunningRefusal(postState.down, selection);
+    }
+    if (postState.kind !== "running") {
+      return null;
+    }
+    if (opts.wait === true && postState.readiness === "warming") {
+      const waited = await waitForWokenReadiness({
+        expectedRun: woken.run,
+        expectedContainers,
+        initial: postState,
+        observe: () =>
+          observePs({
+            runtime: opts.native,
+            scope: observed.scope,
+            includeReadiness: true,
+          }),
+        timeoutMs: opts.waitTimeoutMs,
+        pollIntervalMs: opts.waitPollIntervalMs,
+      });
+      if (waited.kind === "partial") {
+        if (waited.resumable) {
+          return null;
+        }
+        throw nativePartiallyRunningRefusal(waited.down, selection);
+      }
+      if (waited.kind === "timeout") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but these services did not become ready before the --wait deadline: ${waited.warming.join(", ")}.`,
+        });
+      }
+      if (waited.kind === "unconfirmed") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but readiness could not be confirmed (${waited.reason}).`,
+        });
+      }
+      postState = waited;
+    }
+    await opts.notifyRunning?.(observed.saved, observed.project);
+    reportNativeWoken({
+      json: opts.json,
+      project: observed.projectName,
+      branch: observed.branch,
+      composeProject: resolveLifecycleComposeProjectName({
+        projectName: observed.projectName,
+        branch: observed.branch,
+      }),
+      started: postState.started,
+      completed: postState.completed,
+      warming: postState.warming,
+      readiness: postState.readiness,
+      startedAtMs,
+      wakeElapsedMs: woken.elapsedMs,
+      containersUnpaused: woken.containersUnpaused,
+    });
+    return 0;
   }
   if (observed.state.kind === "partial") {
     if (observed.state.resumable) {
@@ -560,7 +845,14 @@ export async function refuseAuthoredTargetedUp(opts: {
     project: opts.project,
   }).catch(() => null);
   if (authored) {
-    throw nativeAuthoredUnsupportedError();
+    // The sentence authored dispatch gives a service selection (HACK-3003).
+    throw new HackCliError({
+      code: "E_NATIVE_PROJECT_UNSUPPORTED",
+      message: nativeAuthoredFormRefusalMessage(
+        { operation: "up", services: ["selected"] },
+        process.platform
+      ),
+    });
   }
 }
 
@@ -660,7 +952,7 @@ async function answerAuthoredAlreadyRunning(opts: {
   } catch {
     return null;
   }
-  if (state.kind === "launch" || run === null) {
+  if (state.kind === "launch" || state.kind === "sleeping" || run === null) {
     return null;
   }
   const selection = {

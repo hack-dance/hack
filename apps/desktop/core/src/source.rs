@@ -2125,7 +2125,7 @@ impl LiveSource {
         {
             let refused = match check.id.as_str() {
                 "mutagen" => mutagen.err().map(|why| ("Mutagen", why)),
-                "native runtime setup" | "native pool idle" => {
+                "native runtime setup" | "native pool idle" | "native start capacity" => {
                     native.as_ref().err().map(|why| ("native runtime", *why))
                 }
                 _ => None,

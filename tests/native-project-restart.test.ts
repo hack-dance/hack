@@ -909,6 +909,78 @@ test("restart preflight refuses failed or unknown admission before reading envir
   }
 });
 
+test("HACK-3001: restart preflight says why admission failed, with the runtime's numbers, before cleanup", async () => {
+  const { preflightNativeRestart } = await import(
+    "../src/backends/native-project-restart-preflight.ts"
+  );
+  const GIB = 1024 ** 3;
+  const refused = async (refusal: unknown) => {
+    const calls: string[] = [];
+    const error: unknown = await preflightNativeRestart({
+      runtime: { binary: "/unused", home: "/candidate" },
+      scope,
+      composeFile: "/fixture/.hack/docker-compose.yml",
+      run,
+      dependencies: {
+        invoke: async ({ args }) => {
+          calls.push(String(args[1]));
+          return args[1] === "status"
+            ? { network: "internet" }
+            : {
+                admitted: false,
+                reasons: ["synthetic-secret-diagnostic"],
+                refusal,
+              };
+        },
+        prepare: async () => {
+          throw new Error("environment should not be read");
+        },
+      },
+    }).catch((caught: unknown) => caught);
+    expect(calls).toEqual(["status", "probe"]);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).not.toContain("synthetic-secret-diagnostic");
+    expect(message).toEndWith(" The current graph was not stopped.");
+    return message;
+  };
+  // A stopped pool's disks are in place, so the restart needs the reserve.
+  expect(
+    await refused({
+      version: 1,
+      reasons: [
+        {
+          kind: "memory",
+          available_bytes: 6.25 * GIB,
+          required_bytes: 10 * GIB,
+          basis: "free-plus-file-cache-estimate",
+        },
+        {
+          kind: "disk",
+          free_bytes: 12 * GIB,
+          required_bytes: 16 * GIB,
+          basis: "verified-stopped-owned-pool-host-reserve",
+        },
+      ],
+    })
+  ).toBe(
+    "Native restart refused before cleanup (admission_rejected): Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB. Free disk is 12 GiB; a native start with the VM in place needs 16 GiB free. Free disk space and close applications to free memory, then run the command again. The current graph was not stopped."
+  );
+  expect(await refused({ version: 1, reasons: [{ kind: "thermal" }] })).toBe(
+    "Native restart refused before cleanup (admission_rejected): macOS reports a thermal or performance warning; a native start needs none. Let the machine settle, then run the command again. The current graph was not stopped."
+  );
+  // Reasons this version cannot read: the earlier sentence, nothing in part.
+  for (const refusal of [
+    undefined,
+    { version: 2, reasons: [{ kind: "thermal" }] },
+    { version: 1, reasons: [{ kind: "thermal" }, { kind: "synthetic" }] },
+  ]) {
+    expect(await refused(refusal)).toBe(
+      "Native restart admission failed before cleanup; inspect runtime probe --profile development. The current graph was not stopped."
+    );
+  }
+});
+
 function stoppedRetainedGraph() {
   return {
     journal_incomplete: false,
@@ -2044,7 +2116,7 @@ test("active legacy restart preserves adapted labels and rechecks authenticated 
       }
       expect(calls.at(-1)).toBe("run-selection");
       expect(calls.filter((action) => action === "run-selection")).toHaveLength(
-        drift ? 4 : 5
+        4
       );
       expect(calls).not.toContain("restore-selection");
       expect(calls).not.toContain("run-service");

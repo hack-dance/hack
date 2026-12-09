@@ -145,8 +145,8 @@ jobs:
                     relocated_cli=true ;;
                 esac
                 case "$path" in
-                  packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md) ;;
-                  packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|tests/models/tla/guest-execution/*)
+                  packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md|packages/hack-vmm/*.md|packages/hack-image-store/*.md) ;;
+                  packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|packages/hack-vmm/*|packages/hack-image-store/*|tests/models/tla/guest-execution/*)
                     linux_rust=true ;;
                 esac
                 case "$path" in
@@ -187,11 +187,11 @@ jobs:
             # Qualify the exact queue tree with the full Linux tiers.
             if [ "$EVENT_NAME" = "merge_group" ]; then
               compiler='[{"os":"ubuntu-latest","platform":"linux","arch":"x64"},{"os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64"}]'
-              shards='[4,5,6,7,8]'
+              shards='[5,6,7,8]'
               defer_macos=true
             fi
             if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
-              draft=true; compiler='[]'; native=false; shards='[4,5,6,7,8]'
+              draft=true; compiler='[]'; native=false; shards='[5,6,7,8]'
             fi
             cat >> "$GITHUB_OUTPUT" <<EOF
           scope=full
@@ -243,7 +243,7 @@ jobs:
               elif [ "$PR_DRAFT" != "true" ] && [ "$relocated_cli" = "true" ]; then
                 compiler='[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]'
               fi
-              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=[4,5,6,7,8]\ndefer_macos=true\n' "$compiler" "$native" >> "$GITHUB_OUTPUT"
+              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=[5,6,7,8]\ndefer_macos=true\n' "$compiler" "$native" >> "$GITHUB_OUTPUT"
             else
               echo 'defer_macos=false' >> "$GITHUB_OUTPUT"
               if [ "$linux_rust" = "true" ] && [ "$full" != "true" ]; then
@@ -383,9 +383,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.build_smoke == 'true' }}
     runs-on: ubuntu-latest
-    # About 3x the p95 (298s) of the last 10 completed runs (HACK-2309); the
-    # old 5-minute limit cancelled full release runs at their normal length.
-    timeout-minutes: 15
+    # The model checks grew to about 14 minutes with the Stack B models
+    # (Dec 8 2026), so 15 minutes cancelled full runs whose steps all passed.
+    # 30 minutes leaves about 2x headroom (HACK-2309).
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -898,6 +899,10 @@ jobs:
       - name: Verify Docker context endpoint selection against the real Docker CLI
         if: matrix.shard == 4
         run: HACK_TEST_DOCKER_CLI=1 bun test tests/docker-context.test.ts
+      # Real Docker CLI and the planned Engine API reads against one fake Unix engine (no real engine).
+      - name: Verify planned engine reads against the real Docker CLI
+        if: matrix.shard == 4
+        run: HACK_TEST_DOCKER_CLI=1 bun test tests/native-compose-engine-reads-cli.test.ts
       # Real Compose parse of every recipe and config example (no engine; dead DOCKER_HOST).
       - name: Verify recipe and config examples with docker compose config
         if: matrix.shard == 4
@@ -1012,14 +1017,15 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.changes.outputs.test_shards) }}
-    # `pooled` (pushes and pull requests, HACK-2028): shards 1-3 run the
-    # selected platform-sensitive files on macOS and shards 4-8 the rest on Linux
+    # `pooled` (pushes and pull requests, HACK-2028): shards 1-4 run the
+    # selected platform-sensitive files on macOS and shards 5-8 the rest on Linux
     # (POOLED_MACOS_SHARDS in scripts/test-shard-plan.ts; the runner refuses a
     # shard on the wrong host). Light PRs defer the macOS pool and report its
     # selected paths; labels opt into tiers. Integration job names stay unchanged.
-    runs-on: ${{ (needs.changes.outputs.draft == 'true' || (needs.changes.outputs.test_layout == 'pooled' && matrix.shard > 3)) && 'ubuntu-latest' || 'macos-15' }}
-    # Eight shards keep the slower GitHub-hosted macOS jobs below the existing
-    # 30 min file-runner deadline; the 40 min job limit bounds a hung runner.
+    runs-on: ${{ (needs.changes.outputs.draft == 'true' || (needs.changes.outputs.test_layout == 'pooled' && matrix.shard > 4)) && 'ubuntu-latest' || 'macos-15' }}
+    # Four macOS shards plan about 16 min each, so a slow GitHub-hosted macOS
+    # runner stays below the 30 min file-runner deadline (HACK-3033); the 40 min
+    # job limit bounds a hung runner.
     timeout-minutes: 40
     steps:
       - name: Checkout
@@ -1194,6 +1200,18 @@ jobs:
             cargo build --locked --release --target aarch64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl
           cargo test --locked --target x86_64-unknown-linux-musl
+
+      - name: Test hack-vmm crate
+        run: |
+          cargo fmt --check --manifest-path packages/hack-vmm/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/hack-vmm/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path packages/hack-vmm/Cargo.toml
+
+      - name: Test hack-image-store crate
+        run: |
+          cargo fmt --check --manifest-path packages/hack-image-store/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/hack-image-store/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path packages/hack-image-store/Cargo.toml
 
   test:
     # The required `test` check (repository ruleset) for `next` and `main`. It

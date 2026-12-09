@@ -6,6 +6,15 @@ import {
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
 import {
+  NativeAuthoredImageError,
+  type NativeAuthoredImagePins,
+  type NativeAuthoredImageRefusal,
+  nativeAuthoredImagePinsHash,
+  nativeAuthoredImageReferences,
+} from "../lib/native-authored-image-references.ts";
+import {
+  type NativeStartRefusal,
+  nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
   nativeStartRefusals,
 } from "../lib/native-authored-start-admission.ts";
@@ -31,6 +40,10 @@ import {
   selectNativeHostLifecycle,
 } from "../lib/native-host-lifecycle-contract.ts";
 import {
+  isNativeAdmissionRefusal,
+  type NativeAdmissionRefusal,
+} from "./native-admission-refusal.ts";
+import {
   type NativeAuthoredReceipt,
   type NativeAuthoredReview,
   parseNativeAuthoredReview,
@@ -49,7 +62,20 @@ import {
   createNativeAuthoredHostProcesses,
   type NativeAuthoredHostProcesses,
 } from "./native-authored-host-processes.ts";
+import {
+  admitNativeAuthoredImages,
+  nativeAuthoredPullingImageLine,
+  nativeAuthoredResolvedImageLine,
+  nativeAuthoredResolvingImagesLine,
+  resolveNativeAuthoredImages,
+} from "./native-authored-images.ts";
 import type { NativeAuthoredLiveStop } from "./native-authored-live-stop.ts";
+import {
+  type NativeAuthoredPoolSettings,
+  nativeAuthoredPlanMountsSource,
+  nativeAuthoredPoolStartReport,
+  startNativePoolForAuthoredStart,
+} from "./native-authored-pool-start.ts";
 import {
   captureNativeAuthoredProcessIncarnation,
   type NativeAuthoredProcessIncarnation,
@@ -67,7 +93,16 @@ import {
   createNativeAuthoredRouteHttps,
   type NativeAuthoredHttpsSelection,
   type NativeAuthoredRouteHttps,
+  type NativeAuthoredRouteUnanswered,
+  nativeAuthoredRouteUnanswered,
+  nativeAuthoredRouteUnansweredText,
 } from "./native-authored-route-https.ts";
+import {
+  type NativeAuthoredOwnerFailure,
+  type NativeAuthoredStartCause,
+  nativeAuthoredStartCause,
+  nativeAuthoredStartCauseOf,
+} from "./native-authored-start-cause.ts";
 import {
   type NativeAuthoredStorageTool,
   nativeAuthoredStorageToolRequired,
@@ -86,9 +121,11 @@ import {
 import { recordNativeResourceOwner } from "./native-resource-runs.ts";
 import {
   invokeNativeRuntime,
+  isNativeRuntimeStopError,
   NATIVE_GRAPH_UNRESERVED,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
+  nativeCodesReportRuntimeNotRunning,
 } from "./native-runtime-client.ts";
 import { refuseStoppedNativeRuntime } from "./native-runtime-preflight.ts";
 
@@ -104,6 +141,11 @@ type Inputs = Awaited<ReturnType<typeof acquireNativeExecutionInputs>>;
  * source were retired. Nothing is retained.
  */
 type Outcome = "not-started" | "removed" | "retained" | "unreserved";
+/** The compiled plan and the references a start resolved, for a named image. */
+type StartImages = {
+  readonly plan: unknown;
+  readonly pins: NativeAuthoredImagePins | undefined;
+};
 const STAGES = [
   "selection",
   "admission",
@@ -114,6 +156,8 @@ const STAGES = [
   "source",
   "native-plan",
   "review",
+  "runtime-start",
+  "images",
   "source-freshness",
   "reservation",
   "runtime",
@@ -152,22 +196,166 @@ function compilerDiagnostic(error: unknown): string | undefined {
   return error instanceof NativeConfigCompilerError ? error.code : undefined;
 }
 
-/** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
-/** The extra line of a subset refusal that names what to change (HACK-2963). */
-function subsetReasonText(
+/**
+ * The causes of a subset refusal as this error keeps them (HACK-2963): only
+ * with `native_graph_subset`, and only the two fixed members of each entry.
+ */
+function subsetRefusalsOf(
   nativeCode: string | undefined,
-  reasons: readonly string[] | undefined
-): string {
+  refusals: readonly NativeStartRefusal[] | undefined
+): readonly NativeStartRefusal[] | undefined {
   if (
     nativeCode !== "native_graph_subset" ||
-    reasons === undefined ||
-    reasons.length === 0
+    refusals === undefined ||
+    refusals.length === 0
   ) {
-    return "";
+    return;
   }
-  return `\nThis project will not start on the native engine yet: ${reasons.join("; and ")}. Run hack config validate to check it before hack up.`;
+  return refusals.map(({ setting, reason }) => ({ setting, reason }));
 }
 
+/** The extra line of a subset refusal that names what to change (HACK-2963). */
+function subsetReasonText(
+  refusals: readonly NativeStartRefusal[] | undefined
+): string {
+  if (refusals === undefined) {
+    return "";
+  }
+  return `\nThis project will not start on the native engine yet: ${refusals.map((refusal) => refusal.reason).join("; and ")}. Run hack config validate to check it before hack up.`;
+}
+
+/**
+ * The checked route of a start that waited for its answer in vain
+ * (HACK-2946). A canceled start waited only until the cancel, so it blames no
+ * route; anything that is not the closed shape is dropped.
+ */
+function routeUnansweredOf(
+  canceled: boolean,
+  value: unknown
+): NativeAuthoredRouteUnanswered | undefined {
+  return canceled ? undefined : nativeAuthoredRouteUnanswered(value);
+}
+
+/**
+ * The cause the graph owner named for a failed start (HACK-3012), checked. A
+ * canceled start was ended by its user, and a start whose route did not
+ * answer is reported by this frontend, so neither repeats the owner.
+ */
+function ownerCauseOf(opts: {
+  readonly canceled: boolean;
+  readonly routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
+  readonly value: unknown;
+}): NativeAuthoredStartCause | undefined {
+  return opts.canceled || opts.routeUnanswered
+    ? undefined
+    : nativeAuthoredStartCauseOf(opts.value);
+}
+
+/** The extra line that names the route that did not answer and its port. */
+function routeUnansweredLine(
+  route: NativeAuthoredRouteUnanswered | undefined
+): string {
+  return route ? `\n${nativeAuthoredRouteUnansweredText(route)}` : "";
+}
+
+/**
+ * The report of a native VM that could not be started (HACK-3007): kept only
+ * for a start that started nothing at stage `runtime-start`, with the runtime's
+ * admission refusal (HACK-3001) when it is a checked one.
+ */
+function runtimeStartReport(opts: {
+  readonly stage: Stage;
+  readonly outcome: Outcome;
+  readonly runtimeStart?: string;
+  readonly admission?: unknown;
+}):
+  | { readonly text: string; readonly admission?: NativeAdmissionRefusal }
+  | undefined {
+  if (
+    opts.stage !== "runtime-start" ||
+    opts.outcome !== "not-started" ||
+    opts.runtimeStart === undefined
+  ) {
+    return;
+  }
+  return {
+    text: opts.runtimeStart,
+    ...(isNativeAdmissionRefusal(opts.admission)
+      ? { admission: opts.admission }
+      : {}),
+  };
+}
+
+/**
+ * The report of a start refused for an image reference (HACK-3008): kept only
+ * for a genuine image refusal of a start that reserved nothing. It names each
+ * service, its reference and the cause, then says what was left.
+ */
+function imageRefusalReport(opts: {
+  readonly outcome: Outcome;
+  readonly images?: unknown;
+}):
+  | {
+      readonly text: string;
+      readonly refusals: readonly NativeAuthoredImageRefusal[];
+      readonly unsupported: boolean;
+    }
+  | undefined {
+  const images = opts.images;
+  if (
+    !(images instanceof NativeAuthoredImageError) ||
+    opts.outcome !== "not-started"
+  ) {
+    return;
+  }
+  return {
+    text: `${images.message}\n${
+      images.unsupported
+        ? "Nothing was started. Correct the project's configuration; hack config validate checks it before hack up."
+        : "No service of this project was started and nothing is retained."
+    }`,
+    refusals: images.refusals,
+    unsupported: images.unsupported,
+  };
+}
+
+/** The fixed clause that says what a failed start left behind. */
+function startOutcomeDetail(opts: {
+  readonly stage: Stage;
+  readonly outcome: Outcome;
+  /** The start tried to boot the native VM and could not (HACK-3007). */
+  readonly runtimeStart: boolean;
+  /** An image reference was refused or could not be resolved (HACK-3008). */
+  readonly images: boolean;
+}): string {
+  // HACK-2715 review round 4: a start refused because an earlier run is still
+  // retained (for example after its pool stopped under it and its owner ended
+  // as a crash would) names the command that clears it.
+  if (opts.stage === "retained-state" && opts.outcome === "retained") {
+    return "an earlier run of this project is retained; run hack down in this project first, then start again";
+  }
+  // HACK-2908: an earlier run's HTTPS lease is still recorded and its
+  // release was refused again; nothing of this start exists yet.
+  if (opts.stage === "route-lease") {
+    return "the native HTTPS lease of an earlier run of this project could not be released, so nothing was started; make sure the native runtime is running, then start again";
+  }
+  if (opts.runtimeStart) {
+    return "the native runtime could not be started, so no native consumer was started";
+  }
+  if (opts.images) {
+    return "an image of the project could not be resolved, so no native consumer was started";
+  }
+  return {
+    "not-started": "no native consumer was started",
+    removed: "exact native cleanup was confirmed",
+    unreserved:
+      "native runtime state was never reserved; the startup intent was retired and nothing is retained",
+    retained:
+      "startup evidence is retained; inspect owned state before retrying",
+  }[opts.outcome];
+}
+
+/** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
   readonly canceled: boolean;
@@ -185,6 +373,52 @@ export class NativeAuthoredProjectStartError extends Error {
     readonly code: "E_CONFIG_INVALID";
     readonly reason: "environment_name_not_portable";
   };
+  /**
+   * Why the native engine refuses this project (HACK-2963), when this
+   * frontend could name it. Set only with `native_graph_subset` and never
+   * empty; `hack up --json` reports it in `error.detail`.
+   */
+  readonly subsetRefusals?: readonly NativeStartRefusal[];
+  /**
+   * The published route that did not answer before the project could be
+   * reported ready (HACK-2946): the route, the service's port and what the
+   * last request showed. Absent for a start the user canceled. `hack up
+   * --json` reports it as `error.detail.route`.
+   */
+  readonly routeUnanswered?: NativeAuthoredRouteUnanswered;
+  /**
+   * What to tell the user when the native VM could not be started for this
+   * start (HACK-3007): a closed sentence with the runtime's own code and the
+   * next command. Set only for stage `runtime-start` of a start that started
+   * nothing; `hack up` prints it in place of the generic message.
+   */
+  readonly runtimeStart?: string;
+  /**
+   * Why the runtime refused to boot the VM for this start (HACK-3001), as
+   * closed kinds and numbers; only beside {@link runtimeStart}. `hack up
+   * --json` carries it as `error.detail.admission`.
+   */
+  readonly admission?: NativeAdmissionRefusal;
+  /**
+   * What to tell the user when an image reference of the project was refused
+   * or could not be resolved (HACK-3008): one line per reference with its
+   * services and the cause, then what was left. Set only for a start that
+   * reserved nothing; `hack up` prints it in place of the generic message.
+   */
+  readonly imageReport?: string;
+  /** The refused references behind {@link imageReport}; `error.detail.images`. */
+  readonly imageRefusals?: readonly NativeAuthoredImageRefusal[];
+  /** The reference form is refused, so the configuration must change. */
+  readonly imageUnsupported?: boolean;
+  /**
+   * What the run's graph owner said when it ended the start (HACK-3012): its
+   * code, the service it named and one line with the cause and, when this
+   * frontend knows one, what to do. Absent when the owner named no cause, for
+   * a canceled start and beside {@link routeUnanswered}, which is the
+   * frontend's own account of the same failure. `hack up` prints the line
+   * after the outcome and `hack up --json` reports it as `error.detail.cause`.
+   */
+  readonly ownerCause?: NativeAuthoredStartCause;
 
   constructor(opts: {
     readonly outcome: Outcome;
@@ -201,7 +435,24 @@ export class NativeAuthoredProjectStartError extends Error {
      * frontend worked it out from the plan before asking the runtime. Fixed
      * sentences only; used with `native_graph_subset` and nothing else.
      */
-    readonly subsetReasons?: readonly string[];
+    readonly subsetRefusals?: readonly NativeStartRefusal[];
+    /**
+     * The route whose answer the start waited for in vain (HACK-2946), as the
+     * lease module reported it. Checked again here; anything else is ignored.
+     */
+    readonly routeUnanswered?: unknown;
+    /** The closed report of a native VM that could not be started (HACK-3007). */
+    readonly runtimeStart?: string;
+    /** Only a checked admission refusal is kept, and only with `runtimeStart`. */
+    readonly admission?: unknown;
+    /** Only a genuine image refusal is used, by its own closed sentences. */
+    readonly images?: unknown;
+    /**
+     * The cause the graph owner named (HACK-3012), as
+     * `nativeAuthoredStartCause` rendered it. Checked again here; anything
+     * that is not the closed shape is ignored.
+     */
+    readonly ownerCause?: unknown;
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -223,30 +474,16 @@ export class NativeAuthoredProjectStartError extends Error {
       opts.compilerCode && COMPILER_CODES.has(opts.compilerCode)
         ? opts.compilerCode
         : undefined;
-    // HACK-2715 review round 4: a start refused because an earlier run is still
-    // retained (for example after its pool stopped under it and its owner ended
-    // as a crash would) names the command that clears it.
-    const retainedDetail =
-      stage === "retained-state" && opts.outcome === "retained"
-        ? "an earlier run of this project is retained; run hack down in this project first, then start again"
-        : undefined;
-    // HACK-2908: an earlier run's HTTPS lease is still recorded and its
-    // release was refused again; nothing of this start exists yet.
-    const leaseDetail =
-      stage === "route-lease"
-        ? "the native HTTPS lease of an earlier run of this project could not be released, so nothing was started; make sure the native runtime is running, then start again"
-        : undefined;
-    const detail =
-      retainedDetail ??
-      leaseDetail ??
-      {
-        "not-started": "no native consumer was started",
-        removed: "exact native cleanup was confirmed",
-        unreserved:
-          "native runtime state was never reserved; the startup intent was retired and nothing is retained",
-        retained:
-          "startup evidence is retained; inspect owned state before retrying",
-      }[opts.outcome];
+    // HACK-3007: the start tried to boot the native VM and could not.
+    const vmStart = runtimeStartReport({ ...opts, stage });
+    // HACK-3008: an image reference was refused or could not be resolved.
+    const images = imageRefusalReport(opts);
+    const detail = startOutcomeDetail({
+      stage,
+      outcome: opts.outcome,
+      runtimeStart: vmStart !== undefined,
+      images: images !== undefined,
+    });
     const configuration = readNativeConfigurationRefusals(
       opts.configurationRefusals
     );
@@ -256,10 +493,32 @@ export class NativeAuthoredProjectStartError extends Error {
           `${item.service ? `Service ${item.service}, ` : ""}${item.field}: ${item.message} ${item.fix}`
       )
       .join("\n");
-    const reasons = subsetReasonText(nativeCode, opts.subsetReasons);
-    super(
-      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+    const subsetRefusals = subsetRefusalsOf(nativeCode, opts.subsetRefusals);
+    const reasons = subsetReasonText(subsetRefusals);
+    const routeUnanswered = routeUnansweredOf(
+      opts.canceled,
+      opts.routeUnanswered
     );
+    const route = routeUnansweredLine(routeUnanswered);
+    const ownerCause = ownerCauseOf({
+      canceled: opts.canceled,
+      routeUnanswered,
+      value: opts.ownerCause,
+    });
+    super(
+      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${route}${ownerCause ? `\n${ownerCause.reason}` : ""}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+    );
+    if (ownerCause) {
+      this.ownerCause = ownerCause;
+    }
+    this.routeUnanswered = routeUnanswered;
+    this.runtimeStart = vmStart?.text;
+    this.admission = vmStart?.admission;
+    if (images) {
+      this.imageReport = images.text;
+      this.imageRefusals = images.refusals;
+      this.imageUnsupported = images.unsupported;
+    }
     if (environmentName) {
       this.environmentName = {
         code: "E_CONFIG_INVALID",
@@ -276,7 +535,162 @@ export class NativeAuthoredProjectStartError extends Error {
     this.stage = stage;
     this.compilerCode = compilerCode;
     this.nativeConfigurationRefusals = configuration;
+    if (subsetRefusals) {
+      this.subsetRefusals = subsetRefusals;
+    }
   }
+}
+
+/**
+ * The line `hack up` writes when the shared HTTPS owner ended under its ready
+ * run and the run was stopped for it (HACK-2972). The run is removed, so the
+ * next `hack up` starts it again, with a new shared owner.
+ */
+export const NATIVE_AUTHORED_HTTPS_OWNER_ENDED =
+  "The shared HTTPS owner of this native run ended (it was killed or it crashed), so the project's address stopped answering; the project was stopped and its data is retained. Run hack up to start it again.";
+
+/**
+ * A ready run this frontend stopped because the shared HTTPS owner ended under
+ * it, with the run's removal confirmed (HACK-2972). It is not a failed startup:
+ * its message is the one line the command line prints,
+ * {@link NATIVE_AUTHORED_HTTPS_OWNER_ENDED}, and it carries no native code.
+ */
+export class NativeAuthoredHttpsOwnerEndedError extends NativeAuthoredProjectStartError {
+  constructor() {
+    super({ outcome: "removed", canceled: false, stage: "runtime" });
+    this.message = NATIVE_AUTHORED_HTTPS_OWNER_ENDED;
+  }
+}
+
+/**
+ * How an ended start reports the loss of the shared HTTPS owner (HACK-2972).
+ * Only a run that had reported ready and is confirmed removed gets the
+ * one-line report: "the project was stopped" must be proven. Before ready it
+ * is still a startup that did not complete, and a run whose removal is not
+ * confirmed keeps the ordinary report, which says what is retained. A start
+ * the user canceled keeps the canceled report.
+ */
+export function nativeAuthoredHttpsOwnerEndedReport(opts: {
+  /** The shared owner exited under the run and this frontend stopped the run for it. */
+  readonly httpsOwnerExited: boolean;
+  /** The run had reported ready. */
+  readonly ready: boolean;
+  readonly outcome: Outcome;
+  readonly canceled: boolean;
+}): NativeAuthoredHttpsOwnerEndedError | undefined {
+  return opts.httpsOwnerExited &&
+    opts.ready &&
+    opts.outcome === "removed" &&
+    !opts.canceled
+    ? new NativeAuthoredHttpsOwnerEndedError()
+    : undefined;
+}
+
+/** The shared HTTPS owner exited under the run, and this frontend stopped the run. */
+class HttpsOwnerExited extends Error {
+  constructor() {
+    super(
+      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
+    );
+  }
+}
+
+/**
+ * The failure of a run whose shared HTTPS owner exited under it (HACK-2972).
+ * The abort in `onLost` forces the graph owner down, so what the serve
+ * reported on its way out is this frontend's own stop and the cause is the
+ * lost HTTPS owner. A pool boot that ended takes the shared owner with it;
+ * a failure reported for that keeps its own report.
+ */
+function httpsOwnerExitedFailure(
+  failure: unknown,
+  poolEnded: boolean
+): unknown {
+  return failure !== undefined && poolEnded ? failure : new HttpsOwnerExited();
+}
+
+/**
+ * The line `hack up` writes when its run failed after the project was
+ * reported ready and the run's removal is confirmed (HACK-2978). A native code
+ * the runtime reported follows it as "Reported cause: <code>."
+ */
+export const NATIVE_AUTHORED_ENDED_AFTER_READY =
+  "This native project had started and was ready, then its run ended with a failure; the project was stopped and its data is retained. Run hack up to start it again.";
+
+/**
+ * The same report when the run's removal is not confirmed (HACK-2978): the
+ * run's records stay for `hack down`, as after a lost graph owner.
+ */
+export const NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT =
+  "This native project had started and was ready, then its run ended with a failure and its removal could not be confirmed; this owner exits and keeps the run and its data for hack down in this project.";
+
+/**
+ * A run that failed after this frontend reported the project ready
+ * (HACK-2978). It is not a failed startup, so its message is the one line the
+ * command line prints: what happened to the run, then the native code the
+ * runtime reported, when it reported one. The code passed the base class's
+ * closed-code check; no other text is added.
+ */
+export class NativeAuthoredEndedAfterReadyError extends NativeAuthoredProjectStartError {
+  constructor(opts: {
+    readonly outcome: "removed" | "retained";
+    readonly canceled: boolean;
+    readonly nativeCode?: string;
+    readonly nativeCauseCode?: string;
+  }) {
+    super({ ...opts, stage: "runtime" });
+    const line =
+      opts.outcome === "removed"
+        ? NATIVE_AUTHORED_ENDED_AFTER_READY
+        : NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT;
+    const cause = this.nativeCauseCode ? ` (${this.nativeCauseCode})` : "";
+    this.message = this.nativeCode
+      ? `${line} Reported cause: ${this.nativeCode}${cause}.`
+      : line;
+  }
+}
+
+/**
+ * How a start that ended after its project was reported ready is reported
+ * (HACK-2978), or undefined to keep `report`, the ordinary report of the
+ * failure. `ready` means the caller was told the project is ready, not only
+ * that the ready record exists: until then a detached launcher still waits for
+ * a startup failure. The one line replaces only the generic report: stage
+ * `runtime`, an outcome the line can describe (the run is confirmed removed,
+ * or it is retained) and nothing more specific to say. A failure in a hook
+ * stage keeps its stage, so the report still names the hook phase that failed;
+ * a `down.before` or `down.after` hook runs after ready by definition. A
+ * report that carries a compiler code, an environment name, configuration
+ * findings or subset reasons keeps them, and a stopped runtime keeps the
+ * command line's own report. A canceled start keeps its flag, so the command
+ * line still prints its canceled note when it has one.
+ */
+export function nativeAuthoredEndedAfterReadyReport(opts: {
+  /** The caller was told the project is ready. */
+  readonly ready: boolean;
+  /** The ordinary report of the failure. */
+  readonly report: NativeAuthoredProjectStartError;
+}): NativeAuthoredEndedAfterReadyError | undefined {
+  const { report } = opts;
+  const { outcome } = report;
+  if (
+    !opts.ready ||
+    report.stage !== "runtime" ||
+    (outcome !== "removed" && outcome !== "retained") ||
+    report.compilerCode !== undefined ||
+    report.environmentName !== undefined ||
+    report.nativeConfigurationRefusals !== undefined ||
+    report.subsetRefusals !== undefined ||
+    nativeCodesReportRuntimeNotRunning(report)
+  ) {
+    return;
+  }
+  return new NativeAuthoredEndedAfterReadyError({
+    outcome,
+    canceled: report.canceled,
+    nativeCode: report.nativeCode,
+    nativeCauseCode: report.nativeCauseCode,
+  });
 }
 
 type Options = {
@@ -302,7 +716,15 @@ type Options = {
   /** Observation after publication; the immutable selection grants no runtime authority. */
   readonly onReady?: (
     selection: NativeAuthoredProjectRunSelection,
-    identity: { readonly projectName: string }
+    identity: {
+      readonly projectName: string;
+      /**
+       * The host `hack open` gives for the project's served route (HACK-3048):
+       * the OAuth alias host when `oauth.enabled` derives one, the project
+       * host otherwise. Absent when the project has no served route.
+       */
+      readonly openHostname?: string;
+    }
   ) => undefined;
   readonly onExitDiagnostic?: (diagnostic: NativeExitDiagnostic) => void;
   readonly onHookDiagnostic?: (event: NativeHookDiagnostic) => void;
@@ -326,14 +748,16 @@ type Options = {
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
-   * How a live-stop owner ends once its ready run's graph owner ended without
-   * stopping the run (killed or crashed; seen on a real VM for HACK-2908): as
-   * a crash would, for the same reason as `exitOnPoolEnd`. Returning would
-   * release the admission lock and leave ready, start and live-stop records
-   * the dead-owner recovery cannot select, with the run still up. The CLI
-   * passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It never
-   * returns normally. Without it the start refuses with "retained" as it did
-   * before: nothing in this module ends the process on its own account here.
+   * How a live-stop owner, or a hook owner (HACK-2947), ends once its ready
+   * run's graph owner ended without stopping the run (killed or crashed; seen
+   * on a real VM for HACK-2908): as a crash would, for the same reason as
+   * `exitOnPoolEnd`. Returning would release the admission lock and leave the
+   * ready and start records, and the live-stop record or the hook journal,
+   * where the dead-owner recovery cannot select them, with the run still up.
+   * The CLI passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It
+   * never returns normally. Without it the start refuses with "retained" as it
+   * did before: nothing in this module ends the process on its own account
+   * here.
    *
    * It applies when the owner's process has settled and a fresh, authenticated
    * inspection answered that the run is not removed. An inspection that
@@ -348,31 +772,74 @@ type Options = {
    * it. Without it, a routed project is refused by the runtime as before.
    */
   readonly https?: NativeAuthoredHttpsSelection;
+  /**
+   * How this start boots the native VM when it is not running (HACK-3007):
+   * the machine's choices for a VM created for it, and where its progress
+   * goes. Without `settings` the start creates no VM: a home that has none
+   * refuses at stage `runtime-start`, so a VM never gets unrestricted
+   * outbound access because the machine's choices were not looked up. An
+   * existing VM is started as its record describes either way.
+   */
+  readonly pool?: {
+    readonly settings?: NativeAuthoredPoolSettings;
+    /** Called before the first request that can change the runtime. */
+    readonly starting?: (created: boolean) => void;
+    readonly started?: () => void;
+    /** Where the one-line notice goes; stderr by default. */
+    readonly notice?: (line: string) => void;
+    readonly onLeaseWait?: (holder: string) => void;
+    /** Test seam for the runtime requests; production passes none. */
+    readonly invoke?: typeof invokeNativeRuntime;
+  };
+  /**
+   * Where the progress of resolving the project's image references goes
+   * (HACK-3008). A project whose images are all content IDs resolves nothing.
+   */
+  readonly images?: {
+    /** Called before the first request that can download an image. */
+    readonly starting?: () => void;
+    /** Called once every reference is resolved. */
+    readonly resolved?: () => void;
+    /** One line per resolved reference; stderr by default. */
+    readonly notice?: (line: string) => void;
+    /** A wait on another start's download of the same image began or ended. */
+    readonly onWait?: (reference: string | null) => void;
+    /** Source of image policy settings; the process environment by default. */
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    /** `up --refresh-images` or `up --offline`; neither by default. */
+    readonly tagMode?: "refresh" | "offline";
+    /** Test seam for the runtime requests; production passes none. */
+    readonly invoke?: typeof invokeNativeRuntime;
+  };
   /** Test seams for the shared HTTPS owner; production passes none. */
   readonly routeHttps?: Pick<
     Parameters<typeof createNativeAuthoredRouteHttps>[0],
-    "acquireLease" | "recoverLease" | "sleep"
+    "acquireLease" | "recoverLease" | "sleep" | "now"
   >;
 };
 
 /**
  * What the graph source says about the project's route: the owner publishes
- * it only when the machine selected native HTTPS, the project has no hooks
- * (a hook source cannot carry it yet), and the route has the served shape.
+ * it only when the machine selected native HTTPS, the project has no host
+ * processes or host bindings (their source cannot carry it yet), and the
+ * route has the served shape. A project with lifecycle hooks only publishes
+ * its route like one without (HACK-2947): its preflight source and its
+ * execution source both carry these fields, so both review the same plan.
  * The machine's routing domain travels with it, so the runtime's own review
  * resolves the hostname this frontend resolved.
  */
 function routeSource(
   inputs: Inputs,
   options: Options,
-  hooked: boolean
+  hostProcesses: boolean
 ): { readonly publishRoute?: true; readonly globalDomain?: string } {
   if (
-    hooked ||
+    hostProcesses ||
     options.https === undefined ||
     nativeAuthoredRoute({
       plan: inputs.result.plan,
       resolution: inputs.result.routing_resolution,
+      instance: options.scope.branch,
     }) === undefined
   ) {
     return {};
@@ -383,6 +850,168 @@ function routeSource(
       ? {}
       : { globalDomain: inputs.globalDomain }),
   };
+}
+
+/**
+ * HACK-3007: boots the native VM for this start when it is not running, once
+ * the static review has passed and before any hook, host process or startup
+ * intent. The VM's start has its own bound (the runtime request's), so it
+ * does not count against the project's start deadline: `pause` stops that
+ * clock before the first request that can change the runtime, and `resume`
+ * restarts it once the VM is up. A failed start leaves the clock stopped; the
+ * start then fails in the stage `pause` set.
+ *
+ * Returns whether the runtime is proven running at this moment (this check
+ * read it running, or started it). A cancel or an expired deadline during the
+ * check ends the start here, before any hook or host process.
+ */
+async function startPoolForStart(ctx: {
+  readonly options: Options;
+  readonly inputs: Inputs;
+  readonly hostProcesses: boolean;
+  readonly signal: AbortSignal;
+  readonly remaining: () => number;
+  readonly pause: () => void;
+  readonly resume: () => void;
+}): Promise<boolean> {
+  const pool = ctx.options.pool;
+  const state = await startNativePoolForAuthoredStart({
+    runtime: ctx.options.runtime,
+    projectRoot: ctx.options.scope.projectRoot,
+    needs: {
+      source: nativeAuthoredPlanMountsSource(ctx.inputs.result.plan),
+      route:
+        routeSource(ctx.inputs, ctx.options, ctx.hostProcesses).publishRoute ===
+        true,
+    },
+    settings: pool?.settings,
+    signal: ctx.signal,
+    statusTimeoutMs: ctx.remaining(),
+    starting: (created) => {
+      ctx.pause();
+      pool?.starting?.(created);
+    },
+    started: pool?.started,
+    notice: pool?.notice,
+    onLeaseWait: pool?.onLeaseWait,
+    invoke: pool?.invoke,
+  });
+  if (state === "started") {
+    ctx.resume();
+  }
+  ctx.remaining();
+  return state !== "unknown";
+}
+
+/**
+ * The read-only check right before the startup intent is reserved: a stopped
+ * runtime refuses here, so the failed start retains nothing and `ps` stays
+ * `not_started`. Skipped when the runtime was proven running moments ago and
+ * nothing of the project ran since (HACK-3007): the same request would only
+ * repeat that answer.
+ */
+async function refuseStoppedRuntimeUnlessProven(
+  proven: boolean,
+  check: Parameters<typeof refuseStoppedNativeRuntime>[0]
+): Promise<void> {
+  if (!proven) {
+    await refuseStoppedNativeRuntime(check);
+  }
+}
+
+/**
+ * HACK-3008: resolves the project's authored image references (a tag, a
+ * registry host or a repository digest) to the content IDs the native consumer
+ * runs, before the graph source is written and the runtime plans it.
+ *
+ * In order: the references are collected from the compiled plan; the runtime
+ * checks each one's form (no VM, registry or credential access); the native VM
+ * is started when it is not running, because it holds the images (HACK-3007's
+ * start, moved ahead of the plan for such a project); each reference is then
+ * resolved, pulling what the VM does not have. A reference that is refused or
+ * cannot be resolved ends the start here, with nothing of the project started
+ * and no startup intent.
+ *
+ * Nothing is resolved for a project the static review already refuses
+ * (`refused`): the plan request that follows returns that refusal, and no VM
+ * is started and no image pulled for it. A project whose images are all
+ * content IDs returns nothing, and its start is what it was.
+ *
+ * The pulls have their own bound (the runtime request's), so, like the VM's
+ * start, they do not count against the project's start deadline.
+ *
+ * Returns the pins for the graph source, and whether the runtime is proven
+ * running (see {@link startPoolForStart}).
+ */
+async function resolveImagesForStart(ctx: {
+  readonly options: Options;
+  readonly inputs: Inputs;
+  readonly hostProcesses: boolean;
+  readonly refused: boolean;
+  readonly signal: AbortSignal;
+  readonly remaining: () => number;
+  readonly stage: (stage: Stage) => void;
+  readonly pauseClock: () => void;
+  readonly resumeClock: () => void;
+}): Promise<{
+  readonly pins?: NativeAuthoredImagePins;
+  readonly runtimeProven?: boolean;
+}> {
+  const found = nativeAuthoredImageReferences(ctx.inputs.result.plan);
+  if (
+    ctx.refused ||
+    (found.references.size === 0 && found.refused.length === 0)
+  ) {
+    return {};
+  }
+  ctx.stage("images");
+  if (found.refused.length > 0) {
+    throw new NativeAuthoredImageError(found.refused, true);
+  }
+  const seams = ctx.options.images;
+  const requests = {
+    runtime: ctx.options.runtime,
+    projectRoot: ctx.options.scope.projectRoot,
+    references: found.references,
+    signal: ctx.signal,
+    env: seams?.env,
+    tagMode: seams?.tagMode,
+    invoke: seams?.invoke,
+  };
+  const canonical = await admitNativeAuthoredImages(requests);
+  ctx.remaining();
+  const runtimeProven = await startPoolForStart({
+    options: ctx.options,
+    inputs: ctx.inputs,
+    hostProcesses: ctx.hostProcesses,
+    signal: ctx.signal,
+    remaining: ctx.remaining,
+    pause: () => {
+      ctx.stage("runtime-start");
+      ctx.pauseClock();
+    },
+    resume: () => {
+      ctx.stage("images");
+      ctx.resumeClock();
+    },
+  });
+  ctx.stage("images");
+  ctx.pauseClock();
+  seams?.starting?.();
+  const notice =
+    seams?.notice ?? ((line: string) => process.stderr.write(`${line}\n`));
+  notice(nativeAuthoredResolvingImagesLine(found.references.size));
+  const pins = await resolveNativeAuthoredImages({
+    ...requests,
+    canonical,
+    onWait: seams?.onWait,
+    onPulling: (reference) => notice(nativeAuthoredPullingImageLine(reference)),
+    onResolved: (image) => notice(nativeAuthoredResolvedImageLine(image)),
+  });
+  seams?.resolved?.();
+  ctx.resumeClock();
+  ctx.remaining();
+  return { pins, runtimeProven };
 }
 
 /** The line a start writes when it drops a recorded lease whose run left no journal. */
@@ -484,9 +1113,9 @@ export const NATIVE_AUTHORED_POOL_ENDED_EXIT =
 
 /** The line an owner writes when it could not release its run's HTTPS lease. */
 export const NATIVE_AUTHORED_LEASE_KEPT =
-  "The native HTTPS lease of this run could not be released after the run was removed. The run is stopped and its lease is recorded; the next hack up in this project releases it before it starts.";
+  "The native HTTPS lease of this run could not be released after the run was removed. The run is stopped and its lease is recorded; hack down in this project releases it, and so does the next hack up before it starts.";
 
-/** The line a live-stop owner writes when its graph owner ended without stopping the run. */
+/** The line a live-stop or hook owner writes when its graph owner ended without stopping the run. */
 export const NATIVE_AUTHORED_OWNER_LOST_EXIT =
   "The graph owner of this native run ended without stopping it (it was killed or it crashed); this owner exits and keeps the run and its data for hack down in this project.";
 
@@ -541,14 +1170,25 @@ function observeSelectedEnvironment(
 function observedReady(
   opts: Options,
   ready: NativeAuthoredProjectRunSelection,
-  projectName: unknown
+  result: Inputs["result"]
 ): void {
+  const projectName: unknown = result.plan.name;
   if (typeof projectName !== "string" || projectName.length === 0) {
     throw new Error(
       "Native admitted project name is unavailable; values omitted."
     );
   }
-  const observed: unknown = opts.onReady?.(ready, { projectName });
+  const route = nativeAuthoredRoute({
+    plan: result.plan,
+    resolution: result.routing_resolution,
+    instance: opts.scope.branch,
+  });
+  const openHostname =
+    route === undefined ? undefined : nativeAuthoredOpenHostname(route, "auto");
+  const observed: unknown = opts.onReady?.(ready, {
+    projectName,
+    ...(openHostname === undefined ? {} : { openHostname }),
+  });
   if (observed !== undefined) {
     void Promise.resolve(observed).catch(() => undefined);
     throw new Error(
@@ -574,10 +1214,14 @@ function matchingReview(
   value: unknown,
   inputs: Inputs,
   run: string,
-  scope: NativeAuthoredProjectRunScope
+  scope: NativeAuthoredProjectRunScope,
+  /** HACK-3008: the review must bind exactly the pins this start sent. */
+  pins: NativeAuthoredImagePins | undefined
 ) {
   const review = parseNativeAuthoredReview(value);
   if (
+    review.provenance.input.image_pins_hash !==
+      (pins === undefined ? undefined : nativeAuthoredImagePinsHash(pins)) ||
     review.provenance.run !== run ||
     review.provenance.namespace !== projectNamespace(scope) ||
     review.provenance.input.semantic_hash !== inputs.result.semantic_hash ||
@@ -949,12 +1593,12 @@ async function runPreparedLifecycle(ctx: {
     readonly close: (force?: boolean) => Promise<void>;
   }) => void;
   readonly published: () => void;
+  /** The caller's ready observer returned: the project was reported ready. */
+  readonly readyReported: () => void;
   readonly removed: () => void;
   readonly unreserved: () => void;
   readonly hookRetired: () => void;
-  readonly nativeCode: (
-    diagnostic: Pick<NativeExitDiagnostic, "nativeCode" | "nativeCauseCode">
-  ) => void;
+  readonly nativeCode: (diagnostic: NativeAuthoredOwnerFailure) => void;
   /** The shared HTTPS lease of the run's one route, when it has one. */
   readonly routeHttps: NativeAuthoredRouteHttps;
 }): Promise<number> {
@@ -1056,8 +1700,10 @@ async function runPreparedLifecycle(ctx: {
                 ctx.options.run
               ),
             observe: (event) => observeHook(ctx.options, event),
-            onReady: (value) =>
-              observedReady(ctx.options, value, ctx.inputs().result.plan.name),
+            onReady: (value) => {
+              observedReady(ctx.options, value, ctx.inputs().result);
+              ctx.readyReported();
+            },
             payload: () => ctx.payload,
             admitted: ctx.admitted,
             hookOwner: ctx.hookOwner,
@@ -1090,9 +1736,7 @@ async function runPreparedLifecycle(ctx: {
     failure = error;
   }
   if (httpsLost) {
-    failure ??= new Error(
-      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
-    );
+    failure = httpsOwnerExitedFailure(failure, poolEnded);
   }
   if (ctx.hookOwner === undefined && !processSettled) {
     // Removed guest resources cannot prove this original host group is absent.
@@ -1144,7 +1788,28 @@ async function runPreparedLifecycle(ctx: {
       refresh: ctx.refreshHostInputs,
     });
     // Keep frontend bindings recoverable until every hook has known completion.
-    await confirmRemoved(retirement);
+    try {
+      await confirmRemoved(retirement);
+    } catch (refusal) {
+      if (
+        ctx.options.exitOnOwnerLost !== undefined &&
+        refusal instanceof NativeAuthoredRunNotRemovedError &&
+        processSettled &&
+        ctx.admitted.ready !== undefined
+      ) {
+        // HACK-2947: the ready run's graph owner is gone and a fresh
+        // inspection says the run is still there, as for a live-stop owner
+        // (HACK-2908). Unwinding would release the admission lock and leave
+        // the hook journal, the ready and start records and, for a routed
+        // project, its HTTPS lease record, its route claim and its publisher
+        // where `hack down` cannot select them. End as a crash would instead:
+        // the dead-owner recovery stops the run and its publisher, retires
+        // the hook journal without running a down hook, and releases the
+        // lease.
+        await ctx.options.exitOnOwnerLost();
+      }
+      throw refusal;
+    }
     if (ctx.hostProcesses) {
       await ctx.hostProcesses.stop();
       await ctx.hostProcesses.close();
@@ -1219,6 +1884,20 @@ async function runPreparedLifecycle(ctx: {
   return code;
 }
 
+/**
+ * Whether the user stopped a start that failed with `error`. Ctrl-C reaches
+ * this command and the runtime request it is waiting for together, so the
+ * request can end as stopped before this command's own handler has aborted
+ * `signal` (HACK-3046; HACK-3042 for a Compose-format project). Both orders
+ * are the same cancel. Exported for its tests.
+ */
+export function nativeAuthoredStartCanceled(opts: {
+  readonly signal: AbortSignal | undefined;
+  readonly error: unknown;
+}): boolean {
+  return opts.signal?.aborted === true || isNativeRuntimeStopError(opts.error);
+}
+
 async function failedAdmission(opts: {
   readonly error: unknown;
   readonly options: Options;
@@ -1229,8 +1908,21 @@ async function failedAdmission(opts: {
   readonly hookOwner: NativeAuthoredHookOwner | undefined;
   readonly nativeCode: string | undefined;
   readonly nativeCauseCode: string | undefined;
-  readonly subsetReasons: readonly string[] | undefined;
+  readonly subsetRefusals: readonly NativeStartRefusal[] | undefined;
+  /** The published route that did not answer before ready (HACK-2946). */
+  readonly routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
+  /** The caller was told the project is ready before this failure. */
+  readonly readyReported: boolean;
+  /** What the graph owner said when it ended the start (HACK-3012). */
+  readonly ownerFailure: NativeAuthoredOwnerFailure | undefined;
+  /** The plan and resolved references of the start, for a service's image. */
+  readonly startImages: StartImages | undefined;
 }): Promise<NativeAuthoredProjectStartError> {
+  // HACK-3007: only a failed start of the native VM is reported in its words.
+  const runtimeStart =
+    opts.stage === "runtime-start"
+      ? nativeAuthoredPoolStartReport(opts.error)
+      : undefined;
   const { error, source, attempt, hookOwner } = opts;
   let outcome = await removeUnstartedSource(source, attempt, opts.outcome);
   let nativeCode = opts.nativeCode;
@@ -1252,6 +1944,10 @@ async function failedAdmission(opts: {
       nativeCode = error.nativeCode;
       nativeCauseCode = error.nativeCauseCode;
     }
+  } else if (error instanceof NativeAuthoredImageError) {
+    // HACK-3008: the first refused reference's closed code.
+    nativeCode = error.refusals[0]?.code;
+    nativeCauseCode = undefined;
   } else if (
     outcome === "not-started" &&
     source === undefined &&
@@ -1263,15 +1959,40 @@ async function failedAdmission(opts: {
     nativeCode = "native_graph_subset";
     nativeCauseCode = undefined;
   }
-  return new NativeAuthoredProjectStartError({
+  const canceled = nativeAuthoredStartCanceled({
+    signal: opts.options.signal,
+    error,
+  });
+  const httpsOwnerEnded = nativeAuthoredHttpsOwnerEndedReport({
+    httpsOwnerExited: error instanceof HttpsOwnerExited,
+    ready: attempt?.ready !== undefined,
     outcome,
-    canceled: opts.options.signal?.aborted === true,
+    canceled,
+  });
+  if (httpsOwnerEnded) {
+    return httpsOwnerEnded;
+  }
+  const report = new NativeAuthoredProjectStartError({
+    outcome,
+    canceled,
     nativeCode,
     nativeCauseCode,
     stage: opts.stage,
     compilerCode: compilerDiagnostic(error),
     environmentName: error,
-    subsetReasons: opts.subsetReasons,
+    subsetRefusals: opts.subsetRefusals,
+    routeUnanswered: opts.routeUnanswered,
+    runtimeStart,
+    images: error,
+    ownerCause: nativeAuthoredStartCause({
+      failure: opts.ownerFailure,
+      plan: opts.startImages?.plan,
+      pins: opts.startImages?.pins,
+    }),
+    admission:
+      error instanceof NativeRuntimeRequestError
+        ? error.nativeAdmission
+        : undefined,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1283,6 +2004,12 @@ async function failedAdmission(opts: {
           }))
         : undefined,
   });
+  return (
+    nativeAuthoredEndedAfterReadyReport({
+      ready: opts.readyReported,
+      report,
+    }) ?? report
+  );
 }
 
 async function stopUnstartedHostProcesses(opts: {
@@ -1349,7 +2076,7 @@ export async function serveNativeAuthoredProject(
     profiles: input.profiles === undefined ? undefined : [...input.profiles],
   };
   if (
-    process.platform !== "darwin" ||
+    (process.platform !== "darwin" && process.platform !== "linux") ||
     !isAbsolute(opts.runtime.binary) ||
     opts.runtime.home !== opts.scope.nativeHome ||
     !RUN.test(opts.run) ||
@@ -1375,7 +2102,10 @@ export async function serveNativeAuthoredProject(
   const graphSignal = new AbortController();
   const hardSignal = new AbortController();
   let published = false;
-  const deadline = performance.now() + opts.startupTimeoutMs;
+  // HACK-2978: set once the caller's ready observer returned.
+  let readyReported = false;
+  // `let`: a start of the native VM pauses the start deadline (HACK-3007).
+  let deadline = performance.now() + opts.startupTimeoutMs;
   const remaining = () => {
     const time = Math.ceil(deadline - performance.now());
     if (controller.signal.aborted || time < 1) {
@@ -1414,7 +2144,7 @@ export async function serveNativeAuthoredProject(
   if (opts.forceSignal?.aborted) {
     force();
   }
-  const timer = setTimeout(abort, remaining());
+  let timer = setTimeout(abort, remaining());
   let stage: Stage = "admission";
   try {
     const result = await withNativeAuthoredProjectAdmission(
@@ -1427,8 +2157,12 @@ export async function serveNativeAuthoredProject(
         let nativeCode: string | undefined;
         // HACK-2963: what this frontend can already say about a subset
         // refusal, so the user is told which setting to change.
-        let subsetReasons: readonly string[] | undefined;
+        let subsetRefusals: readonly NativeStartRefusal[] | undefined;
         let nativeCauseCode: string | undefined;
+        // HACK-3012: what the graph owner said, and the images it ran.
+        let ownerFailure: NativeAuthoredOwnerFailure | undefined;
+        let startImages: StartImages | undefined;
+        let routeUnanswered: NativeAuthoredRouteUnanswered | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
         let teardownInputs: (() => Promise<void>) | undefined;
@@ -1553,27 +2287,55 @@ export async function serveNativeAuthoredProject(
             observe: (event) => observeHook(opts, event),
           });
           remaining();
+          const staticRefusals = nativeStartRefusals(
+            inputs.result.plan,
+            inputs.result.routing_resolution,
+            {
+              https: opts.https !== undefined,
+              hostProcesses: persistent,
+              instance: opts.scope.branch,
+            }
+          );
+          // HACK-3007, HACK-3008: neither the VM's start nor an image pull
+          // counts against the project's start deadline.
+          let pausedAt = 0;
+          const pauseClock = () => {
+            clearTimeout(timer);
+            pausedAt = performance.now();
+          };
+          const resumeClock = () => {
+            deadline += performance.now() - pausedAt;
+            timer = setTimeout(abort, remaining());
+          };
+          const images = await resolveImagesForStart({
+            options: opts,
+            inputs,
+            hostProcesses: persistent,
+            refused: staticRefusals.length > 0,
+            signal: controller.signal,
+            remaining,
+            stage: (value) => {
+              stage = value;
+            },
+            pauseClock,
+            resumeClock,
+          });
+          startImages = { plan: inputs.result.plan, pins: images.pins };
           stage = "source";
           source = await admission.prepareSource({
             run: opts.run,
             metadata: inputs.metadata,
             profiles: opts.profiles,
             overlay: opts.overlay,
-            ...routeSource(inputs, opts, hookOwner !== undefined),
+            ...routeSource(inputs, opts, persistent),
             hookPermit: await hookOwner?.permit({
               role: "preflight",
               semanticHash: inputs.result.semantic_hash,
               processes: await hostProcesses?.proof(false),
             }),
+            imagePins: images.pins,
           });
-          subsetReasons = nativeStartRefusals(
-            inputs.result.plan,
-            inputs.result.routing_resolution,
-            {
-              https: opts.https !== undefined,
-              hostOwner: hookOwner !== undefined,
-            }
-          ).map((refusal) => refusal.reason);
+          subsetRefusals = staticRefusals;
           stage = "native-plan";
           const planned = await invokeNativeRuntime({
             runtime: opts.runtime,
@@ -1591,8 +2353,37 @@ export async function serveNativeAuthoredProject(
             boundNativeAuthoredReadDrain: true,
           });
           stage = "review";
-          let review = matchingReview(planned, inputs, opts.run, opts.scope);
+          let review = matchingReview(
+            planned,
+            inputs,
+            opts.run,
+            opts.scope,
+            images.pins
+          );
+          // A project with image references started the VM before its plan.
+          let runtimeProven =
+            images.runtimeProven ??
+            (await startPoolForStart({
+              options: opts,
+              inputs,
+              hostProcesses: persistent,
+              signal: controller.signal,
+              remaining,
+              pause: () => {
+                stage = "runtime-start";
+                pauseClock();
+              },
+              resume: () => {
+                // The VM is up: a cancel or an expired deadline from here on
+                // is not a failed VM start.
+                stage = "review";
+                resumeClock();
+              },
+            }));
           if (hookOwner && hooks) {
+            // The hook and the host processes take their own time: the
+            // runtime is checked again before the startup intent.
+            runtimeProven = false;
             requireHookSuccess(await phase("up.before"));
             await source.remove();
             source = undefined;
@@ -1611,11 +2402,17 @@ export async function serveNativeAuthoredProject(
               metadata: inputs.metadata,
               profiles: opts.profiles,
               overlay: opts.overlay,
+              // HACK-2947: the execution source names the route again, from
+              // the inputs acquired after up.before, so the owner that serves
+              // reviews the plan the preflight reviewed and publishes it.
+              ...routeSource(inputs, opts, persistent),
               hookPermit: await hookOwner.permit({
                 role: "execution",
                 semanticHash: inputs.result.semantic_hash,
                 processes: await hostProcesses?.proof(true),
               }),
+              // The semantic hash is unchanged, so the images are the same.
+              imagePins: images.pins,
             });
             review = matchingReview(
               await invokeNativeRuntime({
@@ -1635,16 +2432,18 @@ export async function serveNativeAuthoredProject(
               }),
               inputs,
               opts.run,
-              opts.scope
+              opts.scope,
+              images.pins
             );
           }
           stage = "source-freshness";
           await source.assertFresh();
           remaining();
           stage = "reservation";
-          // A stopped runtime refuses here, before the startup intent exists,
+          // A runtime that stopped since the check above (HACK-3007 starts a
+          // stopped one there) refuses here, before the startup intent exists,
           // so the failed start retains nothing and ps stays not_started.
-          await refuseStoppedNativeRuntime({
+          await refuseStoppedRuntimeUnlessProven(runtimeProven, {
             runtime: opts.runtime,
             cwd: opts.scope.projectRoot,
             timeoutMs: Math.min(RUNTIME_STATUS_TIMEOUT_MS, remaining()),
@@ -1698,6 +2497,9 @@ export async function serveNativeAuthoredProject(
               stage = "runtime";
               clearTimeout(timer);
             },
+            readyReported: () => {
+              readyReported = true;
+            },
             removed: () => {
               outcome = "removed";
             },
@@ -1710,6 +2512,7 @@ export async function serveNativeAuthoredProject(
             nativeCode: (value) => {
               nativeCode = value.nativeCode;
               nativeCauseCode = value.nativeCauseCode;
+              ownerFailure = value;
             },
             routeHttps: createNativeAuthoredRouteHttps({
               runtime: opts.runtime,
@@ -1721,7 +2524,18 @@ export async function serveNativeAuthoredProject(
               clear: () => admission.httpsLease.clear(opts.run),
               remaining,
               signal: graphSignal.signal,
+              // The deadline timer aborts the graph signal as a cancel does;
+              // only the caller's own signals are a cancel.
+              canceled: () =>
+                opts.signal?.aborted === true ||
+                opts.forceSignal?.aborted === true,
               ...opts.routeHttps,
+              // HACK-2946: what the start reports when the route's answer
+              // never came; kept here because the failure reaches this
+              // start through the graph process, not as this error.
+              onUnanswered: (route) => {
+                routeUnanswered = route;
+              },
             }),
           });
           return { ok: true as const, code };
@@ -1746,7 +2560,11 @@ export async function serveNativeAuthoredProject(
             nativeCode,
             nativeCauseCode,
             hookOwner,
-            subsetReasons,
+            subsetRefusals,
+            routeUnanswered,
+            readyReported,
+            ownerFailure,
+            startImages,
           });
           outcome = failure.outcome;
           return { ok: false as const, error: failure };
@@ -1769,11 +2587,15 @@ export async function serveNativeAuthoredProject(
     if (error instanceof NativeAuthoredProjectStartError) {
       throw error;
     }
-    throw new NativeAuthoredProjectStartError({
+    const report = new NativeAuthoredProjectStartError({
       outcome: "retained",
-      canceled: opts.signal?.aborted === true,
+      canceled: nativeAuthoredStartCanceled({ signal: opts.signal, error }),
       stage,
     });
+    throw (
+      nativeAuthoredEndedAfterReadyReport({ ready: readyReported, report }) ??
+      report
+    );
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", abort);

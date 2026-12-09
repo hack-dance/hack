@@ -212,7 +212,7 @@ fn listener_accepts_one_and_preserves_owned_path() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let root = Dir(std::env::temp_dir().join(format!(
+    let root = Dir(crate::socket_test_parent().join(format!(
         "hka-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()

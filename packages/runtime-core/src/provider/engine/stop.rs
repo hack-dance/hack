@@ -495,7 +495,7 @@ mod tests {
     }
 
     fn socket_path(label: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
+        crate::socket_test_parent().join(format!(
             "hs-{label}-{}-{}.sock",
             std::process::id(),
             crate::node::now()

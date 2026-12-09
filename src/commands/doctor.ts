@@ -8,6 +8,7 @@ import {
   checkLegacyProjectAgentArtifacts,
   checkLegacyUserAgentArtifacts,
 } from "../agents/legacy-artifacts.ts";
+import { nativeAuthoredImageFormRefusals } from "../backends/native-authored-images.ts";
 import {
   describeNativeDiskBytes,
   readNativeDiskUsage,
@@ -71,7 +72,10 @@ import {
   probeDaemonApi,
   resolveDaemonAutostartAccess,
 } from "../daemon/client.ts";
-import { resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import {
   resolveSystemdUnitPath,
@@ -163,6 +167,11 @@ import {
   NATIVE_BUILDER_CHECK,
   type NativeBuilderReport,
 } from "../lib/doctor-native-builder.ts";
+import {
+  NATIVE_START_CAPACITY_CHECK,
+  type NativeStartCapacityReport,
+  nativeStartCapacityCheck,
+} from "../lib/doctor-native-capacity.ts";
 import {
   AMD64_EMULATION_CHECK,
   type Amd64EmulationReport,
@@ -256,10 +265,9 @@ import {
   getMutagenPath,
 } from "../lib/mutagen.ts";
 import {
-  NATIVE_GRAPH_ADMISSION_CODE,
-  NATIVE_GRAPH_ADMISSION_MESSAGE,
-  nativeConsumerAdmitsImages,
-} from "../lib/native-authored-image-admission.ts";
+  nativeAuthoredImageRefusalCode,
+  nativeAuthoredImageRefusalText,
+} from "../lib/native-authored-image-references.ts";
 import {
   inspectNativeCaTrust,
   type NativeCaDoctorDependencies,
@@ -443,6 +451,8 @@ interface CheckResult {
   readonly devPerformance?: DevPerformanceReport;
   /** Native pool idleness: state, graph count and memory; no paths. */
   readonly nativePool?: NativePoolReport;
+  /** Whether the native VM would boot now: host numbers and closed reasons. */
+  readonly nativeStartCapacity?: NativeStartCapacityReport;
   /** A count of build services and the image builder's closed state. */
   readonly nativeBuilder?: NativeBuilderReport;
 }
@@ -683,6 +693,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "native ca repair",
       "native https route",
       NATIVE_POOL_IDLE_CHECK,
+      NATIVE_START_CAPACITY_CHECK,
     ]),
   },
   {
@@ -1825,6 +1836,15 @@ async function handleNativeDoctor(opts: {
       { timeoutMs: 15_000 }
     )
   );
+  // HACK-3001: what a refused start would say, before the user tries one.
+  results.push(
+    await runCheck(
+      progress,
+      NATIVE_START_CAPACITY_CHECK,
+      () => checkNativeStartCapacity({ runtime: opts.runtime }),
+      { timeoutMs: 25_000 }
+    )
+  );
   if (opts.browser.url) {
     results.push(
       await runCheck(
@@ -2121,6 +2141,43 @@ async function checkNativePoolIdle(opts: {
 }
 
 /**
+ * Whether the native runtime would boot its VM now (HACK-3001). Both requests
+ * are read-only. A running VM is not probed: a start joins it without a
+ * capacity check, and the probe would count the VM's own memory against it.
+ */
+async function checkNativeStartCapacity(opts: {
+  readonly runtime: NativeRuntimeSelection;
+}): Promise<CheckResult> {
+  const ask = async (args: readonly string[]): Promise<unknown> => {
+    try {
+      // invokeNativeRuntime bounds the child itself (SIGKILL at its timeout).
+      return await invokeNativeRuntime({
+        runtime: opts.runtime,
+        cwd: process.cwd(),
+        args: [...args],
+        timeoutMs: 10_000,
+      });
+    } catch {
+      return null;
+    }
+  };
+  const status = await ask(["runtime", "status", "--json"]);
+  const running =
+    isRecord(status) &&
+    status.phase === "running" &&
+    status.process_alive === true;
+  return {
+    ...nativeStartCapacityCheck({
+      running,
+      probe: running
+        ? null
+        : await ask(["runtime", "probe", "--profile", "development", "--json"]),
+    }),
+    scope: "machine",
+  };
+}
+
+/**
  * Native doctor's `--migrate-env-config`: the same project-file migration as
  * Compose doctor, including its consent for git-tracked files. It needs no
  * Docker and no native runtime.
@@ -2304,6 +2361,8 @@ export type DoctorJsonCheck = DoctorMetadata & {
   readonly devPerformance?: DevPerformanceReport;
   /** Present only on the native pool idle machine check. */
   readonly nativePool?: NativePoolReport;
+  /** Present only on the native start capacity machine check. */
+  readonly nativeStartCapacity?: NativeStartCapacityReport;
   /** Present only on the native image builder check: a count and a closed state. */
   readonly nativeBuilder?: NativeBuilderReport;
 };
@@ -2337,6 +2396,7 @@ const DOCTOR_REPORT_FIELDS = [
   "nativeSource",
   "devPerformance",
   "nativePool",
+  "nativeStartCapacity",
   "nativeBuilder",
 ] as const satisfies readonly (keyof CheckResult)[];
 
@@ -4646,15 +4706,22 @@ export async function checkNativeFormatConfig(
       (await validatedEngine({
         file: undefined,
         startDir: project.projectRoot,
-      })) === "native" &&
-      !nativeConsumerAdmitsImages(prepared.result.plan)
+      })) === "native"
     ) {
-      // As `hack config validate` decides it for the selected native engine.
-      return {
-        name: NATIVE_CONFIG_CHECK,
-        status: "warn",
-        message: `${NATIVE_GRAPH_ADMISSION_CODE}: ${NATIVE_GRAPH_ADMISSION_MESSAGE} Run hack config validate for details.`,
-      };
+      // As `hack config validate` decides it for the selected native engine
+      // (HACK-3008): only an image `hack up` refuses before it starts
+      // anything (a reference form, or a pull_policy) is reported.
+      const images = await nativeAuthoredImageFormRefusals({
+        plan: prepared.result.plan,
+        projectRoot: project.projectRoot,
+      });
+      if (images.length > 0) {
+        return {
+          name: NATIVE_CONFIG_CHECK,
+          status: "warn",
+          message: `${nativeAuthoredImageRefusalCode(images)}: ${images.map(nativeAuthoredImageRefusalText).join(" ")} Run hack config validate for details.`,
+        };
+      }
     }
     if (prepared.result.ok) {
       return {
@@ -6084,7 +6151,7 @@ async function resolveDaemonReportForDoctorFix(): Promise<
   const daemonStatus = await readDaemonStatus({ paths: daemonPaths });
   const probe = daemonStatus.socketExists
     ? await probeDaemonApi({
-        socketPath: daemonPaths.socketPath,
+        socketPath: resolveActiveDaemonSocketPath({ paths: daemonPaths }),
         timeoutMs: 500,
       })
     : { reachable: false, compatible: false, version: null };

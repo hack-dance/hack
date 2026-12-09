@@ -8,12 +8,13 @@
 /// Authored Compose declarations in these namespaces are ignored metadata and
 /// never reach Engine resources. The native runtime generates its own labels
 /// and verifies those independently; an authored declaration grants nothing.
-pub(super) const HACK_OWNERSHIP_LABEL_NAMESPACES: [&str; 5] = [
+pub(super) const HACK_OWNERSHIP_LABEL_NAMESPACES: [&str; 6] = [
     "io.hack-local.",
     "io.hack.native-config.",
     "io.hack.native-file.",
     "io.hack.storage-witness.",
     "io.hack.data-backup.",
+    "io.hack.storage-copy.",
 ];
 
 /// Whether `key` is inside a Hack ownership namespace or is a namespace root
@@ -41,6 +42,8 @@ mod tests {
             "io.hack.storage-witness",
             "io.hack.data-backup.source",
             "io.hack.data-backup",
+            "io.hack.storage-copy.owner",
+            "io.hack.storage-copy",
         ] {
             assert!(is_hack_ownership_label(key), "{key}");
         }

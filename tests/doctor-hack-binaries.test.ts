@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  realpath,
   rm,
   symlink,
   writeFile,
@@ -610,3 +611,125 @@ test("hack doctor --json warns and names both versions when an older hack is sec
     await rm(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("checkMcpHackConfigs honors MCP server env.PATH and env-arg PATH overrides without probing repo binaries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-mcp-path-"));
+  try {
+    const userHome = join(root, "home");
+    const projectRoot = join(root, "repo");
+    const currentBinDir = join(root, "current-bin");
+    const olderBinDir = join(root, "older-bin");
+    const repoCellarDir = join(root, "Cellar", "hack", "0.4.0", "bin");
+    const emptyBinDir = join(root, "empty-bin");
+
+    const currentBin = await writeFakeHackBinary({
+      dir: currentBinDir,
+      version: "0.5.0",
+    });
+    await writeFakeHackBinary({
+      dir: olderBinDir,
+      version: "0.4.3",
+    });
+    const repoOldBin = await writeFakeHackBinary({
+      dir: repoCellarDir,
+      version: "0.4.0",
+    });
+    await mkdir(emptyBinDir, { recursive: true });
+    await mkdir(join(userHome, ".cursor"), { recursive: true });
+    await mkdir(join(userHome, ".codex"), { recursive: true });
+    await mkdir(projectRoot, { recursive: true });
+
+    // User Cursor config overrides env.PATH to an older binary while Doctor's PATH is clean.
+    await writeFile(
+      join(userHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          hack: {
+            command: "hack",
+            args: ["mcp", "serve"],
+            env: { PATH: olderBinDir },
+          },
+        },
+      })
+    );
+    // User Codex config uses env PATH=<empty> hack so hack is missing on its effective PATH.
+    await writeFile(
+      join(userHome, ".codex", "config.toml"),
+      [
+        "[mcp_servers.hack]",
+        'command = "/usr/bin/env"',
+        `args = ["PATH=${emptyBinDir}", "hack", "mcp", "serve"]`,
+        "",
+      ].join("\n")
+    );
+    // Project-scoped .mcp.json sets env.PATH to a repo-supplied Cellar path; Doctor must never execute it.
+    await writeFile(
+      join(projectRoot, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          hack: {
+            command: "hack",
+            args: ["mcp", "serve"],
+            env: { PATH: repoCellarDir },
+          },
+        },
+      })
+    );
+
+    const probedPaths: string[] = [];
+    const binaries = await inspectHackBinaries({
+      path: currentBinDir,
+      hackHome: join(root, "hack-home"),
+      userHome,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    expect(binaries.check.status).toBe("ok");
+
+    const mcpResult = await checkMcpHackConfigs({
+      binaries,
+      projectRoot,
+      probeVersion: async (probeOpts) => {
+        probedPaths.push(probeOpts.realpath);
+        return probeOpts.realpath.includes("older-bin") ? "0.4.3" : "0.5.0";
+      },
+    });
+
+    expect(mcpResult.status).toBe("warn");
+    expect(mcpResult.message).toContain("MCP config points to older hack:");
+    expect(mcpResult.message).toContain("0.4.3");
+    expect(mcpResult.message).toContain("0.4.0");
+    expect(mcpResult.message).toContain(
+      "MCP config points to a missing hack binary:"
+    );
+
+    const cursorEntry = mcpResult.mcpConfig.entries.find(
+      (entry) => entry.client === "cursor"
+    );
+    expect(cursorEntry).toMatchObject({
+      bare: true,
+      resolvedVersion: "0.4.3",
+      older: true,
+    });
+
+    const codexEntry = mcpResult.mcpConfig.entries.find(
+      (entry) => entry.client === "codex"
+    );
+    expect(codexEntry).toMatchObject({
+      bare: true,
+      missing: true,
+    });
+
+    const projectEntry = mcpResult.mcpConfig.entries.find(
+      (entry) => entry.scope === "project"
+    );
+    expect(projectEntry).toMatchObject({
+      bare: true,
+      resolvedVersion: "0.4.0",
+      older: true,
+    });
+    expect(probedPaths).not.toContain(await realpath(repoOldBin));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

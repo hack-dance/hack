@@ -756,6 +756,7 @@ async function readBoundedTextFile(path: string): Promise<string | null> {
 type ExtractedMcpCommand = {
   readonly command: string;
   readonly bare: boolean;
+  readonly pathOverride?: string;
 };
 
 type ExtractedScopedMcpCommand = ExtractedMcpCommand & {
@@ -763,11 +764,30 @@ type ExtractedScopedMcpCommand = ExtractedMcpCommand & {
   readonly pathSuffix?: string;
 };
 
-function resolveEnvWrappedCommand(args: unknown): string | null {
+function buildExtractedMcpCommand(
+  command: string,
+  pathOverride: string | undefined
+): ExtractedMcpCommand {
+  return {
+    command,
+    bare: command === "hack",
+    ...(pathOverride !== undefined ? { pathOverride } : {}),
+  };
+}
+
+function isEnvOptionWithArg(arg: string): boolean {
+  return arg === "-u" || arg === "-C" || arg === "-S";
+}
+
+function resolveEnvWrappedCommand(args: unknown): {
+  readonly command: string;
+  readonly pathOverride?: string;
+} | null {
   if (!Array.isArray(args)) {
     return null;
   }
   let skipNext = false;
+  let pathOverride: string | undefined;
   for (const raw of args) {
     if (typeof raw !== "string") {
       return null;
@@ -776,20 +796,39 @@ function resolveEnvWrappedCommand(args: unknown): string | null {
       skipNext = false;
       continue;
     }
-    if (raw === "--") {
-      continue;
-    }
-    if (raw === "-u" || raw === "-C" || raw === "-S") {
+    if (isEnvOptionWithArg(raw)) {
       skipNext = true;
       continue;
     }
-    if (raw.startsWith("-") || raw.includes("=")) {
+    if (raw === "--" || raw.startsWith("-")) {
+      continue;
+    }
+    if (raw.includes("=")) {
+      pathOverride = raw.startsWith("PATH=")
+        ? raw.slice("PATH=".length)
+        : pathOverride;
       continue;
     }
     const trimmed = raw.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    return trimmed.length > 0
+      ? {
+          command: trimmed,
+          ...(pathOverride !== undefined ? { pathOverride } : {}),
+        }
+      : null;
   }
   return null;
+}
+
+function readServerEnvString(
+  entry: Record<string, unknown>,
+  key: string
+): string | undefined {
+  if (!isRecord(entry.env)) {
+    return undefined;
+  }
+  const value = entry.env[key];
+  return typeof value === "string" ? value : undefined;
 }
 
 function extractCommandFromServerEntry(
@@ -798,12 +837,11 @@ function extractCommandFromServerEntry(
   if (!isRecord(entry)) {
     return null;
   }
+  const envPath = readServerEnvString(entry, "PATH");
   // `hack mcp install --bundle` invokes an adapter binary and pins the CLI in env.HACK_MCP_COMMAND.
-  if (isRecord(entry.env) && typeof entry.env.HACK_MCP_COMMAND === "string") {
-    const pinned = entry.env.HACK_MCP_COMMAND.trim();
-    if (pinned.length > 0) {
-      return { command: pinned, bare: pinned === "hack" };
-    }
+  const pinned = readServerEnvString(entry, "HACK_MCP_COMMAND")?.trim();
+  if (pinned) {
+    return buildExtractedMcpCommand(pinned, envPath);
   }
   if (typeof entry.command !== "string") {
     return null;
@@ -813,12 +851,15 @@ function extractCommandFromServerEntry(
     return null;
   }
   if (command === "hack") {
-    return { command: "hack", bare: true };
+    return buildExtractedMcpCommand("hack", envPath);
   }
   if (command === "env" || command.endsWith("/env")) {
     const wrapped = resolveEnvWrappedCommand(entry.args);
     if (wrapped) {
-      return { command: wrapped, bare: wrapped === "hack" };
+      return buildExtractedMcpCommand(
+        wrapped.command,
+        wrapped.pathOverride ?? envPath
+      );
     }
   }
   return { command, bare: false };
@@ -891,13 +932,88 @@ function expandHomePrefix(command: string, userHome: string | null): string {
   return command;
 }
 
+async function resolveMcpBinaryVersion(opts: {
+  readonly allowProbe: boolean;
+  readonly path: string;
+  readonly resolved: string;
+  readonly binaries: HackBinariesInspection;
+  readonly cache: Map<string, string | null>;
+  readonly probe: HackVersionProber;
+}): Promise<string | null> {
+  // Never execute binaries specified by repository-controlled project configs;
+  // reuse cached PATH/hack-home versions or pure Cellar path parsing only.
+  if (opts.allowProbe) {
+    return await resolveBinaryVersion({
+      path: opts.path,
+      realpath: opts.resolved,
+      currentCliRealpath: opts.binaries.currentCliRealpath,
+      currentVersion: opts.binaries.currentVersion,
+      cache: opts.cache,
+      probe: opts.probe,
+    });
+  }
+  if (opts.cache.has(opts.resolved)) {
+    return opts.cache.get(opts.resolved) ?? null;
+  }
+  return cellarVersionFromPath(opts.resolved);
+}
+
+async function resolveFirstHackOnOverridePath(opts: {
+  readonly pathOverride: string;
+  readonly allowProbe: boolean;
+  readonly binaries: HackBinariesInspection;
+  readonly cache: Map<string, string | null>;
+  readonly probe: HackVersionProber;
+}): Promise<{
+  readonly resolvedPath: string;
+  readonly resolvedVersion: string | null;
+  readonly older: boolean;
+} | null> {
+  const { userHome, userHomeRealpath } = opts.binaries;
+  const directories = opts.pathOverride.split(delimiter).filter(isAbsolute);
+  for (const dir of directories) {
+    const candidate = join(dir, "hack");
+    const info = await stat(candidate).catch(() => null);
+    if (!info?.isFile() || (info.mode & 0o111) === 0) {
+      continue;
+    }
+    const resolved = await realpath(candidate).catch(() => null);
+    if (!resolved) {
+      continue;
+    }
+    const version = await resolveMcpBinaryVersion({
+      allowProbe: opts.allowProbe,
+      path: candidate,
+      resolved,
+      binaries: opts.binaries,
+      cache: opts.cache,
+      probe: opts.probe,
+    });
+    return {
+      resolvedPath: formatDoctorBinaryPath(
+        candidate,
+        userHome,
+        userHomeRealpath
+      ),
+      resolvedVersion: version,
+      older: isOlderHackVersion(version, opts.binaries.currentVersion),
+    };
+  }
+  return null;
+}
+
+type EvaluatedMcpCommandEntry = {
+  readonly entry: McpConfigEntryCheck;
+  readonly hasPathOverride: boolean;
+};
+
 async function evaluateMcpCommandEntry(opts: {
   readonly target: McpConfigTarget;
   readonly extracted: ExtractedScopedMcpCommand;
   readonly binaries: HackBinariesInspection;
   readonly cache: Map<string, string | null>;
   readonly probe: HackVersionProber;
-}): Promise<McpConfigEntryCheck> {
+}): Promise<EvaluatedMcpCommandEntry> {
   const { userHome, userHomeRealpath } = opts.binaries;
   const displayConfigPath = `${formatDoctorBinaryPath(
     opts.target.path,
@@ -906,68 +1022,110 @@ async function evaluateMcpCommandEntry(opts: {
   )}${opts.extracted.pathSuffix ?? ""}`;
   const firstPathBinary = opts.binaries.pathBinaries[0];
   if (opts.extracted.bare) {
+    if (opts.extracted.pathOverride !== undefined) {
+      const overridden = await resolveFirstHackOnOverridePath({
+        pathOverride: opts.extracted.pathOverride,
+        allowProbe: opts.target.allowProbe,
+        binaries: opts.binaries,
+        cache: opts.cache,
+        probe: opts.probe,
+      });
+      if (!overridden) {
+        return {
+          hasPathOverride: true,
+          entry: {
+            client: opts.target.client,
+            scope: opts.extracted.scope,
+            path: displayConfigPath,
+            command: "hack",
+            bare: true,
+            missing: true,
+          },
+        };
+      }
+      return {
+        hasPathOverride: true,
+        entry: {
+          client: opts.target.client,
+          scope: opts.extracted.scope,
+          path: displayConfigPath,
+          command: "hack",
+          bare: true,
+          resolvedPath: overridden.resolvedPath,
+          resolvedVersion: overridden.resolvedVersion,
+          older: overridden.older,
+        },
+      };
+    }
     return {
-      client: opts.target.client,
-      scope: opts.extracted.scope,
-      path: displayConfigPath,
-      command: "hack",
-      bare: true,
-      ...(firstPathBinary
-        ? {
-            resolvedPath: firstPathBinary.path,
-            resolvedVersion: firstPathBinary.version,
-            older: firstPathBinary.older,
-          }
-        : {}),
+      hasPathOverride: false,
+      entry: {
+        client: opts.target.client,
+        scope: opts.extracted.scope,
+        path: displayConfigPath,
+        command: "hack",
+        bare: true,
+        ...(firstPathBinary
+          ? {
+              resolvedPath: firstPathBinary.path,
+              resolvedVersion: firstPathBinary.version,
+              older: firstPathBinary.older,
+            }
+          : {}),
+      },
     };
   }
   const expanded = expandHomePrefix(opts.extracted.command, userHome);
   if (!isAbsolute(expanded)) {
     return {
-      client: opts.target.client,
-      scope: opts.extracted.scope,
-      path: displayConfigPath,
-      command: sanitizeDisplay(opts.extracted.command),
-      bare: false,
+      hasPathOverride: false,
+      entry: {
+        client: opts.target.client,
+        scope: opts.extracted.scope,
+        path: displayConfigPath,
+        command: sanitizeDisplay(opts.extracted.command),
+        bare: false,
+      },
     };
   }
   const resolved = await realpath(expanded).catch(() => null);
   if (!resolved) {
     return {
+      hasPathOverride: false,
+      entry: {
+        client: opts.target.client,
+        scope: opts.extracted.scope,
+        path: displayConfigPath,
+        command: formatDoctorBinaryPath(expanded, userHome, userHomeRealpath),
+        bare: false,
+        missing: true,
+      },
+    };
+  }
+  const version = await resolveMcpBinaryVersion({
+    allowProbe: opts.target.allowProbe,
+    path: expanded,
+    resolved,
+    binaries: opts.binaries,
+    cache: opts.cache,
+    probe: opts.probe,
+  });
+  return {
+    hasPathOverride: false,
+    entry: {
       client: opts.target.client,
       scope: opts.extracted.scope,
       path: displayConfigPath,
       command: formatDoctorBinaryPath(expanded, userHome, userHomeRealpath),
       bare: false,
-      missing: true,
-    };
-  }
-  // Never execute binaries specified by repository-controlled project configs;
-  // reuse cached PATH/hack-home versions or pure Cellar path parsing only.
-  let version: string | null;
-  if (opts.target.allowProbe) {
-    version = await resolveBinaryVersion({
-      path: expanded,
-      realpath: resolved,
-      currentCliRealpath: opts.binaries.currentCliRealpath,
-      currentVersion: opts.binaries.currentVersion,
-      cache: opts.cache,
-      probe: opts.probe,
-    });
-  } else if (opts.cache.has(resolved)) {
-    version = opts.cache.get(resolved) ?? null;
-  } else {
-    version = cellarVersionFromPath(resolved);
-  }
-  return {
-    client: opts.target.client,
-    scope: opts.extracted.scope,
-    path: displayConfigPath,
-    command: formatDoctorBinaryPath(expanded, userHome, userHomeRealpath),
-    bare: false,
-    resolvedPath: formatDoctorBinaryPath(resolved, userHome, userHomeRealpath),
-    resolvedVersion: version,
-    older: isOlderHackVersion(version, opts.binaries.currentVersion),
+      resolvedPath: formatDoctorBinaryPath(
+        resolved,
+        userHome,
+        userHomeRealpath
+      ),
+      resolvedVersion: version,
+      older: isOlderHackVersion(version, opts.binaries.currentVersion),
+    },
   };
 }
 
@@ -977,7 +1135,7 @@ async function inspectMcpConfigTarget(opts: {
   readonly binaries: HackBinariesInspection;
   readonly cache: Map<string, string | null>;
   readonly probe: HackVersionProber;
-}): Promise<McpConfigEntryCheck[]> {
+}): Promise<EvaluatedMcpCommandEntry[]> {
   const text = await readBoundedTextFile(opts.target.path);
   if (!text) {
     return [];
@@ -987,7 +1145,7 @@ async function inspectMcpConfigTarget(opts: {
     text,
     projectRootKeys: opts.projectRootKeys,
   });
-  const entries: McpConfigEntryCheck[] = [];
+  const entries: EvaluatedMcpCommandEntry[] = [];
   for (const extracted of extractedList) {
     entries.push(
       await evaluateMcpCommandEntry({
@@ -1003,24 +1161,28 @@ async function inspectMcpConfigTarget(opts: {
 }
 
 function formatMcpConfigCheckOutcome(opts: {
-  readonly entries: readonly McpConfigEntryCheck[];
+  readonly evaluatedEntries: readonly EvaluatedMcpCommandEntry[];
   readonly binaries: HackBinariesInspection;
 }): McpConfigCheckResult {
-  const bareEntries = opts.entries
+  const entries = opts.evaluatedEntries.map((item) => item.entry);
+  const bareEntries = entries
     .filter((entry) => entry.bare)
     .map((entry) => entry.path);
-  const olderEntries = opts.entries
+  const bareAmbientEntries = opts.evaluatedEntries
+    .filter((item) => item.entry.bare && !item.hasPathOverride)
+    .map((item) => item.entry.path);
+  const olderEntries = entries
     .filter((entry) => entry.older === true)
     .map((entry) => entry.path);
-  const missingEntries = opts.entries.filter((entry) => entry.missing === true);
+  const missingEntries = entries.filter((entry) => entry.missing === true);
 
   const report: McpConfigReport = {
-    entries: opts.entries,
+    entries,
     bareEntries,
     olderEntries,
   };
 
-  if (opts.entries.length === 0) {
+  if (entries.length === 0) {
     return {
       name: "mcp config",
       status: "ok",
@@ -1030,15 +1192,20 @@ function formatMcpConfigCheckOutcome(opts: {
   }
 
   const warnings: string[] = [];
-  const explicitOlder = opts.entries.filter(
-    (entry) => !entry.bare && entry.older === true
-  );
+  const explicitOlder = opts.evaluatedEntries
+    .filter(
+      (item) =>
+        item.entry.older === true && (!item.entry.bare || item.hasPathOverride)
+    )
+    .map((item) => item.entry);
   if (explicitOlder.length > 0) {
     const desc = explicitOlder
-      .map(
-        (entry) =>
-          `${entry.path} -> ${entry.command} (${entry.resolvedVersion ?? "version unknown"})`
-      )
+      .map((entry) => {
+        const target = entry.bare
+          ? (entry.resolvedPath ?? entry.command)
+          : entry.command;
+        return `${entry.path} -> ${target} (${entry.resolvedVersion ?? "version unknown"})`;
+      })
       .join(", ");
     warnings.push(
       `MCP config points to older hack: ${desc} (current is ${opts.binaries.currentVersion}).`
@@ -1053,7 +1220,7 @@ function formatMcpConfigCheckOutcome(opts: {
 
   const firstPathBinary = opts.binaries.pathBinaries[0];
   const bareAtRisk =
-    bareEntries.length > 0 &&
+    bareAmbientEntries.length > 0 &&
     (opts.binaries.report.olderCount > 0 ||
       opts.binaries.report.pathBinaries.length !== 1 ||
       opts.binaries.report.hackHomeBinMismatch !== undefined ||
@@ -1064,7 +1231,7 @@ function formatMcpConfigCheckOutcome(opts: {
   if (bareAtRisk) {
     if (opts.binaries.report.pathBinaries.length === 0) {
       warnings.push(
-        `MCP config uses bare 'hack' (${bareEntries.join(", ")}), but no hack binary was found on PATH. Pin an absolute hack path in the MCP config or add hack to PATH.`
+        `MCP config uses bare 'hack' (${bareAmbientEntries.join(", ")}), but no hack binary was found on PATH. Pin an absolute hack path in the MCP config or add hack to PATH.`
       );
     } else {
       const olderNote =
@@ -1075,7 +1242,7 @@ function formatMcpConfigCheckOutcome(opts: {
               .join(", ")} (current is ${opts.binaries.currentVersion}).`
           : "";
       warnings.push(
-        `MCP config uses bare 'hack' (${bareEntries.join(", ")}), which depends on the client's PATH and may launch the wrong binary.${olderNote} Pin an absolute hack path in the MCP config or remove older hack binaries.`
+        `MCP config uses bare 'hack' (${bareAmbientEntries.join(", ")}), which depends on the client's PATH and may launch the wrong binary.${olderNote} Pin an absolute hack path in the MCP config or remove older hack binaries.`
       );
     }
   }
@@ -1089,7 +1256,7 @@ function formatMcpConfigCheckOutcome(opts: {
     };
   }
 
-  const summary = opts.entries
+  const summary = entries
     .map((entry) =>
       entry.bare
         ? `${entry.path} (bare 'hack' -> ${entry.resolvedPath ?? "PATH"}${entry.resolvedVersion ? ` ${entry.resolvedVersion}` : ""})`
@@ -1152,6 +1319,9 @@ export async function checkMcpHackConfigs(opts: {
         probe,
       })
   );
-  const entries = grouped.flat();
-  return formatMcpConfigCheckOutcome({ entries, binaries: opts.binaries });
+  const evaluatedEntries = grouped.flat();
+  return formatMcpConfigCheckOutcome({
+    evaluatedEntries,
+    binaries: opts.binaries,
+  });
 }

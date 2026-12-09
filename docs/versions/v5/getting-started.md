@@ -36,23 +36,26 @@ hack init
 ```
 
 Follow the service and domain prompts. Discovery suggests services from your
-app's packages; review the images and commands it proposes. If `.hack/` already
-exists, review that setup instead of replacing it.
+app's packages and writes one native-format `.hack/hack.config.json`
+(`"schema_version": 1`) with no Compose file; review the images and commands it
+proposes. If `.hack/` already exists, review that setup instead of replacing it.
 
-To bring an existing Compose app, run `hack init --manual` for a scaffold, then
-put your service definitions in `.hack/docker-compose.yml`. Adjust relative
-build and mount paths for that file's location. Keep the original Compose file
-until the app works under Hack.
+To bring an existing Compose app (or use the legacy Compose layout), run
+`hack init --compose --manual` for a scaffold, then put your service
+definitions in `.hack/docker-compose.yml`. Adjust relative build and mount
+paths for that file's location. Keep the original Compose file until the app
+works under Hack.
 
 For a non-interactive setup, `hack init --auto` uses discovery defaults. If it
 warns **"No runnable service was found"**, discovery wrote a placeholder `app`
-service. Set that service's image and command to how your app really starts
-before `hack up`.
+service in `.hack/hack.config.json`. Set that service's image and command to
+how your app really starts before `hack up`.
 
-Check `.hack/docker-compose.yml`: its images, commands, ports and mounts should
-match your app. Commit the `.hack/` configuration, but never the project key
-`.hack.secret.key` or local env layers. [Project setup](guides/init-project.md)
-explains discovery and custom domains.
+Check `.hack/hack.config.json` with `hack config validate`: its images,
+commands, routes and mounts should match your app. Commit the `.hack/`
+configuration, but never the project key `.hack.secret.key` or local env
+layers. [Project setup](guides/init-project.md) explains discovery, custom
+domains and the legacy `--compose` layout.
 
 The desktop project's **Config** tab shows routes, service dependencies and
 which file supplies each setting. Choose **Viewing as** to inspect a checkout
@@ -70,6 +73,7 @@ Stripe secret keys under ordinary names.
 ## Start and open
 
 ```sh
+hack config validate
 hack up --detach
 hack ps
 hack open

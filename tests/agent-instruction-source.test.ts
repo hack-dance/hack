@@ -380,11 +380,12 @@ test("guidance describes both engines and both project formats without stale nam
     expect(rendered).toContain("Two engines run a project's services");
     expect(rendered).not.toContain("Docker Desktop UI");
   }
-  // Init still writes the Compose format; guidance must not claim otherwise.
+  // Init writes the native format by default and uses --compose for legacy Compose.
   const formats = INSTRUCTION_SECTIONS.filter((section) =>
     ["core-objects", "config", "config-formats"].includes(section.id)
   )
     .flatMap((section) => section.bullets)
     .join("\n");
-  expect(formats).not.toMatch(/hack init[^\n]*native/i);
+  expect(formats).toContain("default for `hack init`");
+  expect(formats).toContain("`hack init --compose`");
 });

@@ -301,3 +301,91 @@ test("daemon runtime cache prunes missing temp-rooted projects on startup and li
   });
   expect(pruneCalls).toBe(2);
 }, 15_000);
+
+test("hack projects --json preserves missing checkouts inside the active temp sandbox while pruning external temp leftovers (HACK-3245)", async () => {
+  const sandboxRoot = await makeTempDir("hack-cli-sandbox-");
+  const stateDir = join(sandboxRoot, "state");
+  await mkdir(stateDir, { recursive: true });
+  const sandboxGone = join(sandboxRoot, "gone-checkout");
+  const externalTmp = await makeTempDir("hack-cli-external-tmp-");
+  const externalGone = join(externalTmp, "leaked-fixture");
+
+  const registryPath = join(stateDir, "projects.json");
+  await writeFile(
+    registryPath,
+    `${JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          {
+            id: "sandbox-gone-id",
+            name: "sandbox-gone",
+            repoRoot: sandboxGone,
+            projectDirName: ".hack",
+            projectDir: join(sandboxGone, ".hack"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          {
+            id: "external-gone-id",
+            name: "external-gone",
+            repoRoot: externalGone,
+            projectDirName: ".hack",
+            projectDir: join(externalGone, ".hack"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+      null,
+      2
+    )}\n`
+  );
+
+  const proc = Bun.spawn(
+    [process.execPath, CLI_ENTRYPOINT, "projects", "--json", "--no-daemon"],
+    {
+      cwd: sandboxRoot,
+      env: privateCliEnv({
+        root: sandboxRoot,
+        env: {
+          HACK_HOME: stateDir,
+          HACK_GLOBAL_CONFIG_PATH: join(stateDir, "hack.config.json"),
+          DOCKER_HOST: `unix://${join(sandboxRoot, "no-docker.sock")}`,
+          TMPDIR: externalTmp,
+          NO_COLOR: "1",
+        },
+      }),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  const [exitCode, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+
+  expect(exitCode, stderr).toBe(0);
+  const parsed = JSON.parse(stdout) as {
+    readonly projects: readonly {
+      readonly project_id: string;
+      readonly status: string;
+    }[];
+  };
+  expect(parsed.projects).toContainEqual(
+    expect.objectContaining({
+      project_id: "sandbox-gone-id",
+      status: "missing",
+    })
+  );
+  expect(
+    parsed.projects.some((project) => project.project_id === "external-gone-id")
+  ).toBe(false);
+
+  const persisted = JSON.parse(await readFile(registryPath, "utf8")) as {
+    readonly projects: readonly { readonly id: string }[];
+  };
+  expect(persisted.projects.map((project) => project.id)).toEqual([
+    "sandbox-gone-id",
+  ]);
+}, 20_000);

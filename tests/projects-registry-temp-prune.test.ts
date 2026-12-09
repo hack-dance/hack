@@ -8,6 +8,7 @@ import {
   pruneMissingTempRootProjects,
   readProjectsRegistry,
 } from "../src/lib/projects-registry.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const CLI_ENTRYPOINT = resolve(REPO_ROOT, "src/index.ts");
@@ -120,8 +121,7 @@ test("pruneMissingTempRootProjects drops vanished temp fixtures while keeping li
       },
       null,
       2
-    )}\n`,
-    { mode: 0o600 }
+    )}\n`
   );
 
   const result = await pruneMissingTempRootProjects();
@@ -140,8 +140,9 @@ test("pruneMissingTempRootProjects drops vanished temp fixtures while keeping li
 
 test("hack projects --json drops a deleted temp fixture with no prompt (HACK-3245)", async () => {
   const hackHome = await makeTempDir("hack-cli-temp-prune-home-");
-  const liveTempRoot = await makeTempDir("hack-cli-live-temp-");
-  const goneTempRoot = await makeTempDir("hack-cli-gone-temp-");
+  const childTmp = await makeTempDir("hack-cli-temp-prune-tmp-");
+  const liveTempRoot = await mkdtemp(join(childTmp, "live-"));
+  const goneTempRoot = await mkdtemp(join(childTmp, "gone-"));
   await mkdir(join(liveTempRoot, ".hack"), { recursive: true });
   await writeFile(
     join(liveTempRoot, ".hack", "hack.config.json"),
@@ -180,21 +181,23 @@ test("hack projects --json drops a deleted temp fixture with no prompt (HACK-324
       },
       null,
       2
-    )}\n`,
-    { mode: 0o600 }
+    )}\n`
   );
 
   const proc = Bun.spawn(
     [process.execPath, CLI_ENTRYPOINT, "projects", "--json", "--no-daemon"],
     {
       cwd: hackHome,
-      env: {
-        ...process.env,
-        HACK_HOME: hackHome,
-        HACK_GLOBAL_CONFIG_PATH: join(hackHome, "hack.config.json"),
-        DOCKER_HOST: `unix://${join(hackHome, "no-docker.sock")}`,
-        NO_COLOR: "1",
-      },
+      env: privateCliEnv({
+        root: hackHome,
+        env: {
+          HACK_HOME: hackHome,
+          HACK_GLOBAL_CONFIG_PATH: join(hackHome, "hack.config.json"),
+          DOCKER_HOST: `unix://${join(hackHome, "no-docker.sock")}`,
+          TMPDIR: childTmp,
+          NO_COLOR: "1",
+        },
+      }),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

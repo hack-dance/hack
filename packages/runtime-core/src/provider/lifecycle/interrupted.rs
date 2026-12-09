@@ -33,10 +33,11 @@ use super::super::{
     disk_template::{self, Stage},
     identity, prepared_start, state,
 };
+#[cfg(all(test, target_os = "macos"))]
+use super::active_provider_binary_path;
 use super::{
-    Owner, STOP_SCAN_WAIT, SelectedLifecycleBackend, VmBackend, active_provider_binary_path,
-    finish_absent, lock_disks_closed, phase, recorded_process, sockets_absent,
-    stop_verified_provider, verify_templates,
+    Owner, STOP_SCAN_WAIT, SelectedLifecycleBackend, VmBackend, finish_absent, lock_disks_closed,
+    phase, recorded_process, sockets_absent, stop_verified_provider, verify_templates,
 };
 use crate::{Candidate, CandidateError};
 use std::fs;
@@ -100,7 +101,7 @@ pub(super) fn recover(
 /// Refuse while any process executes this candidate's provider, such as a command orphaned by
 /// the interrupted `up`.
 fn provider_idle(candidate: &Candidate) -> Result<(), CandidateError> {
-    if identity::executable_running(&active_provider_binary_path(candidate))? {
+    if super::any_provider_executable_running(candidate)? {
         return Err(CandidateError::new(
             "stop_uncertain",
             "A provider process for this candidate is still running; retry after it exits. Nothing was changed.",
@@ -188,7 +189,7 @@ fn recover_start(
         let process = recorded_process(candidate, owner)
             .map_err(|_| unrecoverable!("the provider's PID record is unreadable or incomplete"))?;
         if !identity::provider_gone(&process)? {
-            let provider_bin = active_provider_binary_path(candidate);
+            let provider_bin = super::provider_binary_for_owner(candidate, owner);
             // SAFETY: geteuid has no preconditions and cannot fail.
             identity::verify(
                 &process,

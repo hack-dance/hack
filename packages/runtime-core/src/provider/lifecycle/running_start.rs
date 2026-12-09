@@ -224,20 +224,8 @@ fn verify_trees(
     allow_writes: bool,
 ) -> Result<(), CandidateError> {
     let process = owner.process.as_ref().ok_or_else(changed)?;
-    let is_hack_vmm_process = process
-        .executable
-        .file_name()
-        .and_then(|name| name.to_str())
-        == Some("hack-vmm");
-    let check_smolvm = !is_hack_vmm_process
-        && (super::super::vm_backend::VmBackendKind::from_environment()?
-            == super::super::vm_backend::VmBackendKind::SmolVm
-            || artifact::smolvm_record_exists(candidate)?);
-    let mut pins: Vec<(&str, &artifact::TreePin)> = Vec::with_capacity(2);
-    if check_smolvm {
-        pins.push((tree_witness::SMOLVM, &artifact::SMOLVM));
-    }
-    pins.push((tree_witness::ENGINE, &artifact::ENGINE));
+    let _ = super::pool_backend_kind(candidate, owner)?;
+    let pins: Vec<(&str, &artifact::TreePin)> = vec![(tree_witness::ENGINE, &artifact::ENGINE)];
     // Validate paths and pins before walking any provider tree. In particular, an
     // aliased tree must refuse without following it, and old pins keep their diagnostic.
     let mut anchors = Vec::with_capacity(pins.len());
@@ -247,7 +235,7 @@ fn verify_trees(
     let rootfs = root(candidate).join("rootfs");
     reject_aliased_state(&rootfs)?;
     let marker = rootfs_marker(owner)?;
-    let smolvm_root = check_smolvm.then(|| artifact::tree_root(candidate, &artifact::SMOLVM));
+    let smolvm_root: Option<std::path::PathBuf> = None;
     let engine_root = artifact::tree_root(candidate, &artifact::ENGINE);
     #[cfg(test)]
     let fake_fs = tree_witness::current_fake_filesystem_type();

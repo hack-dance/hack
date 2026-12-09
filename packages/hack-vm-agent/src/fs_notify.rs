@@ -113,29 +113,91 @@ impl FsNotifyOps for OsFsNotify {
     fn revalidate_path(&self, full_path: &Path) -> io::Result<()> {
         use std::ffi::CString;
 
+        let statx_force_sync = |path: &Path| -> io::Result<libc::statx> {
+            let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: `libc::statx` is a C POD struct valid when zero-initialized.
+            let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is a valid NUL-terminated C string and `stx` is writable for `statx`.
+            let rc = unsafe {
+                libc::statx(
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC,
+                    libc::STATX_BASIC_STATS,
+                    &mut stx,
+                )
+            };
+            if rc == 0 {
+                Ok(stx)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+
+        // Revalidate parent dentry first so host atomic renames replace stale guest dentries
+        // before looking up `full_path`.
+        if let Some(parent) = full_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = statx_force_sync(parent);
+        }
+
+        let stx = match statx_force_sync(full_path) {
+            Ok(stx) => stx,
+            Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+                fs::symlink_metadata(full_path)?;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+
         let c_path = CString::new(full_path.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: `libc::statx` is a C POD struct valid when zero-initialized.
-        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-        // SAFETY: `c_path` is a valid NUL-terminated C string and `stx` is writable for `statx`.
-        let rc = unsafe {
-            libc::statx(
+
+        // For regular files, drop cached pages unconditionally so immediate in-place edits
+        // are never served stale from FUSE/VirtioFS page cache even if mtime/size collide.
+        if (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFREG {
+            // SAFETY: `c_path` is a valid NUL-terminated C string.
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is a valid open file descriptor; `posix_fadvise` is advisory.
+                unsafe {
+                    let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                    let _ = libc::close(fd);
+                }
+            }
+        }
+
+        // Preserve the exact mtime reported by the host while calling `utimensat` so the
+        // Linux VFS emits `IN_ATTRIB` to inotify watchers on both the path and its parent
+        // directory without altering timestamps. Ignore EROFS/EPERM/ENOENT on read-only or
+        // concurrently deleted paths since `statx` already succeeded.
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: stx.stx_mtime.tv_sec as _,
+                tv_nsec: stx.stx_mtime.tv_nsec as _,
+            },
+        ];
+        // SAFETY: `c_path` is NUL-terminated and `times` points to a 2-element `timespec` array.
+        let _ = unsafe {
+            libc::utimensat(
                 libc::AT_FDCWD,
                 c_path.as_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC,
-                libc::STATX_BASIC_STATS,
-                &mut stx,
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
             )
         };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOSYS) {
-            fs::symlink_metadata(full_path).map(|_| ())
-        } else {
-            Err(err)
-        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]

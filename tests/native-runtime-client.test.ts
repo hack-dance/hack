@@ -2214,7 +2214,7 @@ test("the admission reuse bound crosses the subprocess boundary for runtime up o
   }
 });
 
-test("the Phase 2 VM backend selector and path overrides cross the subprocess boundary for runtime lifecycle and direct-vmm commands, and a bad value never starts the runtime", async () => {
+test("the VM backend selector and path overrides reach runtime, graph and direct-vmm subprocesses", async () => {
   const runtime = await fixture();
   const keys = [
     "HACK_NATIVE_VMM",
@@ -2225,12 +2225,14 @@ test("the Phase 2 VM backend selector and path overrides cross the subprocess bo
     keys.map((key) => [key, process.env[key]])
   ) as Record<(typeof keys)[number], string | undefined>;
   const up = ["runtime", "up", "vmm-backend-probe", "--json"];
-  const lifecycle = [
+  const poolRequests = [
     ["runtime", "status", "vmm-backend-probe"],
     ["runtime", "down", "vmm-backend-probe"],
+    ["runtime", "ensure-image", "vmm-backend-probe"],
+    ["graph", "status", "vmm-backend-probe"],
     ["direct-vmm", "ps", "vmm-backend-probe"],
   ];
-  const nonLifecycle = [["project", "plan", "vmm-backend-probe"]];
+  const projectPlan = ["project", "plan", "vmm-backend-probe"];
   const ask = (args: string[]) =>
     invokeNativeRuntime({ runtime, cwd: runtime.home, args });
   const none = { vmm: null, vmmBinary: null, vmmLibkrun: null };
@@ -2251,16 +2253,14 @@ test("the Phase 2 VM backend selector and path overrides cross the subprocess bo
       vmmBinary: "/opt/hack/bin/hack-vmm",
       vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
     });
-    for (const cmd of lifecycle) {
+    for (const cmd of poolRequests) {
       expect(await ask(cmd)).toEqual({
         vmm: "hack-vmm",
         vmmBinary: "/opt/hack/bin/hack-vmm",
         vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
       });
     }
-    for (const other of nonLifecycle) {
-      expect(await ask(other)).toEqual(none);
-    }
+    expect(await ask(projectPlan)).toEqual(none);
 
     // Empty string acts like unset (default hack-vmm, still forwarding binary/libkrun overrides).
     process.env.HACK_NATIVE_VMM = "";
@@ -2282,10 +2282,12 @@ test("the Phase 2 VM backend selector and path overrides cross the subprocess bo
         message:
           "HACK_NATIVE_VMM must be 'hack-vmm' (or unset); 'smolvm' has been removed.",
       });
-      // Non-lifecycle commands do not read HACK_NATIVE_VMM and are not refused for it.
-      expect(await ask(nonLifecycle[0] ?? [])).toEqual(none);
+      await expect(
+        ask(["graph", "status", "vmm-backend-probe"])
+      ).rejects.toMatchObject({ code: "E_CONFIG_INVALID" });
+      expect(await ask(projectPlan)).toEqual(none);
     }
-    // Only the project plan probes started a subprocess: no refused `runtime up` did.
+    // The project plan probes account for every subprocess.
     expect(await spawns()).toBe(before + bad.length);
   } finally {
     for (const key of keys) {
@@ -3498,6 +3500,7 @@ bunTest(
                     { name: "runtime.up_warm", versions: [1] },
                     { name: "image.ensure_warm", versions: [1] },
                     { name: "runtime.status", versions: [1] },
+                    { name: "graph.status", versions: [1] },
                   ],
                 },
               })
@@ -3552,7 +3555,7 @@ bunTest(
     const cliFallback = join(home, "fake-cli.sh");
     await writeFile(
       cliFallback,
-      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nif [ -n "$HACK_NATIVE_VMM" ]; then printf '{"via":"cli","vmm":"%s"}\\n' "$HACK_NATIVE_VMM"; else echo '{"via":"cli"}'; fi\n`,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nif [ "$4" = ensure-images ]; then /bin/cat >/dev/null; fi\nif [ -n "$HACK_NATIVE_VMM" ]; then printf '{"via":"cli","vmm":"%s"}\\n' "$HACK_NATIVE_VMM"; else echo '{"via":"cli"}'; fi\n`,
       {
         mode: 0o700,
       }
@@ -3768,7 +3771,18 @@ bunTest(
       ).toEqual({ via: "cli" });
       expect(seen.length).toBe(seenBeforeRefresh);
 
-      // 6b. Explicit HACK_NATIVE_VMM bypasses runtime.up_warm so one-shot CLI
+      const graphRun = "a".repeat(32);
+      const graph = {
+        runtime,
+        cwd: home,
+        args: ["graph", "status", "--run-id", graphRun, "--json"],
+      };
+      expect(await invokeNativeRuntime(graph)).toEqual({
+        op: "graph.status",
+        args: { run_id: graphRun },
+      });
+
+      // Explicit HACK_NATIVE_VMM bypasses runtime.up_warm so one-shot CLI
       // receives the explicit VMM env override directly.
       const seenBeforeVmm = seen.length;
       const previousVmm = process.env.HACK_NATIVE_VMM;
@@ -3781,6 +3795,10 @@ bunTest(
             args: ["runtime", "up", "--profile", "development", "--json"],
           })
         ).toEqual({ via: "cli", vmm: "hack-vmm" });
+        expect(await invokeNativeRuntime(graph)).toEqual({
+          via: "cli",
+          vmm: "hack-vmm",
+        });
       } finally {
         if (previousVmm === undefined) {
           Reflect.deleteProperty(process.env, "HACK_NATIVE_VMM");

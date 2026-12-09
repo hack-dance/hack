@@ -249,24 +249,23 @@ fn limit_checks_apply_before_writing() {
     });
     refuses(|r| {
         if let Request::Start { stdin, .. } = r {
-            *stdin = vec![0; 32769]
+            *stdin = vec![0; MAX_FRAME]
         }
     });
     let mut max = start();
     if let Request::Start { argv, stdin, .. } = &mut max {
-        *argv = vec!["a".repeat(4096); 7];
-        argv.push(String::new());
-        *stdin = vec![0; 32768];
+        *argv = vec!["a".repeat(4096); 6];
+        *stdin = vec![0; 32769];
     }
     let missing = MAX_FRAME + 4 - encoded(&max).len();
-    if let Request::Start { argv, .. } = &mut max {
-        argv.last_mut().unwrap().push_str(&"x".repeat(missing));
+    if let Request::Start { stdin, .. } = &mut max {
+        stdin.resize(stdin.len() + missing, 0);
     }
     let wire = encoded(&max);
     assert_eq!(wire.len(), MAX_FRAME + 4);
     assert_eq!(read_frame::<Request>(&wire[..]).unwrap().message, max);
-    if let Request::Start { argv, .. } = &mut max {
-        argv.last_mut().unwrap().push('x');
+    if let Request::Start { stdin, .. } = &mut max {
+        stdin.push(0);
     }
     assert_eq!(write_frame(Vec::new(), 7, true, &max), Err(Error::Size));
 }

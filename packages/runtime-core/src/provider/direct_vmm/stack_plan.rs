@@ -33,6 +33,7 @@ pub struct ShareMountSpec {
     pub tag: String,
     pub host_path: String,
     pub guest_path: String,
+    #[serde(rename = "readonly", alias = "read_only")]
     pub read_only: bool,
 }
 
@@ -92,9 +93,12 @@ pub struct CompiledStackService {
 /// Complete per-project manifest consumed by `hack-vmm stack up --manifest <path>`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectVmmStackManifest {
+    #[serde(rename = "name", alias = "project_name")]
     pub project_name: String,
+    #[serde(rename = "cpus", alias = "vcpus")]
     pub vcpus: u32,
     pub memory_mib: u32,
+    #[serde(rename = "rootfs", alias = "rootfs_dir")]
     pub rootfs_dir: String,
     pub disks: Vec<StackDiskSpec>,
     pub shares: Vec<ShareMountSpec>,
@@ -362,17 +366,48 @@ mod tests {
         ];
         let manifest = compile_stack_manifest(
             "demo",
-            2,
+            3,
             1024,
             Path::new("/tmp/rootfs"),
             &sample_plan(),
-            Vec::new(),
+            vec![ShareMountSpec {
+                tag: "source".to_owned(),
+                host_path: "/tmp/source".to_owned(),
+                guest_path: "/src".to_owned(),
+                read_only: true,
+            }],
             &services,
         )
         .expect("manifest should compile");
-        assert_eq!(manifest.services[0].id, "redis");
-        assert_eq!(manifest.services[1].id, "web");
-        assert_eq!(manifest.disks.len(), 2);
+        let wire = serde_json::to_vec_pretty(&manifest).unwrap();
+        let consumed: hack_vmm::stack_runner::StackManifest =
+            serde_json::from_slice(&wire).unwrap();
+        consumed.validate(Path::new("/tmp/stack")).unwrap();
+        assert_eq!(consumed.name, "demo");
+        assert_eq!(consumed.cpus, 3);
+        assert_eq!(consumed.rootfs.as_deref(), Some(Path::new("/tmp/rootfs")));
+        assert!(consumed.shares[0].readonly);
+        assert_eq!(consumed.services[0].id, "redis");
+        assert_eq!(consumed.services[1].id, "web");
+        assert_eq!(consumed.disks.len(), 2);
+
+        let mut legacy = serde_json::to_value(&manifest).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        for (wire_name, legacy_name) in [
+            ("name", "project_name"),
+            ("cpus", "vcpus"),
+            ("rootfs", "rootfs_dir"),
+        ] {
+            let value = fields.remove(wire_name).unwrap();
+            fields.insert(legacy_name.to_owned(), value);
+        }
+        let share = legacy["shares"][0].as_object_mut().unwrap();
+        let read_only = share.remove("readonly").unwrap();
+        share.insert("read_only".to_owned(), read_only);
+        assert_eq!(
+            serde_json::from_value::<DirectVmmStackManifest>(legacy).unwrap(),
+            manifest
+        );
     }
 
     #[test]

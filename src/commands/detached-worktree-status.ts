@@ -20,6 +20,7 @@ import {
   readComposeOneShotGraph,
   waitingDependents,
 } from "../lib/compose-oneshot-progress.ts";
+import { resolveDesktopComposeProjectName } from "../lib/compose-project-name.ts";
 import {
   composePsTextFallbackAllowed,
   readComposePs,
@@ -118,6 +119,7 @@ function findMatchingRegistration(opts: {
 async function discoverComposeInstances(opts: {
   readonly project: ProjectContext;
   readonly baseProjectName: string;
+  readonly effectiveBaseProjectName: string;
   readonly canonicalRoot: string;
   readonly canonicalProjectDir: string;
 }): Promise<{
@@ -133,7 +135,7 @@ async function discoverComposeInstances(opts: {
   }).catch(() => null);
   if (runtimeResult?.ok) {
     for (const entry of runtimeResult.runtime) {
-      if (entry.project === opts.baseProjectName) {
+      if (entry.project === opts.effectiveBaseProjectName) {
         workingDirs.set(
           null,
           entry.workingDir ? await canonicalPath(entry.workingDir) : null
@@ -217,9 +219,19 @@ export async function runDetachedWorktreeComposePs(opts: {
 }): Promise<number> {
   const canonicalRoot = await canonicalPath(opts.project.projectRoot);
   const canonicalProjectDir = await canonicalPath(opts.project.projectDir);
+  // Resolve the effective base Compose project name separately so shell/.env
+  // COMPOSE_PROJECT_NAME overrides are respected for the base instance while
+  // branch instances retain the configured `<base>--<branch>` suffix base.
+  const effectiveBaseProjectName =
+    (await resolveDesktopComposeProjectName({
+      project: opts.project,
+      cfg: opts.cfg,
+      forBranch: false,
+    })) ?? opts.baseProjectName;
   const { branches, workingDirs } = await discoverComposeInstances({
     project: opts.project,
     baseProjectName: opts.baseProjectName,
+    effectiveBaseProjectName,
     canonicalRoot,
     canonicalProjectDir,
   });
@@ -238,7 +250,7 @@ export async function runDetachedWorktreeComposePs(opts: {
   for (const branch of branches) {
     const composeProjectName = branch
       ? `${opts.baseProjectName}--${branch}`
-      : opts.baseProjectName;
+      : effectiveBaseProjectName;
     const read = await readComposePs({
       run: () =>
         composeRuntimeBackend.psJson({

@@ -641,13 +641,14 @@ test("HACK-3243: error_code, phase, and backend are recorded on failure, cleared
     expect(ok?.error_code).toBeNull();
     expect(ok?.phase).toBeNull();
 
-    // Thrown HackCliError automatically populates error_code.
+    // Thrown HackCliError overrides any earlier noted error code.
     await expect(
       recordActivity({
         action: "up",
         backend: "compose",
         project: async () => "shop",
         run: async () => {
+          noteActivityErrorCode("E_LIFECYCLE_FAILED");
           noteActivityBackend("native");
           noteActivityPhase("native.up");
           throw new HackCliError({

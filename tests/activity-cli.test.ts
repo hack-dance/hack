@@ -341,3 +341,43 @@ test("HACK-3243: failing up.before hook records E_LIFECYCLE_FAILED with hook pha
   expect(human.stdout).toContain("error: E_LIFECYCLE_FAILED");
   expect(human.stdout).toContain("phase: up.before:preflight-check");
 }, 30_000);
+
+test("HACK-3243: passing up.before hook clears its phase so a later failure reports the actual failing phase", async () => {
+  const hackDir = join(projectRoot, ".hack");
+  await writeFile(
+    join(hackDir, "hack.config.json"),
+    `${JSON.stringify({
+      name: "activityshop",
+      dev_host: "activityshop.hack",
+      internal: { dns: false, tls: false },
+      logs: { follow_backend: "compose", snapshot_backend: "compose" },
+      lifecycle: {
+        up: {
+          before: [
+            {
+              name: "preflight-ok",
+              command: "exit 0",
+            },
+          ],
+        },
+      },
+    })}\n`
+  );
+
+  // Hook passes, then Compose fails during startup.
+  const failed = await runCli({
+    args: ["up", "-d"],
+    env: { STUB_FAIL_UP: "1" },
+  });
+  expect(failed.exitCode).not.toBe(0);
+
+  const entries = await activity();
+  expect(entries).toHaveLength(1);
+  expect(entries[0]).toMatchObject({
+    action: "up",
+    backend: "compose",
+    outcome: "failed",
+    phase: "compose.up",
+  });
+  expect(entries[0]?.phase).not.toContain("preflight-ok");
+}, 30_000);

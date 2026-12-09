@@ -49,15 +49,17 @@ One JSON object per line, in `<hack home>/activity.jsonl` (`~/.hack` unless
 | `duration_ms` | Wall time of the command. |
 
 `HACK_ORIGIN` takes one of the four origins and always takes precedence when
-set. When `HACK_ORIGIN` is unset or empty, Hack checks for known coding-agent
-shell environment markers (such as `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
-`CODEX_CI`, `CODEX_THREAD_ID`, `CURSOR_AGENT`, `OPENCODE`, `AIDER`,
-`WINDSURF_AGENT`, `CLINE_TASK_ID`, `AMP_CURRENT_THREAD_ID`, `GEMINI_CLI`, and
-`ANTIGRAVITY_AGENT`) and records `agent` when any is set to a non-empty,
-non-false value; otherwise it records `cli`. An unrecognized `HACK_ORIGIN`
-value falls back to `cli`. The desktop app sets `app`; Hack's MCP server sets
-`agent` for the commands it runs unless its own environment already names an
-origin.
+set. When `HACK_ORIGIN` is unset or empty, Hack makes a best-effort guess from
+known coding-agent shell environment markers (`CLAUDECODE`,
+`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, `CODEX_CI`,
+`CODEX_THREAD_ID`, `CODEX_SANDBOX`, `CODEX_MANAGED_BY_NPM`, `CURSOR_AGENT`,
+`ANTIGRAVITY_AGENT`, `OPENCODE`, `AIDER`, `WINDSURF_AGENT`, `CLINE_TASK_ID`,
+`AMP_CURRENT_THREAD_ID`, and `GEMINI_CLI`) and records `agent` when any is set
+to a non-empty, non-false value (note that a human typing inside a terminal
+spawned by a coding agent may inherit these markers); otherwise it records
+`cli`. An unrecognized `HACK_ORIGIN` value falls back to `cli`. The desktop app
+sets `app`; Hack's MCP server sets `agent` for the commands it runs unless its
+own environment already names an origin.
 
 A record is written when the command returns. A foreground `hack up` that
 keeps running is recorded when it stops, so its duration is the whole time it

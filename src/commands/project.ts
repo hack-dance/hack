@@ -3161,6 +3161,7 @@ export async function runLifecycleCommands(opts: {
         });
         return 1;
       }
+      noteActivityPhase(null);
       opts.onHookComplete?.(
         serviceName,
         "running",
@@ -3246,6 +3247,7 @@ export async function runLifecycleCommands(opts: {
       });
       return exitCode;
     }
+    noteActivityPhase(null);
     opts.onHookComplete?.(serviceName, "done", performance.now() - startedAt);
   }
   return 0;
@@ -8336,6 +8338,7 @@ async function handleNativeUp({
           composeProject,
           signal,
         });
+      noteActivityPhase("native.up");
       return {
         cleanup,
         listenerHooks: resolvePersistentLifecycleNames(cfg.lifecycle),
@@ -10695,6 +10698,7 @@ async function runResolvedComposeUp({
         );
       }
     }
+    noteActivityPhase(null);
     if (!serviceScoped) {
       if (admission && cfg.lifecycle?.up?.after?.length) {
         releasedForAfterHook = true;
@@ -12922,6 +12926,7 @@ async function runDownCommand({
     composeProject: lifecycleComposeProject,
   });
   await maybeManageProjectLogsAfterDown({ project, branch });
+  noteActivityPhase(null);
 
   if (cfg.lifecycle?.down?.after?.length) {
     // All teardown effects are complete. An after-hook can start the copy.
@@ -13060,6 +13065,9 @@ async function runRestartDownPhase(opts: {
       cfg: opts.cfg,
       composeProject: opts.lifecycleComposeProject,
     });
+    if (!opts.preserveComposeRuntime) {
+      noteActivityPhase("compose.down");
+    }
     downCode = opts.preserveComposeRuntime
       ? 0
       : await composeRuntimeBackend.down({
@@ -13095,6 +13103,7 @@ async function runRestartDownPhase(opts: {
     });
     return { code: 1, sharedHelperFailures: helperReleaseFailures };
   }
+  noteActivityPhase(null);
 
   if (!opts.preserveComposeRuntime) {
     await maybeManageProjectLogsAfterDown({
@@ -13604,6 +13613,7 @@ async function runRestartUpPhase(opts: {
     });
     const upPhase = trackComposeStartupPhase();
     containerStartBegun = true;
+    noteActivityPhase("compose.up");
     const guarded = await composeUpGuardedBySharedHelpers({
       assertCurrent: assertHelpersCurrent,
       up: (beforeStart) =>
@@ -13702,6 +13712,7 @@ async function runRestartUpPhase(opts: {
     );
     await opts.settlePublication();
     cancellation.signal.throwIfAborted();
+    noteActivityPhase(null);
     if (opts.cfg.lifecycle?.up?.after?.length) {
       releasedForAfterHook = true;
       await opts.admission.leave();

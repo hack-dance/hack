@@ -38,18 +38,7 @@ export async function assertNativePlanHome(opts: {
   if (!text.endsWith("\n") || lines.length !== opts.failedUps) {
     throw new Error("Expected one complete activity record per failed up");
   }
-  const legacyFields = JSON.stringify([
-    "action",
-    "branch",
-    "duration_ms",
-    "failed_services",
-    "origin",
-    "outcome",
-    "project",
-    "ts",
-    "v",
-  ]);
-  const currentFields = JSON.stringify([
+  const expectedFields = JSON.stringify([
     "action",
     "backend",
     "branch",
@@ -73,7 +62,7 @@ export async function assertNativePlanHome(opts: {
       activity.action !== "up" ||
       activity.outcome !== "failed" ||
       activity.project !== null ||
-      (keys !== currentFields && keys !== legacyFields) ||
+      keys !== expectedFields ||
       JSON.stringify(activity).includes(opts.home)
     ) {
       throw new Error("Expected failed unregistered up activity");

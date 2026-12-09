@@ -332,7 +332,9 @@ export async function recordActivity(opts: {
     exitCode = await notes.run(current, opts.run);
     return exitCode;
   } catch (error: unknown) {
-    if (!current.errorCode) {
+    if (error instanceof HackCliError) {
+      current.errorCode = error.code;
+    } else if (!current.errorCode) {
       current.errorCode = inferActivityErrorCode(error);
     }
     throw error;

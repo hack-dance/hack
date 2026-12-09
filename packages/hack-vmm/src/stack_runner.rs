@@ -1,0 +1,2394 @@
+//! Multi-service direct EROFS microVM stack runner (`hack-vmm stack`).
+//!
+//! Launches a single `libkrun` microVM hosting multiple isolated OCI services on
+//! shared virtio-blk EROFS layers (`CAP_CONTAINER`) with deterministic topological
+//! startup (`depends_on`), VirtioFS share mounting (`CAP_BOOTSTRAP`), host loopback
+//! TCP forwarding over `AF_VSOCK` (`CAP_SOCKETS` + detached TCP↔UDS proxy), optional
+//! HTTP readiness probing, and full runtime lifecycle control:
+//!
+//! - `stack up`: validate manifest, topologically order services, spawn detached VMM
+//!   worker + detached TCP-to-vsock port-proxy, mount shares, start services, enable
+//!   forwards, verify HTTP readiness probes, and persist `stack-state.json`.
+//! - `stack ps`: read-only inspection of live VMM worker, port-proxy, guest container
+//!   states/memory, guest memory stats, and host RSS/physical footprint.
+//! - `stack exec`: run a command inside a running service container via `ContainerExec`.
+//! - `stack freeze` / `stack thaw`: freeze or thaw one service or all stack services
+//!   via cgroup v2 (`ContainerFreeze` / `ContainerThaw`).
+//! - `stack down`: idempotently stop containers in reverse topological order, stop TCP
+//!   forwards, shut down the guest VM, terminate verified worker + proxy processes, and
+//!   clean owned sockets and state files.
+
+use crate::{
+    VmmError,
+    config::{
+        AgentLaunchSpec, DEFAULT_SHARE_UMASK, DiskSpec, MAX_DISKS, MAX_SHARES, MAX_VSOCK_BRIDGES,
+        MIN_MEMORY_MIB, ShareSpec, VmConfig, VsockBridge,
+    },
+    krun::DiskFormat,
+    live_boot::{
+        ContainerSummaryReport, DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTAINER_MAX_OUTPUT_BYTES,
+        DEFAULT_CONTAINER_WORKDIR, DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_POLL_INTERVAL,
+        DEFAULT_SHUTDOWN_TIMEOUT, HostFootprintSample, MemoryStatsSummary,
+        build_library_search_path, run_vmm_worker, sample_process_footprint, stage_minimal_rootfs,
+    },
+    machine::{
+        AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
+        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, connect_ready_agent, library_path_env_var,
+        now_unix_ms, process_start_token, read_bounded_json_file, remove_owned_stale_socket,
+        spawn_detached_worker, validate_absolute_guest_path, validate_absolute_host_path,
+        validate_machine_name, validate_unix_socket_path, verify_process_alive,
+        wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
+    },
+};
+use hack_vm_protocol::{
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
+    client::{ContainerExecSpec, ContainerStartSpec, Session},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Inclusive start of deterministic `AF_VSOCK` port range allocated for stack TCP forwards.
+pub const STACK_FORWARD_VSOCK_PORT_START: u32 = 6000;
+/// Inclusive end of `AF_VSOCK` port range allocated for stack TCP forwards.
+pub const STACK_FORWARD_VSOCK_PORT_END: u32 = 65_535;
+/// Maximum number of services allowed in a single stack manifest.
+pub const MAX_STACK_SERVICES: usize = 32;
+/// Maximum EROFS layers per service container.
+pub const MAX_SERVICE_EROFS_DEVICES: usize = 16;
+/// Maximum argv entries per service or exec command.
+pub const MAX_SERVICE_ARGV: usize = 128;
+/// Maximum env entries per service or exec command.
+pub const MAX_SERVICE_ENV: usize = 128;
+/// Maximum forwarded TCP ports across an entire stack manifest.
+pub const MAX_STACK_FORWARDS: usize = MAX_VSOCK_BRIDGES - 1;
+/// Default stack `up` timeout.
+pub const DEFAULT_STACK_UP_TIMEOUT: Duration = DEFAULT_BOOT_TIMEOUT;
+/// Default stack `down` timeout.
+pub const DEFAULT_STACK_DOWN_TIMEOUT: Duration = DEFAULT_SHUTDOWN_TIMEOUT;
+/// Default container stop grace window in milliseconds during `stack down`.
+pub const DEFAULT_CONTAINER_STOP_GRACE_MS: u32 = 3_000;
+/// Default `stack exec` timeout in milliseconds.
+pub const DEFAULT_STACK_EXEC_TIMEOUT_MS: u32 = 30_000;
+/// Upper bound on HTTP readiness probe response header bytes.
+const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
+
+/// Global termination flag toggled by the async-signal-safe SIGTERM/SIGINT handler in
+/// `--internal-vmm-port-proxy`.
+static PORT_PROXY_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_port_proxy_signal(_sig: libc::c_int) {
+    PORT_PROXY_STOP.store(true, Ordering::SeqCst);
+}
+
+const fn default_stack_cpus() -> u8 {
+    2
+}
+
+const fn default_stack_memory_mib() -> u32 {
+    512
+}
+
+const fn default_disk_read_only() -> bool {
+    true
+}
+
+fn default_service_workdir() -> String {
+    DEFAULT_CONTAINER_WORKDIR.to_owned()
+}
+
+/// Virtio-blk disk entry in a [`StackManifest`] (e.g. shared EROFS image layers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDiskSpec {
+    /// Logical disk identifier (1..=32 ASCII `[a-zA-Z0-9._-]`).
+    pub id: String,
+    /// Absolute host path to the disk image file.
+    pub path: PathBuf,
+    /// Block device format (`raw` by default for EROFS images).
+    #[serde(default)]
+    pub format: DiskFormat,
+    /// Mount read-only at the hypervisor level (defaults to `true`).
+    #[serde(default = "default_disk_read_only")]
+    pub read_only: bool,
+}
+
+/// VirtioFS host directory mounted into the guest before stack services start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackShareSpec {
+    /// VirtioFS mount tag.
+    pub tag: String,
+    /// Absolute host directory path.
+    pub host_path: PathBuf,
+    /// Absolute guest mountpoint path.
+    pub guest_path: String,
+    /// Mount read-only inside the guest when true.
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+/// TCP port mapping exposed from a stack service to host `127.0.0.1:<host_port>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackServicePort {
+    /// Host loopback TCP port (`0` requests an ephemeral OS-assigned port on `127.0.0.1`).
+    #[serde(default)]
+    pub host_port: u16,
+    /// Target TCP port inside the guest loopback namespace (`1..=65535`).
+    pub guest_port: u16,
+    /// Optional explicit `AF_VSOCK` port (`6000..=65535`); allocated deterministically if omitted.
+    #[serde(default)]
+    pub vsock_port: Option<u32>,
+}
+
+/// Specification of one isolated OCI service inside a [`StackManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackServiceSpec {
+    /// Unique service identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Topmost-first ordered virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    pub erofs_devices: Vec<String>,
+    /// Container command and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Optional environment variables in `KEY=VALUE` format.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs (defaults to `"/"`).
+    #[serde(default = "default_service_workdir")]
+    pub workdir: String,
+    /// Optional cgroup v2 `memory.max` limit in MiB (`0` or `None` = unlimited).
+    #[serde(default)]
+    pub memory_max_mib: Option<u32>,
+    /// Service IDs that must start (and pass readiness checks) before this service.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Host loopback TCP ports forwarded to this service over `AF_VSOCK`.
+    #[serde(default)]
+    pub ports: Vec<StackServicePort>,
+    /// Optional HTTP GET path (e.g. `"/healthz"`) probed on the first forwarded host port.
+    #[serde(default)]
+    pub health_http_path: Option<String>,
+}
+
+/// Multi-service direct EROFS microVM stack manifest loaded by `hack-vmm stack up`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackManifest {
+    /// Stack name (`[a-zA-Z0-9._-]+`, length 1..=64).
+    pub name: String,
+    /// vCPU count (`1..=64`, defaults to 2).
+    #[serde(default = "default_stack_cpus")]
+    pub cpus: u8,
+    /// Memory allocation in MiB (`64..=262144`, defaults to 512).
+    #[serde(default = "default_stack_memory_mib")]
+    pub memory_mib: u32,
+    /// Optional pre-staged guest rootfs directory.
+    #[serde(default)]
+    pub rootfs: Option<PathBuf>,
+    /// Optional static Linux `hack-vm-agent` binary staged into `<state_dir>/rootfs` when needed.
+    #[serde(default)]
+    pub agent: Option<PathBuf>,
+    /// Optional owner verification token staged into the guest rootfs.
+    #[serde(default)]
+    pub owner_token: Option<String>,
+    /// Attached virtio-blk disks (e.g. EROFS image layers).
+    #[serde(default)]
+    pub disks: Vec<StackDiskSpec>,
+    /// Attached VirtioFS host shares mounted before starting services.
+    #[serde(default)]
+    pub shares: Vec<StackShareSpec>,
+    /// Services to launch inside the stack VM.
+    pub services: Vec<StackServiceSpec>,
+}
+
+/// Resolved deterministic TCP-to-vsock forward entry before proxy binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedForward {
+    pub service_id: String,
+    pub requested_host_port: u16,
+    pub guest_port: u16,
+    pub vsock_port: u32,
+    pub host_socket_path: PathBuf,
+}
+
+/// Input specification written to `<state_dir>/proxy-spec.json` for `--internal-vmm-port-proxy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySpec {
+    pub bindings: Vec<ProxyBindingSpec>,
+}
+
+/// Single TCP listener -> Unix domain socket mapping for the detached port-proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyBindingSpec {
+    pub service_id: String,
+    pub host_port: u16,
+    pub guest_port: u16,
+    pub vsock_port: u32,
+    pub host_socket_path: PathBuf,
+}
+
+/// Bound host TCP port confirmed by `--internal-vmm-port-proxy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundForward {
+    pub service_id: String,
+    pub host_port: u16,
+    pub guest_port: u16,
+    pub vsock_port: u32,
+    pub host_socket_path: PathBuf,
+}
+
+/// Readiness report atomically published to `<state_dir>/proxy-ready.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyReadyReport {
+    pub pid: u32,
+    pub start_token: u64,
+    pub bindings: Vec<BoundForward>,
+}
+
+/// Persisted service launch metadata inside `stack-state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackServiceState {
+    pub id: String,
+    pub pid: u32,
+    pub erofs_mount_us: u64,
+    pub overlay_mount_us: u64,
+    pub start_us: u64,
+    pub health_checked: bool,
+}
+
+/// Persisted runtime state stored atomically at `<state_dir>/stack-state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackState {
+    pub schema_version: u32,
+    pub name: String,
+    pub worker_pid: u32,
+    pub worker_start_token: u64,
+    pub proxy_pid: Option<u32>,
+    pub proxy_start_token: Option<u64>,
+    pub boot_uuid: String,
+    pub incarnation_uuid: String,
+    pub started_unix_ms: u64,
+    pub agent_sock: PathBuf,
+    pub control_sock: PathBuf,
+    pub libkrun_path: PathBuf,
+    /// Topological startup order of service IDs (reversed during `stack down`).
+    pub service_order: Vec<String>,
+    pub services: Vec<StackServiceState>,
+    pub forwards: Vec<BoundForward>,
+}
+
+/// Options for [`stack_up`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackUpOptions {
+    pub manifest_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub libkrun_path: PathBuf,
+    pub timeout: Duration,
+}
+
+/// Options for [`stack_exec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackExecOptions {
+    pub state_dir: PathBuf,
+    pub service: String,
+    pub argv: Vec<String>,
+    pub env: Vec<String>,
+    pub workdir: String,
+    pub timeout_ms: u32,
+    pub max_output_bytes: u32,
+}
+
+/// Options for [`stack_freeze`] and [`stack_thaw`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackServiceToggleOptions {
+    pub state_dir: PathBuf,
+    pub service: Option<String>,
+}
+
+/// Options for [`stack_down`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackDownOptions {
+    pub state_dir: PathBuf,
+    pub timeout: Duration,
+}
+
+/// Structured output returned by `hack-vmm stack up --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackUpReport {
+    pub name: String,
+    pub state_dir: PathBuf,
+    pub worker_pid: u32,
+    pub proxy_pid: Option<u32>,
+    pub boot_uuid: String,
+    pub incarnation_uuid: String,
+    pub started_unix_ms: u64,
+    pub agent_sock: PathBuf,
+    pub control_sock: PathBuf,
+    pub shares_mounted: usize,
+    pub services: Vec<StackServiceState>,
+    pub forwards: Vec<BoundForward>,
+    pub memory: Option<MemoryStatsSummary>,
+}
+
+/// Structured output returned by `hack-vmm stack ps --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackPsReport {
+    pub name: Option<String>,
+    pub state_dir: PathBuf,
+    pub running: bool,
+    pub worker_pid: Option<u32>,
+    pub proxy_running: bool,
+    pub proxy_pid: Option<u32>,
+    pub agent_ready: bool,
+    pub boot_uuid: Option<String>,
+    pub containers: Vec<ContainerSummaryReport>,
+    pub forwards: Vec<BoundForward>,
+    pub memory: Option<MemoryStatsSummary>,
+    pub host_footprint: Option<HostFootprintSample>,
+}
+
+/// Structured output returned by `hack-vmm stack exec --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackExecReport {
+    pub service: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub exec_us: u64,
+}
+
+/// Per-service result in [`StackToggleReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackServiceToggleResult {
+    pub id: String,
+    pub frozen: bool,
+    pub elapsed_us: u64,
+}
+
+/// Structured output returned by `hack-vmm stack freeze --json` and `thaw --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackToggleReport {
+    pub action: String,
+    pub services: Vec<StackServiceToggleResult>,
+}
+
+/// Structured output returned by `hack-vmm stack down --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDownReport {
+    pub name: Option<String>,
+    pub stopped: bool,
+    pub was_running: bool,
+    pub graceful: bool,
+    pub containers_stopped: Vec<String>,
+    pub forwards_stopped: Vec<u32>,
+    pub worker_pid: Option<u32>,
+    pub proxy_pid: Option<u32>,
+}
+
+// ============================================================================
+// Validation, Topological Sorting, and Deterministic VmConfig Construction
+// ============================================================================
+
+/// Validate a stack service identifier (`[a-zA-Z0-9_-]{1,64}`).
+pub fn validate_service_id(id: &str) -> Result<(), VmmError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(VmmError::invalid_input(
+            "services.id",
+            format!("invalid service id '{id}'; expected [a-zA-Z0-9_-]{{1,64}}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a guest virtio-blk EROFS device path (`/dev/vd[a-z]`).
+pub fn validate_erofs_device(dev: &str) -> Result<(), VmmError> {
+    let bytes = dev.as_bytes();
+    if bytes.len() != 8 || &bytes[..7] != b"/dev/vd" || !bytes[7].is_ascii_lowercase() {
+        return Err(VmmError::invalid_input(
+            "services.erofs_devices",
+            format!("invalid EROFS device '{dev}'; expected /dev/vd[a-z]"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an environment entry (`KEY=VALUE` with non-empty NUL-free key).
+pub fn validate_env_entry(entry: &str) -> Result<(), VmmError> {
+    let Some((key, _val)) = entry.split_once('=') else {
+        return Err(VmmError::invalid_input(
+            "env",
+            format!("invalid env entry '{entry}'; expected KEY=VALUE"),
+        ));
+    };
+    if key.is_empty()
+        || key.contains('\0')
+        || entry.contains('\0')
+        || key.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(VmmError::invalid_input(
+            "env",
+            format!("invalid env key in '{entry}'"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_health_http_path(path: &str) -> Result<(), VmmError> {
+    if !path.starts_with('/')
+        || path.len() > 512
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(VmmError::invalid_input(
+            "services.health_http_path",
+            format!("invalid health_http_path '{path}'; must start with '/' without whitespace"),
+        ));
+    }
+    Ok(())
+}
+
+/// Compute a deterministic topological startup order of indices into `services`.
+///
+/// Rejects unknown dependency names, self-dependencies, and dependency cycles.
+/// Among services whose dependencies are satisfied, preserves original manifest order.
+pub fn topological_service_order(services: &[StackServiceSpec]) -> Result<Vec<usize>, VmmError> {
+    let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, svc) in services.iter().enumerate() {
+        if id_to_idx.insert(svc.id.as_str(), idx).is_some() {
+            return Err(VmmError::invalid_input(
+                "services.id",
+                format!("duplicate service id '{}'", svc.id),
+            ));
+        }
+    }
+
+    let n = services.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (idx, svc) in services.iter().enumerate() {
+        let mut seen_deps = BTreeSet::new();
+        for dep in &svc.depends_on {
+            if dep == &svc.id {
+                return Err(VmmError::invalid_input(
+                    "services.depends_on",
+                    format!("service '{}' cannot depend on itself", svc.id),
+                ));
+            }
+            let Some(&dep_idx) = id_to_idx.get(dep.as_str()) else {
+                return Err(VmmError::invalid_input(
+                    "services.depends_on",
+                    format!("service '{}' depends on unknown service '{dep}'", svc.id),
+                ));
+            };
+            if seen_deps.insert(dep_idx) {
+                dependents[dep_idx].push(idx);
+                indegree[idx] += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<usize> = BTreeSet::new();
+    for (idx, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            ready.insert(idx);
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    while let Some(next_idx) = ready.pop_first() {
+        order.push(next_idx);
+        for &child in &dependents[next_idx] {
+            indegree[child] -= 1;
+            if indegree[child] == 0 {
+                ready.insert(child);
+            }
+        }
+    }
+
+    if order.len() != n {
+        let stuck: Vec<&str> = services
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| indegree[*idx] > 0)
+            .map(|(_, s)| s.id.as_str())
+            .collect();
+        return Err(VmmError::invalid_input(
+            "services.depends_on",
+            format!(
+                "dependency cycle detected among services: {}",
+                stuck.join(", ")
+            ),
+        ));
+    }
+
+    Ok(order)
+}
+
+impl StackManifest {
+    /// Load and validate a stack manifest JSON file from disk.
+    pub fn load(path: &Path, state_dir: &Path) -> Result<Self, VmmError> {
+        let manifest: Self = read_bounded_json_file(
+            path,
+            MAX_PERSISTED_JSON_BYTES,
+            "reading stack manifest JSON",
+        )?;
+        manifest.validate(state_dir)?;
+        Ok(manifest)
+    }
+
+    /// Validate all structural, dependency, disk, share, port, and socket-length invariants.
+    pub fn validate(&self, state_dir: &Path) -> Result<(), VmmError> {
+        validate_machine_name(&self.name)?;
+        let _ = validate_absolute_host_path("state_dir", state_dir)?;
+        if self.cpus == 0 || self.cpus > MAX_MACHINE_VCPUS {
+            return Err(VmmError::invalid_input(
+                "cpus",
+                format!("cpus must be in 1..={MAX_MACHINE_VCPUS}"),
+            ));
+        }
+        if self.memory_mib < MIN_MEMORY_MIB || self.memory_mib > MAX_MACHINE_MEMORY_MIB {
+            return Err(VmmError::invalid_input(
+                "memory_mib",
+                format!("memory_mib must be in {MIN_MEMORY_MIB}..={MAX_MACHINE_MEMORY_MIB}"),
+            ));
+        }
+        if let Some(ref rootfs) = self.rootfs {
+            let _ = validate_absolute_host_path("rootfs", rootfs)?;
+        }
+        if let Some(ref agent) = self.agent {
+            let _ = validate_absolute_host_path("agent", agent)?;
+        }
+        if self.rootfs.is_none() && self.agent.is_none() {
+            return Err(VmmError::invalid_input(
+                "rootfs",
+                "stack manifest must specify either 'rootfs' or 'agent'",
+            ));
+        }
+
+        if self.disks.len() > MAX_DISKS {
+            return Err(VmmError::invalid_input(
+                "disks",
+                format!("disks count exceeds maximum of {MAX_DISKS}"),
+            ));
+        }
+        let mut disk_ids = BTreeSet::new();
+        for disk in &self.disks {
+            if disk.id.is_empty() || !disk_ids.insert(disk.id.as_str()) {
+                return Err(VmmError::invalid_input(
+                    "disks.id",
+                    format!("invalid or duplicate disk id '{}'", disk.id),
+                ));
+            }
+            let _ = validate_absolute_host_path("disks.path", &disk.path)?;
+        }
+
+        if self.shares.len() > MAX_SHARES {
+            return Err(VmmError::invalid_input(
+                "shares",
+                format!("shares count exceeds maximum of {MAX_SHARES}"),
+            ));
+        }
+        let mut share_tags = BTreeSet::new();
+        let mut share_guests = BTreeSet::new();
+        for share in &self.shares {
+            if share.tag.is_empty() || !share_tags.insert(share.tag.as_str()) {
+                return Err(VmmError::invalid_input(
+                    "shares.tag",
+                    format!("invalid or duplicate share tag '{}'", share.tag),
+                ));
+            }
+            let _ = validate_absolute_host_path("shares.host_path", &share.host_path)?;
+            validate_absolute_guest_path("shares.guest_path", &share.guest_path, false)?;
+            if !share_guests.insert(share.guest_path.as_str()) {
+                return Err(VmmError::invalid_input(
+                    "shares.guest_path",
+                    format!("duplicate share guest_path '{}'", share.guest_path),
+                ));
+            }
+        }
+
+        if self.services.is_empty() || self.services.len() > MAX_STACK_SERVICES {
+            return Err(VmmError::invalid_input(
+                "services",
+                format!("services count must be in 1..={MAX_STACK_SERVICES}"),
+            ));
+        }
+
+        for svc in &self.services {
+            validate_service_id(&svc.id)?;
+            if svc.erofs_devices.is_empty() || svc.erofs_devices.len() > MAX_SERVICE_EROFS_DEVICES {
+                return Err(VmmError::invalid_input(
+                    "services.erofs_devices",
+                    format!(
+                        "service '{}' must specify 1..={MAX_SERVICE_EROFS_DEVICES} EROFS devices",
+                        svc.id
+                    ),
+                ));
+            }
+            for dev in &svc.erofs_devices {
+                validate_erofs_device(dev)?;
+            }
+            if svc.argv.is_empty() || svc.argv.len() > MAX_SERVICE_ARGV {
+                return Err(VmmError::invalid_input(
+                    "services.argv",
+                    format!(
+                        "service '{}' argv must contain 1..={MAX_SERVICE_ARGV} entries",
+                        svc.id
+                    ),
+                ));
+            }
+            if svc.argv[0].is_empty() || svc.argv.iter().any(|a| a.contains('\0')) {
+                return Err(VmmError::invalid_input(
+                    "services.argv",
+                    format!("service '{}' has empty argv[0] or interior NUL", svc.id),
+                ));
+            }
+            if svc.env.len() > MAX_SERVICE_ENV {
+                return Err(VmmError::invalid_input(
+                    "services.env",
+                    format!("service '{}' env exceeds {MAX_SERVICE_ENV}", svc.id),
+                ));
+            }
+            for entry in &svc.env {
+                validate_env_entry(entry)?;
+            }
+            validate_absolute_guest_path("services.workdir", &svc.workdir, true)?;
+            if let Some(ref health) = svc.health_http_path {
+                validate_health_http_path(health)?;
+                if svc.ports.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "services.health_http_path",
+                        format!(
+                            "service '{}' specifies health_http_path '{}' but declares no ports",
+                            svc.id, health
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Validate dependency graph acyclicity & existence.
+        let _ = topological_service_order(&self.services)?;
+
+        // Validate sockets and deterministic port allocations.
+        validate_unix_socket_path("agent_sock", &state_dir.join("agent.sock"))?;
+        validate_unix_socket_path("control_sock", &state_dir.join("control.sock"))?;
+        let _ = self.resolve_forwards(state_dir)?;
+
+        Ok(())
+    }
+
+    /// Resolve all service TCP port forwards deterministically, validating uniqueness and
+    /// host Unix socket path length bounds.
+    pub fn resolve_forwards(&self, state_dir: &Path) -> Result<Vec<ResolvedForward>, VmmError> {
+        let mut explicit_vsock_ports = BTreeSet::new();
+        let mut used_guest_ports = BTreeSet::new();
+        let mut used_host_ports = BTreeSet::new();
+        let mut total_forwards = 0usize;
+
+        for svc in &self.services {
+            for port in &svc.ports {
+                total_forwards += 1;
+                if total_forwards > MAX_STACK_FORWARDS {
+                    return Err(VmmError::invalid_input(
+                        "services.ports",
+                        format!("total forwarded ports exceed maximum of {MAX_STACK_FORWARDS}"),
+                    ));
+                }
+                if port.guest_port == 0 {
+                    return Err(VmmError::invalid_input(
+                        "services.ports.guest_port",
+                        format!("service '{}' guest_port must be in 1..=65535", svc.id),
+                    ));
+                }
+                if !used_guest_ports.insert(port.guest_port) {
+                    return Err(VmmError::invalid_input(
+                        "services.ports.guest_port",
+                        format!("duplicate guest_port {} across stack", port.guest_port),
+                    ));
+                }
+                if port.host_port != 0 && !used_host_ports.insert(port.host_port) {
+                    return Err(VmmError::invalid_input(
+                        "services.ports.host_port",
+                        format!("duplicate host_port {} across stack", port.host_port),
+                    ));
+                }
+                if let Some(vp) = port.vsock_port {
+                    if !(STACK_FORWARD_VSOCK_PORT_START..=STACK_FORWARD_VSOCK_PORT_END)
+                        .contains(&vp)
+                        || vp == AGENT_VSOCK_PORT
+                    {
+                        return Err(VmmError::invalid_input(
+                            "services.ports.vsock_port",
+                            format!(
+                                "vsock_port {vp} must be in {STACK_FORWARD_VSOCK_PORT_START}..={STACK_FORWARD_VSOCK_PORT_END}"
+                            ),
+                        ));
+                    }
+                    if !explicit_vsock_ports.insert(vp) {
+                        return Err(VmmError::invalid_input(
+                            "services.ports.vsock_port",
+                            format!("duplicate explicit vsock_port {vp}"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut allocated_ports = explicit_vsock_ports;
+        let mut next_port = STACK_FORWARD_VSOCK_PORT_START;
+        let mut resolved = Vec::with_capacity(total_forwards);
+
+        for svc in &self.services {
+            for port in &svc.ports {
+                let vsock_port = match port.vsock_port {
+                    Some(vp) => vp,
+                    None => {
+                        while allocated_ports.contains(&next_port) {
+                            next_port = next_port.checked_add(1).ok_or_else(|| {
+                                VmmError::invalid_input(
+                                    "services.ports.vsock_port",
+                                    "exhausted stack vsock port range",
+                                )
+                            })?;
+                            if next_port > STACK_FORWARD_VSOCK_PORT_END {
+                                return Err(VmmError::invalid_input(
+                                    "services.ports.vsock_port",
+                                    "exhausted stack vsock port range",
+                                ));
+                            }
+                        }
+                        let chosen = next_port;
+                        allocated_ports.insert(chosen);
+                        next_port = next_port.saturating_add(1);
+                        chosen
+                    }
+                };
+                let host_socket_path = state_dir.join(format!("f{vsock_port}.sock"));
+                validate_unix_socket_path("forward_socket", &host_socket_path)?;
+                resolved.push(ResolvedForward {
+                    service_id: svc.id.clone(),
+                    requested_host_port: port.host_port,
+                    guest_port: port.guest_port,
+                    vsock_port,
+                    host_socket_path,
+                });
+            }
+        }
+
+        Ok(resolved)
+    }
+}
+
+/// Generate a validated [`VmConfig`] for a multi-service EROFS stack.
+pub fn build_stack_vm_config(
+    manifest: &StackManifest,
+    state_dir: &Path,
+    effective_rootfs_dir: &Path,
+) -> Result<(VmConfig, Vec<ResolvedForward>), VmmError> {
+    manifest.validate(state_dir)?;
+    let _ = validate_absolute_host_path("rootfs", effective_rootfs_dir)?;
+    let forwards = manifest.resolve_forwards(state_dir)?;
+
+    let disks: Vec<DiskSpec> = manifest
+        .disks
+        .iter()
+        .map(|d| DiskSpec {
+            id: d.id.clone(),
+            path: d.path.clone(),
+            format: d.format,
+            read_only: d.read_only,
+        })
+        .collect();
+
+    let shares: Vec<ShareSpec> = manifest
+        .shares
+        .iter()
+        .map(|s| ShareSpec {
+            tag: s.tag.clone(),
+            host_path: s.host_path.clone(),
+        })
+        .collect();
+
+    let agent_sock = state_dir.join("agent.sock");
+    let control_sock = state_dir.join("control.sock");
+    let console_log = state_dir.join("console.log");
+
+    let mut vsock_bridges = Vec::with_capacity(1 + forwards.len());
+    vsock_bridges.push(VsockBridge {
+        port: AGENT_VSOCK_PORT,
+        host_socket_path: agent_sock,
+        listen: true,
+    });
+    for fwd in &forwards {
+        vsock_bridges.push(VsockBridge {
+            port: fwd.vsock_port,
+            host_socket_path: fwd.host_socket_path.clone(),
+            listen: true,
+        });
+    }
+
+    let cfg = VmConfig {
+        initial_vcpus: manifest.cpus,
+        max_vcpus: manifest.cpus,
+        initial_memory_mib: manifest.memory_mib,
+        max_memory_mib: manifest.memory_mib,
+        root_dir: Some(effective_rootfs_dir.to_path_buf()),
+        disks,
+        shares,
+        share_umask: DEFAULT_SHARE_UMASK,
+        vsock_bridges,
+        agent_launch: AgentLaunchSpec {
+            exec_path: "/init".to_owned(),
+            argv: vec![
+                "--init".to_owned(),
+                "--vsock-port".to_owned(),
+                DEFAULT_CONTROL_VSOCK_PORT.to_string(),
+            ],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            rlimits: Vec::new(),
+        },
+        control_socket: Some(control_sock),
+        disable_implicit_init: true,
+        console_log: Some(console_log),
+        ..VmConfig::default()
+    };
+    cfg.validate()?;
+    Ok((cfg, forwards))
+}
+
+// ============================================================================
+// Detached TCP-to-Vsock Port Proxy (`--internal-vmm-port-proxy`)
+// ============================================================================
+
+fn splice_tcp_and_unix(mut tcp: TcpStream, uds_path: &Path) {
+    let Ok(mut unix) = UnixStream::connect(uds_path) else {
+        let _ = tcp.shutdown(Shutdown::Both);
+        return;
+    };
+    let _ = tcp.set_nodelay(true);
+    let (Ok(mut tcp_read), Ok(mut unix_write)) = (tcp.try_clone(), unix.try_clone()) else {
+        return;
+    };
+
+    let t2u = thread::spawn(move || {
+        let _ = io::copy(&mut tcp_read, &mut unix_write);
+        let _ = unix_write.shutdown(Shutdown::Write);
+    });
+
+    let _ = io::copy(&mut unix, &mut tcp);
+    let _ = tcp.shutdown(Shutdown::Write);
+    let _ = t2u.join();
+}
+
+/// Bind all configured `127.0.0.1:<host_port>` listeners, publish `ready_path` atomically,
+/// and proxy accepted TCP streams to each corresponding `libkrun` vsock Unix socket until
+/// `stop_flag` becomes true.
+pub fn run_port_proxy_loop(
+    spec: &ProxySpec,
+    ready_path: &Path,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<(), VmmError> {
+    let mut listeners: Vec<(TcpListener, PathBuf)> = Vec::with_capacity(spec.bindings.len());
+    let mut bound: Vec<BoundForward> = Vec::with_capacity(spec.bindings.len());
+
+    for entry in &spec.bindings {
+        let addr = SocketAddr::from(([127, 0, 0, 1], entry.host_port));
+        let listener = TcpListener::bind(addr).map_err(|source| VmmError::Io {
+            context: "binding stack host loopback TCP forward listener",
+            source,
+        })?;
+        let actual_port = listener
+            .local_addr()
+            .map_err(|source| VmmError::Io {
+                context: "reading bound TCP forward port",
+                source,
+            })?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| VmmError::Io {
+                context: "setting TCP forward listener nonblocking",
+                source,
+            })?;
+        bound.push(BoundForward {
+            service_id: entry.service_id.clone(),
+            host_port: actual_port,
+            guest_port: entry.guest_port,
+            vsock_port: entry.vsock_port,
+            host_socket_path: entry.host_socket_path.clone(),
+        });
+        listeners.push((listener, entry.host_socket_path.clone()));
+    }
+
+    let pid = std::process::id();
+    let start_token = process_start_token(pid).unwrap_or(0);
+    let report = ProxyReadyReport {
+        pid,
+        start_token,
+        bindings: bound,
+    };
+    write_atomic_json_file(ready_path, &report, 0o600)?;
+
+    while !stop_flag.load(Ordering::SeqCst) && !PORT_PROXY_STOP.load(Ordering::SeqCst) {
+        let mut accepted_any = false;
+        for (listener, uds_path) in &listeners {
+            loop {
+                match listener.accept() {
+                    Ok((tcp, _peer)) => {
+                        accepted_any = true;
+                        let target = uds_path.clone();
+                        let _ = thread::Builder::new()
+                            .name("stack-port-splice".to_owned())
+                            .spawn(move || splice_tcp_and_unix(tcp, &target));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        if !accepted_any {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    Ok(())
+}
+
+/// Entrypoint for `--internal-vmm-port-proxy --spec <path> --ready <path>`.
+pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmError> {
+    let _ = validate_absolute_host_path("spec", spec_path)?;
+    let _ = validate_absolute_host_path("ready", ready_path)?;
+    PORT_PROXY_STOP.store(false, Ordering::SeqCst);
+
+    // SAFETY: `handle_port_proxy_signal` only calls `AtomicBool::store`, which is
+    // strictly async-signal-safe.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_port_proxy_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_port_proxy_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let spec: ProxySpec = read_bounded_json_file(
+        spec_path,
+        MAX_PERSISTED_JSON_BYTES,
+        "reading stack port-proxy spec",
+    )?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    run_port_proxy_loop(&spec, ready_path, &stop_flag)
+}
+
+/// Entrypoint for `--internal-vmm-stack-worker --state-dir <dir> --libkrun <path>`.
+pub fn run_stack_worker(state_dir: &Path, libkrun_path: &Path) -> Result<(), VmmError> {
+    let _ = validate_absolute_host_path("state_dir", state_dir)?;
+    let vm_config_path = state_dir.join("vm-config.json");
+    run_vmm_worker(&vm_config_path, libkrun_path, None)
+}
+
+// ============================================================================
+// HTTP Health Probing & Session Orchestration
+// ============================================================================
+
+/// Probe `http://127.0.0.1:<host_port><path>` with a bounded HTTP/1.0 GET request until a
+/// `2xx` or `3xx` status code is returned or `timeout` elapses.
+pub fn wait_for_http_health(
+    host_port: u16,
+    path: &str,
+    timeout: Duration,
+) -> Result<u16, VmmError> {
+    validate_health_http_path(path)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], host_port));
+    let deadline = Instant::now() + timeout;
+    let request =
+        format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{host_port}\r\nConnection: close\r\n\r\n");
+    let mut last_err = String::from("no response received");
+
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_health_probe",
+                format!(
+                    "HTTP health probe http://127.0.0.1:{host_port}{path} timed out after {}ms: {last_err}",
+                    timeout.as_millis()
+                ),
+            ));
+        };
+
+        let attempt_timeout = remaining.min(Duration::from_millis(500));
+        match TcpStream::connect_timeout(&addr, attempt_timeout) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(attempt_timeout));
+                let _ = stream.set_write_timeout(Some(attempt_timeout));
+                if let Err(err) = stream.write_all(request.as_bytes()) {
+                    last_err = format!("write failed: {err}");
+                } else {
+                    let mut buf = Vec::new();
+                    let mut limited = stream.take(MAX_HEALTH_RESPONSE_BYTES as u64);
+                    let _ = limited.read_to_end(&mut buf);
+                    if let Some(status) = parse_http_status_code(&buf) {
+                        if (200..400).contains(&status) {
+                            return Ok(status);
+                        }
+                        last_err = format!("unhealthy HTTP status {status}");
+                    } else {
+                        last_err = "malformed or empty HTTP response".to_owned();
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = err.to_string();
+            }
+        }
+        thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+    }
+}
+
+fn parse_http_status_code(response: &[u8]) -> Option<u16> {
+    let first_line_end = response
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(response.len());
+    let line = std::str::from_utf8(&response[..first_line_end]).ok()?;
+    let mut parts = line.split_ascii_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+/// Summary of guest-side stack initialization before host port-proxy binding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackSessionBootstrap {
+    pub shares_mounted: usize,
+    pub service_order: Vec<String>,
+    pub services: Vec<StackServiceState>,
+    pub memory: Option<MemoryStatsSummary>,
+}
+
+/// Mount VirtioFS shares, start all services in deterministic topological order via
+/// `ContainerStart`, and enable guest `AF_VSOCK` -> loopback TCP forwards over `session`.
+pub fn bootstrap_stack_session(
+    session: &mut Session<'_>,
+    manifest: &StackManifest,
+    forwards: &[ResolvedForward],
+) -> Result<StackSessionBootstrap, VmmError> {
+    if !session.has_capability(CAP_CONTAINER) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_CONTAINER,
+            negotiated: session.capabilities,
+        });
+    }
+    if !manifest.shares.is_empty() && !session.has_capability(CAP_BOOTSTRAP) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_BOOTSTRAP,
+            negotiated: session.capabilities,
+        });
+    }
+    if !forwards.is_empty() && !session.has_capability(CAP_SOCKETS) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_SOCKETS,
+            negotiated: session.capabilities,
+        });
+    }
+
+    let mut shares_mounted = 0usize;
+    for share in &manifest.shares {
+        let _ = session
+            .configure_mount(share.tag.clone(), share.guest_path.clone(), share.readonly)
+            .map_err(|source| VmmError::Protocol {
+                context: "mounting stack virtiofs share",
+                source,
+            })?;
+        shares_mounted += 1;
+    }
+
+    let order_indices = topological_service_order(&manifest.services)?;
+    let mut service_order = Vec::with_capacity(order_indices.len());
+    let mut started_services = Vec::with_capacity(order_indices.len());
+
+    for idx in order_indices {
+        let svc = &manifest.services[idx];
+        let started = session
+            .container_start(ContainerStartSpec {
+                id: svc.id.clone(),
+                erofs_devices: svc.erofs_devices.clone(),
+                argv: svc.argv.clone(),
+                env: svc.env.clone(),
+                workdir: svc.workdir.clone(),
+                memory_max_mib: svc.memory_max_mib.unwrap_or(0),
+            })
+            .map_err(|source| VmmError::Protocol {
+                context: "starting stack service container",
+                source,
+            })?;
+        service_order.push(svc.id.clone());
+        started_services.push(StackServiceState {
+            id: started.id,
+            pid: started.pid,
+            erofs_mount_us: started.erofs_mount_us,
+            overlay_mount_us: started.overlay_mount_us,
+            start_us: started.start_us,
+            health_checked: false,
+        });
+
+        // Start any TCP forwards declared for this service immediately after it starts.
+        for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
+            let res = session
+                .tcp_forward_start(fwd.vsock_port, fwd.guest_port)
+                .map_err(|source| VmmError::Protocol {
+                    context: "starting stack TCP port forward",
+                    source,
+                })?;
+            if !res.active {
+                return Err(VmmError::supervisor(
+                    "stack_tcp_forward",
+                    format!(
+                        "guest reported inactive TCP forward for service '{}' (vsock={}, guest={})",
+                        svc.id, fwd.vsock_port, fwd.guest_port
+                    ),
+                ));
+            }
+        }
+    }
+
+    let memory = query_memory_stats(session);
+
+    Ok(StackSessionBootstrap {
+        shares_mounted,
+        service_order,
+        services: started_services,
+        memory,
+    })
+}
+
+fn query_memory_stats(session: &mut Session<'_>) -> Option<MemoryStatsSummary> {
+    if !session.has_capability(CAP_MEMORY) {
+        return None;
+    }
+    session.memory_stats().ok().map(|m| MemoryStatsSummary {
+        total_kib: m.total_kib,
+        available_kib: m.available_kib,
+        free_kib: m.free_kib,
+        buffers_kib: m.buffers_kib,
+        cached_kib: m.cached_kib,
+        reclaimable_kib: m.reclaimable_kib,
+        psi_some_avg10_x100: m.psi_some_avg10_x100,
+        psi_full_avg10_x100: m.psi_full_avg10_x100,
+    })
+}
+
+// ============================================================================
+// Stack Lifecycle Commands (`up`, `ps`, `exec`, `freeze`, `thaw`, `down`)
+// ============================================================================
+
+fn load_stack_state_opt(state_dir: &Path) -> Result<Option<StackState>, VmmError> {
+    let state_path = state_dir.join("stack-state.json");
+    match fs::symlink_metadata(&state_path) {
+        Ok(_) => read_bounded_json_file(
+            &state_path,
+            MAX_PERSISTED_JSON_BYTES,
+            "reading stack-state.json",
+        )
+        .map(Some),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(VmmError::Io {
+            context: "inspecting stack-state.json",
+            source,
+        }),
+    }
+}
+
+fn clean_stack_owned_sockets(
+    state_dir: &Path,
+    forward_sockets: &[PathBuf],
+) -> Result<(), VmmError> {
+    let _ = remove_owned_stale_socket(state_dir, &state_dir.join("agent.sock"))?;
+    let _ = remove_owned_stale_socket(state_dir, &state_dir.join("control.sock"))?;
+    for sock in forward_sockets {
+        let _ = remove_owned_stale_socket(state_dir, sock)?;
+    }
+    Ok(())
+}
+
+fn wait_for_proxy_ready(
+    ready_path: &Path,
+    guard: &mut DetachedStartupGuard,
+    timeout: Duration,
+) -> Result<ProxyReadyReport, VmmError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = guard.try_wait().map_err(|source| VmmError::Io {
+            context: "checking detached stack port-proxy status",
+            source,
+        })? {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!("stack port-proxy exited early ({status}) before binding host ports"),
+            ));
+        }
+
+        if ready_path.is_file() {
+            return read_bounded_json_file(
+                ready_path,
+                MAX_PERSISTED_JSON_BYTES,
+                "reading proxy-ready.json",
+            );
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!(
+                    "timed out after {}ms waiting for port-proxy readiness at '{}'",
+                    timeout.as_millis(),
+                    ready_path.display()
+                ),
+            ));
+        };
+        thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+    }
+}
+
+/// Launch a multi-service direct EROFS stack in a detached microVM worker (+ detached
+/// TCP-to-vsock port-proxy when service ports are declared).
+pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
+    let _ = validate_absolute_host_path("manifest", &options.manifest_path)?;
+    let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
+    let manifest = StackManifest::load(&options.manifest_path, &options.state_dir)?;
+
+    fs::create_dir_all(&options.state_dir).map_err(|source| VmmError::Io {
+        context: "creating stack state directory",
+        source,
+    })?;
+    fs::set_permissions(&options.state_dir, fs::Permissions::from_mode(0o700)).map_err(
+        |source| VmmError::Io {
+            context: "setting stack state directory permissions (0700)",
+            source,
+        },
+    )?;
+
+    let _lock = DirectoryLock::acquire(&options.state_dir, ".stack.lock")?;
+
+    if let Some(existing) = load_stack_state_opt(&options.state_dir)? {
+        if verify_process_alive(existing.worker_pid, existing.worker_start_token) {
+            return Err(VmmError::invalid_input(
+                "stack_running",
+                format!(
+                    "stack '{}' is already running (worker_pid={})",
+                    existing.name, existing.worker_pid
+                ),
+            ));
+        }
+        if let (Some(proxy_pid), Some(proxy_tok)) = (existing.proxy_pid, existing.proxy_start_token)
+        {
+            let _ = wait_or_terminate_verified_process(proxy_pid, proxy_tok, Duration::ZERO);
+        }
+        let stale_socks: Vec<PathBuf> = existing
+            .forwards
+            .iter()
+            .map(|f| f.host_socket_path.clone())
+            .collect();
+        let _ = fs::remove_file(options.state_dir.join("stack-state.json"));
+        clean_stack_owned_sockets(&options.state_dir, &stale_socks)?;
+    }
+
+    let effective_rootfs = match (&manifest.rootfs, &manifest.agent) {
+        (Some(rootfs), Some(agent)) => {
+            if !rootfs.join("init").exists() {
+                let _ = stage_minimal_rootfs(agent, rootfs, manifest.owner_token.as_deref())?;
+            }
+            rootfs.clone()
+        }
+        (Some(rootfs), None) => rootfs.clone(),
+        (None, Some(agent)) => {
+            let staged = options.state_dir.join("rootfs");
+            let _ = stage_minimal_rootfs(agent, &staged, manifest.owner_token.as_deref())?;
+            staged
+        }
+        (None, None) => {
+            return Err(VmmError::invalid_input(
+                "rootfs",
+                "stack manifest has neither rootfs nor agent",
+            ));
+        }
+    };
+
+    let (vm_cfg, forwards) =
+        build_stack_vm_config(&manifest, &options.state_dir, &effective_rootfs)?;
+    let fwd_socks: Vec<PathBuf> = forwards
+        .iter()
+        .map(|f| f.host_socket_path.clone())
+        .collect();
+    clean_stack_owned_sockets(&options.state_dir, &fwd_socks)?;
+
+    let vm_config_path = options.state_dir.join("vm-config.json");
+    write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
+
+    let exe = env::current_exe().map_err(|source| VmmError::Io {
+        context: "resolving current hack-vmm executable",
+        source,
+    })?;
+    let mut worker_cmd = Command::new(&exe);
+    worker_cmd
+        .arg("--internal-vmm-stack-worker")
+        .arg("--state-dir")
+        .arg(&options.state_dir)
+        .arg("--libkrun")
+        .arg(&options.libkrun_path);
+
+    let env_key = library_path_env_var();
+    let existing_env = env::var_os(env_key);
+    if let Some(lib_path_val) =
+        build_library_search_path(&options.libkrun_path, existing_env.as_ref())
+    {
+        worker_cmd.env(env_key, lib_path_val);
+    }
+
+    let console_log = options.state_dir.join("console.log");
+    let mut worker_guard = spawn_detached_worker(&mut worker_cmd, &console_log)?;
+    let worker_pid = worker_guard.pid();
+    let worker_start_token = worker_guard.start_token();
+    let agent_sock = options.state_dir.join("agent.sock");
+    let control_sock = options.state_dir.join("control.sock");
+    let mut proxy_guard_opt: Option<DetachedStartupGuard> = None;
+
+    let startup = (|| -> Result<StackUpReport, VmmError> {
+        let (facts, mut boot) = with_ready_agent_session(
+            &agent_sock,
+            &mut worker_guard,
+            options.timeout,
+            "stack_up",
+            |session, _facts| bootstrap_stack_session(session, &manifest, &forwards),
+        )?;
+
+        let (proxy_pid, proxy_start_token, bound_forwards) = if forwards.is_empty() {
+            (None, None, Vec::new())
+        } else {
+            let proxy_spec = ProxySpec {
+                bindings: forwards
+                    .iter()
+                    .map(|f| ProxyBindingSpec {
+                        service_id: f.service_id.clone(),
+                        host_port: f.requested_host_port,
+                        guest_port: f.guest_port,
+                        vsock_port: f.vsock_port,
+                        host_socket_path: f.host_socket_path.clone(),
+                    })
+                    .collect(),
+            };
+            let proxy_spec_path = options.state_dir.join("proxy-spec.json");
+            let proxy_ready_path = options.state_dir.join("proxy-ready.json");
+            let _ = fs::remove_file(&proxy_ready_path);
+            write_atomic_json_file(&proxy_spec_path, &proxy_spec, 0o600)?;
+
+            let mut proxy_cmd = Command::new(&exe);
+            proxy_cmd
+                .arg("--internal-vmm-port-proxy")
+                .arg("--spec")
+                .arg(&proxy_spec_path)
+                .arg("--ready")
+                .arg(&proxy_ready_path);
+            let proxy_log = options.state_dir.join("proxy.log");
+            let mut pguard = spawn_detached_worker(&mut proxy_cmd, &proxy_log)?;
+            let ready = wait_for_proxy_ready(
+                &proxy_ready_path,
+                &mut pguard,
+                options.timeout.min(Duration::from_secs(10)),
+            )?;
+            let ppid = pguard.pid();
+            let ptok = if ready.start_token != 0 {
+                ready.start_token
+            } else {
+                pguard.start_token()
+            };
+            proxy_guard_opt = Some(pguard);
+            (Some(ppid), Some(ptok), ready.bindings)
+        };
+
+        // Run optional HTTP health probes against bound host TCP ports.
+        for svc_state in &mut boot.services {
+            if let Some(svc_spec) = manifest.services.iter().find(|s| s.id == svc_state.id)
+                && let Some(ref health_path) = svc_spec.health_http_path
+                && let Some(bound) = bound_forwards.iter().find(|b| b.service_id == svc_state.id)
+            {
+                let _ = wait_for_http_health(bound.host_port, health_path, options.timeout)?;
+                svc_state.health_checked = true;
+            }
+        }
+
+        let started_unix_ms = now_unix_ms();
+        let state = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid,
+            worker_start_token,
+            proxy_pid,
+            proxy_start_token,
+            boot_uuid: facts.boot.clone(),
+            incarnation_uuid: facts.incarnation.clone(),
+            started_unix_ms,
+            agent_sock: agent_sock.clone(),
+            control_sock: control_sock.clone(),
+            libkrun_path: options.libkrun_path.clone(),
+            service_order: boot.service_order,
+            services: boot.services.clone(),
+            forwards: bound_forwards.clone(),
+        };
+        write_atomic_json_file(&options.state_dir.join("stack-state.json"), &state, 0o600)?;
+
+        Ok(StackUpReport {
+            name: manifest.name.clone(),
+            state_dir: options.state_dir.clone(),
+            worker_pid,
+            proxy_pid,
+            boot_uuid: facts.boot,
+            incarnation_uuid: facts.incarnation,
+            started_unix_ms,
+            agent_sock,
+            control_sock,
+            shares_mounted: boot.shares_mounted,
+            services: boot.services,
+            forwards: bound_forwards,
+            memory: boot.memory,
+        })
+    })();
+
+    match startup {
+        Ok(report) => {
+            worker_guard.disarm();
+            if let Some(mut pguard) = proxy_guard_opt {
+                pguard.disarm();
+            }
+            Ok(report)
+        }
+        Err(err) => {
+            drop(proxy_guard_opt);
+            drop(worker_guard);
+            let _ = fs::remove_file(options.state_dir.join("stack-state.json"));
+            let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
+            let _ = clean_stack_owned_sockets(&options.state_dir, &fwd_socks);
+            Err(err)
+        }
+    }
+}
+
+fn require_live_stack_state(state_dir: &Path) -> Result<StackState, VmmError> {
+    let _ = validate_absolute_host_path("state_dir", state_dir)?;
+    let Some(state) = load_stack_state_opt(state_dir)? else {
+        return Err(VmmError::invalid_input(
+            "state_dir",
+            format!(
+                "no running stack found in '{}' (missing stack-state.json)",
+                state_dir.display()
+            ),
+        ));
+    };
+    if !verify_process_alive(state.worker_pid, state.worker_start_token) {
+        return Err(VmmError::supervisor(
+            "stack_state",
+            format!(
+                "stack '{}' worker (pid={}) is no longer running",
+                state.name, state.worker_pid
+            ),
+        ));
+    }
+    Ok(state)
+}
+
+/// Read-only inspection of a running or stopped stack under `state_dir`.
+pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
+    let _ = validate_absolute_host_path("state_dir", state_dir)?;
+    let Some(state) = load_stack_state_opt(state_dir)? else {
+        return Ok(StackPsReport {
+            name: None,
+            state_dir: state_dir.to_path_buf(),
+            running: false,
+            worker_pid: None,
+            proxy_running: false,
+            proxy_pid: None,
+            agent_ready: false,
+            boot_uuid: None,
+            containers: Vec::new(),
+            forwards: Vec::new(),
+            memory: None,
+            host_footprint: None,
+        });
+    };
+
+    let worker_alive = verify_process_alive(state.worker_pid, state.worker_start_token);
+    let proxy_alive = match (state.proxy_pid, state.proxy_start_token) {
+        (Some(pid), Some(tok)) => verify_process_alive(pid, tok),
+        _ => false,
+    };
+
+    if !worker_alive {
+        return Ok(StackPsReport {
+            name: Some(state.name),
+            state_dir: state_dir.to_path_buf(),
+            running: false,
+            worker_pid: None,
+            proxy_running: proxy_alive,
+            proxy_pid: proxy_alive.then_some(state.proxy_pid).flatten(),
+            agent_ready: false,
+            boot_uuid: None,
+            containers: Vec::new(),
+            forwards: state.forwards,
+            memory: None,
+            host_footprint: None,
+        });
+    }
+
+    let host_footprint = sample_process_footprint(state.worker_pid);
+    let probe_timeout = Duration::from_secs(2);
+    let (agent_ready, containers, memory) =
+        match connect_ready_agent(&state.agent_sock, probe_timeout)
+            .ok()
+            .and_then(|stream| {
+                let mut session = Session::ready(&stream, probe_timeout).ok()?;
+                let containers = if session.has_capability(CAP_CONTAINER) {
+                    session
+                        .container_ps()
+                        .ok()?
+                        .into_iter()
+                        .map(ContainerSummaryReport::from)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let memory = query_memory_stats(&mut session);
+                Some((containers, memory))
+            }) {
+            Some((containers, memory)) => (true, containers, memory),
+            None => (false, Vec::new(), None),
+        };
+
+    Ok(StackPsReport {
+        name: Some(state.name),
+        state_dir: state_dir.to_path_buf(),
+        running: true,
+        worker_pid: Some(state.worker_pid),
+        proxy_running: proxy_alive,
+        proxy_pid: proxy_alive.then_some(state.proxy_pid).flatten(),
+        agent_ready,
+        boot_uuid: Some(state.boot_uuid),
+        containers,
+        forwards: state.forwards,
+        memory,
+        host_footprint,
+    })
+}
+
+/// Execute a command inside a running service container via `ContainerExec` (`setns`).
+pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmError> {
+    validate_service_id(&options.service)?;
+    if options.argv.is_empty() || options.argv.len() > MAX_SERVICE_ARGV {
+        return Err(VmmError::invalid_input(
+            "argv",
+            format!("argv must contain 1..={MAX_SERVICE_ARGV} entries"),
+        ));
+    }
+    if options.argv[0].is_empty() || options.argv.iter().any(|a| a.contains('\0')) {
+        return Err(VmmError::invalid_input(
+            "argv",
+            "argv[0] must be non-empty and all arguments NUL-free",
+        ));
+    }
+    for entry in &options.env {
+        validate_env_entry(entry)?;
+    }
+    validate_absolute_guest_path("workdir", &options.workdir, true)?;
+    if options.timeout_ms == 0 || options.timeout_ms > 600_000 {
+        return Err(VmmError::invalid_input(
+            "timeout_ms",
+            "timeout_ms must be in 1..=600000",
+        ));
+    }
+
+    let state = require_live_stack_state(&options.state_dir)?;
+    let rpc_timeout = Duration::from_millis(u64::from(options.timeout_ms)) + Duration::from_secs(5);
+    let stream = connect_ready_agent(&state.agent_sock, rpc_timeout)?;
+    let mut session =
+        Session::ready(&stream, rpc_timeout).map_err(|source| VmmError::Protocol {
+            context: "connecting to stack agent for exec",
+            source,
+        })?;
+    if !session.has_capability(CAP_CONTAINER) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_CONTAINER,
+            negotiated: session.capabilities,
+        });
+    }
+
+    let res = session
+        .container_exec(ContainerExecSpec {
+            id: options.service.clone(),
+            argv: options.argv.clone(),
+            env: options.env.clone(),
+            workdir: options.workdir.clone(),
+            timeout_ms: options.timeout_ms,
+            max_output_bytes: options.max_output_bytes,
+        })
+        .map_err(|source| VmmError::Protocol {
+            context: "executing command in stack service container",
+            source,
+        })?;
+
+    Ok(StackExecReport {
+        service: options.service.clone(),
+        exit_code: res.exit_code,
+        stdout: String::from_utf8_lossy(&res.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
+        exec_us: res.exec_us,
+    })
+}
+
+fn toggle_stack_services(
+    options: &StackServiceToggleOptions,
+    freeze: bool,
+) -> Result<StackToggleReport, VmmError> {
+    if let Some(ref svc) = options.service {
+        validate_service_id(svc)?;
+    }
+    let state = require_live_stack_state(&options.state_dir)?;
+    let rpc_timeout = Duration::from_secs(10);
+    let stream = connect_ready_agent(&state.agent_sock, rpc_timeout)?;
+    let mut session =
+        Session::ready(&stream, rpc_timeout).map_err(|source| VmmError::Protocol {
+            context: "connecting to stack agent for freeze/thaw",
+            source,
+        })?;
+    if !session.has_capability(CAP_CONTAINER) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_CONTAINER,
+            negotiated: session.capabilities,
+        });
+    }
+
+    let targets: Vec<String> = match &options.service {
+        Some(svc) => vec![svc.clone()],
+        None => {
+            if freeze {
+                state.service_order.iter().rev().cloned().collect()
+            } else {
+                state.service_order.clone()
+            }
+        }
+    };
+
+    let mut results = Vec::with_capacity(targets.len());
+    for id in targets {
+        if freeze {
+            let res = session
+                .container_freeze(&id)
+                .map_err(|source| VmmError::Protocol {
+                    context: "freezing stack service container",
+                    source,
+                })?;
+            results.push(StackServiceToggleResult {
+                id: res.id,
+                frozen: res.frozen,
+                elapsed_us: res.elapsed_us,
+            });
+        } else {
+            let res = session
+                .container_thaw(&id)
+                .map_err(|source| VmmError::Protocol {
+                    context: "thawing stack service container",
+                    source,
+                })?;
+            results.push(StackServiceToggleResult {
+                id: res.id,
+                frozen: res.frozen,
+                elapsed_us: res.elapsed_us,
+            });
+        }
+    }
+
+    Ok(StackToggleReport {
+        action: if freeze {
+            "freeze".to_owned()
+        } else {
+            "thaw".to_owned()
+        },
+        services: results,
+    })
+}
+
+/// Freeze one service (or all stack services) via cgroup v2 `ContainerFreeze`.
+pub fn stack_freeze(options: &StackServiceToggleOptions) -> Result<StackToggleReport, VmmError> {
+    toggle_stack_services(options, true)
+}
+
+/// Thaw one frozen service (or all stack services) via cgroup v2 `ContainerThaw`.
+pub fn stack_thaw(options: &StackServiceToggleOptions) -> Result<StackToggleReport, VmmError> {
+    toggle_stack_services(options, false)
+}
+
+/// Stop all stack services, TCP forwards, guest VM, and detached port-proxy cleanly (idempotent).
+pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmError> {
+    let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
+    if !options.state_dir.exists() {
+        return Ok(StackDownReport {
+            name: None,
+            stopped: true,
+            was_running: false,
+            graceful: true,
+            containers_stopped: Vec::new(),
+            forwards_stopped: Vec::new(),
+            worker_pid: None,
+            proxy_pid: None,
+        });
+    }
+    let _lock = DirectoryLock::acquire(&options.state_dir, ".stack.lock")?;
+
+    let Some(state) = load_stack_state_opt(&options.state_dir)? else {
+        clean_stack_owned_sockets(&options.state_dir, &[])?;
+        return Ok(StackDownReport {
+            name: None,
+            stopped: true,
+            was_running: false,
+            graceful: true,
+            containers_stopped: Vec::new(),
+            forwards_stopped: Vec::new(),
+            worker_pid: None,
+            proxy_pid: None,
+        });
+    };
+
+    let worker_alive = verify_process_alive(state.worker_pid, state.worker_start_token);
+    let proxy_alive = match (state.proxy_pid, state.proxy_start_token) {
+        (Some(pid), Some(tok)) => verify_process_alive(pid, tok),
+        _ => false,
+    };
+
+    let mut containers_stopped = Vec::new();
+    let mut forwards_stopped = Vec::new();
+
+    if worker_alive {
+        let rpc_timeout = options.timeout.min(Duration::from_secs(5));
+        if let Ok(stream) = connect_ready_agent(&state.agent_sock, rpc_timeout)
+            && let Ok(mut session) = Session::ready(&stream, rpc_timeout)
+        {
+            if session.has_capability(CAP_CONTAINER) {
+                for id in state.service_order.iter().rev() {
+                    if session
+                        .container_stop(id, DEFAULT_CONTAINER_STOP_GRACE_MS)
+                        .is_ok()
+                    {
+                        containers_stopped.push(id.clone());
+                    }
+                }
+            }
+            if session.has_capability(CAP_SOCKETS) {
+                for fwd in &state.forwards {
+                    if session.tcp_forward_stop(fwd.vsock_port).is_ok() {
+                        forwards_stopped.push(fwd.vsock_port);
+                    }
+                }
+            }
+            if session.has_capability(CAP_POWER) {
+                let _ = session.shutdown(true);
+            }
+        }
+    }
+
+    let mut graceful = true;
+    if let (Some(pid), Some(tok)) = (state.proxy_pid, state.proxy_start_token)
+        && proxy_alive
+    {
+        // Port-proxy waits for SIGTERM, so terminate immediately with 0s pre-signal grace.
+        let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
+    }
+    if worker_alive {
+        graceful = wait_or_terminate_verified_process(
+            state.worker_pid,
+            state.worker_start_token,
+            options.timeout,
+        );
+    }
+
+    let fwd_socks: Vec<PathBuf> = state
+        .forwards
+        .iter()
+        .map(|f| f.host_socket_path.clone())
+        .collect();
+    let _ = fs::remove_file(options.state_dir.join("stack-state.json"));
+    let _ = fs::remove_file(options.state_dir.join("proxy-spec.json"));
+    let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
+    clean_stack_owned_sockets(&options.state_dir, &fwd_socks)?;
+
+    Ok(StackDownReport {
+        name: Some(state.name),
+        stopped: true,
+        was_running: worker_alive || proxy_alive,
+        graceful,
+        containers_stopped,
+        forwards_stopped,
+        worker_pid: worker_alive.then_some(state.worker_pid),
+        proxy_pid: proxy_alive.then_some(state.proxy_pid).flatten(),
+    })
+}
+
+/// Re-export default max output bytes for CLI callers.
+pub const DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES: u32 = DEFAULT_CONTAINER_MAX_OUTPUT_BYTES;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hack_vm_agent::{
+        Agent,
+        bootstrap::BootstrapOps,
+        container::{
+            ContainerExecInput, ContainerExecOutcome, ContainerFreezeOutcome, ContainerOps,
+            ContainerRunInput, ContainerRunOutcome, ContainerStartInput, ContainerStartOutcome,
+            ContainerStopOutcome,
+        },
+        port_forward::{PortForwardHandle, PortForwardOps},
+        serve_listener,
+        system::SystemOps,
+    };
+    use hack_vm_protocol::ContainerSummary;
+    use std::{
+        os::unix::net::UnixListener,
+        process::Stdio,
+        sync::{Mutex, atomic::AtomicU64},
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn short_temp_dir(prefix: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_manifest() -> StackManifest {
+        StackManifest {
+            name: "demo-stack".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: Some(PathBuf::from("/tmp/rootfs")),
+            agent: None,
+            owner_token: None,
+            disks: vec![
+                StackDiskSpec {
+                    id: "layer-db".to_owned(),
+                    path: PathBuf::from("/tmp/db.erofs"),
+                    format: DiskFormat::Raw,
+                    read_only: true,
+                },
+                StackDiskSpec {
+                    id: "layer-api".to_owned(),
+                    path: PathBuf::from("/tmp/api.erofs"),
+                    format: DiskFormat::Raw,
+                    read_only: true,
+                },
+            ],
+            shares: vec![StackShareSpec {
+                tag: "code".to_owned(),
+                host_path: PathBuf::from("/tmp/src"),
+                guest_path: "/workspace".to_owned(),
+                readonly: false,
+            }],
+            services: vec![
+                StackServiceSpec {
+                    id: "api".to_owned(),
+                    erofs_devices: vec!["/dev/vdb".to_owned()],
+                    argv: vec![
+                        "/usr/bin/api".to_owned(),
+                        "--port".to_owned(),
+                        "8080".to_owned(),
+                    ],
+                    env: vec!["RUST_LOG=info".to_owned()],
+                    workdir: "/app".to_owned(),
+                    memory_max_mib: Some(128),
+                    depends_on: vec!["db".to_owned()],
+                    ports: vec![StackServicePort {
+                        host_port: 0,
+                        guest_port: 8080,
+                        vsock_port: None,
+                    }],
+                    health_http_path: Some("/healthz".to_owned()),
+                },
+                StackServiceSpec {
+                    id: "db".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/usr/bin/db".to_owned()],
+                    env: vec!["DB_MODE=local".to_owned()],
+                    workdir: "/".to_owned(),
+                    memory_max_mib: Some(256),
+                    depends_on: vec![],
+                    ports: vec![StackServicePort {
+                        host_port: 15432,
+                        guest_port: 5432,
+                        vsock_port: Some(6010),
+                    }],
+                    health_http_path: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn topological_sort_orders_dependencies_and_rejects_cycles_and_unknown_deps() {
+        let manifest = sample_manifest();
+        // `api` is index 0 and depends on `db` (index 1) -> order must be [1, 0].
+        let order = topological_service_order(&manifest.services).unwrap();
+        assert_eq!(order, vec![1, 0]);
+
+        // Cycle detection: db -> api -> db.
+        let mut cyclic = manifest.clone();
+        cyclic.services[1].depends_on.push("api".to_owned());
+        let err = topological_service_order(&cyclic.services).unwrap_err();
+        assert!(err.to_string().contains("cycle"));
+
+        // Self-dependency rejected.
+        let mut self_dep = manifest.clone();
+        self_dep.services[1].depends_on.push("db".to_owned());
+        assert!(topological_service_order(&self_dep.services).is_err());
+
+        // Unknown dependency rejected.
+        let mut unknown = manifest;
+        unknown.services[0].depends_on.push("redis".to_owned());
+        let err = topological_service_order(&unknown.services).unwrap_err();
+        assert!(err.to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn manifest_validation_and_vm_config_generation() {
+        let state_dir = short_temp_dir("hvm-stk");
+        let manifest = sample_manifest();
+        let (vm_cfg, forwards) =
+            build_stack_vm_config(&manifest, &state_dir, Path::new("/tmp/rootfs"))
+                .expect("build_stack_vm_config succeeds");
+
+        assert_eq!(vm_cfg.initial_vcpus, 2);
+        assert_eq!(vm_cfg.initial_memory_mib, 512);
+        assert_eq!(vm_cfg.disks.len(), 2);
+        assert_eq!(vm_cfg.shares.len(), 1);
+        assert_eq!(vm_cfg.vsock_bridges.len(), 3);
+        assert_eq!(vm_cfg.vsock_bridges[0].port, 5000);
+        assert_eq!(forwards.len(), 2);
+        assert_eq!(forwards[0].service_id, "api");
+        assert_eq!(forwards[0].vsock_port, 6000);
+        assert_eq!(forwards[1].service_id, "db");
+        assert_eq!(forwards[1].vsock_port, 6010);
+
+        // Reject duplicate non-zero host_port.
+        let mut dup_host = manifest.clone();
+        dup_host.services[0].ports[0].host_port = 15432;
+        assert!(dup_host.validate(&state_dir).is_err());
+
+        // Reject duplicate guest_port.
+        let mut dup_guest = manifest.clone();
+        dup_guest.services[0].ports[0].guest_port = 5432;
+        assert!(dup_guest.validate(&state_dir).is_err());
+
+        // Reject invalid EROFS device path.
+        let mut bad_dev = manifest.clone();
+        bad_dev.services[0].erofs_devices = vec!["/dev/sda".to_owned()];
+        assert!(bad_dev.validate(&state_dir).is_err());
+
+        // Reject health_http_path without declared ports.
+        let mut no_port_health = manifest;
+        no_port_health.services[0].ports.clear();
+        assert!(no_port_health.validate(&state_dir).is_err());
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn port_proxy_splices_tcp_to_uds_and_passes_http_health_probe() {
+        let dir = short_temp_dir("hvm-px");
+        let uds_path = dir.join("f6000.sock");
+        let ready_path = dir.join("proxy-ready.json");
+
+        // Mock backend listening on the Unix socket (standing in for libkrun vsock -> guest HTTP).
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+        let backend_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = uds_listener.accept() {
+                let mut req_buf = [0u8; 256];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                let _ = stream.flush();
+            }
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "api".to_owned(),
+                host_port: 0,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: uds_path,
+            }],
+        };
+
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        // Wait for proxy-ready.json.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        assert_eq!(ready.bindings.len(), 1);
+        let bound_port = ready.bindings[0].host_port;
+        assert_ne!(bound_port, 0);
+
+        let status = wait_for_http_health(bound_port, "/healthz", Duration::from_secs(3))
+            .expect("HTTP health probe succeeds through TCP->UDS proxy");
+        assert_eq!(status, 200);
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        backend_thread.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct FakeSystem {
+        proc_root: PathBuf,
+    }
+
+    impl FakeSystem {
+        fn new(dir: &Path) -> Self {
+            let proc_root = dir.join("proc");
+            fs::create_dir_all(&proc_root).unwrap();
+            let meminfo = "MemTotal:       524288 kB\nMemFree:        262144 kB\nMemAvailable:   393216 kB\nBuffers:         16384 kB\nCached:          65536 kB\nSReclaimable:     8192 kB\n";
+            fs::write(proc_root.join("meminfo"), meminfo).unwrap();
+            Self { proc_root }
+        }
+    }
+
+    impl SystemOps for FakeSystem {
+        fn proc_root(&self) -> &Path {
+            &self.proc_root
+        }
+        fn sync(&self) {}
+        fn set_realtime_clock(&self, ns: u64) -> io::Result<u64> {
+            Ok(ns)
+        }
+    }
+
+    #[derive(Default)]
+    struct MockBootstrap {
+        mounts: Mutex<Vec<(String, String, bool)>>,
+    }
+
+    impl BootstrapOps for MockBootstrap {
+        fn mount_virtiofs(&self, tag: &str, guest_path: &Path, readonly: bool) -> io::Result<()> {
+            self.mounts.lock().unwrap().push((
+                tag.to_owned(),
+                guest_path.display().to_string(),
+                readonly,
+            ));
+            Ok(())
+        }
+        fn set_network_mtu(&self, _mtu: u16) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_resolv_conf(&self, _content: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn register_rosetta(&self, _binfmt_path: &Path) -> io::Result<()> {
+            Ok(())
+        }
+        fn read_owner_token(&self) -> io::Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    struct NoopForward;
+    impl PortForwardHandle for NoopForward {
+        fn stop(&mut self) {}
+    }
+
+    #[derive(Default)]
+    struct MockPortForwards {
+        started: Mutex<Vec<(u32, u16)>>,
+    }
+
+    impl PortForwardOps for MockPortForwards {
+        fn start_forward(
+            &self,
+            vsock_port: u32,
+            guest_port: u16,
+        ) -> io::Result<Box<dyn PortForwardHandle>> {
+            self.started.lock().unwrap().push((vsock_port, guest_port));
+            Ok(Box::new(NoopForward))
+        }
+    }
+
+    #[derive(Default)]
+    struct MockContainers {
+        started_order: Mutex<Vec<String>>,
+        stopped_order: Mutex<Vec<String>>,
+        frozen: Mutex<BTreeMap<String, bool>>,
+        next_pid: AtomicU64,
+    }
+
+    impl ContainerOps for MockContainers {
+        fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn start_container(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartOutcome> {
+            self.started_order.lock().unwrap().push(input.id.clone());
+            self.frozen.lock().unwrap().insert(input.id.clone(), false);
+            let pid = (self.next_pid.fetch_add(1, Ordering::Relaxed) as u32) + 100;
+            Ok(ContainerStartOutcome {
+                pid,
+                erofs_mount_us: 120,
+                overlay_mount_us: 80,
+                start_us: 350,
+            })
+        }
+        fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
+            Ok(ContainerExecOutcome {
+                exit_code: 0,
+                stdout: format!("exec:{}:{}", input.id, input.argv.join(" ")).into_bytes(),
+                stderr: Vec::new(),
+                exec_us: 45,
+            })
+        }
+        fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+            let map = self.frozen.lock().unwrap();
+            Ok(map
+                .iter()
+                .enumerate()
+                .map(|(i, (id, &is_frozen))| ContainerSummary {
+                    id: id.clone(),
+                    pid: 100 + i as u32,
+                    state: if is_frozen {
+                        "frozen".to_owned()
+                    } else {
+                        "running".to_owned()
+                    },
+                    exit_code: 0,
+                    memory_current_bytes: 8 * 1024 * 1024,
+                })
+                .collect())
+        }
+        fn freeze_container(&self, id: &str) -> io::Result<ContainerFreezeOutcome> {
+            self.frozen.lock().unwrap().insert(id.to_owned(), true);
+            Ok(ContainerFreezeOutcome {
+                frozen: true,
+                elapsed_us: 25,
+            })
+        }
+        fn thaw_container(&self, id: &str) -> io::Result<ContainerFreezeOutcome> {
+            self.frozen.lock().unwrap().insert(id.to_owned(), false);
+            Ok(ContainerFreezeOutcome {
+                frozen: false,
+                elapsed_us: 20,
+            })
+        }
+        fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+            self.stopped_order.lock().unwrap().push(id.to_owned());
+            self.frozen.lock().unwrap().remove(id);
+            Ok(ContainerStopOutcome {
+                exit_code: 0,
+                stop_us: 60,
+            })
+        }
+    }
+
+    #[test]
+    fn mock_agent_stack_bootstrap_ps_exec_freeze_thaw_down_roundtrip() {
+        let state_dir = short_temp_dir("hvm-se2e");
+        let manifest = sample_manifest();
+        let forwards = manifest.resolve_forwards(&state_dir).unwrap();
+        let agent_sock = state_dir.join("agent.sock");
+
+        // Stack ps before launch reports stopped cleanly.
+        let ps_before = stack_ps(&state_dir).unwrap();
+        assert!(!ps_before.running);
+        assert!(ps_before.containers.is_empty());
+
+        let listener = UnixListener::bind(&agent_sock).unwrap();
+        let mock_boot = Arc::new(MockBootstrap::default());
+        let mock_boot_ref = Arc::clone(&mock_boot);
+        let mock_ctr = Arc::new(MockContainers::default());
+        let mock_ctr_ref = Arc::clone(&mock_ctr);
+        let mock_pf = Arc::new(MockPortForwards::default());
+        let mock_pf_ref = Arc::clone(&mock_pf);
+        let fake_sys = Arc::new(FakeSystem::new(&state_dir));
+
+        let agent_thread = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000201".to_owned(),
+                    "00000000-0000-4000-8000-000000000202".to_owned(),
+                    "6.18.60".to_owned(),
+                    fake_sys,
+                )
+                .with_bootstrap(mock_boot_ref)
+                .with_containers(mock_ctr_ref)
+                .with_port_forwards(mock_pf_ref),
+            );
+            serve_listener(listener, agent)
+        });
+
+        // 1. Bootstrap stack session: mounts share, starts `db` BEFORE `api`, starts forwards.
+        let stream = UnixStream::connect(&agent_sock).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+        let boot = bootstrap_stack_session(&mut session, &manifest, &forwards)
+            .expect("bootstrap_stack_session succeeds");
+        drop(stream);
+
+        assert_eq!(boot.shares_mounted, 1);
+        assert_eq!(boot.service_order, vec!["db", "api"]);
+        assert_eq!(*mock_ctr.started_order.lock().unwrap(), vec!["db", "api"]);
+        assert_eq!(
+            *mock_pf.started.lock().unwrap(),
+            vec![(6010, 5432), (6000, 8080)]
+        );
+        assert!(boot.memory.is_some());
+
+        // Spawn a real dummy sleeper subprocess as verified worker PID and persist stack-state.json.
+        let mut sleeper = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let worker_pid = sleeper.id();
+        let worker_tok = process_start_token(worker_pid).unwrap();
+        let state = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid,
+            worker_start_token: worker_tok,
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: "00000000-0000-4000-8000-000000000201".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000202".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            service_order: boot.service_order,
+            services: boot.services,
+            forwards: forwards
+                .iter()
+                .map(|f| BoundForward {
+                    service_id: f.service_id.clone(),
+                    host_port: if f.requested_host_port == 0 {
+                        18080
+                    } else {
+                        f.requested_host_port
+                    },
+                    guest_port: f.guest_port,
+                    vsock_port: f.vsock_port,
+                    host_socket_path: f.host_socket_path.clone(),
+                })
+                .collect(),
+        };
+        write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
+
+        // 2. stack ps reports both running containers + memory + host footprint.
+        let ps = stack_ps(&state_dir).unwrap();
+        assert!(ps.running);
+        assert!(ps.agent_ready);
+        assert_eq!(ps.containers.len(), 2);
+        assert!(ps.memory.is_some());
+        assert!(ps.host_footprint.is_some());
+
+        // 3. stack exec runs inside `api`.
+        let exec = stack_exec(&StackExecOptions {
+            state_dir: state_dir.clone(),
+            service: "api".to_owned(),
+            argv: vec!["/bin/echo".to_owned(), "hi".to_owned()],
+            env: vec!["K=V".to_owned()],
+            workdir: "/app".to_owned(),
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })
+        .unwrap();
+        assert_eq!(exec.exit_code, 0);
+        assert_eq!(exec.stdout, "exec:api:/bin/echo hi");
+
+        // 4. stack freeze (all) and stack thaw (single + all).
+        let frz = stack_freeze(&StackServiceToggleOptions {
+            state_dir: state_dir.clone(),
+            service: None,
+        })
+        .unwrap();
+        assert_eq!(frz.services.len(), 2);
+        assert!(frz.services.iter().all(|s| s.frozen));
+
+        let ps_frozen = stack_ps(&state_dir).unwrap();
+        assert!(ps_frozen.containers.iter().all(|c| c.state == "frozen"));
+
+        let thw = stack_thaw(&StackServiceToggleOptions {
+            state_dir: state_dir.clone(),
+            service: None,
+        })
+        .unwrap();
+        assert_eq!(thw.services.len(), 2);
+        assert!(thw.services.iter().all(|s| !s.frozen));
+
+        // 5. stack down stops containers in reverse order (`api` then `db`), stops forwards,
+        // sends Shutdown, terminates sleeper, and cleans up state/sockets.
+        let down = stack_down(&StackDownOptions {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_millis(200),
+        })
+        .unwrap();
+        assert!(down.stopped);
+        assert!(down.was_running);
+        assert_eq!(down.containers_stopped, vec!["api", "db"]);
+        assert_eq!(down.forwards_stopped, vec![6000, 6010]);
+        assert_eq!(*mock_ctr.stopped_order.lock().unwrap(), vec!["api", "db"]);
+        let _ = sleeper.wait();
+        agent_thread.join().unwrap().expect("agent exited cleanly");
+        assert!(!state_dir.join("stack-state.json").exists());
+        assert!(!agent_sock.exists());
+
+        // 6. Second stack down is idempotent.
+        let down_again = stack_down(&StackDownOptions {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_millis(200),
+        })
+        .unwrap();
+        assert!(down_again.stopped);
+        assert!(!down_again.was_running);
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+}

@@ -17,25 +17,28 @@
 //!   internal mutex, ensuring crash-safe atomic publication without serializing decompression.
 
 use crate::containerd::MAX_PLAN_LAYERS;
-use crate::erofs::{ErofsBlockSize, ErofsBuildOptions};
+use crate::erofs::{BoundedStreamReader, ErofsBlockSize, ErofsBuildOptions};
 use crate::error::StoreError;
 use crate::index::{
-    OciImageRecord, format_sha256_digest, validate_owner_ref, validate_sha256_digest,
+    OciImageRecord, format_sha256_digest, is_valid_sha256_hex, validate_owner_ref,
+    validate_sha256_digest,
 };
 use crate::runtime::{
     ErofsLayerInput, ImageDigest, ImageLayerSpec, PreparedImage, RuntimeKind, compute_snapshot_key,
 };
 use crate::store::{
-    ErofsLayerStore, IngestLayerRequest, IngestLayerResult, LayerCompression, StoreTransaction,
+    ErofsLayerStore, GZIP_MAGIC, IngestLayerRequest, IngestLayerResult, LayerCompression,
+    MultiZstdDecoder, StoreTransaction, ZSTD_MAGIC, ZSTD_SKIP_MAGIC_TAIL,
 };
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Standard OCI Image Manifest v1 media type.
 pub const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -69,6 +72,12 @@ pub const MAX_OCI_LAYERS: usize = MAX_PLAN_LAYERS;
 pub const MAX_OCI_LAYERS_HARD_CAP: usize = 128;
 /// Maximum byte length permitted for `index.json`, manifest JSON, or config JSON (4 MiB).
 pub const MAX_OCI_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum archive member count permitted during bounded extraction in [`ingest_oci_archive_tar`].
+pub const MAX_OCI_ARCHIVE_ENTRIES: usize = 1024;
+/// Default maximum decoded byte budget permitted for an OCI / Docker save archive tarball (16 GiB).
+pub const DEFAULT_MAX_OCI_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+static ARCHIVE_EXTRACT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Maximum nesting depth when dereferencing OCI Image Index descriptors.
 const MAX_INDEX_DEPTH: usize = 2;
 
@@ -1260,4 +1269,831 @@ pub fn compression_for_layer_media_type(media_type: &str) -> Option<LayerCompres
         }
         _ => None,
     }
+}
+
+/// Ingest an OCI Image Archive tarball (`oci-archive` layout or `docker save` / `registry_image`
+/// `.tar`, `.tar.gz`, or `.tar.zst`) directly into `store`.
+///
+/// ## Supported Archive Formats
+/// 1. **OCI Image Layout tarball** (`index.json` + `blobs/sha256/<hex>`, optional `oci-layout`):
+///    delegated directly to [`ingest_oci_layout`] after bounded extraction.
+/// 2. **Docker Save / `registry_image` tarball** (`manifest.json` + `<config_hex>.json` +
+///    `layer-<N>.<tar|tar.gz|tar.zst>`): validates config SHA-256 (when named `<64hex>.json`
+///    or `blobs/sha256/<64hex>`), validates `rootfs.diff_ids`, verifies every layer's exact byte
+///    length and uncompressed `diff_id` during 4× parallel EROFS ingestion, and commits atomically.
+///
+/// ## Safety Bounds
+/// - Outer archive compression (`plain`, `gzip`, `zstd`) is auto-detected and wrapped in a
+///   strict decoded byte ceiling (`options.build_options.limits.effective_decoded_tar_bytes()`
+///   capped at [`DEFAULT_MAX_OCI_ARCHIVE_BYTES`]).
+/// - Rejects absolute paths, `..` traversal, NUL/backslash paths, symlinks, hardlinks,
+///   special files, duplicate file paths, and archives exceeding [`MAX_OCI_ARCHIVE_ENTRIES`].
+/// - Temporary extraction directory is always removed via RAII on both success and failure.
+pub fn ingest_oci_archive_tar(
+    store: &ErofsLayerStore,
+    archive_path: &Path,
+    options: OciIngestOptions,
+) -> Result<IngestedOciImage, StoreError> {
+    validate_owner_ref(&options.owner_ref)?;
+    if let Some(selected_digest) = &options.manifest_digest {
+        validate_sha256_digest(selected_digest)?;
+    }
+    if let Some(ref image_ref) = options.image_ref {
+        validate_owner_ref(image_ref)?;
+    }
+
+    let meta = fs::metadata(archive_path).map_err(|e| {
+        StoreError::io(
+            "failed to stat OCI archive tarball",
+            Some(archive_path.to_path_buf()),
+            e,
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(StoreError::invalid_manifest(
+            Some(archive_path.to_path_buf()),
+            "OCI archive path is not a regular file",
+        ));
+    }
+
+    let seq = ARCHIVE_EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let extract_dir = store
+        .root()
+        .join("tmp")
+        .join(format!("oci-archive-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&extract_dir).map_err(|e| {
+        StoreError::io(
+            "failed to create temporary OCI archive extraction directory",
+            Some(extract_dir.clone()),
+            e,
+        )
+    })?;
+    let _extract_guard = ExtractDirGuard(extract_dir.clone());
+
+    let max_archive_bytes = options
+        .build_options
+        .limits
+        .effective_decoded_tar_bytes()
+        .min(DEFAULT_MAX_OCI_ARCHIVE_BYTES);
+    extract_bounded_archive(archive_path, &extract_dir, max_archive_bytes)?;
+
+    // Prefer native OCI Image Layout when both `index.json` and `blobs/sha256/` are present.
+    if extract_dir.join("index.json").is_file() && extract_dir.join("blobs").join("sha256").is_dir()
+    {
+        return ingest_oci_layout(store, &extract_dir, options);
+    }
+
+    // Fallback: Docker Save / `runtime-core::registry_image` format (`manifest.json`).
+    let docker_manifest_path = extract_dir.join("manifest.json");
+    if docker_manifest_path.is_file() {
+        return ingest_docker_save_dir(store, &extract_dir, &docker_manifest_path, options);
+    }
+
+    Err(StoreError::invalid_manifest(
+        Some(archive_path.to_path_buf()),
+        "archive is neither an OCI layout (missing index.json + blobs/sha256/) nor a Docker save archive (missing manifest.json)",
+    ))
+}
+
+struct ExtractDirGuard(PathBuf);
+
+impl Drop for ExtractDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn extract_bounded_archive(
+    archive_path: &Path,
+    extract_dir: &Path,
+    max_archive_bytes: u64,
+) -> Result<(), StoreError> {
+    let file = File::open(archive_path).map_err(|e| {
+        StoreError::io(
+            "failed to open OCI archive tarball",
+            Some(archive_path.to_path_buf()),
+            e,
+        )
+    })?;
+    let mut buffered = BufReader::with_capacity(256 * 1024, file);
+    let prefix = buffered.fill_buf().map_err(|e| {
+        StoreError::io(
+            "failed peeking OCI archive header",
+            Some(archive_path.to_path_buf()),
+            e,
+        )
+    })?;
+
+    if prefix.len() >= 2 && prefix[0..2] == GZIP_MAGIC {
+        let gz = MultiGzDecoder::new(buffered);
+        let (bounded, breached) = BoundedStreamReader::new(gz, max_archive_bytes);
+        let res = extract_tar_stream(bounded, extract_dir, archive_path, max_archive_bytes);
+        let actual = breached.load(Ordering::Acquire);
+        if actual > 0 {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_oci_archive_bytes",
+                max: max_archive_bytes,
+                actual,
+            });
+        }
+        res
+    } else if prefix.len() >= 4
+        && (prefix[0..4] == ZSTD_MAGIC
+            || ((prefix[0] & 0xF0) == 0x50 && prefix[1..4] == ZSTD_SKIP_MAGIC_TAIL))
+    {
+        let zstd = MultiZstdDecoder::new(buffered);
+        let (bounded, breached) = BoundedStreamReader::new(zstd, max_archive_bytes);
+        let res = extract_tar_stream(bounded, extract_dir, archive_path, max_archive_bytes);
+        let actual = breached.load(Ordering::Acquire);
+        if actual > 0 {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_oci_archive_bytes",
+                max: max_archive_bytes,
+                actual,
+            });
+        }
+        res
+    } else {
+        let (bounded, breached) = BoundedStreamReader::new(buffered, max_archive_bytes);
+        let res = extract_tar_stream(bounded, extract_dir, archive_path, max_archive_bytes);
+        let actual = breached.load(Ordering::Acquire);
+        if actual > 0 {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_oci_archive_bytes",
+                max: max_archive_bytes,
+                actual,
+            });
+        }
+        res
+    }
+}
+
+fn extract_tar_stream<R: Read>(
+    reader: R,
+    extract_dir: &Path,
+    archive_path: &Path,
+    max_archive_bytes: u64,
+) -> Result<(), StoreError> {
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive.entries().map_err(|e| {
+        StoreError::invalid_manifest(
+            Some(archive_path.to_path_buf()),
+            format!("failed reading OCI archive tar entries: {e}"),
+        )
+    })?;
+
+    let mut entry_count = 0usize;
+    let mut extracted_bytes = 0u64;
+    let mut seen_files: BTreeSet<String> = BTreeSet::new();
+    let mut copy_buf = vec![0u8; 256 * 1024];
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| {
+            StoreError::invalid_manifest(
+                Some(archive_path.to_path_buf()),
+                format!("corrupt OCI archive tar entry: {e}"),
+            )
+        })?;
+
+        entry_count += 1;
+        if entry_count > MAX_OCI_ARCHIVE_ENTRIES {
+            return Err(StoreError::LimitExceeded {
+                limit: "max_oci_archive_entries",
+                max: MAX_OCI_ARCHIVE_ENTRIES as u64,
+                actual: entry_count as u64,
+            });
+        }
+
+        let entry_type = entry.header().entry_type();
+        let raw_bytes = entry.path_bytes();
+        let raw_path =
+            std::str::from_utf8(raw_bytes.as_ref()).map_err(|_| StoreError::UnsafeTarPath {
+                raw_path: String::from_utf8_lossy(raw_bytes.as_ref()).into_owned(),
+                reason: "archive entry path is not valid UTF-8".to_owned(),
+            })?;
+
+        // Ignore benign root "." directory entries produced by `tar -cf ... .`.
+        if matches!(entry_type, tar::EntryType::Directory) && (raw_path == "." || raw_path == "./")
+        {
+            continue;
+        }
+
+        let normalized = sanitize_archive_rel_path(raw_path)?;
+        let dest_path = extract_dir.join(&normalized);
+
+        match entry_type {
+            tar::EntryType::Directory => {
+                fs::create_dir_all(&dest_path).map_err(|e| {
+                    StoreError::io(
+                        "failed creating directory from OCI archive",
+                        Some(dest_path),
+                        e,
+                    )
+                })?;
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                if !seen_files.insert(normalized.clone()) {
+                    return Err(StoreError::invalid_manifest(
+                        Some(archive_path.to_path_buf()),
+                        format!("duplicate file entry '{normalized}' in OCI archive"),
+                    ));
+                }
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        StoreError::io(
+                            "failed creating parent directory for OCI archive entry",
+                            Some(parent.to_path_buf()),
+                            e,
+                        )
+                    })?;
+                }
+                let mut out = File::options()
+                    .create_new(true)
+                    .write(true)
+                    .open(&dest_path)
+                    .map_err(|e| {
+                        StoreError::io(
+                            "failed creating extracted OCI archive file",
+                            Some(dest_path.clone()),
+                            e,
+                        )
+                    })?;
+
+                loop {
+                    let n = entry.read(&mut copy_buf).map_err(|e| {
+                        StoreError::io(
+                            "failed reading OCI archive entry payload",
+                            Some(archive_path.to_path_buf()),
+                            e,
+                        )
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    extracted_bytes = extracted_bytes.saturating_add(n as u64);
+                    if extracted_bytes > max_archive_bytes {
+                        return Err(StoreError::LimitExceeded {
+                            limit: "max_oci_archive_bytes",
+                            max: max_archive_bytes,
+                            actual: extracted_bytes,
+                        });
+                    }
+                    out.write_all(&copy_buf[..n]).map_err(|e| {
+                        StoreError::io(
+                            "failed writing extracted OCI archive file",
+                            Some(dest_path.clone()),
+                            e,
+                        )
+                    })?;
+                }
+            }
+            other => {
+                return Err(StoreError::invalid_manifest(
+                    Some(archive_path.to_path_buf()),
+                    format!(
+                        "unsupported tar entry type '{other:?}' for '{raw_path}' in OCI archive"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Sanitize a relative path inside an OCI / Docker save archive tarball.
+/// Rejects absolute paths, `..` traversal, NUL bytes, backslashes, and oversized components.
+fn sanitize_archive_rel_path(raw: &str) -> Result<String, StoreError> {
+    if raw.is_empty() {
+        return Err(StoreError::UnsafeTarPath {
+            raw_path: raw.to_owned(),
+            reason: "empty path".to_owned(),
+        });
+    }
+    if raw.contains('\0') {
+        return Err(StoreError::UnsafeTarPath {
+            raw_path: raw.to_owned(),
+            reason: "path contains NUL byte".to_owned(),
+        });
+    }
+    if raw.contains('\\') {
+        return Err(StoreError::UnsafeTarPath {
+            raw_path: raw.to_owned(),
+            reason: "path contains backslash".to_owned(),
+        });
+    }
+    if raw.starts_with('/') {
+        return Err(StoreError::UnsafeTarPath {
+            raw_path: raw.to_owned(),
+            reason: "absolute path is not allowed".to_owned(),
+        });
+    }
+
+    let mut components: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(StoreError::UnsafeTarPath {
+                raw_path: raw.to_owned(),
+                reason: "parent directory traversal ('..') is not allowed".to_owned(),
+            });
+        }
+        if segment.len() > 255 {
+            return Err(StoreError::UnsafeTarPath {
+                raw_path: raw.to_owned(),
+                reason: "path component exceeds 255 bytes".to_owned(),
+            });
+        }
+        components.push(segment);
+    }
+
+    if components.is_empty() {
+        return Err(StoreError::UnsafeTarPath {
+            raw_path: raw.to_owned(),
+            reason: "path resolves to archive root".to_owned(),
+        });
+    }
+    Ok(components.join("/"))
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerSaveManifestEntry {
+    #[serde(rename = "Config")]
+    config: String,
+    #[serde(rename = "RepoTags", default)]
+    repo_tags: Option<Vec<String>>,
+    #[serde(rename = "Layers")]
+    layers: Vec<String>,
+}
+
+fn extract_embedded_sha256_hex(rel_path: &str) -> Option<&str> {
+    if let Some(stem) = rel_path.strip_suffix(".json")
+        && is_valid_sha256_hex(stem)
+    {
+        return Some(stem);
+    }
+    if let Some(hex) = rel_path.strip_prefix("blobs/sha256/")
+        && is_valid_sha256_hex(hex)
+    {
+        return Some(hex);
+    }
+    None
+}
+
+fn detect_layer_media_type(path: &Path, rel_path: &str) -> Result<&'static str, StoreError> {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return Ok(OCI_LAYER_TAR_GZIP_MEDIA_TYPE);
+    }
+    if lower.ends_with(".tar.zst") || lower.ends_with(".zst") {
+        return Ok(OCI_LAYER_TAR_ZSTD_MEDIA_TYPE);
+    }
+    let mut file = File::open(path).map_err(|e| {
+        StoreError::io(
+            "failed opening extracted archive layer for magic inspection",
+            Some(path.to_path_buf()),
+            e,
+        )
+    })?;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic).map_err(|e| {
+        StoreError::io(
+            "failed reading extracted archive layer magic bytes",
+            Some(path.to_path_buf()),
+            e,
+        )
+    })?;
+    if n >= 2 && magic[0..2] == GZIP_MAGIC {
+        Ok(OCI_LAYER_TAR_GZIP_MEDIA_TYPE)
+    } else if n >= 4
+        && (magic[0..4] == ZSTD_MAGIC
+            || ((magic[0] & 0xF0) == 0x50 && magic[1..4] == ZSTD_SKIP_MAGIC_TAIL))
+    {
+        Ok(OCI_LAYER_TAR_ZSTD_MEDIA_TYPE)
+    } else {
+        Ok(OCI_LAYER_TAR_MEDIA_TYPE)
+    }
+}
+
+fn ingest_docker_save_dir(
+    store: &ErofsLayerStore,
+    extract_dir: &Path,
+    manifest_path: &Path,
+    options: OciIngestOptions,
+) -> Result<IngestedOciImage, StoreError> {
+    let manifest_bytes = read_bounded_file(manifest_path, MAX_OCI_JSON_BYTES)?;
+    let entries: Vec<DockerSaveManifestEntry> =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| {
+            StoreError::invalid_manifest(
+                Some(manifest_path.to_path_buf()),
+                format!("Docker save manifest.json parse error: {e}"),
+            )
+        })?;
+    if entries.is_empty() {
+        return Err(StoreError::invalid_manifest(
+            Some(manifest_path.to_path_buf()),
+            "Docker save manifest.json contains no image entries",
+        ));
+    }
+
+    let selected = if entries.len() == 1 {
+        &entries[0]
+    } else if let Some(ref wanted) = options.image_ref {
+        entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .repo_tags
+                    .as_ref()
+                    .is_some_and(|tags| tags.iter().any(|t| t == wanted))
+            })
+            .ok_or_else(|| {
+                StoreError::invalid_manifest(
+                    Some(manifest_path.to_path_buf()),
+                    format!(
+                        "Docker save archive contains {} images and none matches ref '{wanted}'",
+                        entries.len()
+                    ),
+                )
+            })?
+    } else {
+        return Err(StoreError::invalid_manifest(
+            Some(manifest_path.to_path_buf()),
+            format!(
+                "Docker save archive contains {} images; specify '--ref <image_ref>' to select one",
+                entries.len()
+            ),
+        ));
+    };
+
+    let config_rel = sanitize_archive_rel_path(&selected.config)?;
+    let config_path = extract_dir.join(&config_rel);
+    let config_bytes = read_bounded_file(&config_path, MAX_OCI_JSON_BYTES)?;
+    let config_digest = format_sha256_digest(&Sha256::digest(&config_bytes));
+
+    // Cryptographically verify config SHA-256 whenever the archive filename embeds the hex digest.
+    if let Some(expected_hex) = extract_embedded_sha256_hex(&config_rel) {
+        let expected_digest = format!("sha256:{expected_hex}");
+        if config_digest != expected_digest {
+            return Err(StoreError::DigestMismatch {
+                kind: "config_digest",
+                expected: expected_digest,
+                actual: config_digest,
+            });
+        }
+    }
+
+    let config = parse_oci_image_config_with_path(&config_bytes, Some(config_path))?;
+
+    if selected.layers.is_empty() {
+        return Err(StoreError::invalid_manifest(
+            Some(manifest_path.to_path_buf()),
+            "Docker save manifest entry must contain at least one layer",
+        ));
+    }
+    let effective_max_layers = options.max_layers.clamp(1, MAX_OCI_LAYERS_HARD_CAP);
+    if selected.layers.len() > effective_max_layers {
+        return Err(StoreError::LimitExceeded {
+            limit: "max_oci_layers",
+            max: effective_max_layers as u64,
+            actual: selected.layers.len() as u64,
+        });
+    }
+    if config.rootfs.diff_ids.len() != selected.layers.len() {
+        return Err(StoreError::invalid_manifest(
+            Some(manifest_path.to_path_buf()),
+            format!(
+                "layer count mismatch: manifest.json declares {} layers, config rootfs.diff_ids declares {}",
+                selected.layers.len(),
+                config.rootfs.diff_ids.len()
+            ),
+        ));
+    }
+
+    let defaults = config.extract_defaults()?;
+    let platform = config.platform_string();
+    if let Some(requested) = options.platform.as_deref() {
+        let actual = OciPlatform {
+            os: config.os.clone(),
+            architecture: config.architecture.clone(),
+            variant: config.variant.clone(),
+        };
+        if !actual.matches(requested) {
+            return Err(StoreError::invalid_manifest(
+                Some(manifest_path.to_path_buf()),
+                format!(
+                    "image config platform '{platform}' does not match requested '{requested}'"
+                ),
+            ));
+        }
+    }
+
+    struct ArchiveLayerJob {
+        layer_index: usize,
+        blob_path: PathBuf,
+        expected_compressed_digest: Option<String>,
+        compressed_size: u64,
+        diff_id: String,
+        media_type: String,
+    }
+
+    let mut layer_jobs: Vec<ArchiveLayerJob> = Vec::with_capacity(selected.layers.len());
+    for (idx, (layer_rel_raw, diff_id)) in selected
+        .layers
+        .iter()
+        .zip(config.rootfs.diff_ids.iter())
+        .enumerate()
+    {
+        let layer_rel = sanitize_archive_rel_path(layer_rel_raw)?;
+        let blob_path = extract_dir.join(&layer_rel);
+        let blob_meta = fs::metadata(&blob_path).map_err(|e| {
+            StoreError::io(
+                format!("missing Docker save layer {idx} file"),
+                Some(blob_path.clone()),
+                e,
+            )
+        })?;
+        if !blob_meta.is_file() {
+            return Err(StoreError::invalid_manifest(
+                Some(blob_path),
+                format!("Docker save layer {idx} path is not a regular file"),
+            ));
+        }
+        let expected_compressed_digest = layer_rel
+            .strip_prefix("blobs/sha256/")
+            .filter(|hex| is_valid_sha256_hex(hex))
+            .map(|hex| format!("sha256:{hex}"));
+        let media_type = detect_layer_media_type(&blob_path, &layer_rel)?;
+
+        layer_jobs.push(ArchiveLayerJob {
+            layer_index: idx,
+            blob_path,
+            expected_compressed_digest,
+            compressed_size: blob_meta.len(),
+            diff_id: diff_id.clone(),
+            media_type: media_type.to_owned(),
+        });
+    }
+
+    let mut effective_build_options = options.build_options.clone();
+    effective_build_options.block_size = options.block_size;
+
+    let txn = store.begin_transaction("oci-archive")?;
+
+    let layer_count = layer_jobs.len();
+    let worker_count = options
+        .max_concurrency
+        .clamp(1, MAX_LAYER_CONCURRENCY)
+        .min(layer_count);
+
+    let next_idx = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<IngestLayerResult>>> = Mutex::new(vec![None; layer_count]);
+    let first_error: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
+
+    let jobs_ref = &layer_jobs;
+    let txn_ref = &txn;
+    let build_opts_ref = &effective_build_options;
+    let results_ref = &results;
+    let first_error_ref = &first_error;
+    let next_idx_ref = &next_idx;
+    let cancelled_ref = &cancelled;
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(move || {
+                loop {
+                    if cancelled_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs_ref.get(idx) else {
+                        break;
+                    };
+
+                    let request = IngestLayerRequest {
+                        expected_diff_id: Some(job.diff_id.clone()),
+                        expected_compressed_digest: job.expected_compressed_digest.clone(),
+                        expected_compressed_bytes: Some(job.compressed_size),
+                        compression: LayerCompression::Auto,
+                        owner_ref: String::new(),
+                        build_options: build_opts_ref.clone(),
+                    };
+
+                    let outcome = (|| -> Result<IngestLayerResult, StoreError> {
+                        for attempt in 0..2 {
+                            let file = File::open(&job.blob_path).map_err(|e| {
+                                StoreError::io(
+                                    format!(
+                                        "failed to open archive layer {} blob",
+                                        job.layer_index
+                                    ),
+                                    Some(job.blob_path.clone()),
+                                    e,
+                                )
+                            })?;
+                            match txn_ref.ingest_layer_stream(file, &request) {
+                                Ok(res) => return Ok(res),
+                                Err(StoreError::LayerNotFound { .. }) if attempt == 0 => continue,
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Err(StoreError::LayerNotFound {
+                            diff_id: job.diff_id.clone(),
+                        })
+                    })();
+
+                    match outcome {
+                        Ok(res) => match results_ref.lock() {
+                            Ok(mut guard) => {
+                                if let Some(slot) = guard.get_mut(idx) {
+                                    *slot = Some(res);
+                                }
+                            }
+                            Err(_) => {
+                                cancelled_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                        },
+                        Err(err) => {
+                            cancelled_ref.store(true, Ordering::Release);
+                            if let Ok(mut err_guard) = first_error_ref.lock() {
+                                let replace = match err_guard.as_ref() {
+                                    None => true,
+                                    Some((prev_idx, _)) => idx < *prev_idx,
+                                };
+                                if replace {
+                                    *err_guard = Some((idx, err));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some((_, err)) = first_error
+        .into_inner()
+        .map_err(|_| StoreError::LockPoisoned)?
+    {
+        return Err(err);
+    }
+
+    let ordered_results = results.into_inner().map_err(|_| StoreError::LockPoisoned)?;
+    let mut ingested_layers = Vec::with_capacity(layer_count);
+    let mut runtime_layers = Vec::with_capacity(layer_count);
+    let mut erofs_paths = Vec::with_capacity(layer_count);
+    let mut synthetic_descriptors = Vec::with_capacity(layer_count);
+    let mut deduplicated_layers = 0usize;
+
+    for (job, maybe_res) in layer_jobs.into_iter().zip(ordered_results) {
+        let Some(res) = maybe_res else {
+            return Err(StoreError::invalid_manifest(
+                Some(job.blob_path),
+                format!(
+                    "parallel worker did not produce a result for archive layer {}",
+                    job.layer_index
+                ),
+            ));
+        };
+        if res.deduplicated {
+            deduplicated_layers += 1;
+        }
+        let compressed_digest = res.record.compressed_digest.clone();
+        synthetic_descriptors.push(OciDescriptor {
+            media_type: job.media_type.clone(),
+            digest: compressed_digest.clone(),
+            size: job.compressed_size,
+            platform: None,
+            annotations: BTreeMap::new(),
+        });
+        erofs_paths.push(res.blob_path.clone());
+        runtime_layers.push(ErofsLayerInput {
+            diff_id: res.record.diff_id.clone(),
+            compressed_digest: compressed_digest.clone(),
+            erofs_path: res.blob_path.clone(),
+            erofs_sha256: res.record.erofs_sha256.clone(),
+            erofs_bytes: res.record.erofs_bytes,
+        });
+        ingested_layers.push(IngestedOciLayer {
+            layer_index: job.layer_index,
+            diff_id: res.record.diff_id,
+            compressed_digest,
+            media_type: job.media_type,
+            erofs_path: res.blob_path,
+            erofs_sha256: res.record.erofs_sha256,
+            erofs_bytes: res.record.erofs_bytes,
+            unpacked_bytes: res.record.unpacked_bytes,
+            entry_count: res.record.entry_count,
+            deduplicated: res.deduplicated,
+        });
+    }
+
+    // Compute a deterministic canonical OCI Image Manifest digest from config + layer descriptors.
+    let synthetic_manifest = OciImageManifest {
+        schema_version: 2,
+        media_type: Some(OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_owned()),
+        config: OciDescriptor {
+            media_type: OCI_IMAGE_CONFIG_MEDIA_TYPE.to_owned(),
+            digest: config_digest.clone(),
+            size: config_bytes.len() as u64,
+            platform: None,
+            annotations: BTreeMap::new(),
+        },
+        layers: synthetic_descriptors,
+        annotations: BTreeMap::new(),
+    };
+    let synthetic_bytes = serde_json::to_vec(&synthetic_manifest).map_err(|e| {
+        StoreError::invalid_manifest(
+            Some(manifest_path.to_path_buf()),
+            format!("failed encoding canonical manifest digest: {e}"),
+        )
+    })?;
+    let manifest_digest = format_sha256_digest(&Sha256::digest(&synthetic_bytes));
+    if let Some(ref requested_digest) = options.manifest_digest
+        && requested_digest != &manifest_digest
+    {
+        return Err(StoreError::DigestMismatch {
+            kind: "manifest_digest",
+            expected: requested_digest.clone(),
+            actual: manifest_digest,
+        });
+    }
+
+    let image_digest = ImageDigest::parse(manifest_digest.clone()).map_err(|e| {
+        StoreError::invalid_manifest(Some(manifest_path.to_path_buf()), e.to_string())
+    })?;
+    let image_ref = options
+        .image_ref
+        .or_else(|| {
+            selected
+                .repo_tags
+                .as_ref()
+                .and_then(|tags| tags.iter().find(|t| !t.is_empty()).cloned())
+        })
+        .unwrap_or_else(|| manifest_digest.clone());
+    let snapshot_key = compute_snapshot_key(&platform, &runtime_layers);
+
+    let layer_diff_ids: Vec<String> = ingested_layers.iter().map(|l| l.diff_id.clone()).collect();
+    let layer_keys: Vec<(String, ErofsBlockSize)> = layer_diff_ids
+        .iter()
+        .map(|diff_id| (diff_id.clone(), options.block_size))
+        .collect();
+
+    let mut image_records = Vec::with_capacity(2);
+    if validate_owner_ref(&image_ref).is_ok() {
+        image_records.push(OciImageRecord {
+            image_ref: image_ref.clone(),
+            block_size: options.block_size,
+            layer_diff_ids: layer_diff_ids.clone(),
+            manifest_digest: Some(manifest_digest.clone()),
+            config_digest: Some(config_digest.clone()),
+            platform: Some(platform.clone()),
+            created_unix_s: 0,
+        });
+    }
+    if options.owner_ref != image_ref {
+        image_records.push(OciImageRecord {
+            image_ref: options.owner_ref.clone(),
+            block_size: options.block_size,
+            layer_diff_ids,
+            manifest_digest: Some(manifest_digest.clone()),
+            config_digest: Some(config_digest.clone()),
+            platform: Some(platform.clone()),
+            created_unix_s: 0,
+        });
+    }
+
+    txn.commit(&options.owner_ref, &layer_keys, image_records)?;
+
+    let prepared = PreparedImage {
+        image_digest: image_digest.clone(),
+        image_ref: image_ref.clone(),
+        runtime_kind: RuntimeKind::ContainerdErofs,
+        snapshot_key,
+        erofs_layers: erofs_paths,
+    };
+
+    let image_layer_spec = ImageLayerSpec {
+        image_ref,
+        image_digest,
+        platform: platform.clone(),
+        layers: runtime_layers,
+    };
+
+    Ok(IngestedOciImage {
+        prepared,
+        image_layer_spec,
+        defaults,
+        platform,
+        manifest_digest,
+        config_digest,
+        block_size: options.block_size,
+        layers: ingested_layers,
+        deduplicated_layers,
+    })
 }

@@ -7,12 +7,12 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rm,
   stat,
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
   DAEMON_LAUNCHD_PLIST_FILENAME,
@@ -31,6 +31,7 @@ import {
   renderLaunchdPlist,
   resolveLaunchdAccess,
 } from "../src/daemon/launchd.ts";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
 import {
   mkdirOwnedFixture,
   writeOwnedFixture,
@@ -61,6 +62,9 @@ const LAUNCHCTL_STUB_PRELOAD = resolve(
 const SEEDED_PLIST =
   "<plist><!-- seeded by launchd-isolation.test --></plist>\n";
 const SEEDED_MTIME = new Date("2026-01-01T00:00:00Z");
+// Outside the PID range on macOS and Linux. An ownership probe must not
+// inspect a real host process if a test makes the stub report a running job.
+const STUB_LAUNCHD_PID = 2_147_483_647;
 
 let cleanupRoot: string | null = null;
 
@@ -89,10 +93,20 @@ async function writeStub(path: string, body: string): Promise<void> {
 }
 
 async function makeFixture(): Promise<Fixture> {
-  const root = await mkdtemp(join(tmpdir(), "hack-launchd-isolation-"));
-  cleanupRoot = root;
+  // The launchctl and hack stubs put their socket marker inside HACK_HOME.
+  // Keep both homes short enough to avoid the shared runtime socket directory.
+  cleanupRoot = await mkdtemp("/tmp/hack-launchd-test-");
+  const root = await realpath(cleanupRoot);
   const home = join(root, "user-home");
   const isolatedHackHome = join(root, "isolated-hack-home");
+  for (const hackHome of [join(home, GLOBAL_HACK_DIR_NAME), isolatedHackHome]) {
+    expect(
+      daemonSocketsFitInDir({
+        dir: join(hackHome, GLOBAL_DAEMON_DIR_NAME),
+        platform: "darwin",
+      })
+    ).toBe(true);
+  }
   const launchAgents = join(home, "Library", "LaunchAgents");
   await mkdirOwnedFixture(launchAgents, true);
   await mkdir(isolatedHackHome, { recursive: true });
@@ -128,7 +142,7 @@ async function makeFixture(): Promise<Fixture> {
       // the job is loaded but runs nothing. The loaded configuration
       // (program, arguments, environment) is the file named by
       // HACK_TEST_LAUNCHCTL_LOADED when it exists (HACK-2216).
-      `if [ "$1" = "print" ]; then printf 'gui/501/dance.hack.hackd = {\\n'; if [ "$HACK_TEST_LAUNCHCTL_JOB" = "stopped" ]; then printf '\\tstate = not running\\n'; else printf '\\tstate = running\\n\\tpid = 4242\\n'; fi; if [ -n "$HACK_TEST_LAUNCHCTL_LOADED" ] && [ -f "$HACK_TEST_LAUNCHCTL_LOADED" ]; then cat "$HACK_TEST_LAUNCHCTL_LOADED"; fi; printf '}\\n'; exit 0; fi`,
+      `if [ "$1" = "print" ]; then printf 'gui/501/dance.hack.hackd = {\\n'; if [ "$HACK_TEST_LAUNCHCTL_JOB" = "stopped" ]; then printf '\\tstate = not running\\n'; else printf '\\tstate = running\\n\\tpid = ${STUB_LAUNCHD_PID}\\n'; fi; if [ -n "$HACK_TEST_LAUNCHCTL_LOADED" ] && [ -f "$HACK_TEST_LAUNCHCTL_LOADED" ]; then cat "$HACK_TEST_LAUNCHCTL_LOADED"; fi; printf '}\\n'; exit 0; fi`,
       `if [ "$1" = "kickstart" ]; then ${touchSocket}; fi`,
       "exit 0",
     ].join("\n")
@@ -163,6 +177,7 @@ async function makeFixture(): Promise<Fixture> {
         home,
         env: {
           PATH: `${tools}:/usr/bin:/bin`,
+          DOCKER_HOST: `unix://${join(root, "docker.sock")}`,
           HACK_NO_INTERACTIVE: "1",
           NO_COLOR: "1",
           // Keep human diagnostics on stdout even when Linux has gum installed.
@@ -1071,7 +1086,7 @@ test("a running job whose pid is not this home's hackd is not refreshed", async 
       written = legacyPlist(fixture).legacy;
       return written;
     },
-    // The stub's job runs pid 4242, which is not this home's hackd.
+    // The stub's advertised PID cannot belong to this home's hackd.
     { HACK_TEST_LAUNCHCTL_JOB: "running" }
   );
   expect(results).toEqual({

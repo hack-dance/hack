@@ -1,0 +1,424 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
+
+const CLI = resolve(import.meta.dir, "..", "index.ts");
+const roots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
+  );
+});
+
+async function runCmd(opts: {
+  readonly cmd: readonly string[];
+  readonly cwd: string;
+  readonly env: Record<string, string>;
+}) {
+  const child = Bun.spawn([...opts.cmd], {
+    cwd: opts.cwd,
+    env: opts.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 20_000,
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
+}
+
+async function createDetachedWorktreeFixture(opts: {
+  readonly projectName: string;
+  readonly devHost: string;
+}) {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-detached-status-"))
+  );
+  roots.push(root);
+
+  const primaryRoot = join(root, "repo-primary");
+  const detachedRoot = join(root, "repo-detached");
+  const binDir = join(root, "bin");
+  const hackHome = join(root, "hack-home");
+
+  await mkdir(join(primaryRoot, ".hack"), { recursive: true, mode: 0o700 });
+  await mkdir(binDir, { recursive: true, mode: 0o700 });
+  await mkdir(hackHome, { recursive: true, mode: 0o700 });
+
+  await writeFile(
+    join(primaryRoot, ".hack", "hack.config.json"),
+    JSON.stringify(
+      {
+        name: opts.projectName,
+        dev_host: opts.devHost,
+        worktree: { auto_branch: true },
+      },
+      null,
+      2
+    )
+  );
+  await writeFile(
+    join(primaryRoot, ".hack", "docker-compose.yml"),
+    [
+      `name: ${opts.projectName}`,
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "  api:",
+      "    image: example/api:1",
+      "",
+    ].join("\n")
+  );
+  await writeFile(join(primaryRoot, "README.md"), "# sample\n");
+
+  const baseEnv = privateCliEnv({
+    root,
+    env: {
+      HACK_HOME: hackHome,
+      HACK_RUNTIME_BACKEND: "compose",
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+    },
+  });
+
+  const gitInit = await runCmd({
+    cmd: ["git", "init", "-b", "main"],
+    cwd: primaryRoot,
+    env: baseEnv,
+  });
+  expect(gitInit.code).toBe(0);
+
+  const gitAdd = await runCmd({
+    cmd: ["git", "add", "."],
+    cwd: primaryRoot,
+    env: baseEnv,
+  });
+  expect(gitAdd.code).toBe(0);
+
+  const gitCommit = await runCmd({
+    cmd: [
+      "git",
+      "-c",
+      "user.name=Hack Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "init",
+    ],
+    cwd: primaryRoot,
+    env: baseEnv,
+  });
+  expect(gitCommit.code).toBe(0);
+
+  const worktreeAdd = await runCmd({
+    cmd: ["git", "worktree", "add", "--detach", detachedRoot, "HEAD"],
+    cwd: primaryRoot,
+    env: baseEnv,
+  });
+  expect(worktreeAdd.code).toBe(0);
+
+  const resolvedDetachedRoot = await realpath(detachedRoot);
+  const resolvedPrimaryRoot = await realpath(primaryRoot);
+
+  // Stub docker responding to `docker ps -a --format ...` (used by readRuntimeProjects)
+  // and `docker compose ... ps ... --format json` (used by hack ps).
+  const dockerStub = `#!/bin/sh
+if [ "$1" = "ps" ]; then
+  printf '%s\\n' '{"ID":"cid-base-web","Names":"${opts.projectName}-web-1","Image":"example/web:1","State":"running","Status":"Up 5 minutes","Ports":"0.0.0.0:3000->3000/tcp","Labels":"com.docker.compose.project=${opts.projectName},com.docker.compose.service=web,com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack"}'
+  printf '%s\\n' '{"ID":"cid-feat-web","Names":"${opts.projectName}--feat-a-web-1","Image":"example/web:1","State":"running","Status":"Up 3 minutes","Ports":"0.0.0.0:3001->3000/tcp","Labels":"com.docker.compose.project=${opts.projectName}--feat-a,com.docker.compose.service=web,com.docker.compose.project.working_dir=${resolvedDetachedRoot}/.hack"}'
+  printf '%s\\n' '{"ID":"cid-other-api","Names":"${opts.projectName}--other-b-api-1","Image":"example/api:1","State":"running","Status":"Up 1 minute","Ports":"0.0.0.0:3002->4000/tcp","Labels":"com.docker.compose.project=${opts.projectName}--other-b,com.docker.compose.service=api,com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack"}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  printf '[]\\n'
+  exit 0
+fi
+if [ "$1" = "compose" ]; then
+  proj=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-p" ]; then
+      proj="$arg"
+      prev=""
+      continue
+    fi
+    if [ "$arg" = "-p" ]; then
+      prev="-p"
+    else
+      prev=""
+    fi
+  done
+  case " $* " in
+    *" ps "*" --format "*)
+      if [ "$proj" = "${opts.projectName}--feat-a" ]; then
+        printf '%s\\n' '{"ID":"cid-feat-web","Service":"web","Name":"${opts.projectName}--feat-a-web-1","State":"running","Health":"healthy","Status":"Up 3 minutes","ExitCode":0,"Ports":"0.0.0.0:3001->3000/tcp","Labels":"com.docker.compose.project=${opts.projectName}--feat-a,com.docker.compose.project.working_dir=${resolvedDetachedRoot}/.hack"}'
+      elif [ "$proj" = "${opts.projectName}--other-b" ]; then
+        printf '%s\\n' '{"ID":"cid-other-api","Service":"api","Name":"${opts.projectName}--other-b-api-1","State":"running","Health":"healthy","Status":"Up 1 minute","ExitCode":0,"Ports":"0.0.0.0:3002->4000/tcp","Labels":"com.docker.compose.project=${opts.projectName}--other-b,com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack"}'
+      else
+        printf '%s\\n' '{"ID":"cid-base-web","Service":"web","Name":"${opts.projectName}-web-1","State":"running","Health":"healthy","Status":"Up 5 minutes","ExitCode":0,"Ports":"0.0.0.0:3000->3000/tcp","Labels":"com.docker.compose.project=${opts.projectName},com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack"}'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+`;
+  const dockerPath = join(binDir, "docker");
+  await writeFile(dockerPath, dockerStub);
+  await chmod(dockerPath, 0o755);
+
+  await writeFile(
+    join(hackHome, "projects.json"),
+    JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          {
+            id: "proj-sample-detached",
+            name: opts.projectName,
+            devHost: opts.devHost,
+            repoRoot: resolvedPrimaryRoot,
+            projectDir: join(resolvedPrimaryRoot, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00Z",
+            worktrees: [
+              {
+                path: resolvedDetachedRoot,
+                branch: null,
+              },
+            ],
+          },
+        ],
+      },
+      null,
+      2
+    )
+  );
+
+  return {
+    root,
+    primaryRoot: resolvedPrimaryRoot,
+    detachedRoot: resolvedDetachedRoot,
+    env: baseEnv,
+  };
+}
+
+test("HACK-3242: hack ps --json succeeds in a detached linked worktree and lists base + branch instances with checkout marker", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+
+  const psJson = await runCmd({
+    cmd: [process.execPath, CLI, "ps", "--json"],
+    cwd: fixture.detachedRoot,
+    env: fixture.env,
+  });
+
+  expect(psJson.code).toBe(0);
+  const parsed = JSON.parse(psJson.stdout) as {
+    readonly project: string;
+    readonly detachedWorktree: boolean;
+    readonly mappedBranch: string | null;
+    readonly mappedToCheckout: boolean;
+    readonly instances: readonly {
+      readonly branch: string | null;
+      readonly composeProject: string;
+      readonly currentCheckout: boolean;
+      readonly items: readonly { readonly Service?: string }[];
+    }[];
+  };
+  expect(parsed.project).toBe("sample-app");
+  expect(parsed.detachedWorktree).toBe(true);
+  expect(parsed.mappedToCheckout).toBe(true);
+  expect(parsed.mappedBranch).toBe("feat-a");
+  expect(parsed.instances.map((entry) => entry.branch)).toEqual([
+    null,
+    "feat-a",
+    "other-b",
+  ]);
+  expect(
+    parsed.instances.map((entry) => ({
+      branch: entry.branch,
+      currentCheckout: entry.currentCheckout,
+      composeProject: entry.composeProject,
+    }))
+  ).toEqual([
+    {
+      branch: null,
+      currentCheckout: false,
+      composeProject: "sample-app",
+    },
+    {
+      branch: "feat-a",
+      currentCheckout: true,
+      composeProject: "sample-app--feat-a",
+    },
+    {
+      branch: "other-b",
+      currentCheckout: false,
+      composeProject: "sample-app--other-b",
+    },
+  ]);
+
+  const psText = await runCmd({
+    cmd: [process.execPath, CLI, "ps"],
+    cwd: fixture.detachedRoot,
+    env: fixture.env,
+  });
+  expect(psText.code).toBe(0);
+  expect(psText.stdout).toContain("Detached linked worktree");
+  expect(psText.stdout).toContain("base (sample-app)");
+  expect(psText.stdout).toContain(
+    "branch feat-a (sample-app--feat-a) [this checkout]"
+  );
+  expect(psText.stdout).toContain("branch other-b (sample-app--other-b)");
+});
+
+test("HACK-3242: hack up without --branch still refuses in a detached linked worktree", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+
+  const upResult = await runCmd({
+    cmd: [process.execPath, CLI, "up", "--json"],
+    cwd: fixture.detachedRoot,
+    env: fixture.env,
+  });
+
+  expect(upResult.code).not.toBe(0);
+  const combined = `${upResult.stdout}\n${upResult.stderr}`;
+  expect(combined).toContain("Detached linked worktree");
+});
+
+test("HACK-3249: hack status --branch and hack projects --details --branch show the requested branch instance", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+
+  const statusJson = await runCmd({
+    cmd: [process.execPath, CLI, "status", "--branch", "feat-a", "--json"],
+    cwd: fixture.detachedRoot,
+    env: fixture.env,
+  });
+  expect(statusJson.code).toBe(0);
+  const statusParsed = JSON.parse(statusJson.stdout) as {
+    readonly branch: string;
+    readonly projects: readonly {
+      readonly name: string;
+      readonly status: string;
+      readonly compose_project: string | null;
+      readonly dev_host: string | null;
+      readonly runtime: { readonly project: string } | null;
+      readonly branch_runtime: readonly { readonly branch: string }[];
+    }[];
+  };
+  expect(statusParsed.branch).toBe("feat-a");
+  expect(statusParsed.projects).toHaveLength(1);
+  expect(statusParsed.projects[0]?.name).toBe("sample-app");
+  expect(statusParsed.projects[0]?.status).toBe("running");
+  expect(statusParsed.projects[0]?.compose_project).toBe("sample-app--feat-a");
+  expect(statusParsed.projects[0]?.dev_host).toBe(
+    "feat-a.sample-app.hack.local"
+  );
+  expect(statusParsed.projects[0]?.runtime?.project).toBe("sample-app--feat-a");
+  expect(statusParsed.projects[0]?.branch_runtime.map((b) => b.branch)).toEqual(
+    ["feat-a"]
+  );
+
+  // Stopped branch inside the cwd project still returns exit 0 with stopped status.
+  const stoppedBranch = await runCmd({
+    cmd: [
+      process.execPath,
+      CLI,
+      "status",
+      "--branch",
+      "nonexistent-branch",
+      "--json",
+    ],
+    cwd: fixture.detachedRoot,
+    env: fixture.env,
+  });
+  expect(stoppedBranch.code).toBe(0);
+  const stoppedParsed = JSON.parse(stoppedBranch.stdout) as {
+    readonly branch: string;
+    readonly projects: readonly {
+      readonly status: string;
+      readonly compose_project: string | null;
+    }[];
+  };
+  expect(stoppedParsed.branch).toBe("nonexistent-branch");
+  expect(stoppedParsed.projects).toHaveLength(1);
+  expect(stoppedParsed.projects[0]?.status).toBe("stopped");
+  expect(stoppedParsed.projects[0]?.compose_project).toBe(
+    "sample-app--nonexistent-branch"
+  );
+
+  // `hack projects --details --branch <name> --json` matches the same behavior.
+  const projectsJson = await runCmd({
+    cmd: [
+      process.execPath,
+      CLI,
+      "projects",
+      "--details",
+      "--branch",
+      "other-b",
+      "--json",
+    ],
+    cwd: fixture.primaryRoot,
+    env: fixture.env,
+  });
+  expect(projectsJson.code).toBe(0);
+  const projectsParsed = JSON.parse(projectsJson.stdout) as {
+    readonly branch: string;
+    readonly projects: readonly {
+      readonly compose_project: string | null;
+      readonly status: string;
+    }[];
+  };
+  expect(projectsParsed.branch).toBe("other-b");
+  expect(projectsParsed.projects).toHaveLength(1);
+  expect(projectsParsed.projects[0]?.compose_project).toBe(
+    "sample-app--other-b"
+  );
+  expect(projectsParsed.projects[0]?.status).toBe("running");
+
+  // Reject empty --branch and --summary + --branch.
+  const emptyBranch = await runCmd({
+    cmd: [process.execPath, CLI, "status", "--branch", "   ", "--json"],
+    cwd: fixture.primaryRoot,
+    env: fixture.env,
+  });
+  expect(emptyBranch.code).not.toBe(0);
+
+  const summaryBranch = await runCmd({
+    cmd: [
+      process.execPath,
+      CLI,
+      "projects",
+      "--summary",
+      "--branch",
+      "feat-a",
+      "--json",
+    ],
+    cwd: fixture.primaryRoot,
+    env: fixture.env,
+  });
+  expect(summaryBranch.code).not.toBe(0);
+});

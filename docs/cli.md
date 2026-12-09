@@ -14,7 +14,7 @@ terminal).
 - `hack dev` — the repository's [side-by-side development build](dev.md)
 - `hack open` — open/print the project URL
 - `hack logs` — tail logs (compose by default; Loki via `--loki`/`--query`; `--json` is the [logs JSON stream](reference/logs-json.md))
-- `hack ps` / `hack status` — project status
+- `hack ps` / `hack status` — project status (both accept `--branch <name>`, as does `hack projects --details`; in a detached linked worktree without `--branch`, read-only status commands list the base instance and every branch instance and mark which one this checkout maps to)
 - `hack projects` — registry + running instances; `hack projects prune --project <name>` safely scopes stale registry/container cleanup to one project family (omit `--project` only for an intentional machine-wide prune)
 - `hack projects --json --observe` — read-only listing: no registration, `lastSeenAt` update, registry creation or write, daemon contact or engine contact. Works with `--summary`, `--project` and `--all`; rejects `--meta`. Add `--runtime` to query Docker explicitly; socket contact can start an on-demand engine. Ordinary listing retains discovery writes for compatibility.
 - `hack env` — env values and local secrets

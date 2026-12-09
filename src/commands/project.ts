@@ -721,6 +721,10 @@ import {
   displayComposePs,
   parseComposeExitCode,
 } from "./compose-ps-display.ts";
+import {
+  runDetachedWorktreeComposePs,
+  runDetachedWorktreeNativeStatus,
+} from "./detached-worktree-status.ts";
 import { withActivity } from "./lifecycle-activity.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
 import { displayNativePs } from "./native-ps-display.ts";
@@ -15332,13 +15336,64 @@ async function handlePsSelected({
     touchRegistration: false,
   });
   const json = args.options.json === true;
+  const cfg = await readProjectConfig(project);
+  const native = resolveNativeRuntimeSelection();
+  if (
+    args.options.branch === undefined &&
+    process.env.HACK_AUTOSTART_LOGIN !== "1"
+  ) {
+    const resolved = await resolveEffectiveBranch({
+      explicitBranch: null,
+      projectRoot: project.projectRoot,
+      autoBranchEnabled: resolveWorktreeAutoBranch(cfg),
+    });
+    if (resolved.source === "detached-worktree") {
+      const readAddresses = async (branch: string | null) =>
+        await readProjectServiceAddresses({
+          project,
+          cfg,
+          branch,
+          native: native !== null,
+        }).catch(() => new Map<string, readonly string[]>());
+      if (native) {
+        if (args.options.profile) {
+          throw new CliUsageError(
+            "Native ps does not support profile filtering."
+          );
+        }
+        return await runDetachedWorktreeNativeStatus({
+          project,
+          native,
+          baseProjectName: cfg.name ?? basename(project.projectRoot),
+          json,
+          wide: args.options.wide === true,
+          readAddresses,
+        });
+      }
+      const profiles = parseCsvList(args.options.profile);
+      if (cfg.parseError) {
+        const configPath = cfg.configPath ?? project.configFile;
+        logger.warn({
+          message: `Failed to parse ${configPath}: ${cfg.parseError}`,
+        });
+      }
+      const baseProjectName = await resolveComposeProjectName({ project, cfg });
+      return await runDetachedWorktreeComposePs({
+        project,
+        cfg,
+        baseProjectName,
+        profiles,
+        wide: args.options.wide === true,
+        json,
+        readAddresses,
+      });
+    }
+  }
   const branch = await resolveEffectiveBranchForCommand({
     project,
     branchOption: args.options.branch,
     noticeToStderr: json,
   });
-  const cfg = await readProjectConfig(project);
-  const native = resolveNativeRuntimeSelection();
   let addressUnavailable = false;
   const addresses = json
     ? new Map<string, readonly string[]>()

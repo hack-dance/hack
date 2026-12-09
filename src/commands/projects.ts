@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import {
@@ -94,14 +95,27 @@ import {
 } from "../lib/runtime-projects.ts";
 import { exec } from "../lib/shell.ts";
 import { display } from "../ui/display.ts";
+import { runDetachedWorktreeNativeStatus } from "./detached-worktree-status.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
 import { displayNativePs } from "./native-ps-display.ts";
+import {
+  projectViewForBranch,
+  resolveRequestedBranchFilter,
+} from "./projects-branch-filter.ts";
 
 const optDetails = defineOption({
   name: "details",
   type: "boolean",
   long: "--details",
   description: "Show per-project service tables",
+} as const);
+
+const optBranch = defineOption({
+  name: "branch",
+  type: "string",
+  long: "--branch",
+  valueHint: "<name>",
+  description: "Target a specific branch instance (implies --details)",
 } as const);
 
 const optIncludeGlobal = defineOption({
@@ -170,6 +184,7 @@ const optDryRun = defineOption({
 
 const options = [
   optProject,
+  optBranch,
   optDetails,
   optSummary,
   optTimings,
@@ -185,6 +200,7 @@ const positionals = [] as const;
 
 const statusOptions = [
   optProject,
+  optBranch,
   optIncludeGlobal,
   optAll,
   optMeta,
@@ -239,9 +255,13 @@ const handleProjects: CommandHandlerFor<typeof spec> = async ({
   if ((args.options.summary || args.options.timings) && !args.options.json) {
     throw new CliUsageError("--summary and --timings require --json.");
   }
-  if (args.options.summary && (args.options.meta || args.options.details)) {
+  const branch = resolveRequestedBranchFilter(args.options.branch);
+  if (
+    args.options.summary &&
+    (args.options.meta || args.options.details || branch !== null)
+  ) {
     throw new CliUsageError(
-      "--summary cannot be combined with --meta or --details."
+      "--summary cannot be combined with --meta, --details, or --branch."
     );
   }
   const profiler = createOperationTimings();
@@ -255,15 +275,23 @@ const handleProjects: CommandHandlerFor<typeof spec> = async ({
   return await runProjects({
     profiler,
     started,
+    cwd: ctx.cwd,
+    branch,
     summary: args.options.summary === true,
     timings: args.options.timings === true,
-    noDaemon: args.options.noDaemon === true || args.options.observe === true,
+    noDaemon:
+      args.options.noDaemon === true ||
+      args.options.observe === true ||
+      branch !== null,
     observe: args.options.observe === true,
     observeRuntime: args.options.runtime === true,
     selector,
     includeGlobal: args.options.includeGlobal === true,
     includeUnregistered: args.options.all === true,
-    details: args.options.details === true || args.options.meta === true,
+    details:
+      args.options.details === true ||
+      args.options.meta === true ||
+      branch !== null,
     meta: args.options.meta === true,
     json: args.options.json === true,
   });
@@ -562,6 +590,7 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  const branch = resolveRequestedBranchFilter(args.options.branch);
   if (!args.options.json) {
     await display.kv({ entries: [["Engine", activeEngineLabel()]] });
   }
@@ -571,12 +600,16 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
       cwd: ctx.cwd,
       native,
       projectOpt: args.options.project,
+      branchOpt: args.options.branch,
       json: args.options.json === true,
     });
   }
   const selector = parseProjectFilter(args.options.project);
   await touchCwdProjectRegistration({ cwd: ctx.cwd });
   return await runProjects({
+    cwd: ctx.cwd,
+    branch,
+    noDaemon: branch !== null,
     selector,
     includeGlobal: args.options.includeGlobal === true,
     includeUnregistered: args.options.all === true,
@@ -601,12 +634,14 @@ async function runNativeStatus(opts: {
   readonly cwd: string;
   readonly native: NativeRuntimeSelection;
   readonly projectOpt: string | undefined;
+  readonly branchOpt?: string;
   readonly json: boolean;
   readonly ps?: typeof nativeProjectPs;
   readonly authored?: typeof tryNativeComposeCommand;
   readonly readRegistry?: typeof readProjectsRegistry;
   readonly serviceReady?: typeof readAutostartServiceReady;
 }): Promise<number> {
+  const explicitBranch = resolveRequestedBranchFilter(opts.branchOpt);
   const engine = {
     engine: "native" as const,
     engine_source: activeRuntimeEngine().engine_source,
@@ -620,6 +655,7 @@ async function runNativeStatus(opts: {
   const authored = await (opts.authored ?? tryNativeComposeCommand)({
     cwd: opts.cwd,
     project: opts.projectOpt,
+    ...(opts.branchOpt !== undefined ? { instance: opts.branchOpt } : {}),
     operation: "ps",
     json: opts.json,
     statusMetadata: async () => {
@@ -669,16 +705,40 @@ async function runNativeStatus(opts: {
   }
   const cfg = await readProjectConfig(project);
   const resolved = await resolveEffectiveBranch({
-    explicitBranch: null,
+    explicitBranch,
     projectRoot: project.projectRoot,
     autoBranchEnabled: resolveWorktreeAutoBranch(cfg),
   });
+  const registry = await (opts.readRegistry ?? readProjectsRegistry)();
+  const registration = registry.projects.find(
+    (entry) =>
+      entry.projectDir === project.projectDir ||
+      entry.worktrees?.some((worktree) => worktree.path === project.projectRoot)
+  );
+  const global = serializeAutostartGlobal(
+    registry.autostartGlobal ?? getDefaultAutostartGlobal(),
+    await (opts.serviceReady ?? readAutostartServiceReady)()
+  );
+  const autostart = projectAutostartFromGlobal({
+    project: registration,
+    global,
+  });
   if (resolved.source === "detached-worktree") {
-    throw new CliUsageError(
-      "Detached linked worktree cannot auto-select an isolated instance; use hack ps --branch <name> for native status."
-    );
+    return await runDetachedWorktreeNativeStatus({
+      project,
+      native: opts.native,
+      baseProjectName: cfg.name ?? basename(project.projectRoot),
+      json: opts.json,
+      psFn: opts.ps,
+      readRegistry: opts.readRegistry,
+      statusMetadata: {
+        ...engine,
+        autostart,
+        autostart_global: global,
+      },
+    });
   }
-  const branch = resolved.source === "worktree" ? resolved.branch : null;
+  const branch = resolved.branch;
   const result = await (opts.ps ?? nativeProjectPs)({
     runtime: opts.native,
     scope: {
@@ -696,20 +756,6 @@ async function runNativeStatus(opts: {
         composeFile: project.composeFile,
       });
   const withImageTags = imageTags.length ? { ...result, imageTags } : result;
-  const registry = await (opts.readRegistry ?? readProjectsRegistry)();
-  const registration = registry.projects.find(
-    (entry) =>
-      entry.projectDir === project.projectDir ||
-      entry.worktrees?.some((worktree) => worktree.path === project.projectRoot)
-  );
-  const global = serializeAutostartGlobal(
-    registry.autostartGlobal ?? getDefaultAutostartGlobal(),
-    await (opts.serviceReady ?? readAutostartServiceReady)()
-  );
-  const autostart = projectAutostartFromGlobal({
-    project: registration,
-    global,
-  });
   if (opts.json) {
     emitCliResult({
       result: okResult({
@@ -737,12 +783,51 @@ async function runNativeStatus(opts: {
   return 0;
 }
 
+async function resolveCwdProjectFilter(opts: {
+  readonly cwd: string;
+  readonly registryProjects: readonly RegisteredProject[];
+}): Promise<string | null> {
+  let project: Awaited<ReturnType<typeof findProjectContext>>;
+  try {
+    project = await findProjectContext(opts.cwd);
+  } catch (error: unknown) {
+    if (error instanceof ProjectInputSelectionError) {
+      return null;
+    }
+    throw error;
+  }
+  if (!project) {
+    return null;
+  }
+  const canonical = async (path: string) =>
+    await realpath(path).catch(() => resolve(path));
+  const targetDir = await canonical(project.projectDir);
+  const targetRoot = await canonical(project.projectRoot);
+  for (const entry of opts.registryProjects) {
+    if (
+      (await canonical(entry.projectDir)) === targetDir ||
+      (await canonical(entry.repoRoot)) === targetRoot
+    ) {
+      return normalizeProjectName(entry.name);
+    }
+    for (const worktree of entry.worktrees ?? []) {
+      if ((await canonical(worktree.path)) === targetRoot) {
+        return normalizeProjectName(entry.name);
+      }
+    }
+  }
+  const cfg = await readProjectConfig(project);
+  return cfg.name ? normalizeProjectName(cfg.name) : null;
+}
+
 async function runProjects(opts: {
   /**
    * Parsed `--project` filter. Its `name` is used only for in-process
    * matching; output and the daemon query see `resolveListingFilter` instead.
    */
   readonly selector: ProjectSelector | null;
+  readonly cwd?: string;
+  readonly branch?: string | null;
   readonly status?: boolean;
   readonly includeGlobal: boolean;
   readonly includeUnregistered: boolean;
@@ -759,6 +844,7 @@ async function runProjects(opts: {
 }): Promise<number> {
   const profiler = opts.profiler ?? createOperationTimings();
   const started = opts.started ?? performance.now();
+  const branch = opts.branch ?? null;
   const { filter, filterLabel, filterRedacted } = await resolveListingFilter(
     opts.selector
   );
@@ -780,6 +866,7 @@ async function runProjects(opts: {
   if (
     opts.json &&
     !opts.noDaemon &&
+    !branch &&
     !filterRedacted &&
     (await outputDaemonProjects({
       opts,
@@ -802,17 +889,34 @@ async function runProjects(opts: {
     );
   }
   const registry = await profiler.measure("registry_ms", readProjectsRegistry);
+  const cwdProjectFilter =
+    branch && !filter && opts.cwd
+      ? await resolveCwdProjectFilter({
+          cwd: opts.cwd,
+          registryProjects: registry.projects,
+        })
+      : null;
+  const effectiveFilter = filter ?? cwdProjectFilter;
+  const scopedToProject = effectiveFilter !== null;
 
-  const views = await profiler.measure("project_views_ms", () =>
+  const rawViews = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
       observeNative: !opts.observe || opts.observeRuntime === true,
       registryProjects: registry.projects,
       runtime: runtime.runtime,
       runtimeOk: runtime.ok,
-      filter,
+      filter: effectiveFilter,
       includeUnregistered: opts.includeUnregistered,
     })
   );
+  const views = branch
+    ? rawViews
+        .map((view) =>
+          projectViewForBranch({ view, branch, runtimeOk: runtime.ok })
+        )
+        .filter((projected) => scopedToProject || projected.hasBranch)
+        .map((projected) => projected.view)
+    : rawViews;
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })
@@ -825,6 +929,7 @@ async function runProjects(opts: {
   if (opts.json) {
     outputProjectsJson({
       status: opts.status === true,
+      branch,
       provider: await directProvider,
       autostartGlobal: global,
       observe: opts.observe === true,
@@ -854,7 +959,11 @@ async function runProjects(opts: {
     await display.panel({
       title: "Projects",
       tone: "warn",
-      lines: [noProjectsMessage({ filtered: filter !== null, filterLabel })],
+      lines: [
+        branch && !scopedToProject
+          ? `No projects found with branch instance: ${branch}`
+          : noProjectsMessage({ filtered: filter !== null, filterLabel }),
+      ],
     });
     return 0;
   }
@@ -922,6 +1031,7 @@ async function runProjects(opts: {
     for (const p of views) {
       await renderProjectDetails({
         project: p,
+        branch,
         caddyIp,
         runtimeOk: runtime.ok,
         meta: opts.meta ? (metaByName.get(p.name) ?? null) : null,
@@ -1183,6 +1293,7 @@ type RuntimeRecoveryNotice = {
 
 function outputProjectsJson(opts: {
   readonly status: boolean;
+  readonly branch: string | null;
   readonly provider: string | null;
   readonly autostartGlobal: AutostartGlobalView;
   readonly observe: boolean;
@@ -1207,6 +1318,7 @@ function outputProjectsJson(opts: {
     ...(opts.status
       ? { ...activeRuntimeEngine(), provider: opts.provider }
       : {}),
+    ...(opts.branch ? { branch: opts.branch } : {}),
     autostart_global: opts.autostartGlobal,
     ...(opts.observe
       ? { observe: true, runtime_requested: opts.observeRuntime }
@@ -1310,6 +1422,7 @@ async function renderRuntimeNotices(opts: {
 
 async function renderProjectDetails(opts: {
   readonly project: ProjectView;
+  readonly branch: string | null;
   readonly caddyIp: string | null;
   readonly runtimeOk: boolean;
   readonly meta: ProjectMeta | null;
@@ -1319,6 +1432,9 @@ async function renderProjectDetails(opts: {
 
   const meta: Array<readonly [string, string]> = [];
   meta.push(["Status", p.status]);
+  if (opts.branch) {
+    meta.push(["Branch", opts.branch]);
+  }
   if (p.inputDiagnostic) {
     meta.push(["Input diagnostic", p.inputDiagnostic.message]);
   }

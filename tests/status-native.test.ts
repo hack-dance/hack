@@ -273,3 +273,144 @@ test("hack status under native selection dispatches a native-authored project li
     })
   ).rejects.toBeInstanceOf(ProjectInputSelectionError);
 });
+
+test("HACK-3249: hack status --branch on native targets the requested branch instance", async () => {
+  const { root, nativeHome } = await projectFixture();
+  const native = { binary: "/opt/candidate/hack-native", home: nativeHome };
+  const scopes: Array<{ readonly branch: string | null }> = [];
+  const out = await captureStdout(async () => {
+    const code = await runNativeStatus({
+      serviceReady: async () => false,
+      readRegistry: async () => ({ version: 1, projects: [] }),
+      cwd: root,
+      native,
+      projectOpt: undefined,
+      branchOpt: "feature/demo",
+      json: true,
+      authored: async () => null,
+      ps: async (opts) => {
+        scopes.push({ branch: opts.scope.branch });
+        return observed;
+      },
+    });
+    expect(code).toBe(0);
+  });
+  expect(scopes).toEqual([{ branch: "feature-demo" }]);
+  const parsed = JSON.parse(out) as { ok: boolean; data: { engine: string } };
+  expect(parsed.ok).toBe(true);
+  expect(parsed.data.engine).toBe("native");
+});
+
+test("HACK-3242: hack status on native lists base and branch instances in a detached linked worktree", async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-status-native-detached-"))
+  );
+  roots.push(root);
+  const primary = join(root, "primary");
+  const detached = join(root, "detached");
+  const nativeHome = join(root, "native-home");
+  await mkdir(join(primary, ".hack"), { recursive: true, mode: 0o700 });
+  await mkdir(nativeHome, { recursive: true, mode: 0o700 });
+  await Bun.write(
+    join(primary, ".hack", "docker-compose.yml"),
+    "services:\n  web:\n    image: example/web:1\n"
+  );
+  await Bun.write(
+    join(primary, ".hack", "hack.config.json"),
+    JSON.stringify({ name: "native-demo", worktree: { auto_branch: true } })
+  );
+  await Bun.write(
+    join(primary, ".hack", "hack.branches.json"),
+    JSON.stringify({
+      version: 1,
+      branches: [
+        {
+          name: "feat-1",
+          slug: "feat-1",
+          created_at: "2026-01-01T00:00:00Z",
+          last_used_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+    })
+  );
+  const runGit = async (args: readonly string[], cwd: string) => {
+    const child = Bun.spawn(["git", ...args], {
+      cwd,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await child.exited).toBe(0);
+  };
+  await runGit(["init", "-b", "main"], primary);
+  await runGit(["add", "."], primary);
+  await runGit(
+    [
+      "-c",
+      "user.name=Hack Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "init",
+    ],
+    primary
+  );
+  await runGit(["worktree", "add", "--detach", detached, "HEAD"], primary);
+
+  const resolvedDetached = await realpath(detached);
+  const resolvedPrimary = await realpath(primary);
+  const native = { binary: "/opt/candidate/hack-native", home: nativeHome };
+  const observedBranches: Array<string | null> = [];
+  const out = await captureStdout(async () => {
+    const code = await runNativeStatus({
+      serviceReady: async () => false,
+      readRegistry: async () => ({
+        version: 1,
+        projects: [
+          {
+            id: "native-demo-id",
+            name: "native-demo",
+            repoRoot: resolvedPrimary,
+            projectDir: join(resolvedPrimary, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00Z",
+            worktrees: [
+              {
+                path: resolvedDetached,
+                branch: null,
+                lastSeenAt: "2026-01-01T00:00:00Z",
+              },
+            ],
+          },
+        ],
+      }),
+      cwd: resolvedDetached,
+      native,
+      projectOpt: undefined,
+      json: true,
+      authored: async () => null,
+      ps: async (opts) => {
+        observedBranches.push(opts.scope.branch);
+        return observed;
+      },
+    });
+    expect(code).toBe(0);
+  });
+  expect(observedBranches).toEqual([null, "feat-1"]);
+  const parsed = JSON.parse(out) as {
+    ok: boolean;
+    data: {
+      detachedWorktree: boolean;
+      engine: string;
+      instances: readonly { branch: string | null }[];
+    };
+  };
+  expect(parsed.ok).toBe(true);
+  expect(parsed.data.detachedWorktree).toBe(true);
+  expect(parsed.data.engine).toBe("native");
+  expect(parsed.data.instances.map((entry) => entry.branch)).toEqual([
+    null,
+    "feat-1",
+  ]);
+});

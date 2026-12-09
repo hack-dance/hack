@@ -430,24 +430,36 @@ export async function runDetachedWorktreeNativeStatus(opts: {
     }).catch(() => [])
   );
 
-  // Track which checkout owns each discovered branch instance.
-  const checkoutByBranch = new Map<
-    string | null,
-    {
-      readonly projectRoot: string | null;
-      readonly projectDir: string | null;
-      readonly currentCheckout: boolean;
-      readonly knownCheckout: boolean;
-    }
-  >();
+  type DiscoveredNativeTarget = {
+    readonly branch: string | null;
+    readonly projectRoot: string | null;
+    readonly projectDir: string | null;
+    readonly currentCheckout: boolean;
+    readonly knownCheckout: boolean;
+  };
+  const nativeInstanceKey = (entry: {
+    readonly projectDir: string | null;
+    readonly branch: string | null;
+  }): string => `${entry.projectDir ?? ""}\0${entry.branch ?? ""}`;
+
+  // Key discovered native instances by (checkout, branch) so two checkouts
+  // owning the same branch slug (including base `null`) remain distinct.
+  const discoveredByKey = new Map<string, DiscoveredNativeTarget>();
+  const seenBranches = new Set<string | null>();
 
   for (const branch of currentSaved) {
-    checkoutByBranch.set(branch, {
+    const key = nativeInstanceKey({
+      projectDir: canonicalProjectDir,
+      branch,
+    });
+    discoveredByKey.set(key, {
+      branch,
       projectRoot: opts.project.projectRoot,
       projectDir: opts.project.projectDir,
       currentCheckout: true,
       knownCheckout: true,
     });
+    seenBranches.add(branch);
   }
 
   if (registration) {
@@ -461,14 +473,17 @@ export async function runDetachedWorktreeNativeStatus(opts: {
         includePending: true,
       }).catch(() => []);
       for (const branch of saved) {
-        if (!checkoutByBranch.has(branch)) {
-          checkoutByBranch.set(branch, {
+        const key = nativeInstanceKey({ projectDir: dir, branch });
+        if (!discoveredByKey.has(key)) {
+          discoveredByKey.set(key, {
+            branch,
             projectRoot: root,
             projectDir: dir,
             currentCheckout: isCurrent,
             knownCheckout: true,
           });
         }
+        seenBranches.add(branch);
       }
     }
   }
@@ -477,45 +492,64 @@ export async function runDetachedWorktreeNativeStatus(opts: {
     projectDir: opts.project.projectDir,
   }).catch(() => null);
   for (const entry of localBranches?.file.branches ?? []) {
-    if (entry.slug && !checkoutByBranch.has(entry.slug)) {
-      checkoutByBranch.set(entry.slug, {
+    if (entry.slug && !seenBranches.has(entry.slug)) {
+      const key = nativeInstanceKey({ projectDir: null, branch: entry.slug });
+      discoveredByKey.set(key, {
+        branch: entry.slug,
         projectRoot: null,
         projectDir: null,
         currentCheckout: false,
         knownCheckout: false,
       });
+      seenBranches.add(entry.slug);
     }
   }
 
-  if (!checkoutByBranch.has(null)) {
+  if (!seenBranches.has(null)) {
     const primaryRoot = registration
       ? await canonicalPath(registration.repoRoot)
       : opts.project.projectRoot;
     const primaryDir = registration
       ? await canonicalPath(registration.projectDir)
       : opts.project.projectDir;
-    checkoutByBranch.set(null, {
-      projectRoot: primaryRoot,
-      projectDir: primaryDir,
-      currentCheckout: currentSaved.has(null),
-      knownCheckout: true,
-    });
+    discoveredByKey.set(
+      nativeInstanceKey({ projectDir: primaryDir, branch: null }),
+      {
+        branch: null,
+        projectRoot: primaryRoot,
+        projectDir: primaryDir,
+        currentCheckout: currentSaved.has(null),
+        knownCheckout: true,
+      }
+    );
+    seenBranches.add(null);
   }
 
-  const orderedBranches: (string | null)[] = [
-    null,
-    ...[...checkoutByBranch.keys()]
-      .filter((branch): branch is string => branch !== null)
-      .sort((a, b) => a.localeCompare(b)),
-  ];
+  const orderedTargets = [...discoveredByKey.values()].sort((left, right) => {
+    if (left.branch === null && right.branch !== null) {
+      return -1;
+    }
+    if (left.branch !== null && right.branch === null) {
+      return 1;
+    }
+    if (left.branch !== null && right.branch !== null) {
+      const byBranch = left.branch.localeCompare(right.branch);
+      if (byBranch !== 0) {
+        return byBranch;
+      }
+    }
+    if (left.currentCheckout !== right.currentCheckout) {
+      return left.currentCheckout ? -1 : 1;
+    }
+    return (left.projectRoot ?? "").localeCompare(right.projectRoot ?? "");
+  });
 
   const psFn = opts.psFn ?? nativeProjectPs;
   const instances: DetachedWorktreeNativeInstance[] = [];
-  for (const branch of orderedBranches) {
-    const target = checkoutByBranch.get(branch);
-    if (!(target?.knownCheckout && target.projectRoot && target.projectDir)) {
+  for (const target of orderedTargets) {
+    if (!(target.knownCheckout && target.projectRoot && target.projectDir)) {
       instances.push({
-        branch,
+        branch: target.branch,
         currentCheckout: false,
         checkoutRoot: null,
         observation: null,
@@ -529,12 +563,12 @@ export async function runDetachedWorktreeNativeStatus(opts: {
         projectRoot: target.projectRoot,
         projectDir: target.projectDir,
         nativeHome: opts.native.home,
-        branch,
+        branch: target.branch,
       },
       includeReadiness: true,
     });
     instances.push({
-      branch,
+      branch: target.branch,
       currentCheckout: target.currentCheckout,
       checkoutRoot: target.projectRoot,
       observation,

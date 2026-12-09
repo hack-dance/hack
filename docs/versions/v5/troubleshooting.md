@@ -8,6 +8,12 @@ some problems need a decision or an original key, not an automatic repair.
 
 Run `hack doctor --install-checks --json` from the CLI you intend to use. It lists the first Hack on PATH, the selected executable, desktop flag support, hackd version and ownership, the home and global proxy versions, and stale daemon files. Desktop shows these checks in the Hack CLI setup step and in Doctor. If another Hack comes first on PATH, select the intended executable in Setup and use the reported PATH change for your shell.
 
+From a source checkout, `bun index.ts daemon start` starts the same Bun runtime
+and entry script, even if a different `hack` comes first on PATH. A detached
+start requires hackd to report the CLI's version; a failed start names the
+command it launched. Use a private `HACK_HOME` and disable login services for
+development, as shown in the repository README's Contributing section.
+
 Setup and Doctor show the selected executable, its version and its backend. A native machine Doctor reports native runtime setup, DNS and trust. Setup uses those results for native installations, including an empty project list. A registered Compose project still needs a Docker engine check. If hackd cannot list projects, recheck after it is available so Setup can confirm whether Docker is needed. Earlier v5 CLIs that support `doctor --browser-url` can perform runtime checks without the newer install audit.
 
 Preview cleanup with `hack doctor --fix --only install-leftovers`. For an older hackd running the selected executable, preview `hack doctor --fix --only install-daemon-version`. Add `--yes` to apply and recheck. When another install owns hackd, select that install or give the two installs separate homes. For a v4 home, review `hack upgrade check --json`. Preview global host changes with `hack global install --plan --json` before running `hack global install` yourself. An older home without a version record can still be identified by its v4 global proxy files.

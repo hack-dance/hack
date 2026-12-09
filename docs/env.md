@@ -681,7 +681,14 @@ anything in a retired store (`<store>.retired-<stamp>/`). Before each
 removal it reads the configuration again, so an edit made since the check counts, and
 it removes nothing it cannot confirm; writes themselves remove nothing there. A machine-local layer that a write changes, or
 leaves unchanged, is set to 0600 if other users could read it. Commands that read env
-layers warn on stderr about a machine-local file other users can read.
+layers warn on stderr about a machine-local or plaintext `.hack/.env*` file other users
+can read at most once per project per 24 hours (tracked in a `0600` per-project stamp
+under `<HACK_HOME>/state/env-layer-mode-warnings/`; a newly loose file or loosened mode
+warns immediately without repeating already-reported files). To tighten only those
+project env and generated override files to `0600` without running full `hack doctor
+--fix` repairs, run `hack env fix-perms` (supports `--json`; leaves file contents,
+`.gitignore`, symlinks, and adoption-pinned overrides unchanged, and clears the warning
+throttle).
 
 A legacy adoption (`hack config adopt`) pins the override's exact bytes and file
 identity for as long as the adoption exists, and adopted commands never rewrite it. So:

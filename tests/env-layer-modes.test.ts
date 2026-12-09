@@ -98,26 +98,45 @@ test("loose machine-local env files are reported once per 24h, by name and mode 
     looseEnvLayerWarning({ name: ".env", mode: 0o640 }),
     looseEnvLayerWarning({ name: "hack.env.local.yaml", mode: 0o644 }),
   ]);
+  expect(written[0]).toContain("plaintext env values");
+  expect(written[1]).toContain("machine-local env values");
   expect(written.join("")).not.toContain(SENTINEL);
   expect(written[1]).toContain("mode 0644");
 
-  // Within 24 hours, the warning is suppressed.
+  // Within 24 hours, repeating the same loose files is suppressed.
+  await reportLooseEnvLayerModes({
+    projectDir,
+    write,
+    now: startMs + LOOSE_ENV_LAYER_WARNING_INTERVAL_MS - 10_000,
+    throttleDir,
+  });
+  expect(written).toHaveLength(2);
+
+  // A newly exposed file within the same 24-hour window warns immediately
+  // without repeating already-reported files or resetting the window.
+  await writeFile(join(projectDir, "hack.env.staging.local.yaml"), "X=1\n", {
+    mode: 0o644,
+  });
+  await chmod(join(projectDir, "hack.env.staging.local.yaml"), 0o644);
   await reportLooseEnvLayerModes({
     projectDir,
     write,
     now: startMs + LOOSE_ENV_LAYER_WARNING_INTERVAL_MS - 1000,
     throttleDir,
   });
-  expect(written).toHaveLength(2);
+  expect(written).toHaveLength(3);
+  expect(written[2]).toBe(
+    looseEnvLayerWarning({ name: "hack.env.staging.local.yaml", mode: 0o644 })
+  );
 
-  // At 24 hours, the warning may print again.
+  // At 24 hours from the original warning, all currently loose files warn again.
   await reportLooseEnvLayerModes({
     projectDir,
     write,
     now: startMs + LOOSE_ENV_LAYER_WARNING_INTERVAL_MS,
     throttleDir,
   });
-  expect(written).toHaveLength(4);
+  expect(written).toHaveLength(6);
 
   // Clearing the throttle lets the next call report immediately.
   await clearLooseEnvLayerWarningThrottle({ projectDir, throttleDir });
@@ -127,7 +146,7 @@ test("loose machine-local env files are reported once per 24h, by name and mode 
     now: startMs + LOOSE_ENV_LAYER_WARNING_INTERVAL_MS + 1000,
     throttleDir,
   });
-  expect(written).toHaveLength(6);
+  expect(written).toHaveLength(9);
 });
 
 test("a loose layer's name never reaches a copyable command or the terminal raw (HACK-2165, HACK-3250)", async () => {
@@ -438,4 +457,28 @@ test("reportLooseEnvLayerModes falls back to in-process 24h throttle when thrott
     throttleDir: blocker,
   });
   expect(written).toHaveLength(2);
+});
+
+test("fixProjectEnvFilePerms reports a symlinked .hack directory as an error without modifying targets (HACK-3250)", async () => {
+  const projectRoot = await makeTempDir("hack-fix-perms-symlink-dir-");
+  const outsideDir = await makeTempDir("hack-fix-perms-outside-");
+  const targetFile = join(outsideDir, "hack.env.local.yaml");
+  await writeFile(targetFile, "X=1\n", { mode: 0o644 });
+  await chmod(targetFile, 0o644);
+  const projectDir = join(projectRoot, ".hack");
+  await symlink(outsideDir, projectDir);
+
+  const result = await fixProjectEnvFilePerms({
+    projectRoot,
+    projectDir,
+  });
+  expect(result.fixed).toEqual([]);
+  expect(result.errors).toEqual([
+    {
+      path: ".hack",
+      mode: null,
+      reason: ".hack is a symlink or not a directory",
+    },
+  ]);
+  expect((await lstat(targetFile)).mode & 0o777).toBe(0o644);
 });

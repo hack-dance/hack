@@ -1559,7 +1559,7 @@ export async function fixProjectEnvFilePerms(opts: {
 
   const dirInfo = await lstat(opts.projectDir).catch(() => null);
   if (!(dirInfo?.isDirectory() && !dirInfo.isSymbolicLink())) {
-    skipped.push({
+    errors.push({
       path: shown(opts.projectDir, project),
       mode: null,
       reason: ".hack is a symlink or not a directory",

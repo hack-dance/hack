@@ -16,11 +16,12 @@ import { resolveGlobalHackDir } from "./config-paths.ts";
  * (HACK-2165, HACK-3250). Files created by Hack are private (0600) from
  * creation, and a write tightens an existing one; a file that predates that
  * rule, or was made by hand, stays loose until then. Commands that read env
- * layers report it at most once per project per 24 hours, on stderr, so
- * `--json` output on stdout stays valid and repeated `host exec` calls do not
- * spam transcripts.
+ * layers report each loose file at most once per project per 24 hours, on
+ * stderr, so `--json` output on stdout stays valid and repeated `host exec`
+ * calls do not spam transcripts while newly exposed files still warn right
+ * away.
  *
- * Only names and permission bits are inspected; no file is opened.
+ * Only names and permission bits are inspected; no env file is opened.
  */
 
 /** A machine-local env layer: `hack.env.local.yaml`, `hack.env.<overlay>.local.yaml`. */
@@ -39,9 +40,15 @@ export const LOOSE_ENV_LAYER_WARNING_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const LOCAL_LAYER = MACHINE_LOCAL_LAYER_NAME;
 const PLAINTEXT_DOTENV = PLAINTEXT_DOTENV_NAME;
 const THROTTLE_SUBDIR = "env-layer-mode-warnings";
+const MAX_STAMP_BYTES = 16 * 1024;
+
+type ThrottleState = {
+  readonly warnedAt: number;
+  readonly entries: readonly string[];
+};
 
 /** Fallback in-process throttle used only when the stamp file cannot be written. */
-const fallbackReportedAtByProject = new Map<string, number>();
+const fallbackThrottleByProject = new Map<string, ThrottleState>();
 
 // Control and formatting characters a terminal could act on: C0, DEL, C1,
 // line/paragraph separators and bidirectional overrides.
@@ -70,7 +77,17 @@ export function looseEnvLayerWarning(opts: {
   readonly mode: number;
 }): string {
   const mode = (opts.mode & 0o777).toString(8).padStart(4, "0");
-  return `WARN: .hack/${displayPath(opts.name)} holds machine-local env values and is readable by other users (mode ${mode}). Hack makes it 0600 on its next write; to fix it now, run 'hack env fix-perms'.\n`;
+  const holds = PLAINTEXT_DOTENV.test(opts.name)
+    ? "plaintext env values"
+    : "machine-local env values";
+  return `WARN: .hack/${displayPath(opts.name)} holds ${holds} and is readable by other users (mode ${mode}). Hack makes it 0600 on its next write; to fix it now, run 'hack env fix-perms'.\n`;
+}
+
+function looseEntryKey(opts: {
+  readonly name: string;
+  readonly mode: number;
+}): string {
+  return `${(opts.mode & 0o777).toString(8).padStart(4, "0")}\0${opts.name}`;
 }
 
 async function resolveThrottleStampPath(opts: {
@@ -108,10 +125,51 @@ function isWithinThrottleWindow(opts: {
   );
 }
 
+async function readThrottleStamp(
+  stampPath: string
+): Promise<ThrottleState | null> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    handle = await open(stampPath, flags);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_STAMP_BYTES) {
+      return null;
+    }
+    const raw = await handle.readFile({ encoding: "utf8" });
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      !("warnedAt" in parsed) ||
+      !("entries" in parsed)
+    ) {
+      return null;
+    }
+    const { warnedAt, entries } = parsed as {
+      readonly warnedAt: unknown;
+      readonly entries: unknown;
+    };
+    if (
+      typeof warnedAt !== "number" ||
+      !Number.isFinite(warnedAt) ||
+      !Array.isArray(entries) ||
+      !entries.every((item) => typeof item === "string")
+    ) {
+      return null;
+    }
+    return { warnedAt, entries };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 async function writeThrottleStamp(opts: {
   readonly dir: string;
   readonly stampPath: string;
-  readonly now?: number;
+  readonly state: ThrottleState;
 }): Promise<boolean> {
   try {
     await mkdir(opts.dir, { recursive: true, mode: 0o700 });
@@ -123,10 +181,7 @@ async function writeThrottleStamp(opts: {
     const handle = await open(opts.stampPath, flags, 0o600);
     try {
       await handle.chmod(0o600);
-      if (opts.now !== undefined) {
-        const epochSeconds = opts.now / 1000;
-        await handle.utimes(epochSeconds, epochSeconds);
-      }
+      await handle.writeFile(`${JSON.stringify(opts.state)}\n`, "utf8");
     } finally {
       await handle.close();
     }
@@ -142,15 +197,17 @@ export async function clearLooseEnvLayerWarningThrottle(opts: {
   readonly throttleDir?: string;
 }): Promise<void> {
   const { stampPath, key } = await resolveThrottleStampPath(opts);
-  fallbackReportedAtByProject.delete(key);
+  fallbackThrottleByProject.delete(key);
   await unlink(stampPath).catch(() => undefined);
 }
 
 /**
  * Warns at most once per project per 24 hours about machine-local env layers or
  * plaintext `.hack/.env*` files in `projectDir` that are regular files of this
- * user's with group or other permission bits. Best effort: an unreadable
- * directory or read-only state directory never throws.
+ * user's with group or other permission bits. A newly exposed file (or one
+ * whose mode loosened) warns immediately without repeating already-reported
+ * files during the active 24-hour window. Best effort: an unreadable directory
+ * or read-only state directory never throws.
  */
 export async function reportLooseEnvLayerModes(opts: {
   readonly projectDir: string;
@@ -185,29 +242,53 @@ export async function reportLooseEnvLayerModes(opts: {
     projectDir: opts.projectDir,
     throttleDir: opts.throttleDir,
   });
-  const stampInfo = await lstat(stampPath).catch(() => null);
-  if (
-    stampInfo?.isFile() &&
-    isWithinThrottleWindow({ now, lastWarnedMs: stampInfo.mtimeMs })
-  ) {
-    fallbackReportedAtByProject.delete(key);
-    return;
-  }
-  const fallbackLast = fallbackReportedAtByProject.get(key);
-  if (
-    fallbackLast !== undefined &&
-    isWithinThrottleWindow({ now, lastWarnedMs: fallbackLast })
-  ) {
+
+  const diskState = await readThrottleStamp(stampPath);
+  const activeState =
+    diskState &&
+    isWithinThrottleWindow({ now, lastWarnedMs: diskState.warnedAt })
+      ? diskState
+      : (() => {
+          const fallback = fallbackThrottleByProject.get(key);
+          return fallback &&
+            isWithinThrottleWindow({ now, lastWarnedMs: fallback.warnedAt })
+            ? fallback
+            : null;
+        })();
+
+  const alreadyWarned = new Set(activeState?.entries ?? []);
+  const toWarn = loose.filter(
+    (item) => !alreadyWarned.has(looseEntryKey(item))
+  );
+  if (toWarn.length === 0) {
+    if (diskState) {
+      fallbackThrottleByProject.delete(key);
+    }
     return;
   }
 
-  for (const item of loose) {
+  for (const item of toWarn) {
     write(looseEnvLayerWarning(item));
   }
-  const persisted = await writeThrottleStamp({ dir, stampPath, now: opts.now });
+
+  const nextEntries = [
+    ...new Set([
+      ...(activeState?.entries ?? []),
+      ...loose.map((item) => looseEntryKey(item)),
+    ]),
+  ].sort();
+  const nextState: ThrottleState = {
+    warnedAt: activeState?.warnedAt ?? now,
+    entries: nextEntries,
+  };
+  const persisted = await writeThrottleStamp({
+    dir,
+    stampPath,
+    state: nextState,
+  });
   if (persisted) {
-    fallbackReportedAtByProject.delete(key);
+    fallbackThrottleByProject.delete(key);
   } else {
-    fallbackReportedAtByProject.set(key, now);
+    fallbackThrottleByProject.set(key, nextState);
   }
 }

@@ -1374,10 +1374,12 @@ mod linux_runtime {
     /// Pinned non-symlink rootfs mount targets opened relative to `merged_dir`.
     struct PinnedMergedRoot {
         merged_dir: PathBuf,
-        merged_fd: OwnedFd,
+        merged_cstr: CString,
+        merged_dev: libc::dev_t,
+        merged_ino: libc::ino_t,
+        _merged_fd: OwnedFd,
         _dev_fd: OwnedFd,
         _proc_fd: OwnedFd,
-        dev_fd_target: CString,
     }
 
     /// Mount EROFS lower layers, tmpfs writable layer, and OverlayFS merged rootfs under `base_dir`,
@@ -1464,15 +1466,18 @@ mod linux_runtime {
         if ov_rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        guard.push_mount(merged_cstr);
+        guard.push_mount(merged_cstr.clone());
 
         // Pin `merged`, `merged/dev`, and `merged/proc` relative to the trusted root descriptor
         // with `O_NOFOLLOW | O_DIRECTORY` so image symlinks cannot redirect privileged mounts.
         let merged_fd = open_dir_nofollow_cloexec(&merged_dir)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `merged_fd` is a valid open directory fd and `st` is writable.
+        if unsafe { libc::fstat(merged_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         let dev_fd = ensure_pinned_subdir(merged_fd.as_raw_fd(), c"dev")?;
         let proc_fd = ensure_pinned_subdir(merged_fd.as_raw_fd(), c"proc")?;
-        let dev_fd_target = CString::new(format!("/proc/self/fd/{}", dev_fd.as_raw_fd()))
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let overlay_mount_us = overlay_start
             .elapsed()
             .as_micros()
@@ -1481,41 +1486,97 @@ mod linux_runtime {
         Ok((
             PinnedMergedRoot {
                 merged_dir,
-                merged_fd,
+                merged_cstr,
+                merged_dev: st.st_dev,
+                merged_ino: st.st_ino,
+                _merged_fd: merged_fd,
                 _dev_fd: dev_fd,
                 _proc_fd: proc_fd,
-                dev_fd_target,
             },
             erofs_mount_us,
             overlay_mount_us,
         ))
     }
 
-    /// Mount the narrow `/dev` tmpfs onto the pinned `dev_fd_target` and populate standard device
-    /// nodes strictly via `*at` syscalls relative to the mounted directory descriptor.
+    /// Re-open `merged_cstr` inside the child's newly unshared mount namespace and verify its
+    /// `(st_dev, st_ino)` matches the parent-pinned overlay root. Descriptors inherited across
+    /// `unshare(CLONE_NEWNS)` still reference `vfsmount` objects in the parent mount namespace,
+    /// which Linux `mount(2)` rejects with `EINVAL`.
     ///
     /// # Safety
-    /// Must be called only in a single-threaded post-fork child after unsharing the mount namespace.
-    unsafe fn mount_and_populate_pinned_dev(
-        merged_fd: RawFd,
-        dev_fd_target: &CStr,
+    /// Must be called only in a single-threaded post-fork child after `unshare(CLONE_NEWNS)`.
+    unsafe fn reopen_pinned_merged_in_child_ns(
+        merged_cstr: &CStr,
+        expected_dev: libc::dev_t,
+        expected_ino: libc::ino_t,
         err_w: libc::c_int,
-    ) {
+    ) -> RawFd {
+        // SAFETY: Post-fork single-threaded child invoking async-signal-safe syscalls.
+        unsafe {
+            let fd = libc::open(
+                merged_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            if fd < 0 {
+                report_err_and_exit(err_w, STAGE_CHDIR_ROOT);
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 {
+                let saved = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                let _ = libc::close(fd);
+                report_raw_errno_and_exit(err_w, STAGE_CHDIR_ROOT, saved);
+            }
+            if st.st_dev != expected_dev || st.st_ino != expected_ino {
+                let _ = libc::close(fd);
+                report_raw_errno_and_exit(err_w, STAGE_CHDIR_ROOT, libc::EXDEV);
+            }
+            fd
+        }
+    }
+
+    /// Mount the narrow `/dev` tmpfs onto a pinned non-symlink `dev` directory inside the child
+    /// mount namespace and populate standard device nodes strictly via `*at` syscalls.
+    ///
+    /// # Safety
+    /// Must be called only in a single-threaded post-fork child after unsharing the mount namespace
+    /// and reopening `child_merged_fd` in that namespace.
+    unsafe fn mount_and_populate_pinned_dev(child_merged_fd: RawFd, err_w: libc::c_int) {
         // SAFETY: Caller guarantees post-fork single-threaded child context and valid descriptors.
         unsafe {
-            if libc::mount(
+            let dev_fd = libc::openat(
+                child_merged_fd,
+                c"dev".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
+            if dev_fd < 0 {
+                report_err_and_exit(err_w, STAGE_DEV_MOUNT);
+            }
+            if libc::fchdir(dev_fd) != 0 {
+                let saved = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                let _ = libc::close(dev_fd);
+                report_raw_errno_and_exit(err_w, STAGE_DEV_MOUNT, saved);
+            }
+            let mount_rc = libc::mount(
                 c"tmpfs".as_ptr(),
-                dev_fd_target.as_ptr(),
+                c".".as_ptr(),
                 c"tmpfs".as_ptr(),
                 libc::MS_NOSUID | libc::MS_NOEXEC,
                 c"mode=0755,size=65536".as_ptr().cast(),
-            ) != 0
-            {
-                report_err_and_exit(err_w, STAGE_DEV_MOUNT);
+            );
+            let mount_errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            let _ = libc::close(dev_fd);
+            if mount_rc != 0 {
+                report_raw_errno_and_exit(err_w, STAGE_DEV_MOUNT, mount_errno);
             }
 
             let mounted_dev_fd = libc::openat(
-                merged_fd,
+                child_merged_fd,
                 c"dev".as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             );
@@ -2307,7 +2368,6 @@ mod linux_runtime {
             let id_len = input.id.len();
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let merged_fd_raw = pinned_root.merged_fd.as_raw_fd();
             let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (stdout_r, stdout_w) = create_cloexec_pipe()?;
@@ -2361,11 +2421,13 @@ mod linux_runtime {
 
                     let _ = libc::sethostname(id_cstr.as_ptr(), id_len);
 
-                    mount_and_populate_pinned_dev(
-                        merged_fd_raw,
-                        &pinned_root.dev_fd_target,
+                    let child_merged_fd = reopen_pinned_merged_in_child_ns(
+                        &pinned_root.merged_cstr,
+                        pinned_root.merged_dev,
+                        pinned_root.merged_ino,
                         err_pipe_w_fd,
                     );
+                    mount_and_populate_pinned_dev(child_merged_fd, err_pipe_w_fd);
 
                     let gpid = libc::fork();
                     if gpid < 0 {
@@ -2380,7 +2442,7 @@ mod linux_runtime {
                             0,
                         );
 
-                        if libc::fchdir(merged_fd_raw) != 0 {
+                        if libc::fchdir(child_merged_fd) != 0 {
                             report_err_and_exit(err_pipe_w_fd, STAGE_CHDIR_ROOT);
                         }
                         if libc::chroot(c".".as_ptr()) != 0 {
@@ -2563,7 +2625,6 @@ mod linux_runtime {
             let id_len = input.id.len();
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let merged_fd_raw = pinned_root.merged_fd.as_raw_fd();
             let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (pid_r, pid_w) = create_cloexec_pipe()?;
@@ -2609,11 +2670,13 @@ mod linux_runtime {
 
                     let _ = libc::sethostname(id_cstr.as_ptr(), id_len);
 
-                    mount_and_populate_pinned_dev(
-                        merged_fd_raw,
-                        &pinned_root.dev_fd_target,
+                    let child_merged_fd = reopen_pinned_merged_in_child_ns(
+                        &pinned_root.merged_cstr,
+                        pinned_root.merged_dev,
+                        pinned_root.merged_ino,
                         err_w_fd,
                     );
+                    mount_and_populate_pinned_dev(child_merged_fd, err_w_fd);
 
                     let gpid = libc::fork();
                     if gpid < 0 {
@@ -2636,7 +2699,7 @@ mod linux_runtime {
                             attach_self_to_cgroup(cg_procs, err_w_fd);
                         }
 
-                        if libc::fchdir(merged_fd_raw) != 0 {
+                        if libc::fchdir(child_merged_fd) != 0 {
                             report_err_and_exit(err_w_fd, STAGE_CHDIR_ROOT);
                         }
                         if libc::chroot(c".".as_ptr()) != 0 {

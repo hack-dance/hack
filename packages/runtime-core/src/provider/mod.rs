@@ -1,8 +1,10 @@
 //! Experimental WU02 provider boundary; live qualification is reported separately.
 pub mod admission;
 mod agent;
+mod agent_v2;
 mod artifact;
 mod boot_budget;
+pub mod direct_vmm;
 mod pool_layout;
 use pool_layout::PoolLayout;
 mod boot_history;

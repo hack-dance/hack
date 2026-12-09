@@ -1,8 +1,7 @@
 # Env secret security decision and remaining qualification
 
-Status: bounded source review, 2026-10-17, for HACK-1127. This records a
-no-format-change decision and required follow-up, not complete security or
-cryptographic qualification. No real keys or secrets were accessed or migrated.
+This page records Hack's env secret encryption design, threat boundaries, and
+remaining qualification gates.
 
 ## Decision
 
@@ -27,7 +26,7 @@ custody. A recipient-sharing design must first define identities, authenticated
 recipient keys, revocation limits and recovery. No recipient implementation,
 hybrid composition, interoperability or performance claim is made here.
 
-## Envelope v2 for project env values (2026-12, HACK-2878)
+## Envelope v2 for project env values
 
 This supersedes the no-format-change decision above for project env values only.
 The encrypted secret store keeps its v1 envelope.
@@ -134,7 +133,7 @@ that is a fixture boundary, not a product-wide inventory. Local YAML layers can
 also hold plaintext, as can mux temporary payloads and captured background
 output. Existing local YAML modes are preserved, so check them explicitly. The generated
 `.hack/.internal/compose.env.override.yml` must hold `${HACK_ENV_...}` references and no
-value (HACK-1273), and must also be private and ignored. The fixture checks value
+value, and must also be private and ignored. The fixture checks value
 delivery to the exec'd command and the `docker compose` client; it does not
 prove arbitrary output or project-key environment overrides are contained. The
 `HACK_ENV_*` references share global values across services and keep distinct
@@ -180,7 +179,7 @@ ordering model and compatibility gates. It is not a production rotation command.
 
 ## Remaining acceptance
 
-HACK-1127 stays open for a complete backend/export inventory, leakage controls
+Open qualification work covers a complete backend/export inventory, leakage controls
 beyond the synthetic scan (a real engine, application output, crash reports,
 archives, the keychain backend and the native runtime), context binding for the
 accepted cross-context moves, nonce/usage limits, crash-safe paired rotation and

@@ -1144,5 +1144,5 @@ saved complete process metadata and current controller token to stop only the
 captured groups. A missing session requires those groups already absent; a PID
 alone never authorizes a signal. Changed metadata, foreign tokens or an interrupted
 launch without a complete ready/state pair retain evidence and cannot replay the
-process or hooks. Portable real-child controls do not qualify tunnels, guest
-access, or routing; live corpus acceptance remains open.
+process or hooks. These checks run real child processes; they do not cover
+tunnels, guest access or routing.

@@ -78,7 +78,8 @@ A handle contains three text fields. The boot and agent-incarnation IDs each use
 before starting a command. Argv has 1–128 strings of at most 4096 bytes and a
 nonempty executable. Env has at most 128 pairs with unique, nonempty names
 of at most 255 bytes, no equals sign, and values of at most 4096 bytes. Cwd
-is at most 4096 bytes. Initial stdin is at most 32768 bytes.
+is at most 4096 bytes. Initial stdin uses the remaining space in the negotiated
+frame, including its two-byte length. Older agents capped this field at 32768 bytes.
 
 For v2 control-plane messages, every list count and string length is checked
 against its codec bound before heap allocation, and every frame remains bounded

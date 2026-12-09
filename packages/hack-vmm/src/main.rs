@@ -1078,6 +1078,7 @@ where
             let mut root: Option<PathBuf> = None;
             let mut name: Option<String> = None;
             let mut libkrun: Option<PathBuf> = None;
+            let mut data_dir: Option<PathBuf> = None;
             let mut timeout = DEFAULT_MACHINE_START_TIMEOUT;
             let mut json = false;
             while let Some(arg) = iter.next() {
@@ -1099,6 +1100,12 @@ where
                             .next()
                             .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
                         libkrun = Some(PathBuf::from(val));
+                    }
+                    "--data-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--data-dir'".to_owned())?;
+                        data_dir = Some(PathBuf::from(val));
                     }
                     "--timeout-ms" => {
                         let val = iter.next().ok_or_else(|| {
@@ -1122,6 +1129,7 @@ where
                     root,
                     name,
                     libkrun_path,
+                    data_dir,
                     timeout,
                 }),
                 json,
@@ -3020,6 +3028,8 @@ mod tests {
                 "dev1".to_owned(),
                 "--libkrun".to_owned(),
                 "/tmp/libkrun.dylib".to_owned(),
+                "--data-dir".to_owned(),
+                "/tmp/d".to_owned(),
                 "--timeout-ms".to_owned(),
                 "15000".to_owned(),
                 "--json".to_owned(),
@@ -3029,6 +3039,7 @@ mod tests {
                     root: PathBuf::from("/tmp/r"),
                     name: "dev1".to_owned(),
                     libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+                    data_dir: Some(PathBuf::from("/tmp/d")),
                     timeout: Duration::from_millis(15_000),
                 }),
                 json: true,

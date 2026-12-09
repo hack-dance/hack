@@ -194,6 +194,11 @@ if [ "$with_vmm" = true ]; then
   cp .hack-local/native-vmm-target/release/hack-vmm "$vmm_stage/hack-vmm"
   cp .hack-local/native-image-store-target/release/hack-image-store "$vmm_stage/hack-image-store"
   cp .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent "$vmm_stage/hack-vm-agent"
+  # HACK-3170 prototype: opt in with a local archive and independently reviewed
+  # digest. No release URL or production pin has been qualified yet.
+  if [ -n "${HACK_VMM_PROVIDER_ARCHIVE:-}${HACK_VMM_PROVIDER_SHA256:-}" ]; then
+    bun scripts/stage-vmm-libraries.ts "${HACK_VMM_PROVIDER_ARCHIVE:-}" "${HACK_VMM_PROVIDER_SHA256:-}" "$vmm_stage"
+  fi
   chmod 755 "$vmm_stage/hack-vmm" "$vmm_stage/hack-image-store" "$vmm_stage/hack-vm-agent"
   /usr/bin/codesign --force --sign - --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"
   /usr/bin/codesign --verify --strict "$vmm_stage/hack-vmm"
@@ -202,6 +207,9 @@ if [ "$with_vmm" = true ]; then
   (
     cd "$vmm_root"
     shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent > SHA256SUMS
+    if [ -f assets/native/libkrun.dylib ]; then
+      shasum -a 256 assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib assets/native/libkrunfw.dylib >> SHA256SUMS
+    fi
   )
 fi
 if [ "$runtime_only" = true ]; then

@@ -9,6 +9,15 @@ The [standard Apple Silicon installation](../install.md#turn-on-the-native-engin
 includes the native executor and VM provider. Run `hack native setup` to
 prepare your native runtime home.
 
+Phase 3 library delivery is under verification (HACK-3170). The prototype
+candidate builder accepts `HACK_VMM_PROVIDER_ARCHIVE` (a local archive built by
+`scripts/build-vmm-provider-archive.ts`) and `HACK_VMM_PROVIDER_SHA256` (its
+independently reviewed digest). It verifies the archive and stages `libkrun.dylib`,
+`libkrunfw.5.dylib` and `libkrunfw.dylib` beside the sibling bundle's `hack-vmm`.
+No production archive pin or release-workflow acquisition is wired yet; omitting
+these build inputs still produces the incomplete Phase 3 bundle. Runtime setup
+does not acquire these libraries. This prototype is not ready for release.
+
 Setup lists the pinned files, exact compressed sizes, source hosts, hashes and
 destinations before asking once for consent. It verifies the bundled VM provider and downloads and verifies the engine,
 guest network tools, [image builder](#the-image-builder) and Caddy.

@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,6 +22,7 @@ import {
   type TarEntry,
   writeTar,
 } from "../scripts/lib/deterministic-tar.ts";
+import { stageVmmLibraries } from "../scripts/stage-vmm-libraries.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
@@ -45,6 +47,38 @@ function repackArchive(
 }
 
 describe("standalone hack-vmm provider recipe and deterministic archive builder", () => {
+  test("stages verified libraries beside hack-vmm in a fresh bundle without provider state", () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-bundle-"));
+    try {
+      const inputs = writeStagedInputs(join(root, "inputs"));
+      const built = buildVmmProviderArchive({
+        outDir: join(root, "archive"),
+        ...inputs,
+      });
+      const destination = join(root, "candidate.vmm/assets/native");
+      mkdirSync(destination, { recursive: true });
+      writeFileSync(join(destination, "hack-vmm"), "fixture-binary");
+      const stage = (sha256: string) =>
+        stageVmmLibraries({ archive: built.archivePath, sha256, destination });
+      expect(() => stage("PLACEHOLDER_NOT_A_REAL_PIN")).toThrow("SHA-256");
+      expect(() => stage("0".repeat(64))).toThrow("SHA-256 mismatch");
+      expect(existsSync(join(destination, "libkrun.dylib"))).toBe(false);
+      stage(built.archiveSha256);
+      expect(readFileSync(join(destination, "libkrun.dylib"))).toEqual(
+        readFileSync(inputs.libkrunPath)
+      );
+      for (const name of ["libkrunfw.5.dylib", "libkrunfw.dylib"]) {
+        const path = join(destination, name);
+        expect(statSync(path).isFile()).toBe(true);
+        expect(readFileSync(path)).toEqual(readFileSync(inputs.libkrunfwPath));
+      }
+      expect(existsSync(join(root, "providers"))).toBe(false);
+      expect(() => stage(built.archiveSha256)).toThrow("EEXIST");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("hack-vmm.json recipe defines standalone provider archive with zero upstream legacy dependency", () => {
     const recipePath = join(patchesDir, "hack-vmm.json");
     const raw = JSON.parse(readFileSync(recipePath, "utf8")) as Record<

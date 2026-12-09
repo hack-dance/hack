@@ -208,6 +208,10 @@ import {
 } from "../lib/doctor-worktree.ts";
 import { parseDotEnv } from "../lib/env.ts";
 import {
+  formatStaleEnvSummary,
+  inspectComposeInstanceEnvFreshness,
+} from "../lib/env-freshness.ts";
+import {
   applyEnvMigration,
   previewEnvMigration,
 } from "../lib/env-migration.ts";
@@ -344,6 +348,7 @@ import {
   findOrphanRuntimeProjects,
   scopeRuntimeHygieneToProject,
 } from "../lib/project-runtime-hygiene.ts";
+import { readProjectRuntimeState } from "../lib/project-runtime-state.ts";
 import {
   findDeadProjectRegistrations,
   readProjectsRegistry,
@@ -648,6 +653,7 @@ const PROXY_NETWORK_CHECK = "proxy network";
 
 /** Doctor check for a missing or outdated committed `.hack/.gitignore`. */
 const HACK_GITIGNORE_CHECK = "hack gitignore";
+const ENV_FRESHNESS_CHECK = "env freshness";
 
 const DOCTOR_SUMMARY_GROUPS = [
   {
@@ -737,6 +743,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "generated files",
       HACK_GITIGNORE_CHECK,
       ENV_OVERRIDE_COVERAGE_CHECK,
+      ENV_FRESHNESS_CHECK,
     ]),
   },
   {
@@ -1427,6 +1434,7 @@ async function collectDoctorProjectChecks(opts: {
     ...(await runProjectChecks({
       progress: s,
       startDir,
+      commandPath: args.options.path ?? null,
       adopted,
       projectFound: projectCtx.status === "ok",
       dockerOk: opts.results.some(
@@ -4395,11 +4403,12 @@ async function findComposeEnvAtRestProject(opts: {
 async function runProjectChecks(opts: {
   readonly progress: DoctorProgress;
   readonly startDir: string;
+  readonly commandPath?: string | null;
   readonly adopted: DoctorAdoptedProject | null;
   readonly projectFound: boolean;
   readonly dockerOk: boolean;
 }): Promise<TimedCheckResult[]> {
-  const { progress: s, startDir, adopted, dockerOk } = opts;
+  const { progress: s, startDir, commandPath, adopted, dockerOk } = opts;
   if (adopted) {
     return await runAdoptedProjectChecks({ progress: s, adopted, startDir });
   }
@@ -4535,6 +4544,19 @@ async function runProjectChecks(opts: {
       ENV_OVERRIDE_COVERAGE_CHECK,
       () => checkEnvOverrideCoverage({ startDir, dockerOk }),
       { timeoutMs: 20_000 }
+    )
+  );
+  results.push(
+    await runCheck(
+      s,
+      ENV_FRESHNESS_CHECK,
+      () =>
+        checkProjectEnvFreshness({
+          startDir,
+          dockerOk,
+          commandPath: commandPath ?? null,
+        }),
+      { timeoutMs: 10_000 }
     )
   );
   results.push(
@@ -4828,6 +4850,145 @@ async function checkWorktreeInstanceCollisions({
     name,
     status: "ok",
     message: "No cross-checkout instances running",
+  };
+}
+
+async function checkProjectEnvFreshness(opts: {
+  readonly startDir: string;
+  readonly dockerOk: boolean;
+  readonly commandPath: string | null;
+}): Promise<CheckResult> {
+  const name = ENV_FRESHNESS_CHECK;
+  const ctx = await findProjectContext(opts.startDir);
+  if (!ctx) {
+    return {
+      name,
+      status: "warn",
+      message: `Skipped (no ${HACK_PROJECT_DIR_PRIMARY}/ found)`,
+    };
+  }
+  if (!opts.dockerOk) {
+    return {
+      name,
+      status: "ok",
+      message: "Skipped (Docker unavailable)",
+    };
+  }
+
+  const entries = await readProjectRuntimeState({ projectDir: ctx.projectDir });
+  if (entries.length === 0) {
+    return {
+      name,
+      status: "ok",
+      message: "No running project instances",
+    };
+  }
+
+  const runtime = await readRuntimeProjects({ includeGlobal: false });
+  if (!runtime.ok) {
+    return {
+      name,
+      status: "warn",
+      message: `Skipped (${runtime.error})`,
+    };
+  }
+
+  const baseProjectName = await resolveDoctorBaseProjectName(ctx);
+  const config = await readProjectConfig(ctx);
+  const runtimeByProject = new Map(
+    runtime.runtime.map((project) => [project.project, project])
+  );
+
+  let runningInstances = 0;
+  const staleInstances: Array<{
+    readonly label: string;
+    readonly summary: string;
+    readonly applyCommand: string;
+  }> = [];
+
+  for (const entry of entries) {
+    const runtimeProject = runtimeByProject.get(entry.composeProject);
+    if (!runtimeProject) {
+      continue;
+    }
+    const runningServices = Array.from(runtimeProject.services.values())
+      .filter((service) =>
+        service.containers.some(
+          (container) => container.state.trim().toLowerCase() === "running"
+        )
+      )
+      .map((service) => service.service);
+    if (runningServices.length === 0) {
+      continue;
+    }
+    runningInstances += 1;
+
+    let branch: string | null = null;
+    if (entry.launchBranch !== undefined) {
+      branch = entry.launchBranch;
+    } else if (
+      entry.composeProject !== baseProjectName &&
+      entry.composeProject.startsWith(`${baseProjectName}--`)
+    ) {
+      branch = entry.composeProject.slice(baseProjectName.length + 2) || null;
+    }
+
+    const freshness = await inspectComposeInstanceEnvFreshness({
+      projectRoot: ctx.projectRoot,
+      projectDir: ctx.projectDir,
+      composeFile: ctx.composeFile,
+      composeProject: entry.composeProject,
+      branch,
+      projectName: config.name ?? baseProjectName,
+      commandPath: opts.commandPath,
+      runningServices,
+    }).catch(() => null);
+
+    if (freshness?.stale && freshness.applyCommand) {
+      staleInstances.push({
+        label: branch ? `branch ${branch}` : "base",
+        summary: formatStaleEnvSummary(freshness),
+        applyCommand: freshness.applyCommand,
+      });
+    }
+  }
+
+  if (runningInstances === 0) {
+    return {
+      name,
+      status: "ok",
+      message: "No running project instances",
+    };
+  }
+  if (staleInstances.length === 0) {
+    return {
+      name,
+      status: "ok",
+      message:
+        runningInstances === 1
+          ? "Running instance env is up to date"
+          : `All ${runningInstances} running instances' env are up to date`,
+    };
+  }
+  if (staleInstances.length === 1) {
+    const [only] = staleInstances;
+    if (only) {
+      const prefix = only.label === "base" ? "" : `Instance ${only.label}: `;
+      return {
+        name,
+        status: "warn",
+        message: `${prefix}${only.summary}. Run: ${only.applyCommand}`,
+      };
+    }
+  }
+  return {
+    name,
+    status: "warn",
+    message: staleInstances
+      .map(
+        (item) => `${item.label}: ${item.summary} (run: ${item.applyCommand})`
+      )
+      .join("; "),
   };
 }
 

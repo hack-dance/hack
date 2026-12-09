@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import {
@@ -18,7 +18,10 @@ import {
   parseProjectSelectorOption,
   resolveRegisteredProjectOption,
 } from "../cli/project-selector.ts";
-import { PROJECT_COMPOSE_FILENAME } from "../constants.ts";
+import {
+  HACK_PROJECT_DIR_PRIMARY,
+  PROJECT_COMPOSE_FILENAME,
+} from "../constants.ts";
 import { requestDaemonJson } from "../daemon/client.ts";
 import {
   type AutostartGlobalView,
@@ -33,6 +36,14 @@ import {
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { readComposeProvider } from "../lib/compose-provider.ts";
+import {
+  formatStaleEnvSummary,
+  type InstanceEnvFreshness,
+  inspectComposeInstanceEnvFreshness,
+  inspectNativeInstanceEnvFreshness,
+  serializePsEnvFreshness,
+  serializeStatusEnvFreshness,
+} from "../lib/env-freshness.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
 import { noteBrowserTargetsForLocalNetworkHint } from "../lib/local-network-hint.ts";
@@ -577,6 +588,7 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
   const selector = parseProjectFilter(args.options.project);
   await touchCwdProjectRegistration({ cwd: ctx.cwd });
   return await runProjects({
+    cwd: ctx.cwd,
     selector,
     includeGlobal: args.options.includeGlobal === true,
     includeUnregistered: args.options.all === true,
@@ -695,7 +707,34 @@ async function runNativeStatus(opts: {
         projectRoot: project.projectRoot,
         composeFile: project.composeFile,
       });
-  const withImageTags = imageTags.length ? { ...result, imageTags } : result;
+  const nativeRunningServices = [
+    ...new Set(
+      result.items.flatMap((item) =>
+        item.state === "running" ? [item.service] : []
+      )
+    ),
+  ];
+  const nativeEnvFreshness =
+    result.run && nativeRunningServices.length > 0
+      ? await inspectNativeInstanceEnvFreshness({
+          projectRoot: project.projectRoot,
+          projectDir: project.projectDir,
+          composeFile: project.composeFile,
+          owner: "image",
+          branch,
+          run: result.run,
+          projectName: cfg.name,
+          commandProject: opts.projectOpt ?? null,
+          runningServices: nativeRunningServices,
+        }).catch(() => null)
+      : null;
+  const withImageTags = {
+    ...result,
+    ...(imageTags.length ? { imageTags } : {}),
+    ...(nativeEnvFreshness
+      ? { env: serializePsEnvFreshness(nativeEnvFreshness) }
+      : {}),
+  };
   const registry = await (opts.readRegistry ?? readProjectsRegistry)();
   const registration = registry.projects.find(
     (entry) =>
@@ -738,6 +777,7 @@ async function runNativeStatus(opts: {
 }
 
 async function runProjects(opts: {
+  readonly cwd?: string;
   /**
    * Parsed `--project` filter. Its `name` is used only for in-process
    * matching; output and the daemon query see `resolveListingFilter` instead.
@@ -813,6 +853,15 @@ async function runProjects(opts: {
       includeUnregistered: opts.includeUnregistered,
     })
   );
+  const envFreshnessByName =
+    opts.status && !opts.summary && runtime.ok
+      ? await profiler.measure("env_freshness_ms", () =>
+          buildStatusEnvFreshnessByName({
+            views,
+            cwd: opts.cwd ?? process.cwd(),
+          })
+        )
+      : new Map<string, ProjectStatusEnvFreshness>();
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })
@@ -841,6 +890,7 @@ async function runProjects(opts: {
       runtime,
       views,
       metaByName,
+      envFreshnessByName,
     });
     return 0;
   }
@@ -925,6 +975,7 @@ async function runProjects(opts: {
         caddyIp,
         runtimeOk: runtime.ok,
         meta: opts.meta ? (metaByName.get(p.name) ?? null) : null,
+        envFreshness: envFreshnessByName.get(p.name) ?? null,
       });
     }
   }
@@ -1058,22 +1109,30 @@ async function outputDaemonProjects({
     });
     const composeProvider =
       opts.status || hasComposeRow(payload.projects) ? await provider() : null;
+    const rawProjects = Array.isArray(payload.projects)
+      ? payload.projects.map((row: unknown) =>
+          isRecord(row)
+            ? {
+                ...row,
+                provider: row.engine === "compose" ? composeProvider : null,
+              }
+            : row
+        )
+      : payload.projects;
+    const projects =
+      opts.status && !opts.summary && Array.isArray(rawProjects)
+        ? await overlayStatusEnvFreshness({
+            rows: rawProjects,
+            cwd: opts.cwd ?? process.cwd(),
+          })
+        : rawProjects;
     writeProfiledProjects({
       payload: {
         ...payload,
         ...(opts.status
           ? { ...activeRuntimeEngine(), provider: composeProvider }
           : {}),
-        projects: Array.isArray(payload.projects)
-          ? payload.projects.map((row: unknown) =>
-              isRecord(row)
-                ? {
-                    ...row,
-                    provider: row.engine === "compose" ? composeProvider : null,
-                  }
-                : row
-            )
-          : payload.projects,
+        projects,
       },
       profiler,
       started,
@@ -1181,6 +1240,283 @@ type RuntimeRecoveryNotice = {
   readonly lines: readonly string[];
 };
 
+type ProjectStatusEnvFreshness = {
+  readonly base: InstanceEnvFreshness | null;
+  readonly branches: ReadonlyMap<string, InstanceEnvFreshness>;
+};
+
+function isPathInsideDir(targetPath: string, rootDir: string): boolean {
+  const rel = relative(resolve(rootDir), resolve(targetPath));
+  return rel === "" || !(rel.startsWith("..") || rel.startsWith("/"));
+}
+
+function resolveRuntimeCheckoutPaths(opts: {
+  readonly workingDir: string | null | undefined;
+  readonly fallbackRepoRoot: string;
+  readonly fallbackProjectDir: string;
+}): { readonly projectRoot: string; readonly projectDir: string } {
+  const workingDir = opts.workingDir?.trim();
+  if (!workingDir) {
+    return {
+      projectRoot: opts.fallbackRepoRoot,
+      projectDir: opts.fallbackProjectDir,
+    };
+  }
+  const resolved = resolve(workingDir);
+  if (basename(resolved) === HACK_PROJECT_DIR_PRIMARY) {
+    return {
+      projectRoot: dirname(resolved),
+      projectDir: resolved,
+    };
+  }
+  return {
+    projectRoot: opts.fallbackRepoRoot,
+    projectDir: opts.fallbackProjectDir,
+  };
+}
+
+function runningServicesFromRuntimeProject(
+  runtime: RuntimeProject | null | undefined
+): readonly string[] {
+  if (!runtime) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const [service, info] of runtime.services.entries()) {
+    if (info.containers.some((container) => container.state === "running")) {
+      out.push(service);
+    }
+  }
+  return out;
+}
+
+function runningServicesFromSerializedRuntime(
+  runtime: unknown
+): readonly string[] {
+  if (!(isRecord(runtime) && Array.isArray(runtime.services))) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const svc of runtime.services) {
+    if (!isRecord(svc) || typeof svc.service !== "string") {
+      continue;
+    }
+    const containers = Array.isArray(svc.containers) ? svc.containers : [];
+    const hasRunning = containers.some(
+      (container) => isRecord(container) && container.state === "running"
+    );
+    if (hasRunning) {
+      out.push(svc.service);
+    }
+  }
+  return out;
+}
+
+async function buildStatusEnvFreshnessByName(opts: {
+  readonly views: readonly ProjectView[];
+  readonly cwd: string;
+}): Promise<Map<string, ProjectStatusEnvFreshness>> {
+  const out = new Map<string, ProjectStatusEnvFreshness>();
+  await Promise.all(
+    opts.views.map(async (view) => {
+      if (
+        view.kind !== "registered" ||
+        !view.repoRoot ||
+        !view.projectDir ||
+        view.inputDiagnostic ||
+        view.projectFormat === "native"
+      ) {
+        return;
+      }
+      const baseComposeProject = view.composeProject ?? view.name;
+      const baseRunning = runningServicesFromRuntimeProject(view.runtime);
+      const baseCheckout = resolveRuntimeCheckoutPaths({
+        workingDir: view.runtime?.workingDir,
+        fallbackRepoRoot: view.repoRoot,
+        fallbackProjectDir: view.projectDir,
+      });
+      const baseCommandProject = isPathInsideDir(
+        opts.cwd,
+        baseCheckout.projectRoot
+      )
+        ? null
+        : view.name;
+      const base =
+        baseRunning.length > 0
+          ? await inspectComposeInstanceEnvFreshness({
+              projectRoot: baseCheckout.projectRoot,
+              projectDir: baseCheckout.projectDir,
+              composeProject: baseComposeProject,
+              branch: null,
+              projectName: view.name,
+              commandProject: baseCommandProject,
+              runningServices: baseRunning,
+              allServiceNames: view.definedServices ?? undefined,
+            }).catch(() => null)
+          : null;
+
+      const branches = new Map<string, InstanceEnvFreshness>();
+      await Promise.all(
+        view.branchRuntime.map(async (entry) => {
+          const running = runningServicesFromRuntimeProject(entry.runtime);
+          if (running.length === 0) {
+            return;
+          }
+          const checkout = resolveRuntimeCheckoutPaths({
+            workingDir: entry.runtime.workingDir,
+            fallbackRepoRoot: view.repoRoot ?? baseCheckout.projectRoot,
+            fallbackProjectDir: view.projectDir ?? baseCheckout.projectDir,
+          });
+          const commandProject = isPathInsideDir(opts.cwd, checkout.projectRoot)
+            ? null
+            : view.name;
+          const composeProject =
+            entry.composeProject ?? `${baseComposeProject}--${entry.branch}`;
+          const freshness = await inspectComposeInstanceEnvFreshness({
+            projectRoot: checkout.projectRoot,
+            projectDir: checkout.projectDir,
+            composeProject,
+            branch: entry.branch,
+            projectName: view.name,
+            commandProject,
+            runningServices: running,
+            allServiceNames: view.definedServices ?? undefined,
+          }).catch(() => null);
+          if (freshness) {
+            branches.set(entry.branch, freshness);
+          }
+        })
+      );
+
+      if (base !== null || branches.size > 0) {
+        out.set(view.name, { base, branches });
+      }
+    })
+  );
+  return out;
+}
+
+async function overlayStatusEnvFreshness(opts: {
+  readonly rows: readonly unknown[];
+  readonly cwd: string;
+}): Promise<readonly unknown[]> {
+  return await Promise.all(
+    opts.rows.map(async (row) => {
+      if (
+        !isRecord(row) ||
+        row.kind !== "registered" ||
+        typeof row.name !== "string" ||
+        typeof row.repo_root !== "string" ||
+        typeof row.project_dir !== "string" ||
+        row.input_diagnostic ||
+        row.engine === "native"
+      ) {
+        return row;
+      }
+      const baseComposeProject =
+        typeof row.compose_project === "string" && row.compose_project
+          ? row.compose_project
+          : row.name;
+      const baseRunning = runningServicesFromSerializedRuntime(row.runtime);
+      const baseWorkingDir =
+        isRecord(row.runtime) && typeof row.runtime.working_dir === "string"
+          ? row.runtime.working_dir
+          : null;
+      const baseCheckout = resolveRuntimeCheckoutPaths({
+        workingDir: baseWorkingDir,
+        fallbackRepoRoot: row.repo_root,
+        fallbackProjectDir: row.project_dir,
+      });
+      const baseCommandProject = isPathInsideDir(
+        opts.cwd,
+        baseCheckout.projectRoot
+      )
+        ? null
+        : row.name;
+      const baseFreshness =
+        baseRunning.length > 0
+          ? await inspectComposeInstanceEnvFreshness({
+              projectRoot: baseCheckout.projectRoot,
+              projectDir: baseCheckout.projectDir,
+              composeProject: baseComposeProject,
+              branch: null,
+              projectName: row.name,
+              commandProject: baseCommandProject,
+              runningServices: baseRunning,
+            }).catch(() => null)
+          : null;
+
+      const rawBranches = Array.isArray(row.branch_runtime)
+        ? row.branch_runtime
+        : null;
+      const branchRuntime = rawBranches
+        ? await Promise.all(
+            rawBranches.map(async (branchRow) => {
+              if (
+                !isRecord(branchRow) ||
+                typeof branchRow.branch !== "string"
+              ) {
+                return branchRow;
+              }
+              const running = runningServicesFromSerializedRuntime(
+                branchRow.runtime
+              );
+              if (running.length === 0) {
+                return branchRow;
+              }
+              const workingDir =
+                isRecord(branchRow.runtime) &&
+                typeof branchRow.runtime.working_dir === "string"
+                  ? branchRow.runtime.working_dir
+                  : null;
+              const checkout = resolveRuntimeCheckoutPaths({
+                workingDir,
+                fallbackRepoRoot: row.repo_root as string,
+                fallbackProjectDir: row.project_dir as string,
+              });
+              const commandProject = isPathInsideDir(
+                opts.cwd,
+                checkout.projectRoot
+              )
+                ? null
+                : (row.name as string);
+              const composeProject =
+                typeof branchRow.compose_project === "string" &&
+                branchRow.compose_project
+                  ? branchRow.compose_project
+                  : `${baseComposeProject}--${branchRow.branch}`;
+              const freshness = await inspectComposeInstanceEnvFreshness({
+                projectRoot: checkout.projectRoot,
+                projectDir: checkout.projectDir,
+                composeProject,
+                branch: branchRow.branch,
+                projectName: row.name as string,
+                commandProject,
+                runningServices: running,
+              }).catch(() => null);
+              return freshness
+                ? {
+                    ...branchRow,
+                    env_freshness: serializeStatusEnvFreshness(freshness),
+                  }
+                : branchRow;
+            })
+          )
+        : undefined;
+
+      return {
+        ...row,
+        ...(baseFreshness
+          ? { env_freshness: serializeStatusEnvFreshness(baseFreshness) }
+          : {}),
+        ...(branchRuntime !== undefined
+          ? { branch_runtime: branchRuntime }
+          : {}),
+      };
+    })
+  );
+}
+
 function outputProjectsJson(opts: {
   readonly status: boolean;
   readonly provider: string | null;
@@ -1201,6 +1537,7 @@ function outputProjectsJson(opts: {
   readonly runtime: Awaited<ReturnType<typeof readRuntimeProjects>>;
   readonly views: readonly ProjectView[];
   readonly metaByName: ReadonlyMap<string, ProjectMeta>;
+  readonly envFreshnessByName?: ReadonlyMap<string, ProjectStatusEnvFreshness>;
 }): void {
   const runtimeMeta = formatRuntimeMeta({ runtime: opts.runtime });
   const payload = {
@@ -1233,24 +1570,59 @@ function outputProjectsJson(opts: {
     runtime_repair_outcome: runtimeMeta.lastRepairOutcome,
     runtime_next_step: runtimeMeta.nextStep,
     projects: opts.profiler.measureSync("projection_ms", () =>
-      opts.views.map((view) => ({
-        ...(opts.summary
+      opts.views.map((view) => {
+        const serialized = opts.summary
           ? serializeProjectSummary(view)
-          : serializeProjectView(view)),
-        provider:
-          view.engineSelection?.engine === "compose" ? opts.provider : null,
-        autostart: serializeProjectAutostart(view.autostart, {
-          globallyPaused: opts.autostartGlobal.paused,
-          starting:
-            (opts.autostartGlobal.login_run.in_progress ||
-              opts.autostartGlobal.login_run.waiting_for_engine) &&
-            view.projectId !== undefined &&
-            opts.autostartGlobal.login_run.pending.includes(view.projectId),
-        }),
-        ...(opts.includeMeta
-          ? { meta: opts.metaByName.get(view.name) ?? null }
-          : {}),
-      }))
+          : serializeProjectView(view);
+        const freshness = opts.summary
+          ? undefined
+          : opts.envFreshnessByName?.get(view.name);
+        const branchRuntime =
+          freshness &&
+          freshness.branches.size > 0 &&
+          Array.isArray(serialized.branch_runtime)
+            ? serialized.branch_runtime.map((branchRow: unknown) => {
+                if (
+                  !isRecord(branchRow) ||
+                  typeof branchRow.branch !== "string"
+                ) {
+                  return branchRow;
+                }
+                const branchFreshness = freshness.branches.get(
+                  branchRow.branch
+                );
+                return branchFreshness
+                  ? {
+                      ...branchRow,
+                      env_freshness:
+                        serializeStatusEnvFreshness(branchFreshness),
+                    }
+                  : branchRow;
+              })
+            : undefined;
+        return {
+          ...serialized,
+          ...(freshness?.base
+            ? { env_freshness: serializeStatusEnvFreshness(freshness.base) }
+            : {}),
+          ...(branchRuntime !== undefined
+            ? { branch_runtime: branchRuntime }
+            : {}),
+          provider:
+            view.engineSelection?.engine === "compose" ? opts.provider : null,
+          autostart: serializeProjectAutostart(view.autostart, {
+            globallyPaused: opts.autostartGlobal.paused,
+            starting:
+              (opts.autostartGlobal.login_run.in_progress ||
+                opts.autostartGlobal.login_run.waiting_for_engine) &&
+              view.projectId !== undefined &&
+              opts.autostartGlobal.login_run.pending.includes(view.projectId),
+          }),
+          ...(opts.includeMeta
+            ? { meta: opts.metaByName.get(view.name) ?? null }
+            : {}),
+        };
+      })
     ),
   };
   writeProfiledProjects({
@@ -1313,12 +1685,22 @@ async function renderProjectDetails(opts: {
   readonly caddyIp: string | null;
   readonly runtimeOk: boolean;
   readonly meta: ProjectMeta | null;
+  readonly envFreshness?: ProjectStatusEnvFreshness | null;
 }): Promise<void> {
   const p = opts.project;
   await display.section(p.name);
 
   const meta: Array<readonly [string, string]> = [];
   meta.push(["Status", p.status]);
+  if (
+    opts.envFreshness?.base?.stale &&
+    opts.envFreshness.base.applyCommand !== null
+  ) {
+    meta.push([
+      "Env",
+      `stale (${formatStaleEnvSummary(opts.envFreshness.base)}) — apply with: ${opts.envFreshness.base.applyCommand}`,
+    ]);
+  }
   if (p.inputDiagnostic) {
     meta.push(["Input diagnostic", p.inputDiagnostic.message]);
   }
@@ -1397,26 +1779,43 @@ async function renderProjectDetails(opts: {
   }
 
   if (opts.runtimeOk && p.branchRuntime.length > 0) {
-    const branchRows = p.branchRuntime
+    const sortedBranches = p.branchRuntime
       .slice()
-      .sort((a, b) => a.branch.localeCompare(b.branch))
-      .map((entry) => {
-        const running = countRunningServices(entry.runtime);
-        const total = entry.runtime.services.size;
-        const state = summarizeServiceState({ running, total });
-        return [
-          entry.branch,
-          state,
-          `${running}/${total}`,
-          entry.runtime.workingDir ?? "",
-        ] as const;
-      });
+      .sort((a, b) => a.branch.localeCompare(b.branch));
+    const branchRows = sortedBranches.map((entry) => {
+      const running = countRunningServices(entry.runtime);
+      const total = entry.runtime.services.size;
+      const state = summarizeServiceState({ running, total });
+      return [
+        entry.branch,
+        state,
+        `${running}/${total}`,
+        entry.runtime.workingDir ?? "",
+      ] as const;
+    });
 
     await display.section("Branch instances");
     await display.table({
       columns: ["Branch", "State", "Services", "Working Dir"],
       rows: branchRows,
     });
+
+    const staleBranchLines = sortedBranches.flatMap((entry) => {
+      const freshness = opts.envFreshness?.branches.get(entry.branch);
+      if (!(freshness?.stale && freshness.applyCommand)) {
+        return [];
+      }
+      return [
+        `Branch "${entry.branch}": ${formatStaleEnvSummary(freshness)}. Apply with: ${freshness.applyCommand}`,
+      ];
+    });
+    if (staleBranchLines.length > 0) {
+      await display.panel({
+        title: "Stale branch env",
+        tone: "warn",
+        lines: staleBranchLines,
+      });
+    }
   }
 }
 

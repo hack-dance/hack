@@ -21,7 +21,13 @@ import {
   parseMaterializeScopeOption,
 } from "../cli/env-arguments.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
-import { optEnv, optJson, optPath, optProject } from "../cli/options.ts";
+import {
+  optBranch,
+  optEnv,
+  optJson,
+  optPath,
+  optProject,
+} from "../cli/options.ts";
 import {
   parseProjectSelectorOption,
   resolveRegisteredProjectOption,
@@ -94,6 +100,7 @@ import {
   findProjectContext,
   parseEnvConfigSelection,
   resolveEffectiveProjectName,
+  sanitizeBranchSlug,
   sanitizeProjectSlug,
 } from "../lib/project.ts";
 import {
@@ -449,9 +456,9 @@ const explainSpec = defineCommand({
 
 const applySpec = defineCommand({
   name: "apply",
-  summary: "Recreate one service with its resolved env",
+  summary: "Recreate services with their resolved env",
   group: "Project",
-  options: [optPath, optProject, optEnv, optJson, optService],
+  options: [optPath, optProject, optBranch, optEnv, optJson, optService],
   positionals: [],
   subcommands: [],
 } as const);
@@ -2089,26 +2096,38 @@ const handleEnvApply: CommandHandlerFor<typeof applySpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  // Validate --env and --service before project discovery so value-bearing
+  // arguments are refused without echoing them or touching project files.
+  const envName = resolveRequestedEnvName({ envOption: args.options.env });
   const service = parseApplyServiceOption({
     serviceName: args.options.service,
   });
-  const envName = resolveRequestedEnvName({ envOption: args.options.env });
   const project = await resolveProjectForEnv({
     ctx,
     pathOpt: args.options.path,
     projectOpt: args.options.project,
   });
-  // The same CLI restarts the service: a different `hack` on PATH may not
+  const trimmedBranch = args.options.branch?.trim() ?? "";
+  let branchArg: string | null = null;
+  if (trimmedBranch.length > 0) {
+    branchArg = trimmedBranch.startsWith("-")
+      ? sanitizeBranchSlug(trimmedBranch) || "branch"
+      : trimmedBranch;
+  }
+  // The same CLI restarts the instance: a different `hack` on PATH may not
   // read this project at all (HACK-2927).
   const invocation = await resolveHackInvocation({ self: true });
   const command = [
     invocation.bin,
     ...invocation.args,
     "restart",
-    service,
+    ...(service ? [service] : []),
     "--path",
     project.projectRoot,
   ];
+  if (branchArg !== null) {
+    command.push("--branch", branchArg);
+  }
   // Forward only the validated selection, never the raw argument.
   if (envName !== undefined) {
     command.push("--env", envName ?? "base");

@@ -1,0 +1,413 @@
+import { expect, test } from "bun:test";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import {
+  checkMcpHackConfigs,
+  inspectHackBinaries,
+  isOlderHackVersion,
+  parseHackVersionOutput,
+} from "../src/commands/doctor-hack-binaries.ts";
+import { HACK_VERSION } from "../src/lib/hack-version.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
+
+async function writeFakeHackBinary(opts: {
+  readonly dir: string;
+  readonly version: string;
+  readonly name?: string;
+  readonly mode?: number;
+  readonly sentinelFile?: string;
+}): Promise<string> {
+  await mkdir(opts.dir, { recursive: true });
+  const target = join(opts.dir, opts.name ?? "hack");
+  const sentinelLine = opts.sentinelFile
+    ? `printf called > ${JSON.stringify(opts.sentinelFile)}\n`
+    : "";
+  await writeFile(
+    target,
+    `#!/bin/sh\n${sentinelLine}printf 'hack %s\\n' ${JSON.stringify(opts.version)}\n`,
+    { mode: 0o755 }
+  );
+  if (opts.mode !== undefined) {
+    await chmod(target, opts.mode);
+  }
+  return target;
+}
+
+test("parseHackVersionOutput and isOlderHackVersion handle stable and prerelease versions", () => {
+  expect(parseHackVersionOutput("hack 0.5.0-next.35\n")).toBe("0.5.0-next.35");
+  expect(parseHackVersionOutput("v0.4.12 (abc123)\n")).toBe("0.4.12");
+  expect(parseHackVersionOutput("no version here\n")).toBeNull();
+
+  expect(isOlderHackVersion("0.4.9", "0.5.0-next.35")).toBe(true);
+  expect(isOlderHackVersion("0.5.0-next.34", "0.5.0-next.35")).toBe(true);
+  expect(isOlderHackVersion("0.5.0-next.35", "0.5.0-next.35")).toBe(false);
+  expect(isOlderHackVersion("0.5.0", "0.5.0-next.35")).toBe(false);
+  expect(isOlderHackVersion(null, "0.5.0-next.35")).toBe(false);
+});
+
+test("inspectHackBinaries lists every PATH hack in order, collapses symlinks, and warns on an older second binary", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-bins-"));
+  try {
+    const bin1 = join(root, "bin1");
+    const bin1Alias = join(root, "bin1-alias");
+    const bin2 = join(root, "bin2");
+    const hackHome = join(root, "hack-home");
+
+    const currentBin = await writeFakeHackBinary({
+      dir: bin1,
+      version: "0.5.0",
+    });
+    await mkdir(bin1Alias, { recursive: true });
+    await symlink(currentBin, join(bin1Alias, "hack"));
+    await writeFakeHackBinary({
+      dir: bin2,
+      version: "0.4.2",
+    });
+
+    const inspection = await inspectHackBinaries({
+      path: [bin1, bin1Alias, bin2].join(delimiter),
+      hackHome,
+      userHome: root,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+
+    expect(inspection.check.status).toBe("warn");
+    expect(inspection.check.message).toContain("0.4.2");
+    expect(inspection.check.message).toContain("0.5.0");
+    expect(inspection.report.olderCount).toBe(1);
+    // Symlink to bin1/hack collapses to the first PATH entry.
+    expect(inspection.report.pathBinaries).toHaveLength(2);
+    expect(inspection.report.pathBinaries[0]).toMatchObject({
+      path: "~/bin1/hack",
+      version: "0.5.0",
+      older: false,
+      current: true,
+    });
+    expect(inspection.report.pathBinaries[1]).toMatchObject({
+      path: "~/bin2/hack",
+      version: "0.4.2",
+      older: true,
+      current: false,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("inspectHackBinaries flags hack-home bin/hack pointing to a different install or dangling symlink", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-homebin-"));
+  try {
+    const bin1 = join(root, "bin1");
+    const otherBin = join(root, "other");
+    const hackHome = join(root, "hack-home");
+    const currentBin = await writeFakeHackBinary({
+      dir: bin1,
+      version: "0.5.0",
+    });
+    const staleTarget = await writeFakeHackBinary({
+      dir: otherBin,
+      version: "0.4.8",
+    });
+
+    await mkdir(join(hackHome, "bin"), { recursive: true });
+    const homeBin = join(hackHome, "bin", "hack");
+    await symlink(staleTarget, homeBin);
+
+    const mismatched = await inspectHackBinaries({
+      path: bin1,
+      hackHome,
+      userHome: root,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    expect(mismatched.check.status).toBe("warn");
+    expect(mismatched.report.hackHomeBinMismatch).toMatchObject({
+      path: "~/hack-home/bin/hack",
+      target: "~/other/hack",
+      version: "0.4.8",
+      dangling: false,
+    });
+    expect(mismatched.check.message).toContain("~/hack-home/bin/hack");
+    expect(mismatched.check.message).toContain("0.4.8");
+
+    // Matching symlink clears the warning.
+    await rm(homeBin);
+    await symlink(currentBin, homeBin);
+    const matching = await inspectHackBinaries({
+      path: bin1,
+      hackHome,
+      userHome: root,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    expect(matching.check.status).toBe("ok");
+    expect(matching.report.hackHomeBinMismatch).toBeUndefined();
+
+    // Dangling symlink warns.
+    await rm(homeBin);
+    await symlink(join(root, "nonexistent", "hack"), homeBin);
+    const dangling = await inspectHackBinaries({
+      path: bin1,
+      hackHome,
+      userHome: root,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    expect(dangling.check.status).toBe("warn");
+    expect(dangling.report.hackHomeBinMismatch).toMatchObject({
+      path: "~/hack-home/bin/hack",
+      target: null,
+      dangling: true,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("inspectHackBinaries refuses to execute world-writable hack binaries", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-ww-"));
+  try {
+    const bin1 = join(root, "bin1");
+    const bin2 = join(root, "bin2");
+    const sentinel = join(root, "should-not-run");
+    const currentBin = await writeFakeHackBinary({
+      dir: bin1,
+      version: "0.5.0",
+    });
+    await writeFakeHackBinary({
+      dir: bin2,
+      version: "0.4.1",
+      mode: 0o757,
+      sentinelFile: sentinel,
+    });
+
+    const inspection = await inspectHackBinaries({
+      path: [bin1, bin2].join(delimiter),
+      hackHome: join(root, "hack-home"),
+      userHome: root,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+
+    expect(await Bun.file(sentinel).exists()).toBe(false);
+    expect(inspection.report.pathBinaries).toHaveLength(2);
+    expect(inspection.report.pathBinaries[1]?.version).toBeNull();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("checkMcpHackConfigs checks bare hack, env-wrapped hack, bundle HACK_MCP_COMMAND, explicit older/missing paths, and symlinked configs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-mcp-"));
+  try {
+    const userHome = join(root, "home");
+    const projectRoot = join(root, "project");
+    const bin1 = join(root, "bin1");
+    const bin2 = join(root, "bin2");
+    const currentBin = await writeFakeHackBinary({
+      dir: bin1,
+      version: "0.5.0",
+    });
+    const olderBin = await writeFakeHackBinary({
+      dir: bin2,
+      version: "0.4.3",
+    });
+
+    // Cursor user config: bare "hack" via symlinked dotfile.
+    const dotfiles = join(root, "dotfiles");
+    await mkdir(dotfiles, { recursive: true });
+    await writeFile(
+      join(dotfiles, "cursor-mcp.json"),
+      JSON.stringify({
+        mcpServers: { hack: { command: "hack", args: ["mcp", "serve"] } },
+      })
+    );
+    await mkdir(join(userHome, ".cursor"), { recursive: true });
+    await symlink(
+      join(dotfiles, "cursor-mcp.json"),
+      join(userHome, ".cursor", "mcp.json")
+    );
+
+    // Claude Desktop user config: env-wrapped bare hack.
+    const claudeDesktopDir = join(
+      userHome,
+      "Library",
+      "Application Support",
+      "Claude"
+    );
+    await mkdir(claudeDesktopDir, { recursive: true });
+    await writeFile(
+      join(claudeDesktopDir, "claude_desktop_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          hack: { command: "/usr/bin/env", args: ["hack", "mcp", "serve"] },
+        },
+      })
+    );
+
+    // Codex user config: explicit path to older binary.
+    await mkdir(join(userHome, ".codex"), { recursive: true });
+    await writeFile(
+      join(userHome, ".codex", "config.toml"),
+      `[mcp_servers.hack]\ncommand = ${JSON.stringify(olderBin)}\nargs = ["mcp", "serve"]\n`
+    );
+
+    // Project Claude config: bundle launch with HACK_MCP_COMMAND pointing to missing binary.
+    await mkdir(projectRoot, { recursive: true });
+    await writeFile(
+      join(projectRoot, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          hack: {
+            command: "/opt/adapter",
+            args: ["--socket", "/tmp/mcp.sock"],
+            env: { HACK_MCP_COMMAND: join(root, "gone", "hack") },
+          },
+        },
+      })
+    );
+
+    const binariesWithOlder = await inspectHackBinaries({
+      path: [bin1, bin2].join(delimiter),
+      hackHome: join(root, "hack-home"),
+      userHome,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+
+    const result = await checkMcpHackConfigs({
+      binaries: binariesWithOlder,
+      projectRoot,
+      platform: "darwin",
+    });
+
+    expect(result.status).toBe("warn");
+    expect(result.mcpConfig.bareEntries).toEqual([
+      "~/.cursor/mcp.json",
+      "~/Library/Application Support/Claude/claude_desktop_config.json",
+    ]);
+    expect(result.mcpConfig.olderEntries).toEqual(["~/.codex/config.toml"]);
+    expect(result.message).toContain("bare 'hack'");
+    expect(result.message).toContain("0.4.3");
+    expect(result.message).toContain("missing hack binary");
+    expect(result.message).toContain(".mcp.json");
+
+    // Clean single-install machine with only bare hack config returns ok.
+    await rm(join(userHome, ".codex", "config.toml"));
+    await rm(join(projectRoot, ".mcp.json"));
+    const cleanBinaries = await inspectHackBinaries({
+      path: bin1,
+      hackHome: join(root, "hack-home"),
+      userHome,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    const cleanResult = await checkMcpHackConfigs({
+      binaries: cleanBinaries,
+      projectRoot,
+      platform: "darwin",
+    });
+    expect(cleanResult.status).toBe("ok");
+    expect(cleanResult.mcpConfig.bareEntries).toHaveLength(2);
+    expect(cleanResult.message).toContain("~/.cursor/mcp.json");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("hack doctor --json warns and names both versions when an older hack is second on PATH", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-cli-bins-"));
+  try {
+    const userHome = join(root, "home");
+    const bin1 = join(root, "bin1");
+    const bin2 = join(root, "bin2");
+    const olderVersion = "0.4.2";
+    await writeFakeHackBinary({ dir: bin1, version: HACK_VERSION });
+    await writeFakeHackBinary({ dir: bin2, version: olderVersion });
+
+    await mkdir(join(userHome, ".cursor"), { recursive: true });
+    await writeFile(
+      join(userHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: { hack: { command: "hack", args: ["mcp", "serve"] } },
+      })
+    );
+
+    const cli = resolve(import.meta.dir, "..", "index.ts");
+    const runDoctorJson = async (flags: readonly string[]) => {
+      const child = Bun.spawn(
+        [process.execPath, "--no-env-file", cli, "doctor", ...flags],
+        {
+          cwd: root,
+          env: privateCliEnv({
+            root,
+            home: userHome,
+            env: {
+              PATH: [bin1, bin2, "/usr/bin", "/bin"].join(delimiter),
+              HACK_HOME: join(root, "state"),
+              HACK_GLOBAL_CONFIG_PATH: join(root, "state", "hack.config.json"),
+            },
+          }),
+          stdout: "pipe",
+          stderr: "pipe",
+        }
+      );
+      const stdout = await new Response(child.stdout).text();
+      const exitCode = await child.exited;
+      expect([0, 1]).toContain(exitCode);
+      return JSON.parse(stdout) as {
+        readonly data: {
+          readonly checks: readonly {
+            readonly id: string;
+            readonly status: string;
+            readonly detail: string;
+            readonly hackBinaries?: {
+              readonly currentVersion: string;
+              readonly olderCount: number;
+              readonly pathBinaries: readonly {
+                readonly version: string | null;
+                readonly older: boolean;
+              }[];
+            };
+            readonly mcpConfig?: {
+              readonly bareEntries: readonly string[];
+            };
+          }[];
+        };
+      };
+    };
+
+    for (const flags of [["--json"], ["--machine", "--json"]] as const) {
+      const payload = await runDoctorJson(flags);
+      const binsCheck = payload.data.checks.find(
+        (check) => check.id === "hack binaries"
+      );
+      expect(binsCheck).toBeDefined();
+      expect(binsCheck?.status).toBe("warn");
+      expect(binsCheck?.detail).toContain(HACK_VERSION);
+      expect(binsCheck?.detail).toContain(olderVersion);
+      expect(binsCheck?.hackBinaries?.olderCount).toBe(1);
+      expect(
+        binsCheck?.hackBinaries?.pathBinaries.map((b) => b.version)
+      ).toEqual([HACK_VERSION, olderVersion]);
+
+      const mcpCheck = payload.data.checks.find(
+        (check) => check.id === "mcp config"
+      );
+      expect(mcpCheck).toBeDefined();
+      expect(mcpCheck?.status).toBe("warn");
+      expect(mcpCheck?.mcpConfig?.bareEntries).toContain("~/.cursor/mcp.json");
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);

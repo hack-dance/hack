@@ -2243,7 +2243,6 @@ Verifies and resumes pinned downloads without starting a VM: the VM provider, th
 | --- | --- |
 | `--json` | Output JSON (machine-readable) |
 | `--accept-downloads` | Consent to the displayed pinned downloads |
-| `--archive <path>` | Offline pinned provider archive (requires the complete offline input set) |
 | `--engine-archive <path>` | Offline pinned engine archive |
 | `--network-tools-directory <path>` | Private directory containing all pinned networking packages |
 | `--builder <path>` | Offline pinned image builder file (optional; with the offline input set) |

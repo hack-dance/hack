@@ -57,11 +57,11 @@ async function run(opts: {
     ["/storage/.hack-local-owner", opts.paths.owner],
     ["/proc/sys/kernel/random/boot_id", opts.paths.boot],
     [
-      "window_seconds=15",
-      realTimings ? "window_seconds=15" : "window_seconds=0",
+      "window_seconds=10",
+      realTimings ? "window_seconds=10" : "window_seconds=0",
     ],
     ["max_windows=60", `max_windows=${opts.maxWindows ?? 3}`],
-    ["quiet_windows=6", "quiet_windows=2"],
+    ["quiet_windows=3", "quiet_windows=2"],
     ["quiet_ticks=$((window_seconds * 15))", `quiet_ticks=${opts.quietTicks}`],
     [
       "idle_watch_seconds=60",
@@ -304,13 +304,13 @@ test("re-arms compaction after post-boot activity settles and sleeps 60 s while 
       ].join("\n")
     );
     expect(result.events).toEqual([
-      "15",
-      "15",
+      "10",
+      "10",
       "compacted",
       "60",
       "60",
-      "15",
-      "15",
+      "10",
+      "10",
     ]);
     expect(await readFile(paths.compact, "utf8")).toBe("1\n");
     expect(await readFile(paths.status, "utf8")).toBe(
@@ -344,7 +344,7 @@ test("re-arms compaction after a gave-up busy burst settles back down", async ()
         "",
       ].join("\n")
     );
-    expect(result.events).toEqual(["15", "15", "60", "60", "15", "15"]);
+    expect(result.events).toEqual(["10", "10", "60", "60", "10", "10"]);
     expect(await readFile(paths.compact, "utf8")).toBe("1\n");
     expect(await readFile(paths.status, "utf8")).toBe(
       "memory-return-v1 order=2 compaction=done windows=2\n"

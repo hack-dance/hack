@@ -78,10 +78,10 @@ const MAX_BUSY_DEFERRALS: usize = 10;
 /// Guest reclaim command executed under the host provider lease once idle admission is re-verified.
 ///
 /// Checks owner token and guest boot identity first (exiting with [`agent::GUEST_IDENTITY_REFUSED`]
-/// = 86 on mismatch), requires `sync` to exist and succeed (exit 2), writes `1` (clean page cache
-/// only) to `/proc/sys/vm/drop_caches` and/or `1` to `/proc/sys/vm/compact_memory`, and emits
-/// [`RECLAIM_CONFIRMED_MARKER`] ONLY after at least one kernel reclaim write succeeded (otherwise
-/// exits 4).
+/// = 86 on mismatch), requires `sync` to exist and succeed (exit 2), writes `3` (clean page cache
+/// plus reclaimable slab/dentry/inode caches) to `/proc/sys/vm/drop_caches` and/or `1` to
+/// `/proc/sys/vm/compact_memory`, and emits [`RECLAIM_CONFIRMED_MARKER`] ONLY after at least one
+/// kernel reclaim write succeeded (otherwise exits 4).
 pub(super) const RECLAIM_SCRIPT: &str = r#"
 set -eu
 owner_file=/storage/.hack-local-owner
@@ -94,7 +94,7 @@ command -v sync >/dev/null 2>&1 || exit 2
 sync || exit 2
 applied=0
 if test -w "$drop_caches_file"; then
-  printf '1\n' > "$drop_caches_file"
+  printf '3\n' > "$drop_caches_file"
   applied=1
 fi
 if test -w "$compact_file"; then
@@ -1268,7 +1268,7 @@ mod tests {
         );
         assert!(no_knobs.stdout.is_empty());
 
-        // 5. Working `sync` + writable knobs writes drop_caches=1 and compact_memory=1 and prints
+        // 5. Working `sync` + writable knobs writes drop_caches=3 and compact_memory=1 and prints
         //    the affirmative marker without needing any guest-memory-return.sh marker file.
         fs::write(&sync_log, "").unwrap();
         let ok = std::process::Command::new("/bin/sh")
@@ -1282,7 +1282,7 @@ mod tests {
             format!("{RECLAIM_CONFIRMED_MARKER}\n")
         );
         assert_eq!(fs::read_to_string(&sync_log).unwrap(), "sync\n");
-        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "1\n");
+        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
         assert_eq!(fs::read_to_string(&compact).unwrap(), "1\n");
     }
 
@@ -1606,6 +1606,10 @@ mod tests {
         assert!(
             daemon.contains("sleep \"$window_seconds\""),
             "passive guest daemon must keep simple foreground sleep"
+        );
+        assert!(
+            daemon.contains("window_seconds=10\n") && daemon.contains("quiet_windows=3\n"),
+            "passive guest daemon must compact after 30 s (3 x 10 s) of sustained quiet"
         );
     }
 }

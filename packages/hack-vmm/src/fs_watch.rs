@@ -13,7 +13,7 @@
 use hack_vm_protocol::{CAP_FS_NOTIFY, client::Session};
 use notify::{Event, EventKind, RecommendedWatcher, Watcher};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     env, fs,
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Component, Path, PathBuf},
@@ -35,14 +35,17 @@ const MAX_INVALIDATE_PATHS_PER_RPC: usize = 128;
 const EVENT_CHANNEL_CAPACITY: usize = 4096;
 
 /// Short coalescing window so atomic save (write temp + rename) collapses into one RPC.
-const COALESCE_WINDOW: Duration = Duration::from_millis(12);
+const COALESCE_WINDOW: Duration = Duration::from_millis(4);
 
 /// Close the cached `agent.sock` session after this much silence so idle VMs keep
 /// zero open peer slots and zero periodic timer wakeups.
 const IDLE_SESSION_CLOSE: Duration = Duration::from_secs(2);
 
-/// Per-RPC timeout for `InvalidatePaths` delivery.
-const AGENT_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+/// Per-RPC timeout for `InvalidatePaths` delivery (generous enough to survive host CPU bursts).
+const AGENT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum connect/negotiate/flush attempts per edit burst before dropping.
+const MAX_FLUSH_ATTEMPTS: usize = 3;
 
 /// Bounded host metadata stamp cache to suppress guest `utimensat` echo loops.
 const MAX_STAMP_CACHE_ENTRIES: usize = 4096;
@@ -205,17 +208,33 @@ impl StampDeduplicator {
         }
     }
 
-    /// Returns true if `host_path`'s current `(ino, mtime, size)` (or missing status)
-    /// differs from the last notified stamp, updating the cache when changed.
-    fn should_notify(&mut self, host_path: &Path) -> bool {
+    /// Returns `Some(current_stamp)` if `host_path`'s current `(ino, mtime, size)` (or
+    /// missing status) differs from the last successfully delivered stamp, without mutating
+    /// the cache until delivery succeeds.
+    fn check_changed(&self, host_path: &Path) -> Option<FileStamp> {
         let current = read_file_stamp(host_path);
         if self.seen.get(host_path) == Some(&current) {
-            return false;
+            None
+        } else {
+            Some(current)
         }
+    }
+
+    /// Record a stamp after `Request::InvalidatePaths` succeeds so retries on transient
+    /// session failures are never suppressed.
+    fn commit(&mut self, host_path: PathBuf, stamp: FileStamp) {
         if self.seen.len() >= MAX_STAMP_CACHE_ENTRIES {
             self.seen.clear();
         }
-        self.seen.insert(host_path.to_path_buf(), current);
+        self.seen.insert(host_path, stamp);
+    }
+
+    #[cfg(test)]
+    fn should_notify(&mut self, host_path: &Path) -> bool {
+        let Some(stamp) = self.check_changed(host_path) else {
+            return false;
+        };
+        self.commit(host_path.to_path_buf(), stamp);
         true
     }
 }
@@ -225,10 +244,7 @@ fn register_watched_roots(
     watcher: &mut RecommendedWatcher,
     roots: &[PathBuf],
 ) -> notify::Result<()> {
-    let ops: Vec<notify::PathOp> = roots
-        .iter()
-        .map(notify::PathOp::watch_recursive)
-        .collect();
+    let ops: Vec<notify::PathOp> = roots.iter().map(notify::PathOp::watch_recursive).collect();
     watcher
         .update_paths(ops)
         .map_err(|err| notify::Error::generic(&err.to_string()))
@@ -311,48 +327,100 @@ pub fn spawn_share_watcher(
     })
 }
 
+fn connect_notify_stream(agent_sock: &Path) -> Option<UnixStream> {
+    UnixStream::connect(agent_sock).ok()
+}
+
+fn connect_and_flush_once(
+    agent_sock: &Path,
+    pending: &mut BTreeMap<String, BTreeMap<String, PathBuf>>,
+    deduper: &mut StampDeduplicator,
+) -> bool {
+    for attempt in 0..MAX_FLUSH_ATTEMPTS {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(25 * (1u64 << (attempt - 1))));
+        }
+        let Some(stream) = connect_notify_stream(agent_sock) else {
+            continue;
+        };
+        let Ok(mut session) = Session::negotiate(&stream, AGENT_RPC_TIMEOUT) else {
+            continue;
+        };
+        if !session.has_capability(CAP_FS_NOTIFY) {
+            return false;
+        }
+        if flush_batches(pending, deduper, &mut session) {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_dispatch_loop(rx: mpsc::Receiver<WatchEvent>, agent_sock: &Path) {
     let mut deduper = StampDeduplicator::new();
 
     // Block in kernel with zero periodic wakeups while no active burst session is open.
     while let Ok(first) = rx.recv() {
+        let (mut pending, mut disconnected) = collect_burst(&rx, first);
 
-        let mut pending = collect_burst(&rx, first);
-        let mut disconnected = pending.1;
-
-        let Ok(stream) = UnixStream::connect(agent_sock) else {
+        let mut connected_stream: Option<UnixStream> = None;
+        for attempt in 0..MAX_FLUSH_ATTEMPTS {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(25 * (1u64 << (attempt - 1))));
+            }
+            let Some(stream) = connect_notify_stream(agent_sock) else {
+                continue;
+            };
+            connected_stream = Some(stream);
+            break;
+        }
+        let Some(stream) = connected_stream else {
             if disconnected {
                 break;
             }
             continue;
         };
-        let Ok(mut session) = Session::negotiate(&stream, AGENT_RPC_TIMEOUT) else {
-            if disconnected {
-                break;
+
+        let mut session = match Session::negotiate(&stream, AGENT_RPC_TIMEOUT) {
+            Ok(session) if session.has_capability(CAP_FS_NOTIFY) => session,
+            _ => {
+                drop(stream);
+                let _ = connect_and_flush_once(agent_sock, &mut pending, &mut deduper);
+                if disconnected {
+                    break;
+                }
+                continue;
             }
-            continue;
         };
-        if !session.has_capability(CAP_FS_NOTIFY) {
+
+        if !flush_batches(&mut pending, &mut deduper, &mut session) {
+            drop(session);
+            drop(stream);
+            let _ = connect_and_flush_once(agent_sock, &mut pending, &mut deduper);
             if disconnected {
                 break;
             }
             continue;
         }
-
-        if !flush_batches(&mut pending.0, &mut deduper, &mut session) || disconnected {
-            if disconnected {
-                break;
-            }
-            continue;
+        if disconnected {
+            break;
         }
 
         // Reuse the negotiated session for rapid subsequent edits, closing after idle grace.
+        // If a reused session has gone stale, reconnect with bounded retries and replay the
+        // exact pending batch instead of dropping the edit.
         loop {
             match rx.recv_timeout(IDLE_SESSION_CLOSE) {
                 Ok(ev) => {
                     let (mut burst, eof) = collect_burst(&rx, ev);
                     disconnected = eof;
                     if !flush_batches(&mut burst, &mut deduper, &mut session) {
+                        drop(session);
+                        drop(stream);
+                        let _ = connect_and_flush_once(agent_sock, &mut burst, &mut deduper);
+                        if disconnected {
+                            return;
+                        }
                         break;
                     }
                     if disconnected {
@@ -409,22 +477,31 @@ fn flush_batches(
     deduper: &mut StampDeduplicator,
     session: &mut Session<'_>,
 ) -> bool {
-    for (tag, entries) in std::mem::take(pending) {
-        let mut changed: BTreeSet<String> = BTreeSet::new();
+    let tags: Vec<String> = pending.keys().cloned().collect();
+    for tag in tags {
+        let Some(entries) = pending.get(&tag) else {
+            continue;
+        };
+        let mut changed: Vec<(String, PathBuf, FileStamp)> = Vec::new();
         for (rel_path, host_path) in entries {
-            if deduper.should_notify(&host_path) {
-                changed.insert(rel_path);
+            if let Some(stamp) = deduper.check_changed(host_path) {
+                changed.push((rel_path.clone(), host_path.clone(), stamp));
             }
         }
         if changed.is_empty() {
+            pending.remove(&tag);
             continue;
         }
-        let paths: Vec<String> = changed.into_iter().collect();
-        for chunk in paths.chunks(MAX_INVALIDATE_PATHS_PER_RPC) {
-            if session.invalidate_paths(&tag, chunk.to_vec()).is_err() {
+        for chunk in changed.chunks(MAX_INVALIDATE_PATHS_PER_RPC) {
+            let paths: Vec<String> = chunk.iter().map(|(rel, _, _)| rel.clone()).collect();
+            if session.invalidate_paths(&tag, paths).is_err() {
                 return false;
             }
+            for (_, host_path, stamp) in chunk {
+                deduper.commit(host_path.clone(), *stamp);
+            }
         }
+        pending.remove(&tag);
     }
     true
 }
@@ -466,7 +543,9 @@ mod tests {
         assert_eq!(root_ev.rel_path, ".");
 
         assert!(map_event_path(&canonical.join(".git/index"), &shares).is_none());
-        assert!(map_event_path(&canonical.join("web/node_modules/react/index.js"), &shares).is_none());
+        assert!(
+            map_event_path(&canonical.join("web/node_modules/react/index.js"), &shares).is_none()
+        );
         assert!(map_event_path(Path::new("/unrelated/path"), &shares).is_none());
 
         let _ = fs::remove_dir_all(&dir);

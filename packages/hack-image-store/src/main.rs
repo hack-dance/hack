@@ -2,12 +2,13 @@
 //! verification, read-only store inspection, and crash-safe garbage collection.
 
 use hack_image_store::{
-    ErofsBlockSize, ErofsLayerStore, ErofsSummary, GcReport, IngestLayerRequest, IngestLayerResult,
-    IngestedOciImage, MAX_VMM_ROOTFS_LAYERS, OciImageDefaults, OciImageRecord, OciIngestOptions,
-    StoreInspection, VmmRootfsPlan, VmmRootfsPlanBuilder, format_erofs_uuid, ingest_oci_layout,
-    verify_erofs_image,
+    ErofsBlockSize, ErofsLayerStore, ErofsSummary, GcOptions, GcReport, IngestLayerRequest,
+    IngestLayerResult, IngestedOciImage, MAX_VMM_ROOTFS_LAYERS, OciImageDefaults, OciImageRecord,
+    OciIngestOptions, StoreInspection, VmmRootfsPlan, VmmRootfsPlanBuilder, VmmStackPlan,
+    format_erofs_uuid, ingest_oci_archive_tar, ingest_oci_layout, verify_erofs_image,
 };
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,15 @@ enum Command {
         manifest_digest: Option<String>,
         json: bool,
     },
+    IngestOciArchive {
+        archive: PathBuf,
+        store: PathBuf,
+        image_ref: String,
+        block_size: ErofsBlockSize,
+        platform: Option<String>,
+        manifest_digest: Option<String>,
+        json: bool,
+    },
     PlanVmm {
         store: PathBuf,
         image_ref: Option<String>,
@@ -44,6 +54,14 @@ enum Command {
         block_size: ErofsBlockSize,
         start_device_index: usize,
         verify_full: bool,
+        json: bool,
+    },
+    PlanStack {
+        store: PathBuf,
+        image_refs: Vec<String>,
+        block_size: ErofsBlockSize,
+        start_device_index: usize,
+        verify_erofs: bool,
         json: bool,
     },
     Verify {
@@ -56,6 +74,9 @@ enum Command {
     },
     Gc {
         store: PathBuf,
+        max_bytes: Option<u64>,
+        pinned_refs: BTreeSet<String>,
+        dry_run: bool,
         json: bool,
     },
 }
@@ -286,6 +307,140 @@ where
                 json,
             })
         }
+        "ingest-oci-archive" => {
+            let mut archive: Option<PathBuf> = None;
+            let mut store: Option<PathBuf> = None;
+            let mut image_ref: Option<String> = None;
+            let mut block_size = ErofsBlockSize::Kib16;
+            let mut platform: Option<String> = None;
+            let mut manifest_digest: Option<String> = None;
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--archive" => {
+                        let val = next_flag_value(&mut iter, "--archive", inline)?;
+                        archive = Some(PathBuf::from(val));
+                    }
+                    "--store" => {
+                        let val = next_flag_value(&mut iter, "--store", inline)?;
+                        store = Some(PathBuf::from(val));
+                    }
+                    "--ref" => {
+                        image_ref = Some(next_flag_value(&mut iter, "--ref", inline)?);
+                    }
+                    "--block-size" => {
+                        let val = next_flag_value(&mut iter, "--block-size", inline)?;
+                        block_size = val
+                            .parse::<ErofsBlockSize>()
+                            .map_err(|e| format!("invalid '--block-size': {e}"))?;
+                    }
+                    "--platform" => {
+                        platform = Some(next_flag_value(&mut iter, "--platform", inline)?);
+                    }
+                    "--manifest" => {
+                        manifest_digest = Some(next_flag_value(&mut iter, "--manifest", inline)?);
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'ingest-oci-archive': {other}")),
+                }
+            }
+
+            let archive = archive.ok_or_else(|| {
+                "required flag '--archive <tar_path>' was not provided".to_owned()
+            })?;
+            let store =
+                store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
+            let image_ref = image_ref
+                .ok_or_else(|| "required flag '--ref <image_ref>' was not provided".to_owned())?;
+            Ok(Command::IngestOciArchive {
+                archive,
+                store,
+                image_ref,
+                block_size,
+                platform,
+                manifest_digest,
+                json,
+            })
+        }
+        "plan-stack" => {
+            let mut store: Option<PathBuf> = None;
+            let mut image_refs: Vec<String> = Vec::new();
+            let mut block_size = ErofsBlockSize::Kib16;
+            let mut start_device_index: usize = 0;
+            let mut verify_erofs = false;
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--store" => {
+                        let val = next_flag_value(&mut iter, "--store", inline)?;
+                        store = Some(PathBuf::from(val));
+                    }
+                    "--ref" => {
+                        image_refs.push(next_flag_value(&mut iter, "--ref", inline)?);
+                    }
+                    "--block-size" => {
+                        let val = next_flag_value(&mut iter, "--block-size", inline)?;
+                        block_size = val
+                            .parse::<ErofsBlockSize>()
+                            .map_err(|e| format!("invalid '--block-size': {e}"))?;
+                    }
+                    "--start-device-index" => {
+                        let val = next_flag_value(&mut iter, "--start-device-index", inline)?;
+                        let parsed = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid '--start-device-index': '{val}'"))?;
+                        if parsed >= MAX_VMM_ROOTFS_LAYERS {
+                            return Err(format!(
+                                "'--start-device-index' must be in 0..{} (got {parsed})",
+                                MAX_VMM_ROOTFS_LAYERS
+                            ));
+                        }
+                        start_device_index = parsed;
+                    }
+                    "--verify-erofs" => {
+                        if inline.is_some() {
+                            return Err("flag '--verify-erofs' does not accept a value".to_owned());
+                        }
+                        verify_erofs = true;
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'plan-stack': {other}")),
+                }
+            }
+
+            let store =
+                store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
+            if image_refs.is_empty() {
+                return Err(
+                    "at least one '--ref <image>' flag must be provided for 'plan-stack'"
+                        .to_owned(),
+                );
+            }
+            Ok(Command::PlanStack {
+                store,
+                image_refs,
+                block_size,
+                start_device_index,
+                verify_erofs,
+                json,
+            })
+        }
         "plan-vmm" => {
             let mut store: Option<PathBuf> = None;
             let mut image_ref: Option<String> = None;
@@ -417,6 +572,9 @@ where
         }
         "gc" => {
             let mut store: Option<PathBuf> = None;
+            let mut max_bytes: Option<u64> = None;
+            let mut pinned_refs: BTreeSet<String> = BTreeSet::new();
+            let mut dry_run = false;
             let mut json = false;
 
             while let Some(arg) = iter.next() {
@@ -426,6 +584,23 @@ where
                     "--store" => {
                         let val = next_flag_value(&mut iter, "--store", inline)?;
                         store = Some(PathBuf::from(val));
+                    }
+                    "--max-bytes" => {
+                        let val = next_flag_value(&mut iter, "--max-bytes", inline)?;
+                        let parsed = val
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid '--max-bytes': '{val}'"))?;
+                        max_bytes = Some(parsed);
+                    }
+                    "--pin-ref" => {
+                        let val = next_flag_value(&mut iter, "--pin-ref", inline)?;
+                        pinned_refs.insert(val);
+                    }
+                    "--dry-run" => {
+                        if inline.is_some() {
+                            return Err("flag '--dry-run' does not accept a value".to_owned());
+                        }
+                        dry_run = true;
                     }
                     "--json" => {
                         if inline.is_some() {
@@ -439,7 +614,13 @@ where
 
             let store =
                 store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
-            Ok(Command::Gc { store, json })
+            Ok(Command::Gc {
+                store,
+                max_bytes,
+                pinned_refs,
+                dry_run,
+                json,
+            })
         }
         other => Err(format!("unknown subcommand '{other}'")),
     }
@@ -454,21 +635,28 @@ Shared host OCI + dual 4 KiB / 16 KiB EROFS layer store CLI
 USAGE:
   hack-image-store ingest --tar <path> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--json]
   hack-image-store ingest-oci --layout <dir> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--platform <os/arch>] [--manifest <digest>] [--json]
+  hack-image-store ingest-oci-archive --store <dir> --archive <tar_path> --ref <image_ref> [--platform <os/arch>] [--block-size 4k|16k] [--manifest <digest>] [--json]
   hack-image-store plan-vmm --store <dir> [--ref <image-ref>] [--tar <path>...] [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-full] [--json]
+  hack-image-store plan-stack --store <dir> --ref <image>... [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-erofs] [--json]
   hack-image-store verify --image <path> [--json]
   hack-image-store inspect --store <dir> [--json]
-  hack-image-store gc --store <dir> [--json]
+  hack-image-store gc --store <dir> [--max-bytes <N>] [--pin-ref <ref>...] [--dry-run] [--json]
   hack-image-store version [--json]
   hack-image-store --help
 
 OPTIONS:
-  --block-size <4k|16k>          Target EROFS block size for ingest/ingest-oci/plan-vmm (default: 16k)
-  --ref <owner>                  Owner or image reference (default for ingest: {default_ref})
+  --block-size <4k|16k>          Target EROFS block size (default: 16k)
+  --ref <owner>                  Owner or image reference (repeatable for plan-stack; default for ingest: {default_ref})
   --tar <path>                   Layer tar archive (repeatable in base-to-top order for plan-vmm)
-  --start-device-index <0..25>   Starting virtio-blk device index for plan-vmm (default: 0 -> /dev/vda)
-  --verify-full                  Run full EROFS inode/directory tree verification on every planned layer
-  --platform <os/arch>           Optional platform selector for multi-arch OCI layouts
-  --manifest <digest>            Optional manifest digest selector for OCI layouts
+  --archive <tar_path>           OCI layout or Docker save archive tarball (.tar, .tar.gz, .tar.zst)
+  --start-device-index <0..25>   Starting virtio-blk device index (default: 0 -> /dev/vda)
+  --verify-full                  Run full EROFS inode/directory tree verification on plan-vmm layers
+  --verify-erofs                 Run full EROFS inode/directory tree verification on plan-stack layers
+  --max-bytes <N>                Target EROFS byte budget for gc oldest-first eviction
+  --pin-ref <ref>                Pin image or owner ref against gc eviction (repeatable)
+  --dry-run                      Preview gc changes without mutating index.json or deleting files
+  --platform <os/arch>           Optional platform selector for OCI layouts/archives
+  --manifest <digest>            Optional manifest digest selector for OCI layouts/archives
   --json                         Emit machine-readable JSON output",
         version = env!("CARGO_PKG_VERSION"),
         default_ref = DEFAULT_OWNER_REF,
@@ -551,7 +739,30 @@ fn run_ingest_oci(
 
     let ingested: IngestedOciImage =
         ingest_oci_layout(&store, layout_dir, options).map_err(|e| e.to_string())?;
+    emit_ingested_oci_output(ingested, json)
+}
 
+fn run_ingest_oci_archive(
+    archive_path: &Path,
+    store_dir: &Path,
+    image_ref: String,
+    block_size: ErofsBlockSize,
+    platform: Option<String>,
+    manifest_digest: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+    let mut options = OciIngestOptions::with_block_size(image_ref.clone(), block_size);
+    options.image_ref = Some(image_ref);
+    options.platform = platform;
+    options.manifest_digest = manifest_digest;
+
+    let ingested: IngestedOciImage =
+        ingest_oci_archive_tar(&store, archive_path, options).map_err(|e| e.to_string())?;
+    emit_ingested_oci_output(ingested, json)
+}
+
+fn emit_ingested_oci_output(ingested: IngestedOciImage, json: bool) -> Result<(), String> {
     if json {
         let output = IngestOciOutput {
             image_ref: ingested.prepared.image_ref.clone(),
@@ -612,6 +823,68 @@ fn run_ingest_oci(
                 layer.erofs_bytes,
                 layer.entry_count,
                 layer.erofs_path.display(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_plan_stack(
+    store_dir: &Path,
+    image_refs: Vec<String>,
+    block_size: ErofsBlockSize,
+    start_device_index: usize,
+    verify_erofs: bool,
+    json: bool,
+) -> Result<(), String> {
+    if !store_dir.is_dir() {
+        return Err(format!(
+            "EROFS store directory '{}' does not exist",
+            store_dir.display()
+        ));
+    }
+    let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+    let plan: VmmStackPlan = VmmStackPlan::from_store_refs(
+        &store,
+        image_refs,
+        block_size,
+        start_device_index,
+        verify_erofs,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if json {
+        emit_json(&plan)?;
+    } else {
+        println!(
+            "images={} block_size={} unique_layers={} total_layer_refs={} dedup_layers_saved={} total_erofs_bytes={} dedup_bytes_saved={}",
+            plan.images.len(),
+            plan.block_size.label(),
+            plan.unique_layer_count,
+            plan.total_layer_references,
+            plan.deduplicated_layers_saved,
+            plan.total_erofs_bytes,
+            plan.deduplicated_bytes_saved,
+        );
+        for disk in &plan.disks {
+            println!(
+                "  disk {} device={} refs={} format={} ro={} bytes={} diff_id={} path={}",
+                disk.id,
+                disk.guest_device,
+                disk.reference_count,
+                disk.format,
+                disk.read_only,
+                disk.erofs_bytes,
+                disk.diff_id,
+                disk.path.display(),
+            );
+        }
+        for image in &plan.images {
+            println!(
+                "  image {} layers={} erofs_devices={}",
+                image.image_ref,
+                image.layer_count,
+                image.erofs_devices.join(","),
             );
         }
     }
@@ -814,14 +1087,40 @@ fn run_inspect(store_dir: &Path, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_gc(store_dir: &Path, json: bool) -> Result<(), String> {
-    let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
-    let report: GcReport = store.gc_unreferenced().map_err(|e| e.to_string())?;
+fn run_gc(
+    store_dir: &Path,
+    max_bytes: Option<u64>,
+    pinned_refs: BTreeSet<String>,
+    dry_run: bool,
+    json: bool,
+) -> Result<(), String> {
+    if dry_run && !store_dir.is_dir() {
+        return Err(format!(
+            "EROFS store directory '{}' does not exist",
+            store_dir.display()
+        ));
+    }
+    let mut store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+    let report: GcReport = store
+        .gc(GcOptions {
+            max_bytes,
+            pinned_refs,
+            dry_run,
+        })
+        .map_err(|e| e.to_string())?;
     if json {
         emit_json(&report)?;
     } else {
         println!(
-            "removed_layers={} removed_orphan_blobs={} removed_orphan_temps={} reclaimed_bytes={}",
+            "dry_run={} before_bytes={} after_bytes={} freed_bytes={} removed_images={} removed_blobs={} retained_images={} pinned_protected={} removed_layers={} removed_orphan_blobs={} removed_orphan_temps={} reclaimed_bytes={}",
+            report.dry_run,
+            report.before_bytes,
+            report.after_bytes,
+            report.freed_bytes,
+            report.removed_images.len(),
+            report.removed_blobs.len(),
+            report.retained_images.len(),
+            report.pinned_images_protected.len(),
             report.removed_layer_keys.len(),
             report.removed_orphan_blobs,
             report.removed_orphan_temps,
@@ -882,6 +1181,23 @@ fn main() -> ExitCode {
             manifest_digest,
             json,
         ),
+        Command::IngestOciArchive {
+            archive,
+            store,
+            image_ref,
+            block_size,
+            platform,
+            manifest_digest,
+            json,
+        } => run_ingest_oci_archive(
+            &archive,
+            &store,
+            image_ref,
+            block_size,
+            platform,
+            manifest_digest,
+            json,
+        ),
         Command::PlanVmm {
             store,
             image_ref,
@@ -899,9 +1215,30 @@ fn main() -> ExitCode {
             verify_full,
             json,
         ),
+        Command::PlanStack {
+            store,
+            image_refs,
+            block_size,
+            start_device_index,
+            verify_erofs,
+            json,
+        } => run_plan_stack(
+            &store,
+            image_refs,
+            block_size,
+            start_device_index,
+            verify_erofs,
+            json,
+        ),
         Command::Verify { image, json } => run_verify(&image, json),
         Command::Inspect { store, json } => run_inspect(&store, json),
-        Command::Gc { store, json } => run_gc(&store, json),
+        Command::Gc {
+            store,
+            max_bytes,
+            pinned_refs,
+            dry_run,
+            json,
+        } => run_gc(&store, max_bytes, pinned_refs, dry_run, json),
     };
 
     match result {
@@ -1121,9 +1458,38 @@ mod tests {
             parse_args(vec_s(&["gc", "--store", "/s", "--json"])).expect("gc"),
             Command::Gc {
                 store: PathBuf::from("/s"),
+                max_bytes: None,
+                pinned_refs: BTreeSet::new(),
+                dry_run: false,
                 json: true,
             }
         );
+        let gc_full = parse_args(vec_s(&[
+            "gc",
+            "--store=/s",
+            "--max-bytes=1048576",
+            "--pin-ref",
+            "postgres:17-alpine",
+            "--pin-ref=redis:8-alpine@16k",
+            "--dry-run",
+            "--json",
+        ]))
+        .expect("gc full");
+        assert_eq!(
+            gc_full,
+            Command::Gc {
+                store: PathBuf::from("/s"),
+                max_bytes: Some(1_048_576),
+                pinned_refs: BTreeSet::from([
+                    "postgres:17-alpine".to_owned(),
+                    "redis:8-alpine@16k".to_owned(),
+                ]),
+                dry_run: true,
+                json: true,
+            }
+        );
+        assert!(parse_args(vec_s(&["gc", "--store", "/s", "--max-bytes", "abc"])).is_err());
+        assert!(parse_args(vec_s(&["gc", "--store", "/s", "--dry-run=true"])).is_err());
         assert!(parse_args(vec_s(&["ingest", "--tar", "a.tar"])).is_err());
         assert!(
             parse_args(vec_s(&[
@@ -1138,5 +1504,93 @@ mod tests {
             .is_err()
         );
         assert!(parse_args(vec_s(&["bogus"])).is_err());
+    }
+
+    #[test]
+    fn parse_plan_stack_and_ingest_oci_archive_args() {
+        let stack = parse_args(vec_s(&[
+            "plan-stack",
+            "--store",
+            "/tmp/store",
+            "--ref",
+            "postgres:17-alpine",
+            "--ref=redis:8-alpine",
+            "--block-size",
+            "4k",
+            "--start-device-index=1",
+            "--verify-erofs",
+            "--json",
+        ]))
+        .expect("parse plan-stack");
+        assert_eq!(
+            stack,
+            Command::PlanStack {
+                store: PathBuf::from("/tmp/store"),
+                image_refs: vec!["postgres:17-alpine".to_owned(), "redis:8-alpine".to_owned(),],
+                block_size: ErofsBlockSize::Kib4,
+                start_device_index: 1,
+                verify_erofs: true,
+                json: true,
+            }
+        );
+        assert!(parse_args(vec_s(&["plan-stack", "--store", "/s"])).is_err());
+        assert!(parse_args(vec_s(&["plan-stack", "--ref", "img:a"])).is_err());
+        assert!(
+            parse_args(vec_s(&[
+                "plan-stack",
+                "--store",
+                "/s",
+                "--ref",
+                "img:a",
+                "--start-device-index",
+                "26",
+            ]))
+            .is_err()
+        );
+
+        let arch = parse_args(vec_s(&[
+            "ingest-oci-archive",
+            "--store=/var/store",
+            "--archive",
+            "/tmp/pg.tar.gz",
+            "--ref",
+            "postgres:17-alpine",
+            "--platform=linux/arm64",
+            "--block-size=4k",
+            "--json",
+        ]))
+        .expect("parse ingest-oci-archive");
+        assert_eq!(
+            arch,
+            Command::IngestOciArchive {
+                archive: PathBuf::from("/tmp/pg.tar.gz"),
+                store: PathBuf::from("/var/store"),
+                image_ref: "postgres:17-alpine".to_owned(),
+                block_size: ErofsBlockSize::Kib4,
+                platform: Some("linux/arm64".to_owned()),
+                manifest_digest: None,
+                json: true,
+            }
+        );
+        assert!(
+            parse_args(vec_s(&[
+                "ingest-oci-archive",
+                "--store",
+                "/s",
+                "--archive",
+                "/a.tar",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(vec_s(&[
+                "ingest-oci-archive",
+                "--store",
+                "/s",
+                "--ref",
+                "img:a",
+            ]))
+            .is_err()
+        );
     }
 }

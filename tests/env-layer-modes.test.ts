@@ -534,3 +534,52 @@ test("fixProjectEnvFilePerms reports a symlinked .hack directory as an error wit
   ]);
   expect((await lstat(targetFile)).mode & 0o777).toBe(0o644);
 });
+
+test("concurrent reportLooseEnvLayerModes calls serialize and emit one warning (HACK-3250)", async () => {
+  const projectDir = await makeTempDir("hack-layer-modes-concurrent-");
+  const throttleDir = await makeTempDir("hack-layer-throttle-concurrent-");
+  const envFile = join(projectDir, ".env");
+  await writeFile(envFile, `KEY=${SENTINEL}\n`, { mode: 0o644 });
+  await chmod(envFile, 0o644);
+
+  const written: string[] = [];
+  const startMs = Date.UTC(2026, 0, 2, 12, 0, 0);
+
+  await Promise.all(
+    Array.from({ length: 10 }, () =>
+      reportLooseEnvLayerModes({
+        projectDir,
+        write: (text) => written.push(text),
+        now: startMs,
+        throttleDir,
+      })
+    )
+  );
+
+  expect(written).toHaveLength(1);
+});
+
+test("fixProjectEnvFilePerms reports unreadable .hack directory as an error (HACK-3250)", async () => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    return;
+  }
+  const projectRoot = await makeTempDir("hack-fix-perms-unreadable-");
+  const projectDir = join(projectRoot, ".hack");
+  await mkdir(projectDir, { recursive: true });
+  const envFile = join(projectDir, ".env");
+  await writeFile(envFile, `KEY=${SENTINEL}\n`, { mode: 0o644 });
+  await chmod(envFile, 0o644);
+
+  await chmod(projectDir, 0o100);
+  try {
+    const result = await fixProjectEnvFilePerms({
+      projectRoot,
+      projectDir,
+    });
+    expect(result.fixed).toEqual([]);
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(result.errors[0]?.path).toBe(".hack");
+  } finally {
+    await chmod(projectDir, 0o700).catch(() => undefined);
+  }
+});

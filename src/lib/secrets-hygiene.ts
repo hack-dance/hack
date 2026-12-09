@@ -323,12 +323,31 @@ async function generatedOverrideCandidates(opts: {
   readonly directory: string;
   readonly kind: "internal" | "branch";
   readonly adoptionBound: boolean;
+  readonly onReadError?: (failure: {
+    readonly path: string;
+    readonly error: unknown;
+  }) => void;
 }): Promise<Candidate[]> {
-  const stats = await lstat(opts.directory).catch(() => null);
-  if (!(stats?.isDirectory() && !stats.isSymbolicLink())) {
+  let stats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    stats = await lstat(opts.directory);
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      opts.onReadError?.({ path: opts.directory, error });
+    }
     return [];
   }
-  const names = await readdir(opts.directory).catch(() => [] as string[]);
+  if (!(stats.isDirectory() && !stats.isSymbolicLink())) {
+    return [];
+  }
+  let names: string[];
+  try {
+    names = await readdir(opts.directory);
+  } catch (error: unknown) {
+    opts.onReadError?.({ path: opts.directory, error });
+    return [];
+  }
   return names.flatMap((name): Candidate[] => {
     const holds = holdsForGeneratedComposeOverride(name);
     if (!holds) {
@@ -1427,38 +1446,58 @@ export type ProjectEnvPermsFixResult = {
 const TARGET_PRIVATE_MODE = 0o600;
 
 async function projectEnvPermCandidates(opts: {
-  readonly projectRoot: string;
-  readonly projectDir: string;
+  readonly project: NonNullable<SecretsHygieneScope["project"]>;
+  readonly errors: ProjectEnvPermSkippedItem[];
 }): Promise<Candidate[]> {
-  const names = await readdir(opts.projectDir).catch(() => [] as string[]);
+  const { projectDir } = opts.project;
+  const recordReadError = (failure: {
+    readonly path: string;
+    readonly error: unknown;
+  }) => {
+    opts.errors.push({
+      path: shown(failure.path, opts.project),
+      mode: null,
+      reason:
+        failure.error instanceof Error
+          ? failure.error.message
+          : "failed to list directory",
+    });
+  };
+  let names: string[];
+  try {
+    names = await readdir(projectDir);
+  } catch (error: unknown) {
+    recordReadError({ path: projectDir, error });
+    names = [];
+  }
   const candidates: Candidate[] = names.flatMap((name): Candidate[] => {
     if (name === GENERATED_ENV_STATE_FILE) {
       return [
         {
-          path: join(opts.projectDir, name),
+          path: join(projectDir, name),
           holds: "generated env state",
           ignore: null,
         },
       ];
     }
     const holds = holdsForProjectFile(name);
-    return holds
-      ? [{ path: join(opts.projectDir, name), holds, ignore: null }]
-      : [];
+    return holds ? [{ path: join(projectDir, name), holds, ignore: null }] : [];
   });
   const adoptionBound = await composeEnvOverrideAdoptionBound({
-    projectDir: opts.projectDir,
+    projectDir,
   });
   candidates.push(
     ...(await generatedOverrideCandidates({
-      directory: join(opts.projectDir, ".internal"),
+      directory: join(projectDir, ".internal"),
       kind: "internal",
       adoptionBound,
+      onReadError: recordReadError,
     })),
     ...(await generatedOverrideCandidates({
-      directory: join(opts.projectDir, ".branch"),
+      directory: join(projectDir, ".branch"),
       kind: "branch",
       adoptionBound,
+      onReadError: recordReadError,
     }))
   );
   return candidates.sort((left, right) => left.path.localeCompare(right.path));
@@ -1474,8 +1513,19 @@ async function fixProjectEnvPermCandidate(opts: {
   readonly errors: ProjectEnvPermSkippedItem[];
 }): Promise<void> {
   const label = shown(opts.candidate.path, opts.project);
-  const stats = await lstat(opts.candidate.path).catch(() => null);
-  if (!stats) {
+  let stats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    stats = await lstat(opts.candidate.path);
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      opts.errors.push({
+        path: label,
+        mode: null,
+        reason:
+          error instanceof Error ? error.message : "failed to inspect file",
+      });
+    }
     return;
   }
   if (stats.isSymbolicLink() || !stats.isFile()) {
@@ -1568,7 +1618,7 @@ export async function fixProjectEnvFilePerms(opts: {
   }
 
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
-  const candidates = await projectEnvPermCandidates(project);
+  const candidates = await projectEnvPermCandidates({ project, errors });
 
   for (const candidate of candidates) {
     await fixProjectEnvPermCandidate({
@@ -1582,7 +1632,7 @@ export async function fixProjectEnvFilePerms(opts: {
     });
   }
 
-  if (fixed.length > 0 || (skipped.length === 0 && errors.length === 0)) {
+  if (errors.length === 0 && (fixed.length > 0 || skipped.length === 0)) {
     await clearLooseEnvLayerWarningThrottle({
       projectDir: opts.projectDir,
       throttleDir: opts.throttleDir,

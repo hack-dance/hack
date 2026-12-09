@@ -191,14 +191,165 @@ async function writeThrottleStamp(opts: {
   }
 }
 
+const THROTTLE_LOCK_STALE_MS = 5000;
+const THROTTLE_LOCK_WAIT_MS = 500;
+const THROTTLE_LOCK_POLL_MS = 10;
+const inProcessThrottleQueues = new Map<string, Promise<void>>();
+
+async function withInProcessThrottleQueue<T>(
+  key: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const previous = inProcessThrottleQueues.get(key) ?? Promise.resolve();
+  let releaseCurrent: (() => void) | undefined;
+  const current = new Promise<void>((resolveRelease) => {
+    releaseCurrent = resolveRelease;
+  });
+  const tail = previous.then(() => current);
+  inProcessThrottleQueues.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    releaseCurrent?.();
+    if (inProcessThrottleQueues.get(key) === tail) {
+      inProcessThrottleQueues.delete(key);
+    }
+  }
+}
+
+async function acquireThrottleFileLock(opts: {
+  readonly dir: string;
+  readonly lockPath: string;
+}): Promise<boolean> {
+  try {
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
+  } catch {
+    return false;
+  }
+  const flags =
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    fsConstants.O_WRONLY |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const deadline = Date.now() + THROTTLE_LOCK_WAIT_MS;
+  while (true) {
+    try {
+      const handle = await open(opts.lockPath, flags, 0o600);
+      await handle.close();
+      return true;
+    } catch (error: unknown) {
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? String((error as { readonly code?: unknown }).code)
+          : null;
+      if (code !== "EEXIST") {
+        return false;
+      }
+      const stats = await lstat(opts.lockPath).catch(() => null);
+      if (stats && Date.now() - stats.mtimeMs > THROTTLE_LOCK_STALE_MS) {
+        await unlink(opts.lockPath).catch(() => undefined);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await new Promise((resolveDelay) =>
+        setTimeout(resolveDelay, THROTTLE_LOCK_POLL_MS)
+      );
+    }
+  }
+}
+
+async function withProjectThrottleLock<T>(
+  opts: {
+    readonly dir: string;
+    readonly stampPath: string;
+    readonly key: string;
+  },
+  fn: () => Promise<T>
+): Promise<T> {
+  return await withInProcessThrottleQueue(opts.key, async () => {
+    const lockPath = `${opts.stampPath}.lock`;
+    const acquired = await acquireThrottleFileLock({ dir: opts.dir, lockPath });
+    try {
+      return await fn();
+    } finally {
+      if (acquired) {
+        await unlink(lockPath).catch(() => undefined);
+      }
+    }
+  });
+}
+
+async function collectLooseEnvFiles(
+  projectDir: string
+): Promise<readonly { readonly name: string; readonly mode: number }[]> {
+  const names = await readdir(projectDir).catch(() => [] as string[]);
+  const loose: { readonly name: string; readonly mode: number }[] = [];
+  for (const name of names.sort()) {
+    if (!(LOCAL_LAYER.test(name) || PLAINTEXT_DOTENV.test(name))) {
+      continue;
+    }
+    const info = await lstat(join(projectDir, name)).catch(() => null);
+    if (
+      info?.isFile() &&
+      info.uid === process.getuid?.() &&
+      (info.mode & 0o077) !== 0
+    ) {
+      loose.push({ name, mode: info.mode });
+    }
+  }
+  return loose;
+}
+
+function mergeActiveThrottleState(opts: {
+  readonly diskState: ThrottleState | null;
+  readonly fallbackRaw: ThrottleState | undefined;
+  readonly now: number;
+}): {
+  readonly activeDisk: ThrottleState | null;
+  readonly activeFallback: ThrottleState | null;
+  readonly activeState: ThrottleState | null;
+} {
+  const activeDisk =
+    opts.diskState &&
+    isWithinThrottleWindow({
+      now: opts.now,
+      lastWarnedMs: opts.diskState.warnedAt,
+    })
+      ? opts.diskState
+      : null;
+  const activeFallback =
+    opts.fallbackRaw &&
+    isWithinThrottleWindow({
+      now: opts.now,
+      lastWarnedMs: opts.fallbackRaw.warnedAt,
+    })
+      ? opts.fallbackRaw
+      : null;
+  const activeState: ThrottleState | null =
+    activeDisk && activeFallback
+      ? {
+          warnedAt: Math.min(activeDisk.warnedAt, activeFallback.warnedAt),
+          entries: [
+            ...new Set([...activeDisk.entries, ...activeFallback.entries]),
+          ].sort(),
+        }
+      : (activeDisk ?? activeFallback);
+  return { activeDisk, activeFallback, activeState };
+}
+
 /** Clears the 24-hour warning throttle for a project (called after `hack env fix-perms`). */
 export async function clearLooseEnvLayerWarningThrottle(opts: {
   readonly projectDir: string;
   readonly throttleDir?: string;
 }): Promise<void> {
-  const { stampPath, key } = await resolveThrottleStampPath(opts);
-  fallbackThrottleByProject.delete(key);
-  await unlink(stampPath).catch(() => undefined);
+  const { dir, stampPath, key } = await resolveThrottleStampPath(opts);
+  await withProjectThrottleLock({ dir, stampPath, key }, async () => {
+    fallbackThrottleByProject.delete(key);
+    await unlink(stampPath).catch(() => undefined);
+  });
 }
 
 /**
@@ -217,22 +368,7 @@ export async function reportLooseEnvLayerModes(opts: {
 }): Promise<void> {
   const write =
     opts.write ?? ((text: string) => void process.stderr.write(text));
-  const names = await readdir(opts.projectDir).catch(() => [] as string[]);
-  const loose: { readonly name: string; readonly mode: number }[] = [];
-  for (const name of names.sort()) {
-    if (!(LOCAL_LAYER.test(name) || PLAINTEXT_DOTENV.test(name))) {
-      continue;
-    }
-    const path = join(opts.projectDir, name);
-    const info = await lstat(path).catch(() => null);
-    if (
-      info?.isFile() &&
-      info.uid === process.getuid?.() &&
-      (info.mode & 0o077) !== 0
-    ) {
-      loose.push({ name, mode: info.mode });
-    }
-  }
+  const loose = await collectLooseEnvFiles(opts.projectDir);
   if (loose.length === 0) {
     return;
   }
@@ -243,68 +379,53 @@ export async function reportLooseEnvLayerModes(opts: {
     throttleDir: opts.throttleDir,
   });
 
-  const diskState = await readThrottleStamp(stampPath);
-  const activeDisk =
-    diskState &&
-    isWithinThrottleWindow({ now, lastWarnedMs: diskState.warnedAt })
-      ? diskState
-      : null;
-  const fallbackRaw = fallbackThrottleByProject.get(key);
-  const activeFallback =
-    fallbackRaw &&
-    isWithinThrottleWindow({ now, lastWarnedMs: fallbackRaw.warnedAt })
-      ? fallbackRaw
-      : null;
+  await withProjectThrottleLock({ dir, stampPath, key }, async () => {
+    const { activeDisk, activeFallback, activeState } =
+      mergeActiveThrottleState({
+        diskState: await readThrottleStamp(stampPath),
+        fallbackRaw: fallbackThrottleByProject.get(key),
+        now,
+      });
 
-  const activeState: ThrottleState | null =
-    activeDisk && activeFallback
-      ? {
-          warnedAt: Math.min(activeDisk.warnedAt, activeFallback.warnedAt),
-          entries: [
-            ...new Set([...activeDisk.entries, ...activeFallback.entries]),
-          ].sort(),
-        }
-      : (activeDisk ?? activeFallback);
-
-  const alreadyWarned = new Set(activeState?.entries ?? []);
-  const toWarn = loose.filter(
-    (item) => !alreadyWarned.has(looseEntryKey(item))
-  );
-  if (toWarn.length === 0) {
-    if (
-      activeDisk &&
-      (!activeFallback ||
-        activeFallback.entries.every((entry) =>
-          activeDisk.entries.includes(entry)
-        ))
-    ) {
-      fallbackThrottleByProject.delete(key);
+    const alreadyWarned = new Set(activeState?.entries ?? []);
+    const toWarn = loose.filter(
+      (item) => !alreadyWarned.has(looseEntryKey(item))
+    );
+    if (toWarn.length === 0) {
+      if (
+        activeDisk &&
+        (!activeFallback ||
+          activeFallback.entries.every((entry) =>
+            activeDisk.entries.includes(entry)
+          ))
+      ) {
+        fallbackThrottleByProject.delete(key);
+      }
+      return;
     }
-    return;
-  }
 
-  for (const item of toWarn) {
-    write(looseEnvLayerWarning(item));
-  }
+    for (const item of toWarn) {
+      write(looseEnvLayerWarning(item));
+    }
 
-  const nextEntries = [
-    ...new Set([
-      ...(activeState?.entries ?? []),
-      ...loose.map((item) => looseEntryKey(item)),
-    ]),
-  ].sort();
-  const nextState: ThrottleState = {
-    warnedAt: activeState?.warnedAt ?? now,
-    entries: nextEntries,
-  };
-  const persisted = await writeThrottleStamp({
-    dir,
-    stampPath,
-    state: nextState,
+    const nextState: ThrottleState = {
+      warnedAt: activeState?.warnedAt ?? now,
+      entries: [
+        ...new Set([
+          ...(activeState?.entries ?? []),
+          ...loose.map((item) => looseEntryKey(item)),
+        ]),
+      ].sort(),
+    };
+    const persisted = await writeThrottleStamp({
+      dir,
+      stampPath,
+      state: nextState,
+    });
+    if (persisted) {
+      fallbackThrottleByProject.delete(key);
+    } else {
+      fallbackThrottleByProject.set(key, nextState);
+    }
   });
-  if (persisted) {
-    fallbackThrottleByProject.delete(key);
-  } else {
-    fallbackThrottleByProject.set(key, nextState);
-  }
 }

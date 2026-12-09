@@ -72,7 +72,10 @@ import {
   probeDaemonApi,
   resolveDaemonAutostartAccess,
 } from "../daemon/client.ts";
-import { resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import {
   resolveSystemdUnitPath,
@@ -6121,7 +6124,7 @@ async function resolveDaemonReportForDoctorFix(): Promise<
   const daemonStatus = await readDaemonStatus({ paths: daemonPaths });
   const probe = daemonStatus.socketExists
     ? await probeDaemonApi({
-        socketPath: daemonPaths.socketPath,
+        socketPath: resolveActiveDaemonSocketPath({ paths: daemonPaths }),
         timeoutMs: 500,
       })
     : { reachable: false, compatible: false, version: null };

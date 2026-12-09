@@ -82,6 +82,7 @@ const PASSTHROUGH_ENV_KEYS = [
   "LC_ALL",
   "DOCKER_HOST",
   "DOCKER_CONFIG",
+  "HACK_CONFIG_COMPILER_BINARY",
 ] as const;
 
 export type CliResult = {

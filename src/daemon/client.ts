@@ -12,7 +12,11 @@ import {
   resolveLaunchdAccess,
   verifyLaunchdJobBeforeKickstart,
 } from "./launchd.ts";
-import { resolveDaemonPaths } from "./paths.ts";
+import {
+  type DaemonPaths,
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "./paths.ts";
 import { spawnDetachedDaemon } from "./spawn.ts";
 import { readDaemonStatus } from "./status.ts";
 
@@ -122,20 +126,31 @@ export async function requestDaemonJson(opts: {
   readonly body?: Record<string, unknown>;
   readonly allowIncompatible?: boolean;
   readonly autoStart?: boolean;
+  /** Defaults to {@link ensureDaemonReady}. */
+  readonly ensureReady?: (opts: {
+    readonly paths: DaemonPaths;
+  }) => Promise<boolean>;
 }): Promise<DaemonJsonResponse | null> {
   const autoStart = opts.autoStart ?? true;
+  const ensureReady = opts.ensureReady ?? ensureDaemonReady;
   const paths = resolveDaemonPaths({});
   const daemonReady = await ensureDaemonSocketReady({
     paths,
     autoStart,
+    ensureReady,
   });
   if (!daemonReady) {
     return null;
   }
 
+  // Re-resolve the active socket path after readiness/autostart: a restarted
+  // daemon for a long HACK_HOME may relocate to a new runtime directory and
+  // update `<root>/hackd.socket-path`.
+  const socketPath = resolveActiveDaemonSocketPath({ paths });
+
   if (!opts.allowIncompatible) {
     const compatible = await isDaemonCompatible({
-      socketPath: paths.socketPath,
+      socketPath,
       timeoutMs: opts.timeoutMs,
     });
     if (!compatible) {
@@ -144,7 +159,7 @@ export async function requestDaemonJson(opts: {
   }
 
   const raw = await requestDaemonRaw({
-    socketPath: paths.socketPath,
+    socketPath,
     method: opts.method ?? "GET",
     path: opts.path,
     query: opts.query,
@@ -155,6 +170,7 @@ export async function requestDaemonJson(opts: {
     raw,
     autoStart,
     paths,
+    ensureReady,
     method: opts.method ?? "GET",
     path: opts.path,
     query: opts.query,
@@ -237,6 +253,9 @@ async function ensureDaemonReady(opts: {
 async function ensureDaemonSocketReady(opts: {
   readonly paths: ReturnType<typeof resolveDaemonPaths>;
   readonly autoStart: boolean;
+  readonly ensureReady: (opts: {
+    readonly paths: DaemonPaths;
+  }) => Promise<boolean>;
 }): Promise<boolean> {
   const status = await readDaemonStatus({ paths: opts.paths });
   if (status.socketExists) {
@@ -245,7 +264,7 @@ async function ensureDaemonSocketReady(opts: {
   if (!opts.autoStart) {
     return false;
   }
-  return await ensureDaemonReady({ paths: opts.paths });
+  return await opts.ensureReady({ paths: opts.paths });
 }
 
 export async function probeDaemonApi(opts: {
@@ -436,6 +455,9 @@ async function resolveDaemonJsonResponse(opts: {
   readonly raw: { readonly statusCode: number; readonly body: string } | null;
   readonly autoStart: boolean;
   readonly paths: ReturnType<typeof resolveDaemonPaths>;
+  readonly ensureReady: (opts: {
+    readonly paths: DaemonPaths;
+  }) => Promise<boolean>;
   readonly method: "GET" | "POST";
   readonly path: string;
   readonly query?: Record<string, string | boolean | null>;
@@ -449,12 +471,12 @@ async function resolveDaemonJsonResponse(opts: {
     return null;
   }
 
-  const restarted = await ensureDaemonReady({ paths: opts.paths });
+  const restarted = await opts.ensureReady({ paths: opts.paths });
   if (!restarted) {
     return null;
   }
   const retry = await requestDaemonRaw({
-    socketPath: opts.paths.socketPath,
+    socketPath: resolveActiveDaemonSocketPath({ paths: opts.paths }),
     method: opts.method,
     path: opts.path,
     query: opts.query,

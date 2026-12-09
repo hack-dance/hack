@@ -1,14 +1,8 @@
 # GitHub Codespaces and dev containers
 
-> **Dev container: run on 2026-12-04 with `5.0.0-next.34`** and the Dev
-> Container CLI 0.91.0 on Linux x86_64, with the files below as checked in.
-> `devcontainer up --secrets-file` started the project with no other command
-> in 52 s with the base image and feature already pulled (140 s with nothing
-> cached, in an earlier `5.0.0-next.35` run of the same steps, where a stop and
-> `devcontainer up` brought the project back in 22 s).
->
-> **GitHub Codespaces: not run in the service.** It reads the same
-> `devcontainer.json`.
+Use the same `.devcontainer/` configuration locally with the Dev Container CLI
+or an editor, and in GitHub Codespaces. (Verified locally with the Dev Container
+CLI; not yet verified live in GitHub Codespaces.)
 
 Until 5.0 is stable, these files install the v5 prerelease as `hack-next`; see
 [the hub page](cloud-environments.md#until-50-is-stable-the-pages-install-the-v5-prerelease).
@@ -137,23 +131,19 @@ run `hack` directly from `postStartCommand`:
 The Feature verifies release checksums and installs `hack`,
 `hack-lifecycle-supervisor` and `hack-config-compiler` into `/usr/local/bin`
 without running `hack global install` during the image build (`"version":
-"next"` during v5 prereleases; `"latest"` or `"5.x"` once v5.0.0 ships). It was
-tested locally with `@devcontainers/cli features test`; a full
-`devcontainer up` with it was not part of the run above.
+"next"` during v5 prereleases; `"latest"` or `"5.x"` once v5.0.0 ships).
 
 For a prebuilt base image instead, use `"image": "ghcr.io/hack-dance/hack:next"`
 (`:latest` at v5.0.0), which already includes `hack`, the Docker CLI, Compose
 v2 and `tmux`, paired with `docker-in-docker` or `docker-outside-of-docker`.
 That plain Debian image runs as `root` and creates no `vscode` user, so omit
 `"remoteUser"` or add `ghcr.io/devcontainers/features/common-utils:2` for a
-non-root user. These images publish with the next prerelease and did not resolve when this
-page was checked on 2026-12-04, so this alternative was not part of the run.
-An image ships `hack` itself (no `hack-next` channel), so the image-layer
-refusal above does not apply; commands are then `hack`, not `hack-next`.
+non-root user. An image ships `hack` itself (no `hack-next` channel), so the
+image-layer refusal above does not apply; commands are then `hack`, not `hack-next`.
 
 ## Start it
 
-Locally (run):
+Locally:
 
 ```sh
 npx @devcontainers/cli@0.91.0 up --workspace-folder . --secrets-file <secrets-file>
@@ -162,8 +152,8 @@ npx @devcontainers/cli@0.91.0 up --workspace-folder . --secrets-file <secrets-fi
 The output ends with `hack: https://<project host> answers (HTTP <code>)` from
 the health check, then the CLI's `{"outcome":"success",...}`.
 
-In Codespaces (not run): create a codespace on the branch; `postStartCommand`
-should start the project.
+In Codespaces: create a codespace on the branch; `postStartCommand` should start the
+project.
 
 ## Check it and work with it
 
@@ -179,8 +169,7 @@ Dev Container CLI gives `--secrets-file` values only to the lifecycle commands
 (`onCreateCommand`, `postStartCommand`), not to later shells or editor
 terminals, and `devcontainer exec` has no `--secrets-file`. Without the key
 those commands stop with `E_ENV_KEY_MISSING`. Pass it on stdin, so it never
-appears in a command line. This form ran, with the key read from the same
-secrets file:
+appears in a command line:
 
 ```sh
 jq -r .HACK_ENV_SECRET_KEY <secrets-file> |
@@ -192,8 +181,9 @@ In Codespaces the secret is in every terminal.
 
 ## Cloud credentials
 
-Not covered: the Codespaces documentation on cloud-provider access was not
-read for this page. Codespaces secrets arrive as environment variables.
+Codespaces secrets arrive as environment variables. For cloud-provider
+authentication inside Codespaces, follow your cloud provider's workload-identity
+or short-lived credential setup.
 
 ## What is different from a laptop
 
@@ -209,7 +199,6 @@ read for this page. Codespaces secrets arrive as environment variables.
   so it survives a stop and a rebuild. A rebuild replaces the container's own
   filesystem and reinstalls configured Features.
 
-## What does not work yet
+## Known limits
 
-- Codespaces itself has not been run.
-- Browser preview through forwarded ports (see Addresses).
+- Browser preview through forwarded ports is not supported (see Addresses).

@@ -1,6 +1,7 @@
 // biome-ignore-all lint/complexity/noExcessiveCognitiveComplexity: The unsupported experimental gateway server keeps auth and route fan-out inline for traceability.
 
 import { Buffer } from "node:buffer";
+import { rmdir } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, relative, resolve } from "node:path";
 import type { ServerWebSocket } from "bun";
@@ -46,7 +47,7 @@ import {
   createLoginAutostart,
   isLoginServiceAutostart,
 } from "./login-autostart.ts";
-import type { DaemonPaths } from "./paths.ts";
+import { type DaemonPaths, daemonRuntimeSocketDir } from "./paths.ts";
 import { removeFileIfExists, writeDaemonPid } from "./process.ts";
 import {
   PROJECTS_WAIT_MAX_MS,
@@ -64,8 +65,11 @@ import { handleSessionRoutes } from "./routes/sessions.ts";
 import type { RuntimeHealth } from "./runtime-cache.ts";
 import { createRuntimeCache } from "./runtime-cache.ts";
 import {
+  diagnoseDaemonSocketPathLengths,
   restrictSocketMode,
   secureDaemonDirectory,
+  secureRuntimeSocketDirectory,
+  writeSocketPathRecord,
 } from "./socket-permissions.ts";
 
 type DaemonMetrics = {
@@ -109,6 +113,23 @@ export async function runDaemon({
   await ensureDir(paths.root);
   // Before any socket is bound: the local API is unauthenticated.
   await secureDaemonDirectory({ root: paths.root });
+  const socketPathLengthError = diagnoseDaemonSocketPathLengths({ paths });
+  if (socketPathLengthError !== null) {
+    throw new Error(socketPathLengthError);
+  }
+  const runtimeSocketDir = daemonRuntimeSocketDir(paths);
+  if (runtimeSocketDir !== null) {
+    await secureRuntimeSocketDirectory({ socketDir: runtimeSocketDir });
+  }
+  const socketRedirected = dirname(paths.socketPath) !== paths.root;
+  if (socketRedirected) {
+    await writeSocketPathRecord({
+      recordPath: paths.socketPathRecordPath,
+      socketPath: paths.socketPath,
+    });
+  } else {
+    await removeFileIfExists({ path: paths.socketPathRecordPath });
+  }
   await removeFileIfExists({ path: paths.socketPath });
   await writeDaemonPid({ pidPath: paths.pidPath, pid: process.pid });
 
@@ -264,11 +285,7 @@ export async function runDaemon({
     supervisor,
     shells,
   };
-  const daemonInternalSocketPath = resolve(paths.root, "hackd.internal.sock");
-  const gatewayInternalSocketPath = resolve(
-    paths.root,
-    "gateway.internal.sock"
-  );
+  const { daemonInternalSocketPath, gatewayInternalSocketPath } = paths;
   await removeFileIfExists({ path: daemonInternalSocketPath });
   await removeFileIfExists({ path: gatewayInternalSocketPath });
 
@@ -358,6 +375,12 @@ export async function runDaemon({
   } catch (error) {
     server.stop();
     await removeFileIfExists({ path: daemonInternalSocketPath });
+    if (socketRedirected) {
+      await removeFileIfExists({ path: paths.socketPathRecordPath });
+    }
+    if (runtimeSocketDir !== null) {
+      await rmdir(runtimeSocketDir).catch(() => undefined);
+    }
     throw error;
   }
 
@@ -419,7 +442,11 @@ export async function runDaemon({
     await removeFileIfExists({ path: daemonInternalSocketPath });
     await removeFileIfExists({ path: gatewayInternalSocketPath });
     await removeFileIfExists({ path: paths.socketPath });
+    await removeFileIfExists({ path: paths.socketPathRecordPath });
     await removeFileIfExists({ path: paths.pidPath });
+    if (runtimeSocketDir !== null) {
+      await rmdir(runtimeSocketDir).catch(() => undefined);
+    }
     await logger.flush();
     process.exit(0);
   };

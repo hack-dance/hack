@@ -1893,7 +1893,7 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
 
     let mut containers_stopped = Vec::new();
     let mut forwards_stopped = Vec::new();
-    let mut shutdown_sent = false;
+    let mut shutdown_requested = false;
 
     if worker_alive {
         let rpc_timeout = options.timeout.min(Duration::from_secs(5));
@@ -1918,7 +1918,10 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
                 }
             }
             if session.has_capability(CAP_POWER) {
-                shutdown_sent = session.shutdown(true).is_ok();
+                // A late or failed reply still means the guest may be syncing its
+                // disks, so the worker keeps the full grace below.
+                let _ = session.shutdown(true);
+                shutdown_requested = true;
             }
         }
     }
@@ -1931,7 +1934,7 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
         let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
     }
     if worker_alive {
-        let grace = if shutdown_sent {
+        let grace = if shutdown_requested {
             options.timeout
         } else {
             Duration::ZERO

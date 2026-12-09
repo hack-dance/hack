@@ -598,9 +598,7 @@ mod tests {
         let (control, mut owner) = UnixStream::pair().unwrap();
         let watch = leash.watch_control(&control).unwrap();
         drop(frontend);
-        owner
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        // Keep control open so EOF proves the watcher shut down the socket.
         assert_eq!(owner.read(&mut [0]).unwrap(), 0);
         drop(watch);
     }

@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createRuntimeCache } from "../src/daemon/runtime-cache.ts";
 import {
@@ -14,6 +14,7 @@ const CLI_ENTRYPOINT = resolve(REPO_ROOT, "src/index.ts");
 const tempDirs: string[] = [];
 const originalHackHome = process.env.HACK_HOME;
 const originalGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
+const originalTmpDir = process.env.TMPDIR;
 
 afterEach(async () => {
   if (originalHackHome === undefined) {
@@ -25,6 +26,11 @@ afterEach(async () => {
     Reflect.deleteProperty(process.env, "HACK_GLOBAL_CONFIG_PATH");
   } else {
     process.env.HACK_GLOBAL_CONFIG_PATH = originalGlobalConfigPath;
+  }
+  if (originalTmpDir === undefined) {
+    Reflect.deleteProperty(process.env, "TMPDIR");
+  } else {
+    process.env.TMPDIR = originalTmpDir;
   }
   for (const dir of tempDirs.splice(0)) {
     await rm(dir, { recursive: true, force: true });
@@ -56,6 +62,18 @@ test("isTempRootedProjectPath matches paths inside temp roots only (HACK-3245)",
   expect(isTempRootedProjectPath("/var/tmp-real/app")).toBe(false);
   expect(isTempRootedProjectPath("/Users/example/dev/my-app")).toBe(false);
   expect(isTempRootedProjectPath("/home/example/workspace/my-app")).toBe(false);
+});
+
+test("isTempRootedProjectPath ignores overly broad TMPDIR such as HOME or root (HACK-3245)", () => {
+  const home = homedir();
+  const checkoutInHome = join(home, "workspace", "real-project");
+
+  for (const unsafeTmp of [home, "/", "/Users", "/home", "/var"]) {
+    process.env.TMPDIR = unsafeTmp;
+    expect(isTempRootedProjectPath(checkoutInHome)).toBe(false);
+    // Built-in OS temp roots remain active even when TMPDIR is unsafe.
+    expect(isTempRootedProjectPath("/tmp/fixture-app")).toBe(true);
+  }
 });
 
 test("pruneMissingTempRootProjects drops vanished temp fixtures while keeping live temp and non-temp entries (HACK-3245)", async () => {

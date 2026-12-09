@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import { type FileHandle, open, realpath } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, resolve, sep } from "node:path";
 import { GLOBAL_PROJECTS_REGISTRY_FILENAME } from "../constants.ts";
 import { assertAutostartFileAclsTrusted } from "./autostart-path-acl.ts";
@@ -1656,6 +1656,60 @@ function normalizeTempRootPath(path: string): string {
     : resolved;
 }
 
+const UNSAFE_DYNAMIC_TEMP_ROOTS = new Set([
+  "/",
+  "/Users",
+  "/home",
+  "/var",
+  "/private",
+  "/private/var",
+  "/Volumes",
+  "/mnt",
+  "/opt",
+  "/usr",
+  "/etc",
+  "/System",
+  "/srv",
+  "/root",
+]);
+
+function resolveHomeRoots(): readonly string[] {
+  const homes: string[] = [];
+  try {
+    const rawHome = homedir();
+    if (rawHome.length > 0) {
+      const normalized = normalizeTempRootPath(rawHome);
+      homes.push(normalized);
+      try {
+        const real = normalizeTempRootPath(realpathSync(rawHome));
+        if (real !== normalized) {
+          homes.push(real);
+        }
+      } catch {
+        // Ignore if homedir cannot be realpath-resolved.
+      }
+    }
+  } catch {
+    // Ignore if OS homedir is unavailable.
+  }
+  return homes;
+}
+
+function isSafeDynamicTempRoot(
+  candidate: string,
+  homes: readonly string[]
+): boolean {
+  if (candidate === sep || UNSAFE_DYNAMIC_TEMP_ROOTS.has(candidate)) {
+    return false;
+  }
+  for (const home of homes) {
+    if (candidate === home || home.startsWith(`${candidate}${sep}`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function resolveTempRoots(extraRoots?: readonly string[]): readonly string[] {
   const roots = new Set<string>([
     "/tmp",
@@ -1667,16 +1721,31 @@ function resolveTempRoots(extraRoots?: readonly string[]): readonly string[] {
   ]);
   const sysTmp = tmpdir();
   if (sysTmp.length > 0) {
-    roots.add(normalizeTempRootPath(sysTmp));
+    const homes = resolveHomeRoots();
+    const normalizedSysTmp = normalizeTempRootPath(sysTmp);
+    let normalizedRealSysTmp: string | null = null;
     try {
-      roots.add(normalizeTempRootPath(realpathSync(sysTmp)));
+      normalizedRealSysTmp = normalizeTempRootPath(realpathSync(sysTmp));
     } catch {
       // Ignore if os.tmpdir() cannot be resolved.
+    }
+    const sysTmpSafe = isSafeDynamicTempRoot(normalizedSysTmp, homes);
+    const realTmpSafe =
+      normalizedRealSysTmp === null ||
+      isSafeDynamicTempRoot(normalizedRealSysTmp, homes);
+    if (sysTmpSafe && realTmpSafe) {
+      roots.add(normalizedSysTmp);
+      if (normalizedRealSysTmp !== null) {
+        roots.add(normalizedRealSysTmp);
+      }
     }
   }
   for (const extra of extraRoots ?? []) {
     if (extra.length > 0) {
-      roots.add(normalizeTempRootPath(extra));
+      const normalizedExtra = normalizeTempRootPath(extra);
+      if (normalizedExtra !== sep) {
+        roots.add(normalizedExtra);
+      }
     }
   }
   return [...roots];

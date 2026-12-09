@@ -228,7 +228,10 @@ for (const [kind, render] of [
  * staging and renaming. On macOS, copying an Apple-signed system binary to a
  * `hack*` path fails code-signature validation with SIGKILL and leaves crash
  * reports in `~/Library/Logs/DiagnosticReports` (HACK-3245), so non-Linux
- * platforms use a `#!/bin/sh` stand-in script instead.
+ * platforms use a `#!/bin/sh` stand-in script instead. Because `exec sleep 60`
+ * replaces the script with `sleep`, the inode replacement check
+ * (`before.ino !== after.ino`) is what verifies atomic rename rather than
+ * in-place rewrite on macOS while Linux exercises `ETXTBSY` directly.
  */
 async function writeRunningStandIn(path: string): Promise<void> {
   if (process.platform === "linux") {

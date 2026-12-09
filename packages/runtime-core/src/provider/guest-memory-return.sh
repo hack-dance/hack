@@ -8,10 +8,11 @@
 #    pieces stays charged to the VM. Order 2 is 16 KiB, the host's page size.
 # 2. After start-up work and after later workloads (image loads, installs, builds, or
 #    stopping containers) free memory is fragmented. Compaction, once the guest has gone
-#    quiet, merges it into blocks that can be reported. Each active cycle waits for three
-#    quiet windows in a row (30 s) and gives up on that cycle after 10 minutes. The wait
-#    is longer than the 15 s post-down cache-drop debounce (`memory_return.rs`): compacting
-#    before that trim leaves the cache's memory to be freed afterwards, fragmented again.
+#    quiet, merges it into blocks that can be reported. Each active cycle waits for seven
+#    quiet 10-second windows in a row (70 s) and gives up on that cycle after 10 minutes.
+#    The wait is longer than both SmolVM's own page-cache trim (one quiet minute) and the
+#    15 s post-down cache-drop debounce (`memory_return.rs`): compacting before those
+#    trims leaves the cache's memory to be freed afterwards, fragmented again.
 # 3. After a cycle finishes, the script sleeps in 60 s idle-watch intervals (~0% idle CPU)
 #    and re-arms compaction after new guest activity settles back into quiet windows, so
 #    memory allocated after boot is also returned to the host.
@@ -30,7 +31,7 @@ status_file=/run/hack-local/memory-return.status
 marker_file=/run/hack-local/memory-return.started
 window_seconds=10
 max_windows=60
-quiet_windows=3
+quiet_windows=7
 # Busy time allowed in one window, in clock ticks: 15% of one CPU at 100 ticks a second.
 quiet_ticks=$((window_seconds * 15))
 # Long quiet sleep between cycles once compacted (or while waiting out a sustained burst).

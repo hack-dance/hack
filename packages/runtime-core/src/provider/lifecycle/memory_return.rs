@@ -1608,8 +1608,8 @@ mod tests {
             "passive guest daemon must keep simple foreground sleep"
         );
         assert!(
-            daemon.contains("window_seconds=10\n") && daemon.contains("quiet_windows=3\n"),
-            "passive guest daemon must compact after 30 s (3 x 10 s) of sustained quiet"
+            daemon.contains("window_seconds=10\n") && daemon.contains("quiet_windows=7\n"),
+            "passive guest daemon must compact after 70 s (7 x 10 s) of sustained quiet"
         );
     }
 }

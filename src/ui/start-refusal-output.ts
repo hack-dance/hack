@@ -1,5 +1,9 @@
 import type { HackErrorCode } from "../lib/cli-result.ts";
 import { canPrompt } from "../lib/interactivity.ts";
+import {
+  isHumanActionLifecycleExitCode,
+  type LifecycleHookFailureInfo,
+} from "../lib/lifecycle-hook-failure.ts";
 import { isColorDisabledByEnv } from "./terminal.ts";
 import { createTextOutput } from "./text-output.ts";
 
@@ -39,6 +43,12 @@ const blockers: Partial<Record<HackErrorCode, StartBlocker>> = {
     needs: "fix the failing hook and retry this start",
     command: "hack up",
   },
+  E_LIFECYCLE_HUMAN_REQUIRED: {
+    thing: "lifecycle",
+    problem: "human action required",
+    needs:
+      "complete the required step before retrying (do not retry automatically)",
+  },
 };
 
 export function writeStartBlocker(input: StartBlocker): void {
@@ -69,17 +79,39 @@ export function writeUpHookBlocker(
   exitCode: number,
   name: string | undefined,
   command: string | undefined,
-  reason?: string
+  reason?: string,
+  failure?: LifecycleHookFailureInfo
 ): void {
-  writeStartBlocker({
-    thing: "lifecycle",
-    problem: reason ? "hook could not start" : "hook failed",
-    which: [phase, name, reason ?? `exit ${exitCode}`]
-      .filter(Boolean)
-      .join(", "),
-    needs: reason
-      ? "resolve the startup refusal and retry this start"
-      : "fix the failing hook and retry this start",
-    command,
-  });
+  const humanActionRequired =
+    failure?.humanActionRequired ?? isHumanActionLifecycleExitCode(exitCode);
+  if (humanActionRequired) {
+    writeStartBlocker({
+      thing: "lifecycle",
+      problem: "human action required",
+      which: [phase, name ?? failure?.hookName, `exit ${exitCode}`]
+        .filter(Boolean)
+        .join(", "),
+      needs: failure?.hint
+        ? `do not retry automatically. ${failure.hint}`
+        : "a person must complete the required step before retrying",
+    });
+  } else {
+    writeStartBlocker({
+      thing: "lifecycle",
+      problem: reason ? "hook could not start" : "hook failed",
+      which: [phase, name ?? failure?.hookName, reason ?? `exit ${exitCode}`]
+        .filter(Boolean)
+        .join(", "),
+      needs: reason
+        ? "resolve the startup refusal and retry this start"
+        : "fix the failing hook and retry this start",
+      command,
+    });
+  }
+  if (failure && failure.stderrTail.length > 0) {
+    process.stderr.write("  last stderr:\n");
+    for (const stderrLine of failure.stderrTail) {
+      process.stderr.write(`    ${stderrLine}\n`);
+    }
+  }
 }

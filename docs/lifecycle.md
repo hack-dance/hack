@@ -143,6 +143,31 @@ their existing behavior and do not run project-wide hooks. Hook code should use 
 supported integration that owns its host registrations rather than hand-editing Hack's
 generated internal files.
 
+## Preflight hook errors and human-action exit code
+
+When a lifecycle hook fails (such as `lifecycle.up.before`), Hack captures the hook's
+trailing stderr lines (up to 10 lines, ANSI stripped) and includes them in both the
+human CLI error (`last stderr:`) and the `--json` error envelope (`error.detail.stderrTail`
+and `error.detail.hint`).
+
+If a hook fails because a person must act — for example, renewing an expired cloud or
+SSO session where automatic retries cannot help — the hook can exit with the reserved
+code **`80`**:
+
+- Hack maps exit code `80` to `E_LIFECYCLE_HUMAN_REQUIRED` instead of `E_LIFECYCLE_FAILED`
+  and sets `error.detail.humanActionRequired: true` and `error.detail.retryable: false`.
+- The hook's actionable hint is carried in `error.detail.hint` (and in `error.message` /
+  the CLI blocker). Hooks can emit an explicit `HACK_HINT: <command or instruction>` line
+  on stderr; otherwise Hack derives the hint from the hook's last stderr lines.
+- `hack up` and `hack restart` stop immediately at that hook without continuing to
+  Compose or suggesting an automatic retry.
+
+```sh
+echo "SSO session expired." >&2
+echo "HACK_HINT: Run 'aws sso login --profile dev', then re-run 'hack up'." >&2
+exit 80
+```
+
 ## Why `singleton` exists
 
 Some lifecycle-managed helpers bind fixed local ports and are easy to start outside Hack:

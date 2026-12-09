@@ -191,6 +191,8 @@ export function createTextOutput({
       if (input.command !== undefined) {
         line(`  ${input.needs}. run:`);
         line(`  ${input.command}`);
+      } else if (input.needs) {
+        line(`  ${singleLine(input.needs)}`);
       }
       if (tty && input.prompt) {
         line(`  ${input.prompt}`, "faint");

@@ -229,8 +229,15 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
     readFirst: "`hack ps --json`",
   },
   E_LIFECYCLE_FAILED: {
-    meaning: "A lifecycle hook or host process failed.",
+    meaning:
+      "A lifecycle hook or host process failed. `error.detail.stderrTail` holds the hook's last stderr lines when available.",
     readFirst: "`hack projects --details`",
+  },
+  E_LIFECYCLE_HUMAN_REQUIRED: {
+    meaning:
+      "A lifecycle preflight hook exited with the reserved human-action code (`80`), meaning a person must act (for example renewing an expired SSO or cloud sign-in) before retrying. Do not retry automatically; `error.detail.hint` and `error.detail.stderrTail` carry the hook's instructions.",
+    readFirst:
+      "Surface `error.detail.hint` (or `error.detail.stderrTail`) to the user and wait until they complete the required step before retrying.",
   },
   E_ENV_KEY_MISSING: {
     meaning:

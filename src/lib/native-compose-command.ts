@@ -38,6 +38,10 @@ import {
 } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
 import { confirmSafe } from "./interactivity.ts";
+import {
+  buildLifecycleHookErrorDetail,
+  lifecycleHookErrorCode,
+} from "./lifecycle-hook-failure.ts";
 import { warnLocalDirectoriesNotApplied } from "./local-directories-project.ts";
 import { tryNativeAuthoredCommand } from "./native-authored-command.ts";
 import { nativeComposeRuntimeMetadataSelection } from "./native-authored-runtime-metadata.ts";
@@ -2896,11 +2900,21 @@ async function prepareBeforeHooks(opts: {
     });
   }
   if (result.value !== 0) {
-    const message =
-      "Native host before hook failed; no engine startup ran. Values omitted.";
+    const code = lifecycleHookErrorCode(result.value);
+    const humanActionRequired = code === "E_LIFECYCLE_HUMAN_REQUIRED";
+    const message = humanActionRequired
+      ? "Native host before hook requires human action; no engine startup ran. Values omitted."
+      : "Native host before hook failed; no engine startup ran. Values omitted.";
     if (options.json) {
       emitCliResult({
-        result: errorResult({ code: "E_LIFECYCLE_FAILED", message }),
+        result: errorResult({
+          code,
+          message,
+          detail: buildLifecycleHookErrorDetail({
+            exitCode: result.value,
+            phase: "before",
+          }),
+        }),
       });
     } else {
       writeUpHookBlocker(

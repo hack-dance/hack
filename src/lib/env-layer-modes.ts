@@ -244,24 +244,40 @@ export async function reportLooseEnvLayerModes(opts: {
   });
 
   const diskState = await readThrottleStamp(stampPath);
-  const activeState =
+  const activeDisk =
     diskState &&
     isWithinThrottleWindow({ now, lastWarnedMs: diskState.warnedAt })
       ? diskState
-      : (() => {
-          const fallback = fallbackThrottleByProject.get(key);
-          return fallback &&
-            isWithinThrottleWindow({ now, lastWarnedMs: fallback.warnedAt })
-            ? fallback
-            : null;
-        })();
+      : null;
+  const fallbackRaw = fallbackThrottleByProject.get(key);
+  const activeFallback =
+    fallbackRaw &&
+    isWithinThrottleWindow({ now, lastWarnedMs: fallbackRaw.warnedAt })
+      ? fallbackRaw
+      : null;
+
+  const activeState: ThrottleState | null =
+    activeDisk && activeFallback
+      ? {
+          warnedAt: Math.min(activeDisk.warnedAt, activeFallback.warnedAt),
+          entries: [
+            ...new Set([...activeDisk.entries, ...activeFallback.entries]),
+          ].sort(),
+        }
+      : (activeDisk ?? activeFallback);
 
   const alreadyWarned = new Set(activeState?.entries ?? []);
   const toWarn = loose.filter(
     (item) => !alreadyWarned.has(looseEntryKey(item))
   );
   if (toWarn.length === 0) {
-    if (diskState) {
+    if (
+      activeDisk &&
+      (!activeFallback ||
+        activeFallback.entries.every((entry) =>
+          activeDisk.entries.includes(entry)
+        ))
+    ) {
       fallbackThrottleByProject.delete(key);
     }
     return;

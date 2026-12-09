@@ -19,6 +19,7 @@ import {
   reportLooseEnvLayerModes,
 } from "../src/lib/env-layer-modes.ts";
 import { fixProjectEnvFilePerms } from "../src/lib/secrets-hygiene.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const CLI_ENTRYPOINT = resolve(REPO_ROOT, "src/index.ts");
@@ -50,12 +51,14 @@ async function runCli(opts: {
 }> {
   const proc = Bun.spawn([process.execPath, CLI_ENTRYPOINT, ...opts.args], {
     cwd: opts.cwd,
-    env: {
-      ...process.env,
-      HACK_HOME: opts.hackHome,
-      HACK_GLOBAL_CONFIG_PATH: join(opts.hackHome, "hack.config.json"),
-      NO_COLOR: "1",
-    },
+    env: privateCliEnv({
+      root: opts.hackHome,
+      env: {
+        HACK_HOME: opts.hackHome,
+        HACK_GLOBAL_CONFIG_PATH: join(opts.hackHome, "hack.config.json"),
+        NO_COLOR: "1",
+      },
+    }),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -457,6 +460,55 @@ test("reportLooseEnvLayerModes falls back to in-process 24h throttle when thrott
     throttleDir: blocker,
   });
   expect(written).toHaveLength(2);
+});
+
+test("newly loose files stay throttled in-process when an existing disk stamp is read-only (HACK-3250)", async () => {
+  const projectDir = await makeTempDir("hack-layer-modes-ro-existing-");
+  const throttleDir = await makeTempDir("hack-layer-throttle-ro-existing-");
+  const firstFile = join(projectDir, ".env");
+  await writeFile(firstFile, `KEY=${SENTINEL}\n`, { mode: 0o644 });
+  await chmod(firstFile, 0o644);
+
+  const written: string[] = [];
+  const write = (text: string) => written.push(text);
+  const startMs = Date.UTC(2026, 0, 2, 12, 0, 0);
+
+  await reportLooseEnvLayerModes({
+    projectDir,
+    write,
+    now: startMs,
+    throttleDir,
+  });
+  expect(written).toHaveLength(1);
+
+  // Freeze the throttle directory so the existing stamp stays readable but cannot be updated.
+  await chmod(throttleDir, 0o500);
+  try {
+    const secondFile = join(projectDir, ".env.qa");
+    await writeFile(secondFile, `QA=${SENTINEL}\n`, { mode: 0o644 });
+    await chmod(secondFile, 0o644);
+
+    // First observation of the newly loose file warns once (and fails to update the disk stamp).
+    await reportLooseEnvLayerModes({
+      projectDir,
+      write,
+      now: startMs + 60_000,
+      throttleDir,
+    });
+    expect(written).toHaveLength(2);
+    expect(written[1]).toContain(".env.qa");
+
+    // A consecutive call in the same process merges fallback entries with the disk stamp and stays silent.
+    await reportLooseEnvLayerModes({
+      projectDir,
+      write,
+      now: startMs + 120_000,
+      throttleDir,
+    });
+    expect(written).toHaveLength(2);
+  } finally {
+    await chmod(throttleDir, 0o700).catch(() => undefined);
+  }
 });
 
 test("fixProjectEnvFilePerms reports a symlinked .hack directory as an error without modifying targets (HACK-3250)", async () => {

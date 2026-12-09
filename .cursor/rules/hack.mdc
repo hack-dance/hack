@@ -49,7 +49,7 @@ Prefer `hack` when shell access is available. Use MCP only when shell access is 
 
 ## Standard workflow
 
-- If `.hack/` is missing: `hack init`
+- If `.hack/` is missing: `hack init` (writes the native-format `.hack/hack.config.json`; pass `--compose` for the legacy Compose layout)
 - Start services: `hack up --detach` (or `hack up -d`)
 - On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs detached mode (`--detach`, or `--json`, which implies it). `hack exec` and `hack run` wait for ready on their own.
 - Check status: `hack ps` or `hack status`. `hack ps --wide` adds container, exit code and port details; `hack ps --copies` lists every checkout and branch instance of the project.

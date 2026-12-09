@@ -168,8 +168,11 @@ if [ "$1" = "compose" ]; then
         printf '%s\\n' '{"ID":"cid-feat-web","Service":"web","Name":"${opts.projectName}--feat-a-web-1","State":"running","Health":"healthy","Status":"Up 3 minutes","ExitCode":0,"Ports":"0.0.0.0:3001->3000/tcp","Labels":"com.docker.compose.project=${opts.projectName}--feat-a,com.docker.compose.project.working_dir=${resolvedDetachedRoot}/.hack"}'
       elif [ "$proj" = "${opts.projectName}--other-b" ]; then
         printf '%s\\n' '{"ID":"cid-other-api","Service":"api","Name":"${opts.projectName}--other-b-api-1","State":"running","Health":"healthy","Status":"Up 1 minute","ExitCode":0,"Ports":"0.0.0.0:3002->4000/tcp","Labels":"com.docker.compose.project=${opts.projectName}--other-b,com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack"}'
-      else
+      elif [ "$proj" = "${opts.projectName}" ]; then
         printf '%s\\n' '{"ID":"cid-base-web","Service":"web","Name":"${opts.projectName}-web-1","State":"running","Health":"healthy","Status":"Up 5 minutes","ExitCode":0,"Ports":"0.0.0.0:3000->3000/tcp","Labels":"com.docker.compose.project=${opts.projectName},com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack"}'
+      else
+        printf 'missing explicit -p base project name: %s\\n' "$proj" >&2
+        exit 1
       fi
       exit 0
       ;;
@@ -232,9 +235,13 @@ test("HACK-3242: hack ps --json succeeds in a detached linked worktree and lists
   expect(psJson.code).toBe(0);
   const parsed = JSON.parse(psJson.stdout) as {
     readonly project: string;
+    readonly branch: string | null;
+    readonly composeProject: string | null;
     readonly detachedWorktree: boolean;
     readonly mappedBranch: string | null;
     readonly mappedToCheckout: boolean;
+    readonly items: readonly { readonly Name?: string }[];
+    readonly waiting: Readonly<Record<string, readonly string[]>>;
     readonly instances: readonly {
       readonly branch: string | null;
       readonly composeProject: string;
@@ -246,6 +253,14 @@ test("HACK-3242: hack ps --json succeeds in a detached linked worktree and lists
   expect(parsed.detachedWorktree).toBe(true);
   expect(parsed.mappedToCheckout).toBe(true);
   expect(parsed.mappedBranch).toBe("feat-a");
+  // Top-level branch, composeProject, items, and waiting reflect only the
+  // single mapped instance rather than flattening containers from other instances.
+  expect(parsed.branch).toBe("feat-a");
+  expect(parsed.composeProject).toBe("sample-app--feat-a");
+  expect(parsed.items.map((item) => item.Name)).toEqual([
+    "sample-app--feat-a-web-1",
+  ]);
+  expect(parsed.waiting).toEqual({});
   expect(parsed.instances.map((entry) => entry.branch)).toEqual([
     null,
     "feat-a",
@@ -399,14 +414,19 @@ test("HACK-3249: hack status --branch and hack projects --details --branch show 
   );
   expect(projectsParsed.projects[0]?.status).toBe("running");
 
-  // Reject empty --branch and --summary + --branch.
+  // Blank --branch is treated as unset (matching `hack ps --branch`).
   const emptyBranch = await runCmd({
     cmd: [process.execPath, CLI, "status", "--branch", "   ", "--json"],
     cwd: fixture.primaryRoot,
     env: fixture.env,
   });
-  expect(emptyBranch.code).not.toBe(0);
+  expect(emptyBranch.code).toBe(0);
+  const emptyParsed = JSON.parse(emptyBranch.stdout) as {
+    readonly branch?: string;
+  };
+  expect(emptyParsed.branch).toBeUndefined();
 
+  // Reject --summary combined with --branch.
   const summaryBranch = await runCmd({
     cmd: [
       process.execPath,
@@ -421,4 +441,156 @@ test("HACK-3249: hack status --branch and hack projects --details --branch show 
     env: fixture.env,
   });
   expect(summaryBranch.code).not.toBe(0);
+});
+
+test("HACK-3249: hack projects --details --branch preserves native backend for native branch instances instead of reporting fake compose stopped", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+  const nativeRunsDir = join(
+    fixture.detachedRoot,
+    ".hack",
+    ".internal",
+    "native-runs"
+  );
+  await mkdir(nativeRunsDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(nativeRunsDir, `${"a".repeat(64)}.json`),
+    JSON.stringify({
+      version: 1,
+      scope: { branch: "native-only" },
+    })
+  );
+
+  // Under --observe (no live native subprocess), a native-only branch instance
+  // must stay backend="native", state="unknown" / status="unknown" instead of
+  // being downgraded to backend="compose", status="stopped".
+  const observed = await runCmd({
+    cmd: [
+      process.execPath,
+      CLI,
+      "projects",
+      "--details",
+      "--observe",
+      "--branch",
+      "native-only",
+      "--json",
+    ],
+    cwd: fixture.primaryRoot,
+    env: fixture.env,
+  });
+  expect(observed.code).toBe(0);
+  const parsed = JSON.parse(observed.stdout) as {
+    readonly ok: boolean;
+    readonly data: {
+      readonly branch: string;
+      readonly projects: readonly {
+        readonly name: string;
+        readonly status: string;
+        readonly runtime_status: string;
+        readonly backend: string;
+        readonly state: string;
+        readonly state_reason: string | null;
+        readonly native_branch_runtime: readonly { readonly branch: string }[];
+      }[];
+    };
+  };
+  expect(parsed.ok).toBe(true);
+  expect(parsed.data.branch).toBe("native-only");
+  expect(parsed.data.projects).toHaveLength(1);
+  expect(parsed.data.projects[0]?.name).toBe("sample-app");
+  expect(parsed.data.projects[0]?.status).toBe("unknown");
+  expect(parsed.data.projects[0]?.runtime_status).toBe("unknown");
+  expect(parsed.data.projects[0]?.backend).toBe("native");
+  expect(parsed.data.projects[0]?.state).toBe("unknown");
+  expect(parsed.data.projects[0]?.state_reason).toBe(
+    "native-observer-required"
+  );
+  expect(
+    parsed.data.projects[0]?.native_branch_runtime.map((entry) => entry.branch)
+  ).toEqual(["native-only"]);
+});
+
+test("HACK-3249: hack status --branch projects service definitions from the branch owning worktree", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+  const branchWorktree = join(fixture.root, "repo-worker");
+  const addWorktree = await runCmd({
+    cmd: [
+      "git",
+      "worktree",
+      "add",
+      "-b",
+      "feat-worker",
+      branchWorktree,
+      "HEAD",
+    ],
+    cwd: fixture.primaryRoot,
+    env: fixture.env,
+  });
+  expect(addWorktree.code).toBe(0);
+  const resolvedWorktree = await realpath(branchWorktree);
+  // Linked worktree replaces primary `api` with `worker`.
+  await writeFile(
+    join(resolvedWorktree, ".hack", "docker-compose.yml"),
+    [
+      "name: sample-app",
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "  worker:",
+      "    image: example/worker:1",
+      "",
+    ].join("\n")
+  );
+  // Register the linked worktree alongside the primary checkout.
+  await writeFile(
+    join(fixture.root, "hack-home", "projects.json"),
+    JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          {
+            id: "proj-sample-detached",
+            name: "sample-app",
+            devHost: "sample-app.hack.local",
+            repoRoot: fixture.primaryRoot,
+            projectDir: join(fixture.primaryRoot, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00Z",
+            worktrees: [
+              { path: fixture.detachedRoot, branch: null },
+              { path: resolvedWorktree, branch: "feat-worker" },
+            ],
+          },
+        ],
+      },
+      null,
+      2
+    )
+  );
+
+  const statusJson = await runCmd({
+    cmd: [process.execPath, CLI, "status", "--branch", "feat-worker", "--json"],
+    cwd: fixture.primaryRoot,
+    env: fixture.env,
+  });
+  expect(statusJson.code).toBe(0);
+  const parsed = JSON.parse(statusJson.stdout) as {
+    readonly branch: string;
+    readonly projects: readonly {
+      readonly defined_services: readonly string[] | null;
+      readonly services: readonly { readonly name: string }[];
+    }[];
+  };
+  expect(parsed.branch).toBe("feat-worker");
+  expect(parsed.projects).toHaveLength(1);
+  expect(parsed.projects[0]?.defined_services).toEqual(["web", "worker"]);
+  expect(parsed.projects[0]?.services.map((service) => service.name)).toEqual([
+    "web",
+    "worker",
+  ]);
 });

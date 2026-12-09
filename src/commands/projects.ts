@@ -54,6 +54,7 @@ import {
   AmbiguousProjectNameError,
   normalizeProjectName,
 } from "../lib/project-name.ts";
+import { observeNativeProject } from "../lib/project-native-observation.ts";
 import { assertPruneRuntimeOwnership } from "../lib/project-prune-ownership.ts";
 import {
   findOrphanRuntimeProjects,
@@ -82,6 +83,7 @@ import {
 import {
   activeEngineLabel,
   activeRuntimeEngine,
+  runtimeEngineScope,
 } from "../lib/runtime-engine.ts";
 import type {
   RuntimeContainer,
@@ -99,6 +101,7 @@ import { runDetachedWorktreeNativeStatus } from "./detached-worktree-status.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
 import { displayNativePs } from "./native-ps-display.ts";
 import {
+  applyNativeBranchObservation,
   projectViewForBranch,
   resolveRequestedBranchFilter,
 } from "./projects-branch-filter.ts";
@@ -655,7 +658,9 @@ async function runNativeStatus(opts: {
   const authored = await (opts.authored ?? tryNativeComposeCommand)({
     cwd: opts.cwd,
     project: opts.projectOpt,
-    ...(opts.branchOpt !== undefined ? { instance: opts.branchOpt } : {}),
+    ...(explicitBranch !== null && opts.branchOpt !== undefined
+      ? { instance: opts.branchOpt }
+      : {}),
     operation: "ps",
     json: opts.json,
     statusMetadata: async () => {
@@ -898,10 +903,11 @@ async function runProjects(opts: {
       : null;
   const effectiveFilter = filter ?? cwdProjectFilter;
   const scopedToProject = effectiveFilter !== null;
+  const observeNative = !opts.observe || opts.observeRuntime === true;
 
   const rawViews = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
-      observeNative: !opts.observe || opts.observeRuntime === true,
+      observeNative,
       registryProjects: registry.projects,
       runtime: runtime.runtime,
       runtimeOk: runtime.ok,
@@ -909,7 +915,7 @@ async function runProjects(opts: {
       includeUnregistered: opts.includeUnregistered,
     })
   );
-  const views = branch
+  const projectedViews = branch
     ? rawViews
         .map((view) =>
           projectViewForBranch({ view, branch, runtimeOk: runtime.ok })
@@ -917,6 +923,33 @@ async function runProjects(opts: {
         .filter((projected) => scopedToProject || projected.hasBranch)
         .map((projected) => projected.view)
     : rawViews;
+  const views =
+    branch && observeNative
+      ? await Promise.all(
+          projectedViews.map(async (view) => {
+            if (
+              view.observation?.backend !== "native" ||
+              view.status === "missing"
+            ) {
+              return view;
+            }
+            const nativeEntry = view.nativeBranchRuntime?.[0];
+            const selection =
+              view.engineSelection?.engine === "native"
+                ? view.engineSelection
+                : ({ engine: "native", engine_source: "default" } as const);
+            const observation = await runtimeEngineScope.run(selection, () =>
+              observeNativeProject({
+                view,
+                branch,
+                projectRoot: nativeEntry?.identity.checkout?.root,
+                projectDir: nativeEntry?.identity.checkout?.projectDir,
+              })
+            );
+            return applyNativeBranchObservation({ view, observation });
+          })
+        )
+      : projectedViews;
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })

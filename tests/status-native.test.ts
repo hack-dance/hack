@@ -360,8 +360,23 @@ test("HACK-3242: hack status on native lists base and branch instances in a deta
 
   const resolvedDetached = await realpath(detached);
   const resolvedPrimary = await realpath(primary);
+  const detachedNativeRuns = join(
+    resolvedDetached,
+    ".hack",
+    ".internal",
+    "native-runs"
+  );
+  await mkdir(detachedNativeRuns, { recursive: true, mode: 0o700 });
+  await Bun.write(
+    join(detachedNativeRuns, `${"b".repeat(64)}.json`),
+    JSON.stringify({ version: 1, scope: { branch: "feat-live" } })
+  );
+
   const native = { binary: "/opt/candidate/hack-native", home: nativeHome };
-  const observedBranches: Array<string | null> = [];
+  const observedScopes: Array<{
+    readonly branch: string | null;
+    readonly projectRoot: string;
+  }> = [];
   const out = await captureStdout(async () => {
     const code = await runNativeStatus({
       serviceReady: async () => false,
@@ -391,26 +406,71 @@ test("HACK-3242: hack status on native lists base and branch instances in a deta
       json: true,
       authored: async () => null,
       ps: async (opts) => {
-        observedBranches.push(opts.scope.branch);
+        observedScopes.push({
+          branch: opts.scope.branch,
+          projectRoot: opts.scope.projectRoot,
+        });
         return observed;
       },
     });
     expect(code).toBe(0);
   });
-  expect(observedBranches).toEqual([null, "feat-1"]);
+  // `feat-1` comes only from branches.json with no runtime record in any known
+  // checkout, so it must NOT be observed against the detached checkout.
+  expect(observedScopes).toEqual([
+    { branch: null, projectRoot: resolvedPrimary },
+    { branch: "feat-live", projectRoot: resolvedDetached },
+  ]);
   const parsed = JSON.parse(out) as {
     ok: boolean;
     data: {
       detachedWorktree: boolean;
+      mappedBranch: string | null;
+      mappedToCheckout: boolean;
       engine: string;
-      instances: readonly { branch: string | null }[];
+      instances: readonly {
+        readonly branch: string | null;
+        readonly currentCheckout: boolean;
+        readonly checkoutRoot: string | null;
+        readonly observation: unknown;
+        readonly observationStatus: string;
+      }[];
     };
   };
   expect(parsed.ok).toBe(true);
   expect(parsed.data.detachedWorktree).toBe(true);
+  expect(parsed.data.mappedToCheckout).toBe(true);
+  expect(parsed.data.mappedBranch).toBe("feat-live");
   expect(parsed.data.engine).toBe("native");
-  expect(parsed.data.instances.map((entry) => entry.branch)).toEqual([
-    null,
-    "feat-1",
+  expect(
+    parsed.data.instances.map((entry) => ({
+      branch: entry.branch,
+      currentCheckout: entry.currentCheckout,
+      checkoutRoot: entry.checkoutRoot,
+      observationStatus: entry.observationStatus,
+      hasObservation: entry.observation !== null,
+    }))
+  ).toEqual([
+    {
+      branch: null,
+      currentCheckout: false,
+      checkoutRoot: resolvedPrimary,
+      observationStatus: "observed",
+      hasObservation: true,
+    },
+    {
+      branch: "feat-1",
+      currentCheckout: false,
+      checkoutRoot: null,
+      observationStatus: "checkout_unknown",
+      hasObservation: false,
+    },
+    {
+      branch: "feat-live",
+      currentCheckout: true,
+      checkoutRoot: resolvedDetached,
+      observationStatus: "observed",
+      hasObservation: true,
+    },
   ]);
 });

@@ -126,6 +126,8 @@ type BranchCopy = {
   readonly checkout: BranchInstanceCheckout;
   readonly url: string | null;
   readonly definedServices: readonly string[];
+  readonly serviceReadiness?: Readonly<Record<string, ServiceReadiness>>;
+  readonly serviceActivation?: ComposeServiceActivation;
   readonly recorded: boolean;
   readonly composeProject: string | null;
   readonly composeProjectUnresolved?: boolean;
@@ -1101,6 +1103,12 @@ async function describeBranchCopies(opts: {
         name,
         checkout,
         definedServices: compose?.names ?? [],
+        ...(compose
+          ? {
+              serviceReadiness: compose.readiness,
+              serviceActivation: compose.activation,
+            }
+          : {}),
         recorded: branch !== null && usage.has(branch),
         composeProject:
           branch === null

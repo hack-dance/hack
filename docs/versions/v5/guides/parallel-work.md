@@ -19,13 +19,15 @@ hack ps
 
 A linked worktree selects a branch instance automatically, named after the branch,
 with its own hostnames such as `api.review-work.<project>.hack.local`. In a detached
-linked worktree, read-only status commands (`hack ps`, `hack status`) list the base
-instance and every branch instance and mark which one this checkout maps to, while
-state-changing commands (`up`, `down`, `restart`, `run`, `exec`, `open`) require an
-explicit `--branch <name>` unless you set `worktree.auto_branch=false` to select the
-base instance. `hack status --branch <name>` and `hack projects --details --branch <name>`
-target a single branch instance the same way as `hack ps --branch <name>`. Stop the
-instance from its owning checkout when finished.
+linked worktree without `--branch`, `hack ps` (Compose and native) and native
+`hack status` list the base instance and every branch instance and mark which one
+this checkout maps to (Compose `hack status` lists registered projects and their
+branch instances), while state-changing and single-instance commands (`up`, `down`,
+`restart`, `run`, `exec`, `open`) require an explicit `--branch <name>` unless you
+set `worktree.auto_branch=false` to select the base instance.
+`hack status --branch <name>` and `hack projects --details --branch <name>` target a
+single branch instance the same way as `hack ps --branch <name>`. Stop the instance
+from its owning checkout when finished.
 
 A branch instance never shares a host with the base instance. Every host in a
 service's Caddy labels under the project's names (`<project>.hack`,

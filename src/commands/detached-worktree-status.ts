@@ -54,8 +54,9 @@ export type DetachedWorktreeComposeInstance = {
 export type DetachedWorktreeNativeInstance = {
   readonly branch: string | null;
   readonly currentCheckout: boolean;
-  readonly checkoutRoot: string;
-  readonly observation: NativeProjectPsResult;
+  readonly checkoutRoot: string | null;
+  readonly observation: NativeProjectPsResult | null;
+  readonly observationStatus: "observed" | "checkout_unknown";
 };
 
 async function canonicalPath(path: string): Promise<string> {
@@ -237,7 +238,7 @@ export async function runDetachedWorktreeComposePs(opts: {
   for (const branch of branches) {
     const composeProjectName = branch
       ? `${opts.baseProjectName}--${branch}`
-      : null;
+      : opts.baseProjectName;
     const read = await readComposePs({
       run: () =>
         composeRuntimeBackend.psJson({
@@ -280,18 +281,21 @@ export async function runDetachedWorktreeComposePs(opts: {
       workingDir !== null &&
       (workingDir === canonicalProjectDir || workingDir === canonicalRoot);
 
-    const waiting = waitingDependents({
-      graph: await readComposeOneShotGraph([opts.project.composeFile], {
-        activeProfiles,
-        interpolationEnv: psInterpolationEnv,
-        presentServices: new Set(
-          entries.flatMap((entry) =>
-            typeof entry.Service === "string" ? [entry.Service] : []
-          )
-        ),
-      }),
-      entries,
-    });
+    const waiting =
+      entries.length > 0
+        ? waitingDependents({
+            graph: await readComposeOneShotGraph([opts.project.composeFile], {
+              activeProfiles,
+              interpolationEnv: psInterpolationEnv,
+              presentServices: new Set(
+                entries.flatMap((entry) =>
+                  typeof entry.Service === "string" ? [entry.Service] : []
+                )
+              ),
+            }),
+            entries,
+          })
+        : {};
     const remotes = projectRemoteStatuses(
       opts.cfg.prerequisites?.config?.selected,
       await observedRemoteChoices(
@@ -307,7 +311,7 @@ export async function runDetachedWorktreeComposePs(opts: {
 
     instances.push({
       branch,
-      composeProject: composeProjectName ?? opts.baseProjectName,
+      composeProject: composeProjectName,
       currentCheckout,
       workingDir,
       items,
@@ -316,24 +320,28 @@ export async function runDetachedWorktreeComposePs(opts: {
     });
   }
 
-  const mappedInstances = instances
-    .filter((entry) => entry.currentCheckout)
-    .map((entry) => entry.branch);
-  const mappedBranch =
+  const mappedInstances = instances.filter((entry) => entry.currentCheckout);
+  const singleMapped =
     mappedInstances.length === 1 ? (mappedInstances[0] ?? null) : null;
+  const mappedBranch = singleMapped ? singleMapped.branch : null;
   const mappedToCheckout = mappedInstances.length > 0;
 
   if (opts.json) {
+    // `instances` is the authoritative per-instance list. Top-level `branch`,
+    // `composeProject`, `items`, and `waiting` reflect only the single instance
+    // mapped to this checkout (or null/empty when zero or multiple map) so
+    // containers from other instances are never attributed to the base project.
     const payload = {
       project: opts.baseProjectName,
-      branch: null,
-      composeProject: opts.baseProjectName,
+      branch: singleMapped ? singleMapped.branch : null,
+      composeProject: singleMapped ? singleMapped.composeProject : null,
       detachedWorktree: true,
       checkoutRoot: opts.project.projectRoot,
       mappedBranch,
       mappedToCheckout,
       instances,
-      items: instances.flatMap((entry) => entry.items),
+      items: singleMapped ? singleMapped.items : [],
+      waiting: singleMapped ? singleMapped.waiting : {},
     };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
@@ -414,9 +422,10 @@ export async function runDetachedWorktreeNativeStatus(opts: {
   const checkoutByBranch = new Map<
     string | null,
     {
-      readonly projectRoot: string;
-      readonly projectDir: string;
+      readonly projectRoot: string | null;
+      readonly projectDir: string | null;
       readonly currentCheckout: boolean;
+      readonly knownCheckout: boolean;
     }
   >();
 
@@ -425,6 +434,7 @@ export async function runDetachedWorktreeNativeStatus(opts: {
       projectRoot: opts.project.projectRoot,
       projectDir: opts.project.projectDir,
       currentCheckout: true,
+      knownCheckout: true,
     });
   }
 
@@ -444,6 +454,7 @@ export async function runDetachedWorktreeNativeStatus(opts: {
             projectRoot: root,
             projectDir: dir,
             currentCheckout: isCurrent,
+            knownCheckout: true,
           });
         }
       }
@@ -456,9 +467,10 @@ export async function runDetachedWorktreeNativeStatus(opts: {
   for (const entry of localBranches?.file.branches ?? []) {
     if (entry.slug && !checkoutByBranch.has(entry.slug)) {
       checkoutByBranch.set(entry.slug, {
-        projectRoot: opts.project.projectRoot,
-        projectDir: opts.project.projectDir,
+        projectRoot: null,
+        projectDir: null,
         currentCheckout: false,
+        knownCheckout: false,
       });
     }
   }
@@ -474,6 +486,7 @@ export async function runDetachedWorktreeNativeStatus(opts: {
       projectRoot: primaryRoot,
       projectDir: primaryDir,
       currentCheckout: currentSaved.has(null),
+      knownCheckout: true,
     });
   }
 
@@ -487,11 +500,17 @@ export async function runDetachedWorktreeNativeStatus(opts: {
   const psFn = opts.psFn ?? nativeProjectPs;
   const instances: DetachedWorktreeNativeInstance[] = [];
   for (const branch of orderedBranches) {
-    const target = checkoutByBranch.get(branch) ?? {
-      projectRoot: opts.project.projectRoot,
-      projectDir: opts.project.projectDir,
-      currentCheckout: false,
-    };
+    const target = checkoutByBranch.get(branch);
+    if (!(target?.knownCheckout && target.projectRoot && target.projectDir)) {
+      instances.push({
+        branch,
+        currentCheckout: false,
+        checkoutRoot: null,
+        observation: null,
+        observationStatus: "checkout_unknown",
+      });
+      continue;
+    }
     const observation = await psFn({
       runtime: opts.native,
       scope: {
@@ -507,6 +526,7 @@ export async function runDetachedWorktreeNativeStatus(opts: {
       currentCheckout: target.currentCheckout,
       checkoutRoot: target.projectRoot,
       observation,
+      observationStatus: "observed",
     });
   }
 
@@ -555,6 +575,13 @@ export async function runDetachedWorktreeNativeStatus(opts: {
       instance.branch === null ? "base" : `branch ${instance.branch}`;
     const marker = instance.currentCheckout ? " [this checkout]" : "";
     out.line(`${label}${marker}`);
+    if (!instance.observation) {
+      out.line(
+        "  (owning checkout unknown — no native runtime record in registered checkouts)",
+        "faint"
+      );
+      continue;
+    }
     const addresses = opts.readAddresses
       ? await opts.readAddresses(instance.branch)
       : new Map<string, readonly string[]>();

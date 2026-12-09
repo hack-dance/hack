@@ -1,7 +1,9 @@
-import { CliUsageError } from "../cli/command.ts";
 import { applyBranchToHosts } from "../lib/branch-hosts.ts";
 import { sanitizeBranchSlug } from "../lib/project.ts";
-import { projectObservation } from "../lib/project-observation.ts";
+import {
+  type ProjectObservation,
+  projectObservation,
+} from "../lib/project-observation.ts";
 import type {
   ProjectRuntimeStatus,
   ProjectView,
@@ -15,12 +17,9 @@ import { countRunningServices } from "../lib/runtime-projects.ts";
 export function resolveRequestedBranchFilter(
   raw: string | undefined
 ): string | null {
-  if (raw === undefined) {
-    return null;
-  }
-  const trimmed = raw.trim();
+  const trimmed = (raw ?? "").trim();
   if (trimmed.length === 0) {
-    throw new CliUsageError("--branch requires a non-empty branch name.");
+    return null;
   }
   const slug = sanitizeBranchSlug(trimmed);
   return slug.length > 0 ? slug : "branch";
@@ -30,6 +29,7 @@ function resolveBranchRuntimeStatus(opts: {
   readonly view: ProjectView;
   readonly runtimeOk: boolean;
   readonly running: number;
+  readonly isNative: boolean;
 }): ProjectRuntimeStatus {
   if (opts.view.status === "missing") {
     return "missing";
@@ -37,7 +37,7 @@ function resolveBranchRuntimeStatus(opts: {
   if (opts.view.runtimeConfigured === false) {
     return "not_configured";
   }
-  if (!opts.runtimeOk) {
+  if (opts.isNative || !opts.runtimeOk) {
     return "unknown";
   }
   return opts.running > 0 ? "running" : "stopped";
@@ -47,11 +47,12 @@ function resolveBranchProjectStatus(opts: {
   readonly view: ProjectView;
   readonly runtimeOk: boolean;
   readonly running: number;
+  readonly isNative: boolean;
 }): ProjectView["status"] {
   if (opts.view.status === "missing") {
     return "missing";
   }
-  if (!opts.runtimeOk) {
+  if (opts.isNative || !opts.runtimeOk) {
     return "unknown";
   }
   return opts.running > 0 ? "running" : "stopped";
@@ -85,6 +86,34 @@ function projectServiceHostsForBranch(opts: {
 }
 
 /**
+ * Apply a live native branch observation onto a projected branch {@link ProjectView},
+ * deriving `status` and `runtimeStatus` from the observed native state instead of
+ * Compose containers.
+ */
+export function applyNativeBranchObservation(opts: {
+  readonly view: ProjectView;
+  readonly observation: ProjectObservation;
+}): ProjectView {
+  if (opts.view.status === "missing") {
+    return { ...opts.view, observation: opts.observation };
+  }
+  const { state } = opts.observation;
+  let status: "running" | "stopped" | "unknown" = "running";
+  if (state === "unknown") {
+    status = "unknown";
+  } else if (state === "stopped" || state === "failed") {
+    status = "stopped";
+  }
+  return {
+    ...opts.view,
+    status,
+    runtimeStatus:
+      opts.view.runtimeConfigured === false ? "not_configured" : status,
+    observation: opts.observation,
+  };
+}
+
+/**
  * Project a {@link ProjectView} onto a single branch instance for
  * `hack status --branch <name>` and `hack projects --details --branch <name>`
  * (HACK-3249).
@@ -112,8 +141,17 @@ export function projectViewForBranch(opts: {
     matchedCopy !== undefined ||
     matchedNative !== undefined;
 
-  const runtime = matchedRuntime?.runtime ?? matchedCopy?.runtime ?? null;
-  const running = runtimeOk ? countRunningServices(runtime) : 0;
+  const isNative =
+    view.observation?.backend === "native" ||
+    view.engineSelection?.engine === "native" ||
+    (matchedNative !== undefined &&
+      matchedRuntime === undefined &&
+      matchedCopy === undefined);
+
+  const runtime = isNative
+    ? null
+    : (matchedRuntime?.runtime ?? matchedCopy?.runtime ?? null);
+  const running = !isNative && runtimeOk ? countRunningServices(runtime) : 0;
   const baseCompose = view.composeProject ?? view.name;
   const composeProject =
     matchedRuntime?.composeProject ??
@@ -137,6 +175,7 @@ export function projectViewForBranch(opts: {
       matchedNative?.identity.serviceHosts,
   });
 
+  const hasCopyComposeMetadata = matchedCopy?.serviceActivation !== undefined;
   const projectedBase: ProjectView = {
     ...view,
     devHost,
@@ -144,11 +183,28 @@ export function projectViewForBranch(opts: {
     serviceHosts,
     runtime,
     composeProject,
+    ...(hasCopyComposeMetadata
+      ? {
+          definedServices: matchedCopy.definedServices,
+          serviceReadiness: matchedCopy.serviceReadiness,
+          serviceActivation: matchedCopy.serviceActivation,
+        }
+      : {}),
     branchRuntime: matchedRuntime ? [matchedRuntime] : [],
     branchCopies: matchedCopy ? [matchedCopy] : [],
     nativeBranchRuntime: matchedNative ? [matchedNative] : [],
-    runtimeStatus: resolveBranchRuntimeStatus({ view, runtimeOk, running }),
-    status: resolveBranchProjectStatus({ view, runtimeOk, running }),
+    runtimeStatus: resolveBranchRuntimeStatus({
+      view,
+      runtimeOk,
+      running,
+      isNative,
+    }),
+    status: resolveBranchProjectStatus({
+      view,
+      runtimeOk,
+      running,
+      isNative,
+    }),
   };
 
   return {
@@ -157,7 +213,7 @@ export function projectViewForBranch(opts: {
       observation: projectObservation({
         view: projectedBase,
         runtimeOk,
-        nativeSelected: false,
+        nativeSelected: isNative,
       }),
     },
     hasBranch,

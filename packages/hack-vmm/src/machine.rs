@@ -338,6 +338,19 @@ pub struct MachineState {
     pub control_sock: PathBuf,
     /// Resolved `libkrun` shared library path used to boot this machine.
     pub libkrun_path: PathBuf,
+    /// True while `machine start` is still waiting for readiness/bootstrap;
+    /// cleared atomically when startup completes.
+    #[serde(default)]
+    pub provisional: bool,
+}
+
+impl MachineState {
+    /// Return true when this persisted state represents an unfinished startup
+    /// (either marked `provisional` or written by an older build with an empty
+    /// `boot_uuid`).
+    pub(crate) fn is_provisional(&self) -> bool {
+        self.provisional || self.boot_uuid.is_empty()
+    }
 }
 
 /// Summary of bootstrap RPCs executed during `machine start`.
@@ -1375,6 +1388,87 @@ pub(crate) fn verify_process_alive(pid: u32, expected_token: u64) -> bool {
     process_start_token(pid) == Some(expected_token)
 }
 
+/// Non-blocking probe for whether a live worker currently holds the sibling
+/// `.<name>.lock` advisory `flock(2)` beside `socket_path`.
+pub(crate) fn probe_socket_lock_held(socket_path: &Path) -> Result<bool, VmmError> {
+    let Some(file_name) = socket_path.file_name() else {
+        return Ok(false);
+    };
+    let Some(parent) = socket_path.parent() else {
+        return Ok(false);
+    };
+    let mut lock_name = OsString::from(".");
+    lock_name.push(file_name);
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(VmmError::Io {
+                context: "checking sibling socket ownership lock",
+                source,
+            });
+        }
+    };
+    // SAFETY: `lock_file` is an open descriptor owned by this scope.
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(false);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
+    ) {
+        return Ok(true);
+    }
+    Err(VmmError::Io {
+        context: "probing sibling socket ownership lock",
+        source: err,
+    })
+}
+
+/// Check whether a persisted worker is still live.
+///
+/// When `start_token != 0`, verifies exact kernel process identity via
+/// [`verify_process_alive`]. When a legacy or corrupted state file carries
+/// `start_token == 0`, falls back to owned socket-lock / agent-socket probes
+/// rather than misclassifying a live worker as dead (and never uses raw
+/// `kill(pid, 0)`).
+pub(crate) fn is_worker_live(pid: u32, start_token: u64, agent_sock: &Path) -> bool {
+    if start_token != 0 {
+        return verify_process_alive(pid, start_token);
+    }
+    probe_socket_lock_held(agent_sock).unwrap_or(false)
+        || connect_ready_agent(agent_sock, Duration::from_millis(100)).is_ok()
+}
+
+/// Wait up to `timeout` for a zero-token worker (detected via owned socket lock
+/// or responsive `agent.sock`) to exit after a graceful shutdown request.
+///
+/// Never signals `pid` without a verified kernel start token; returns `true`
+/// once the worker is no longer live.
+pub(crate) fn wait_for_unverified_worker_exit(
+    pid: u32,
+    agent_sock: &Path,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while is_worker_live(pid, 0, agent_sock) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(DEFAULT_POLL_INTERVAL);
+    }
+    true
+}
+
 /// Send `signal` to `pid` ONLY after re-verifying that its kernel start token
 /// still equals `expected_token`.
 fn signal_verified_process(pid: u32, expected_token: u64, signal: libc::c_int) -> bool {
@@ -1457,6 +1551,10 @@ impl DetachedStartupGuard {
 
     pub(crate) const fn start_token(&self) -> u64 {
         self.start_token
+    }
+
+    fn set_start_token(&mut self, start_token: u64) {
+        self.start_token = start_token;
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -1603,6 +1701,43 @@ pub(crate) fn library_path_env_var() -> &'static str {
     }
 }
 
+/// Resolve a verified non-zero kernel start token for a freshly spawned direct child.
+///
+/// Fails closed if the child exits before its token can be read or if the kernel
+/// cannot supply a non-zero token within the bounded retry window, allowing the
+/// caller's [`DetachedStartupGuard`] to reap the child instead of persisting `0`.
+fn resolve_spawned_start_token(guard: &mut DetachedStartupGuard) -> Result<u64, VmmError> {
+    let pid = guard.pid();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        if let Some(status) = guard.try_wait().map_err(|source| VmmError::Io {
+            context: "checking freshly spawned worker exit status",
+            source,
+        })? {
+            return Err(VmmError::supervisor(
+                "spawn_detached_worker",
+                format!(
+                    "detached worker pid {pid} exited early ({status}) before start token could be verified"
+                ),
+            ));
+        }
+        if let Some(token) = process_start_token(pid)
+            && token != 0
+        {
+            return Ok(token);
+        }
+        if Instant::now() >= deadline {
+            return Err(VmmError::supervisor(
+                "spawn_detached_worker",
+                format!(
+                    "failed to obtain verified non-zero kernel start token for detached worker pid {pid}"
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Spawn a detached background subprocess (`setsid()`, stdin `/dev/null`, stdout & stderr
 /// redirected to `log_path`) and return a [`DetachedStartupGuard`] armed until disarmed.
 pub(crate) fn spawn_detached_worker(
@@ -1643,9 +1778,10 @@ pub(crate) fn spawn_detached_worker(
         context: "spawning detached hack-vmm worker subprocess",
         source,
     })?;
-    let pid = child.id();
-    let token = process_start_token(pid).unwrap_or(0);
-    Ok(DetachedStartupGuard::new(child, token))
+    let mut guard = DetachedStartupGuard::new(child, 0);
+    let token = resolve_spawned_start_token(&mut guard)?;
+    guard.set_start_token(token);
+    Ok(guard)
 }
 
 /// Poll `agent_sock` until `hack-vm-protocol` `Hello` + `Facts` completes, watching
@@ -2597,17 +2733,31 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     })?;
 
     if let Some(existing) = load_machine_state_opt(&machine_dir)? {
-        if verify_process_alive(existing.pid, existing.worker_start_token) {
-            return Err(VmmError::invalid_input(
-                "machine_running",
-                format!(
-                    "machine '{}' is already running (pid={})",
-                    spec.name, existing.pid
-                ),
-            ));
+        if is_worker_live(
+            existing.pid,
+            existing.worker_start_token,
+            &existing.agent_sock,
+        ) {
+            if existing.is_provisional() {
+                // We hold the exclusive machine lifecycle lock, so no legitimate `start`
+                // can still be in flight. Any live provisional worker was abandoned by an
+                // abrupt crash (e.g. SIGKILL) before readiness/bootstrap completed; recover
+                // it cleanly before launching a replacement.
+                let recovery_timeout = options.timeout.min(Duration::from_secs(2));
+                let _ = stop_machine_locked(&machine_dir, &spec, recovery_timeout)?;
+            } else {
+                return Err(VmmError::invalid_input(
+                    "machine_running",
+                    format!(
+                        "machine '{}' is already running (pid={})",
+                        spec.name, existing.pid
+                    ),
+                ));
+            }
+        } else {
+            let _ = fs::remove_file(machine_dir.join("state.json"));
+            remove_agent_runtime_markers(&data_dir);
         }
-        let _ = fs::remove_file(machine_dir.join("state.json"));
-        remove_agent_runtime_markers(&data_dir);
     }
 
     // Only clean stale sockets inside this machine's owned directories after confirming worker is dead.
@@ -2661,7 +2811,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     let startup_result = (|| -> Result<MachineStartReport, VmmError> {
         // Persist recoverable worker ownership immediately after spawning so even an
         // untrappable crash (e.g. SIGKILL) while waiting for readiness leaves `state.json`
-        // and `agent.pid` populated for subsequent `status`/`stop`/`delete` calls.
+        // and `agent.pid` populated for subsequent `start`/`status`/`stop`/`delete` calls.
         let provisional_state = MachineState {
             pid: worker_pid,
             worker_start_token,
@@ -2671,6 +2821,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             agent_sock: agent_sock.clone(),
             control_sock: control_sock.clone(),
             libkrun_path: options.libkrun_path.clone(),
+            provisional: true,
         };
         write_agent_runtime_markers(&data_dir, worker_pid, worker_start_token)?;
         write_atomic_json_file(&machine_dir.join("state.json"), &provisional_state, 0o600)?;
@@ -2700,6 +2851,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             agent_sock: agent_sock.clone(),
             control_sock: control_sock.clone(),
             libkrun_path: options.libkrun_path.clone(),
+            provisional: false,
         };
         write_machine_name_marker(&data_dir, &spec.name)?;
         write_agent_config_file(&data_dir, &spec)?;
@@ -2800,7 +2952,7 @@ fn stop_machine_locked(
         });
     };
 
-    let was_running = verify_process_alive(state.pid, state.worker_start_token);
+    let was_running = is_worker_live(state.pid, state.worker_start_token, &state.agent_sock);
     let graceful = if was_running {
         let rpc_timeout = timeout.min(Duration::from_secs(2));
         // The guest stops jobs and containers and syncs its disks before it replies,
@@ -2817,12 +2969,34 @@ fn stop_machine_locked(
         } else {
             false
         };
-        let grace = if shutdown_requested {
-            timeout
+        if state.worker_start_token != 0 {
+            let grace = if shutdown_requested {
+                timeout
+            } else {
+                Duration::ZERO
+            };
+            wait_or_terminate_verified_process(state.pid, state.worker_start_token, grace)
         } else {
-            Duration::ZERO
-        };
-        wait_or_terminate_verified_process(state.pid, state.worker_start_token, grace)
+            // Never signal an unverified PID when `worker_start_token == 0`.
+            // Wait for graceful shutdown to release the owned socket lock instead.
+            let wait_budget = if shutdown_requested {
+                timeout
+            } else {
+                timeout.min(Duration::from_millis(250))
+            };
+            if !wait_for_unverified_worker_exit(state.pid, &state.agent_sock, wait_budget) {
+                return Err(VmmError::supervisor(
+                    "machine_stop",
+                    format!(
+                        "machine '{}' worker (pid={}) is still holding '{}' without a verified start token; refusing unverified kill",
+                        spec.name,
+                        state.pid,
+                        state.agent_sock.display()
+                    ),
+                ));
+            }
+            true
+        }
     } else {
         true
     };
@@ -2836,7 +3010,7 @@ fn stop_machine_locked(
         stopped: true,
         was_running,
         graceful,
-        pid: was_running.then_some(state.pid),
+        pid: (was_running && state.pid != 0).then_some(state.pid),
     })
 }
 
@@ -2875,7 +3049,7 @@ pub fn delete_machine(options: &MachineDeleteOptions) -> Result<MachineDeleteRep
 
     let spec = load_machine_spec(&machine_dir)?;
     let running = load_machine_state_opt(&machine_dir)?
-        .is_some_and(|st| verify_process_alive(st.pid, st.worker_start_token));
+        .is_some_and(|st| is_worker_live(st.pid, st.worker_start_token, &st.agent_sock));
     let forced_stop = if running {
         if !options.force {
             return Err(VmmError::invalid_input(
@@ -2937,7 +3111,7 @@ pub fn update_machine(options: &MachineUpdateOptions) -> Result<MachineUpdateRep
     let mut running = false;
     let mut live_applied = false;
     if let Some(state) = load_machine_state_opt(&machine_dir)?
-        && verify_process_alive(state.pid, state.worker_start_token)
+        && is_worker_live(state.pid, state.worker_start_token, &state.agent_sock)
     {
         running = true;
         if options.rosetta == Some(true)
@@ -2986,7 +3160,7 @@ pub fn status_machine(root: &Path, name: &str) -> Result<MachineStatusReport, Vm
         });
     };
 
-    if !verify_process_alive(state.pid, state.worker_start_token) {
+    if !is_worker_live(state.pid, state.worker_start_token, &state.agent_sock) {
         return Ok(MachineStatusReport {
             name: name.to_owned(),
             running: false,
@@ -3000,17 +3174,22 @@ pub fn status_machine(root: &Path, name: &str) -> Result<MachineStatusReport, Vm
         });
     }
 
-    let footprint = sample_process_footprint(state.pid);
+    let footprint = if state.worker_start_token != 0 {
+        sample_process_footprint(state.pid)
+    } else {
+        None
+    };
     let probe_timeout = Duration::from_millis(500);
     let agent_ready = connect_ready_agent(&state.agent_sock, probe_timeout)
         .is_ok_and(|stream| Session::ready(&stream, probe_timeout).is_ok());
+    let is_prov = state.is_provisional();
 
     Ok(MachineStatusReport {
         name: name.to_owned(),
         running: true,
-        pid: Some(state.pid),
+        pid: (state.pid != 0).then_some(state.pid),
         agent_ready,
-        boot_uuid: (!state.boot_uuid.is_empty()).then_some(state.boot_uuid),
+        boot_uuid: (!is_prov).then_some(state.boot_uuid),
         phys_footprint_kib: footprint.map(|f| f.phys_footprint_kib),
         rss_kib: footprint.map(|f| f.rss_kib),
         agent_sock: state.agent_sock,
@@ -3579,6 +3758,7 @@ mod tests {
             agent_sock: agent_sock.clone(),
             control_sock: data_dir.join("control.sock"),
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: false,
         };
         write_agent_runtime_markers(&data_dir, sleeper_pid, sleeper_token).unwrap();
         write_atomic_json_file(&machine_dir.join("state.json"), &state, 0o600).unwrap();
@@ -3602,6 +3782,17 @@ mod tests {
             Some("00000000-0000-4000-8000-000000000101")
         );
         assert!(st_live.rss_kib.is_some());
+
+        // Starting an already-finalized running machine still refuses with `machine_running`.
+        let dup_start_err = start_machine(&MachineStartOptions {
+            root: root.clone(),
+            name: "app1".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("start must refuse finalized running machine");
+        assert!(dup_start_err.to_string().contains("machine_running"));
 
         // Live update applies rosetta over agent.sock.
         let upd = update_machine(&MachineUpdateOptions {
@@ -3830,6 +4021,7 @@ mod tests {
             agent_sock: agent_sock.clone(),
             control_sock,
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: true,
         };
         write_agent_runtime_markers(&machine_dir, pid, tok).unwrap();
         write_atomic_json_file(&machine_dir.join("state.json"), &provisional, 0o600).unwrap();
@@ -3840,17 +4032,6 @@ mod tests {
         assert_eq!(st.pid, Some(pid));
         assert!(!st.agent_ready);
         assert_eq!(st.boot_uuid, None);
-
-        // Concurrent/subsequent start refuses to launch a second unmanaged VM.
-        let start_err = start_machine(&MachineStartOptions {
-            root: root.clone(),
-            name: "prov1".to_owned(),
-            data_dir: None,
-            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
-            timeout: Duration::from_secs(1),
-        })
-        .expect_err("start must refuse provisionally-running machine");
-        assert!(start_err.to_string().contains("machine_running"));
 
         // Stop cleanly terminates the provisionally-started worker and cleans markers/sockets.
         let stop_rep = stop_machine(&MachineStopOptions {
@@ -3887,6 +4068,7 @@ mod tests {
             agent_sock,
             control_sock: machine_dir.join("control.sock"),
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: true,
         };
         write_agent_runtime_markers(&machine_dir, pid2, tok2).unwrap();
         write_atomic_json_file(&machine_dir.join("state.json"), &provisional2, 0o600).unwrap();
@@ -3903,6 +4085,207 @@ mod tests {
         let _ = sleeper2.wait();
         assert!(!verify_process_alive(pid2, tok2));
         assert!(!machine_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_machine_recovers_abandoned_provisional_worker_under_lifecycle_lock() {
+        let root = short_temp_dir("hvmm-sigkill");
+        let mut req = base_create_req(&root, "rec1");
+        req.rootfs = None;
+        req.agent = None;
+        let _spec = create_machine(&req).unwrap();
+        let machine_dir = machine_dir_for(&root, "rec1").unwrap();
+        let agent_sock = machine_dir.join("agent.sock");
+        let control_sock = machine_dir.join("control.sock");
+        drop(UnixListener::bind(&agent_sock).unwrap());
+
+        // Simulate a worker left behind after `hack-vmm start` was SIGKILLed mid-startup:
+        // lifecycle lock was released by the kernel, while `state.json` remains provisional.
+        let mut abandoned = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn abandoned provisional worker");
+        let pid = abandoned.id();
+        let tok = process_start_token(pid).unwrap();
+        let provisional = MachineState {
+            pid,
+            worker_start_token: tok,
+            boot_uuid: String::new(),
+            incarnation_uuid: String::new(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: true,
+        };
+        write_agent_runtime_markers(&machine_dir, pid, tok).unwrap();
+        write_atomic_json_file(&machine_dir.join("state.json"), &provisional, 0o600).unwrap();
+
+        // Subsequent `start_machine` acquires the exclusive lifecycle lock, recovers the
+        // abandoned provisional worker + state + sockets, and proceeds past the running check
+        // (failing here only because the test fixture has neither --rootfs nor --agent).
+        let err = start_machine(&MachineStartOptions {
+            root: root.clone(),
+            name: "rec1".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(2),
+        })
+        .expect_err("fixture without rootfs/agent should fail after provisional recovery");
+        assert!(
+            !err.to_string().contains("machine_running"),
+            "abandoned provisional worker must not block start with machine_running: {err}"
+        );
+        assert!(
+            err.to_string().contains("neither --rootfs nor --agent"),
+            "unexpected error after provisional recovery: {err}"
+        );
+        let _ = abandoned.wait();
+        assert!(!verify_process_alive(pid, tok));
+        assert!(!machine_dir.join("state.json").exists());
+        assert!(!machine_dir.join("agent.pid").exists());
+        assert!(!agent_sock.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_detached_worker_verifies_nonzero_token_and_fails_on_early_exit() {
+        let dir = short_temp_dir("hvmm-tok");
+        let log_path = dir.join("worker.log");
+
+        let mut live_cmd = Command::new("/bin/sleep");
+        live_cmd.arg("30");
+        let guard = spawn_detached_worker(&mut live_cmd, &log_path).expect("spawn live sleep");
+        assert_ne!(
+            guard.start_token(),
+            0,
+            "live detached worker must never have start_token == 0"
+        );
+        assert!(verify_process_alive(guard.pid(), guard.start_token()));
+        let pid = guard.pid();
+        let tok = guard.start_token();
+        drop(guard);
+        assert!(!verify_process_alive(pid, tok));
+
+        // A worker that exits immediately fails token verification instead of returning 0.
+        let mut exiting_cmd = Command::new("/bin/sh");
+        exiting_cmd.arg("-c").arg("exit 42");
+        let res = spawn_detached_worker(&mut exiting_cmd, &log_path);
+        match res {
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("exited early")
+                        || err.to_string().contains("start token"),
+                    "unexpected error for early-exiting worker: {err}"
+                );
+            }
+            Ok(g) => {
+                // If the kernel was still alive for the microsecond we probed, its token
+                // must still be strictly non-zero.
+                assert_ne!(g.start_token(), 0);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_start_token_live_worker_is_detected_via_socket_lock_and_not_treated_as_dead() {
+        let root = short_temp_dir("hvmm-z0");
+        let _spec = create_machine(&base_create_req(&root, "z0")).unwrap();
+        let machine_dir = machine_dir_for(&root, "z0").unwrap();
+        let agent_sock = machine_dir.join("agent.sock");
+        let lock_path = machine_dir.join(".agent.sock.lock");
+
+        // Hold an exclusive advisory flock on `.agent.sock.lock` via an independent open
+        // file description (matching a live `hack-vmm` worker's `UnixSocketClaim`).
+        let lock_holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open .agent.sock.lock");
+        // SAFETY: `lock_holder` is a valid open file descriptor owned by this test.
+        let lock_rc =
+            unsafe { libc::flock(lock_holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(lock_rc, 0, "acquire test flock on .agent.sock.lock");
+
+        let zero_token_state = MachineState {
+            pid: std::process::id(),
+            worker_start_token: 0,
+            boot_uuid: "00000000-0000-4000-8000-000000000909".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000910".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: machine_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: false,
+        };
+        write_atomic_json_file(&machine_dir.join("state.json"), &zero_token_state, 0o600).unwrap();
+
+        // A live worker whose persisted start_token is 0 must NOT read as dead.
+        let st = status_machine(&root, "z0").unwrap();
+        assert!(
+            st.running,
+            "live zero-token worker must report running=true"
+        );
+        assert_eq!(st.pid, Some(std::process::id()));
+        assert_eq!(st.rss_kib, None);
+
+        // `start_machine` refuses to double-launch while the live zero-token worker holds the lock.
+        let start_err = start_machine(&MachineStartOptions {
+            root: root.clone(),
+            name: "z0".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("start must refuse live zero-token worker");
+        assert!(start_err.to_string().contains("machine_running"));
+
+        // `delete_machine` without --force also refuses.
+        let del_err = delete_machine(&MachineDeleteOptions {
+            root: root.clone(),
+            name: "z0".to_owned(),
+            force: false,
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("delete must refuse live zero-token worker");
+        assert!(del_err.to_string().contains("machine_running"));
+
+        // `stop_machine` refuses to silently wipe state or issue an unverified kill while held.
+        let stop_err = stop_machine(&MachineStopOptions {
+            root: root.clone(),
+            name: "z0".to_owned(),
+            timeout: Duration::from_millis(150),
+        })
+        .expect_err("stop must fail closed if zero-token worker does not exit gracefully");
+        assert!(
+            stop_err
+                .to_string()
+                .contains("without a verified start token")
+        );
+        assert!(machine_dir.join("state.json").is_file());
+
+        // Once the holder releases `.agent.sock.lock`, status reads stopped and stop cleans up.
+        drop(lock_holder);
+        let st_after = status_machine(&root, "z0").unwrap();
+        assert!(!st_after.running);
+        let stop_ok = stop_machine(&MachineStopOptions {
+            root: root.clone(),
+            name: "z0".to_owned(),
+            timeout: Duration::from_secs(1),
+        })
+        .expect("stop cleans up after zero-token worker exits");
+        assert!(!stop_ok.was_running);
+        assert!(!machine_dir.join("state.json").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

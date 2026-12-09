@@ -102,7 +102,7 @@ test("onboarding prompt includes the verification loop", () => {
 });
 
 test("modes diverge on bootstrap guidance", () => {
-  expect(NEW_PROJECT_PROMPT).toContain("hack init --auto");
+  expect(NEW_PROJECT_PROMPT).toContain("hack init --auto --compose");
   expect(NEW_PROJECT_PROMPT).toContain("stand up hack in this repo");
 
   expect(EXISTING_PROJECT_PROMPT).toContain("`.hack/` already exists");

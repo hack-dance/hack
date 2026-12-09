@@ -38,10 +38,11 @@ use crate::erofs::{
     verify_erofs_header_with_block_size, verify_erofs_image,
 };
 use crate::error::StoreError;
+pub use crate::gc::{GcOptions, GcReport};
 use crate::index::{
     LayerIndex, LayerRecord, OciImageRecord, TXN_OWNER_PREFIX, blob_path_for_hex_and_block_size,
-    format_sha256_digest, image_index_key, layer_index_key, parse_blob_filename, sync_dir,
-    validate_any_owner_ref, validate_owner_ref, validate_sha256_digest,
+    format_sha256_digest, image_index_key, layer_index_key, sync_dir, validate_any_owner_ref,
+    validate_owner_ref, validate_sha256_digest,
 };
 use flate2::read::MultiGzDecoder;
 use ruzstd::decoding::{
@@ -60,9 +61,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static INGEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
-const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-const ZSTD_SKIP_MAGIC_TAIL: [u8; 3] = [0x2A, 0x4D, 0x18];
+pub(crate) const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+pub(crate) const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+pub(crate) const ZSTD_SKIP_MAGIC_TAIL: [u8; 3] = [0x2A, 0x4D, 0x18];
 const HASH_READ_BUF_SIZE: usize = 256 * 1024;
 const MAX_TRAILING_DRAIN_BYTES: u64 = 16 * 1024 * 1024;
 const STORE_LOCK_FILENAME: &str = "store.lock";
@@ -147,21 +148,6 @@ pub struct IngestLayerResult {
     pub deduplicated: bool,
 }
 
-/// Summary of resources reclaimed by [`ErofsLayerStore::gc_unreferenced`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
-pub struct GcReport {
-    /// `diff_id`s of indexed layers whose refcount was zero and were removed.
-    pub removed_layers: Vec<String>,
-    /// Canonical `(diff_id, block_size)` index keys (`"<diff_id>@<4k|16k>"`) removed.
-    pub removed_layer_keys: Vec<String>,
-    /// Total bytes reclaimed across removed blobs and orphan files.
-    pub reclaimed_bytes: u64,
-    /// Count of unindexed orphan `.erofs` blobs swept from `blobs/sha256/`.
-    pub removed_orphan_blobs: usize,
-    /// Count of leftover staging temp files swept from `tmp/`.
-    pub removed_orphan_temps: usize,
-}
-
 /// Read-only inspection entry for a single indexed EROFS layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InspectedLayer {
@@ -196,7 +182,7 @@ pub struct StoreInspection {
 
 /// Exclusive store lock guard combining an in-process mutex with a cross-process
 /// advisory file lock (`flock`) on `<root>/store.lock`.
-struct StoreLockGuard<'a> {
+pub(crate) struct StoreLockGuard<'a> {
     _in_process: MutexGuard<'a, ()>,
     _lock_file: File,
 }
@@ -409,7 +395,7 @@ impl ErofsLayerStore {
             .map_err(|e| StoreError::io("failed to open EROFS store lock file", Some(path), e))
     }
 
-    fn acquire_store_lock(&self) -> Result<StoreLockGuard<'_>, StoreError> {
+    pub(crate) fn acquire_store_lock(&self) -> Result<StoreLockGuard<'_>, StoreError> {
         let in_process = self
             .mutation_lock
             .lock()
@@ -428,7 +414,7 @@ impl ErofsLayerStore {
         })
     }
 
-    fn acquire_store_lock_shared(&self) -> Result<File, StoreError> {
+    pub(crate) fn acquire_store_lock_shared(&self) -> Result<File, StoreError> {
         let lock_file = self.open_lock_file()?;
         lock_file.lock_shared().map_err(|e| {
             StoreError::io(
@@ -1248,149 +1234,63 @@ impl ErofsLayerStore {
     /// 5. Sweeps ONLY abandoned staging temp files from `tmp/`—any file currently tracked
     ///    in-process or holding a live advisory `flock` is preserved.
     pub fn gc_unreferenced(&self) -> Result<GcReport, StoreError> {
-        let _guard = self.acquire_store_lock()?;
-        let mut index = LayerIndex::load(&self.index_path())?;
-        let mut report = GcReport::default();
-
-        // Recover any abandoned `txn:...` owner refs from crashed multi-layer ingests
-        // without touching live transactions or non-transaction owner refs.
-        let abandoned_txns = self.recover_abandoned_transactions(&mut index)?;
-
-        let to_remove: Vec<(String, LayerRecord)> = index
-            .layers
-            .iter()
-            .filter(|(_, rec)| rec.refs.is_empty())
-            .map(|(k, rec)| (k.clone(), rec.clone()))
-            .collect();
-
-        if !to_remove.is_empty() {
-            for (key, _) in &to_remove {
-                index.layers.remove(key);
-            }
-            // Prune any recorded images whose layers were just removed.
-            let remaining_layers = &index.layers;
-            index.images.retain(|_, img| {
-                img.layer_diff_ids.iter().all(|diff_id| {
-                    remaining_layers.contains_key(&layer_index_key(diff_id, img.block_size))
-                })
-            });
-            // Commit index update BEFORE unlinking blobs.
-            index.save_atomic(&self.index_path())?;
-
-            for (key, rec) in to_remove {
-                if let Ok(path) = rec.blob_path(&self.root) {
-                    report.reclaimed_bytes = report
-                        .reclaimed_bytes
-                        .saturating_add(remove_file_counting_bytes(&path)?);
-                }
-                report.removed_layers.push(rec.diff_id);
-                report.removed_layer_keys.push(key);
-            }
-        } else if abandoned_txns > 0 {
-            index.save_atomic(&self.index_path())?;
-        }
-
-        // Collect all filenames still actively referenced by remaining index records.
-        let mut active_filenames: BTreeSet<String> = BTreeSet::new();
-        for rec in index.layers.values() {
-            active_filenames.insert(rec.blob_filename()?);
-        }
-
-        // Sweep unindexed orphan `.erofs` files (4k, 16k, and legacy v1) from `blobs/sha256/`.
-        let blobs_dir = self.root.join("blobs").join("sha256");
-        if blobs_dir.exists() {
-            let entries = fs::read_dir(&blobs_dir).map_err(|e| {
-                StoreError::io(
-                    "failed to list EROFS blobs directory",
-                    Some(blobs_dir.clone()),
-                    e,
-                )
-            })?;
-            for entry_res in entries {
-                let entry = entry_res.map_err(|e| {
-                    StoreError::io(
-                        "failed reading EROFS blobs dir entry",
-                        Some(blobs_dir.clone()),
-                        e,
-                    )
-                })?;
-                let path = entry.path();
-                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if parse_blob_filename(file_name).is_none() {
-                    continue;
-                }
-                if !active_filenames.contains(file_name) {
-                    let bytes = remove_file_counting_bytes(&path)?;
-                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-                    report.removed_orphan_blobs += 1;
-                }
-            }
-        }
-
-        // Sweep ONLY abandoned staging temp files from `tmp/`.
-        let tmp_dir = self.root.join("tmp");
-        if tmp_dir.exists() {
-            let entries = fs::read_dir(&tmp_dir).map_err(|e| {
-                StoreError::io(
-                    "failed to list EROFS tmp directory",
-                    Some(tmp_dir.clone()),
-                    e,
-                )
-            })?;
-            for entry_res in entries {
-                let entry = entry_res.map_err(|e| {
-                    StoreError::io(
-                        "failed reading EROFS tmp dir entry",
-                        Some(tmp_dir.clone()),
-                        e,
-                    )
-                })?;
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if self.is_staging_active(&path)? {
-                    continue;
-                }
-                let file = match File::open(&path) {
-                    Ok(f) => f,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        return Err(StoreError::io(
-                            "failed opening staging temp file during GC",
-                            Some(path),
-                            err,
-                        ));
-                    }
-                };
-                match file.try_lock() {
-                    Ok(()) => {
-                        // Acquired exclusive lock: no live worker owns this staging file.
-                        let bytes = remove_file_counting_bytes(&path)?;
-                        drop(file);
-                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-                        report.removed_orphan_temps += 1;
-                    }
-                    Err(TryLockError::WouldBlock) => {
-                        // Actively held by another handle or process; preserve it.
-                    }
-                    Err(TryLockError::Error(err)) => {
-                        return Err(StoreError::io(
-                            "failed probing lock on staging temp file during GC",
-                            Some(path),
-                            err,
-                        ));
-                    }
-                }
-            }
-        }
-
-        Ok(report)
+        self.run_gc_internal(GcOptions::default())
     }
 
-    fn recover_abandoned_transactions(&self, index: &mut LayerIndex) -> Result<usize, StoreError> {
+    /// Read-only probe for abandoned `txn:...` owner refs (used by dry-run GC without
+    /// unlinking any lockfiles).
+    pub(crate) fn find_abandoned_transactions_readonly(
+        &self,
+        index: &LayerIndex,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let txns_dir = self.txns_dir();
+        let mut txn_refs: BTreeSet<String> = BTreeSet::new();
+        for rec in index.layers.values() {
+            for owner in &rec.refs {
+                if owner.starts_with(TXN_OWNER_PREFIX) {
+                    txn_refs.insert(owner.clone());
+                }
+            }
+        }
+
+        let mut abandoned: BTreeSet<String> = BTreeSet::new();
+        for txn_ref in txn_refs {
+            let txn_id = &txn_ref[TXN_OWNER_PREFIX.len()..];
+            let lock_path = txns_dir.join(format!("{txn_id}.lock"));
+            match File::open(&lock_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => {
+                        abandoned.insert(txn_ref);
+                        drop(file);
+                    }
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(err)) => {
+                        return Err(StoreError::io(
+                            "failed probing transaction lockfile during GC",
+                            Some(lock_path),
+                            err,
+                        ));
+                    }
+                },
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    abandoned.insert(txn_ref);
+                }
+                Err(err) => {
+                    return Err(StoreError::io(
+                        "failed opening transaction lockfile during GC",
+                        Some(lock_path),
+                        err,
+                    ));
+                }
+            }
+        }
+        Ok(abandoned)
+    }
+
+    pub(crate) fn recover_abandoned_transactions(
+        &self,
+        index: &mut LayerIndex,
+    ) -> Result<usize, StoreError> {
         let txns_dir = self.txns_dir();
         let mut txn_refs: BTreeSet<String> = BTreeSet::new();
         for rec in index.layers.values() {
@@ -1525,7 +1425,7 @@ impl ErofsLayerStore {
         Ok((staging_path, staging_file, guard))
     }
 
-    fn is_staging_active(&self, path: &Path) -> Result<bool, StoreError> {
+    pub(crate) fn is_staging_active(&self, path: &Path) -> Result<bool, StoreError> {
         let active = self
             .active_staging
             .lock()
@@ -1751,7 +1651,7 @@ impl<R: Read> Read for HashingReader<R> {
 }
 
 /// Multi-frame Zstandard streaming decoder supporting concatenated frames and skip frames.
-struct MultiZstdDecoder<R: BufRead> {
+pub(crate) struct MultiZstdDecoder<R: BufRead> {
     state: ZstdState<R>,
 }
 
@@ -1762,7 +1662,7 @@ enum ZstdState<R: BufRead> {
 }
 
 impl<R: BufRead> MultiZstdDecoder<R> {
-    fn new(reader: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
         Self {
             state: ZstdState::Idle(reader),
         }
@@ -1965,7 +1865,7 @@ fn set_readonly_mode(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn remove_file_counting_bytes(path: &Path) -> Result<u64, StoreError> {
+pub(crate) fn remove_file_counting_bytes(path: &Path) -> Result<u64, StoreError> {
     let size = match fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),

@@ -26,6 +26,7 @@ import {
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
+import { nativeVmmBackendEnvironment } from "./native-vmm-backend.ts";
 
 const SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const ID = /^[a-f0-9]{64}$/;
@@ -411,7 +412,7 @@ type FollowInput = {
 };
 
 function runtimeEnvironment(): Record<string, string> {
-  const env: Record<string, string> = {};
+  const env = nativeVmmBackendEnvironment(["graph", "logs-follow"]);
   for (const key of [
     "PATH",
     "HOME",

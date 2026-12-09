@@ -980,9 +980,7 @@ export async function invokeNativeRuntime(opts: {
     }
   }
   const env: Record<string, string> = { ...baseEnv };
-  // User settings a runtime request carries in its environment, all for
-  // `runtime up` only; an invalid value throws here, before the subprocess
-  // exists.
+  // Validate request settings before choosing a transport or spawning.
   const hotReloadEnv = nativeHotReloadEnvironment(opts.args);
   const admissionReuseEnv = nativeAdmissionReuseEnvironment(opts.args);
   const vmmBackendEnv = nativeVmmBackendEnvironment(opts.args);
@@ -1000,10 +998,11 @@ export async function invokeNativeRuntime(opts: {
   }
   const hasRuntimeUpEnv =
     Object.keys(hotReloadEnv).length > 0 ||
-    Object.keys(admissionReuseEnv).length > 0 ||
-    Object.keys(vmmBackendEnv).length > 0;
+    Object.keys(admissionReuseEnv).length > 0;
+  // The warm service cannot apply per-request provider settings.
   const serviceEligible =
     bound === undefined &&
+    Object.keys(vmmBackendEnv).length === 0 &&
     (!opts.serviceExecResponse ||
       (opts.args[0] === "graph" && opts.args[1] === "exec")) &&
     stepStoreRuntimeArgs().length === 0 &&

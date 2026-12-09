@@ -966,14 +966,16 @@ mod tests {
     fn hack_vmm_record_updates_mounts_and_network_atomically_and_idempotently() {
         // The record audit refuses aliased state, and macOS temp_dir() is under the
         // /var -> /private/var symlink, so build the fixture under the resolved directory.
-        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!(
-            "hack-vmm-record-update-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "hack-vmm-record-update-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
         std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
             .create(&dir)
             .unwrap();

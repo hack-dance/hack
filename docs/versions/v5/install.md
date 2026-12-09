@@ -76,7 +76,7 @@ Releases published before this check have no checksum file, and their own
 installers do not verify the archive. To install one, run the current installer
 with `HACK_INSTALL_VERSION` and a `HACK_INSTALL_SHA256` from a source you trust.
 
-The installer keeps its download in a scratch folder under `TMPDIR` (`/tmp` when
+The installer keeps its download in a temporary folder under `TMPDIR` (`/tmp` when
 unset), on Linux and macOS, and removes it when it exits.
 
 Check the install:
@@ -110,6 +110,13 @@ administrator password.
 
 If something looks wrong, run `hack doctor`. Then continue to
 [First project](getting-started.md).
+
+## Desktop app
+
+Hack Desktop is a preview app for macOS and Linux. It is a window over the
+`hack` CLI and `hackd` you installed above, so install the CLI first.
+[Install Hack Desktop](guides/install-desktop.md) shows which download to pick,
+how to install it and how to check it.
 
 ## Update
 

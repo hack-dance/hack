@@ -110,9 +110,11 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "browser local network" => (RoutingDns, Machine),
         // Each project's internal host mapping (doctor.ts checkCaddyHostMapping).
         "caddy hosts" | "DEV_HOST" => (RoutingDns, Project),
-        "caddy local ca" | "host tls trust" | "local ca trust" | "superseded caddy roots" => {
-            (Certificates, Machine)
-        }
+        "caddy local ca"
+        | "host tls trust"
+        | "host ca bundle"
+        | "local ca trust"
+        | "superseded caddy roots" => (Certificates, Machine),
         "daemon"
         | "daemon service"
         | "autostart login service"

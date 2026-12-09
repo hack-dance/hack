@@ -285,7 +285,7 @@ hack project task <subcommand> [options]
 
 ## `hack init`
 
-Initialize a repo (generate .hack/ with compose + config)
+Initialize a repo (generate native-format .hack/hack.config.json)
 
 ### Usage
 
@@ -298,15 +298,16 @@ hack init [options]
 | Option | Description |
 | --- | --- |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
-| `--manual` | Skip discovery and define services manually (or generate a minimal compose in --auto) |
+| `--manual` | Skip discovery and define services manually (or generate a minimal scaffold in --auto) |
 | `--auto` | Run non-interactive init with sensible defaults |
 | `--name <slug>` | Project slug (default: repo name) |
 | `--dev-host <host>` | DEV_HOST override (new projects use global default_domain, or hack.local) |
 | `--oauth` | Enable OAuth-safe alias host |
 | `--oauth-tld <tld>` | OAuth alias TLD override (default: gy) |
-| `--no-discovery` | Skip discovery and generate a minimal compose |
-| `--native` | Write the native-format project file (.hack/hack.config.json with schema_version) and no Compose file; not with --with |
-| `--with <claude|codex>` | After init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
+| `--no-discovery` | Skip discovery and generate a minimal scaffold |
+| `--compose` | Legacy: write the Compose-format layout (.hack/docker-compose.yml plus settings-only .hack/hack.config.json) |
+| `--native` | Compatibility alias (default): write the native-format project file (.hack/hack.config.json with schema_version) |
+| `--with <claude|codex>` | With --compose: after init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -368,6 +369,7 @@ hack up [services...] [options]
 | `--refresh-images` | Native backend: refresh the project's mutable image tags from the registry. |
 | `--offline` | Native backend: use recorded image resolutions and local archives without contacting a registry. |
 | `--wait` | Native: return once every service is ready and every route answers (default: once every container has started). Compose: passed to docker compose up --wait (needs -d) |
+| `--host-ca-bundle <auto|off|path>` | Compose backend: mount the host's CA bundle into every service and point the CA variables at it for this start (auto: SSL_CERT_FILE, else NODE_EXTRA_CA_CERTS); overrides containers.host_ca_bundle |
 | `--timings` | Native backend: print the startup timeline to stderr |
 | `--timings-file <file>` | Native backend: write startup timing records to a new JSONL file |
 | `--always` | Mark this project for machine-local autostart and start it |
@@ -3701,7 +3703,7 @@ Non-secret values may be passed as arguments. For secrets, pipe the value with -
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |
@@ -3739,7 +3741,7 @@ Same value rules as `hack env add`: pipe secrets with --value-stdin or use the h
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
 | `--ref` | Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |

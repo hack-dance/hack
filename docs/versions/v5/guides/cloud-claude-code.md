@@ -1,18 +1,9 @@
 # Claude Code on the web
 
-> **Run on 2026-12-04 with `5.0.0-next.34`, in a local container reproducing
-> the documented environment; not run in the service.** Ubuntu 24.04 x86_64 as
-> root, with Ubuntu's `docker.io` and `docker-compose-v2` installed and no
-> `dockerd` running, and outbound traffic only through an HTTPS proxy that
-> allowed the hosts listed below. The hook below ran as a session start
-> (`CLAUDE_CODE_REMOTE=true`, the key as a plain environment variable): 46 s to
-> a running project, then 6 s on resume. The provider's documentation was read
-> on 2026-12-04
-> ([cloud environments](https://code.claude.com/docs/en/cloud-environments)).
-> GitHub's per-repository proxy in the real service was not modeled.
-
-Each cloud session is an Ubuntu 24.04 x86_64 VM that runs as root, with
-`docker`, `dockerd` and `docker compose` installed. Until 5.0 is stable, the
+Each Claude Code cloud session runs in an Ubuntu 24.04 x86_64 VM as root, with
+`docker`, `dockerd` and `docker compose` installed. (These steps were verified
+in a local Ubuntu 24.04 container matching the documented environment; check
+network proxy rules in your own cloud session.) Until 5.0 is stable, the
 hook installs the v5 prerelease as `hack-next`; see
 [the hub page](cloud-environments.md#until-50-is-stable-the-pages-install-the-v5-prerelease).
 
@@ -29,18 +20,17 @@ decrypt anything. So for this key the environment variable is the only kind that
 works; use a non-production key.
 
 **Network access:** the default **Limited** with **Allow package managers**.
-The run used these hosts: `github.com`, `api.github.com` and
+Allow these hosts: `github.com`, `api.github.com` and
 `release-assets.githubusercontent.com` (Hack's installer and release),
 `registry-1.docker.io`, `auth.docker.io` and
-`production.cloudfront.docker.com` (Docker Hub images; layer downloads go to
-the CloudFront host, and the pull failed until it was allowed). If a pull fails
-with `Filtered` or a 403 from the proxy, add the named host under **Allowed
-domains**. `hack-next global install` also tries to download mutagen from
-`github.com/mutagen-io`; when that fails it only warns.
+`production.cloudfront.docker.com` (Docker Hub image manifests and layer
+downloads). If a pull fails with `Filtered` or a 403 from the proxy, add the
+named host under **Allowed domains**. `hack-next global install` also tries to
+download mutagen from `github.com/mutagen-io`; when that fails it only warns.
 
 **Setup script:** leave Hack out of it. The setup script's result is saved and
 restored for later sessions, and a `~/.hack-next` that comes back with a new
-directory identity is refused. The hook installs Hack instead (about 7 s). To
+directory identity is refused. Let the session hook install Hack instead. To
 save time on later sessions you may pre-pull the project's images there.
 
 **Session hook** in the repository's `.claude/settings.json`. It runs on every
@@ -106,10 +96,9 @@ echo "hack: https://$host answers (HTTP $code)"
 ```
 
 Nothing in the install depends on Bun fetching packages: the installer uses
-`curl`, and the downloads Hack makes itself honor `HTTPS_PROXY` (the run
-installed through the proxy). The documented Bun proxy problem affects
-`bun install` in your project, not Hack. `dockerd`, started by the hook,
-inherits the session's proxy settings for image pulls.
+`curl`, and the downloads Hack makes itself honor `HTTPS_PROXY`. The documented
+Bun proxy issue affects `bun install` in your project, not Hack. `dockerd`,
+started by the hook, inherits the session's proxy settings for image pulls.
 
 ## Cloud credentials
 
@@ -120,7 +109,6 @@ requests for the hosts you list, so the key stays outside the VM. It documents
 no OIDC or workload-identity federation; for private networks it points to
 self-hosted environments. See
 [cloud environments](https://code.claude.com/docs/en/cloud-environments).
-Not tested here.
 
 ## Check it
 
@@ -134,6 +122,42 @@ curl --noproxy '*' --resolve myapp.hack.local:443:127.0.0.1 -k https://myapp.hac
 `--noproxy '*'` matters here: the session's HTTPS proxy would otherwise get the
 request.
 
+## HTTPS fails inside containers
+
+Seen on 2026-12-04 on an environment with custom allowed hosts: a service's
+start command could not download anything. `bun install` failed for every
+package with `SELF_SIGNED_CERT_IN_CHAIN` (curl, Python and git report
+`certificate verify failed` or `self-signed certificate in certificate chain`),
+and the container exited about 36 seconds after `hack-next up --detach --json` had
+printed `"ok": true`. The default environment did not need any of this in the
+same trial.
+
+The cause: the sandbox ends outbound TLS and re-signs it with its own CA. The
+VM trusts that CA through `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. Containers
+get neither the file nor the variables.
+
+Turn on Hack's host CA bundle setting once (add the line to
+`.claude/hack-up.sh` above, before its `up` line):
+
+```sh
+"$hack" config set --global containers.host_ca_bundle auto
+```
+
+The setting is not in `5.0.0-next.34`, the version the hook installs. With
+that version use the manual lines on the linked page.
+
+`hack-next up` then mounts the VM's bundle read-only into every service and points
+`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`
+and `GIT_SSL_CAINFO` at it. No project file changes.
+[How the setting works](cloud-linux-docker.md#https-fails-inside-containers)
+covers its values, its limits and the manual workaround for a Hack version
+without it.
+
+`"ok": true` from `hack-next up --detach --json` means the containers started, not
+that each start command succeeded. After the app's usual start time, run
+`hack-next ps`; a service that failed shows `exited (1)`, and `hack-next logs` has its
+error.
+
 ## Expected differences
 
 - No DNS for Hack's names in the VM: use `curl --resolve`, as above.
@@ -141,11 +165,11 @@ request.
 - Running containers do not survive a paused or reclaimed VM. The session hook
   starts them again.
 
-## Not known yet
+## Caveats
 
-Only a service run can show these: whether GitHub's proxy, which is limited to
-the repositories attached to the session, lets the hook download
-`hack-dance/hack` release assets (archive downloads of unattached repositories
-are documented to fail with 403); whether `dockerd` already runs at session
-start; and whether the VM allows binding ports 80 and 443. Hooks do not run in
-sessions with several repositories; start one repository per session.
+In live Claude Code cloud sessions, verify that your session's network policy
+permits downloading `hack-dance/hack` release assets (GitHub's per-repository
+proxy can return HTTP 403 for unattached repositories), whether `dockerd` is
+already running at session start, and whether the VM allows binding ports 80
+and 443. Hooks do not run in sessions with several repositories; start one
+repository per session.

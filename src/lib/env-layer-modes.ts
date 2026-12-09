@@ -45,6 +45,7 @@ const MAX_STAMP_BYTES = 16 * 1024;
 type ThrottleState = {
   readonly warnedAt: number;
   readonly entries: readonly string[];
+  readonly truncated?: boolean;
 };
 
 /** Fallback in-process throttle used only when the stamp file cannot be written. */
@@ -130,7 +131,10 @@ async function readThrottleStamp(
 ): Promise<ThrottleState | null> {
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    const flags =
+      fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0);
     handle = await open(stampPath, flags);
     const info = await handle.stat();
     if (!info.isFile() || info.size <= 0 || info.size > MAX_STAMP_BYTES) {
@@ -146,19 +150,23 @@ async function readThrottleStamp(
     ) {
       return null;
     }
-    const { warnedAt, entries } = parsed as {
+    const { warnedAt, entries, truncated } = parsed as {
       readonly warnedAt: unknown;
       readonly entries: unknown;
+      readonly truncated?: unknown;
     };
     if (
       typeof warnedAt !== "number" ||
       !Number.isFinite(warnedAt) ||
       !Array.isArray(entries) ||
-      !entries.every((item) => typeof item === "string")
+      !entries.every((item) => typeof item === "string") ||
+      (truncated !== undefined && typeof truncated !== "boolean")
     ) {
       return null;
     }
-    return { warnedAt, entries };
+    return truncated === true
+      ? { warnedAt, entries, truncated: true }
+      : { warnedAt, entries };
   } catch {
     return null;
   } finally {
@@ -166,11 +174,28 @@ async function readThrottleStamp(
   }
 }
 
+function serializeBoundedThrottleState(state: ThrottleState): string {
+  const full = `${JSON.stringify(state)}\n`;
+  if (Buffer.byteLength(full, "utf8") <= MAX_STAMP_BYTES) {
+    return full;
+  }
+  const compact: ThrottleState = {
+    warnedAt: state.warnedAt,
+    entries: [],
+    truncated: true,
+  };
+  return `${JSON.stringify(compact)}\n`;
+}
+
 async function writeThrottleStamp(opts: {
   readonly dir: string;
   readonly stampPath: string;
   readonly state: ThrottleState;
 }): Promise<boolean> {
+  const payload = serializeBoundedThrottleState(opts.state);
+  if (Buffer.byteLength(payload, "utf8") > MAX_STAMP_BYTES) {
+    return false;
+  }
   try {
     await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const flags =
@@ -181,7 +206,7 @@ async function writeThrottleStamp(opts: {
     const handle = await open(opts.stampPath, flags, 0o600);
     try {
       await handle.chmod(0o600);
-      await handle.writeFile(`${JSON.stringify(opts.state)}\n`, "utf8");
+      await handle.writeFile(payload, "utf8");
     } finally {
       await handle.close();
     }
@@ -335,6 +360,9 @@ function mergeActiveThrottleState(opts: {
           entries: [
             ...new Set([...activeDisk.entries, ...activeFallback.entries]),
           ].sort(),
+          ...(activeDisk.truncated || activeFallback.truncated
+            ? { truncated: true }
+            : {}),
         }
       : (activeDisk ?? activeFallback);
   return { activeDisk, activeFallback, activeState };
@@ -388,13 +416,14 @@ export async function reportLooseEnvLayerModes(opts: {
       });
 
     const alreadyWarned = new Set(activeState?.entries ?? []);
-    const toWarn = loose.filter(
-      (item) => !alreadyWarned.has(looseEntryKey(item))
-    );
+    const toWarn = activeState?.truncated
+      ? []
+      : loose.filter((item) => !alreadyWarned.has(looseEntryKey(item)));
     if (toWarn.length === 0) {
       if (
         activeDisk &&
-        (!activeFallback ||
+        (activeDisk.truncated ||
+          !activeFallback ||
           activeFallback.entries.every((entry) =>
             activeDisk.entries.includes(entry)
           ))

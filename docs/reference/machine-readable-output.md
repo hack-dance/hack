@@ -137,6 +137,7 @@ success behavior stays covered by command-specific suites.
 | `hack env backend status --json` | Legacy bare object (no `data` envelope) |
 | `hack env backend use --json` | Legacy bare object (no `data` envelope) |
 | `hack env explain --json` | Legacy bare object (no `data` envelope) |
+| `hack env fix-perms --json` | Legacy bare object (no `data` envelope) |
 | `hack env hydrate --json` | Legacy bare object (no `data` envelope) |
 | `hack env list --json` | Legacy bare object (no `data` envelope) |
 | `hack env migrate --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |

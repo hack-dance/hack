@@ -583,3 +583,44 @@ test("fixProjectEnvFilePerms reports unreadable .hack directory as an error (HAC
     await chmod(projectDir, 0o700).catch(() => undefined);
   }
 });
+
+test("throttle stamp exceeding 16 KiB falls back to bounded marker and suppresses repeats (HACK-3250)", async () => {
+  const projectDir = await makeTempDir("hack-layer-modes-oversized-");
+  const throttleDir = await makeTempDir("hack-layer-throttle-oversized-");
+  const pad = "overlay".repeat(8);
+  const count = 320;
+  for (let i = 0; i < count; i += 1) {
+    const name = `hack.env.${pad}-${String(i).padStart(3, "0")}.local.yaml`;
+    const path = join(projectDir, name);
+    await writeFile(path, "version: 1\n", { mode: 0o644 });
+    await chmod(path, 0o644);
+  }
+
+  const startMs = Date.UTC(2026, 0, 3, 12, 0, 0);
+  const first: string[] = [];
+  await reportLooseEnvLayerModes({
+    projectDir,
+    write: (text) => first.push(text),
+    now: startMs,
+    throttleDir,
+  });
+  expect(first).toHaveLength(count);
+
+  const second: string[] = [];
+  await reportLooseEnvLayerModes({
+    projectDir,
+    write: (text) => second.push(text),
+    now: startMs + 60_000,
+    throttleDir,
+  });
+  expect(second).toHaveLength(0);
+
+  const afterWindow: string[] = [];
+  await reportLooseEnvLayerModes({
+    projectDir,
+    write: (text) => afterWindow.push(text),
+    now: startMs + LOOSE_ENV_LAYER_WARNING_INTERVAL_MS,
+    throttleDir,
+  });
+  expect(afterWindow).toHaveLength(count);
+});

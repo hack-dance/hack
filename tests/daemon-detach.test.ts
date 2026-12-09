@@ -12,14 +12,14 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { probeDaemonApi } from "../src/daemon/client.ts";
+import { DAEMON_CLI_VERSION, probeDaemonApi } from "../src/daemon/client.ts";
 
 /**
  * HACK-2052 regression: `hack daemon start` must leave hackd in its own
  * session and process group, so killing the caller's process group (what an
  * agent harness or a closing terminal does) does not take hackd with it.
  *
- * Runs the source CLI through a `hack` wrapper on PATH, in a private HOME,
+ * Runs the source CLI with a different `hack` first on PATH, in a private HOME,
  * with systemd/launchd management and autostart disabled and Docker pointed
  * at a dead socket. It stops only the hackd recorded in its own pid file.
  */
@@ -65,7 +65,7 @@ async function createFixture(): Promise<Fixture> {
   const wrapper = join(bin, "hack");
   await writeFile(
     wrapper,
-    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(REPO_ROOT, "index.ts"))} "$@"\n`
+    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PATH_HACK_CALLS"\nprintf "99.0.0-path-stub\\n"\nexit 1\n'
   );
   await chmod(wrapper, 0o755);
   return {
@@ -73,6 +73,7 @@ async function createFixture(): Promise<Fixture> {
     home,
     env: {
       HOME: home,
+      PATH_HACK_CALLS: join(root, "path-hack-calls.log"),
       PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
       TMPDIR: tmpdir(),
       HACK_NO_INTERACTIVE: "1",
@@ -193,8 +194,28 @@ async function waitFor(
   return await check();
 }
 
+async function runSourceCli(f: Fixture, args: readonly string[]) {
+  const proc = Bun.spawn(
+    [process.execPath, join(REPO_ROOT, "index.ts"), "daemon", ...args],
+    {
+      env: f.env,
+      cwd: f.root,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 30_000,
+    }
+  );
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
+
 test.skipIf(process.platform === "win32")(
-  "hackd survives the death of the process group that ran `hack daemon start`",
+  "source hackd ignores another hack on PATH, survives its caller, and stops cleanly",
   async () => {
     fixture = await createFixture();
     const f = fixture;
@@ -206,10 +227,19 @@ test.skipIf(process.platform === "win32")(
       [
         "/bin/sh",
         "-c",
-        `hack daemon start >${JSON.stringify(join(f.root, "start.log"))} 2>&1; : > ${JSON.stringify(started)}; exec sleep 120`,
+        '"$@" > "$START_LOG" 2>&1; : > "$STARTED"; exec sleep 120',
+        "source-launcher",
+        process.execPath,
+        join(REPO_ROOT, "index.ts"),
+        "daemon",
+        "start",
       ],
       {
-        env: f.env,
+        env: {
+          ...f.env,
+          START_LOG: join(f.root, "start.log"),
+          STARTED: started,
+        },
         cwd: f.root,
         stdin: "ignore",
         stdout: "ignore",
@@ -247,7 +277,13 @@ test.skipIf(process.platform === "win32")(
         { stdout: "pipe", stderr: "pipe" }
       );
       const foreground = Bun.spawn(
-        ["hack", "daemon", "start", "--foreground"],
+        [
+          process.execPath,
+          join(REPO_ROOT, "index.ts"),
+          "daemon",
+          "start",
+          "--foreground",
+        ],
         {
           env: f.env,
           cwd: f.root,
@@ -300,6 +336,22 @@ test.skipIf(process.platform === "win32")(
     expect(isAlive(daemonPid)).toBe(true);
     const probe = await probeDaemonApi({ socketPath, timeoutMs: 2000 });
     expect(probe.reachable).toBe(true);
+    expect(probe.version).toBe(DAEMON_CLI_VERSION);
+    expect(await Bun.file(join(f.root, "path-hack-calls.log")).exists()).toBe(
+      false
+    );
+
+    const status = await runSourceCli(f, ["status", "--json"]);
+    expect(status.exitCode).toBe(0);
+    expect(JSON.parse(status.stdout).version).toBe(DAEMON_CLI_VERSION);
+    const stopped = await runSourceCli(f, ["stop"]);
+    expect(stopped.exitCode).toBe(0);
+    expect(stopped.stdout + stopped.stderr).toContain("hackd stopped");
+    const afterStop = await runSourceCli(f, ["status"]);
+    expect(afterStop.exitCode).toBe(1);
+    expect(afterStop.stdout + afterStop.stderr).toContain(
+      "hackd is not running"
+    );
   },
   90_000
 );

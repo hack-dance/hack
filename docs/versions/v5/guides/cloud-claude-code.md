@@ -122,6 +122,42 @@ curl --noproxy '*' --resolve myapp.hack.local:443:127.0.0.1 -k https://myapp.hac
 `--noproxy '*'` matters here: the session's HTTPS proxy would otherwise get the
 request.
 
+## HTTPS fails inside containers
+
+Seen on 2026-12-04 on an environment with custom allowed hosts: a service's
+start command could not download anything. `bun install` failed for every
+package with `SELF_SIGNED_CERT_IN_CHAIN` (curl, Python and git report
+`certificate verify failed` or `self-signed certificate in certificate chain`),
+and the container exited about 36 seconds after `hack-next up --detach --json` had
+printed `"ok": true`. The default environment did not need any of this in the
+same trial.
+
+The cause: the sandbox ends outbound TLS and re-signs it with its own CA. The
+VM trusts that CA through `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. Containers
+get neither the file nor the variables.
+
+Turn on Hack's host CA bundle setting once (add the line to
+`.claude/hack-up.sh` above, before its `up` line):
+
+```sh
+"$hack" config set --global containers.host_ca_bundle auto
+```
+
+The setting is not in `5.0.0-next.34`, the version the hook installs. With
+that version use the manual lines on the linked page.
+
+`hack-next up` then mounts the VM's bundle read-only into every service and points
+`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`
+and `GIT_SSL_CAINFO` at it. No project file changes.
+[How the setting works](cloud-linux-docker.md#https-fails-inside-containers)
+covers its values, its limits and the manual workaround for a Hack version
+without it.
+
+`"ok": true` from `hack-next up --detach --json` means the containers started, not
+that each start command succeeded. After the app's usual start time, run
+`hack-next ps`; a service that failed shows `exited (1)`, and `hack-next logs` has its
+error.
+
 ## Expected differences
 
 - No DNS for Hack's names in the VM: use `curl --resolve`, as above.

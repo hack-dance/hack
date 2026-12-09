@@ -3824,9 +3824,10 @@ bunTest(
 
     const cliInvokedMarker = join(home, "cli-invoked");
     const cliBinary = join(home, "cli-marker.sh");
+    // Drains stdin like the real CLI so a private-input fallback cannot race EPIPE.
     await writeFile(
       cliBinary,
-      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\necho '{"via":"cli"}'\n`,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\ncat >/dev/null\necho '{"via":"cli"}'\n`,
       { mode: 0o700 }
     );
     await chmod(cliBinary, 0o700);

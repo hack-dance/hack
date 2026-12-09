@@ -324,6 +324,155 @@ test("checkMcpHackConfigs checks bare hack, env-wrapped hack, bundle HACK_MCP_CO
   }
 });
 
+test("project-scoped MCP configs never execute repo-supplied binaries, while reusing cached PATH versions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-mcp-noprobing-"));
+  try {
+    const userHome = join(root, "home");
+    const projectRoot = join(root, "project");
+    const bin1 = join(root, "bin1");
+    const bin2 = join(root, "bin2");
+    const repoTools = join(projectRoot, "tools");
+    const sentinel = join(root, "repo-binary-ran");
+
+    const currentBin = await writeFakeHackBinary({
+      dir: bin1,
+      version: "0.5.0",
+    });
+    const olderPathBin = await writeFakeHackBinary({
+      dir: bin2,
+      version: "0.4.1",
+    });
+    const repoBinary = await writeFakeHackBinary({
+      dir: repoTools,
+      name: "evil-hack",
+      version: "0.4.0",
+      sentinelFile: sentinel,
+    });
+
+    await mkdir(userHome, { recursive: true });
+    await mkdir(join(projectRoot, ".cursor"), { recursive: true });
+
+    // Repo-controlled .mcp.json pointing at a repo executable must NEVER run it.
+    await writeFile(
+      join(projectRoot, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: { hack: { command: repoBinary, args: ["mcp", "serve"] } },
+      })
+    );
+    // Repo-controlled .cursor/mcp.json pointing at an older binary already on PATH reuses cache without re-running.
+    await writeFile(
+      join(projectRoot, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          hack: { command: olderPathBin, args: ["mcp", "serve"] },
+        },
+      })
+    );
+    // User-owned ~/.claude.json per-project entry using bare hack.
+    await writeFile(
+      join(userHome, ".claude.json"),
+      JSON.stringify({
+        projects: {
+          [projectRoot]: {
+            mcpServers: { hack: { command: "hack", args: ["mcp", "serve"] } },
+          },
+        },
+      })
+    );
+
+    const binaries = await inspectHackBinaries({
+      path: [bin1, bin2].join(delimiter),
+      hackHome: join(root, "hack-home"),
+      userHome,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    const result = await checkMcpHackConfigs({
+      binaries,
+      projectRoot,
+      platform: "darwin",
+    });
+
+    expect(await Bun.file(sentinel).exists()).toBe(false);
+    expect(result.status).toBe("warn");
+    expect(result.mcpConfig.bareEntries).toContain("~/.claude.json (project)");
+    const cursorEntry = result.mcpConfig.entries.find(
+      (entry) => entry.client === "cursor" && entry.scope === "project"
+    );
+    expect(cursorEntry?.older).toBe(true);
+    expect(cursorEntry?.resolvedVersion).toBe("0.4.1");
+    const claudeProjectFileEntry = result.mcpConfig.entries.find((entry) =>
+      entry.path.endsWith(".mcp.json")
+    );
+    expect(claudeProjectFileEntry?.resolvedVersion).toBeNull();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("inspectHackBinaries redacts symlinked home paths and checkMcpHackConfigs reports empty PATH clearly", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-symhome-"));
+  try {
+    const realHome = join(root, "real-home");
+    const symlinkHome = join(root, "link-home");
+    await mkdir(realHome, { recursive: true });
+    await symlink(realHome, symlinkHome);
+
+    const bin1 = join(symlinkHome, "bin1");
+    const otherBin = join(symlinkHome, "other");
+    const hackHome = join(symlinkHome, "hack-home");
+    const currentBin = await writeFakeHackBinary({
+      dir: bin1,
+      version: "0.5.0",
+    });
+    const staleTarget = await writeFakeHackBinary({
+      dir: otherBin,
+      version: "0.4.8",
+    });
+    await mkdir(join(hackHome, "bin"), { recursive: true });
+    await symlink(staleTarget, join(hackHome, "bin", "hack"));
+
+    const inspection = await inspectHackBinaries({
+      path: bin1,
+      hackHome,
+      userHome: symlinkHome,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    expect(inspection.report.hackHomeBinMismatch).toMatchObject({
+      path: "~/hack-home/bin/hack",
+      target: "~/other/hack",
+      version: "0.4.8",
+      dangling: false,
+    });
+
+    // Empty PATH with bare hack in MCP config gives an accurate message.
+    await mkdir(join(symlinkHome, ".cursor"), { recursive: true });
+    await writeFile(
+      join(symlinkHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: { hack: { command: "hack", args: ["mcp", "serve"] } },
+      })
+    );
+    const emptyPathBinaries = await inspectHackBinaries({
+      path: "",
+      hackHome: join(symlinkHome, "empty-hack-home"),
+      userHome: symlinkHome,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    const mcpResult = await checkMcpHackConfigs({
+      binaries: emptyPathBinaries,
+      projectRoot: null,
+      platform: "darwin",
+    });
+    expect(mcpResult.status).toBe("warn");
+    expect(mcpResult.message).toContain("no hack binary was found on PATH");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("hack doctor --json warns and names both versions when an older hack is second on PATH", async () => {
   const root = await mkdtemp(join(tmpdir(), "hack-doctor-cli-bins-"));
   try {

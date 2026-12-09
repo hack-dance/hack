@@ -269,7 +269,7 @@ test("downloadAndInstallDesktop verifies SHA256SUMS-desktop and installs Linux t
   const tarballPath = join(root, "hack-desktop-5.0.0-linux-arm64.tar.gz");
   const tarProc = Bun.spawnSync(
     ["tar", "-czf", tarballPath, "-C", stageDir, "bin"],
-    { stdout: "pipe", stderr: "pipe" }
+    { stdout: "pipe", stderr: "pipe", timeout: 30_000 }
   );
   expect(tarProc.exitCode).toBe(0);
 
@@ -323,7 +323,7 @@ test("downloadAndInstallDesktop rejects unsafe Linux tarball layouts and relativ
   const badTarballPath = join(root, "hack-desktop-5.0.0-linux-arm64.tar.gz");
   const tarProc = Bun.spawnSync(
     ["tar", "-czf", badTarballPath, "-C", stageDir, "hack-desktop"],
-    { stdout: "pipe", stderr: "pipe" }
+    { stdout: "pipe", stderr: "pipe", timeout: 30_000 }
   );
   expect(tarProc.exitCode).toBe(0);
 
@@ -358,8 +358,11 @@ test("downloadAndInstallDesktop rejects unsafe Linux tarball layouts and relativ
   );
   const goodTarballPath = join(root, "good.tar.gz");
   expect(
-    Bun.spawnSync(["tar", "-czf", goodTarballPath, "-C", goodStage, "bin"])
-      .exitCode
+    Bun.spawnSync(["tar", "-czf", goodTarballPath, "-C", goodStage, "bin"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 30_000,
+    }).exitCode
   ).toBe(0);
   const goodBytes = new Uint8Array(await readFile(goodTarballPath));
   const goodSums = new TextEncoder().encode(

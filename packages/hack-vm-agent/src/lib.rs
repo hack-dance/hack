@@ -1073,7 +1073,10 @@ fn poll_listener_or_shutdown(listener_fd: RawFd, agent: &Agent) -> libc::c_int {
         ];
         // SAFETY: `listener_fd` is owned by the caller and `wake` is owned by `agent`.
         let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-        if ready > 0 && (pfds[1].revents & libc::POLLIN) != 0 && (pfds[0].revents & libc::POLLIN) == 0 {
+        if ready > 0
+            && (pfds[1].revents & libc::POLLIN) != 0
+            && (pfds[0].revents & libc::POLLIN) == 0
+        {
             return 0;
         }
         ready

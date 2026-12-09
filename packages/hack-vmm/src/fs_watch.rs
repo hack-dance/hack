@@ -225,10 +225,7 @@ fn register_watched_roots(
     watcher: &mut RecommendedWatcher,
     roots: &[PathBuf],
 ) -> notify::Result<()> {
-    let ops: Vec<notify::PathOp> = roots
-        .iter()
-        .map(notify::PathOp::watch_recursive)
-        .collect();
+    let ops: Vec<notify::PathOp> = roots.iter().map(notify::PathOp::watch_recursive).collect();
     watcher
         .update_paths(ops)
         .map_err(|err| notify::Error::generic(&err.to_string()))
@@ -316,7 +313,6 @@ fn run_dispatch_loop(rx: mpsc::Receiver<WatchEvent>, agent_sock: &Path) {
 
     // Block in kernel with zero periodic wakeups while no active burst session is open.
     while let Ok(first) = rx.recv() {
-
         let mut pending = collect_burst(&rx, first);
         let mut disconnected = pending.1;
 
@@ -466,7 +462,9 @@ mod tests {
         assert_eq!(root_ev.rel_path, ".");
 
         assert!(map_event_path(&canonical.join(".git/index"), &shares).is_none());
-        assert!(map_event_path(&canonical.join("web/node_modules/react/index.js"), &shares).is_none());
+        assert!(
+            map_event_path(&canonical.join("web/node_modules/react/index.js"), &shares).is_none()
+        );
         assert!(map_event_path(Path::new("/unrelated/path"), &shares).is_none());
 
         let _ = fs::remove_dir_all(&dir);

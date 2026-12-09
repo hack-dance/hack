@@ -243,6 +243,27 @@ async function withInProcessThrottleQueue<T>(
   }
 }
 
+function errorCode(error: unknown): string | null {
+  return error && typeof error === "object" && "code" in error
+    ? String((error as { readonly code?: unknown }).code)
+    : null;
+}
+
+async function tryRemoveStaleThrottleLock(
+  lockPath: string
+): Promise<"removed" | "not-stale" | "failed"> {
+  const stats = await lstat(lockPath).catch(() => null);
+  if (!stats || Date.now() - stats.mtimeMs <= THROTTLE_LOCK_STALE_MS) {
+    return "not-stale";
+  }
+  try {
+    await unlink(lockPath);
+    return "removed";
+  } catch (unlinkError: unknown) {
+    return errorCode(unlinkError) === "ENOENT" ? "removed" : "failed";
+  }
+}
+
 async function acquireThrottleFileLock(opts: {
   readonly dir: string;
   readonly lockPath: string;
@@ -264,20 +285,15 @@ async function acquireThrottleFileLock(opts: {
       await handle.close();
       return true;
     } catch (error: unknown) {
-      const code =
-        error && typeof error === "object" && "code" in error
-          ? String((error as { readonly code?: unknown }).code)
-          : null;
-      if (code !== "EEXIST") {
+      if (errorCode(error) !== "EEXIST") {
         return false;
       }
-      const stats = await lstat(opts.lockPath).catch(() => null);
-      if (stats && Date.now() - stats.mtimeMs > THROTTLE_LOCK_STALE_MS) {
-        await unlink(opts.lockPath).catch(() => undefined);
+      const stale = await tryRemoveStaleThrottleLock(opts.lockPath);
+      if (stale === "failed" || Date.now() >= deadline) {
+        return false;
+      }
+      if (stale === "removed") {
         continue;
-      }
-      if (Date.now() >= deadline) {
-        return false;
       }
       await new Promise((resolveDelay) =>
         setTimeout(resolveDelay, THROTTLE_LOCK_POLL_MS)

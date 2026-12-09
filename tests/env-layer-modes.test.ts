@@ -1,13 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmod,
   lstat,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -624,3 +627,48 @@ test("throttle stamp exceeding 16 KiB falls back to bounded marker and suppresse
   });
   expect(afterWindow).toHaveLength(count);
 });
+
+test("stale throttle lock in read-only directory falls back without hanging (HACK-3250)", async () => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    return;
+  }
+  const projectDir = await makeTempDir("hack-layer-modes-stale-ro-");
+  const throttleDir = await makeTempDir("hack-layer-throttle-stale-ro-");
+  const envFile = join(projectDir, ".env");
+  await writeFile(envFile, `KEY=${SENTINEL}\n`, { mode: 0o644 });
+  await chmod(envFile, 0o644);
+
+  const canonicalProjectDir = await realpath(projectDir);
+  const hash = createHash("sha256")
+    .update(canonicalProjectDir)
+    .digest("hex")
+    .slice(0, 32);
+  const lockPath = join(throttleDir, `${hash}.stamp.lock`);
+  await writeFile(lockPath, "");
+  const staleTime = new Date(Date.now() - 120_000);
+  await utimes(lockPath, staleTime, staleTime);
+
+  await chmod(throttleDir, 0o500);
+  try {
+    const written: string[] = [];
+    const startMs = Date.UTC(2026, 0, 4, 12, 0, 0);
+    await reportLooseEnvLayerModes({
+      projectDir,
+      write: (text) => written.push(text),
+      now: startMs,
+      throttleDir,
+    });
+    expect(written).toHaveLength(1);
+
+    // Second call uses the in-process fallback and stays silent without hanging.
+    await reportLooseEnvLayerModes({
+      projectDir,
+      write: (text) => written.push(text),
+      now: startMs + 60_000,
+      throttleDir,
+    });
+    expect(written).toHaveLength(1);
+  } finally {
+    await chmod(throttleDir, 0o700).catch(() => undefined);
+  }
+}, 5000);

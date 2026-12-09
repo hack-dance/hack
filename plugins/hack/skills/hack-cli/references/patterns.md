@@ -29,7 +29,7 @@ missing part with ad hoc scripts.
 - Env ownership: locked-v1 runs the initializer and verifier with a clean environment and refuses explicit `environment`/`env_file`; credential- or env-dependent installers keep their existing setup.
 - Readiness: Installation, generated-artifact publication and application readiness are separate steps. Completion is the initializer's successful exit plus its verifier, not a populated cache.
 - Cleanup: Ordinary `hack down` keeps dependency volumes. Keep worktree-specific generated output in its own always-run step and directory.
-- Provenance: 4 consumers (HACK-P01 research register).
+- Seen in: 4 projects.
 
 <!-- negative-example -->
 > Negative control: A populated cache directory is not a completion marker. Concurrent writers to one volume and failed publication need ownership and recovery; consumers must see a complete old or complete new artifact.
@@ -44,7 +44,7 @@ missing part with ad hoc scripts.
 - Env ownership: Mount no Docker socket, user home, SSH agent or credential directory; keep project secrets out of the image build context.
 - Readiness: The task's own exit status is the result. Check the `hack run` exit status directly, not through a pipe filter, so a failed check stays a failure.
 - Cleanup: The service is one-shot. Caches live in named volumes that `hack down` preserves; a source-identity override used for tests must not reach release evidence.
-- Provenance: 4 consumers (HACK-P02 research register).
+- Seen in: 4 projects.
 
 <!-- negative-example -->
 > Negative control: A test-only source identity override must not escape into release evidence, and a linked worktree's Git pointer needs deliberate handling rather than an assumed `.git` directory.
@@ -59,7 +59,7 @@ missing part with ad hoc scripts.
 - Env ownership: Report key names, winning source and repair direction, never values. Check the container view separately from the host view.
 - Readiness: Preflight runs before startup and fails with the missing name; a present value is not proof that it is valid or unexpired.
 - Cleanup: Preflight starts nothing and leaves no state.
-- Provenance: 3 consumers (HACK-P03 research register).
+- Seen in: 3 projects.
 
 <!-- negative-example -->
 > Negative control: A token on the host does not prove the container receives it, and a headless runner cannot depend on interactive browser sign-in.
@@ -74,7 +74,7 @@ missing part with ad hoc scripts.
 - Env ownership: The helper's credentials stay with its owner; adoption must not forward broad host env.
 - Readiness: Pair adoption with a `lifecycle.up.before` hook that checks the listener's identity and expected upstream and fails on mismatch.
 - Cleanup: Hack stops only processes it started; an adopted helper is not Hack-owned and is never stopped by Hack.
-- Provenance: single-consumer generalization (HACK-P04 research register).
+- Seen in: 1 project.
 
 <!-- negative-example -->
 > Negative control: Port-only reuse can attach to a foreign service. Process liveness or a placeholder process is not readiness, and no foreign process may be killed to free a port.
@@ -89,7 +89,7 @@ missing part with ad hoc scripts.
 - Env ownership: Claim credentials stay host-scoped and are not written into tracked files.
 - Readiness: A claim must be a bounded, observable operation with a retry budget.
 - Cleanup: Release only the claim and process group that this branch owns.
-- Provenance: single-consumer generalization (HACK-P05 research register).
+- Seen in: 1 project.
 
 <!-- negative-example -->
 > Negative control: The observed consumer uses a fixed default URL, unbounded retry and broad name-based cleanup. Retain it as a negative example, not a copyable recipe.
@@ -104,7 +104,7 @@ missing part with ad hoc scripts.
 - Env ownership: Pass only the tunnel's own credential; never forward broad host env.
 - Readiness: Probe the exposed application route end to end; a missing credential, tool or CA fails clearly.
 - Cleanup: Shutdown leaves no owned tunnel child; disabled mode starts no tunnel.
-- Provenance: single-consumer generalization (HACK-P06 research register).
+- Seen in: 1 project.
 
 <!-- negative-example -->
 > Negative control: A running tunnel process or open TCP listener alone does not prove the external route reaches the right upstream.
@@ -119,7 +119,7 @@ missing part with ad hoc scripts.
 - Env ownership: Overlays own the differences; inspect the effective value source per target instead of reading host env.
 - Readiness: Verify container metadata and dependency reachability on each target; the runner must not need browser sign-in.
 - Cleanup: Overlays add no state of their own; inherited worktree overrides must be visible and deliberate.
-- Provenance: single-consumer generalization (HACK-P07 research register).
+- Seen in: 1 project.
 
 <!-- negative-example -->
 > Negative control: Do not change locality flags just to bypass a readiness check. Host env is not evidence of container delivery.
@@ -134,7 +134,7 @@ missing part with ad hoc scripts.
 - Env ownership: Defaults are tracked; `hack env hydrate --secret` reads `KEY=value` entries from piped stdin or `--file` and writes only the gitignored machine-local layer, so values stay out of argv and out of tracked files. Local entries outside the input are kept.
 - Readiness: A repeat import with the same values does not rewrite the layer; a changed value gets new ciphertext with a fresh IV. One rename commits all keys, so an interrupted import leaves every key at its previous value. A wrong key, a tracked local layer or a concurrent hydration refuses without changing the layer.
 - Cleanup: Unchanged values cause no rewrite. A killed import can leave a staging file and a stale `.hack/.internal/env-hydrate.lock`; the next import reports the lock instead of taking it over.
-- Provenance: single-consumer generalization (HACK-P08 research register).
+- Seen in: 1 project.
 
 <!-- negative-example -->
 > Negative control: Re-encrypting unchanged entries causes diff and stash churn, and values passed in command arguments are not a secure import mechanism.
@@ -149,7 +149,7 @@ missing part with ad hoc scripts.
 - Env ownership: Reclamation reads no env values.
 - Readiness: Not applicable; retention is a cleanup contract.
 - Cleanup: `--prune-caches` is confirmation-gated and removes only exact, project-owned disposable volumes; sessions and application data keep their own retention.
-- Provenance: single-consumer generalization (HACK-P09 research register).
+- Seen in: 1 project.
 
 <!-- negative-example -->
 > Negative control: Stopped or Docker-reclaimable does not mean disposable. Active, pending, held or unknown resources must survive.
@@ -164,7 +164,7 @@ missing part with ad hoc scripts.
 - Env ownership: Credentials are injected at run time and never baked into the tool image or caches.
 - Readiness: Each run reports which stage ran; a changed lockfile or tool pin rebuilds through the same command.
 - Cleanup: Tool images and dependency caches are retained; prune only explicitly disposable caches.
-- Provenance: 3 consumers (HACK-P10 research register).
+- Seen in: 3 projects.
 
 <!-- negative-example -->
 > Negative control: Code that has landed is not an enabled, verified deployment, and a cache hit does not prove the installer was skipped.
@@ -179,7 +179,7 @@ missing part with ad hoc scripts.
 - Env ownership: Results report names and states, not values.
 - Readiness: Pass child argv after `--` in `hack run <service> -- <cmd...>`; its exit status, and the MCP run result's `exitCode`, are the child's own. Check the exit status or `--json` envelope directly rather than through a pipe filter.
 - Cleanup: Guidance updates are explicit `hack setup` operations, never side effects of ordinary commands. The `agent-surface-freeze` E2E scenario checks that init, agent, doctor and setup-sync runs leave tracked guidance and client config byte-identical.
-- Provenance: 2 consumers (HACK-P11 research register).
+- Seen in: 2 projects.
 
 <!-- negative-example -->
 > Negative control: Filtered shell text can hide a failed child, and historical dispatch, PR or gateway requests must not silently expand current product scope.
@@ -194,7 +194,7 @@ missing part with ad hoc scripts.
 - Env ownership: Admission and provenance records hold no env values.
 - Readiness: Report queue time separately from execution time with the exact workload.
 - Cleanup: Cancellation and worker restart must not duplicate ownership or lose a continuation.
-- Provenance: 2 consumers (HACK-P12 research register).
+- Seen in: 2 projects.
 
 <!-- negative-example -->
 > Negative control: A global registry lock is not a workload scheduler, and idle host, idle lane and idle application are different signals.
@@ -202,4 +202,4 @@ missing part with ad hoc scripts.
 
 ---
 
-Content revision: `2462a953cbfa`. Generated by Hack; edit the canonical source and regenerate the plugin.
+Content revision: `945027f6c876`. Generated by Hack; edit the canonical source and regenerate the plugin.

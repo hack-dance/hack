@@ -35,9 +35,9 @@ output through a filter that can hide a failed check.
 The service is one-shot, so there is nothing to keep running. `hack down` keeps
 the named cache volumes.
 
-### Native runtime preview
+### Native runtime
 
-With the native runtime preview (`HACK_RUNTIME_BACKEND=native`), the run
+With the native runtime (`HACK_RUNTIME_BACKEND=native`), the run
 commands above work only against a started project. Start it with the same
 profile first. Native `up` stays in the foreground, so run it in its own terminal:
 

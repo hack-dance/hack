@@ -445,8 +445,8 @@ function renderCard(card: PatternCard): string[] {
       : card.supportedCommands.map((command) => `\`${command}\``).join(", ");
   const consumers =
     card.provenance.consumers === 1
-      ? "single-consumer generalization"
-      : `${card.provenance.consumers} consumers`;
+      ? "1 project"
+      : `${card.provenance.consumers} projects`;
   const disposition =
     card.missingContract === null
       ? DISPOSITION_LABELS[card.disposition]
@@ -461,7 +461,7 @@ function renderCard(card: PatternCard): string[] {
     `- Env ownership: ${card.envOwnership}`,
     `- Readiness: ${card.readiness}`,
     `- Cleanup: ${card.cleanup}`,
-    `- Provenance: ${consumers} (${card.provenance.source}).`,
+    `- Seen in: ${consumers}.`,
     "",
     NEGATIVE_EXAMPLE_START,
     `> Negative control: ${card.negativeControl}`,

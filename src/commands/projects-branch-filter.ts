@@ -92,9 +92,10 @@ function projectServiceHostsForBranch(opts: {
   readonly branch: string;
   readonly runtimeServiceHosts:
     | Readonly<Record<string, readonly string[]>>
+    | null
     | undefined;
 }): Readonly<Record<string, readonly string[]>> | null {
-  if (opts.runtimeServiceHosts) {
+  if (opts.runtimeServiceHosts !== undefined) {
     return opts.runtimeServiceHosts;
   }
   if (!opts.view.serviceHosts) {
@@ -189,9 +190,21 @@ export function projectViewForBranch(opts: {
     matchedRuntime?.composeProject ??
     matchedCopy?.composeProject ??
     `${baseCompose}--${branch}`;
-  const devHost = view.devHost ? `${branch}.${view.devHost}` : null;
+  let devHost: string | null = view.devHost
+    ? `${branch}.${view.devHost}`
+    : null;
+  if (matchedCopy?.devHost !== undefined) {
+    devHost = matchedCopy.devHost;
+  }
   let openUrl: ProjectView["openUrl"] = null;
-  if (matchedCopy?.url) {
+  if (matchedRuntime?.identity?.url && matchedRuntime.identity.urlHost) {
+    openUrl = {
+      url: matchedRuntime.identity.url,
+      host: matchedRuntime.identity.urlHost,
+    };
+  } else if (matchedCopy?.openUrl) {
+    openUrl = matchedCopy.openUrl;
+  } else if (matchedCopy?.url) {
     openUrl = {
       url: matchedCopy.url,
       host: view.openUrl?.host ?? ("dev" as const),
@@ -204,7 +217,8 @@ export function projectViewForBranch(opts: {
     branch,
     runtimeServiceHosts:
       matchedRuntime?.identity?.serviceHosts ??
-      matchedNative?.identity.serviceHosts,
+      matchedNative?.identity.serviceHosts ??
+      matchedCopy?.serviceHosts,
   });
 
   const hasCopyComposeMetadata = matchedCopy?.serviceActivation !== undefined;

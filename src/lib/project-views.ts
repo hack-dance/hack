@@ -125,6 +125,9 @@ type BranchCopy = {
   readonly name: string;
   readonly checkout: BranchInstanceCheckout;
   readonly url: string | null;
+  readonly devHost?: string | null;
+  readonly openUrl?: ProjectView["openUrl"];
+  readonly serviceHosts?: Readonly<Record<string, readonly string[]>> | null;
   readonly definedServices: readonly string[];
   readonly serviceReadiness?: Readonly<Record<string, ServiceReadiness>>;
   readonly serviceActivation?: ComposeServiceActivation;
@@ -825,6 +828,7 @@ async function describeBranchInstances(opts: {
     registration: opts.registration,
     checkouts,
     settingsFor,
+    siteHostsFor,
     checkoutComposeName: opts.checkoutComposeName,
     runtime: opts.allRuntime,
     gitWorktrees: opts.gitWorktrees,
@@ -1014,6 +1018,9 @@ async function describeBranchCopies(opts: {
   readonly settingsFor: (
     checkout: BranchInstanceCheckout
   ) => Promise<CheckoutOpenSettings | null>;
+  readonly siteHostsFor: (
+    projectDir: string
+  ) => Promise<Readonly<Record<string, readonly string[]>> | null>;
 }): Promise<readonly BranchCopy[]> {
   const worktrees = opts.registration.worktrees ?? [];
   const gitWorktrees = opts.gitWorktrees;
@@ -1064,12 +1071,19 @@ async function describeBranchCopies(opts: {
         exists,
         branches,
       });
-      const compose =
-        branches.size > 0 && config
-          ? await readComposeServices({
-              composeFile: project.composeFile,
-            }).catch(() => null)
-          : null;
+      const [compose, baseServiceHosts] =
+        branches.size > 0
+          ? await Promise.all([
+              config
+                ? readComposeServices({
+                    composeFile: project.composeFile,
+                  }).catch(() => null)
+                : Promise.resolve(null),
+              settings
+                ? opts.siteHostsFor(checkout.projectDir)
+                : Promise.resolve(null),
+            ])
+          : ([null, null] as const);
       const nameFor = (forBranch: boolean) =>
         compose && config
           ? opts.checkoutComposeName({
@@ -1098,33 +1112,59 @@ async function describeBranchCopies(opts: {
                 canonicalPath(checkout.projectDir)
           )
         : undefined;
-      return [...branches].map(([branch, name]) => ({
-        branch,
-        name,
-        checkout,
-        definedServices: compose?.names ?? [],
-        ...(compose
-          ? {
-              serviceReadiness: compose.readiness,
-              serviceActivation: compose.activation,
-            }
-          : {}),
-        recorded: branch !== null && usage.has(branch),
-        composeProject:
-          branch === null
-            ? worktreeBase
-            : composeBranchName(branchBase, branch),
-        composeProjectUnresolved:
-          compose !== null &&
-          (branch === null
-            ? worktreeUsesBase && worktreeBase === null
-            : branchBase === null),
-        ...(branch === null && baseRuntime ? { runtime: baseRuntime } : {}),
-        url:
+      return [...branches].map(([branch, name]) => {
+        const open =
           settings && (branch || worktreeUsesBase)
-            ? (resolvePrimaryOpenUrl({ settings, branch })?.url ?? null)
-            : null,
-      }));
+            ? resolvePrimaryOpenUrl({ settings, branch })
+            : null;
+        let copyDevHost: string | null | undefined;
+        if (settings) {
+          if (settings.devHost) {
+            copyDevHost = branch
+              ? `${branch}.${settings.devHost}`
+              : settings.devHost;
+          } else {
+            copyDevHost = null;
+          }
+        }
+        const copyServiceHosts =
+          settings && branch !== null
+            ? configBranchServiceHosts({
+                baseServiceHosts,
+                settings,
+                branch,
+              })
+            : undefined;
+        return {
+          branch,
+          name,
+          checkout,
+          definedServices: compose?.names ?? [],
+          ...(compose
+            ? {
+                serviceReadiness: compose.readiness,
+                serviceActivation: compose.activation,
+              }
+            : {}),
+          ...(copyDevHost !== undefined ? { devHost: copyDevHost } : {}),
+          ...(open ? { openUrl: open } : {}),
+          ...(copyServiceHosts !== undefined
+            ? { serviceHosts: copyServiceHosts }
+            : {}),
+          recorded: branch !== null && usage.has(branch),
+          composeProject:
+            branch === null
+              ? worktreeBase
+              : composeBranchName(branchBase, branch),
+          composeProjectUnresolved:
+            compose !== null &&
+            (branch === null
+              ? worktreeUsesBase && worktreeBase === null
+              : branchBase === null),
+          ...(branch === null && baseRuntime ? { runtime: baseRuntime } : {}),
+          url: open?.url ?? null,
+        };
+      });
     })
   );
   return copies.flat();

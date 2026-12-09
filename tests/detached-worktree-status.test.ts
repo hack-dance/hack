@@ -1122,3 +1122,138 @@ exit 0
   );
   expect(psText.stdout).not.toContain("detached-only.hack.local");
 }, 30_000);
+
+test("HACK-3249: stopped linked-worktree branch projects service_hosts and routing from its owning checkout", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+
+  await writeFile(
+    join(fixture.primaryRoot, ".hack", "docker-compose.yml"),
+    [
+      "name: sample-app",
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "    labels:",
+      "      caddy: sample-app.hack.local",
+      "",
+    ].join("\n")
+  );
+
+  // Add a real linked git worktree with distinct dev_host, Caddy labels, and
+  // a worktree-only `admin` service, with no containers running.
+  const wtRoot = join(fixture.root, "wt-stopped-hosts");
+  const wtAdd = await runFixtureGit({
+    args: ["worktree", "add", "-b", "feat-stopped-hosts", wtRoot, "HEAD"],
+    cwd: fixture.primaryRoot,
+    env: fixture.env,
+  });
+  expect(wtAdd.exitCode, wtAdd.stderr).toBe(0);
+  const resolvedWtRoot = await realpath(wtRoot);
+  await writeFile(
+    join(resolvedWtRoot, ".hack", "hack.config.json"),
+    JSON.stringify(
+      {
+        name: "sample-app",
+        dev_host: "wt-custom.hack.local",
+        worktree: { auto_branch: true },
+      },
+      null,
+      2
+    )
+  );
+  await writeFile(
+    join(resolvedWtRoot, ".hack", "docker-compose.yml"),
+    [
+      "name: sample-app",
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "    labels:",
+      "      caddy: wt-custom.hack.local",
+      "  admin:",
+      "    image: example/admin:1",
+      "    labels:",
+      "      caddy: admin.wt-custom.hack.local",
+      "",
+    ].join("\n")
+  );
+
+  const registryPath = join(fixture.env.HACK_HOME ?? "", "projects.json");
+  const registry = JSON.parse(await Bun.file(registryPath).text()) as {
+    readonly version: number;
+    readonly projects: Array<{
+      readonly worktrees?: Array<{
+        readonly path: string;
+        readonly branch: string | null;
+        readonly lastSeenAt: string;
+      }>;
+      [key: string]: unknown;
+    }>;
+  };
+  registry.projects[0]?.worktrees?.push({
+    path: resolvedWtRoot,
+    branch: "feat-stopped-hosts",
+    lastSeenAt: "2026-01-01T00:00:00Z",
+  });
+  await writeFile(registryPath, JSON.stringify(registry, null, 2));
+
+  const dockerPath = join(fixture.root, "bin", "docker");
+  await writeFile(
+    dockerPath,
+    `#!/bin/sh
+if [ "$1" = "ps" ]; then
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  printf '[]\\n'
+  exit 0
+fi
+exit 0
+`
+  );
+  await chmod(dockerPath, 0o755);
+
+  for (const command of ["status", "projects"] as const) {
+    const res = await runCmd({
+      cmd: [
+        process.execPath,
+        CLI,
+        command,
+        "--branch",
+        "feat-stopped-hosts",
+        "--json",
+      ],
+      cwd: fixture.primaryRoot,
+      env: { ...fixture.env, NO_COLOR: "1" },
+    });
+    expect(res.code, res.stderr).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      readonly projects: readonly {
+        readonly name: string;
+        readonly status: string;
+        readonly dev_host: string | null;
+        readonly open_url: string | null;
+        readonly defined_services: readonly string[] | null;
+        readonly service_hosts: Readonly<
+          Record<string, readonly string[]>
+        > | null;
+      }[];
+    };
+    const project = parsed.projects.find(
+      (entry) => entry.name === "sample-app"
+    );
+    expect(project?.status).toBe("stopped");
+    expect(project?.defined_services).toEqual(["admin", "web"]);
+    expect(project?.dev_host).toBe("feat-stopped-hosts.wt-custom.hack.local");
+    expect(project?.open_url).toBe(
+      "https://feat-stopped-hosts.wt-custom.hack.local"
+    );
+    expect(project?.service_hosts).toEqual({
+      web: ["feat-stopped-hosts.wt-custom.hack.local"],
+      admin: ["admin.feat-stopped-hosts.wt-custom.hack.local"],
+    });
+  }
+}, 30_000);

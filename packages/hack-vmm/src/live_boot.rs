@@ -555,10 +555,61 @@ fn run_configured_worker(
     Ok(())
 }
 
+/// Preferred host soft `RLIMIT_NOFILE` target for the dedicated VMM worker
+/// process so `libkrun`'s virtio-fs host file-descriptor table does not hit
+/// macOS's low default soft limit (`256`) during `bun install` / `node_modules`
+/// bursts.
+const WORKER_NOFILE_TARGET: libc::rlim_t = 65_536;
+
+/// Fallback soft `RLIMIT_NOFILE` (`OPEN_MAX`) if `setrlimit(65_536)` fails with
+/// `EINVAL` on a host with a lower `kern.maxfilesperproc` ceiling.
+const WORKER_NOFILE_FALLBACK: libc::rlim_t = 10_240;
+
+/// Compute ordered soft `RLIMIT_NOFILE` candidates to attempt given current
+/// `(rlim_cur, rlim_max)`. Never lowers an already-higher soft limit and never
+/// exceeds `rlim_max`.
+fn nofile_limit_candidates(cur: libc::rlim_t, max: libc::rlim_t) -> Vec<libc::rlim_t> {
+    let mut out = Vec::with_capacity(2);
+    for desired in [WORKER_NOFILE_TARGET, WORKER_NOFILE_FALLBACK] {
+        let clamped = desired.min(max);
+        if clamped > cur && !out.contains(&clamped) {
+            out.push(clamped);
+        }
+    }
+    out
+}
+
+/// Best-effort raise of the dedicated VMM worker's soft `RLIMIT_NOFILE` before
+/// entering `krun_start_enter`. Never lowers an existing soft limit, never
+/// modifies `rlim_max`, and never fails worker startup on restricted hosts.
+fn raise_worker_nofile_limit() -> Option<libc::rlim_t> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid writable `libc::rlimit` for `getrlimit(2)`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    for candidate in nofile_limit_candidates(limit.rlim_cur, limit.rlim_max) {
+        let next = libc::rlimit {
+            rlim_cur: candidate,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: `next` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`;
+        // `run_vmm_worker` runs in a dedicated single-VM worker process before
+        // `krun_start_enter`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+            return Some(candidate);
+        }
+    }
+    Some(limit.rlim_cur)
+}
+
 /// Execute the dedicated single-VM worker process: load and validate `libkrun`,
-/// exclusively claim the worker's Unix socket namespace, configure an
-/// RAII-guarded context, optionally bind a guest console log file, and enter
-/// `krun_start_enter`.
+/// exclusively claim the worker's Unix socket namespace, raise host
+/// `RLIMIT_NOFILE` for virtio-fs workloads, configure an RAII-guarded context,
+/// optionally bind a guest console log file, and enter `krun_start_enter`.
 pub fn run_vmm_worker(
     config_path: &Path,
     libkrun_path: &Path,
@@ -591,6 +642,7 @@ pub fn run_vmm_worker(
     // `krun_start_enter` for the entire lifetime of the worker.
     let _socket_claims = claim_worker_sockets(&cfg)?;
     let _umask = UmaskGuard::apply(cfg.share_umask);
+    let _ = raise_worker_nofile_limit();
     run_configured_worker(&api, &cfg, console_log_override)
 }
 
@@ -5101,5 +5153,23 @@ mod tests {
         assert!(json.contains("\"ps_after_stop_count\":0"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nofile_limit_candidates_respect_current_and_hard_limits() {
+        // macOS default cur=256, max=RLIM_INFINITY -> tries 65536 then 10240.
+        assert_eq!(
+            nofile_limit_candidates(256, libc::RLIM_INFINITY),
+            vec![65_536, 10_240]
+        );
+        // Hard limit below 65536 clamps both and deduplicates.
+        assert_eq!(nofile_limit_candidates(256, 4_096), vec![4_096]);
+        // Hard limit between fallback and target tries max then fallback.
+        assert_eq!(nofile_limit_candidates(256, 20_000), vec![20_000, 10_240]);
+        // Already at or above target -> never lowers cur.
+        assert!(nofile_limit_candidates(65_536, libc::RLIM_INFINITY).is_empty());
+        assert!(nofile_limit_candidates(131_072, libc::RLIM_INFINITY).is_empty());
+        // Already above fallback but below target -> only tries target.
+        assert_eq!(nofile_limit_candidates(16_384, 65_536), vec![65_536]);
     }
 }

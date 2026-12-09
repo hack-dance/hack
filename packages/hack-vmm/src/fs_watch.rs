@@ -3,21 +3,25 @@
 //! Runs inside the detached `hack-vmm` machine worker process for the lifetime of a
 //! microVM. Uses OS-native filesystem notifications (`FSEvents` on macOS via
 //! `notify 9`, `inotify` on Linux via `notify 8`) with zero pre-boot directory
-//! walk on macOS, coalesces bursts within a short window, suppresses `utimensat`
-//! feedback loops via bounded host `(ino, mtime, size)` stamp tracking, and
-//! delivers `Request::InvalidatePaths` over `agent.sock`.
-//!
-//! While idle (no active edit bursts for 2 seconds), the vsock session is closed
-//! and the dispatch thread blocks in the kernel with zero periodic wakeups.
+//! walk on macOS, adapts coalescing latency between interactive edits (`4ms`) and
+//! high-rate bulk bursts (`75ms`), suppresses echo feedback loops via bounded
+//! generational LRU `(ino, mtime, size)` stamp tracking, coalesces channel
+//! overflows cleanly without blocking OS callbacks, and keeps a persistent
+//! `agent.sock` session open (guest `hack-vm-agent` blocks in kernel `poll(-1)`
+//! with zero idle CPU wakeups, eliminating reconnect + `Hello` RTT on edits).
 
 use hack_vm_protocol::{CAP_FS_NOTIFY, client::Session};
 use notify::{Event, EventKind, RecommendedWatcher, Watcher};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     env, fs,
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Component, Path, PathBuf},
-    sync::mpsc::{self, RecvTimeoutError, SyncSender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -31,15 +35,26 @@ pub const LEGACY_NO_HOT_RELOAD_ENV: &str = "SMOL_NO_HOT_RELOAD";
 /// Maximum paths sent in a single `Request::InvalidatePaths` frame (protocol limit is 128).
 const MAX_INVALIDATE_PATHS_PER_RPC: usize = 128;
 
+/// Maximum unique paths accumulated per burst before flushing chunks to the guest.
+const MAX_BURST_COLLECT_PATHS: usize = MAX_INVALIDATE_PATHS_PER_RPC * 4;
+
 /// Bounded queue depth between the OS watcher callback and the dispatch thread.
 const EVENT_CHANNEL_CAPACITY: usize = 4096;
 
-/// Short coalescing window so atomic save (write temp + rename) collapses into one RPC.
-const COALESCE_WINDOW: Duration = Duration::from_millis(4);
+/// Ultra-low coalescing window for normal interactive edits (1–8 paths) so atomic saves
+/// (write temp + rename) collapse into one RPC with ~4ms latency.
+const INTERACTIVE_COALESCE_WINDOW: Duration = Duration::from_millis(4);
 
-/// Close the cached `agent.sock` session after this much silence so idle VMs keep
-/// zero open peer slots and zero periodic timer wakeups.
-const IDLE_SESSION_CLOSE: Duration = Duration::from_secs(2);
+/// Widened coalescing window used during sustained high-rate bursts (`>32` paths/window,
+/// e.g. `bun install` or bulk file generation) so bulk writes coalesce instead of firing
+/// an RPC onto the single FUSE queue every 4ms.
+const BURST_COALESCE_WINDOW: Duration = Duration::from_millis(75);
+
+/// Unique paths collected in a single window that trigger burst coalescing mode.
+const BURST_PATH_THRESHOLD: usize = 32;
+
+/// Cooldown after a high-rate burst before snapping back to [`INTERACTIVE_COALESCE_WINDOW`].
+const BURST_COOLDOWN: Duration = Duration::from_millis(250);
 
 /// Per-RPC timeout for `InvalidatePaths` delivery (generous enough to survive host CPU bursts).
 const AGENT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,8 +62,31 @@ const AGENT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum connect/negotiate/flush attempts per edit burst before dropping.
 const MAX_FLUSH_ATTEMPTS: usize = 3;
 
-/// Bounded host metadata stamp cache to suppress guest `utimensat` echo loops.
-const MAX_STAMP_CACHE_ENTRIES: usize = 4096;
+/// Bounded host metadata stamp cache capacity to suppress echo loops without full wipes
+/// during >4,096-file bursts (e.g. `bun install`, 5000-file benchmarks).
+const MAX_STAMP_CACHE_ENTRIES: usize = 8192;
+
+/// Maximum exact overflowed paths tracked per share before collapsing to the share root `"."`.
+const MAX_OVERFLOW_PATHS_PER_SHARE: usize = 128;
+
+/// Directory or file path segments ignored under watched shares to avoid flooding
+/// watchers with build outputs, caches, and package trees.
+const IGNORED_PATH_SEGMENTS: &[&str] = &[
+    ".git",
+    "node_modules",
+    ".next",
+    ".turbo",
+    ".vite",
+    ".nuxt",
+    ".svelte-kit",
+    ".parcel-cache",
+    ".cache",
+    "dist",
+    "build",
+    "target",
+    ".bun",
+    ".DS_Store",
+];
 
 /// A writable host VirtioFS share observed for hot-reload propagation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +124,7 @@ struct WatchEvent {
     tag: String,
     rel_path: String,
     host_path: PathBuf,
+    share_root: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,13 +154,23 @@ fn env_flag_non_empty(key: &str) -> bool {
     env::var_os(key).is_some_and(|val| !val.is_empty())
 }
 
+fn is_ignored_editor_temp_name(name: &str) -> bool {
+    name.ends_with(".swp") || name.ends_with(".swo") || name.ends_with('~')
+}
+
 /// Returns true if a relative path under a watched share should be ignored (bulk
-/// metadata/dependency trees or unsafe segments).
+/// metadata/dependency/build/cache trees, editor swap files, or unsafe segments).
+///
+/// Intentionally does **not** ignore generic `*.tmp` files in source directories so
+/// atomic-save hot-reload workflows (write sibling temp file + rename over source)
+/// continue propagating immediately.
 fn should_ignore_relative(rel: &Path) -> bool {
     for comp in rel.components() {
         match comp {
             Component::Normal(seg) => {
-                if seg == ".git" || seg == "node_modules" {
+                if let Some(s) = seg.to_str()
+                    && (IGNORED_PATH_SEGMENTS.contains(&s) || is_ignored_editor_temp_name(s))
+                {
                     return true;
                 }
             }
@@ -164,6 +213,7 @@ fn map_event_path(path: &Path, shares: &[RegisteredShare]) -> Option<WatchEvent>
                 tag: share.tag.clone(),
                 rel_path: rel_str,
                 host_path: path.to_path_buf(),
+                share_root: share.canonical_root.clone(),
             });
         }
         if share.raw_root != share.canonical_root
@@ -179,6 +229,7 @@ fn map_event_path(path: &Path, shares: &[RegisteredShare]) -> Option<WatchEvent>
                 tag: share.tag.clone(),
                 rel_path: rel_str,
                 host_path: canonical_host_path,
+                share_root: share.canonical_root.clone(),
             });
         }
     }
@@ -197,14 +248,27 @@ fn read_file_stamp(host_path: &Path) -> FileStamp {
     }
 }
 
+/// Bounded generational LRU/FIFO stamp cache that evicts only the oldest single entry
+/// at capacity instead of clearing the entire table during >4,096-file bursts.
 struct StampDeduplicator {
-    seen: HashMap<PathBuf, FileStamp>,
+    max_entries: usize,
+    next_gen: u64,
+    seen: HashMap<PathBuf, (FileStamp, u64)>,
+    order: VecDeque<(PathBuf, u64)>,
 }
 
 impl StampDeduplicator {
     fn new() -> Self {
+        Self::with_capacity(MAX_STAMP_CACHE_ENTRIES)
+    }
+
+    fn with_capacity(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
+            max_entries: cap,
+            next_gen: 0,
             seen: HashMap::new(),
+            order: VecDeque::new(),
         }
     }
 
@@ -213,7 +277,11 @@ impl StampDeduplicator {
     /// the cache until delivery succeeds.
     fn check_changed(&self, host_path: &Path) -> Option<FileStamp> {
         let current = read_file_stamp(host_path);
-        if self.seen.get(host_path) == Some(&current) {
+        if self
+            .seen
+            .get(host_path)
+            .is_some_and(|&(stamp, _)| stamp == current)
+        {
             None
         } else {
             Some(current)
@@ -221,12 +289,40 @@ impl StampDeduplicator {
     }
 
     /// Record a stamp after `Request::InvalidatePaths` succeeds so retries on transient
-    /// session failures are never suppressed.
+    /// session failures are never suppressed, evicting only the least-recently-committed
+    /// entry when the cache reaches capacity.
     fn commit(&mut self, host_path: PathBuf, stamp: FileStamp) {
-        if self.seen.len() >= MAX_STAMP_CACHE_ENTRIES {
-            self.seen.clear();
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.seen.insert(host_path.clone(), (stamp, generation));
+        self.order.push_back((host_path, generation));
+
+        while self.seen.len() > self.max_entries {
+            let Some((oldest_path, oldest_gen)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .seen
+                .get(&oldest_path)
+                .is_some_and(|&(_, current_gen)| current_gen == oldest_gen)
+            {
+                self.seen.remove(&oldest_path);
+            }
         }
-        self.seen.insert(host_path, stamp);
+
+        // Compact stale generations if the same hot paths are committed repeatedly.
+        if self.order.len() > self.max_entries.saturating_mul(4) {
+            let seen = &self.seen;
+            self.order.retain(|(path, generation)| {
+                seen.get(path)
+                    .is_some_and(|&(_, current_gen)| current_gen == *generation)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seen.len()
     }
 
     #[cfg(test)]
@@ -236,6 +332,152 @@ impl StampDeduplicator {
         };
         self.commit(host_path.to_path_buf(), stamp);
         true
+    }
+}
+
+/// Adaptive coalescing state balancing 4ms interactive edit latency against 75ms
+/// batching during sustained bulk bursts (`>32` paths/window).
+#[derive(Debug, Default)]
+struct BurstCoalescer {
+    burst_until: Option<Instant>,
+}
+
+impl BurstCoalescer {
+    fn new() -> Self {
+        Self { burst_until: None }
+    }
+
+    fn is_in_burst(&self, now: Instant) -> bool {
+        self.burst_until.is_some_and(|until| now < until)
+    }
+
+    fn window_for(&self, now: Instant) -> Duration {
+        if self.is_in_burst(now) {
+            BURST_COALESCE_WINDOW
+        } else {
+            INTERACTIVE_COALESCE_WINDOW
+        }
+    }
+
+    fn record_batch(&mut self, unique_paths: usize, had_overflow: bool, now: Instant) {
+        if unique_paths > BURST_PATH_THRESHOLD || had_overflow {
+            self.burst_until = Some(now + BURST_COOLDOWN);
+        } else if !self.is_in_burst(now) {
+            self.burst_until = None;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OverflowShareState {
+    share_root: PathBuf,
+    root_dirty: bool,
+    paths: BTreeMap<String, PathBuf>,
+}
+
+/// Lock-free-fast-path overflow tracker for `EVENT_CHANNEL_CAPACITY` saturation.
+///
+/// Never blocks the OS watcher callback: when `try_send` returns `Full`, the dropped
+/// event is coalesced into a bounded per-share map (collapsing to the share root `"."`
+/// once `MAX_OVERFLOW_PATHS_PER_SHARE` is reached) so bulk bursts never silently drop
+/// invalidations.
+#[derive(Debug, Default)]
+struct OverflowTracker {
+    has_dirty: AtomicBool,
+    shares: Mutex<BTreeMap<String, OverflowShareState>>,
+}
+
+struct PendingBatch {
+    paths_by_tag: BTreeMap<String, BTreeMap<String, PathBuf>>,
+    /// Tags whose share root `"."` must be invalidated unconditionally (bypassing stamp
+    /// dedup on the root directory itself) because a channel overflow collapsed nested paths.
+    force_root_tags: BTreeSet<String>,
+}
+
+impl PendingBatch {
+    fn new() -> Self {
+        Self {
+            paths_by_tag: BTreeMap::new(),
+            force_root_tags: BTreeSet::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths_by_tag.is_empty()
+    }
+
+    fn insert(&mut self, tag: String, rel_path: String, host_path: PathBuf) -> bool {
+        let entry = self.paths_by_tag.entry(tag).or_default();
+        entry.insert(rel_path, host_path).is_none()
+    }
+
+    fn insert_event(&mut self, ev: WatchEvent) -> bool {
+        self.insert(ev.tag, ev.rel_path, ev.host_path)
+    }
+}
+
+impl OverflowTracker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn has_dirty(&self) -> bool {
+        self.has_dirty.load(Ordering::Acquire)
+    }
+
+    fn record_drop(&self, ev: WatchEvent) {
+        let mut guard = self
+            .shares
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = guard.entry(ev.tag).or_insert_with(|| OverflowShareState {
+            share_root: ev.share_root.clone(),
+            root_dirty: false,
+            paths: BTreeMap::new(),
+        });
+        if !state.root_dirty {
+            if state.paths.len() < MAX_OVERFLOW_PATHS_PER_SHARE {
+                state.paths.insert(ev.rel_path, ev.host_path);
+            } else {
+                state.root_dirty = true;
+                state.paths.clear();
+            }
+        }
+        self.has_dirty.store(true, Ordering::Release);
+    }
+
+    /// Drain any recorded overflow state into `pending`, returning the number of newly
+    /// added paths (and whether any overflow was present).
+    fn drain_into(&self, pending: &mut PendingBatch) -> (usize, bool) {
+        if !self.has_dirty.swap(false, Ordering::AcqRel) {
+            return (0, false);
+        }
+        let drained = {
+            let mut guard = self
+                .shares
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if drained.is_empty() {
+            return (0, false);
+        }
+        let mut added = 0usize;
+        for (tag, state) in drained {
+            if state.root_dirty {
+                if pending.insert(tag.clone(), ".".to_owned(), state.share_root) {
+                    added += 1;
+                }
+                pending.force_root_tags.insert(tag);
+            } else {
+                for (rel_path, host_path) in state.paths {
+                    if pending.insert(tag.clone(), rel_path, host_path) {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        (added, true)
     }
 }
 
@@ -293,8 +535,10 @@ pub fn spawn_share_watcher(
     }
 
     let (tx, rx) = mpsc::sync_channel::<WatchEvent>(EVENT_CHANNEL_CAPACITY);
+    let overflow = Arc::new(OverflowTracker::new());
     let callback_tx = tx.clone();
     let callback_shares = registered.clone();
+    let callback_overflow = Arc::clone(&overflow);
 
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
         let Ok(event) = result else {
@@ -305,7 +549,12 @@ pub fn spawn_share_watcher(
         }
         for path in &event.paths {
             if let Some(mapped) = map_event_path(path, &callback_shares) {
-                let _ = callback_tx.try_send(mapped);
+                match callback_tx.try_send(mapped) {
+                    Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+                    Err(TrySendError::Full(dropped)) => {
+                        callback_overflow.record_drop(dropped);
+                    }
+                }
             }
         }
     })
@@ -317,7 +566,7 @@ pub fn spawn_share_watcher(
 
     let dispatch_thread = thread::Builder::new()
         .name("hack-vmm-fs-watch".to_owned())
-        .spawn(move || run_dispatch_loop(rx, &agent_sock))
+        .spawn(move || run_dispatch_loop(rx, &agent_sock, overflow))
         .ok()?;
 
     Some(ShareWatcherHandle {
@@ -331,39 +580,38 @@ fn connect_notify_stream(agent_sock: &Path) -> Option<UnixStream> {
     UnixStream::connect(agent_sock).ok()
 }
 
-fn connect_and_flush_once(
+fn run_dispatch_loop(
+    rx: mpsc::Receiver<WatchEvent>,
     agent_sock: &Path,
-    pending: &mut BTreeMap<String, BTreeMap<String, PathBuf>>,
-    deduper: &mut StampDeduplicator,
-) -> bool {
-    for attempt in 0..MAX_FLUSH_ATTEMPTS {
-        if attempt > 0 {
-            thread::sleep(Duration::from_millis(25 * (1u64 << (attempt - 1))));
-        }
-        let Some(stream) = connect_notify_stream(agent_sock) else {
-            continue;
-        };
-        let Ok(mut session) = Session::negotiate(&stream, AGENT_RPC_TIMEOUT) else {
-            continue;
-        };
-        if !session.has_capability(CAP_FS_NOTIFY) {
-            return false;
-        }
-        if flush_batches(pending, deduper, &mut session) {
-            return true;
-        }
-    }
-    false
-}
-
-fn run_dispatch_loop(rx: mpsc::Receiver<WatchEvent>, agent_sock: &Path) {
+    overflow: Arc<OverflowTracker>,
+) {
     let mut deduper = StampDeduplicator::new();
+    let mut coalescer = BurstCoalescer::new();
+    let mut pending_replay: Option<(PendingBatch, bool)> = None;
 
-    // Block in kernel with zero periodic wakeups while no active burst session is open.
-    while let Ok(first) = rx.recv() {
-        let (mut pending, mut disconnected) = collect_burst(&rx, first);
+    loop {
+        let (mut pending, mut disconnected) = match pending_replay.take() {
+            Some(replay) => replay,
+            None => {
+                let mut overflow_only = PendingBatch::new();
+                let (added, had_overflow) = overflow.drain_into(&mut overflow_only);
+                if had_overflow && !overflow_only.is_empty() {
+                    coalescer.record_batch(added, true, Instant::now());
+                    (overflow_only, false)
+                } else {
+                    let Ok(first) = rx.recv() else {
+                        return;
+                    };
+                    collect_burst(&rx, first, &mut coalescer, &overflow)
+                }
+            }
+        };
 
-        let mut connected_stream: Option<UnixStream> = None;
+        // Establish a persistent `agent.sock` session with bounded retries and flush the
+        // initial batch. Once connected, keep the session open across idle periods because
+        // guest `hack-vm-agent` blocks in kernel `poll(-1)` with zero idle wakeups.
+        let mut live_stream: Option<UnixStream> = None;
+        let mut flushed_initial = false;
         for attempt in 0..MAX_FLUSH_ATTEMPTS {
             if attempt > 0 {
                 thread::sleep(Duration::from_millis(25 * (1u64 << (attempt - 1))));
@@ -371,65 +619,64 @@ fn run_dispatch_loop(rx: mpsc::Receiver<WatchEvent>, agent_sock: &Path) {
             let Some(stream) = connect_notify_stream(agent_sock) else {
                 continue;
             };
-            connected_stream = Some(stream);
-            break;
-        }
-        let Some(stream) = connected_stream else {
-            if disconnected {
+            let Ok(mut session) = Session::negotiate(&stream, AGENT_RPC_TIMEOUT) else {
+                continue;
+            };
+            if !session.has_capability(CAP_FS_NOTIFY) {
+                if disconnected {
+                    return;
+                }
                 break;
             }
-            continue;
-        };
-
-        let mut session = match Session::negotiate(&stream, AGENT_RPC_TIMEOUT) {
-            Ok(session) if session.has_capability(CAP_FS_NOTIFY) => session,
-            _ => {
-                drop(stream);
-                let _ = connect_and_flush_once(agent_sock, &mut pending, &mut deduper);
-                if disconnected {
-                    break;
-                }
+            if !flush_batches(&mut pending, &mut deduper, &mut session) {
                 continue;
             }
-        };
-
-        if !flush_batches(&mut pending, &mut deduper, &mut session) {
-            drop(session);
-            drop(stream);
-            let _ = connect_and_flush_once(agent_sock, &mut pending, &mut deduper);
+            flushed_initial = true;
             if disconnected {
-                break;
+                return;
             }
-            continue;
-        }
-        if disconnected {
-            break;
-        }
 
-        // Reuse the negotiated session for rapid subsequent edits, closing after idle grace.
-        // If a reused session has gone stale, reconnect with bounded retries and replay the
-        // exact pending batch instead of dropping the edit.
-        loop {
-            match rx.recv_timeout(IDLE_SESSION_CLOSE) {
-                Ok(ev) => {
-                    let (mut burst, eof) = collect_burst(&rx, ev);
-                    disconnected = eof;
-                    if !flush_batches(&mut burst, &mut deduper, &mut session) {
-                        drop(session);
-                        drop(stream);
-                        let _ = connect_and_flush_once(agent_sock, &mut burst, &mut deduper);
-                        if disconnected {
-                            return;
+            // Stay on this negotiated persistent session for all subsequent bursts.
+            // Blocking in `rx.recv()` has zero idle timers or CPU wakeups and eliminates
+            // per-edit connect + `Hello` RTT.
+            loop {
+                if overflow.has_dirty() {
+                    let mut dirty = PendingBatch::new();
+                    let (added, had_overflow) = overflow.drain_into(&mut dirty);
+                    if had_overflow && !dirty.is_empty() {
+                        coalescer.record_batch(added, true, Instant::now());
+                        if !flush_batches(&mut dirty, &mut deduper, &mut session) {
+                            pending_replay = Some((dirty, false));
+                            break;
                         }
-                        break;
-                    }
-                    if disconnected {
-                        return;
+                        continue;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => return,
+                let Ok(ev) = rx.recv() else {
+                    return;
+                };
+                let (mut burst, eof) = collect_burst(&rx, ev, &mut coalescer, &overflow);
+                disconnected = eof;
+                if !flush_batches(&mut burst, &mut deduper, &mut session) {
+                    // Preserve the exact pending batch for immediate reconnect + replay.
+                    pending_replay = Some((burst, disconnected));
+                    break;
+                }
+                if disconnected {
+                    return;
+                }
             }
+
+            // Session dropped; exit attempt loop so outer loop immediately reconnects and
+            // replays `pending_replay`.
+            drop(session);
+            live_stream = Some(stream);
+            break;
+        }
+        drop(live_stream);
+
+        if !flushed_initial && disconnected {
+            return;
         }
     }
 }
@@ -437,21 +684,33 @@ fn run_dispatch_loop(rx: mpsc::Receiver<WatchEvent>, agent_sock: &Path) {
 fn collect_burst(
     rx: &mpsc::Receiver<WatchEvent>,
     first: WatchEvent,
-) -> (BTreeMap<String, BTreeMap<String, PathBuf>>, bool) {
-    let mut pending: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
-    insert_pending(&mut pending, first);
+    coalescer: &mut BurstCoalescer,
+    overflow: &OverflowTracker,
+) -> (PendingBatch, bool) {
+    let mut pending = PendingBatch::new();
+    pending.insert_event(first);
 
-    let deadline = Instant::now() + COALESCE_WINDOW;
+    let burst_start = Instant::now();
+    let mut window = coalescer.window_for(burst_start);
+    let mut deadline = burst_start + window;
     let mut total_collected = 1usize;
     let mut disconnected = false;
-    while total_collected < MAX_INVALIDATE_PATHS_PER_RPC * 2 {
+    let mut had_overflow = false;
+
+    while total_collected < MAX_BURST_COLLECT_PATHS {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
         match rx.recv_timeout(remaining) {
             Ok(ev) => {
-                if insert_pending(&mut pending, ev) {
+                if pending.insert_event(ev) {
                     total_collected += 1;
+                    // Dynamically widen an interactive 4ms window to 75ms the moment a
+                    // burst crosses `BURST_PATH_THRESHOLD` so bulk installs coalesce.
+                    if total_collected > BURST_PATH_THRESHOLD && window < BURST_COALESCE_WINDOW {
+                        window = BURST_COALESCE_WINDOW;
+                        deadline = burst_start + window;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => break,
@@ -461,35 +720,43 @@ fn collect_burst(
             }
         }
     }
+
+    let (overflow_added, overflowed) = overflow.drain_into(&mut pending);
+    if overflowed {
+        total_collected = total_collected.saturating_add(overflow_added);
+        had_overflow = true;
+    }
+
+    coalescer.record_batch(total_collected, had_overflow, Instant::now());
     (pending, disconnected)
 }
 
-fn insert_pending(
-    pending: &mut BTreeMap<String, BTreeMap<String, PathBuf>>,
-    ev: WatchEvent,
-) -> bool {
-    let entry = pending.entry(ev.tag).or_default();
-    entry.insert(ev.rel_path, ev.host_path).is_none()
-}
-
 fn flush_batches(
-    pending: &mut BTreeMap<String, BTreeMap<String, PathBuf>>,
+    pending: &mut PendingBatch,
     deduper: &mut StampDeduplicator,
     session: &mut Session<'_>,
 ) -> bool {
-    let tags: Vec<String> = pending.keys().cloned().collect();
+    let tags: Vec<String> = pending.paths_by_tag.keys().cloned().collect();
     for tag in tags {
-        let Some(entries) = pending.get(&tag) else {
+        let Some(entries) = pending.paths_by_tag.get(&tag) else {
             continue;
         };
+        let force_root = pending.force_root_tags.contains(&tag);
         let mut changed: Vec<(String, PathBuf, FileStamp)> = Vec::new();
         for (rel_path, host_path) in entries {
             if let Some(stamp) = deduper.check_changed(host_path) {
                 changed.push((rel_path.clone(), host_path.clone(), stamp));
+            } else if force_root && rel_path == "." {
+                changed.push((
+                    rel_path.clone(),
+                    host_path.clone(),
+                    read_file_stamp(host_path),
+                ));
             }
         }
         if changed.is_empty() {
-            pending.remove(&tag);
+            pending.paths_by_tag.remove(&tag);
+            pending.force_root_tags.remove(&tag);
             continue;
         }
         for chunk in changed.chunks(MAX_INVALIDATE_PATHS_PER_RPC) {
@@ -501,7 +768,8 @@ fn flush_batches(
                 deduper.commit(host_path.clone(), *stamp);
             }
         }
-        pending.remove(&tag);
+        pending.paths_by_tag.remove(&tag);
+        pending.force_root_tags.remove(&tag);
     }
     true
 }
@@ -512,7 +780,13 @@ mod tests {
     use hack_vm_protocol::{
         ALL_CAPABILITIES, MAX_FRAME, MAX_JOBS, Request, Response, VERSION, read_frame, write_frame,
     };
-    use std::{os::unix::net::UnixListener, sync::Arc};
+    use std::{
+        os::unix::net::UnixListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        },
+    };
 
     fn unique_temp_dir(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -539,13 +813,46 @@ mod tests {
         assert_eq!(src_ev.tag, "share-0");
         assert_eq!(src_ev.rel_path, "web/src/token.ts");
 
+        // Atomic-save temp files in source directories MUST NOT be ignored.
+        let atomic_tmp = map_event_path(&canonical.join("web/src/.token.ts.tmp"), &shares).unwrap();
+        assert_eq!(atomic_tmp.rel_path, "web/src/.token.ts.tmp");
+        let atomic_tmp2 = map_event_path(&canonical.join("src/foo.ts.tmp"), &shares).unwrap();
+        assert_eq!(atomic_tmp2.rel_path, "src/foo.ts.tmp");
+
+        // Regular source files with similar names (`build.rs`, `target.ts`, `dist.ts`) are kept.
+        assert!(map_event_path(&canonical.join("src/build.rs"), &shares).is_some());
+        assert!(map_event_path(&canonical.join("src/target.ts"), &shares).is_some());
+        assert!(map_event_path(&canonical.join("src/dist.ts"), &shares).is_some());
+
         let root_ev = map_event_path(&canonical, &shares).unwrap();
         assert_eq!(root_ev.rel_path, ".");
 
-        assert!(map_event_path(&canonical.join(".git/index"), &shares).is_none());
-        assert!(
-            map_event_path(&canonical.join("web/node_modules/react/index.js"), &shares).is_none()
-        );
+        // Ignored build/cache/dependency/editor-swap paths.
+        for ignored in [
+            ".git/index",
+            "web/node_modules/react/index.js",
+            ".next/cache/webpack/chunk.js",
+            ".turbo/runs/1.log",
+            ".vite/deps/chunk.js",
+            ".nuxt/types.d.ts",
+            ".svelte-kit/output/client/app.js",
+            ".parcel-cache/abc",
+            ".cache/babel/entry.json",
+            "dist/bundle.js",
+            "web/dist/foo.ts.tmp",
+            "build/output.js",
+            "target/debug/hack-vmm",
+            ".bun/install/cache/pkg.tgz",
+            "src/.DS_Store",
+            "src/.token.ts.swp",
+            "src/.token.ts.swo",
+            "src/token.ts~",
+        ] {
+            assert!(
+                map_event_path(&canonical.join(ignored), &shares).is_none(),
+                "expected '{ignored}' to be ignored"
+            );
+        }
         assert!(map_event_path(Path::new("/unrelated/path"), &shares).is_none());
 
         let _ = fs::remove_dir_all(&dir);
@@ -579,7 +886,127 @@ mod tests {
     }
 
     #[test]
-    fn live_watcher_delivers_in_place_and_atomic_edits_to_agent_socket() {
+    fn stamp_deduplicator_evicts_oldest_single_entry_instead_of_clearing_table() {
+        let dir = unique_temp_dir("lru");
+        let files: Vec<PathBuf> = (0..5)
+            .map(|idx| {
+                let p = dir.join(format!("f{idx}.ts"));
+                fs::write(&p, format!("content-{idx}")).unwrap();
+                p
+            })
+            .collect();
+
+        let mut dedup = StampDeduplicator::with_capacity(3);
+        assert!(dedup.should_notify(&files[0]));
+        assert!(dedup.should_notify(&files[1]));
+        assert!(dedup.should_notify(&files[2]));
+        assert_eq!(dedup.len(), 3);
+
+        // Refresh files[0] (re-commit with modified content) so files[1] becomes oldest.
+        fs::write(&files[0], b"content-0-updated").unwrap();
+        assert!(dedup.should_notify(&files[0]));
+        assert_eq!(dedup.len(), 3);
+
+        // Committing a 4th distinct file must evict ONLY files[1], preserving files[0] and files[2].
+        assert!(dedup.should_notify(&files[3]));
+        assert_eq!(dedup.len(), 3);
+        assert!(
+            !dedup.should_notify(&files[0]),
+            "refreshed entry must remain suppressed"
+        );
+        assert!(
+            !dedup.should_notify(&files[2]),
+            "recent entry must remain suppressed"
+        );
+        assert!(
+            !dedup.should_notify(&files[3]),
+            "newest entry must remain suppressed"
+        );
+        assert!(
+            dedup.should_notify(&files[1]),
+            "evicted oldest entry must notify again when seen"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adaptive_coalescer_widens_on_burst_and_cools_down_to_interactive_window() {
+        let mut coalescer = BurstCoalescer::new();
+        let t0 = Instant::now();
+        assert_eq!(coalescer.window_for(t0), INTERACTIVE_COALESCE_WINDOW);
+
+        // Small interactive edit stays at 4ms.
+        coalescer.record_batch(3, false, t0);
+        assert_eq!(coalescer.window_for(t0), INTERACTIVE_COALESCE_WINDOW);
+
+        // Burst > 32 paths widens to 75ms.
+        coalescer.record_batch(BURST_PATH_THRESHOLD + 1, false, t0);
+        assert_eq!(coalescer.window_for(t0), BURST_COALESCE_WINDOW);
+        assert_eq!(
+            coalescer.window_for(t0 + Duration::from_millis(100)),
+            BURST_COALESCE_WINDOW
+        );
+
+        // After cooldown elapses without new bursts, snaps back to 4ms.
+        let after_cooldown = t0 + BURST_COOLDOWN + Duration::from_millis(1);
+        assert_eq!(
+            coalescer.window_for(after_cooldown),
+            INTERACTIVE_COALESCE_WINDOW
+        );
+
+        // Channel overflow also triggers burst mode even if drained path count is small.
+        coalescer.record_batch(1, true, after_cooldown);
+        assert_eq!(coalescer.window_for(after_cooldown), BURST_COALESCE_WINDOW);
+    }
+
+    #[test]
+    fn overflow_tracker_preserves_small_overflows_and_collapses_extreme_overflows_to_root() {
+        let tracker = OverflowTracker::new();
+        let root = PathBuf::from("/tmp/project");
+
+        // Small overflow preserves exact dropped paths.
+        tracker.record_drop(WatchEvent {
+            tag: "share-0".to_owned(),
+            rel_path: "src/a.ts".to_owned(),
+            host_path: root.join("src/a.ts"),
+            share_root: root.clone(),
+        });
+        assert!(tracker.has_dirty());
+        let mut pending = PendingBatch::new();
+        let (added, had_overflow) = tracker.drain_into(&mut pending);
+        assert!(had_overflow);
+        assert_eq!(added, 1);
+        assert!(pending.paths_by_tag["share-0"].contains_key("src/a.ts"));
+        assert!(!pending.force_root_tags.contains("share-0"));
+        assert!(!tracker.has_dirty());
+
+        // Extreme overflow (> MAX_OVERFLOW_PATHS_PER_SHARE) collapses cleanly to forced root `"."`.
+        for idx in 0..=MAX_OVERFLOW_PATHS_PER_SHARE {
+            let rel = format!("pkg/f{idx}.js");
+            tracker.record_drop(WatchEvent {
+                tag: "share-0".to_owned(),
+                rel_path: rel.clone(),
+                host_path: root.join(&rel),
+                share_root: root.clone(),
+            });
+        }
+        let mut collapsed = PendingBatch::new();
+        let (added, had_overflow) = tracker.drain_into(&mut collapsed);
+        assert!(had_overflow);
+        assert_eq!(added, 1);
+        assert_eq!(
+            collapsed.paths_by_tag["share-0"]
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![".".to_owned()]
+        );
+        assert!(collapsed.force_root_tags.contains("share-0"));
+    }
+
+    #[test]
+    fn live_watcher_delivers_in_place_and_atomic_edits_over_persistent_session() {
         let dir = unique_temp_dir("live");
         let share_dir = dir.join("project");
         fs::create_dir_all(share_dir.join("src")).unwrap();
@@ -592,29 +1019,34 @@ mod tests {
 
         let received = Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<String>)>::new()));
         let received_srv = Arc::clone(&received);
+        let hello_count = Arc::new(AtomicUsize::new(0));
+        let hello_srv = Arc::clone(&hello_count);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
 
         let server = thread::spawn(move || {
             let boot = "12345678-0000-4000-a000-000000000001".to_owned();
             let inc = "12345678-0000-4000-a000-000000000002".to_owned();
-            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+            while !stop_srv.load(AtomicOrdering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                         while let Ok(frame) = read_frame::<Request>(&mut stream) {
                             let resp = match frame.message {
-                                Request::Hello { .. } => Response::Welcome {
-                                    version: VERSION,
-                                    capabilities: ALL_CAPABILITIES,
-                                    max_frame: MAX_FRAME as u32,
-                                    max_jobs: MAX_JOBS,
-                                    output_retention: 65536,
-                                    boot: boot.clone(),
-                                    incarnation: inc.clone(),
-                                },
+                                Request::Hello { .. } => {
+                                    hello_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                                    Response::Welcome {
+                                        version: VERSION,
+                                        capabilities: ALL_CAPABILITIES,
+                                        max_frame: MAX_FRAME as u32,
+                                        max_jobs: MAX_JOBS,
+                                        output_retention: 65536,
+                                        boot: boot.clone(),
+                                        incarnation: inc.clone(),
+                                    }
+                                }
                                 Request::InvalidatePaths { mount_tag, paths } => {
                                     let count = paths.len() as u32;
                                     received_srv.lock().unwrap().push((mount_tag, paths));
@@ -671,7 +1103,7 @@ mod tests {
             received.lock().unwrap()
         );
 
-        // 2. Atomic rename edit
+        // 2. Atomic rename edit (reusing the same persistent agent.sock session without extra Hello)
         received.lock().unwrap().clear();
         let tmp_file = share_dir.join("src/.token.ts.tmp");
         fs::write(&tmp_file, b"export const TOKEN = 'edit2-atomic';\n").unwrap();
@@ -697,9 +1129,14 @@ mod tests {
             "expected src/token.ts invalidation on atomic rename; got {:?}",
             received.lock().unwrap()
         );
+        assert_eq!(
+            hello_count.load(AtomicOrdering::SeqCst),
+            1,
+            "persistent agent.sock session must be reused across edits with a single Hello"
+        );
 
         drop(handle);
-        stop.store(true, std::sync::atomic::Ordering::Release);
+        stop.store(true, AtomicOrdering::Release);
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);
     }

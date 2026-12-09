@@ -677,13 +677,19 @@ fn cli_gc_pinned_safe_budget_eviction_shared_layers_orphans_and_dry_run() {
                 archive.to_str().unwrap(),
                 "--ref",
                 image_ref,
+                "--platform",
+                "linux/arm64",
                 "--block-size",
                 "4k",
                 "--json",
             ])
             .output()
             .expect("ingest archive");
-        assert!(out.status.success());
+        assert!(
+            out.status.success(),
+            "ingest-oci-archive failed for {image_ref}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     // Stamp deterministic creation times: svc:pinned is OLDER (100), svc:old is NEWER (200),

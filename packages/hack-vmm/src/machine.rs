@@ -2544,6 +2544,17 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
     let _vm_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
     write_machine_name_marker(&data_dir, &spec.name)?;
     write_agent_config_file(&data_dir, &spec)?;
+    let watched_shares: Vec<crate::fs_watch::WatchedShare> = spec
+        .volumes
+        .iter()
+        .filter(|vol| !vol.readonly)
+        .map(|vol| crate::fs_watch::WatchedShare {
+            tag: vol.tag.clone(),
+            host_root: vol.host_path.clone(),
+        })
+        .collect();
+    let _fs_watcher =
+        crate::fs_watch::spawn_share_watcher(watched_shares, data_dir.join("agent.sock"));
     let vm_config_path = machine_dir.join("vm-config.json");
     run_vmm_worker(&vm_config_path, libkrun_path, None)
 }

@@ -30,7 +30,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             fs::MetadataExt,
             net::{UnixListener, UnixStream},
@@ -103,6 +103,50 @@ impl Drop for AdmissionGuard<'_> {
     }
 }
 
+/// Nonblocking CLOEXEC self-pipe used to wake idle accept loops immediately on shutdown
+/// without periodic `poll(2)` timer wakeups.
+struct ShutdownWakeup {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl ShutdownWakeup {
+    fn new() -> Option<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: Both descriptors are fresh valid fds owned exclusively here.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: Both descriptors are fresh valid fds owned exclusively here.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: `fd` is a live pipe descriptor owned here.
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        Some(Self { read, write })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+
+    fn signal(&self) {
+        let byte: u8 = 1;
+        // SAFETY: `self.write` is a live nonblocking pipe descriptor.
+        unsafe {
+            let _ = libc::write(self.write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
 /// Stateful guest agent handling command executions and v2 native system capabilities.
 pub struct Agent {
     boot: String,
@@ -115,6 +159,7 @@ pub struct Agent {
     admission_closed: AtomicBool,
     cleanup_done: Mutex<bool>,
     shutdown: AtomicBool,
+    shutdown_wake: Option<ShutdownWakeup>,
     system: Arc<dyn SystemOps>,
     bootstrap: Arc<dyn BootstrapOps>,
     containers: Arc<dyn ContainerOps>,
@@ -149,6 +194,7 @@ impl Agent {
             admission_closed: AtomicBool::new(false),
             cleanup_done: Mutex::new(false),
             shutdown: AtomicBool::new(false),
+            shutdown_wake: ShutdownWakeup::new(),
             system,
             bootstrap: Arc::new(OsBootstrap),
             containers: Arc::new(OsContainerRuntime::default()),
@@ -395,6 +441,9 @@ impl Agent {
             self.shutdown.store(true, Ordering::Release);
         }
         self.work.notify_all();
+        if let Some(wake) = &self.shutdown_wake {
+            wake.signal();
+        }
     }
 
     /// Execute one already capability-checked request.
@@ -1008,19 +1057,44 @@ fn wait_for_peers_drain(peers: &AtomicUsize, budget: Duration) {
     }
 }
 
+fn poll_listener_or_shutdown(listener_fd: RawFd, agent: &Agent) -> libc::c_int {
+    if let Some(wake) = &agent.shutdown_wake {
+        let mut pfds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `listener_fd` is owned by the caller and `wake` is owned by `agent`.
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if ready > 0 && (pfds[1].revents & libc::POLLIN) != 0 && (pfds[0].revents & libc::POLLIN) == 0 {
+            return 0;
+        }
+        ready
+    } else {
+        let mut pfd = libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `listener_fd` is owned by the caller across `poll`.
+        unsafe { libc::poll(&mut pfd, 1, 250) }
+    }
+}
+
 /// Run the supervisor thread and accept loop for `listener` until `Shutdown` is triggered.
 pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let supervisor_handle = spawn_job_supervisor(agent.clone())?;
     let peers = Arc::new(AtomicUsize::new(0));
     while !agent.is_shutting_down() {
-        let mut pfd = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `listener` owns `pfd.fd` and `pfd` is a valid single-element array.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        let ready = poll_listener_or_shutdown(listener.as_raw_fd(), &agent);
         if ready < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -1077,8 +1151,6 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
 /// `hack-vm-protocol` v2 connections until `Shutdown` is triggered.
 #[cfg(target_os = "linux")]
 pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
     if port == 0 || port == u32::MAX {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -1119,13 +1191,7 @@ pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
     let supervisor_handle = spawn_job_supervisor(agent.clone())?;
     let peers = Arc::new(AtomicUsize::new(0));
     while !agent.is_shutting_down() {
-        let mut pfd = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `listener` owns `pfd.fd` and `pfd` is a valid single-element array.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        let ready = poll_listener_or_shutdown(listener.as_raw_fd(), &agent);
         if ready < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {

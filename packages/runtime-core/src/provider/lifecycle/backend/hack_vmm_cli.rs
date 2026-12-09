@@ -192,6 +192,9 @@ impl<'a> HackVmmCli<'a> {
                 command.env("LD_LIBRARY_PATH", parent);
             }
         }
+        if crate::provider::hot_reload::Choice::off(self.owner.hot_reload) {
+            command.env("HACK_VMM_NO_HOT_RELOAD", "1");
+        }
         let arg_refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let output = process::capture(command.args(&arg_refs), MACHINE_COMMAND_TIMEOUT)?;
         if output.status.success() {

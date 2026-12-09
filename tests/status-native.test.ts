@@ -12,6 +12,7 @@ import {
 } from "../src/lib/autostart-view.ts";
 import { ProjectInputSelectionError } from "../src/lib/project-input-selection.ts";
 import { getDefaultAutostartGlobal } from "../src/lib/projects-registry.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
 
 const { runNativeStatus } = __testOnlyProjectsCommand;
 const roots: string[] = [];
@@ -334,13 +335,8 @@ test("HACK-3242: hack status on native lists base and branch instances in a deta
     })
   );
   const runGit = async (args: readonly string[], cwd: string) => {
-    const child = Bun.spawn(["git", ...args], {
-      cwd,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(await child.exited).toBe(0);
+    const result = await runFixtureGit({ args, cwd });
+    expect(result.exitCode).toBe(0);
   };
   await runGit(["init", "-b", "main"], primary);
   await runGit(["add", "."], primary);
@@ -499,12 +495,8 @@ test("detached linked worktree native status preserves separate instances owned 
   );
 
   const runGit = async (args: readonly string[], cwd: string) => {
-    const child = Bun.spawn(["git", ...args], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(await child.exited).toBe(0);
+    const result = await runFixtureGit({ args, cwd });
+    expect(result.exitCode).toBe(0);
   };
   await runGit(["init", "-b", "main"], primary);
   await runGit(["add", "."], primary);

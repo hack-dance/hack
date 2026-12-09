@@ -17,6 +17,7 @@ import {
 } from "../src/commands/projects-branch-filter.ts";
 import { recordBranchUsage } from "../src/lib/branch-usage.ts";
 import type { ProjectView } from "../src/lib/project-views.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const CLI = resolve(import.meta.dir, "..", "index.ts");
@@ -102,23 +103,22 @@ async function createDetachedWorktreeFixture(opts: {
     },
   });
 
-  const gitInit = await runCmd({
-    cmd: ["git", "init", "-b", "main"],
+  const gitInit = await runFixtureGit({
+    args: ["init", "-b", "main"],
     cwd: primaryRoot,
     env: baseEnv,
   });
-  expect(gitInit.code).toBe(0);
+  expect(gitInit.exitCode).toBe(0);
 
-  const gitAdd = await runCmd({
-    cmd: ["git", "add", "."],
+  const gitAdd = await runFixtureGit({
+    args: ["add", "."],
     cwd: primaryRoot,
     env: baseEnv,
   });
-  expect(gitAdd.code).toBe(0);
+  expect(gitAdd.exitCode).toBe(0);
 
-  const gitCommit = await runCmd({
-    cmd: [
-      "git",
+  const gitCommit = await runFixtureGit({
+    args: [
       "-c",
       "user.name=Hack Test",
       "-c",
@@ -130,14 +130,14 @@ async function createDetachedWorktreeFixture(opts: {
     cwd: primaryRoot,
     env: baseEnv,
   });
-  expect(gitCommit.code).toBe(0);
+  expect(gitCommit.exitCode).toBe(0);
 
-  const worktreeAdd = await runCmd({
-    cmd: ["git", "worktree", "add", "--detach", detachedRoot, "HEAD"],
+  const worktreeAdd = await runFixtureGit({
+    args: ["worktree", "add", "--detach", detachedRoot, "HEAD"],
     cwd: primaryRoot,
     env: baseEnv,
   });
-  expect(worktreeAdd.code).toBe(0);
+  expect(worktreeAdd.exitCode).toBe(0);
 
   const resolvedDetachedRoot = await realpath(detachedRoot);
   const resolvedPrimaryRoot = await realpath(primaryRoot);
@@ -536,20 +536,12 @@ test("HACK-3249: hack status --branch projects service definitions from the bran
     devHost: "sample-app.hack.local",
   });
   const branchWorktree = join(fixture.root, "repo-worker");
-  const addWorktree = await runCmd({
-    cmd: [
-      "git",
-      "worktree",
-      "add",
-      "-b",
-      "feat-worker",
-      branchWorktree,
-      "HEAD",
-    ],
+  const addWorktree = await runFixtureGit({
+    args: ["worktree", "add", "-b", "feat-worker", branchWorktree, "HEAD"],
     cwd: fixture.primaryRoot,
     env: fixture.env,
   });
-  expect(addWorktree.code).toBe(0);
+  expect(addWorktree.exitCode).toBe(0);
   const resolvedWorktree = await realpath(branchWorktree);
   // Linked worktree replaces primary `api` with `worker`.
   await writeFile(
@@ -824,4 +816,160 @@ test("HACK-3242: detached-worktree hack ps discovers stopped branches saved only
   expect(stoppedPrimary?.items).toEqual([]);
   expect(stoppedSibling?.composeProject).toBe("sample-app--stopped-sibling");
   expect(stoppedSibling?.items).toEqual([]);
+}, 30_000);
+
+test("HACK-3242: detached-worktree hack ps resolves Compose names and files from sibling checkouts with a different Compose name", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+
+  // Create a sibling registered checkout whose Compose file uses a different `name:`.
+  const siblingRoot = join(fixture.root, "wt-custom-compose");
+  await mkdir(join(siblingRoot, ".hack"), { recursive: true });
+  await writeFile(
+    join(siblingRoot, ".hack", "hack.config.json"),
+    JSON.stringify(
+      {
+        name: "worker-stack",
+        dev_host: "sample-app.hack.local",
+        worktree: { auto_branch: true },
+      },
+      null,
+      2
+    )
+  );
+  await writeFile(
+    join(siblingRoot, ".hack", "docker-compose.yml"),
+    [
+      "name: worker-stack",
+      "services:",
+      "  worker:",
+      "    image: example/worker:1",
+      "",
+    ].join("\n")
+  );
+  const resolvedSiblingRoot = await realpath(siblingRoot);
+
+  // Register the sibling checkout alongside the primary and detached checkouts.
+  const registryPath = join(fixture.env.HACK_HOME ?? "", "projects.json");
+  const registry = JSON.parse(await Bun.file(registryPath).text()) as {
+    readonly version: number;
+    readonly projects: Array<{
+      readonly worktrees?: Array<{
+        readonly path: string;
+        readonly branch: string | null;
+        readonly lastSeenAt: string;
+      }>;
+      [key: string]: unknown;
+    }>;
+  };
+  registry.projects[0]?.worktrees?.push({
+    path: resolvedSiblingRoot,
+    branch: "feat-sibling",
+    lastSeenAt: "2026-01-01T00:00:00Z",
+  });
+  await writeFile(registryPath, JSON.stringify(registry, null, 2));
+
+  // Save a stopped branch in the sibling checkout's branch-usage.json.
+  await recordBranchUsage({
+    projectDir: join(resolvedSiblingRoot, ".hack"),
+    branch: "stopped-sibling-custom",
+  });
+
+  // Replace the docker stub so it also reports a running `worker-stack--feat-sibling`
+  // instance and records every `compose ... ps` invocation's `-p` and `-f`.
+  const composeCallsLog = join(fixture.root, "compose-calls.log");
+  const binDir = join(fixture.root, "bin");
+  const dockerStub = `#!/bin/sh
+if [ "$1" = "ps" ]; then
+  printf '%s\\n' '{"ID":"cid-base-web","Names":"sample-app-web-1","Image":"example/web:1","State":"running","Status":"Up 5 minutes","Ports":"0.0.0.0:3000->3000/tcp","Labels":"com.docker.compose.project=sample-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${fixture.primaryRoot}/.hack"}'
+  printf '%s\\n' '{"ID":"cid-sibling-worker","Names":"worker-stack--feat-sibling-worker-1","Image":"example/worker:1","State":"running","Status":"Up 2 minutes","Ports":"0.0.0.0:4000->4000/tcp","Labels":"com.docker.compose.project=worker-stack--feat-sibling,com.docker.compose.service=worker,com.docker.compose.project.working_dir=${resolvedSiblingRoot}/.hack"}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  printf '[]\\n'
+  exit 0
+fi
+if [ "$1" = "compose" ]; then
+  proj=""
+  file=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-p" ]; then
+      proj="$arg"
+      prev=""
+      continue
+    fi
+    if [ "$prev" = "-f" ]; then
+      file="$arg"
+      prev=""
+      continue
+    fi
+    if [ "$arg" = "-p" ] || [ "$arg" = "-f" ]; then
+      prev="$arg"
+    else
+      prev=""
+    fi
+  done
+  case " $* " in
+    *" ps "*" --format "*)
+      printf '%s|%s\\n' "$proj" "$file" >> "${composeCallsLog}"
+      if [ "$proj" = "worker-stack--feat-sibling" ]; then
+        printf '%s\\n' '{"ID":"cid-sibling-worker","Service":"worker","Name":"worker-stack--feat-sibling-worker-1","State":"running","Health":"healthy","Status":"Up 2 minutes","ExitCode":0,"Ports":"0.0.0.0:4000->4000/tcp","Labels":"com.docker.compose.project=worker-stack--feat-sibling,com.docker.compose.project.working_dir=${resolvedSiblingRoot}/.hack"}'
+      elif [ "$proj" = "sample-app" ]; then
+        printf '%s\\n' '{"ID":"cid-base-web","Service":"web","Name":"sample-app-web-1","State":"running","Health":"healthy","Status":"Up 5 minutes","ExitCode":0,"Ports":"0.0.0.0:3000->3000/tcp","Labels":"com.docker.compose.project=sample-app,com.docker.compose.project.working_dir=${fixture.primaryRoot}/.hack"}'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+`;
+  const dockerPath = join(binDir, "docker");
+  await writeFile(dockerPath, dockerStub);
+  await chmod(dockerPath, 0o755);
+
+  const psJson = await runCmd({
+    cmd: [process.execPath, CLI, "ps", "--json"],
+    cwd: fixture.detachedRoot,
+    env: fixture.env,
+  });
+  expect(psJson.code).toBe(0);
+  const parsed = JSON.parse(psJson.stdout) as {
+    readonly instances: readonly {
+      readonly branch: string | null;
+      readonly composeProject: string;
+      readonly workingDir: string | null;
+      readonly items: readonly { readonly Service?: string }[];
+    }[];
+  };
+
+  expect(
+    parsed.instances.map((entry) => ({
+      branch: entry.branch,
+      composeProject: entry.composeProject,
+    }))
+  ).toEqual([
+    { branch: null, composeProject: "sample-app" },
+    { branch: "feat-sibling", composeProject: "worker-stack--feat-sibling" },
+    {
+      branch: "stopped-sibling-custom",
+      composeProject: "worker-stack--stopped-sibling-custom",
+    },
+  ]);
+
+  const runningSibling = parsed.instances.find(
+    (entry) => entry.composeProject === "worker-stack--feat-sibling"
+  );
+  expect(runningSibling?.workingDir).toBe(join(resolvedSiblingRoot, ".hack"));
+  expect(runningSibling?.items.map((item) => item.Service)).toEqual(["worker"]);
+
+  const calls = (await Bun.file(composeCallsLog).text()).trim().split("\n");
+  expect(calls).toContain(
+    `worker-stack--feat-sibling|${join(resolvedSiblingRoot, ".hack", "docker-compose.yml")}`
+  );
+  expect(calls).toContain(
+    `worker-stack--stopped-sibling-custom|${join(resolvedSiblingRoot, ".hack", "docker-compose.yml")}`
+  );
 }, 30_000);

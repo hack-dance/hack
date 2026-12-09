@@ -20,14 +20,22 @@ import {
   readComposeOneShotGraph,
   waitingDependents,
 } from "../lib/compose-oneshot-progress.ts";
-import { resolveDesktopComposeProjectName } from "../lib/compose-project-name.ts";
+import {
+  resolveComposeProjectName,
+  resolveDesktopComposeProjectName,
+} from "../lib/compose-project-name.ts";
 import {
   composePsTextFallbackAllowed,
   readComposePs,
 } from "../lib/compose-ps-result.ts";
 import { annotateEmulatedPsItems } from "../lib/container-architecture.ts";
 import { isRecord } from "../lib/guards.ts";
-import type { ProjectConfig, ProjectContext } from "../lib/project.ts";
+import {
+  findProjectContextAtRoot,
+  type ProjectConfig,
+  type ProjectContext,
+  readProjectConfig,
+} from "../lib/project.ts";
 import { observedRemoteChoices } from "../lib/project-remote-compose.ts";
 import {
   type ProjectRemoteStatus,
@@ -58,6 +66,22 @@ export type DetachedWorktreeNativeInstance = {
   readonly checkoutRoot: string | null;
   readonly observation: NativeProjectPsResult | null;
   readonly observationStatus: "observed" | "checkout_unknown";
+};
+
+type CheckoutComposeInfo = {
+  readonly canonicalRoot: string;
+  readonly canonicalProjectDir: string;
+  readonly project: ProjectContext;
+  readonly cfg: ProjectConfig;
+  readonly branchBaseName: string;
+  readonly effectiveBaseName: string;
+};
+
+type DiscoveredComposeTarget = {
+  readonly branch: string | null;
+  readonly composeProject: string;
+  readonly workingDir: string | null;
+  readonly checkout: CheckoutComposeInfo;
 };
 
 async function canonicalPath(path: string): Promise<string> {
@@ -112,106 +136,218 @@ function findMatchingRegistration(opts: {
   );
 }
 
+async function collectComposeCheckouts(opts: {
+  readonly currentCheckout: CheckoutComposeInfo;
+}): Promise<readonly CheckoutComposeInfo[]> {
+  const checkouts: CheckoutComposeInfo[] = [opts.currentCheckout];
+  const seenProjectDirs = new Set<string>([
+    opts.currentCheckout.canonicalProjectDir,
+  ]);
+
+  const registry = await readProjectsRegistry().catch(() => null);
+  const registration = registry
+    ? findMatchingRegistration({
+        projects: registry.projects,
+        canonicalRoot: opts.currentCheckout.canonicalRoot,
+        canonicalProjectDir: opts.currentCheckout.canonicalProjectDir,
+      })
+    : undefined;
+  if (!registration) {
+    return checkouts;
+  }
+
+  for (const checkout of listRegistrationCheckouts(registration)) {
+    const checkoutProjectDir = await canonicalPath(checkout.projectDir);
+    if (seenProjectDirs.has(checkoutProjectDir)) {
+      continue;
+    }
+    seenProjectDirs.add(checkoutProjectDir);
+    const checkoutRoot = await canonicalPath(checkout.root);
+    const checkoutProject = await findProjectContextAtRoot({
+      projectRoot: checkoutRoot,
+      projectDirName: registration.projectDirName,
+    }).catch(() => null);
+    if (!checkoutProject) {
+      checkouts.push({
+        canonicalRoot: checkoutRoot,
+        canonicalProjectDir: checkoutProjectDir,
+        project: opts.currentCheckout.project,
+        cfg: opts.currentCheckout.cfg,
+        branchBaseName: opts.currentCheckout.branchBaseName,
+        effectiveBaseName: opts.currentCheckout.effectiveBaseName,
+      });
+      continue;
+    }
+    const checkoutCfg = await readProjectConfig(checkoutProject).catch(
+      () => opts.currentCheckout.cfg
+    );
+    const branchBaseName =
+      (await resolveDesktopComposeProjectName({
+        project: checkoutProject,
+        cfg: checkoutCfg,
+        forBranch: true,
+      }).catch(() => null)) ??
+      (await resolveComposeProjectName({
+        project: checkoutProject,
+        cfg: checkoutCfg,
+      }));
+    const effectiveBaseName =
+      (await resolveDesktopComposeProjectName({
+        project: checkoutProject,
+        cfg: checkoutCfg,
+        forBranch: false,
+      }).catch(() => null)) ?? branchBaseName;
+    checkouts.push({
+      canonicalRoot: checkoutRoot,
+      canonicalProjectDir: checkoutProjectDir,
+      project: checkoutProject,
+      cfg: checkoutCfg,
+      branchBaseName,
+      effectiveBaseName,
+    });
+  }
+
+  return checkouts;
+}
+
+function matchCheckoutComposeProject(opts: {
+  readonly composeProject: string;
+  readonly workingDir: string | null;
+  readonly checkouts: readonly CheckoutComposeInfo[];
+}): {
+  readonly branch: string | null;
+  readonly checkout: CheckoutComposeInfo;
+} | null {
+  const orderedCheckouts =
+    opts.workingDir !== null
+      ? [
+          ...opts.checkouts.filter(
+            (checkout) =>
+              checkout.canonicalProjectDir === opts.workingDir ||
+              checkout.canonicalRoot === opts.workingDir
+          ),
+          ...opts.checkouts.filter(
+            (checkout) =>
+              checkout.canonicalProjectDir !== opts.workingDir &&
+              checkout.canonicalRoot !== opts.workingDir
+          ),
+        ]
+      : opts.checkouts;
+
+  for (const checkout of orderedCheckouts) {
+    if (opts.composeProject === checkout.effectiveBaseName) {
+      return { branch: null, checkout };
+    }
+    const prefix = `${checkout.branchBaseName}--`;
+    if (
+      opts.composeProject.startsWith(prefix) &&
+      opts.composeProject.length > prefix.length
+    ) {
+      return {
+        branch: opts.composeProject.slice(prefix.length),
+        checkout,
+      };
+    }
+  }
+  return null;
+}
+
 /**
- * Discover all known branch slugs for a Compose project in a detached linked
- * worktree, returning `[null, ...sortedBranchSlugs]` (base first).
+ * Discover all known Compose instances across the current detached checkout
+ * and every registered checkout, keyed by each owning checkout's Compose
+ * project name.
  */
 async function discoverComposeInstances(opts: {
-  readonly project: ProjectContext;
-  readonly baseProjectName: string;
-  readonly effectiveBaseProjectName: string;
-  readonly canonicalRoot: string;
-  readonly canonicalProjectDir: string;
-}): Promise<{
-  readonly branches: readonly (string | null)[];
-  readonly workingDirs: ReadonlyMap<string | null, string | null>;
-}> {
-  const branchSet = new Set<string>();
-  const workingDirs = new Map<string | null, string | null>();
-  const prefix = `${opts.baseProjectName}--`;
+  readonly currentCheckout: CheckoutComposeInfo;
+}): Promise<readonly DiscoveredComposeTarget[]> {
+  const checkouts = await collectComposeCheckouts({
+    currentCheckout: opts.currentCheckout,
+  });
+  const targets = new Map<string, DiscoveredComposeTarget>();
+  targets.set(opts.currentCheckout.effectiveBaseName, {
+    branch: null,
+    composeProject: opts.currentCheckout.effectiveBaseName,
+    workingDir: null,
+    checkout: opts.currentCheckout,
+  });
 
   const runtimeResult = await readRuntimeProjects({
     includeGlobal: false,
   }).catch(() => null);
   if (runtimeResult?.ok) {
     for (const entry of runtimeResult.runtime) {
-      if (entry.project === opts.effectiveBaseProjectName) {
-        workingDirs.set(
-          null,
-          entry.workingDir ? await canonicalPath(entry.workingDir) : null
-        );
-      } else if (
-        entry.project.startsWith(prefix) &&
-        entry.project.length > prefix.length
-      ) {
-        const slug = entry.project.slice(prefix.length);
-        branchSet.add(slug);
-        workingDirs.set(
-          slug,
-          entry.workingDir ? await canonicalPath(entry.workingDir) : null
-        );
-      }
-    }
-  }
-
-  const localBranches = await readBranchesFile({
-    projectDir: opts.project.projectDir,
-  }).catch(() => null);
-  for (const entry of localBranches?.file.branches ?? []) {
-    if (entry.slug) {
-      branchSet.add(entry.slug);
-    }
-  }
-
-  const localUsage = await readBranchUsage({
-    projectDir: opts.project.projectDir,
-  }).catch(() => null);
-  for (const slug of localUsage?.keys() ?? []) {
-    if (slug) {
-      branchSet.add(slug);
-    }
-  }
-
-  const registry = await readProjectsRegistry().catch(() => null);
-  const registration = registry
-    ? findMatchingRegistration({
-        projects: registry.projects,
-        canonicalRoot: opts.canonicalRoot,
-        canonicalProjectDir: opts.canonicalProjectDir,
-      })
-    : undefined;
-  if (registration) {
-    const seenProjectDirs = new Set<string>([opts.canonicalProjectDir]);
-    for (const checkout of listRegistrationCheckouts(registration)) {
-      const checkoutProjectDir = await canonicalPath(checkout.projectDir);
-      if (seenProjectDirs.has(checkoutProjectDir)) {
+      const workingDir = entry.workingDir
+        ? await canonicalPath(entry.workingDir)
+        : null;
+      const matched = matchCheckoutComposeProject({
+        composeProject: entry.project,
+        workingDir,
+        checkouts,
+      });
+      if (!matched) {
         continue;
       }
-      seenProjectDirs.add(checkoutProjectDir);
-      const checkoutBranches = await readBranchesFile({
-        projectDir: checkoutProjectDir,
-      }).catch(() => null);
-      for (const entry of checkoutBranches?.file.branches ?? []) {
-        if (entry.slug) {
-          branchSet.add(entry.slug);
-        }
+      targets.set(entry.project, {
+        branch: matched.branch,
+        composeProject: entry.project,
+        workingDir,
+        checkout: matched.checkout,
+      });
+    }
+  }
+
+  for (const checkout of checkouts) {
+    const savedSlugs = new Set<string>();
+    const checkoutBranches = await readBranchesFile({
+      projectDir: checkout.canonicalProjectDir,
+    }).catch(() => null);
+    for (const entry of checkoutBranches?.file.branches ?? []) {
+      if (entry.slug) {
+        savedSlugs.add(entry.slug);
       }
-      const checkoutUsage = await readBranchUsage({
-        projectDir: checkoutProjectDir,
-      }).catch(() => null);
-      for (const slug of checkoutUsage?.keys() ?? []) {
-        if (slug) {
-          branchSet.add(slug);
-        }
+    }
+    const checkoutUsage = await readBranchUsage({
+      projectDir: checkout.canonicalProjectDir,
+    }).catch(() => null);
+    for (const slug of checkoutUsage?.keys() ?? []) {
+      if (slug) {
+        savedSlugs.add(slug);
+      }
+    }
+    for (const slug of savedSlugs) {
+      const composeProject = `${checkout.branchBaseName}--${slug}`;
+      if (!targets.has(composeProject)) {
+        targets.set(composeProject, {
+          branch: slug,
+          composeProject,
+          workingDir: null,
+          checkout,
+        });
       }
     }
   }
 
-  const sortedBranches = [...branchSet].sort((a, b) => a.localeCompare(b));
-  return {
-    branches: [null, ...sortedBranches],
-    workingDirs,
-  };
+  return [...targets.values()].sort((a, b) => {
+    if (a.branch === null && b.branch !== null) {
+      return -1;
+    }
+    if (a.branch !== null && b.branch === null) {
+      return 1;
+    }
+    if (a.branch === null && b.branch === null) {
+      if (a.composeProject === opts.currentCheckout.effectiveBaseName) {
+        return -1;
+      }
+      if (b.composeProject === opts.currentCheckout.effectiveBaseName) {
+        return 1;
+      }
+      return a.composeProject.localeCompare(b.composeProject);
+    }
+    const branchCompare = (a.branch ?? "").localeCompare(b.branch ?? "");
+    return branchCompare !== 0
+      ? branchCompare
+      : a.composeProject.localeCompare(b.composeProject);
+  });
 }
 
 /**
@@ -241,34 +377,50 @@ export async function runDetachedWorktreeComposePs(opts: {
       cfg: opts.cfg,
       forBranch: false,
     })) ?? opts.baseProjectName;
-  const { branches, workingDirs } = await discoverComposeInstances({
-    project: opts.project,
-    baseProjectName: opts.baseProjectName,
-    effectiveBaseProjectName,
-    canonicalRoot,
-    canonicalProjectDir,
+  const targets = await discoverComposeInstances({
+    currentCheckout: {
+      canonicalRoot,
+      canonicalProjectDir,
+      project: opts.project,
+      cfg: opts.cfg,
+      branchBaseName: opts.baseProjectName,
+      effectiveBaseName: effectiveBaseProjectName,
+    },
   });
 
-  const cwd = dirname(opts.project.composeFile);
-  const psInterpolationEnv = await readComposeInterpolationEnv({
-    composeFiles: [opts.project.composeFile],
-    env: process.env,
-  });
-  const activeProfiles = effectiveComposeProfiles({
-    cliProfiles: opts.profiles,
-    env: psInterpolationEnv,
-  });
+  const composeEnvByFile = new Map<
+    string,
+    {
+      readonly interpolationEnv: Readonly<Record<string, string | undefined>>;
+      readonly activeProfiles: readonly string[];
+    }
+  >();
 
   const instances: DetachedWorktreeComposeInstance[] = [];
-  for (const branch of branches) {
-    const composeProjectName = branch
-      ? `${opts.baseProjectName}--${branch}`
-      : effectiveBaseProjectName;
+  for (const target of targets) {
+    const composeFile = target.checkout.project.composeFile;
+    const cwd = dirname(composeFile);
+    let composeEnv = composeEnvByFile.get(composeFile);
+    if (!composeEnv) {
+      const interpolationEnv = await readComposeInterpolationEnv({
+        composeFiles: [composeFile],
+        env: process.env,
+      });
+      composeEnv = {
+        interpolationEnv,
+        activeProfiles: effectiveComposeProfiles({
+          cliProfiles: opts.profiles,
+          env: interpolationEnv,
+        }),
+      };
+      composeEnvByFile.set(composeFile, composeEnv);
+    }
+
     const read = await readComposePs({
       run: () =>
         composeRuntimeBackend.psJson({
-          composeFiles: [opts.project.composeFile],
-          composeProject: composeProjectName,
+          composeFiles: [composeFile],
+          composeProject: target.composeProject,
           profiles: opts.profiles,
           cwd,
           all: true,
@@ -298,7 +450,7 @@ export async function runDetachedWorktreeComposePs(opts: {
 
     const entries = read.entries;
     const rawWorkingDir =
-      workingDirs.get(branch) ?? extractComposeWorkingDirFromEntries(entries);
+      target.workingDir ?? extractComposeWorkingDirFromEntries(entries);
     const workingDir = rawWorkingDir
       ? await canonicalPath(rawWorkingDir)
       : null;
@@ -309,9 +461,9 @@ export async function runDetachedWorktreeComposePs(opts: {
     const waiting =
       entries.length > 0
         ? waitingDependents({
-            graph: await readComposeOneShotGraph([opts.project.composeFile], {
-              activeProfiles,
-              interpolationEnv: psInterpolationEnv,
+            graph: await readComposeOneShotGraph([composeFile], {
+              activeProfiles: composeEnv.activeProfiles,
+              interpolationEnv: composeEnv.interpolationEnv,
               presentServices: new Set(
                 entries.flatMap((entry) =>
                   typeof entry.Service === "string" ? [entry.Service] : []
@@ -322,11 +474,11 @@ export async function runDetachedWorktreeComposePs(opts: {
           })
         : {};
     const remotes = projectRemoteStatuses(
-      opts.cfg.prerequisites?.config?.selected,
+      target.checkout.cfg.prerequisites?.config?.selected,
       await observedRemoteChoices(
-        opts.project,
-        opts.cfg,
-        composeProjectName,
+        target.checkout.project,
+        target.checkout.cfg,
+        target.composeProject,
         entries
       )
     );
@@ -335,8 +487,8 @@ export async function runDetachedWorktreeComposePs(opts: {
       : entries;
 
     instances.push({
-      branch,
-      composeProject: composeProjectName,
+      branch: target.branch,
+      composeProject: target.composeProject,
       currentCheckout,
       workingDir,
       items,

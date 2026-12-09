@@ -1669,3 +1669,55 @@ fn offline_setup_prepares_the_builder_only_from_its_own_input() {
     assert_eq!(fs::read(&file).unwrap(), BUILDER_BYTES);
     assert!(!download_directory(&candidate).exists());
 }
+
+#[test]
+fn verified_install_vmm_runtime_fails_closed_without_vmm_or_agent_rootfs() {
+    let root = Fixture::new();
+    let mut candidate = Candidate::discover(&root.0).unwrap();
+    let bundle = root.0.join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    candidate.executable = bundle.join("hack-runtime");
+    fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Missing hack-vmm binary fails closed.
+    let err = verify_vmm_runtime(&candidate).unwrap_err();
+    assert_eq!(err.code, "hack_vmm_unavailable");
+
+    // Stage a stub hack-vmm + libkrun that passes preflight, without agent-rootfs.
+    let lib_name = if cfg!(target_os = "macos") {
+        "libkrun.dylib"
+    } else {
+        "libkrun.so"
+    };
+    fs::write(bundle.join(lib_name), b"stub-libkrun").unwrap();
+    let vmm = bundle.join("hack-vmm");
+    let script = format!(
+        r#"#!/bin/sh
+case "$1" in
+  version)
+    printf '{{"name":"hack-vmm","version":"0.1.0","protocol_version":2}}\n'
+    ;;
+  inspect-abi)
+    printf '{{"library_path":"{lib}","all_required_present":true,"symbols":[]}}\n'
+    ;;
+  boot)
+    printf '{{"ready":true,"dry_run":true,"missing_required_symbols":[]}}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        lib = bundle.join(lib_name).display()
+    );
+    fs::write(&vmm, script).unwrap();
+    fs::set_permissions(&vmm, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = verify_vmm_runtime(&candidate).unwrap_err();
+    assert_eq!(err.code, "hack_vmm_agent_rootfs_missing");
+
+    // Once agent-rootfs is staged beside hack-vmm, verification passes.
+    fs::create_dir_all(bundle.join("agent-rootfs")).unwrap();
+    verify_vmm_runtime(&candidate).unwrap();
+}

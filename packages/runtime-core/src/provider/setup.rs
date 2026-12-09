@@ -259,9 +259,17 @@ pub fn consent(
     Ok(())
 }
 
+fn verify_vmm_runtime(candidate: &Candidate) -> Result<(), CandidateError> {
+    artifact::verify_vmm(candidate)?;
+    artifact::resolve_agent_rootfs(candidate)?;
+    Ok(())
+}
+
 fn verified_install(candidate: &Candidate) -> Result<(), CandidateError> {
     artifact::verify_engine(candidate)?;
-    network_tools::verify(candidate)
+    network_tools::verify(candidate)?;
+    verify_vmm_runtime(candidate)?;
+    Ok(())
 }
 
 fn observe_existing(

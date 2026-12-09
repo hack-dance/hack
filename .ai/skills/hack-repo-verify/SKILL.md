@@ -259,6 +259,10 @@ the selected run's latest attempt, including every shard and compiler host.
 by the durations in `scripts/test-shard-durations.json`. A file with no recorded
 duration is planned at 5 s. Each shard runs each of its files in its own
 `bun test ./<file>` process and prints a start line and a result line per file.
+In the pooled layout, portable fixtures can stay on Linux when they match the
+macOS pattern only in synthetic diagnostic text, such as the native refusal
+CLI suite. Verify its Linux assignment and the full pool coverage after moving
+a file.
 It stops a file after 12 min (temporarily 20 min for storage activation command,
 run first in its shard), and stops the shard at 30 min or on cancellation.
 When it stops early it names the running file, the files not started and the

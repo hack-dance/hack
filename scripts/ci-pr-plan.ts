@@ -19,6 +19,8 @@ export type PullRequestPlan = ReturnType<typeof scopeOutputs> & {
   readonly docker_suite: boolean;
   readonly resource_e2e: boolean;
   readonly defer_macos: boolean;
+  /** The guest-protocol job keeps its macOS leg even when the plan defers macOS. */
+  readonly guest_macos: boolean;
   readonly build_smoke: boolean;
 };
 
@@ -77,6 +79,7 @@ export function fullPushPlan(
     docker_suite: true,
     resource_e2e: true,
     defer_macos: false,
+    guest_macos: true,
     build_smoke: true,
   };
 }
@@ -92,6 +95,29 @@ export function touchesCandidate(path: string): boolean {
 export function touchesCompilerHost(path: string): boolean {
   return /^(?:packages\/config-compiler\/|scripts\/build-config-compiler\.ts$|mise\.toml$|\.github\/|(?:.*\/)?rust-toolchain(?:\.toml)?$)/.test(
     path
+  );
+}
+
+/**
+ * Guest crates whose macOS guest-protocol leg stays on for ready PRs, with or
+ * without a ci:mac label (HACK-3131). Markdown-only changes are exempt.
+ */
+export function touchesMacGuestCrate(path: string): boolean {
+  return (
+    /^packages\/(?:hack-vmm|hack-image-store|hack-vm-protocol)\//.test(path) &&
+    !path.endsWith(".md")
+  );
+}
+
+/** Ready PRs keep the macOS guest-protocol leg for guest crate changes. */
+function keepsGuestMacos(opts: {
+  readonly mac: boolean;
+  readonly draft: boolean;
+  readonly changed: readonly string[] | null;
+}): boolean {
+  return (
+    opts.mac ||
+    (!opts.draft && opts.changed?.some(touchesMacGuestCrate) === true)
   );
 }
 
@@ -215,6 +241,11 @@ export async function planPullRequest(opts: {
     docker_suite: e2e && coarse.suite,
     resource_e2e: full || opts.changed?.some(touchesResourceInventory) === true,
     defer_macos: !mac,
+    guest_macos: keepsGuestMacos({
+      mac,
+      draft: opts.draft,
+      changed: opts.changed,
+    }),
     build_smoke: !opts.draft && (integration || full),
   };
 }

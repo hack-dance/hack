@@ -2974,15 +2974,15 @@ fn prepare_rootfs(
                 "Unclaimed runtime rootfs exists; refusing adoption.",
             ));
         }
+        let agent_rootfs = artifact::resolve_agent_rootfs(candidate)?;
         process::run(
             process::clean_command(Path::new("/bin/cp"))
                 .args(["-RPp"])
-                .arg(artifact::vmm_root(candidate).join("agent-rootfs"))
+                .arg(&agent_rootfs)
                 .arg(&destination),
             Duration::from_secs(60),
         )?;
-        let source_hash =
-            artifact::rootfs_digest(&artifact::vmm_root(candidate).join("agent-rootfs"), None)?;
+        let source_hash = artifact::rootfs_digest(&agent_rootfs, None)?;
         if artifact::rootfs_digest(&destination, None)? != source_hash {
             return Err(CandidateError::new(
                 "artifact_digest_mismatch",
@@ -6100,6 +6100,38 @@ printf 'status=%s%s\n' "$status" "$left"
             super::super::disk_template::Stage::AfterFirstStart,
         ] {
             verify_templates(&candidate, &adopted, &lock, stage).unwrap();
+        }
+        fs::remove_dir_all(&checkout).unwrap();
+    }
+
+    #[test]
+    fn template_free_unadopted_pool_passes_template_verification() {
+        let checkout = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-template-free-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir(&checkout).unwrap();
+        let candidate = Candidate::discover(&checkout).unwrap();
+        let templates = root(&candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        let fresh: Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": false, "phase": "creating",
+            "process": null, "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+        let lock = state::Lock::acquire(&root(&candidate)).unwrap();
+        for stage in [
+            super::super::disk_template::Stage::BeforeUse,
+            super::super::disk_template::Stage::AfterFirstStart,
+        ] {
+            verify_templates(&candidate, &fresh, &lock, stage).unwrap();
         }
         fs::remove_dir_all(&checkout).unwrap();
     }

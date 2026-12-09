@@ -824,7 +824,7 @@ class Trial:
         if not self.dir.exists():
             return {"removed": True, "created": False}
         try:
-            owner = json.loads((self.home / ".hack-local/run/vmm/owner.json").read_text())
+            owner = json.loads((self.home / ".hack-local/run/smolvm/owner.json").read_text())
             alias = Path(owner["short_home"])
         except (OSError, ValueError, KeyError):
             alias = None

@@ -760,7 +760,9 @@ start a daemon as part of the command. `tests/gateway-e2e.test.ts` needs
   `lifecycle-host-process`, `worktree-parallel-up`. When docker or the network
   is missing these SKIP with a reason instead of failing. Lifecycle host
   processes only start via `hack up` (no standalone lifecycle command), which
-  is why that scenario is tier 2.
+  is why that scenario is tier 2. After `down`, the lifecycle scenarios
+  check for live members of the recorded process groups. An exited process
+  can still answer a signal-zero probe while its parent is reaping it.
 
 ## Agent surface freeze
 
@@ -772,7 +774,7 @@ sentinel client config (`~/.claude/settings.json`, `~/.claude.json`,
 `hack-cli` copies). It also commits customized `AGENTS.md`, `CLAUDE.md`,
 `.cursor/rules/hack.mdc`, `.codex/skills/hack-cli/SKILL.md`,
 `.claude/settings.local.json` and `.mcp.json` into two fixtures. It then runs
-`init --auto`, `init --auto --with codex`, `agent prime`,
+`init --auto`, `init --auto --compose --with codex`, `agent prime`,
 `agent prime --check`, `agent onboard`, `agent patterns`, `doctor --json`,
 `doctor --fix --no-interactive`, `setup sync --check`, refresh-only
 `setup sync --all-scopes`, the read-only `setup migrate --all-scopes` preview,

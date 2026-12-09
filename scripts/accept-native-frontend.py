@@ -474,7 +474,7 @@ class Acceptance:
         status = self.observe("dispose-status", "runtime", "status", "--json")
         if status.get("process_alive") is not False:
             raise Failure(f"pool not confirmed stopped: {json.dumps(status)[:300]}")
-        owner = self.home / ".hack-local/run/vmm/owner.json"
+        owner = self.home / ".hack-local/run/smolvm/owner.json"
         alias = Path(json.loads(owner.read_text())["short_home"]) if owner.exists() else None
         self.runtime("base-remove", "runtime", "prepared-base", "remove", "--base-id", self.base,
                      "--store", str(self.store), "--json")

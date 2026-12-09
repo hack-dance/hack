@@ -15,6 +15,7 @@ import {
   resolveRawRequestedBranchFilter,
   resolveRequestedBranchFilter,
 } from "../src/commands/projects-branch-filter.ts";
+import { recordBranchUsage } from "../src/lib/branch-usage.ts";
 import type { ProjectView } from "../src/lib/project-views.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -182,7 +183,7 @@ if [ "$1" = "compose" ]; then
         printf '%s\\n' '{"ID":"cid-other-api","Service":"api","Name":"${opts.projectName}--other-b-api-1","State":"running","Health":"healthy","Status":"Up 1 minute","ExitCode":0,"Ports":"0.0.0.0:3002->4000/tcp","Labels":"com.docker.compose.project=${opts.projectName}--other-b,com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack"}'
       elif [ "$proj" = "$base_proj" ]; then
         printf '%s\\n' "{\\"ID\\":\\"cid-base-web\\",\\"Service\\":\\"web\\",\\"Name\\":\\"\${base_proj}-web-1\\",\\"State\\":\\"running\\",\\"Health\\":\\"healthy\\",\\"Status\\":\\"Up 5 minutes\\",\\"ExitCode\\":0,\\"Ports\\":\\"0.0.0.0:3000->3000/tcp\\",\\"Labels\\":\\"com.docker.compose.project=\${base_proj},com.docker.compose.project.working_dir=${resolvedPrimaryRoot}/.hack\\"}"
-      else
+      elif [ -z "$proj" ]; then
         printf 'missing explicit -p base project name: %s\\n' "$proj" >&2
         exit 1
       fi
@@ -214,6 +215,7 @@ exit 0
               {
                 path: resolvedDetachedRoot,
                 branch: null,
+                lastSeenAt: "2026-01-01T00:00:00Z",
               },
             ],
           },
@@ -750,3 +752,76 @@ test("HACK-3249: native-authored branch filter preserves raw instance names cont
     })
   ).toBe("feature-demo");
 });
+
+test("HACK-3242: detached-worktree hack ps discovers stopped branches saved only in primary or sibling checkout branch-usage.json", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+
+  // Create a sibling registered linked worktree with its own .hack dir.
+  const siblingRoot = join(fixture.root, "wt-sibling");
+  await mkdir(join(siblingRoot, ".hack"), { recursive: true });
+  const resolvedSiblingRoot = await realpath(siblingRoot);
+
+  // Register the sibling worktree alongside the primary and detached checkouts.
+  const registryPath = join(fixture.env.HACK_HOME ?? "", "projects.json");
+  const registry = JSON.parse(await Bun.file(registryPath).text()) as {
+    readonly version: number;
+    readonly projects: Array<{
+      readonly worktrees?: Array<{
+        readonly path: string;
+        readonly branch: string | null;
+        readonly lastSeenAt: string;
+      }>;
+      [key: string]: unknown;
+    }>;
+  };
+  registry.projects[0]?.worktrees?.push({
+    path: resolvedSiblingRoot,
+    branch: "sibling-branch",
+    lastSeenAt: "2026-01-01T00:00:00Z",
+  });
+  await writeFile(registryPath, JSON.stringify(registry, null, 2));
+
+  // Record stopped branches ONLY in branch-usage.json (neither in hack.branches.json nor Docker).
+  await recordBranchUsage({
+    projectDir: join(fixture.primaryRoot, ".hack"),
+    branch: "stopped-primary",
+  });
+  await recordBranchUsage({
+    projectDir: join(resolvedSiblingRoot, ".hack"),
+    branch: "stopped-sibling",
+  });
+
+  const psJson = await runCmd({
+    cmd: [process.execPath, CLI, "ps", "--json"],
+    cwd: fixture.detachedRoot,
+    env: fixture.env,
+  });
+  expect(psJson.code).toBe(0);
+  const parsed = JSON.parse(psJson.stdout) as {
+    readonly instances: readonly {
+      readonly branch: string | null;
+      readonly composeProject: string;
+      readonly items: readonly unknown[];
+    }[];
+  };
+  expect(parsed.instances.map((entry) => entry.branch)).toEqual([
+    null,
+    "feat-a",
+    "other-b",
+    "stopped-primary",
+    "stopped-sibling",
+  ]);
+  const stoppedPrimary = parsed.instances.find(
+    (entry) => entry.branch === "stopped-primary"
+  );
+  const stoppedSibling = parsed.instances.find(
+    (entry) => entry.branch === "stopped-sibling"
+  );
+  expect(stoppedPrimary?.composeProject).toBe("sample-app--stopped-primary");
+  expect(stoppedPrimary?.items).toEqual([]);
+  expect(stoppedSibling?.composeProject).toBe("sample-app--stopped-sibling");
+  expect(stoppedSibling?.items).toEqual([]);
+}, 30_000);

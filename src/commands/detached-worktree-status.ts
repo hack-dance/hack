@@ -180,16 +180,29 @@ async function discoverComposeInstances(opts: {
         canonicalProjectDir: opts.canonicalProjectDir,
       })
     : undefined;
-  if (
-    registration &&
-    (await canonicalPath(registration.projectDir)) !== opts.canonicalProjectDir
-  ) {
-    const primaryBranches = await readBranchesFile({
-      projectDir: registration.projectDir,
-    }).catch(() => null);
-    for (const entry of primaryBranches?.file.branches ?? []) {
-      if (entry.slug) {
-        branchSet.add(entry.slug);
+  if (registration) {
+    const seenProjectDirs = new Set<string>([opts.canonicalProjectDir]);
+    for (const checkout of listRegistrationCheckouts(registration)) {
+      const checkoutProjectDir = await canonicalPath(checkout.projectDir);
+      if (seenProjectDirs.has(checkoutProjectDir)) {
+        continue;
+      }
+      seenProjectDirs.add(checkoutProjectDir);
+      const checkoutBranches = await readBranchesFile({
+        projectDir: checkoutProjectDir,
+      }).catch(() => null);
+      for (const entry of checkoutBranches?.file.branches ?? []) {
+        if (entry.slug) {
+          branchSet.add(entry.slug);
+        }
+      }
+      const checkoutUsage = await readBranchUsage({
+        projectDir: checkoutProjectDir,
+      }).catch(() => null);
+      for (const slug of checkoutUsage?.keys() ?? []) {
+        if (slug) {
+          branchSet.add(slug);
+        }
       }
     }
   }

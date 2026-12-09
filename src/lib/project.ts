@@ -116,6 +116,38 @@ export async function findRepoRootForInit(startDir: string): Promise<string> {
   }
 }
 
+/**
+ * Find the repository root for format-agnostic project-scoped commands such as
+ * `hack setup codex`, `hack setup mcp`, and `hack setup migrate`.
+ *
+ * Unlike {@link findRepoRootForInit}, this accepts native-format projects and
+ * stops at the nearest native project boundary, `package.json`, or `.git`
+ * boundary while still refusing conflicting native+legacy inputs.
+ */
+export async function findRepoRootForSetup(startDir: string): Promise<string> {
+  let current = resolve(startDir);
+  while (true) {
+    const selected = await inspectProjectInputsAtRoot({ projectRoot: current });
+    if (selected.kind === "conflict") {
+      requireLegacyProjectInputs(selected);
+    }
+    if (selected.kind === "native") {
+      return current;
+    }
+    if (await pathExists(resolve(current, "package.json"))) {
+      return current;
+    }
+    if (await pathExists(resolve(current, ".git"))) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return resolve(startDir);
+    }
+    current = parent;
+  }
+}
+
 export function sanitizeProjectSlug(input: string): string {
   return normalizeProjectName(input) ?? "project";
 }

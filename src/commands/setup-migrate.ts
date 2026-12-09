@@ -25,7 +25,7 @@ import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
 import { readHomeEnv } from "../lib/home-dir.ts";
 import { quoteShellWord } from "../lib/logs.ts";
-import { findRepoRootForInit } from "../lib/project.ts";
+import { findRepoRootForSetup } from "../lib/project.ts";
 import { type DisplayStatusItem, display } from "../ui/display.ts";
 import { createTextOutput } from "../ui/text-output.ts";
 
@@ -225,7 +225,7 @@ export async function handleSetupMigrate({
     const startDir = resolve(ctx.cwd, options.path ?? ".");
     scopes.push({
       scope: "project",
-      root: await findRepoRootForInit(startDir),
+      root: await findRepoRootForSetup(startDir),
     });
   }
   if (options.global || options.allScopes) {

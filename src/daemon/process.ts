@@ -1,4 +1,4 @@
-import { lstat, readdir, readlink, realpath } from "node:fs/promises";
+import { lstat, readdir, readlink, realpath, rmdir } from "node:fs/promises";
 import { basename, isAbsolute, resolve } from "node:path";
 import { childEnvironment } from "../lib/child-environment.ts";
 
@@ -6,6 +6,10 @@ import { readTextFile, writeTextFile } from "../lib/fs.ts";
 import { readObservedProcesses } from "../lib/host-command-observation.ts";
 import { exec } from "../lib/shell.ts";
 import { resolveSystemTool } from "../lib/system-tool.ts";
+import {
+  DAEMON_SOCKET_FILENAMES,
+  resolveDaemonSocketDirsForOwnership,
+} from "./paths.ts";
 import {
   isLinuxZombie,
   type ProcessImage,
@@ -189,34 +193,42 @@ export async function findOrphanDaemonProcesses(opts: {
 
 /**
  * Parses `lsof -Fpn` output: the pids holding one of `daemonRoot`'s
- * sockets.
+ * sockets (including its validated short runtime socket directory when
+ * `daemonRoot` is too long for `sockaddr_un.sun_path`).
  */
-export async function parseLsofDaemonSocketOwners(opts: {
+export function parseLsofDaemonSocketOwners(opts: {
   readonly daemonRoot: string;
   readonly lines: readonly string[];
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly uid?: number;
+  readonly runtimeBaseDirs?: readonly string[];
 }): Promise<ReadonlySet<number>> {
-  return await findDaemonSocketOwners(opts);
+  return Promise.resolve(findDaemonSocketOwners(opts));
 }
 
-async function findDaemonSocketOwners(opts: {
+function findDaemonSocketOwners(opts: {
   readonly daemonRoot: string;
   readonly lines: readonly string[];
-}): Promise<ReadonlySet<number>> {
-  const roots = new Set([resolve(opts.daemonRoot)]);
-  try {
-    roots.add(await realpath(opts.daemonRoot));
-  } catch {
-    // A deleted directory can still appear in an open socket's pathname.
-  }
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly uid?: number;
+  readonly runtimeBaseDirs?: readonly string[];
+}): ReadonlySet<number> {
+  const roots = resolveDaemonSocketDirsForOwnership({
+    daemonRoot: opts.daemonRoot,
+    platform: opts.platform,
+    env: opts.env,
+    uid: opts.uid,
+    runtimeBaseDirs: opts.runtimeBaseDirs,
+  });
   const socketPaths = new Set(
     [...roots].flatMap((root) =>
-      ["hackd.sock", "hackd.internal.sock", "gateway.internal.sock"].flatMap(
-        (name) => {
-          const path = resolve(root, name);
-          // Linux lsof includes the Unix socket type in its machine-readable name.
-          return [path, `${path} type=STREAM`];
-        }
-      )
+      DAEMON_SOCKET_FILENAMES.flatMap((name) => {
+        const path = resolve(root, name);
+        // Linux lsof includes the Unix socket type in its machine-readable name.
+        return [path, `${path} type=STREAM`];
+      })
     )
   );
   const owners = new Set<number>();
@@ -658,6 +670,8 @@ export async function removeDaemonFilesIfStale(opts: {
   readonly pidPath: string;
   readonly socketPath: string;
   readonly observedPid: number | null;
+  readonly socketPathRecordPath?: string;
+  readonly runtimeSocketDir?: string | null;
   /**
    * False when `observedPid` is alive but proven not to be hackd (a pid
    * reused after an unclean shutdown): the pid file is then stale although
@@ -706,6 +720,14 @@ export async function removeDaemonFilesIfStale(opts: {
   }
   const socketNow = await entryIdentity(opts.socketPath);
   if (socketNow === null) {
+    const pidLast = await readDaemonPid({ pidPath: opts.pidPath });
+    if (pidLast !== null && pidLast !== opts.observedPid) {
+      return { removedPid, removedSocket: false, newerOwner: true };
+    }
+    await cleanupStaleRuntimeSocketArtifacts({
+      socketPathRecordPath: opts.socketPathRecordPath,
+      runtimeSocketDir: opts.runtimeSocketDir,
+    });
     return { removedPid, removedSocket: false, newerOwner: false };
   }
   if (socketNow !== socketBefore || (await isAccepting(opts.socketPath))) {
@@ -718,7 +740,26 @@ export async function removeDaemonFilesIfStale(opts: {
     return { removedPid, removedSocket: false, newerOwner: true };
   }
   await removeFileIfExists({ path: opts.socketPath });
+  await cleanupStaleRuntimeSocketArtifacts({
+    socketPathRecordPath: opts.socketPathRecordPath,
+    runtimeSocketDir: opts.runtimeSocketDir,
+  });
   return { removedPid, removedSocket: true, newerOwner: false };
+}
+
+async function cleanupStaleRuntimeSocketArtifacts(opts: {
+  readonly socketPathRecordPath?: string;
+  readonly runtimeSocketDir?: string | null;
+}): Promise<void> {
+  if (opts.socketPathRecordPath) {
+    await removeFileIfExists({ path: opts.socketPathRecordPath });
+  }
+  if (opts.runtimeSocketDir) {
+    for (const name of DAEMON_SOCKET_FILENAMES) {
+      await removeFileIfExists({ path: resolve(opts.runtimeSocketDir, name) });
+    }
+    await rmdir(opts.runtimeSocketDir).catch(() => undefined);
+  }
 }
 
 /**
@@ -780,38 +821,40 @@ async function entryExists(path: string): Promise<boolean> {
 
 const PROC_SOCKET_LINK = /^socket:\[(\d+)\]$/;
 const PROC_NET_UNIX_ROW = /^\s*\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\d+) (.+)$/;
-const DAEMON_SOCKET_NAMES = [
-  "hackd.sock",
-  "hackd.internal.sock",
-  "gateway.internal.sock",
-] as const;
 
 /**
  * Linux socket ownership without lsof: a pid owns one of this daemon
  * root's sockets when one of its `/proc/<pid>/fd` links is `socket:[inode]`
- * and `/proc/net/unix` names that inode with a daemon socket path. Returns
- * null when `/proc/net/unix` cannot be read; a pid whose fds cannot be read
- * (another user, gone) is simply not an owner.
+ * and `/proc/net/unix` names that inode with a daemon socket path (either
+ * under `daemonRoot` or its validated short runtime socket directory when
+ * `daemonRoot` exceeds the Linux `sun_path` limit). Returns null when
+ * `/proc/net/unix` cannot be read; a pid whose fds cannot be read (another
+ * user, gone) is simply not an owner.
  */
 export async function findDaemonSocketOwnersFromProc(opts: {
   readonly daemonRoot: string;
   readonly pids: readonly number[];
   readonly procRoot?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly uid?: number;
+  readonly runtimeBaseDirs?: readonly string[];
 }): Promise<ReadonlySet<number> | null> {
   const proc = opts.procRoot ?? "/proc";
   const table = await readTextFile(`${proc}/net/unix`);
   if (table === null) {
     return null;
   }
-  const roots = new Set([resolve(opts.daemonRoot)]);
-  try {
-    roots.add(await realpath(opts.daemonRoot));
-  } catch {
-    // A deleted directory can still appear in a socket's path.
-  }
+  const roots = resolveDaemonSocketDirsForOwnership({
+    daemonRoot: opts.daemonRoot,
+    platform: opts.platform ?? "linux",
+    env: opts.env,
+    uid: opts.uid,
+    runtimeBaseDirs: opts.runtimeBaseDirs,
+  });
   const wanted = new Set(
     [...roots].flatMap((root) =>
-      DAEMON_SOCKET_NAMES.map((name) => resolve(root, name))
+      DAEMON_SOCKET_FILENAMES.map((name) => resolve(root, name))
     )
   );
   const inodes = new Set<string>();

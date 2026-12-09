@@ -16,13 +16,13 @@ Before a Compose run through `hack-next` on the same `~/.hack`, follow
 
 ## Supported platforms and capabilities
 
-Published candidate release notes link to this section at the candidate's own tag.
-It lists what a candidate package covers. It does not list every project the
-candidate can run.
+Published prerelease notes link to this section at the prerelease's own tag.
+It lists what a prerelease package covers. It does not list every project the
+prerelease can run.
 
 ### Supported platform
 
-- `darwin-arm64`: the native candidate archive for Apple Silicon macOS. It also
+- `darwin-arm64`: the native prerelease archive for Apple Silicon macOS. It also
   runs the Compose backend. This is the platform the release's `prerelease.json`
   records; there it means the native bundle's platform, not the only platform in
   the release (see [release metadata files](#release-metadata-files)).
@@ -33,8 +33,8 @@ Since `5.0.0-next.23`, a release also carries these (`SHA256SUMS-linux` is in
 its asset list; `5.0.0-next.22` and earlier have none). Each archive records its own
 platform in the `prerelease.json` inside it.
 
-- `linux-x86_64`: the Compose candidate archive for Linux on x86_64 with glibc.
-- `linux-arm64`: the Compose candidate archive for Linux on arm64 with glibc.
+- `linux-x86_64`: the Compose prerelease archive for Linux on x86_64 with glibc.
+- `linux-arm64`: the Compose prerelease archive for Linux on arm64 with glibc.
 
 A Linux archive holds the CLI, the launcher, the config compiler and its schemas,
 the lifecycle supervisor, the install guide, checksums and provenance. It has no
@@ -42,15 +42,15 @@ native executor, guest relay, storage witness, provider pins or MCP bundle, and
 its executables are not code signed. On Linux `hack-next` runs Compose by default;
 `HACK_RUNTIME_BACKEND=native` refuses, and `hack-next native setup` reports
 `E_UNSUPPORTED_PLATFORM`. See
-[the Linux candidate](candidate-install.md#linux-the-compose-only-candidate).
+[Linux: Compose-only prereleases](candidate-install.md#linux-the-compose-only-candidate).
 
 ### Unsupported platforms and surfaces
 
 - Intel (x86_64) macOS. The installer refuses before it changes a channel.
 - The native backend on Linux, Linux on other architectures, musl-based Linux
   such as Alpine, and Windows. The Linux guest relay in the macOS bundle runs
-  inside the candidate VM; it is not a Linux host package.
-- Homebrew installation of a candidate. Candidate releases never update the
+  inside the native VM; it is not a Linux host package.
+- Homebrew installation of a prerelease. Prerelease tags never update the
   stable Homebrew formula.
 - Remote, gateway, node and dispatch workflows, and the retained macOS app.
 - Retired hosted account, team and dashboard flows, Hack Tickets, and the built-in
@@ -58,8 +58,8 @@ its executables are not code signed. On Linux `hack-next` runs Compose by defaul
 
 ### Candidate capability limits
 
-The [native candidate guide](native-candidate.md) qualifies a bounded subset.
-These limits still apply to a packaged candidate:
+The [native backend reference](native-candidate.md) qualifies a bounded subset.
+These limits still apply to a packaged prerelease:
 
 - Changing the environment overlay, profiles or target of a retained native graph,
   and pruning dependency caches. See
@@ -73,14 +73,14 @@ These limits still apply to a packaged candidate:
   certificate authority, mutable tags passed directly to `fetch-image`, images over
   the configured image budget, and images without a Linux ARM64 variant. See
   [registry image acquisition without Docker](native-candidate.md#registry-image-acquisition-without-docker).
-- Copied or relocated candidate pools. See
-  [manual candidate upgrade and rollback](native-candidate.md#manual-candidate-upgrade-and-rollback).
-- Downgrading onto newer state: an older candidate that refuses state written by
-  a newer one is not a rollback. See [manual candidate upgrade and rollback](native-candidate.md#manual-candidate-upgrade-and-rollback).
+- Copied or relocated native pools. See
+  [manual upgrade and rollback](native-candidate.md#manual-candidate-upgrade-and-rollback).
+- Downgrading onto newer state: an older prerelease that refuses state written by
+  a newer one is not a rollback. See [manual upgrade and rollback](native-candidate.md#manual-candidate-upgrade-and-rollback).
 
 ### Known issues
 
-- **Large command output through next.29 (HACK-2766).** The provider in those
+- **Large command output through next.29.** The provider in those
   bundles could close a native exec or attach stream while output was still queued.
   For an affected bundle, write the output in the container and retrieve it with
   `docker cp`. After next.29, `next` pins SmolVM `1.35.4-hack.1`, a patched
@@ -99,7 +99,7 @@ These limits still apply to a packaged candidate:
   returns `bridge_capacity_exhausted` before running hooks or pulling images.
   This check reserves no slots. Graph start or append can still refuse if
   another run takes them first. See [shared pool capacity](../reference/native-compose-commands.md#shared-pool-socket-capacity).
-- **Lost owner during shutdown (HACK-2763).** If the owner dies during a stop
+- **Lost owner during shutdown.** If the owner dies during a stop
   and its provider VM stays alive, the ended-boot recovery cannot retire that
   run. Preserve the state for diagnosis. See [native recovery](native-candidate.md).
 - **Removing directories on shared source.** Bulk removal in the guest can
@@ -134,7 +134,7 @@ example `hack-5.0.0-next.12-darwin-arm64-native.tar.gz`. It
 contains the complete frontend, executor, guest relay, storage root witness and its
 byte manifest, config compiler and schemas, shared MCP bundle, launcher, provider
 pins, guide, checksums and `prerelease.json` provenance. The compiled frontend
-reports the candidate version. The provenance records the exact source commit and
+reports the prerelease version. The provenance records the exact source commit and
 platform; filenames alone do not establish either.
 
 The Linux archives are named `hack-BASE-next.N-linux-x86_64-compose.tar.gz` and
@@ -247,7 +247,7 @@ checksums for a versioned build, with fixed modes for the storage witness (`0500
 its manifest and schemas (`0600`), and the config compiler (`0755`). The witness
 manifest must match the witness bytes and the planned source revision.
 
-Verify the archive checksum and every bundled file before executing the candidate.
+Verify the archive checksum and every bundled file before running the prerelease.
 The macOS executable signatures are ad-hoc code-integrity checks. They do not
 establish a publisher identity or Apple notarization. The pinned official GitHub
 release is the distribution source.
@@ -331,8 +331,8 @@ without `sudo`, and runs `scripts/linux-first-run-check.ts` through the installe
 `SHA256SUMS-linux` and renders the one installer.
 
 Before anything is published, the build job also checks that an existing channel
-can take the candidate. It installs the previous published prerelease into a fresh
-root with that release's own standalone manager, then upgrades it to the candidate
+can take the new prerelease. It installs the previous published prerelease into a fresh
+root with that release's own standalone manager, then upgrades it to the new prerelease
 with the documented `hack-next --manager upgrade` command, which runs the retained
 older manager. If that fails, the job fails. Release assets can be replaced after
 publication, so the gate runs the previous release only when its manager digest is
@@ -348,7 +348,7 @@ The Linux jobs run the same gate for their platform, with pins in
 `PUBLISHED_LINUX_RELEASES` in the same file. Those reviewed pins, not a release's
 asset list, decide which leg runs. While no Linux release is pinned and the
 previous release has no Linux assets, there is no Linux install to upgrade. The
-gate says so, and instead installs the candidate into a fresh channel, deselects
+gate says so, and instead installs the prerelease into a fresh channel, deselects
 it, selects it, rolls back and uninstalls it. Once a Linux release is pinned, the
 previous release must be pinned for the platform and still have its Linux assets;
 the gate then upgrades that install with its retained manager. It fails, and never
@@ -373,7 +373,7 @@ commit, successful checks for that commit, and approval through a configured
 not an approval gate. Publication refuses missing protection or approval, changed
 source, failed checks, and an existing tag or release.
 
-To request publication after reviewing the candidate, dispatch the same command
+To request publication after reviewing the prerelease, dispatch the same command
 with `publish_prerelease=true`. The workflow checks protection and exact-head CI
 before scheduling review, then checks the head, checks, human approval and tag
 absence again before publication. Only the first attempt of a workflow run can
@@ -453,7 +453,7 @@ Rollback selects a retained, verified candidate installation. With shared-home s
 selected installation’s original native and CLI homes. Selecting a version
 that already had its own home returns to that home. Returning to stable selects the existing stable executable
 and its original Docker state. Preserve candidate data for a later retry rather
-than trying to make another executable read the candidate's receipts.
+than trying to make another executable read the prerelease's receipts.
 
 ### Uninstall without deleting candidate data
 

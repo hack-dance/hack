@@ -1,15 +1,18 @@
 import { resolve } from "node:path";
 import {
+  HACK_PROJECT_DIR_PRIMARY,
   PROJECT_COMPOSE_FILENAME,
   PROJECT_CONFIG_FILENAME,
   PROJECT_ENV_FILENAME,
 } from "../constants.ts";
+import { HackCliError } from "./cli-result.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { pathExists } from "./fs.ts";
 import { getString, isRecord } from "./guards.ts";
 import { parseJsonLines } from "./json-lines.ts";
 import { readLifecycleState } from "./lifecycle-runtime.ts";
 import { inspectLifecycleSupervisor } from "./lifecycle-supervisor.ts";
+import { nativeComposeRuntimeCheckoutRoot } from "./native-compose-listing.ts";
 import {
   createOperationTimings,
   type OperationTimings,
@@ -364,6 +367,11 @@ export async function autoRegisterRuntimeHackProjects(opts: {
   readonly runtime: readonly RuntimeProject[];
 }): Promise<void> {
   for (const p of opts.runtime) {
+    const nativeRoot = await nativeComposeRuntimeCheckoutRoot(p);
+    if (nativeRoot) {
+      await autoRegisterNativeFormatProject(nativeRoot);
+      continue;
+    }
     const wd = p.workingDir ?? "";
     const dirName = resolveProjectDirName(wd);
     if (!dirName) {
@@ -399,6 +407,45 @@ export async function autoRegisterRuntimeHackProjects(opts: {
       if (!(error instanceof ProjectInputSelectionError)) {
         throw error;
       }
+    }
+  }
+}
+
+/**
+ * A running native-format project started by `hack up` without `hack init`
+ * (HACK-3022) is registered like a Compose-format one: only a checkout whose
+ * `.hack/hack.config.json` is in the native format, through the registry's
+ * native-format guard. A root project file (`hack.project.json`) is not
+ * registered; it stays reachable from its own folder.
+ */
+async function autoRegisterNativeFormatProject(root: string): Promise<void> {
+  const projectDir = resolve(root, HACK_PROJECT_DIR_PRIMARY);
+  const configFile = resolve(projectDir, PROJECT_CONFIG_FILENAME);
+  const selection = await inspectProjectInputsAtRoot({ projectRoot: root });
+  if (!(selection.kind === "native" && selection.nativeFile === configFile)) {
+    return;
+  }
+  try {
+    await upsertProjectRegistration({
+      project: {
+        projectRoot: root,
+        projectDirName: HACK_PROJECT_DIR_PRIMARY,
+        projectDir,
+        composeFile: resolve(projectDir, PROJECT_COMPOSE_FILENAME),
+        envFile: resolve(projectDir, PROJECT_ENV_FILENAME),
+        configFile,
+      },
+      inputFamily: "native",
+    });
+  } catch (error: unknown) {
+    // The file changed between the check and the guard; leave it unlisted.
+    if (
+      !(
+        error instanceof ProjectInputSelectionError ||
+        (error instanceof HackCliError && error.code === "E_CONFIG_INVALID")
+      )
+    ) {
+      throw error;
     }
   }
 }

@@ -30,6 +30,7 @@ import {
   parseNativeHttpsSelection,
 } from "./native-project-start.ts";
 import { resolveNativeHome } from "./native-runtime-client.ts";
+import { nativeVmmBackendEnvironment } from "./native-vmm-backend.ts";
 
 /**
  * Native image-project settings from three places, resolved once per command.
@@ -831,6 +832,7 @@ export async function resolveNativeHostSettings(opts: {
   // admission reuse bound travels and is checked the same way.
   nativeHotReloadEnvironment(["runtime", "up"], env);
   nativeAdmissionReuseEnvironment(["runtime", "up"], env);
+  nativeVmmBackendEnvironment(["runtime", "up"], env);
   const machine = await readMachineSettings({
     env,
     projectName: opts.projectName,

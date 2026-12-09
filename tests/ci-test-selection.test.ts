@@ -7,6 +7,7 @@ import {
   planPullRequest,
   touchesCandidate,
   touchesCompilerHost,
+  touchesMacGuestCrate,
   touchesRustInput,
 } from "../scripts/ci-pr-plan.ts";
 import {
@@ -457,8 +458,9 @@ describe("PR matrix policy", () => {
     expect(doctorTests).toContain("tests/native-ca-doctor-cli.test.ts");
     expect(doctorTests).toContain("tests/doctor-json.test.ts");
     const pools = await classifyTestPools({ repoRoot, files: doctorTests });
-    // A file missing here matches PLATFORM_SENSITIVE_SOURCE: check that it
-    // passes on Linux, then add it to DOCTOR_OUTPUT_TESTS.
+    // A file missing here is kept on macOS by the pool table
+    // (scripts/test-pools.json): check that it passes on Linux, then add it
+    // to DOCTOR_OUTPUT_TESTS.
     expect(doctorTests.filter((file) => !pools.linux.includes(file))).toEqual(
       []
     );
@@ -559,6 +561,42 @@ describe("PR matrix policy", () => {
       compiler_hosts: "[]",
       defer_macos: true,
     });
+  });
+  test.each([
+    "packages/hack-vmm/src/lib.rs",
+    "packages/hack-image-store/src/index.rs",
+    "packages/hack-vm-protocol/src/lib.rs",
+  ])("guest crate change keeps macOS guest-protocol without a label: %s", async (path) => {
+    // HACK-3131: Stack B merged into next without the macOS guest leg.
+    expect(touchesMacGuestCrate(path)).toBe(true);
+    const input = { repoRoot, changed: [path], draft: false, full: false };
+    expect(await planPullRequest(input)).toMatchObject({
+      runtime_core: true,
+      defer_macos: true,
+      guest_macos: true,
+      test_shards: "[5,6,7,8]",
+    });
+    expect(await planPullRequest({ ...input, draft: true })).toMatchObject({
+      defer_macos: true,
+      guest_macos: false,
+    });
+  });
+  test("only non-Markdown guest crate inputs keep macOS guest-protocol", async () => {
+    for (const path of [
+      "packages/hack-vmm/README.md",
+      "packages/hack-vm-agent/src/main.rs",
+      "packages/runtime-core/src/provider/setup.rs",
+    ]) {
+      expect(touchesMacGuestCrate(path), path).toBe(false);
+      const plan = await planPullRequest({
+        repoRoot,
+        changed: [path],
+        draft: false,
+        full: false,
+      });
+      expect(plan.guest_macos, path).toBe(false);
+    }
+    expect(fullPushPlan().guest_macos).toBe(true);
   });
   test("a PR changing refused lifecycle HOME writes gets relocated acceptance on Linux", async () => {
     for (const path of [
@@ -751,6 +789,10 @@ describe("PR matrix policy", () => {
       true
     );
     expect(touchesRustInput("packages/hack-vm-agent/src/jobs.rs")).toBe(true);
+    expect(touchesRustInput("packages/hack-vmm/src/lib.rs")).toBe(true);
+    expect(touchesCandidate("packages/hack-vmm/src/lib.rs")).toBe(true);
+    expect(touchesRustInput("packages/hack-image-store/src/lib.rs")).toBe(true);
+    expect(touchesCandidate("packages/hack-image-store/src/lib.rs")).toBe(true);
     expect(touchesCandidate("packages/config-compiler/src/lib.rs")).toBe(true);
     expect(touchesCandidate("packages/runtime-core/src/main.rs")).toBe(true);
     expect(touchesCompilerHost("packages/config-compiler/src/lib.rs")).toBe(

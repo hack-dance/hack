@@ -95,6 +95,9 @@ hack ps --path /absolute/project
 hack logs api --no-follow --tail 50 --path /absolute/project
 ```
 
+If you explicitly select the legacy provider with `HACK_NATIVE_VMM=smolvm`, keep
+that setting for subsequent commands that inspect or control the same pool.
+
 Replace `api` with a service in your project. Start still checks images, source
 sharing, credentials, ownership and readiness. Preflight does not prove these.
 If writable source sharing asks for consent, review the exact source roots and
@@ -143,11 +146,11 @@ service, it looks for each tag or digest in the VM and pulls the ones that are
 missing, as a Compose-format project on the native engine does. An image that
 is already in the VM is not pulled again. The first start in a new VM pulls
 every image, so allow time for it. `up` says "Resolving 2 image references."
-and then gives each image one line when it is in the VM, "Image
-busybox:1.37.0: ready, resolved to sha256:…", which shows the exact image a
-tag stood for; `up -d` prints the same lines. `up` does not say yet whether
-an image is being pulled, so the first start in a new VM can stay on this step
-for a while.
+When it starts to download an image it says "Image busybox:1.37.0: not in the
+native VM; pulling it.", and it gives each image one line when it is in the VM,
+"Image busybox:1.37.0: ready, resolved to sha256:…", which shows the exact
+image a tag stood for; `up -d` prints the same lines. A start that downloads
+nothing prints no "pulling it" line.
 
 A tag can move: the registry can point `app:1.2` at a new image. Hack asks the
 registry about a tag at most once in 24 hours. Inside that time `hack up` runs
@@ -258,6 +261,38 @@ and keeps interrupted writes as evidence. After a retaining `down`, `ps` shows
 `stopped-data-retained`. A later `up` selects services from the current Compose
 review and reattaches the named data that those services still use.
 
+Which routes start on each engine: on Compose, every route shape the
+configuration allows. On the native engine, a native-format project starts with
+one HTTP route on the project hostname, to a plain-HTTP port of one of its
+services, and with `oauth.enabled` also on the OAuth alias host the
+configuration derives (for example `https://<project>.hack.gy` beside
+`https://<project>.hack.local`). Both hosts share one bridge slot and one
+HTTPS lease, and `hack down` retires both.
+
+A branch instance (`hack up --branch <name>`) of that project starts on the
+native engine too, on its own hosts: the configuration qualifies the project
+host and the OAuth alias with the branch, so `--branch feature-one` answers at
+`https://feature-one.<project>.<domain>` (and
+`https://feature-one.<project>.hack.gy` with `oauth.enabled`). A pinned
+`routes.origin` stays pinned. The branch instance runs beside the base instance
+with its own run, bridge slot and HTTPS lease; `hack down --branch <name>` stops
+only that instance, and `hack open --branch <name>` gives its address. A linked
+worktree whose branch instance comes from the worktree itself, without
+`--branch`, is not served with a route yet.
+
+Not served on the native engine yet: more than one route, another hostname, an
+HTTPS service port, an authored alias (`routes.aliases`, `routes.oauth_alias`),
+an `open` preference and a linked worktree's own branch instance. `hack config
+validate` names each of these under `native_start`, with one reason per cause.
+
+Which readiness checks run on Compose: only `"kind": "exec"`, a command run
+inside the container that exits 0 once the service is ready. The format also
+accepts `http` and `tcp` checks; the Compose backend does not run them, and
+`hack up` refuses the project with `E_NATIVE_PROJECT_UNSUPPORTED`, naming the
+service and `readiness.kind`. On the Compose backend `hack config validate`
+names them first, under `compose_start` in `--json`. `hack init` writes no
+readiness check.
+
 A native-format project can have lifecycle hooks and its one route together.
 `up.before` runs first, and a failed `up.before` publishes nothing. `up.after`
 runs once the address answers. On a stop, `down.before` runs, the run is
@@ -286,21 +321,25 @@ If no such answer comes, `hack up` stops the project and fails with "The route
 https://<host> did not answer within <N> s", the service's port and what the
 last request showed; `hack up -d` and `--json` report the same once the cleanup
 is confirmed. [Troubleshooting](../troubleshooting.md) lists the three cases
-and what to change.
+and what to change. A route with an OAuth alias is ready only once both hosts
+answered, and the message names the host that did not.
 
 Once it is ready, `hack up -d` ends with the project's address, for example
 "https://app.hack.local:8443  up in 3.2s · native", and `hack ps` shows the
 same address in the row of the routed service (`ps --json`: `address` on that
 item). The port is the machine's native HTTPS port and is left out when it is
 443. A project without a route, or a machine without native HTTPS, shows "no
-address".
+address". With `oauth.enabled` both show the OAuth alias host, the address
+`hack open` gives.
 
 `hack open` opens the same address, and `hack open --json` prints it as `url`.
 It reads the address from the project configuration and the machine's native
 HTTPS port, so it gives the same answer before the first `hack up`, while the
 project runs and after `hack down`; it starts nothing and does not check that
 the address answers. `hack open web` (the name of the route) gives the same
-address. A project without a route has no address: `hack open` says "This
+address. With `oauth.enabled`, `hack open` and `--prefer alias` give the OAuth
+alias host and `--prefer dev` gives the project host; without it, `--prefer
+alias` is refused because the project has no alias address. A project without a route has no address: `hack open` says "This
 project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
@@ -309,8 +348,21 @@ refused with the reason `hack up` gives.
 retained prints "Nothing to recover: no native project state is retained for
 this selection; nothing was changed." and exits 0. That is the answer for a
 project that was never started and for one that was already stopped, so a
-teardown step can run `hack down` in every project. It still fails when a stop
-could not be confirmed or the run's ownership changed.
+teardown step can run `hack down` in every project. It is also the answer on a
+machine that selected the native engine but has no native home yet (`hack native
+setup` never ran), for a project with no native run state; `hack down` does not
+create the home. It still fails when a stop could not be confirmed or the run's
+ownership changed.
+
+If a native pool stop reports `guest_identity_mismatch`, Hack retains the
+current stop phase and refuses to stop the provider. Check runtime status
+before attempting recovery.
+
+`hack down --json` and `hack down --recover --json` print one result on stdout,
+in the shape a Compose-file project's `down --json` has, with one more field:
+`data.outcome` is `stopped`, `recovered`, `start_retired`, `lease_released` or
+`nothing_retained`. The notes above go to stderr. See
+[Scripts and JSON output](../guides/machine-output.md#the-native-down-result).
 
 Older `hack-next` versions cannot read these run receipts. Run `hack down`
 before you roll back.
@@ -391,6 +443,14 @@ owner already made, or recovers an owner that died before or after its stop, and
 it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.
 
+
+A plain `hack down` takes over such a stop too, in the lost frontend's order:
+`down.before`, the stop with data retained, then `down.after`. If `down.after`
+fails there, `hack down` exits 1 with `E_LIFECYCLE_FAILED` and "The project is
+stopped and its data is kept, but its down.after hook failed". The project is
+stopped and nothing is pending, so no `hack down --recover` is needed: fix the
+hook before the next stop, and run `hack up` to start the project again.
+
 If a native-authored project's recovery was interrupted and its pool stopped,
 `hack ps` reports the stopped pool and pending recovery. In JSON,
 `status` is `runtime_not_running`, `recovery_pending` is true, and `items`
@@ -446,6 +506,44 @@ than deleted, and started again from its new path, has processes that name only 
 new path, so this check cannot see it; in that case release again from the moved
 home afterwards.
 
+## Runtime helper, parallel lifecycle and fast sleep/wake
+
+Native commands automatically reuse a short-lived resident `hack-runtime-service`
+helper per native home. It starts on demand during `hack up`, `hack ps`,
+`hack exec`, and `hack down`, keeps warm runtime connections ready between
+commands, and exits automatically after 15 seconds of idle time. Each request
+verifies the helper's build identity, so upgrading or rolling back `hack`
+replaces an older resident helper without manual intervention.
+
+Multi-service Compose-format projects start independent services in parallel
+dependency waves (respecting `depends_on` ordering) and stop containers in
+parallel during `hack down`. After `hack down` stops a project, the native pool
+VM stays warm for the next `hack up` while automatically returning freed guest
+memory to macOS; run `hack runtime down` when you want to stop the pool VM
+itself.
+
+### Opt-in fast project sleep and wake (`HACK_NATIVE_SLEEP=1`)
+
+For Compose-format native projects, set `HACK_NATIVE_SLEEP=1` to pause a
+running project instead of stopping and removing its containers:
+
+```sh
+HACK_NATIVE_SLEEP=1 hack down --path /absolute/project
+HACK_NATIVE_SLEEP=1 hack up --detach --path /absolute/project
+```
+
+- `HACK_NATIVE_SLEEP=1 hack down` pauses the project's containers in place
+  while keeping its foreground graph owner, container memory, and HTTPS routes
+  warm. Down hooks and container teardown do not run during sleep.
+- `HACK_NATIVE_SLEEP=1 hack up` unpauses the sleeping containers and verifies
+  they are running again without recreating them.
+- Plain `hack down` (without `HACK_NATIVE_SLEEP=1`) always thaws any paused
+  containers before stopping and removing the project, releasing container
+  memory and running normal teardown.
+
+While a project is sleeping, its paused containers remain in guest memory until
+you stop it with plain `hack down` or stop the pool VM with `hack runtime down`.
+
 ## Back to Compose
 
 After `hack down` confirms the native project has stopped, switch its setting:
@@ -477,3 +575,7 @@ for elapsed startup time.
 Native `hack down` and `hack ps` accept the same two flags. `--timings` prints
 the command's timeline to stderr, so a `--json` result on stdout is unchanged.
 `--timings-file <file>` saves the joined `hack.timings/1` records as JSONL.
+
+The bundled VM can start with guest scripts larger than 4 KiB. Each script,
+its stdin and the command metadata must fit in a single negotiated frame
+with a 64 KiB ceiling. Oversized requests report `guest_command_too_large`.

@@ -73,16 +73,25 @@ export type NativeAuthoredRoute = {
   readonly port: number;
 };
 /**
- * The address of a ready run's published route (HACK-3013): its hostname on
- * the HTTPS port the machine serves native routes on, written without the
- * port when that is 443. Undefined when the run published no route or the
- * machine has no native HTTPS port, so no address is invented. Pure.
+ * The address of a ready run's published route (HACK-3013): one of its
+ * hostnames on the HTTPS port the machine serves native routes on, written
+ * without the port when that is 443. A route with more than one host
+ * (HACK-3048) gives `preferred`, the host `hack open` gives, when the run
+ * serves it, and its first host otherwise. Undefined when the run published
+ * no route or the machine has no native HTTPS port, so no address is
+ * invented. Pure.
  */
 export function nativeAuthoredRouteAddress(opts: {
   readonly route: NativeAuthoredRoute | undefined;
   readonly httpsPort: number | null | undefined;
+  /** The host to show when the route serves it. */
+  readonly preferred?: string;
 }): string | undefined {
-  const hostname = opts.route?.hostnames[0];
+  const hostnames = opts.route?.hostnames ?? [];
+  const hostname =
+    opts.preferred !== undefined && hostnames.includes(opts.preferred)
+      ? opts.preferred
+      : hostnames[0];
   const port = opts.httpsPort;
   if (
     hostname === undefined ||

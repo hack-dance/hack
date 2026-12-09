@@ -48,7 +48,7 @@ const {
   fixture,
   artifacts,
   failure,
-  macTest,
+  nativeHostTest,
   confirmTestGroupAbsent,
   slowCompilerOnce,
   groupEnded,
@@ -449,7 +449,7 @@ test("authored startup keeps validated configuration findings and drops malforme
   expect(malformed.message).not.toContain(CANARY);
 });
 
-macTest(
+nativeHostTest(
   "authored up preserves a configuration refusal larger than 8 KiB before reservation",
   async () => {
     const selected = await fixture({
@@ -485,7 +485,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "HACK-1272: a consumer refused before journal reservation retires its exact start intent",
   async () => {
     // next.5 host repro: a repository@digest image passes planning, then the
@@ -530,7 +530,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-3012: a start its graph owner ended names the owner's cause, with the image the project names",
   async () => {
     // The owner's failure reaches the start error through the whole pipeline:
@@ -568,7 +568,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-3012: a sentence the runtime did not mark as fixed is never repeated as the owner's cause",
   async () => {
     // The same failure then names its code and nothing else.
@@ -593,7 +593,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-1272: down --recover retires only a provably unreserved retained start",
   async () => {
     // Reproduce the next.5 retained state: inspection named the absent journal
@@ -706,7 +706,7 @@ test("startup diagnostics accept only closed compiler codes", () => {
   expect(JSON.stringify(unknown)).not.toContain(CANARY);
 });
 
-macTest(
+nativeHostTest(
   "compiler input refusal retains a closed stage/code without reserving a runtime",
   async () => {
     const selected = await fixture({ compilerFailure: true });
@@ -734,7 +734,7 @@ async function runtimeRequests(calls: string): Promise<string[]> {
     .map((line) => (JSON.parse(line) as string[]).slice(2, 5).join(" "));
 }
 
-macTest(
+nativeHostTest(
   "HACK-3007: a start boots a stopped runtime after review, then serves on it",
   async () => {
     const selected = await fixture({
@@ -776,7 +776,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-3007: a runtime that cannot be started refuses before the startup intent, with the runtime's code",
   async () => {
     const selected = await fixture({
@@ -817,7 +817,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "a runtime found stopped right before the startup intent refuses, so ps stays not_started",
   async () => {
     // The first status check could not be read, so nothing was started; the
@@ -852,7 +852,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "native frontend observes value-free digests of the delivered managed selection before ready",
   async () => {
     const selected = await fixture();
@@ -899,7 +899,7 @@ for (const option of [
   "foreignPlan",
   "foreignNamespace",
 ] as const) {
-  macTest(
+  nativeHostTest(
     `native frontend ${option} refuses before reservation or private delivery`,
     async () => {
       const selected = await fixture({ [option]: true });
@@ -922,7 +922,7 @@ for (const option of [
   );
 }
 
-macTest(
+nativeHostTest(
   "native frontend cancellation awaits owned cleanup after ready publication",
   async () => {
     const selected = await fixture();
@@ -975,7 +975,7 @@ test("invalid or pre-canceled native frontend selection has no input or runtime 
   expect(await readdir(selected.scope.projectDir)).not.toContain(".internal");
 });
 
-macTest(
+nativeHostTest(
   "asynchronous exit observation cannot leak diagnostics or replace confirmed cleanup",
   async () => {
     const selected = await fixture();
@@ -998,7 +998,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "authored four-phase hooks execute once around ready/Removed and ordinary down uses the live owner",
   async () => {
     const selected = await fixture({ finiteHooks: true });
@@ -1037,7 +1037,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "authored semantic drift after up.before refuses before reservation or native execution",
   async () => {
     const selected = await fixture({
@@ -1073,7 +1073,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "no-host storage generations use the live stop owner and preserve data across down/up",
   async () => {
     const selected = await fixture({ storage: true, liveStop: true });
@@ -1116,7 +1116,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-1458: a startup compiler call may outlast the compiler's 10 s default while the startup deadline remains",
   async () => {
     const selected = await fixture({ noManaged: true });
@@ -1144,7 +1144,7 @@ for (const proof of [
   "hard-canceled",
   "unconfirmed-group",
 ] as const) {
-  macTest(
+  nativeHostTest(
     `pre-Ready host retirement requires settled authenticated removal: ${proof}`,
     async () => {
       const selected = await fixture({
@@ -1251,7 +1251,7 @@ for (const proof of [
 
 // HACK-1458 item 4: a failed case must not leave the stand-in groups running.
 // Bun runs this body outside `cases.test`, because the guarded case fails here.
-bunTest.skipIf(process.platform !== "darwin")(
+bunTest.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
   "HACK-1458: a failed case ends the stand-in mux groups it left running",
   async () => {
     let group: number | undefined;
@@ -1304,7 +1304,7 @@ bunTest.skipIf(process.platform !== "darwin")(
 // select (it needs the interrupted lock of a dead owner), so `hack down`, `up -d`
 // and `exec` all refused. It now ends as a crash would: every record, the
 // settlement proof and the admission lock are still in place when it exits.
-macTest(
+nativeHostTest(
   "HACK-2715 review round 2: a ready live-stop owner whose pool boot ended exits as a crash would, keeping its records and admission lock",
   async () => {
     const selected = await fixture({
@@ -1366,7 +1366,7 @@ macTest(
 // live-stop records with the run still up, so `hack down` and `hack up` both
 // refused until the pool was forced down. It now ends as a crash would, as for
 // an ended pool boot, so the dead-owner recovery can select the run.
-macTest(
+nativeHostTest(
   "HACK-2908: a ready live-stop owner whose graph owner was killed exits as a crash would, keeping its records and admission lock",
   async () => {
     const selected = await fixture({
@@ -1417,7 +1417,7 @@ macTest(
 // as the no-host regression. It now ends as a crash would too, keeping the hook
 // owner journal, the ready and start records and the admission lock for the
 // dead-owner recovery, with no down hook run on the ended pool.
-macTest(
+nativeHostTest(
   "HACK-2715 review round 4: a hook project's owner whose pool boot ended exits as a crash would, keeping its hook journal and admission lock",
   async () => {
     const selected = await fixture({
@@ -1468,7 +1468,7 @@ macTest(
 // not unwind and release the admission lock: the owner still ends as a crash
 // would, and the recovery's own check of the graph group refuses until the
 // group is gone, before it retires anything.
-macTest(
+nativeHostTest(
   "HACK-2715 review round 5: an unsettled graph group still ends the pool-ended hook owner as a crash would, and its recovery waits for the group",
   async () => {
     const selected = await fixture({
@@ -1576,7 +1576,7 @@ async function imageSources(path: string): Promise<unknown[]> {
     .map((line) => JSON.parse(line) as unknown);
 }
 
-macTest(
+nativeHostTest(
   "HACK-3008: a start resolves a tag to a content ID before the plan, and the review binds it",
   async () => {
     const selected = await fixture({
@@ -1640,7 +1640,35 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
+  "HACK-3032: a start says when the runtime downloads an image, before the line that it is ready",
+  async () => {
+    const selected = await fixture({
+      image: "busybox:1.37.0",
+      imagePull: "downloads",
+      runtimeStopped: true,
+      runtimeUp: "starts",
+    });
+    const lines: string[] = [];
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      pool: { notice: () => undefined },
+      images: { notice: (line) => lines.push(line), env: {} },
+      onReady: () => undefined,
+    });
+    expect(code).toBe(0);
+    expect(lines).toEqual([
+      "Resolving 1 image reference.",
+      "Image busybox:1.37.0: not in the native VM; pulling it.",
+      `Image busybox:1.37.0: ready, resolved to sha256:${"3".repeat(64)}`,
+    ]);
+  },
+  CASE_TIMEOUT_MS
+);
+
+nativeHostTest(
   "HACK-3008: an image its registry does not have ends the start before the plan, by name, with nothing reserved",
   async () => {
     const selected = await fixture({
@@ -1695,7 +1723,79 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+// HACK-3046: Ctrl-C reaches the frontend and the runtime request it waits for
+// together. The stand-in request ends itself by the signal and the frontend
+// receives none, so its own signal is never aborted: the order in which the
+// start used to report a failed startup instead of the cancel.
+for (const stopSignal of ["SIGINT", "SIGTERM"] as const) {
+  nativeHostTest(
+    `HACK-3046: an image download ended by ${stopSignal} before the frontend saw the signal is a canceled start with nothing reserved`,
+    async () => {
+      const selected = await fixture({
+        image: "busybox:1.37.0",
+        runtimeStopped: true,
+        runtimeUp: "starts",
+        requestEndedBySignal: { request: "ensure-image", signal: stopSignal },
+      });
+      const controller = new AbortController();
+      const error = await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run,
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+          signal: controller.signal,
+          pool: { notice: () => undefined },
+          images: { notice: () => undefined, env: {} },
+        }),
+        "not-started"
+      );
+      expect(controller.signal.aborted).toBe(false);
+      expect(error).toMatchObject({ stage: "images", canceled: true });
+      expect(await runtimeRequests(selected.calls)).toEqual([
+        "runtime admit-image --reference",
+        "runtime status --json",
+        "runtime up --json",
+        "runtime ensure-image --reference",
+      ]);
+      expect(await Bun.file(selected.delivery).exists()).toBe(false);
+      expect(await artifacts(selected.scope)).toEqual([]);
+    },
+    CASE_TIMEOUT_MS
+  );
+
+  nativeHostTest(
+    `HACK-3046: a start of the native VM ended by ${stopSignal} before the frontend saw the signal is a canceled start with nothing reserved`,
+    async () => {
+      const selected = await fixture({
+        runtimeStopped: true,
+        requestEndedBySignal: { request: "up", signal: stopSignal },
+      });
+      const controller = new AbortController();
+      const error = await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run,
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+          signal: controller.signal,
+          pool: { notice: () => undefined },
+        }),
+        "not-started"
+      );
+      expect(controller.signal.aborted).toBe(false);
+      expect(error).toMatchObject({ stage: "runtime-start", canceled: true });
+      expect(await runtimeRequests(selected.calls)).toEqual([
+        "graph native plan",
+        "runtime status --json",
+        "runtime up --json",
+      ]);
+      expect(await Bun.file(selected.delivery).exists()).toBe(false);
+      expect(await artifacts(selected.scope)).toEqual([]);
+    },
+    CASE_TIMEOUT_MS
+  );
+}
+
+nativeHostTest(
   "HACK-3008: a reference form the runtime refuses ends the start before the VM is started",
   async () => {
     const selected = await fixture({
@@ -1731,7 +1831,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-3008: a reference this frontend refuses makes no runtime request at all",
   async () => {
     const selected = await fixture({

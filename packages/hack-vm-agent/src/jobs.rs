@@ -4,6 +4,8 @@ use std::{
     io::{self, PipeReader, PipeWriter, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub const CAP: usize = 65536;
@@ -229,6 +231,21 @@ impl Job {
             Stream::Stderr => self.stderr.read(offset),
         }
     }
+
+    /// Terminate the job's process group (`SIGTERM`, escalating to `SIGKILL` after `grace`)
+    /// and synchronously reap the leader child before returning.
+    pub fn terminate_and_reap(&mut self, grace: Duration) {
+        self.refresh();
+        if !self.finished() {
+            let _ = self.signal(Signal::Terminate);
+            let deadline = Instant::now() + grace;
+            while !self.finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+                self.refresh();
+            }
+        }
+        let _ = self.release();
+    }
 }
 
 #[cfg(test)]
@@ -236,7 +253,12 @@ mod tests {
     use super::*;
     #[test]
     fn already_reaped_leader_loses_signal_authority() {
-        let mut job = Job::start(vec!["/bin/true".into()], vec![], "/".into(), vec![]);
+        let true_bin = if std::path::Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+        let mut job = Job::start(vec![true_bin.into()], vec![], "/".into(), vec![]);
         job.leader.as_mut().unwrap().wait().unwrap();
         job.refresh();
         assert_eq!(job.inspect(), Response::Unknown {});

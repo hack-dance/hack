@@ -110,7 +110,7 @@ outcome is uncertain. See [native commands and limits](../native/limits.md).
 After next.29, the runtime on `next` pins SmolVM `1.35.4-hack.1`, a patched
 build published by Hack. It drains queued output before closing the connection.
 This fixes lost tails from `docker exec` on the native engine and from native
-exec and attach streams (HACK-2766). Managed `hack-next` versions have separate native homes. If a manual bundle
+exec and attach streams. Managed `hack-next` versions have separate native homes. If a manual bundle
 reuses a home with the older pin, setup or start offers the provider update.
 A live project, pending recovery or open session blocks the in-place update. See
 [provider versions and the workaround for older bundles](prereleases.md#known-issues).

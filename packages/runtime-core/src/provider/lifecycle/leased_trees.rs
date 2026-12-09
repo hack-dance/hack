@@ -39,20 +39,29 @@ pub(super) fn recheck(
     _lease: &state::Lock,
     proven: &mut BTreeMap<String, tree_witness::Proven>,
 ) -> Result<(), CandidateError> {
-    let pins = [
-        (tree_witness::SMOLVM, &artifact::SMOLVM),
-        (tree_witness::ENGINE, &artifact::ENGINE),
-    ];
+    let check_smolvm = super::super::vm_backend::VmBackendKind::from_environment()?
+        == super::super::vm_backend::VmBackendKind::SmolVm
+        || proven.contains_key(tree_witness::SMOLVM);
+    let mut pins: Vec<(&str, &artifact::TreePin)> = Vec::with_capacity(2);
+    if check_smolvm {
+        pins.push((tree_witness::SMOLVM, &artifact::SMOLVM));
+    }
+    pins.push((tree_witness::ENGINE, &artifact::ENGINE));
     // Paths and pins before any walk, as `running_start::verify_trees`: an aliased tree
     // refuses without being followed, and a record for another pin keeps its diagnostic.
-    let [smolvm_record, engine_record] =
-        pins.map(|(_, pin)| artifact::verify_record(candidate, pin));
-    let anchors = [smolvm_record?.tree_sha256, engine_record?.tree_sha256];
-    let [smolvm_metadata, engine_metadata] = pins
-        .map(|(_, pin)| tree_witness::qualified_digest(&artifact::tree_root(candidate, pin), None));
-    let metadata = [smolvm_metadata?, engine_metadata?];
-    // Metadata is trusted only when both trees are on a qualified filesystem; one walk gives
-    // the digest and the qualification.
+    let mut anchors = Vec::with_capacity(pins.len());
+    for (_, pin) in &pins {
+        anchors.push(artifact::verify_record(candidate, pin)?.tree_sha256);
+    }
+    let mut metadata = Vec::with_capacity(pins.len());
+    for (_, pin) in &pins {
+        metadata.push(tree_witness::qualified_digest(
+            &artifact::tree_root(candidate, pin),
+            None,
+        )?);
+    }
+    // Metadata is trusted only when every checked tree is on a qualified filesystem; one walk
+    // gives the digest and the qualification.
     let qualified = metadata.iter().all(Option::is_some);
     for (((name, pin), metadata), anchor) in pins.into_iter().zip(metadata).zip(anchors) {
         let stands = qualified

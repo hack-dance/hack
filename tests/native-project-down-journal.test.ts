@@ -166,9 +166,9 @@ test("down on a live graph skips a down.before the frontend already completed", 
   expect(recorded.calls).toEqual([
     "inspect",
     // The lock-free owner selection asks whether the run's pool boot ended
-    // (HACK-2715 review round 6); no hint here, so the hooks run as before.
+    // (HACK-2715 review round 6); no hint here, so down.before is checked and
+    // skipped without a redundant post-hook inspect.
     "foreground-owner",
-    "inspect",
     "cleanup",
     "inspect",
     "retire-host",

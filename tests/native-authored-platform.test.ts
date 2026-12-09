@@ -22,6 +22,9 @@ const SUPPORTED_ON_MACOS: readonly AuthoredForm[] = [
   { operation: "up" },
   { operation: "up", profiles: ["dev"], overlay: "staging" },
   { operation: "down" },
+  // HACK-3003: a stop and a recovery print their result as one JSON value.
+  { operation: "down", json: true },
+  { operation: "down", recover: true, json: true },
   { operation: "restart" },
   // HACK-2927: a detached restart through the launcher.
   { operation: "restart", json: true },
@@ -66,8 +69,8 @@ test.each([
 });
 
 test.each([
-  { operation: "down", json: true },
-  { operation: "down", recover: true, json: true },
+  { operation: "down", json: true, profiles: ["jobs"] },
+  { operation: "down", recover: true, json: true, overlay: "staging" },
   { operation: "restart", services: ["web"] },
   { operation: "restart", unsupportedOptions: true, json: true },
   { operation: "logs" },

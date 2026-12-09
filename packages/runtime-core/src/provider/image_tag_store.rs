@@ -224,6 +224,28 @@ pub(super) fn protect_service_image(candidate: &Candidate, id: &str) -> Result<(
     state::private_directory(&service_pins(candidate).join(id))
 }
 
+/// Read-only check for whether an immutable service image ID is already pinned.
+/// Warm service probes use this instead of [`protect_service_image`] so they
+/// remain strictly effect-free before returning.
+pub(super) fn is_service_image_protected(
+    candidate: &Candidate,
+    id: &str,
+) -> Result<bool, CandidateError> {
+    if !matches!(normalize(id), Ok(ImageReference::ImageId(_))) {
+        return Err(invalid());
+    }
+    let path = service_pins(candidate).join(id);
+    crate::reject_aliased_state(&path)?;
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(state::io(error)),
+        Ok(_) => {
+            state::check_private_directory(&path)?;
+            Ok(true)
+        }
+    }
+}
+
 /// Current selections are retained even after their registry freshness expires.
 pub(super) fn protected_image_ids(
     candidate: &Candidate,
@@ -436,6 +458,54 @@ pub(super) fn fallback_reason(error: &CandidateError) -> String {
         .as_deref()
         .unwrap_or("registry_refresh_failed")
         .into()
+}
+
+/// Read-only warm tag lookup: returns `Ok(Some(resolution))` when a recorded tag
+/// selection satisfies the current policy without acquiring any writer lock or
+/// contacting a registry; otherwise returns `Ok(None)` so callers fall back.
+pub(super) fn resolve_warm(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    platform: PlatformPolicy,
+) -> Result<Option<TagResolution>, CandidateError> {
+    if policy.tag_mode == ImageTagMode::Refresh {
+        return Ok(None);
+    }
+    let named = tag(reference, policy)?;
+    let canonical = named.canonical();
+    let root = record_directory(candidate, &canonical);
+    let path = root.join("resolution.json");
+    crate::reject_aliased_state(&root)?;
+    let Some(entry) = measure(Step::ImageTagRecord, None, |_| read(&path, &named))? else {
+        return Ok(None);
+    };
+    let command_pin = policy.command_image_pin.as_deref();
+    if policy.tag_mode == ImageTagMode::Offline {
+        let Ok(resolution) = entry.resolution(&named, platform, TagSource::Offline) else {
+            return Ok(None);
+        };
+        if command_pin.is_some_and(|expected| resolution.pinned_reference != expected) {
+            return Ok(None);
+        }
+        return Ok(Some(resolution));
+    }
+    let opened_at = epoch_seconds()?;
+    let matches = entry.selection(platform).is_some_and(|selection| {
+        let (digest, resolved_at) = entry.selection_identity(selection);
+        match command_pin {
+            Some(expected) => pin(&named, digest) == expected,
+            None => opened_at
+                .checked_sub(resolved_at)
+                .is_some_and(|age| age < policy.tag_ttl_seconds),
+        }
+    });
+    if !matches {
+        return Ok(None);
+    }
+    entry
+        .resolution(&named, platform, TagSource::Recorded)
+        .map(Some)
 }
 
 fn resolve_pending(

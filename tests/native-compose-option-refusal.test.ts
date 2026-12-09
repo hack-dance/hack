@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   composeUpUsageRefusal,
   composeUpWaitRefusal,
+  DOWN_RECOVER_REMOVE_DATA_REFUSAL,
   givenOptionNames,
   nativeComposeOptionRefusal,
   UP_WAIT_ON_COMPOSE_REFUSAL,
@@ -18,6 +19,7 @@ test("accepts plain and detached up, and the saved commands without options", ()
     { operation: "down", recover: true },
     { operation: "ps" },
     { operation: "logs", logFormat: "plain" },
+    { operation: "logs", logFormat: "json" },
     { operation: "exec", refusedOptions: [], unsupportedOptions: false },
   ] as const) {
     expect(nativeComposeOptionRefusal(input)).toBeNull();
@@ -45,6 +47,56 @@ test("names every refused flag once", () => {
   );
 });
 
+test("down --remove-data takes --remove-data and --yes and still refuses the rest (HACK-3019)", () => {
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      removeData: true,
+      unsupportedOptions: true,
+      refusedOptions: ["--remove-data", "--yes"],
+    })
+  ).toBeNull();
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      removeData: true,
+      unsupportedOptions: true,
+      refusedOptions: ["--remove-data", "--timeout", "--yes"],
+    })
+  ).toBe(
+    "hack down: --timeout is not supported for a native-format project on the Compose backend yet."
+  );
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      removeData: true,
+      recover: true,
+      refusedOptions: ["--remove-data"],
+    })
+  ).toBe(DOWN_RECOVER_REMOVE_DATA_REFUSAL);
+  expect(DOWN_RECOVER_REMOVE_DATA_REFUSAL).not.toMatch(INTERNAL_WORDS);
+  // --yes alone confirms nothing, and other commands never take the flags.
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "down",
+      unsupportedOptions: true,
+      refusedOptions: ["--yes"],
+    })
+  ).toBe(
+    "hack down: --yes is not supported for a native-format project on the Compose backend yet."
+  );
+  expect(
+    nativeComposeOptionRefusal({
+      operation: "up",
+      removeData: true,
+      unsupportedOptions: true,
+      refusedOptions: ["--remove-data"],
+    })
+  ).toBe(
+    "hack up: --remove-data is not supported for a native-format project on the Compose backend yet."
+  );
+});
+
 test("a caller that cannot name its flag still gets a plain line", () => {
   expect(
     nativeComposeOptionRefusal({ operation: "exec", unsupportedOptions: true })
@@ -61,15 +113,12 @@ test("a service argument names the whole-project command", () => {
   );
 });
 
-test("a structured log format names its flag and the plain form", () => {
-  expect(
-    nativeComposeOptionRefusal({ operation: "logs", logFormat: "json" })
-  ).toBe(
-    "hack logs: --json is not supported for a native-format project on the Compose backend yet. Run hack logs for plain lines."
-  );
+test("--pretty logs name the flag and the two forms that work", () => {
   expect(
     nativeComposeOptionRefusal({ operation: "logs", logFormat: "pretty" })
-  ).toContain("--pretty");
+  ).toBe(
+    "hack logs: --pretty is not supported for a native-format project on the Compose backend yet. Run hack logs for plain lines or hack logs --json for records."
+  );
 });
 
 test("env and profile on a saved command name the given flags only", () => {
@@ -100,7 +149,7 @@ test("no refusal uses internal words", () => {
   const lines = [
     nativeComposeOptionRefusal({ operation: "up", unsupportedOptions: true }),
     nativeComposeOptionRefusal({ operation: "up", services: ["web"] }),
-    nativeComposeOptionRefusal({ operation: "logs", logFormat: "json" }),
+    nativeComposeOptionRefusal({ operation: "logs", logFormat: "pretty" }),
     nativeComposeOptionRefusal({ operation: "exec", overlay: "x" }),
     nativeComposeOptionRefusal({ operation: "ps", recover: true }),
   ];

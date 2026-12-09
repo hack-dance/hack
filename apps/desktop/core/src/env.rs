@@ -516,7 +516,7 @@ pub fn fixture(name: &str) -> EnvView {
         // Several overlays, long names, a scoped secret, and a
         // required name that is missing.
         "env-overlays" | "env-running" | "env-locked" | "env-missing" | "env-long" | "env-edit"
-        | "env-revealed" => {
+        | "env-revealed" | "env-declare" => {
             let key_state = if name == "env-locked" {
                 "missing"
             } else {

@@ -6,6 +6,72 @@ The authored schemas, published by the config compiler, describe project and loc
 
 A valid document shape does not establish runtime admission or provider availability. Defaults here are JSON-schema defaults, not promises of a running service. Requiredness is relative to the containing object or union variant: an optional parent remains optional. Dynamic maps are not a closed list of project-defined names. Definition names are authoring types, not internal transport APIs.
 
+## Where the project document lives
+
+A project has one native project document, in either file:
+
+- `.hack/hack.config.json` with a top-level `schema_version` key. Hack decides by that key, not by
+  the file name: a `hack.config.json` without `schema_version` is the legacy file and keeps working
+  exactly as before, including one that is not valid JSON.
+- `.hack/hack.project.json`, the earlier native file name, which Hack still reads.
+
+The native document stands alone. Hack refuses project commands with `E_NATIVE_PROJECT_CONFLICT`
+when both files are native, or when a native document sits beside an authored
+`docker-compose.yml`, a legacy `hack.config.json` or `hack.toml` in `.hack/` or `.dev/`. Only
+`.hack/` holds a native document; `.dev/hack.config.json` is always legacy.
+
+## Project settings
+
+The native document carries the legacy `hack.config.json` settings under the same top-level names. They have the meaning they have in the legacy file. The compiler checks their shape and leaves them out of the plan, so they never change workload identity or the semantic hash.
+
+| Key | Shape |
+| --- | --- |
+| `runtime` | `{ engine: "compose" \| "native" }` |
+| `min_cli_version` | string. Required when `tools` or `requires` is set. |
+| `dev_host` | string |
+| `internal` | `{ dns?, tls?: boolean, extra_hosts?: { [host]: address } }` |
+| `oauth` | `{ enabled?: boolean, tld?: string }` |
+| `sessions` | `{ mux?: "auto" \| "tmux" \| "none" }` |
+| `logs` | `{ follow_backend?, snapshot_backend?: "compose" \| "loki", clear_on_down?: boolean, retention_period?: string }` |
+| `tools` | `{ [tool]: { bins (at least one), version?, install?, optional?, lose?, always?, os?: { [os]: { bins?, version?, install? } } } }` |
+| `requires` | `{ [name]: { kind: "aws-sso", profile, tools? } \| { kind: "gcloud-adc", tools? } \| { check, login, tools? } }`, where `check` and `login` are non-empty argument lists |
+| `native` | `{ sourceLimitMiB?: 1–512, startTimeoutSeconds?: 60–600 }` |
+| `localDirectories` | Up to 32 distinct relative paths with no `.` or `..` segments, not under `.git` or `.hack`, none inside another (the legacy rule) |
+
+Every settings object is strict: an unknown key is refused with `unknown_field`, and `null` is not a value. In `requires`, an entry must match exactly one of its three forms, so an unknown key there is refused at the entry (`invalid_shape` at `/requires/<name>`).
+
+The only open maps are those keyed by names the user chooses, which are open in the legacy schema too: tool names in `tools`, OS names in `tools.<name>.os`, requirement names in `requires`, and host names in `internal.extra_hosts`.
+
+The compiler also applies the legacy reader's rules, so a native document is never wider than a legacy one:
+- Tool, OS, requirement and profile names, every `bins` entry, and the first word of `check` and `login` use letters, digits, `.`, `_` or `-`, starting with a letter or digit.
+- Text values are non-empty, and no argument contains control characters.
+- `min_cli_version` is SemVer.
+- Every tool named in `requires.<name>.tools` is declared under `tools`.
+
+These rules, and the `localDirectories` rules about segment length and nesting, are checked by the compiler; the JSON schema cannot express them.
+
+Hack reads these settings through one accessor that accepts either format. For a native project, today:
+
+| Setting | Native project |
+| --- | --- |
+| `runtime.engine` | Selects the engine, from either native file. |
+| `sessions.mux` | Used for native host processes. |
+| `native.sourceLimitMiB` | Used by the native backend, from `hack.project.json` or `hack.config.json`. |
+| `localDirectories` | Accepted. As before, Hack says that native projects do not apply it yet. |
+| `min_cli_version`, `tools`, `requires` | On the Compose backend, the shared prerequisite check runs before `up`, `restart` and `run`, after usage errors and before any other output, with the same codes and messages as the legacy file: a newer `min_cli_version` or a `requires` entry naming an undeclared tool refuses the command. On the native backend, the native compiler still validates their shape and tool references, but this shared check and its diagnostics, including the `min_cli_version` floor, do not run yet, for either format. As in legacy, `requires` checks run only for selected remote targets, and native projects have no remotes. |
+| `dev_host` | Sets the project origin (`https://<dev_host>`, and `https://<branch>.<dev_host>` for a branch instance), as in the legacy file, and the `HACK_DEV_HOST` runtime value. `routes.origin` wins when both are set; `config validate` and `config plan` say which one set the origin. Without `routes` it still sets `HACK_DEV_HOST`, but nothing is served, as before. Case is folded; it must be a domain, with no trailing dot. With `oauth` enabled it is also the base of the OAuth alias (see `oauth`). |
+| `oauth` | As in v4: when `enabled`, a `dev_host` of `<p>.hack` or `<p>.hack.local` gets the OAuth alias `https://<p>.hack.<tld>`, named `oauth`, branch-qualified like other hosts, and preferred by `open` (`auto`, and an explicit `--prefer auto` over a saved `dev`). Without `dev_host` the alias is `<name>.hack.<tld>` whatever the routing domain (v4 uses the checkout directory name there). `tld` is trimmed and lowercased, `gy` by default or when it is not one label; a label that cannot form a host (a trailing hyphen, all digits) gives no alias. A custom `dev_host` gets no alias. Unlike v4, `dev_host` is case-folded first, so `acme.HACK` gets an alias. A declared `routes.oauth_alias` wins, and an alias declared as `oauth` is selected in place of the derived one. Without `routes` it still sets `HACK_ALIAS_HOST`. `config validate` and `config plan` name the derived alias. |
+| `internal`, `logs` | Accepted and validated, but not applied yet. Native routing, startup and logs use the native document's own `routes`, `open` and workload settings. `up`, `restart` and human-readable `config validate` of a discovered project (not `--json` or `--file`) print one line per setting the document sets, naming the backend that does not apply it (for example `logs is set, not applied by the Compose backend for a native-format project yet.`). |
+| `native.startTimeoutSeconds` | On the native engine, the whole-start deadline of `up` and `restart` in seconds (at most 300 there; a larger value refuses with `E_CONFIG_INVALID` naming the cap, and `config validate` warns). `HACK_COMPOSE_STARTUP_TIMEOUT_MS` wins when set, and `config validate` says so. Stop and recovery keep the host budget. The Compose backend does not apply it and reports it like `internal` and `logs`. |
+
+Not carried over:
+
+- `default_env_config` becomes `environment.default_overlay`.
+- `compose` start and stop budgets have no native key yet. Convert refuses a project that sets them (`compose_budgets_not_carried`) rather than dropping them.
+- `remotes` is unsupported in v5 and has no native key. Convert refuses a non-empty `remotes` (`remotes_unsupported`) and drops an empty one.
+
+Each of these three is refused as an unknown key in a native document.
+
 ## Project document
 
 [Machine schema](../../../packages/config-compiler/generated/hack.project.schema.json). Each pointer identifies a field declaration in that schema, including definitions and union variants.

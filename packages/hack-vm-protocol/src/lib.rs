@@ -1,13 +1,41 @@
 //! Bounded binary messages for the guest agent and its host runtime client.
-//! See the crate README for the v1 field order, units, limits and transitions.
+//! See the crate README for field order, units, limits, capabilities and transitions.
 mod fields;
 use fields::*;
 use std::io::{Read, Write};
 
+/// Minimum usable frame payload size (including the seven-byte header) accepted during
+/// `Welcome` negotiation; large enough for routed headers and handle-bearing v1 commands.
+pub const MIN_USABLE_FRAME: usize = 128;
 /// Maximum payload, excluding the four-byte network-order length.
 pub const MAX_FRAME: usize = 65536;
+/// Maximum combined UTF-8 bytes carried by `ContainerRunResult` stdout/stderr fields.
+pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 61_440;
 /// Highest implemented command schema.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+
+/// Bootstrap configuration (mounts, networking, Rosetta, owner configuration).
+pub const CAP_BOOTSTRAP: u64 = 1 << 0;
+/// Container runtime daemon lifecycle management.
+pub const CAP_DAEMON: u64 = 1 << 1;
+/// Exposing and mounting Unix sockets across the guest boundary.
+pub const CAP_SOCKETS: u64 = 1 << 2;
+/// Native memory telemetry and reclaim RPCs (`MemoryStats`, `MemoryReclaim`).
+pub const CAP_MEMORY: u64 = 1 << 3;
+/// Clean shutdown and post-thaw wall-clock synchronization (`Shutdown`, `SyncClock`).
+pub const CAP_POWER: u64 = 1 << 4;
+/// Host filesystem event notifications to guest invalidation.
+pub const CAP_FS_NOTIFY: u64 = 1 << 5;
+/// Direct OCI container execution inside the guest on EROFS + OverlayFS (`ContainerRun`).
+pub const CAP_CONTAINER: u64 = 1 << 6;
+/// Bitmask of all implemented v2 capabilities.
+pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
+    | CAP_DAEMON
+    | CAP_SOCKETS
+    | CAP_MEMORY
+    | CAP_POWER
+    | CAP_FS_NOTIFY
+    | CAP_CONTAINER;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -115,6 +143,43 @@ pub enum Stream {
     Stdout,
     Stderr,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Supported container runtime daemon kinds (`CAP_DAEMON`).
+pub enum DaemonKind {
+    /// Docker engine daemon (`dockerd`).
+    Dockerd,
+    /// containerd runtime daemon (`containerd`).
+    Containerd,
+    /// BuildKit builder daemon (`buildkitd`).
+    Buildkitd,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Observed lifecycle state of a managed guest daemon (`CAP_DAEMON`).
+pub enum DaemonLifecycle {
+    /// No active daemon process is running.
+    Stopped,
+    /// Daemon process spawned and awaiting readiness.
+    Starting,
+    /// Daemon process is alive and its control socket is ready.
+    Running,
+    /// Graceful termination has been initiated and shutdown is in progress.
+    Quiescing,
+}
+
+/// Summary of a persistent managed container returned by `Response::ContainerPsResult` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerSummary {
+    /// Strict container identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Container PID 1 observed in the guest root PID namespace.
+    pub pid: u32,
+    /// Lifecycle state: `"running"`, `"frozen"`, or `"exited"`.
+    pub state: String,
+    /// Observed exit code (`0` while running/frozen, or exit code once exited).
+    pub exit_code: i32,
+    /// Current cgroup v2 `memory.current` usage in bytes (`0` if unavailable).
+    pub memory_current_bytes: u64,
+}
 
 /// Wire implementations are sealed; field limits apply before allocation.
 pub trait Message: private::Sealed + Sized {
@@ -211,6 +276,201 @@ macro_rules! field_doc {
     (handles) => {
         "Complete current inventory of unreleased handles."
     };
+    (total_kib) => {
+        "Total guest RAM in KiB."
+    };
+    (available_kib) => {
+        "Estimated available guest RAM in KiB."
+    };
+    (free_kib) => {
+        "Unused guest RAM in KiB."
+    };
+    (buffers_kib) => {
+        "Kernel buffer memory in KiB."
+    };
+    (cached_kib) => {
+        "Page cache memory in KiB."
+    };
+    (reclaimable_kib) => {
+        "Reclaimable kernel slab memory in KiB."
+    };
+    (psi_some_avg10_x100) => {
+        "10-second memory PSI 'some' average in hundredths of a percent (0-10000)."
+    };
+    (psi_full_avg10_x100) => {
+        "10-second memory PSI 'full' average in hundredths of a percent (0-10000)."
+    };
+    (sync_first) => {
+        "Flush dirty filesystem buffers before acting."
+    };
+    (drop_caches) => {
+        "Linux vm.drop_caches level (0 none, 1 pagecache, 2 dentries/inodes, 3 all)."
+    };
+    (compact) => {
+        "Trigger Linux vm.compact_memory after dropping caches."
+    };
+    (reclaimed_kib) => {
+        "Observed increase in available guest RAM in KiB."
+    };
+    (available_after_kib) => {
+        "Available guest RAM in KiB after reclaim."
+    };
+    (host_unix_ns) => {
+        "Host wall clock in Unix nanoseconds."
+    };
+    (guest_unix_ns) => {
+        "Guest wall clock in Unix nanoseconds after synchronization."
+    };
+    (tag) => {
+        "Virtiofs mount tag."
+    };
+    (guest_path) => {
+        "Absolute guest filesystem path."
+    };
+    (readonly) => {
+        "True when the mount must be read-only."
+    };
+    (mtu) => {
+        "Network interface MTU in bytes (576..=65535)."
+    };
+    (nameservers) => {
+        "Ordered list of DNS nameserver IP addresses."
+    };
+    (search_domains) => {
+        "Ordered list of DNS search domains."
+    };
+    (binfmt_path) => {
+        "Absolute guest path to the Rosetta x86_64 translator binary."
+    };
+    (expected_token) => {
+        "Expected guest owner token value."
+    };
+    (detail) => {
+        "Short bounded bootstrap status detail."
+    };
+    (kind) => {
+        "Container runtime daemon kind."
+    };
+    (socket_path) => {
+        "Absolute guest Unix socket path for the daemon."
+    };
+    (data_root) => {
+        "Absolute guest state/data root directory for the daemon."
+    };
+    (args) => {
+        "Additional discrete command-line arguments for the daemon."
+    };
+    (timeout_ms) => {
+        "Graceful quiesce wait budget in milliseconds."
+    };
+    (state) => {
+        "Observed daemon lifecycle state."
+    };
+    (pid) => {
+        "Observed guest daemon PID (0 when stopped)."
+    };
+    (vsock_port) => {
+        "Vsock port number (1..=u32::MAX-1)."
+    };
+    (mode) => {
+        "Unix socket file permission bits (0o600..=0o770, never world-accessible)."
+    };
+    (mount_tag) => {
+        "Virtiofs mount tag whose dentries should be revalidated."
+    };
+    (paths) => {
+        "Relative paths under the mount root to invalidate (no '..' or NUL)."
+    };
+    (count) => {
+        "Number of paths successfully revalidated/invalidated."
+    };
+    (device) => {
+        "Absolute guest block device path (e.g. /dev/vda)."
+    };
+    (fstype) => {
+        "Allowlisted block filesystem type (erofs, ext4, xfs, squashfs, iso9660)."
+    };
+    (id) => {
+        "Bounded container execution identifier ([a-zA-Z0-9_-]{1,64})."
+    };
+    (erofs_devices) => {
+        "Topmost-first ordered list of guest virtio-blk EROFS devices (/dev/vd[a-z]); index 0 is the highest OverlayFS lowerdir layer and the last entry is the base layer."
+    };
+    (workdir) => {
+        "Absolute container working directory inside the merged rootfs."
+    };
+    (memory_max_bytes) => {
+        "Optional cgroup v2 memory.max limit in bytes."
+    };
+    (max_output_bytes) => {
+        "Maximum captured bytes per stdout/stderr stream."
+    };
+    (exit_code) => {
+        "Observed container process exit code."
+    };
+    (stdout) => {
+        "Bounded captured UTF-8 container standard output."
+    };
+    (stderr) => {
+        "Bounded captured UTF-8 container standard error."
+    };
+    (erofs_mount_us) => {
+        "Elapsed microseconds spent mounting EROFS block layers."
+    };
+    (overlay_mount_us) => {
+        "Elapsed microseconds spent mounting tmpfs/OverlayFS rootfs."
+    };
+    (exec_us) => {
+        "Elapsed microseconds spent running the isolated container process."
+    };
+    (total_us) => {
+        "Total elapsed microseconds for the container run including cleanup."
+    };
+    (compact_memory) => {
+        "Trigger Linux vm.compact_memory after dropping caches."
+    };
+    (before_available_kb) => {
+        "Guest MemAvailable in KiB before trimming."
+    };
+    (after_available_kb) => {
+        "Guest MemAvailable in KiB after trimming."
+    };
+    (before_cached_kb) => {
+        "Guest Cached memory in KiB before trimming."
+    };
+    (after_cached_kb) => {
+        "Guest Cached memory in KiB after trimming."
+    };
+    (elapsed_us) => {
+        "Elapsed microseconds spent performing the operation."
+    };
+    (memory_max_mib) => {
+        "Optional cgroup v2 memory.max limit in MiB (0 means unlimited)."
+    };
+    (start_us) => {
+        "Total elapsed microseconds spent starting the persistent container."
+    };
+    (containers) => {
+        "Bounded list of persistent managed container summaries (max 64)."
+    };
+    (frozen) => {
+        "True when the container cgroup is frozen after the operation."
+    };
+    (grace_ms) => {
+        "Graceful SIGTERM wait budget in milliseconds before SIGKILL (0..=60000)."
+    };
+    (stop_us) => {
+        "Elapsed microseconds spent stopping and cleaning up the container."
+    };
+    (guest_port) => {
+        "Guest loopback TCP port (1..=65535)."
+    };
+    (active) => {
+        "True when the vsock-to-loopback TCP forwarder is actively listening."
+    };
+    (stopped) => {
+        "True when an active vsock-to-loopback TCP forwarder was stopped."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -254,7 +514,59 @@ messages!(Request,1;
     /// Discard a recorded result and retire the ID under the incarnation watermark.
     7=>Release{handle:Execution},
     /// List all unreleased handles owned by this agent.
-    8=>List{}
+    8=>List{},
+    /// Read guest memory and PSI telemetry (v2, requires `CAP_MEMORY`).
+    9=>MemoryStats{},
+    /// Reclaim guest page cache and slab memory (v2, requires `CAP_MEMORY`).
+    10=>MemoryReclaim{sync_first:Flag,drop_caches:DropCaches,compact:Flag},
+    /// Flush buffers and initiate graceful guest-agent shutdown (v2, requires `CAP_POWER`).
+    11=>Shutdown{sync_first:Flag},
+    /// Synchronize guest `CLOCK_REALTIME` to host Unix nanoseconds (v2, requires `CAP_POWER`).
+    12=>SyncClock{host_unix_ns:U64},
+    /// Mount a virtiofs share at `guest_path` (v2, requires `CAP_BOOTSTRAP`).
+    13=>ConfigureMount{tag:MountTag,guest_path:Directory,readonly:Flag},
+    /// Configure guest network MTU and `/etc/resolv.conf` (v2, requires `CAP_BOOTSTRAP`).
+    14=>ConfigureNetwork{mtu:Mtu,nameservers:Nameservers,search_domains:SearchDomains},
+    /// Register Rosetta x86_64 ELF translation via `binfmt_misc` (v2, requires `CAP_BOOTSTRAP`).
+    15=>EnableRosetta{binfmt_path:BinfmtPath},
+    /// Verify the guest owner token matches `expected_token` (v2, requires `CAP_BOOTSTRAP`).
+    16=>VerifyOwner{expected_token:OwnerToken},
+    /// Start a managed container runtime daemon without a shell (v2, requires `CAP_DAEMON`).
+    17=>DaemonStart{kind:DaemonKindCode,socket_path:Directory,data_root:Directory,args:DaemonArgs},
+    /// Query lifecycle state and PID of a managed daemon (v2, requires `CAP_DAEMON`).
+    18=>DaemonStatus{kind:DaemonKindCode},
+    /// Gracefully stop and quiesce a managed daemon (v2, requires `CAP_DAEMON`).
+    19=>DaemonQuiesce{kind:DaemonKindCode,timeout_ms:U32},
+    /// Expose a guest Unix socket to the host over a vsock port (v2, requires `CAP_SOCKETS`).
+    20=>ExposeUnixSocket{guest_path:Directory,vsock_port:VsockPort,mode:FileMode},
+    /// Mount a host vsock service as a guest Unix socket with exact mode (v2, requires `CAP_SOCKETS`).
+    21=>MountUnixSocket{guest_path:Directory,vsock_port:VsockPort,mode:FileMode},
+    /// Stop and remove a bridged Unix socket (v2, requires `CAP_SOCKETS`).
+    22=>RemoveSocket{guest_path:Directory},
+    /// Revalidate/invalidate guest dentries for changed paths under a mount (v2, requires `CAP_FS_NOTIFY`).
+    23=>InvalidatePaths{mount_tag:MountTag,paths:PathList},
+    /// Mount a virtio-blk disk device at `guest_path` with `fstype` (v2, requires `CAP_BOOTSTRAP`).
+    24=>MountDisk{device:BlockDevice,guest_path:Directory,fstype:FsType,readonly:Flag},
+    /// Execute an isolated OCI container directly inside the guest on EROFS + OverlayFS (v2, requires `CAP_CONTAINER`).
+    25=>ContainerRun{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_bytes:OptU64,timeout_ms:ContainerTimeoutMs,max_output_bytes:MaxOutputBytes},
+    /// Trim guest page cache and compact memory, reporting before/after memory stats and elapsed microseconds (v2, requires `CAP_MEMORY`).
+    26=>MemoryTrim{drop_caches:Flag,compact_memory:Flag},
+    /// Start a persistent isolated container on EROFS + OverlayFS (v2, requires `CAP_CONTAINER`).
+    27=>ContainerStart{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32},
+    /// Execute a command inside a running persistent container via `setns` (v2, requires `CAP_CONTAINER`).
+    28=>ContainerExec{id:ContainerId,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,timeout_ms:ContainerTimeoutMs,max_output_bytes:MaxOutputBytes},
+    /// List persistent managed containers and their live status/memory usage (v2, requires `CAP_CONTAINER`).
+    29=>ContainerPs{},
+    /// Freeze a running persistent container via cgroup v2 `cgroup.freeze` (v2, requires `CAP_CONTAINER`).
+    30=>ContainerFreeze{id:ContainerId},
+    /// Thaw a frozen persistent container via cgroup v2 `cgroup.freeze` (v2, requires `CAP_CONTAINER`).
+    31=>ContainerThaw{id:ContainerId},
+    /// Gracefully stop and clean up a persistent container (v2, requires `CAP_CONTAINER`).
+    32=>ContainerStop{id:ContainerId,grace_ms:ContainerGraceMs},
+    /// Forward host connections on `AF_VSOCK` `vsock_port` to guest `127.0.0.1:guest_port` (v2, requires `CAP_SOCKETS`).
+    33=>TcpForwardStart{vsock_port:ForwardVsockPort,guest_port:TcpPort},
+    /// Stop an active `AF_VSOCK`-to-loopback TCP forwarder (v2, requires `CAP_SOCKETS`).
+    34=>TcpForwardStop{vsock_port:ForwardVsockPort}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -286,8 +598,85 @@ messages!(Response,2;
     /// Invalid request or incompatible handshake.
     14=>Invalid{},
     /// Current unreleased handles, suitable for reconnect reconciliation.
-    15=>Handles{handles:Inventory}
+    15=>Handles{handles:Inventory},
+    /// Guest memory usage and fixed-point PSI averages (v2, `CAP_MEMORY`).
+    16=>MemoryStats{total_kib:U64,available_kib:U64,free_kib:U64,buffers_kib:U64,cached_kib:U64,reclaimable_kib:U64,psi_some_avg10_x100:PsiPercent,psi_full_avg10_x100:PsiPercent},
+    /// Guest memory reclaim outcome (v2, `CAP_MEMORY`).
+    17=>MemoryReclaimed{reclaimed_kib:U64,available_after_kib:U64},
+    /// Guest agent accepted shutdown and is exiting gracefully (v2, `CAP_POWER`).
+    18=>ShuttingDown{},
+    /// Guest `CLOCK_REALTIME` value after synchronization (v2, `CAP_POWER`).
+    19=>ClockSynced{guest_unix_ns:U64},
+    /// Guest bootstrap configuration step succeeded (v2, `CAP_BOOTSTRAP`).
+    20=>BootstrapOk{detail:Text<128>},
+    /// Observed daemon lifecycle state and PID (v2, `CAP_DAEMON`).
+    21=>DaemonState{state:DaemonLifecycleCode,pid:U32},
+    /// Guest Unix socket bridge is active with exact validated mode (v2, `CAP_SOCKETS`).
+    22=>SocketReady{guest_path:Directory,mode:FileMode},
+    /// Guest dentry invalidation count (v2, `CAP_FS_NOTIFY`).
+    23=>Invalidated{count:U32},
+    /// Direct container execution outcome with granular stage timings (v2, `CAP_CONTAINER`).
+    24=>ContainerRunResult{id:ContainerId,exit_code:ContainerExitCode,stdout:ContainerOutput,stderr:ContainerOutput,erofs_mount_us:U64,overlay_mount_us:U64,exec_us:U64,total_us:U64},
+    /// Guest memory trim outcome with before/after memory stats and elapsed time (v2, `CAP_MEMORY`).
+    25=>MemoryTrimResult{before_available_kb:U64,after_available_kb:U64,before_cached_kb:U64,after_cached_kb:U64,elapsed_us:U64},
+    /// Persistent container started and running in its isolated namespaces (v2, `CAP_CONTAINER`).
+    26=>ContainerStarted{id:ContainerId,pid:U32,erofs_mount_us:U64,overlay_mount_us:U64,start_us:U64},
+    /// Result of executing a command inside a running persistent container via `setns` (v2, `CAP_CONTAINER`).
+    27=>ContainerExecResult{exit_code:ContainerExitCode,stdout:ContainerOutputBytes,stderr:ContainerOutputBytes,exec_us:U64},
+    /// Current inventory of persistent managed containers (v2, `CAP_CONTAINER`).
+    28=>ContainerPsResult{containers:ContainerSummaryList},
+    /// Persistent container cgroup v2 freeze outcome (v2, `CAP_CONTAINER`).
+    29=>ContainerFreezeResult{id:ContainerId,frozen:Flag,elapsed_us:U64},
+    /// Persistent container cgroup v2 thaw outcome (v2, `CAP_CONTAINER`).
+    30=>ContainerThawResult{id:ContainerId,frozen:Flag,elapsed_us:U64},
+    /// Persistent container stop and cleanup outcome (v2, `CAP_CONTAINER`).
+    31=>ContainerStopped{id:ContainerId,exit_code:ContainerExitCode,stop_us:U64},
+    /// Active `AF_VSOCK`-to-loopback TCP forwarder status (v2, `CAP_SOCKETS`).
+    32=>TcpForwardStarted{vsock_port:ForwardVsockPort,guest_port:TcpPort,active:Flag},
+    /// Stopped `AF_VSOCK`-to-loopback TCP forwarder status (v2, `CAP_SOCKETS`).
+    33=>TcpForwardStopped{vsock_port:ForwardVsockPort,stopped:Flag}
 );
+
+impl Request {
+    /// Capability bit required to send or accept this request (`0` for base v1 requests).
+    pub const fn required_capability(&self) -> u64 {
+        match self {
+            Self::Hello { .. }
+            | Self::Facts {}
+            | Self::Start { .. }
+            | Self::Inspect { .. }
+            | Self::Signal { .. }
+            | Self::Output { .. }
+            | Self::Release { .. }
+            | Self::List {} => 0,
+            Self::MemoryStats {} | Self::MemoryReclaim { .. } | Self::MemoryTrim { .. } => {
+                CAP_MEMORY
+            }
+            Self::Shutdown { .. } | Self::SyncClock { .. } => CAP_POWER,
+            Self::ConfigureMount { .. }
+            | Self::MountDisk { .. }
+            | Self::ConfigureNetwork { .. }
+            | Self::EnableRosetta { .. }
+            | Self::VerifyOwner { .. } => CAP_BOOTSTRAP,
+            Self::DaemonStart { .. } | Self::DaemonStatus { .. } | Self::DaemonQuiesce { .. } => {
+                CAP_DAEMON
+            }
+            Self::ExposeUnixSocket { .. }
+            | Self::MountUnixSocket { .. }
+            | Self::RemoveSocket { .. }
+            | Self::TcpForwardStart { .. }
+            | Self::TcpForwardStop { .. } => CAP_SOCKETS,
+            Self::InvalidatePaths { .. } => CAP_FS_NOTIFY,
+            Self::ContainerRun { .. }
+            | Self::ContainerStart { .. }
+            | Self::ContainerExec { .. }
+            | Self::ContainerPs {}
+            | Self::ContainerFreeze { .. }
+            | Self::ContainerThaw { .. }
+            | Self::ContainerStop { .. } => CAP_CONTAINER,
+        }
+    }
+}
 
 /// Read one complete frame, distinguishing stream EOF from a truncated message.
 pub fn read_frame<T: Message>(mut stream: impl Read) -> Result<Frame<T>, Error> {

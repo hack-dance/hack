@@ -57,7 +57,7 @@ pub(crate) struct UsageTarget {
 }
 
 /// Why CPU and memory show a dash for a row, by the reason.
-pub(crate) const NATIVE_NOTE: &str = "Not reported for native projects yet (DESIGN.md R29)";
+pub(crate) const NATIVE_NOTE: &str = "Not reported for native projects yet";
 pub(crate) const NOT_RUNNING_NOTE: &str = "Not running";
 pub(crate) const NO_VALUE_NOTE: &str = "Docker reported no value in the last sample";
 
@@ -459,8 +459,15 @@ mod tests {
                 a.window_visible = false;
                 assert!(a.usage_target().is_none(), "hidden window");
                 a.window_visible = true;
-                a.set_tab(1, cx);
-                assert!(a.usage_target().is_none(), "logs tab");
+                // Builds with the drawer have no Logs tab (logs are in the drawer).
+                #[cfg(not(hack_terminal))]
+                {
+                    a.set_tab(1, cx);
+                    assert!(a.usage_target().is_none(), "logs tab");
+                    a.set_tab(0, cx);
+                }
+                a.set_tab(2, cx);
+                assert!(a.usage_target().is_none(), "env tab");
                 a.set_tab(0, cx);
                 a.pane = Pane::Doctor;
                 assert!(a.usage_target().is_none(), "another pane");

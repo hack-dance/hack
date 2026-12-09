@@ -84,7 +84,7 @@ pub(super) struct JobCommand {
 }
 const PRIVATE_LIMIT: usize = crate::provider::managed_environment::MAX_INPUT_BYTES;
 // JSON string escaping may double the selected input and private environment.
-pub(super) const REQUEST_LIMIT: usize = 4 * PRIVATE_LIMIT + 32 * 1024;
+pub(in crate::provider::graph) const REQUEST_LIMIT: usize = 4 * PRIVATE_LIMIT + 32 * 1024;
 // Append may also forward the normalized review for the whole graph.
 const APPEND_REQUEST_LIMIT: usize = REQUEST_LIMIT + 2 * crate::project::yaml::MAX_BYTES;
 
@@ -96,7 +96,7 @@ pub(super) struct RestoreRequest {
     pub environment: PrivateText,
 }
 
-pub(super) struct PrivateText(String);
+pub(in crate::provider::graph) struct PrivateText(String);
 impl PrivateText {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CandidateError> {
         if bytes.is_empty() || bytes.len() > PRIVATE_LIMIT {
@@ -1036,7 +1036,7 @@ pub(in crate::provider::graph) fn fixture_next_publication(candidate: &Candidate
     super::super::acknowledged_publisher::require_no_pending_missing_lock(candidate, run).unwrap();
     publication.finish().unwrap();
 }
-pub(super) struct Publication {
+pub(in crate::provider::graph) struct Publication {
     listener: UnixListener,
     pin: Pin,
     _lock: state::Lock,

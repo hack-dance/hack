@@ -13,6 +13,22 @@ impl LiveSource {
 
     pub fn read_setup_for(&self, scope: CheckScope) -> Report {
         let mut report = self.read_setup_scoped(scope, Duration::from_secs(120));
+        if let Some(choice) = crate::source::Source::cli_choice(self)
+            && let Some(saved) = choice.saved_selection()
+            && report.cli_program.as_deref().map(std::path::Path::new) == Some(saved)
+            && let Some(path) = report
+                .cards
+                .iter_mut()
+                .find(|c| c.id == "install-path" && c.status == setup::Status::NeedsAttention)
+        {
+            path.status = setup::Status::Passed;
+            path.detail = format!(
+                "Desktop uses your saved executable {}. {}",
+                saved.display(),
+                path.detail
+            );
+            path.remedy = setup::Remedy::None;
+        }
         report.cards.retain(|card| scope.includes(&card.id));
         report
     }
@@ -56,27 +72,18 @@ impl LiveSource {
                     setup::Platform::current(),
                 );
                 report.force_cli_gate = matches!(selected, Err(crate::runner::RunError::NotFound));
+                report.cli_program = selected.ok();
                 return report;
             }
         };
         let cli = if left().is_zero() {
             Err(crate::runner::RunError::Timeout { after: budget })
         } else {
-            runner.version(Duration::from_secs(5).min(left()))
+            runner.version_selection(Duration::from_secs(5).min(left()))
         };
         // Only a confirmed compatible CLI may read any subsequent checks.
-        let cli = match cli {
-            Ok(version) if setup::supported_cli(&version) => version,
-            Ok(version) => {
-                return setup::derive(
-                    Ok(&version),
-                    None,
-                    None,
-                    None,
-                    &[],
-                    setup::Platform::current(),
-                );
-            }
+        let (cli, reported_backend) = match cli {
+            Ok(identity) => identity,
             Err(error) => {
                 let mut report = setup::derive(
                     Err(&error.to_string()),
@@ -87,24 +94,93 @@ impl LiveSource {
                     setup::Platform::current(),
                 );
                 report.force_cli_gate = matches!(error, crate::runner::RunError::NotFound);
+                report.cli_program = selected.ok();
                 return report;
             }
         };
-        if scope == CheckScope::Cli {
-            let mut report =
-                setup::derive(Ok(&cli), None, None, None, &[], setup::Platform::current());
-            report.cli_program = selected.ok();
-            report.context = context.ok();
+        let backend = reported_backend.or_else(|| {
+            context
+                .as_ref()
+                .ok()?
+                .value("HACK_RUNTIME_BACKEND")
+                .map(str::to_owned)
+        });
+        let identify = |report: &mut Report| {
+            report.cli_program = selected.as_ref().ok().cloned();
+            report.cli_version = Some(cli.clone());
+            report.backend = backend.clone();
+            report.context = context.as_ref().ok().cloned();
+        };
+        let options = crate::source::doctor_options(&runner, Duration::from_secs(5).min(left()));
+        let compatibility = match &options {
+            Ok(options) if let Some(flag) = options.missing_setup_option() => Some((
+                setup::Status::VersionMismatch,
+                format!(
+                    "Hack {cli} does not support doctor {flag}. Select or update the CLI for this app."
+                ),
+            )),
+            _ if !setup::supported_cli(&cli) => Some((
+                setup::Status::VersionMismatch,
+                setup::unsupported_cli_detail(&cli),
+            )),
+            Err(reason) => Some((setup::Status::Unknown, reason.clone())),
+            _ => None,
+        };
+        if let Some((status, reason)) = compatibility {
+            let mut report = setup::derive(
+                Err(&reason),
+                None,
+                None,
+                None,
+                &[],
+                setup::Platform::current(),
+            );
+            identify(&mut report);
+            report.cards[0].status = status;
+            report.cards[0].detail.clone_from(&reason);
+            report.cards[0].checks.push(setup::Check {
+                id: "install-capabilities".into(),
+                status,
+                detail: reason,
+                not_checked: false,
+            });
+            report.force_cli_gate = status == setup::Status::VersionMismatch;
             return report;
         }
-        let daemon = if left().is_zero() {
+        let install_checks = options.is_ok_and(|o| o.install_checks).then(|| {
+            crate::source::read_doctor_report(
+                &runner,
+                &["doctor", "--install-checks", "--json"],
+                None,
+                Duration::from_secs(8).min(left()),
+            )
+        });
+        let finish_cli = |report: &mut Report| {
+            identify(report);
+            if let Some(checks) = install_checks {
+                setup::add_install_checks(report, checks);
+            } else {
+                report.cards[0]
+                    .detail
+                    .push_str(" · Detailed install checks require a newer CLI.");
+            }
+        };
+        if scope == CheckScope::Cli && backend.is_some() {
+            let mut report =
+                setup::derive(Ok(&cli), None, None, None, &[], setup::Platform::current());
+            finish_cli(&mut report);
+            return report;
+        }
+        let daemon = if scope == CheckScope::Cli || left().is_zero() {
             None
         } else {
             crate::source::read_daemon_status(&runner, Duration::from_secs(5).min(left())).ok()
         };
         // CLI projects writes the registry even with --no-daemon. Until R18,
         // only a matching daemon snapshot is allowed, including during setup.
-        let client = self.effective_daemon(daemon.as_ref());
+        let client = (scope != CheckScope::Cli)
+            .then(|| self.effective_daemon(daemon.as_ref()))
+            .flatten();
         let socket = client.as_ref().and_then(|d| d.status().ok());
         let check_projects = matches!(
             scope,
@@ -146,7 +222,10 @@ impl LiveSource {
                 }
             }
         }
-        let runs = if check_projects {
+        let compose_projects = projects
+            .as_ref()
+            .is_some_and(|p| p.projects.iter().any(|row| !row.is_native()));
+        let runs = if check_projects || (scope == CheckScope::Cli && backend.is_none()) {
             let mut targets = projects
                 .as_ref()
                 .map(DoctorTarget::from_projects)
@@ -156,12 +235,14 @@ impl LiveSource {
                 CheckScope::Network => targets.retain(|target| target.native),
                 _ => {}
             }
-            // Machine routing/trust describe Compose. Project observers choose
-            // their own backend when the scope needs their Doctor evidence.
-            let observer = LiveSource::new(
-                runner.clone().with_env("HACK_RUNTIME_BACKEND", "compose"),
-                None,
-            );
+            // A registered Compose project needs Compose engine evidence. On a fresh
+            // machine observe the selected launcher's actual default.
+            let machine_runner = if compose_projects {
+                runner.clone().with_env("HACK_RUNTIME_BACKEND", "compose")
+            } else {
+                runner.clone()
+            };
+            let observer = LiveSource::new(machine_runner, None);
             observer.doctor_runs_within(
                 &targets,
                 Duration::from_secs(90).min(left()),
@@ -170,16 +251,41 @@ impl LiveSource {
         } else {
             Vec::new()
         };
-        let mut report = setup::derive(
+        let mut report = setup::derive_for_backend(
             Ok(&cli),
             projects.as_ref(),
             socket.as_ref().map(|d| d.version.as_str()),
             daemon.as_ref(),
             &runs,
             setup::Platform::current(),
+            setup::observed_backend(&runs).or(if compose_projects {
+                Some("compose")
+            } else {
+                backend.as_deref()
+            }),
         );
-        report.cli_program = selected.ok();
-        report.context = context.ok();
+        finish_cli(&mut report);
+        if cfg!(target_os = "macos")
+            && let Some(card) = report.cards.iter_mut().find(|c| c.id == "docker")
+        {
+            card.remedy = setup::Remedy::DockerEngines(crate::docker_engine::installed(
+                std::path::Path::new("/Applications"),
+                &runner.env_value("PATH").unwrap_or_default(),
+            ));
+        }
+        if report.backend.is_none() && !compose_projects {
+            report.backend = setup::observed_backend(&runs).map(str::to_owned);
+        }
+        if let Some(machine) = runs.iter().find(|run| run.project.is_none())
+            && let Err(why) = &machine.result
+        {
+            report.cards.push(setup::card(
+                "machine-doctor",
+                "Machine Doctor",
+                (setup::Status::Unknown, why.clone()),
+                setup::Remedy::None,
+            ));
+        }
         setup::qualify_login(&mut report, daemon.as_ref());
         // A hackd at another version that another install's CLI also uses
         // (they share this home): never offer to restart it, which would
@@ -225,6 +331,34 @@ impl LiveSource {
 
 /// Only these two fixed non-admin actions may run inside setup. Output is bounded
 /// and memory-only. Callers must refresh evidence even after an exit of zero.
+/// The ownership preflight for installing hackd's login service, run fresh
+/// right before the command: this Hack home must own the service, and the
+/// daemon status read now must not refuse an install.
+///
+/// # Errors
+/// Why the install must not run, for the line on the setup step.
+pub fn install_preflight(checked: &Report) -> Result<(), String> {
+    let context = checked
+        .context
+        .as_ref()
+        .ok_or("Execution context has not been checked")?;
+    if let Some(why) = context.install_refusal() {
+        return Err(why.into());
+    }
+    let program = checked
+        .cli_program
+        .as_deref()
+        .ok_or("CLI has not been checked")?;
+    let runner = context
+        .runner(program)?
+        .with_env("HACK_MCP_COMMAND", program);
+    let status = crate::source::read_daemon_status(&runner, Duration::from_secs(5))?;
+    if let Some(why) = setup::installation_refusal(Some(&status), Some(context)) {
+        return Err(format!("{why}; no install was attempted"));
+    }
+    Ok(())
+}
+
 pub fn run_safe(action: SafeAction, checked: &Report) -> String {
     let execute = || -> Result<(String, String, Option<i32>), String> {
         if !checked.cli_ready()

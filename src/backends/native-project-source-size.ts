@@ -166,7 +166,7 @@ function listed(sizes: readonly NativeSourcePathSize[]): string {
 export function describeNativeSourceSize(size: NativeSourceSize): string {
   const origin =
     size.limitOrigin === "project"
-      ? "native.sourceLimitMiB in .hack/hack.config.json"
+      ? "native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json)"
       : "default";
   return `Selected (non-ignored) source is ${formatNativeSourceBytes(size.totalBytes)} in ${size.fileCount} files; the native source limit is ${formatNativeSourceBytes(size.limitBytes)} (${origin}).`;
 }
@@ -183,7 +183,7 @@ export function nativeSourceSizeRemedy(size: NativeSourceSize): string {
       : "";
   const raise =
     size.limitBytes < size.maximumLimitBytes
-      ? ` or raise native.sourceLimitMiB in .hack/hack.config.json (maximum ${size.maximumLimitBytes / MIB})`
+      ? ` or raise native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json) (maximum ${size.maximumLimitBytes / MIB})`
       : "";
   return `${directories}${files} Exclude paths the containers do not need in the project's .gitignore or .ignore file (for example a line such as \`assets/video/\`)${raise}.`;
 }

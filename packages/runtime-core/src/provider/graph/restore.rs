@@ -80,7 +80,7 @@ pub(super) struct FreshOwnerRestore<'a> {
     #[cfg(target_os = "macos")]
     pub verify_publication: &'a dyn Fn() -> Result<(), CandidateError>,
 }
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) fn restore_normalized_foreground(
     candidate: &Candidate,
     options: NormalizedRunOptions<'_>,
@@ -94,6 +94,32 @@ pub(super) fn restore_normalized_foreground(
     startup::Driver::check_cancelled(runtime)?;
     check_environment_deadline(deadline)?;
     let compiled = compile_normalized_inputs(candidate, &options, managed)?;
+    restore_normalized_foreground_compiled(
+        candidate,
+        options,
+        compiled,
+        files,
+        deadline,
+        runtime,
+        generation,
+        verify_publication,
+    )
+}
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn restore_normalized_foreground_compiled(
+    candidate: &Candidate,
+    options: NormalizedRunOptions<'_>,
+    compiled: project::inputs::ScopedExecutionInputs,
+    files: &ManagedFiles,
+    deadline: std::time::Instant,
+    runtime: &mut HostRelayRuntime,
+    generation: &str,
+    verify_publication: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<Receipt, CandidateError> {
+    startup::Driver::check_cancelled(runtime)?;
+    check_environment_deadline(deadline)?;
+    project::inputs::verify_normalized_inputs(candidate, options.compose, &compiled)?;
     let identity = NormalizedInputIdentity {
         namespace: compiled.executable.review.plan.namespace.clone(),
         original_compose_sha256: options.compose.expected_compose_sha256.into(),
@@ -153,18 +179,61 @@ fn verify_fresh_change(
 /// Binds the stopped selection to current boot and exact observed retained data.
 /// Existing receipts identify managed volumes by name/labels; this additionally
 /// fences replacement between explicit selection and restoration.
+fn volume_projection_entry(
+    resource: &Resource,
+    projection: &Value,
+) -> Result<(String, String, String), CandidateError> {
+    let directory = projection["directory"]
+        .as_str()
+        .ok_or_else(|| error("graph_receipt", "Volume identity unavailable."))?;
+    use sha2::{Digest, Sha256};
+    // Keep the persisted tuple shape; its middle field is now a stable
+    // inspection digest. Legacy timestamp selections deliberately mismatch.
+    let fingerprint = format!(
+        "{:x}",
+        crate::Hex(Sha256::digest(
+            serde_json::to_vec(&projection["inspected"])
+                .map_err(|_| error("graph_receipt", "Volume identity unavailable."))?
+        ))
+    );
+    Ok((resource.name.clone(), fingerprint, directory.to_owned()))
+}
+
 pub(super) fn observed_volumes(
     engine: &Engine<'_>,
     receipt: &Receipt,
 ) -> Result<BTreeMap<String, (String, String, String)>, CandidateError> {
-    observed_volumes_with(receipt, |resource| {
-        volume_identity::observe(engine, receipt, resource)
-    })
+    let mut retained = Vec::new();
+    for (key, resource) in &receipt.resources {
+        if resource.kind != Kind::Volume {
+            continue;
+        }
+        if !plan_reconcile::retained_volume(resource) {
+            if resource.cache.is_none()
+                && volume_identity::observe(engine, receipt, resource)?.is_some()
+            {
+                return Err(error(
+                    "graph_resource_exists",
+                    "A never-created volume name already resolves; it will not be adopted.",
+                ));
+            }
+            continue;
+        }
+        retained.push((key, resource));
+    }
+    let resources = retained.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+    let projections = volume_identity::observe_retained_batch(engine, receipt, &resources)?;
+    let mut volumes = BTreeMap::new();
+    for ((key, resource), projection) in retained.into_iter().zip(projections) {
+        volumes.insert(key.clone(), volume_projection_entry(resource, &projection)?);
+    }
+    Ok(volumes)
 }
 
 /// Fresh restore, quiescent-dependency recovery and source-device rebind all
 /// select through this function, so an absent retained volume reports the
 /// documented `graph_data_missing` refusal rather than an identity failure.
+#[cfg(test)]
 pub(super) fn observed_volumes_with(
     receipt: &Receipt,
     mut observe: impl FnMut(&Resource) -> Result<Option<Value>, CandidateError>,
@@ -188,23 +257,7 @@ pub(super) fn observed_volumes_with(
         }
         let projection = observe(resource)?
             .ok_or_else(|| error("graph_data_missing", "Retained volume is missing."))?;
-        let directory = projection["directory"]
-            .as_str()
-            .ok_or_else(|| error("graph_receipt", "Volume identity unavailable."))?;
-        use sha2::{Digest, Sha256};
-        // Keep the persisted tuple shape; its middle field is now a stable
-        // inspection digest. Legacy timestamp selections deliberately mismatch.
-        let fingerprint = format!(
-            "{:x}",
-            crate::Hex(Sha256::digest(
-                serde_json::to_vec(&projection["inspected"])
-                    .map_err(|_| error("graph_receipt", "Volume identity unavailable."))?
-            ))
-        );
-        volumes.insert(
-            key.clone(),
-            (resource.name.clone(), fingerprint, directory.to_owned()),
-        );
+        volumes.insert(key.clone(), volume_projection_entry(resource, &projection)?);
     }
     Ok(volumes)
 }
@@ -526,9 +579,75 @@ fn restore_inputs(
         Some(&mut prepared.default_health_cadence),
     )?;
     super::validate_dependency_processes(&prepared.configs, &dependency_processes)?;
+    let inspect_targets: Vec<(&Resource, bool)> = receipt
+        .resources
+        .values()
+        .filter(|resource| !(resource.kind == Kind::Volume && fresh.is_some()))
+        .flat_map(|resource| {
+            let needs_by_name = resource.kind != Kind::Volume && resource.id.is_some();
+            std::iter::once((resource, false)).chain(needs_by_name.then_some((resource, true)))
+        })
+        .collect();
+    let mut inspect_results: Vec<Result<bool, CandidateError>> =
+        Vec::with_capacity(inspect_targets.len());
+    for chunk in inspect_targets.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        let batch: Vec<Result<bool, CandidateError>> = if chunk.len() == 1 {
+            let (resource, by_name) = chunk[0];
+            let target = if by_name {
+                let mut cloned = resource.clone();
+                cloned.id = None;
+                Some(cloned)
+            } else {
+                None
+            };
+            vec![
+                inspect_resource(&engine, &receipt, target.as_ref().unwrap_or(resource))
+                    .map(|value| value.is_some()),
+            ]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&(resource, by_name)| {
+                        let engine_ref = &engine;
+                        let receipt_ref = &receipt;
+                        scope.spawn(move || {
+                            if by_name {
+                                let mut cloned = resource.clone();
+                                cloned.id = None;
+                                inspect_resource(engine_ref, receipt_ref, &cloned)
+                                    .map(|value| value.is_some())
+                            } else {
+                                inspect_resource(engine_ref, receipt_ref, resource)
+                                    .map(|value| value.is_some())
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_restore_refused",
+                                "Restore resource inspect worker panicked.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        inspect_results.extend(batch);
+    }
+    let mut cursor = inspect_results.into_iter();
     for resource in receipt.resources.values() {
-        let present = inspect_resource(&engine, &receipt, resource)?.is_some();
         if resource.kind == Kind::Volume {
+            // Fresh restores verify every retained and never-created volume through
+            // `restore_generation*` below, after preflight and before any effect.
+            if fresh.is_some() {
+                continue;
+            }
+            let present = cursor.next().expect("volume inspect result")?;
             if plan_reconcile::retained_volume(resource) && !present {
                 return Err(error(
                     "graph_data_missing",
@@ -542,12 +661,13 @@ fn restore_inputs(
                 ));
             }
         } else {
-            let mut by_name = resource.clone();
-            by_name.id = None;
-            if resource.phase != "absent"
-                || present
-                || inspect_resource(&engine, &receipt, &by_name)?.is_some()
-            {
+            let present = cursor.next().expect("resource inspect result")?;
+            let by_name_result = if resource.id.is_some() {
+                Some(cursor.next().expect("by-name inspect result"))
+            } else {
+                None
+            };
+            if resource.phase != "absent" || present || by_name_result.transpose()? == Some(true) {
                 return Err(error(
                     "graph_restore_refused",
                     "Restore requires confirmed absence of every prior container and network.",
@@ -558,6 +678,9 @@ fn restore_inputs(
     validate_private_delivery(&prepared.configs, &environments)?;
     if let Some(fresh) = &fresh {
         check_environment_deadline(fresh.deadline)?;
+        // The provider lease does not fence direct engine or guest changes: a
+        // retained volume replaced during source and image preflight must not be
+        // attached under the earlier selection. One batched volume read.
         #[cfg(target_os = "macos")]
         let generation =
             restore_generation_with_source_rebind(&engine, &receipt, source_rebind.as_ref())?;
@@ -608,9 +731,13 @@ fn restore_inputs(
         }
     }
     // Recheck retirement under the same engine guard before creating fresh allocations.
-    for slot in environment::cleanup_slots(candidate, &engine, &receipt)? {
-        super::super::environment_recovery::retire(candidate, engine.guest(), &slot, None)?;
-    }
+    let cleanup_slots = environment::cleanup_slots(candidate, &engine, &receipt)?;
+    super::super::environment_recovery::retire_slots_parallel(
+        candidate,
+        engine.guest(),
+        &cleanup_slots,
+        &|| Ok(()),
+    )?;
     // Bindings of the retired generations, captured before fresh resources replace them.
     let retired_history = environment::bound_containers(&receipt);
     let launcher = if environments.is_empty() {
@@ -742,6 +869,9 @@ pub(super) fn retain_restore_failure(
     admitted: bool,
 ) -> Result<(), CandidateError> {
     if fresh && !admitted {
+        return Ok(());
+    }
+    if super::has_pending_journal(root)? {
         return Ok(());
     }
     receipt.set_phase("failed-retained");

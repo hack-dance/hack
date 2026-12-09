@@ -648,3 +648,44 @@ async function expectInspectionReaped(pidFile: string): Promise<void> {
   expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
   expect(() => process.kill(pid, 0)).toThrow();
 }
+
+const NATIVE_CONFIG_TEXT = '{"schema_version":1,"name":"acme-web"}\n';
+
+test("a native .hack/hack.config.json is acquired as the exact native input", async () => {
+  const projectRoot = join(root, "config-native");
+  await Bun.write(
+    join(projectRoot, ".hack", "hack.config.json"),
+    NATIVE_CONFIG_TEXT
+  );
+  const startDir = join(projectRoot, "src");
+  await mkdir(startDir, { recursive: true });
+  const acquired = await acquireNativeProjectInput({ startDir });
+  expect(acquired.projectRoot).toBe(projectRoot);
+  expect(new TextDecoder().decode(acquired.input)).toBe(NATIVE_CONFIG_TEXT);
+  expect(
+    await acquireNativeLocalInputs({ projectRoot, inheritLocal: false })
+  ).toEqual({});
+});
+
+test("a symlinked native hack.config.json is refused by strict acquisition", async () => {
+  const projectRoot = join(root, "config-link");
+  const target = join(root, "elsewhere.json");
+  await Bun.write(target, NATIVE_CONFIG_TEXT);
+  await mkdir(join(projectRoot, ".hack"), { recursive: true });
+  await symlink(target, join(projectRoot, ".hack", "hack.config.json"));
+  await expectRedactedFailure(
+    acquireNativeProjectInput({ startDir: projectRoot })
+  );
+});
+
+test("hack.project.json beside a native hack.config.json is a conflict", async () => {
+  const projectRoot = await nativeProject("two-native");
+  await Bun.write(
+    join(projectRoot, ".hack", "hack.config.json"),
+    NATIVE_CONFIG_TEXT
+  );
+  await expectRedactedFailure(
+    acquireNativeProjectInput({ startDir: projectRoot }),
+    "E_NATIVE_PROJECT_CONFLICT"
+  );
+});

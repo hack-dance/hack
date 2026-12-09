@@ -4,8 +4,8 @@ An unsupported preview of a native window for Hack. It lists every project,
 its state and services, and runs Start / Stop / Restart / Open. It is a view
 over the `hack` CLI and the `hackd` socket. It keeps no state beyond window
 layout and the chosen CLI, and holds no credentials. Every action runs `hack`
-as you. No Hack release or installer ships this app, and it is outside the
-onboarding workflows. The user-facing page is
+as you. For a packaged build, see [Install Hack Desktop](../../docs/versions/v5/guides/install-desktop.md).
+The user-facing page is
 [docs/versions/v5/guides/desktop-app.md](../../docs/versions/v5/guides/desktop-app.md).
 
 | Crate | What |
@@ -24,11 +24,11 @@ Test harness details: [TESTING.md](TESTING.md). Doctor's tool audit:
 
 ## Build, run and test
 
-Rust **1.98.1**, pinned for this workspace only by `rust-toolchain.toml`
-(rustup) and `mise.toml` (mise). The repo root keeps its own pin. macOS 15+, or
-Linux with Wayland or X11 and Vulkan. Linux build packages: `clang
-libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
-libssl-dev libzstd-dev libvulkan-dev`.
+Run Cargo from `apps/desktop` so rustup or mise selects the workspace compiler
+from `rust-toolchain.toml`. The repo root keeps its own pin. Use macOS 15+ or
+Linux with Wayland or X11 and Vulkan. On Linux, install `clang`,
+`libfontconfig-dev`, `libwayland-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`,
+`libssl-dev`, `libzstd-dev` and `libvulkan-dev`.
 
 ```sh
 cd apps/desktop
@@ -48,7 +48,10 @@ builds offline from that directory (`.cargo/config.toml` names it; an exported
 missing file and the script to run.
 
 On macOS the terminal panel is always built. On Linux it is the opt-in
-`terminal` feature, which `scripts/build.sh` turns on. Without it the window
+`terminal` feature, which `scripts/build.sh` turns on. With it the bottom
+drawer is the only log view: its Logs tab has a pill per service (with the
+service's CLI colour) and **All**, **Pause** / **Resume**, and find (Cmd-F),
+and a service's Logs action opens it filtered. Without the feature the window
 keeps its Logs tab.
 
 `scripts/test.sh` needs the repository-pinned `cargo-nextest` (install it with
@@ -86,14 +89,16 @@ can change. The CLI's version comes from `hack version --json`.
 | Lifecycle | `hack up` / `down` / `restart` / `open` (Compose progress via `--json --progress`); per-service Restart / Stop through `hack` with the checkout, Compose project and service |
 | hackd | `hack daemon status --json`; `start`, `install`, `restart` only from their buttons |
 | Services, Stats | `hack usage --json --by-service --path <root>` every 5 s while visible; `hack usage --json --details --no-host`; `hack ps --json` for the emulated flag; `hack native disk-usage --json` |
-| Logs | `hack logs --json` (Logs tab); `hack logs [--branch <b>] [--no-follow] --tail 500 --pretty` in the terminal panel |
+| Logs | `hack logs [--branch <b>] [--no-follow] --tail 500 --pretty [<service>]` in the drawer; `hack logs --json` in the Logs tab of builds without the drawer |
+| Instances | `hack ps --copies --json` |
+| Archived | stale entries from the project list; **Remove all** runs `hack projects prune` in the drawer |
 | Files | `hack files ls` / `cat` with `--json --no-interactive` (`hack.files.v1`) |
 | Env | `hack env list --json`, `hack env get <KEY>`, `hack env add ... --value-stdin` (values go on stdin, never argv) |
 | Terminal panel | `hack exec [--branch <b>] <service> -- bash` (falls back to `sh`); `hack host shell --env <overlay> --scope <scope>`; the user's login shell |
 | Doctor | `hack doctor --json` once for the machine and once per registered checkout; Fix all runs repairs one at a time in the terminal panel |
 | Upgrade | `hack upgrade check`, `review`, `snapshot`, `rollback` with `--json` |
 | Add a service | `hack service add <id> --json --dry-run`, then `--expect-revision <rev>` to save |
-| Configuration | `hack config get` / `set` (`--global` for global keys) |
+| Global config | The CLI's global `hack.config.json`, edited in place (path by the CLI's rule) |
 | Changes | `git status --porcelain=v1` limited to `.hack/` |
 
 The app never runs `hack autostart` and never runs a repair, upgrade step or
@@ -129,6 +134,19 @@ disables project actions; the app has no CLI project-list fallback. Only one
 machine action (Setup's daemon steps, Start / Restart hackd, upgrade Snapshot
 and Restore) runs at a time.
 
+## Project Config
+
+Select **Config** on a Compose project. **Map** shows the effective routes,
+dependencies, and env values. Use **Viewing as** to select a checkout and
+**Env** to select its overlay. **Edit**, **Env layers**, and **Source** share
+one set of pending changes. **Save** validates and writes the selected files.
+If a file changes on disk while you edit, the save dock offers **Reload**.
+Route changes offer a restart. Env-only edits take effect on the next start.
+
+The Worktrees section shows effective branch and inheritance settings,
+including camelCase keys in existing project files. To override an inherited
+env value with an empty string, open its cell, clear the input, and press Enter.
+
 ## Fixtures, screenshots and drives
 
 Every designed state has a fixture; `--list-fixtures` lists them, including
@@ -142,6 +160,7 @@ bash scripts/build.sh --features screenshots
 target/debug/hack-desktop --setup-frames /tmp/setup
 target/debug/hack-desktop --service-screenshots /tmp/service
 target/debug/hack-desktop --command-screenshots /tmp/commands
+target/debug/hack-desktop --config-screenshots /tmp/config
 ```
 
 Renders live in [screenshots/](screenshots/), for example
@@ -178,10 +197,13 @@ feature.
   a background job that shell started inside the container.
 - The Logs tab bounds what the app keeps (10,000 lines, 8 MB), not the CLI's
   own memory for a single huge or unterminated service line.
-- Doctor trusts a tool only when the tool, its `#!` interpreter chain and
-  their directories are owned by you or root and not group/other-writable. It
-  does not check shared libraries a binary loads. It only probes a local
-  Docker socket. See [DOCTOR_TOOLS.md](DOCTOR_TOOLS.md).
+- Doctor normally requires tools, their directories and script interpreters
+  to be owned by you or root, with no group or other write access. On macOS
+  it also accepts the Docker CLI and plugins in
+  a verified Docker Desktop or OrbStack bundle under a root:admin group-writable
+  `/Applications`. It checks the publisher's signature and runs a private copy.
+  Docker probes use a local socket. Shared libraries a binary loads are outside
+  these checks. See [Doctor's tool audit](DOCTOR_TOOLS.md#docker-cli-and-plugin-discovery).
 - On Linux, Files' **Open in editor** needs `xdg-mime` and `gtk-launch`.
 - Copied env values are marked concealed on macOS only. On Linux the 60-second
   clear is the only protection.

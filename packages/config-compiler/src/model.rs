@@ -14,11 +14,117 @@ pub(crate) fn dot() -> String {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
+#[schemars(extend("dependentRequired" = {
+    "tools": ["min_cli_version"],
+    "requires": ["min_cli_version"]
+}))]
 pub struct Project {
     #[schemars(range(min = 1, max = 1))]
     #[ts(type = "1")]
     pub schema_version: u32,
     pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "RuntimeSettings")]
+    #[ts(optional, type = "RuntimeSettings")]
+    pub runtime: Option<RuntimeSettings>,
+    /// Minimum Hack CLI SemVer; required with `tools` or `requires`.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    #[ts(optional, type = "string")]
+    pub min_cli_version: Option<String>,
+    /// The project's development host name.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    #[ts(optional, type = "string")]
+    pub dev_host: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "crate::settings::InternalSettings")]
+    #[ts(optional, type = "InternalSettings")]
+    pub internal: Option<crate::settings::InternalSettings>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "crate::settings::OauthSettings")]
+    #[ts(optional, type = "OauthSettings")]
+    pub oauth: Option<crate::settings::OauthSettings>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "crate::settings::SessionsSettings")]
+    #[ts(optional, type = "SessionsSettings")]
+    pub sessions: Option<crate::settings::SessionsSettings>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "crate::settings::LogsSettings")]
+    #[ts(optional, type = "LogsSettings")]
+    pub logs: Option<crate::settings::LogsSettings>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "BTreeMap<String, crate::settings::ToolSettings>")]
+    #[ts(optional, type = "{ [key in string]: ToolSettings }")]
+    pub tools: Option<BTreeMap<String, crate::settings::ToolSettings>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "BTreeMap<String, crate::settings::Requirement>")]
+    #[ts(optional, type = "{ [key in string]: Requirement }")]
+    pub requires: Option<BTreeMap<String, crate::settings::Requirement>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "crate::settings::NativeSettings")]
+    #[ts(optional, type = "NativeSettings")]
+    pub native: Option<crate::settings::NativeSettings>,
+    /// Checkout directories kept on the runtime's own disk; same rule as the legacy key.
+    #[serde(
+        rename = "localDirectories",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        with = "Vec<String>",
+        length(max = 32),
+        extend("uniqueItems" = true),
+        extend("items" = {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^(?!\\.git(/|$))(?!\\.hack(/|$))(?!.*(^|/)\\.\\.?(/|$))[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*$"
+        })
+    )]
+    #[ts(optional, type = "Array<string>")]
+    pub local_directories: Option<Vec<String>>,
     #[serde(default)]
     #[ts(as = "Option<Source>", optional)]
     pub source: Source,
@@ -86,6 +192,20 @@ pub struct Project {
     #[schemars(with = "BTreeMap<String,crate::endpoint::HostBindingTarget>")]
     #[ts(optional, type = "{ [key in string]: HostBindingTarget }")]
     pub host_bindings: Option<BTreeMap<String, crate::endpoint::HostBindingTarget>>,
+}
+
+/// Frontend engine preference. The compiler validates it without choosing an engine.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSettings {
+    pub engine: RuntimeEngine,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEngine {
+    Compose,
+    Native,
 }
 
 fn enabled() -> bool {
@@ -491,6 +611,17 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "OpenConfig")]
     pub open: Option<crate::routing::OpenConfig>,
+    /// The project's dev host, used for the project origin when
+    /// `routes.origin` is not set (HACK-2854). Absent when unset, so plans
+    /// without it keep their shape and semantic hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub dev_host: Option<String>,
+    /// The project's `oauth` setting: derives the v4 OAuth alias host
+    /// (HACK-2854). Absent when unset, so other plans keep their shape and hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "OauthSettings")]
+    pub oauth: Option<crate::settings::OauthSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "{ [key in string]: HostBindingTarget }")]
     pub host_bindings: Option<BTreeMap<String, crate::endpoint::HostBindingTarget>>,

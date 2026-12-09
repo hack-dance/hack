@@ -144,11 +144,17 @@ pub(super) fn token() -> Result<String, CandidateError> {
         .map_err(state::io)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn now() -> Result<u64, CandidateError> {
+pub(super) fn now() -> Result<u64, CandidateError> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| error("probe_clock", "Invalid observation clock."))?
         .as_millis() as u64)
+}
+/// Extracts the 64-hex SHA-256 digest from the persistent v1 probe binary path
+/// (`/storage/hack-native-http-probe/<sha256>`).
+pub(super) fn binary_hash(path: &str) -> Option<&str> {
+    path.strip_prefix("/storage/hack-native-http-probe/")
+        .filter(|s| hex(s, 64))
 }
 pub(super) fn fresh(
     engine: &Engine<'_>,
@@ -181,6 +187,48 @@ pub(super) fn fresh(
         })
         .collect()
 }
+/// Verify every exact probe binary path referenced by an existing receipt
+/// before `graph::restart` mutates restart state.
+///
+/// If a receipt references the current build's digest and the file was removed,
+/// re-stage it into `/storage/hack-native-http-probe/<sha256>`. If a receipt
+/// references a prior build's digest whose binary is absent on guest storage,
+/// or if any staged binary fails integrity checks, refuse cleanly before the
+/// first restart receipt write.
+pub(super) fn ensure_published(
+    engine: &Engine<'_>,
+    probes: &BTreeMap<String, Probe>,
+) -> Result<(), CandidateError> {
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let unique_hashes: std::collections::BTreeSet<&str> = probes
+        .values()
+        .map(|p| {
+            binary_hash(&p.binary).ok_or_else(|| {
+                error(
+                    "graph_probe_receipt",
+                    "Invalid graph probe binary identity.",
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let current = current_probe_hash()?;
+    for hash in unique_hashes {
+        if check_published_hash(engine, hash)? {
+            continue;
+        }
+        if current == Some(hash) {
+            let _ = publish(engine)?;
+        } else {
+            return Err(error(
+                "graph_probe_binary_missing",
+                "Retained probe helper binary is absent on guest storage; stop and recreate the project to stage the current helper.",
+            ));
+        }
+    }
+    Ok(())
+}
 pub(super) fn validate(receipt: &Receipt) -> Result<(), CandidateError> {
     if receipt.probes.len() > MAX_SERVICES {
         return Err(error("graph_probe_receipt", "Probe budget exceeded."));
@@ -203,10 +251,7 @@ pub(super) fn validate(receipt: &Receipt) -> Result<(), CandidateError> {
             || !hex(&p.allocation, 32)
             || !hex(&p.generation, 32)
             || !allocations.insert(&p.allocation)
-            || !p
-                .binary
-                .strip_prefix("/storage/hack-native-http-probe/")
-                .is_some_and(|s| hex(s, 64))
+            || binary_hash(&p.binary).is_none()
             || p.exec_id.as_ref().is_some_and(|id| !hex(id, 64))
             || p.uid > i32::MAX as u32
             || p.gid > i32::MAX as u32
@@ -241,13 +286,18 @@ fn marker(receipt: &Receipt, name: &str, p: &Probe) -> String {
         p.allocation
     )
 }
-fn execute(
+pub(super) fn execute(
     engine: &Engine<'_>,
     receipt: &Receipt,
     name: &str,
     action: &str,
 ) -> Result<(), CandidateError> {
     execute_with_generation(engine, receipt, name, action, "")
+}
+
+fn storage_script() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| STORAGE.replace("# PROBE_REARM_SAMPLES", REARM_SAMPLES))
 }
 
 fn execute_with_generation(
@@ -271,11 +321,11 @@ fn execute_with_generation(
         p.binary.as_str(),
         previous,
     ];
-    let script = STORAGE.replace("# PROBE_REARM_SAMPLES", REARM_SAMPLES);
+    let script = storage_script();
     let output = if action == "remove" {
-        engine.guest().execute_cleanup(&script, &args)?
+        engine.guest().execute_cleanup(script, &args)?
     } else {
-        engine.guest().execute(&script, &args, None)?
+        engine.guest().execute(script, &args, None)?
     };
     if output != "probe-storage-ready\n" {
         return Err(error(
@@ -285,7 +335,7 @@ fn execute_with_generation(
     }
     Ok(())
 }
-fn attach(config: &mut Value, p: &Probe) {
+pub(super) fn attach(config: &mut Value, p: &Probe) {
     let mounts = config["HostConfig"]["Mounts"]
         .as_array_mut()
         .expect("prepared mounts");
@@ -294,7 +344,7 @@ fn attach(config: &mut Value, p: &Probe) {
     );
     mounts.push(json!({"Type":"bind","Source":format!("{}/state",path(p)),"Target":"/run/hack-http-probe-state","ReadOnly":false}));
 }
-fn exec(
+pub(super) fn exec(
     engine: &impl super::Inspection,
     receipt: &Receipt,
     name: &str,
@@ -326,23 +376,17 @@ fn exec(
     }
     Ok(Some(value))
 }
-pub(super) fn observe(
-    engine: &impl super::Inspection,
-    receipt: &Receipt,
-    name: &str,
-    value: &Value,
-) -> Result<Observation, CandidateError> {
-    observe_finding(engine, receipt, name, value).map(|(observation, _)| observation)
+
+enum ProbeCheck<'a> {
+    Done(Observation),
+    Probed(&'a Probe),
 }
 
-/// [`observe`] with what an unhealthy probe observed, for the failure's diagnostic
-/// (HACK-2416).
-pub(super) fn observe_finding(
-    engine: &impl super::Inspection,
-    receipt: &Receipt,
+fn observe_container_state<'a>(
+    receipt: &'a Receipt,
     name: &str,
     value: &Value,
-) -> Result<(Observation, Option<ProbeFinding>), CandidateError> {
+) -> Result<ProbeCheck<'a>, CandidateError> {
     let observed = observation(value)?;
     if observed == Observation::Restarting
         && !receipt
@@ -356,24 +400,27 @@ pub(super) fn observe_finding(
         ));
     }
     let Some(p) = receipt.probes.get(name) else {
-        return Ok((observed, None));
+        return Ok(ProbeCheck::Done(observed));
     };
     if !matches!(observed, Observation::Running { .. }) {
-        return Ok((observed, None));
+        return Ok(ProbeCheck::Done(observed));
     }
-    let exec = exec(engine, receipt, name)?;
+    Ok(ProbeCheck::Probed(p))
+}
+
+fn finalize_probe_observation(
+    probe: &Probe,
+    exec: Option<Value>,
+    read_sample: impl FnOnce() -> Result<Option<String>, CandidateError>,
+) -> Result<(Observation, Option<ProbeFinding>), CandidateError> {
     let (health, finding) = if exec.as_ref().is_some_and(|v| v["Running"] == true) {
-        let id = receipt.resources[&format!("container:{name}")]
-            .id
-            .as_ref()
-            .unwrap();
-        observe_sample(p, || engine.probe_status(id), now)?
+        observe_sample(probe, read_sample, now)?
     } else {
-        let since_start_ms = now()?.saturating_sub(p.started_ms);
+        let since_start_ms = now()?.saturating_sub(probe.started_ms);
         // An exec the engine has not started yet, right after a detached start, is not a
         // failure inside the startup grace (HACK-2416). One that exited is.
         let exited = exec.as_ref().is_some_and(|v| v["ExitCode"].is_number());
-        if exec.is_some() && !exited && since_start_ms <= p.config.start_period_ms {
+        if exec.is_some() && !exited && since_start_ms <= probe.config.start_period_ms {
             (Health::Starting, None)
         } else {
             let reason = if exited {
@@ -388,6 +435,114 @@ pub(super) fn observe_finding(
         }
     };
     Ok((Observation::Running { health }, finding))
+}
+
+fn observe_finding_serial(
+    engine: &impl super::Inspection,
+    receipt: &Receipt,
+    name: &str,
+    value: &Value,
+) -> Result<(Observation, Option<ProbeFinding>), CandidateError> {
+    let p = match observe_container_state(receipt, name, value)? {
+        ProbeCheck::Done(observed) => return Ok((observed, None)),
+        ProbeCheck::Probed(probe) => probe,
+    };
+    let exec = exec(engine, receipt, name)?;
+    finalize_probe_observation(p, exec, || {
+        let id = receipt.resources[&format!("container:{name}")]
+            .id
+            .as_ref()
+            .unwrap();
+        engine.probe_status(id)
+    })
+}
+
+pub(super) fn observe(
+    engine: &impl super::Inspection,
+    receipt: &Receipt,
+    name: &str,
+    value: &Value,
+) -> Result<Observation, CandidateError> {
+    observe_finding_serial(engine, receipt, name, value).map(|(observation, _)| observation)
+}
+
+/// [`observe`] with what an unhealthy probe observed, for the failure's diagnostic
+/// (HACK-2416).
+///
+/// When the provider test fixture is inactive and a running probed container has a
+/// recorded `exec_id`, overlaps the two independent read-only Docker HTTP requests
+/// (`GET /v1.53/exec/{id}/json` and
+/// `GET /v1.53/containers/{id}/archive?path=/run/hack-http-probe-state/status`)
+/// concurrently. Exec identity and liveness are always checked first, and wall time
+/// `now()` is read after the sample finishes so freshness/skew bounds remain exact.
+pub(super) fn observe_finding(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    name: &str,
+    value: &Value,
+) -> Result<(Observation, Option<ProbeFinding>), CandidateError> {
+    observe_finding_parallel(engine, receipt, name, value, !engine.is_fixture_active())
+}
+
+pub(super) fn observe_finding_parallel(
+    engine: &(impl super::Inspection + Sync),
+    receipt: &Receipt,
+    name: &str,
+    value: &Value,
+    parallel: bool,
+) -> Result<(Observation, Option<ProbeFinding>), CandidateError> {
+    let p = match observe_container_state(receipt, name, value)? {
+        ProbeCheck::Done(observed) => return Ok((observed, None)),
+        ProbeCheck::Probed(probe) => probe,
+    };
+    let container_id = receipt
+        .resources
+        .get(&format!("container:{name}"))
+        .and_then(|resource| resource.id.as_deref());
+    if parallel
+        && p.exec_id.is_some()
+        && let Some(id) = container_id
+    {
+        let (exec_result, sample_result) = std::thread::scope(|scope| {
+            let sample_handle = scope.spawn(move || engine.probe_status(id));
+            let exec_result = exec(engine, receipt, name);
+            let sample_result = sample_handle.join().unwrap_or_else(|_| {
+                Err(error(
+                    "graph_probe_identity",
+                    "Probe status observation worker terminated unexpectedly.",
+                ))
+            });
+            (exec_result, sample_result)
+        });
+        let exec = exec_result?;
+        return finalize_probe_observation(p, exec, || sample_result);
+    }
+    let exec = exec(engine, receipt, name)?;
+    finalize_probe_observation(p, exec, || {
+        let id = receipt.resources[&format!("container:{name}")]
+            .id
+            .as_ref()
+            .unwrap();
+        engine.probe_status(id)
+    })
+}
+
+/// Complete a probed observation from prefetched read-only `exec` and
+/// `probe_status` responses. Container state, restart policy, and `exec`
+/// identity/liveness are checked strictly before inspecting `sample_result`.
+pub(super) fn observe_prefetched(
+    receipt: &Receipt,
+    name: &str,
+    value: &Value,
+    exec_result: Result<Option<Value>, CandidateError>,
+    sample_result: Result<Option<String>, CandidateError>,
+) -> Result<Observation, CandidateError> {
+    let p = match observe_container_state(receipt, name, value)? {
+        ProbeCheck::Done(observed) => return Ok(observed),
+        ProbeCheck::Probed(probe) => probe,
+    };
+    let exec = exec_result?;
+    finalize_probe_observation(p, exec, || sample_result).map(|(observed, _)| observed)
 }
 
 fn finding(
@@ -488,7 +643,10 @@ mod observation_clock_tests {
         probe.start_interval_argv = true;
         let current = probe.launch_arguments().unwrap();
         assert_eq!(current.len(), 10);
-        assert_eq!(current[8], "250");
+        assert_eq!(
+            current[8],
+            crate::provider::http_probe::DEFAULT_START_INTERVAL_MS.to_string()
+        );
         assert_eq!(current[9], "route");
         // An earlier binary cannot be given a declared start interval.
         probe.start_interval_argv = false;
@@ -745,21 +903,88 @@ mod observation_clock_tests {
 
 pub(super) fn cleanup(engine: &Engine<'_>, receipt: &mut Receipt) -> Result<(), CandidateError> {
     validate(receipt)?;
-    for name in receipt.probes.keys().cloned().collect::<Vec<_>>() {
-        if inspect_resource(
-            engine,
-            receipt,
-            &receipt.resources[&format!("container:{name}")],
-        )?
-        .is_some()
-            || exec(engine, receipt, &name)?.is_some_and(|v| v["Running"] == true)
-        {
+    let names: Vec<String> = receipt.probes.keys().cloned().collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let parallel = !engine.is_fixture_active();
+    let cleanup_one = |name: &str| -> Result<(), CandidateError> {
+        let resource = &receipt.resources[&format!("container:{name}")];
+        let (container_res, exec_res) = if parallel && receipt.probes[name].exec_id.is_some() {
+            std::thread::scope(|scope| {
+                let exec_handle =
+                    std::thread::Builder::new().spawn_scoped(scope, || exec(engine, receipt, name));
+                let container_res = inspect_resource(engine, receipt, resource);
+                let exec_res = match exec_handle {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "graph_probe_storage",
+                            "Probe cleanup observation worker terminated unexpectedly.",
+                        ))
+                    }),
+                    Err(err) => Err(error(
+                        "graph_probe_storage",
+                        format!("Probe cleanup observation worker spawn failed: {err}"),
+                    )),
+                };
+                (container_res, exec_res)
+            })
+        } else {
+            let container_res = inspect_resource(engine, receipt, resource);
+            let exec_res = if matches!(&container_res, Ok(None)) {
+                exec(engine, receipt, name)
+            } else {
+                Ok(None)
+            };
+            (container_res, exec_res)
+        };
+        if container_res?.is_some() || exec_res?.is_some_and(|v| v["Running"] == true) {
             return Err(error(
                 "graph_probe_running",
                 "Probe storage remains reserved while a container or exec exists.",
             ));
         }
-        execute(engine, receipt, &name, "remove")?;
+        execute(engine, receipt, name, "remove")
+    };
+    let mut retired = Vec::with_capacity(names.len());
+    for chunk in names.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let results: Vec<Result<(), CandidateError>> = if !parallel {
+            chunk.iter().map(|name| cleanup_one(name)).collect()
+        } else {
+            super::run_scoped_batch(
+                "probe_cleanup",
+                chunk,
+                |err| {
+                    Err(error(
+                        "graph_probe_storage",
+                        format!("Probe cleanup worker spawn failed: {err}"),
+                    ))
+                },
+                || {
+                    Err(error(
+                        "graph_probe_storage",
+                        "Probe cleanup worker terminated unexpectedly.",
+                    ))
+                },
+                |name| cleanup_one(name),
+            )
+        };
+        let mut first_error = None;
+        for (name, result) in chunk.iter().zip(results) {
+            match result {
+                Ok(()) => retired.push(name.clone()),
+                Err(failure) if first_error.is_none() => first_error = Some(failure),
+                Err(_) => {}
+            }
+        }
+        if let Some(failure) = first_error {
+            for name in retired {
+                receipt.probes.get_mut(&name).unwrap().phase = "retired".into();
+            }
+            return Err(failure);
+        }
+    }
+    for name in retired {
         receipt.probes.get_mut(&name).unwrap().phase = "retired".into();
     }
     Ok(())
@@ -779,15 +1004,35 @@ pub(super) fn retire_one(
     name: &str,
 ) -> Result<(), CandidateError> {
     validate(receipt)?;
-    if !receipt.probes.contains_key(name)
-        || inspect_resource(
-            engine,
-            receipt,
-            &receipt.resources[&format!("container:{name}")],
-        )?
-        .is_some()
-        || !inactive_exec(exec(engine, receipt, name)?.as_ref())
-    {
+    let Some(probe) = receipt.probes.get(name) else {
+        return Err(error(
+            "graph_probe_running",
+            "Selected probe still has an owned consumer.",
+        ));
+    };
+    let resource = &receipt.resources[&format!("container:{name}")];
+    let (container_res, exec_res) = if !engine.is_fixture_active() && probe.exec_id.is_some() {
+        std::thread::scope(|scope| {
+            let exec_handle = scope.spawn(|| exec(engine, receipt, name));
+            let container_res = inspect_resource(engine, receipt, resource);
+            let exec_res = exec_handle.join().unwrap_or_else(|_| {
+                Err(error(
+                    "graph_probe_running",
+                    "Probe retirement worker terminated unexpectedly.",
+                ))
+            });
+            (container_res, exec_res)
+        })
+    } else {
+        let container_res = inspect_resource(engine, receipt, resource);
+        let exec_res = if matches!(&container_res, Ok(None)) {
+            exec(engine, receipt, name)
+        } else {
+            Ok(None)
+        };
+        (container_res, exec_res)
+    };
+    if container_res?.is_some() || !inactive_exec(exec_res?.as_ref()) {
         return Err(error(
             "graph_probe_running",
             "Selected probe still has an owned consumer.",
@@ -810,23 +1055,62 @@ pub(super) fn verify_one_absent(
             "Selected probe is missing from the graph receipt.",
         )
     })?;
-    if inspect_resource(
-        engine,
-        receipt,
-        &receipt.resources[&format!("container:{name}")],
-    )?
-    .is_some()
-        || !inactive_exec(exec(engine, receipt, name)?.as_ref())
-    {
+    let resource = &receipt.resources[&format!("container:{name}")];
+    let probe_path = path(probe);
+    let (container_res, exec_res, absent_res) = if !engine.is_fixture_active() {
+        std::thread::scope(|scope| {
+            let exec_handle = probe
+                .exec_id
+                .is_some()
+                .then(|| scope.spawn(|| exec(engine, receipt, name)));
+            let absent_handle = scope.spawn(|| {
+                engine
+                    .guest()
+                    .execute_cleanup(PROBE_ABSENT, &[probe_path.as_str()])
+            });
+            let container_res = inspect_resource(engine, receipt, resource);
+            let exec_res = match exec_handle {
+                Some(handle) => handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_probe_cleanup_uncertain",
+                        "Probe absence verification worker terminated unexpectedly.",
+                    ))
+                }),
+                None => Ok(None),
+            };
+            let absent_res = absent_handle.join().unwrap_or_else(|_| {
+                Err(error(
+                    "graph_probe_cleanup_uncertain",
+                    "Probe absence verification worker terminated unexpectedly.",
+                ))
+            });
+            (container_res, exec_res, absent_res)
+        })
+    } else {
+        let container_res = inspect_resource(engine, receipt, resource);
+        let exec_res = if matches!(&container_res, Ok(None)) {
+            exec(engine, receipt, name)
+        } else {
+            Ok(None)
+        };
+        let absent_res = if matches!(&container_res, Ok(None))
+            && matches!(&exec_res, Ok(value) if inactive_exec(value.as_ref()))
+        {
+            engine
+                .guest()
+                .execute_cleanup(PROBE_ABSENT, &[probe_path.as_str()])
+        } else {
+            Ok(String::new())
+        };
+        (container_res, exec_res, absent_res)
+    };
+    if container_res?.is_some() || !inactive_exec(exec_res?.as_ref()) {
         return Err(error(
             "graph_probe_cleanup_uncertain",
             "Selected probe remains active.",
         ));
     }
-    let output = engine
-        .guest()
-        .execute_cleanup(PROBE_ABSENT, &[&path(probe)])?;
-    if output != "probe-storage-absent\n" {
+    if absent_res? != "probe-storage-absent\n" {
         return Err(error(
             "graph_probe_cleanup_uncertain",
             "Selected probe storage remains.",
@@ -863,30 +1147,115 @@ pub(super) fn cleanup_identity(receipt: &Receipt) -> Result<Value, CandidateErro
 #[cfg(target_os = "macos")]
 pub(super) fn verify_cleanup(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), CandidateError> {
     validate(receipt)?;
-    for (name, probe) in &receipt.probes {
-        if probe.phase != "retired"
-            || inspect_resource(
-                engine,
-                receipt,
-                &receipt.resources[&format!("container:{name}")],
-            )?
-            .is_some()
-            || exec(engine, receipt, name)?
-                .is_some_and(|value| value["Running"].as_bool() != Some(false))
+    let probes: Vec<_> = receipt.probes.iter().collect();
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let parallel = !engine.is_fixture_active();
+    let verify_one = |name: &str, probe: &Probe| -> Result<(), CandidateError> {
+        if probe.phase != "retired" {
+            return Err(error(
+                "graph_probe_cleanup_uncertain",
+                "Probe retirement is not independently confirmed.",
+            ));
+        }
+        let resource = &receipt.resources[&format!("container:{name}")];
+        let probe_path = path(probe);
+        let (container_res, exec_res, absent_res) = if parallel {
+            std::thread::scope(|scope| {
+                let exec_handle = probe
+                    .exec_id
+                    .is_some()
+                    .then(|| scope.spawn(|| exec(engine, receipt, name)));
+                let absent_handle = scope.spawn(|| {
+                    engine
+                        .guest()
+                        .execute_cleanup(PROBE_ABSENT, &[probe_path.as_str()])
+                });
+                let container_res = inspect_resource(engine, receipt, resource);
+                let exec_res = match exec_handle {
+                    Some(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "graph_probe_cleanup_uncertain",
+                            "Probe cleanup verification worker terminated unexpectedly.",
+                        ))
+                    }),
+                    None => Ok(None),
+                };
+                let absent_res = absent_handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_probe_cleanup_uncertain",
+                        "Probe cleanup verification worker terminated unexpectedly.",
+                    ))
+                });
+                (container_res, exec_res, absent_res)
+            })
+        } else {
+            let container_res = inspect_resource(engine, receipt, resource);
+            let exec_res = if matches!(&container_res, Ok(None)) {
+                exec(engine, receipt, name)
+            } else {
+                Ok(None)
+            };
+            let absent_res = if matches!(&container_res, Ok(None))
+                && matches!(
+                    &exec_res,
+                    Ok(value)
+                        if !value
+                            .as_ref()
+                            .is_some_and(|v| v["Running"].as_bool() != Some(false))
+                ) {
+                engine
+                    .guest()
+                    .execute_cleanup(PROBE_ABSENT, &[probe_path.as_str()])
+            } else {
+                Ok(String::new())
+            };
+            (container_res, exec_res, absent_res)
+        };
+        if container_res?.is_some()
+            || exec_res?.is_some_and(|value| value["Running"].as_bool() != Some(false))
         {
             return Err(error(
                 "graph_probe_cleanup_uncertain",
                 "Probe retirement is not independently confirmed.",
             ));
         }
-        let output = engine
-            .guest()
-            .execute_cleanup(PROBE_ABSENT, &[&path(probe)])?;
-        if output != "probe-storage-absent\n" {
+        if absent_res? != "probe-storage-absent\n" {
             return Err(error(
                 "graph_probe_cleanup_uncertain",
                 "Probe allocation absence was not confirmed.",
             ));
+        }
+        Ok(())
+    };
+    for chunk in probes.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let outcomes: Vec<Result<(), CandidateError>> = if chunk.len() == 1 || !parallel {
+            chunk
+                .iter()
+                .map(|(name, probe)| verify_one(name, probe))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(name, probe)| scope.spawn(|| verify_one(name, probe)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_probe_cleanup_uncertain",
+                                "Probe cleanup verification worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for outcome in outcomes {
+            outcome?;
         }
     }
     Ok(())
@@ -910,9 +1279,32 @@ impl Session<'_, '_> {
             self.configs.get_mut(name).unwrap(),
             &self.receipt.probes[name],
         );
+        let mut prefetched_exec = None;
         if self.restarting {
             let resource = &self.receipt.resources[&format!("container:{name}")];
-            let value = inspect_resource(&self.engine, &self.receipt, resource)?
+            let (container_res, exec_res) = if !self.engine.is_fixture_active()
+                && self.receipt.probes[name].exec_id.is_some()
+            {
+                let engine = &self.engine;
+                let receipt = &self.receipt;
+                std::thread::scope(|scope| {
+                    let exec_handle = scope.spawn(|| exec(engine, receipt, name));
+                    let container_res = inspect_resource(engine, receipt, resource);
+                    let exec_res = exec_handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "graph_probe_running",
+                            "Probe restart observation worker terminated unexpectedly.",
+                        ))
+                    });
+                    (container_res, Some(exec_res))
+                })
+            } else {
+                (
+                    inspect_resource(&self.engine, &self.receipt, resource),
+                    None,
+                )
+            };
+            let value = container_res?
                 .ok_or_else(|| error("graph_probe_identity", "Restart container disappeared."))?;
             Self::verify_config(
                 &self.receipt,
@@ -927,16 +1319,34 @@ impl Session<'_, '_> {
                     "Restart container is not stopped.",
                 ));
             }
+            prefetched_exec = exec_res;
         }
-        self.reset_probe(name, if self.restarting { "reset" } else { "create" })
+        self.reset_probe_with_exec(
+            name,
+            if self.restarting { "reset" } else { "create" },
+            prefetched_exec,
+        )
     }
 
     pub(super) fn reset_probe(&mut self, name: &str, action: &str) -> Result<(), CandidateError> {
+        self.reset_probe_with_exec(name, action, None)
+    }
+
+    fn reset_probe_with_exec(
+        &mut self,
+        name: &str,
+        action: &str,
+        prefetched_exec: Option<Result<Option<Value>, CandidateError>>,
+    ) -> Result<(), CandidateError> {
         if !self.receipt.probes.contains_key(name) {
             return Ok(());
         }
         if action == "reset" {
-            if exec(&self.engine, &self.receipt, name)?.is_some_and(|v| v["Running"] == true) {
+            let existing = match prefetched_exec {
+                Some(result) => result?,
+                None => exec(&self.engine, &self.receipt, name)?,
+            };
+            if existing.is_some_and(|v| v["Running"] == true) {
                 return Err(error(
                     "graph_probe_running",
                     "Prior probe is still running.",
@@ -1001,7 +1411,8 @@ umask 077
 action="$1"; root="$2"; marker="$3"; uid="$4"; gid="$5"; binary="$6"
 parent=/run/hack-local/http-probes
 test ! -L "$parent"
-if test ! -e "$parent"; then mkdir -m 700 "$parent"; fi
+# Concurrent container starts in a wave may race to create the parent directory.
+test -e "$parent" || mkdir -m 700 "$parent" 2>/dev/null || test -d "$parent"
 test "$(stat -c %u:%g:%a "$parent")" = 0:0:700
 test ! -L "$root"
 # Restart has already verified the recorded container is stopped and no prior probe runs.
@@ -1037,9 +1448,19 @@ if test "$action" = remove; then
  rmdir "$root"
 else
  test "$(stat -c %u:%g:%a "$root/state")" = 0:0:700
+ test ! -L /storage/hack-native-http-probe
+ test -d /storage/hack-native-http-probe
+ test "$(stat -c %u:%g:%a /storage/hack-native-http-probe)" = 0:0:755
  test ! -L "$binary"
+ test -f "$binary"
+ test -x "$binary"
  test "$(stat -c %u:%g:%a:%h "$binary")" = 0:0:555:1
- test "$(sha256sum "$binary" | cut -d' ' -f1)" = "${binary##*/}"
+ case "$binary" in
+  /storage/hack-native-http-probe/*)
+   test "$(sha256sum "$binary" | cut -d' ' -f1)" = "${binary##*/}"
+   ;;
+  *) exit 1 ;;
+ esac
  mount -t tmpfs -o "size=65536,mode=0700,uid=$uid,gid=$gid,nosuid,nodev,noexec" tmpfs "$root/state"
 fi
 fi
@@ -1048,53 +1469,133 @@ printf 'probe-storage-ready
 '
 "#;
 const REARM_SAMPLES: &str = include_str!("probe-rearm-samples.sh");
+pub(super) const CHECK_PUBLISHED: &str = r#"
+set -eu
+root=/storage/hack-native-http-probe
+if test ! -e "$root" && test ! -L "$root"; then
+ printf 'missing\n'
+ exit 0
+fi
+test ! -L "$root"
+test -d "$root"
+test "$(stat -c %u:%g:%a "$root")" = 0:0:755
+file="$root/$1"
+if test ! -e "$file" && test ! -L "$file"; then
+ printf 'missing\n'
+ exit 0
+fi
+test ! -L "$file"
+test -f "$file"
+test -x "$file"
+test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
+test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
+printf 'present\n'
+"#;
+fn check_published_hash(engine: &Engine<'_>, hash: &str) -> Result<bool, CandidateError> {
+    if !hex(hash, 64) {
+        return Err(error(
+            "graph_probe_receipt",
+            "Invalid graph probe binary identity.",
+        ));
+    }
+    let output = engine.guest().execute(CHECK_PUBLISHED, &[hash], None)?;
+    match output.as_str() {
+        "present\n" => Ok(true),
+        "missing\n" => Ok(false),
+        _ => Err(error(
+            "native_http_probe",
+            "Launcher integrity check returned an unexpected response.",
+        )),
+    }
+}
 #[cfg(feature = "native-http-probe")]
-pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
-    let bytes = super::super::http_probe::guest_binary();
-    let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
-    use std::io::Write;
-    let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    compressed.write_all(bytes).map_err(state::io)?;
-    let input =
-        base64::engine::general_purpose::STANDARD.encode(compressed.finish().map_err(state::io)?);
+fn probe_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        let bytes = super::super::http_probe::guest_binary();
+        format!("{:x}", crate::Hex(Sha256::digest(bytes)))
+    })
+}
+
+#[cfg(feature = "native-http-probe")]
+fn probe_input() -> Result<&'static str, CandidateError> {
+    static INPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let input = INPUT.get_or_init(|| {
+        let bytes = super::super::http_probe::guest_binary();
+        use std::io::Write;
+        let mut compressed =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed.write_all(bytes).expect("in-memory gzip write");
+        base64::engine::general_purpose::STANDARD
+            .encode(compressed.finish().expect("in-memory gzip finish"))
+    });
     if input.len() > 56 * 1024 {
         return Err(error(
             "native_http_probe_budget",
             "Compressed launcher exceeds the bounded transport profile.",
         ));
     }
-    let output = engine.guest().execute(PUBLISH, &[&hash], Some(&input))?;
+    Ok(input)
+}
+
+#[cfg(feature = "native-http-probe")]
+fn current_probe_hash() -> Result<Option<&'static str>, CandidateError> {
+    Ok(Some(probe_hash()))
+}
+#[cfg(not(feature = "native-http-probe"))]
+fn current_probe_hash() -> Result<Option<&'static str>, CandidateError> {
+    Ok(None)
+}
+
+#[cfg(feature = "native-http-probe")]
+pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
+    let hash = probe_hash();
+    let path = format!("/storage/hack-native-http-probe/{hash}");
+    // Verify on-guest presence and content digest without uploading the
+    // 56 KiB payload on warm starts; never trust an unverified host or process cache.
+    if check_published_hash(engine, hash)? {
+        return Ok(path);
+    }
+    let input = probe_input()?;
+    let output = engine.guest().execute(PUBLISH, &[hash], Some(input))?;
     if output != "launcher-ready-v1\n" {
         return Err(error(
             "native_http_probe",
             "Launcher publication was not confirmed.",
         ));
     }
-    Ok(format!("/storage/hack-native-http-probe/{hash}"))
+    Ok(path)
 }
 #[cfg(feature = "native-http-probe")]
 const PUBLISH: &str = r#"
+set -eu
 (
 set -eu
 umask 077
 root=/storage/hack-native-http-probe
 test ! -L "$root"
-if test ! -e "$root"; then mkdir -m 755 "$root"; fi
+test -e "$root" || mkdir -m 755 "$root" 2>/dev/null || test -d "$root"
+test -d "$root"
 test "$(stat -c %u:%g:%a "$root")" = 0:0:755
 file="$root/$1"
 test ! -L "$file"
 if test ! -e "$file"; then
- test ! -L "$file.pending"
- if test ! -e "$file.pending"; then base64 -d | gzip -d > "$file.pending"; else cat >/dev/null; fi
- test -f "$file.pending"
- test "$(stat -c %u:%g:%h "$file.pending")" = 0:0:1
- test "$(sha256sum "$file.pending" | cut -d' ' -f1)" = "$1"
- chmod 555 "$file.pending"
- mv "$file.pending" "$file"
+ tmp="$root/$1.tmp.$$"
+ if ! { base64 -d | gzip -d > "$tmp"; } ||
+    test ! -f "$tmp" ||
+    test "$(stat -c %u:%g:%h "$tmp")" != 0:0:1 ||
+    test "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$1"; then
+  rm -f "$tmp"
+  exit 1
+ fi
+ chmod 555 "$tmp"
+ mv "$tmp" "$file"
 else
  cat >/dev/null
 fi
+test ! -L "$file"
 test -f "$file"
+test -x "$file"
 test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
 test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
 ) >/dev/null 2>&1
@@ -1442,5 +1943,365 @@ printf 'tmpfs\n'
         // This test covers the allocation branch; the full guest path additionally checks
         // ownership and mount identity before reset can touch an existing allocation.
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn probe_storage_same_metadata_tampered_bytes_refuses_before_mount() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::unique_test_root(&std::env::temp_dir(), "probe-tamper");
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _remove = Remove(dir.clone());
+        let storage_dir = dir.join("storage-probe");
+        let probe_parent = dir.join("probe-parent");
+        let tools = dir.join("tools");
+        let mount_log = dir.join("mount-log");
+        fs::create_dir_all(&storage_dir).unwrap();
+        fs::create_dir_all(&tools).unwrap();
+        fs::set_permissions(&storage_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stat_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" \"$(/usr/bin/stat -f %l \"$path\")\" ;;\n *) exit 1 ;;\nesac\n"
+        } else {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" \"$(/usr/bin/stat -c %h \"$path\")\" ;;\n *) exit 1 ;;\nesac\n"
+        };
+        let sha_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nexec /usr/bin/shasum -a 256 \"$@\"\n"
+        } else {
+            "#!/bin/sh\nexec /usr/bin/sha256sum \"$@\"\n"
+        };
+        let mount_shim = format!(
+            "#!/bin/sh\nprintf 'mounted %s\\n' \"$*\" >> '{}'\n",
+            mount_log.display()
+        );
+        for (name, body) in [
+            ("stat", stat_shim),
+            ("sha256sum", sha_shim),
+            ("findmnt", "#!/bin/sh\nexit 1\n"),
+            ("mount", mount_shim.as_str()),
+        ] {
+            let p = tools.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let genuine = b"genuine-http-probe-launcher";
+        let hash = format!("{:x}", crate::Hex(Sha256::digest(genuine)));
+        let binary = storage_dir.join(&hash);
+        fs::write(&binary, b"tampered-http-probe-launche").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let check_script = super::CHECK_PUBLISHED.replace(
+            "/storage/hack-native-http-probe",
+            storage_dir.to_str().unwrap(),
+        );
+        let storage_script = STORAGE
+            .replace(
+                "parent=/run/hack-local/http-probes",
+                &format!("parent='{}'", probe_parent.display()),
+            )
+            .replace(
+                "/storage/hack-native-http-probe",
+                storage_dir.to_str().unwrap(),
+            );
+        let path_env = format!("{}:/usr/bin:/bin", tools.display());
+
+        // 1. CHECK_PUBLISHED must fail (non-zero, neither present nor missing) on tampered bytes
+        //    with exact 0:0:555:1 metadata.
+        let check_tampered = Command::new("/bin/sh")
+            .args(["-eu", "-c", &check_script, "check-published", &hash])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            !check_tampered.status.success(),
+            "CHECK_PUBLISHED accepted tampered probe: {:?}",
+            String::from_utf8_lossy(&check_tampered.stdout)
+        );
+        assert!(check_tampered.stdout.is_empty());
+
+        // 2. STORAGE create must refuse BEFORE calling mount when binary bytes fail SHA-256.
+        let root1 = probe_parent.join("alloc-tampered");
+        let storage_tampered = Command::new("/bin/sh")
+            .args([
+                "-eu",
+                "-c",
+                &storage_script,
+                "probe-storage",
+                "create",
+                root1.to_str().unwrap(),
+                "marker-1",
+                "1000",
+                "1000",
+                binary.to_str().unwrap(),
+            ])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(!storage_tampered.status.success());
+        assert!(storage_tampered.stdout.is_empty());
+        assert!(!mount_log.exists(), "mount ran for tampered probe binary");
+
+        // 3. Genuine bytes matching the digest pass both CHECK_PUBLISHED and STORAGE create.
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&binary, genuine).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+        let check_ok = Command::new("/bin/sh")
+            .args(["-eu", "-c", &check_script, "check-published", &hash])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            check_ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check_ok.stderr)
+        );
+        assert_eq!(check_ok.stdout, b"present\n");
+
+        let root2 = probe_parent.join("alloc-genuine");
+        let storage_ok = Command::new("/bin/sh")
+            .args([
+                "-eu",
+                "-c",
+                &storage_script,
+                "probe-storage",
+                "create",
+                root2.to_str().unwrap(),
+                "marker-2",
+                "1000",
+                "1000",
+                binary.to_str().unwrap(),
+            ])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            storage_ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&storage_ok.stderr)
+        );
+        assert_eq!(storage_ok.stdout, b"probe-storage-ready\n");
+        assert!(
+            mount_log.exists(),
+            "mount did not run for genuine probe binary"
+        );
+    }
+}
+
+#[cfg(test)]
+mod parallel_probe_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    struct SyncProbeInspection {
+        exec_response: Result<Value, (&'static str, &'static str)>,
+        status_response: Result<Option<String>, (&'static str, &'static str)>,
+        barrier: Option<Barrier>,
+    }
+
+    impl super::super::Inspection for SyncProbeInspection {
+        fn incarnation(&self) -> &str {
+            "owner-incarnation"
+        }
+        fn boot_id(&self) -> Result<&str, CandidateError> {
+            Ok("boot-id-1")
+        }
+        fn verify(&self) -> Result<(), CandidateError> {
+            Ok(())
+        }
+        fn get(&self, _path: &str) -> Result<Value, CandidateError> {
+            if let Some(barrier) = &self.barrier {
+                barrier.wait();
+            }
+            match &self.exec_response {
+                Ok(v) => Ok(v.clone()),
+                Err((code, msg)) => Err(error(code, *msg)),
+            }
+        }
+        fn probe_status(&self, _id: &str) -> Result<Option<String>, CandidateError> {
+            if let Some(barrier) = &self.barrier {
+                barrier.wait();
+            }
+            match &self.status_response {
+                Ok(v) => Ok(v.clone()),
+                Err((code, msg)) => Err(error(code, *msg)),
+            }
+        }
+    }
+
+    fn probed_receipt(started_ms: u64) -> (Receipt, Value) {
+        let container_id = "1".repeat(64);
+        let exec_id = "2".repeat(64);
+        let image = format!("sha256:{}", "3".repeat(64));
+        let receipt: Receipt = serde_json::from_value(json!({
+            "version": 1,
+            "run": "d".repeat(32),
+            "owner": "owner-incarnation",
+            "namespace": "e".repeat(64),
+            "plan_id": "f".repeat(64),
+            "phase": "ready-observed",
+            "readiness": {"api": "healthy"},
+            "resources": {
+                "container:api": {
+                    "kind": "container",
+                    "key": "api",
+                    "name": "hack-api",
+                    "id": container_id,
+                    "image": image,
+                    "phase": "started"
+                }
+            },
+            "probes": {
+                "api": {
+                    "config": {
+                        "port": 8080,
+                        "path": "/health",
+                        "interval_ms": 5_000,
+                        "timeout_ms": 1_000,
+                        "retries": 3,
+                        "start_period_ms": 0
+                    },
+                    "allocation": "a".repeat(32),
+                    "generation": "b".repeat(32),
+                    "binary": format!("/run/hack-local/bin/hack-http-probe-{}", "c".repeat(64)),
+                    "uid": 0,
+                    "gid": 0,
+                    "exec_id": exec_id,
+                    "started_ms": started_ms,
+                    "phase": "running",
+                    "start_interval_argv": true
+                }
+            }
+        }))
+        .unwrap();
+        let args = receipt.probes["api"].launch_arguments().unwrap();
+        let exec_value = json!({
+            "ContainerID": container_id,
+            "Running": true,
+            "ProcessConfig": {
+                "entrypoint": "/run/hack-http-probe",
+                "arguments": args,
+            }
+        });
+        (receipt, exec_value)
+    }
+
+    #[test]
+    fn observe_finding_parallel_overlaps_exec_and_status_and_matches_serial() {
+        let now_ms = now().unwrap();
+        let (receipt, exec_value) = probed_receipt(now_ms.saturating_sub(100));
+        let container = json!({"State": {"Status": "running", "Running": true}});
+        let sample = format!(
+            "v1 {} 3 1 0 {} 2\n",
+            receipt.probes["api"].generation, now_ms
+        );
+        let parallel_engine = SyncProbeInspection {
+            exec_response: Ok(exec_value.clone()),
+            status_response: Ok(Some(sample.clone())),
+            barrier: Some(Barrier::new(2)),
+        };
+        let serial_engine = SyncProbeInspection {
+            exec_response: Ok(exec_value),
+            status_response: Ok(Some(sample)),
+            barrier: None,
+        };
+        let parallel =
+            observe_finding_parallel(&parallel_engine, &receipt, "api", &container, true).unwrap();
+        let serial =
+            observe_finding_parallel(&serial_engine, &receipt, "api", &container, false).unwrap();
+        assert_eq!(
+            parallel.0,
+            Observation::Running {
+                health: Health::Healthy
+            }
+        );
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn observe_finding_parallel_and_prefetched_preserve_fail_closed_precedence() {
+        let now_ms = now().unwrap();
+        let (receipt, mut exec_value) = probed_receipt(now_ms.saturating_sub(500));
+        let running = json!({"State": {"Status": "running", "Running": true}});
+        let healthy_sample = format!(
+            "v1 {} 3 1 0 {} 2\n",
+            receipt.probes["api"].generation, now_ms
+        );
+
+        // Foreign exec identity error beats a healthy prefetched sample.
+        let mut foreign_exec = exec_value.clone();
+        foreign_exec["ContainerID"] = json!("9".repeat(64));
+        let engine = SyncProbeInspection {
+            exec_response: Ok(foreign_exec),
+            status_response: Ok(Some(healthy_sample.clone())),
+            barrier: Some(Barrier::new(2)),
+        };
+        let err = observe_finding_parallel(&engine, &receipt, "api", &running, true).unwrap_err();
+        assert_eq!(err.code, "graph_probe_identity");
+
+        // Exited exec returns ExecExited even if prefetched sample is healthy or errored.
+        exec_value["Running"] = json!(false);
+        exec_value["ExitCode"] = json!(1);
+        let exited_engine = SyncProbeInspection {
+            exec_response: Ok(exec_value.clone()),
+            status_response: Err(("probe_archive_err", "ignored when exec exited")),
+            barrier: Some(Barrier::new(2)),
+        };
+        let (obs, finding) =
+            observe_finding_parallel(&exited_engine, &receipt, "api", &running, true).unwrap();
+        assert_eq!(
+            obs,
+            Observation::Running {
+                health: Health::Unhealthy
+            }
+        );
+        assert_eq!(finding.unwrap().reason, ProbeReason::ExecExited);
+
+        let prefetched_exited = observe_prefetched(
+            &receipt,
+            "api",
+            &running,
+            Ok(Some(exec_value)),
+            Ok(Some(healthy_sample.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            prefetched_exited,
+            Observation::Running {
+                health: Health::Unhealthy
+            }
+        );
+
+        // Non-running container ignores prefetched exec/sample errors.
+        let exited_container =
+            json!({"State": {"Status": "exited", "Running": false, "ExitCode": 0}});
+        let obs = observe_prefetched(
+            &receipt,
+            "api",
+            &exited_container,
+            Err(error("exec_err", "must not be inspected")),
+            Err(error("sample_err", "must not be inspected")),
+        )
+        .unwrap();
+        assert_eq!(obs, Observation::Exited { code: 0 });
+
+        // Unadmitted restarting container fails with graph_state before reading probe results.
+        let restarting =
+            json!({"State": {"Status": "restarting", "Running": true, "Restarting": true}});
+        let err = observe_prefetched(
+            &receipt,
+            "api",
+            &restarting,
+            Ok(None),
+            Ok(Some(healthy_sample)),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "graph_state");
     }
 }

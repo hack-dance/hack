@@ -43,6 +43,42 @@ less hack-install.sh
 bash hack-install.sh
 ```
 
+The installer checks the downloaded archive against a SHA-256 before it unpacks
+or runs anything, and stops on a mismatch. The digest never comes from inside
+the archive. It is, in order:
+
+1. `HACK_INSTALL_SHA256`, if you set it;
+2. the digest written into the installer for the release it was published with;
+3. the `hack-<version>-SHA256SUMS` file of that release, fetched from GitHub.
+
+Which release it installs: a version you pass as its argument
+(`bash hack-install.sh 5.0.0`, or `curl ... | bash -s -- 5.0.0`), else
+`HACK_INSTALL_TAG` or `HACK_INSTALL_VERSION`, else the release the installer
+was downloaded from. So an installer fetched from one release's download URL
+installs that release; only the `releases/latest` copy follows the latest
+release. The same holds for `hack-codex-install.sh`.
+
+`HACK_RELEASE_BASE_URL` points the archive download at a mirror. It does not
+change where the digest comes from, so a mirror cannot swap the archive. This
+protects against a changed archive; it still trusts the GitHub release itself.
+
+On a host that cannot reach GitHub, set all three: the mirror, the version and
+the digest (lowercase hex) from the release's `hack-<version>-SHA256SUMS` file:
+
+```sh
+HACK_RELEASE_BASE_URL=https://mirror.example/hack \
+HACK_INSTALL_VERSION=<version> \
+HACK_INSTALL_SHA256=<sha256> \
+  bash hack-install.sh
+```
+
+Releases published before this check have no checksum file, and their own
+installers do not verify the archive. To install one, run the current installer
+with `HACK_INSTALL_VERSION` and a `HACK_INSTALL_SHA256` from a source you trust.
+
+The installer keeps its download in a temporary folder under `TMPDIR` (`/tmp` when
+unset), on Linux and macOS, and removes it when it exits.
+
 Check the install:
 
 ```sh
@@ -114,7 +150,8 @@ Compose is the default backend on every platform. Updates keep your projects,
 settings and Docker volumes.
 
 - Homebrew: `brew upgrade hack-dance/tap/hack`
-- Release installer: `hack update`
+- Release installer: `hack update`. It checks the archive against the SHA-256
+  that GitHub records for the release file, and refuses a release that has none.
 
 To check for a newer release without changing anything, run
 `hack update --check --json --observe`. It prints the right upgrade command for
@@ -137,34 +174,49 @@ run `hack daemon stop` and `hack daemon uninstall`.
 Removing the CLI does not undo host DNS or certificate trust, and does not
 remove project files or Docker volumes.
 
-## Try the native preview
+## Turn on the native engine (preview)
 
-The native backend runs projects in a Linux VM instead of Docker. It is an
-opt-in preview for Apple Silicon macOS only, shipped through a separate
-`hack-next` channel. It installs under `~/.hack-next` and leaves your `hack`
-install alone. Linux and Intel Macs use Compose.
-
-Download the installer from an exact release and review it before running it:
+The standard Apple Silicon macOS install includes the native engine. Hack uses
+Compose by default. Stop a running project on its current engine before changing
+the setting. Native and Compose keep separate volumes and images.
 
 ```sh
-curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
-  --output hack-next-install.sh
-less hack-next-install.sh
-sh hack-next-install.sh
-"$HOME/.hack-next/bin/hack-next" --version
-"$HOME/.hack-next/bin/hack-next" --manager status
+hack config set runtime.engine native          # current project
+hack native setup                             # prepare the VM runtime once
+hack status
 ```
 
-Newer preview releases are listed on
-[GitHub](https://github.com/hack-dance/hack/releases); read a release's notes
-before you change the tag. The installer does not edit `PATH`, start a VM, or set
-up DNS or certificate trust.
+Native projects do not need Docker. Without a `docker` executable on the current `PATH`,
+`hack global install` skips its Docker steps (networks, proxy, DNS and logging
+containers) in one line and still succeeds. Until `hack native setup` has run,
+`hack status` and `hack doctor` say the native runtime is not set up yet.
 
-`hack-next` selects native by default on Apple Silicon. To run one command on
-Compose through it, set `HACK_RUNTIME_BACKEND=compose`. Native and Compose keep
-separate data.
+### What the native engine needs
 
-Next: [Try native on Apple Silicon](native/start.md). The
-[preview channel guide](../guides/candidate-install.md) covers checksums,
-custom roots, upgrades, rollback and removal.
+Native runs every native project in one Linux VM. Before it starts that VM, Hack
+checks the Mac and refuses the start if there is not enough room:
+
+| What | Needs | Why |
+| --- | --- | --- |
+| Free disk, first start | 58 GiB | 42 GiB reserved for the VM's two disks (32 GiB storage and 10 GiB overlay), plus a 16 GiB reserve for macOS. |
+| Free disk, later starts | 16 GiB | The VM's disks are already in place, so only the reserve is needed. |
+| Available memory | 10 GiB | Free memory plus file cache: 6 GiB for the VM, 2 GiB for the process that runs it and 2 GiB left for macOS. |
+| Machine state | settled | Critical or unreadable memory pressure, a thermal or performance warning, or swapping while the start is checked refuses it. |
+
+A VM that is already running is not checked again: a start joins it and needs
+no new disk or memory.
+
+A refused start says which number fell short, and starts nothing:
+
+```text
+Native start refused (admission_rejected): the native VM was not started. Free disk is 55.7 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.
+```
+
+`hack doctor` reports the same check, with the same numbers, as
+`native start capacity`, so you can see it before you try a start. The numbers
+are fixed in this release; there is no setting or flag that skips the check.
+
+Use `hack config set --global runtime.engine native` to set the machine default.
+A project setting overrides the machine default. Set
+`HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native` to override both
+settings for one command. See [native setup and first start](native/start.md).

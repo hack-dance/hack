@@ -39,6 +39,7 @@ import {
   nativeHttpsReadFile,
   nativeHttpsReadRelease,
   nativeHttpsReadRetiredOwner,
+  nativeHttpsRecordRelease,
   nativeHttpsRecordRetiredOwner,
   nativeHttpsWriteNew,
 } from "./native-https-owner-storage.ts";
@@ -262,7 +263,8 @@ export async function ensureNativeHttpsOwner(opts: {
       return configuration;
     }
     // Only startup publication can be retried; no acquire/release request is replayed.
-    const deadline = Date.now() + 15_000;
+    const started = Date.now();
+    const deadline = started + 15_000;
     while (Date.now() < deadline) {
       try {
         const existing = await readNativeHttpsOwnerConfiguration(
@@ -276,7 +278,7 @@ export async function ensureNativeHttpsOwner(opts: {
         if (!isRecord(error) || error.code !== "ENOENT") {
           throw error;
         }
-        await Bun.sleep(25);
+        await Bun.sleep(Date.now() - started < 200 ? 5 : 25);
       }
     }
     throw nativeHttpsOwnerRefused();
@@ -362,8 +364,9 @@ export async function connectNativeHttpsOwner(
    */
   spawned?: NativeHttpsSpawnedOwner
 ): Promise<Socket> {
+  const started = Date.now();
   const deadline =
-    Date.now() + (waitForStartup ? NATIVE_HTTPS_OWNER_STARTUP_WAIT_MS : 1);
+    started + (waitForStartup ? NATIVE_HTTPS_OWNER_STARTUP_WAIT_MS : 1);
   for (;;) {
     try {
       const endpoint = await endpointFor(configuration);
@@ -402,7 +405,7 @@ export async function connectNativeHttpsOwner(
       ) {
         throw error;
       }
-      await Bun.sleep(25);
+      await Bun.sleep(Date.now() - started < 200 ? 5 : 25);
     }
   }
 }
@@ -506,13 +509,17 @@ export async function acquireNativeHttpsLease(
   ) {
     throw nativeHttpsOwnerRefused();
   }
+  const [frontendSha256, runtimeSha256] = await Promise.all([
+    nativeHttpsExecutableSha256(process.execPath),
+    nativeHttpsExecutableSha256(opts.runtime.binary),
+  ]);
   const binding: NativeHttpsOwnerBinding = {
     runtime: opts.runtime,
     frontend: {
       binary: process.execPath,
-      sha256: await nativeHttpsExecutableSha256(process.execPath),
+      sha256: frontendSha256,
     },
-    runtimeSha256: await nativeHttpsExecutableSha256(opts.runtime.binary),
+    runtimeSha256,
     pool: opts.pool,
     caddyBinary: opts.caddyBinary,
     caddySha256: opts.caddySha256,
@@ -1139,19 +1146,73 @@ async function retireExitedNativeHttpsOwner(opts: {
   }
 }
 
-/** Recovery never treats absent/dead helper state as permission to adopt its children. */
-export async function recoverNativeHttpsLease(opts: {
+/**
+ * Whether the runtime already recorded this lease's settlement in an archive
+ * of an earlier boot's shared owner (HACK-2908): the archive's own `complete`
+ * record for the lease it selected, or a `member` record for another lease of
+ * the same owner. The runtime writes either only after it proved the lease's
+ * run from its journal, so a caller whose first reply was lost takes the
+ * record as final and does not ask for the proof again, which the runtime's
+ * bounded history may no longer hold. A record that names another lease or
+ * run refuses. A `complete` record counts only once the archive's admission
+ * barrier is gone; a `member` record changed nothing shared and has none.
+ */
+async function nativeHttpsLeaseArchiveSettled(
+  home: string,
+  identity: NativeHttpsLeaseIdentity
+): Promise<boolean> {
+  for (const kind of ["complete", "member"]) {
+    let text: string;
+    try {
+      text = (
+        await nativeHttpsReadFile(
+          join(
+            home,
+            "native-https",
+            `previous-boot-shared-owner-${identity.ownerGeneration}-${identity.leaseId}.${kind}.json`
+          )
+        )
+      ).bytes.toString("utf8");
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") {
+        continue;
+      }
+      throw error;
+    }
+    const value: unknown = JSON.parse(text);
+    if (
+      !isRecord(value) ||
+      value.version !== 1 ||
+      value.run !== identity.run ||
+      value.owner_generation !== identity.ownerGeneration ||
+      value.lease_id !== identity.leaseId
+    ) {
+      throw nativeHttpsOwnerRefused();
+    }
+    // The archive that selected this lease writes `complete` and only then
+    // retires its admission barrier. While that barrier is still there the
+    // archive is not finished: ask the runtime, which resumes it.
+    return (
+      kind === "member" ||
+      (await nativeHttpsPathAbsent(
+        join(home, "native-https", "shared-owner-admission.lock")
+      ))
+    );
+  }
+  return false;
+}
+
+/**
+ * Whether the lease has a durable release record and is no longer active.
+ * The record's graph is verified once more, unless the caller takes the
+ * owner's own verification as final (`releasedIsFinal`). No record: false.
+ */
+async function nativeHttpsLeaseAlreadyReleased(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly identity: NativeHttpsLeaseIdentity;
   readonly verifyReleased?: typeof verifyNativeHttpsLeaseGraph;
-  /** Only an explicit v3 dead-frontend recovery may select prior-boot archival. */
-  readonly archivePreviousBoot?: true;
-  /** Test seam for the exited-owner retirement; production observes the host. */
-  readonly exitedOwner?: Partial<ExitedNativeHttpsOwnerInspection>;
-}): Promise<void> {
-  if (!isNativeHttpsLeaseIdentity(opts.identity)) {
-    throw nativeHttpsOwnerRefused();
-  }
+  readonly releasedIsFinal?: true;
+}): Promise<boolean> {
   try {
     const released = await nativeHttpsReadRelease(
       opts.runtime.home,
@@ -1160,22 +1221,54 @@ export async function recoverNativeHttpsLease(opts: {
     if (released.binding.runtime.binary !== opts.runtime.binary) {
       throw nativeHttpsOwnerRefused();
     }
-    const activeLease = await hasActiveNativeHttpsLease(
-      opts.runtime,
-      opts.identity
-    );
-    if (!activeLease) {
-      await (opts.verifyReleased ?? verifyNativeHttpsLeaseGraph)(
-        released.binding,
-        opts.identity,
-        "release"
-      );
-      return;
+    if (await hasActiveNativeHttpsLease(opts.runtime, opts.identity)) {
+      return false;
     }
+    // A native-format caller takes the owner's own verification as final.
+    const verify = opts.releasedIsFinal
+      ? undefined
+      : (opts.verifyReleased ?? verifyNativeHttpsLeaseGraph);
+    await verify?.(released.binding, opts.identity, "release");
+    return true;
   } catch (error) {
     if (!isRecord(error) || error.code !== "ENOENT") {
       throw error;
     }
+    return false;
+  }
+}
+
+/** Recovery never treats absent/dead helper state as permission to adopt its children. */
+export async function recoverNativeHttpsLease(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly identity: NativeHttpsLeaseIdentity;
+  readonly verifyReleased?: typeof verifyNativeHttpsLeaseGraph;
+  /** Only an explicit v3 dead-frontend recovery may select prior-boot archival. */
+  readonly archivePreviousBoot?: true;
+  /**
+   * A durable release record of an inactive lease is final (HACK-2908). The
+   * shared owner writes that record only after it verified the run removed,
+   * so the caller does not verify again. Without this, a retry after the pool
+   * rebooted re-verified against the released lease's ended boot and refused
+   * for ever. The same holds for the runtime's record of this lease in an
+   * archive of an earlier boot's owner. Native-format callers set it;
+   * Compose-format recovery keeps its second verification.
+   */
+  readonly releasedIsFinal?: true;
+  /** Test seam for the exited-owner retirement; production observes the host. */
+  readonly exitedOwner?: Partial<ExitedNativeHttpsOwnerInspection>;
+}): Promise<void> {
+  if (!isNativeHttpsLeaseIdentity(opts.identity)) {
+    throw nativeHttpsOwnerRefused();
+  }
+  if (
+    opts.releasedIsFinal === true &&
+    (await nativeHttpsLeaseArchiveSettled(opts.runtime.home, opts.identity))
+  ) {
+    return;
+  }
+  if (await nativeHttpsLeaseAlreadyReleased(opts)) {
+    return;
   }
   // An owner generation whose startup failed having admitted nothing, or that
   // ran and then exited without its cleanup (HACK-2720), is retired first; the
@@ -1200,11 +1293,36 @@ export async function recoverNativeHttpsLease(opts: {
     ) {
       throw nativeHttpsOwnerRefused();
     }
-    await (opts.verifyReleased ?? verifyNativeHttpsLeaseGraph)(
-      retired.binding,
-      opts.identity,
-      "release"
-    );
+    const verify = opts.verifyReleased ?? verifyNativeHttpsLeaseGraph;
+    try {
+      await verify(retired.binding, opts.identity, "release");
+    } catch (refusal) {
+      // HACK-2966: the owner was retired but this lease was not settled
+      // before its pool boot ended. The ordinary verification needs that
+      // boot running and can never pass again; nothing else settles a lease
+      // of a retired owner (the earlier-boot archive moves a live owner
+      // directory, and this one was already moved aside). A native-format
+      // run is then verified against the current boot instead: its own
+      // journal of the ended boot is `removed` and nothing of it is left.
+      if (opts.releasedIsFinal !== true) {
+        throw refusal;
+      }
+      await verify(retired.binding, opts.identity, "release", undefined, {
+        endedBoot: true,
+      });
+    }
+    // A retired owner acknowledges no lease itself. A native-format caller
+    // records this verified release as the owner would have, so a retry whose
+    // caller never cleared its own record finds it final, and the runtime's
+    // history knows the run's journal is no longer needed for this lease.
+    if (opts.releasedIsFinal === true) {
+      await nativeHttpsRecordRelease({
+        version: 1,
+        identity: opts.identity,
+        binding: retired.binding,
+        finalOwner: false,
+      });
+    }
     return;
   } catch (error) {
     if (!isRecord(error) || error.code !== "ENOENT") {

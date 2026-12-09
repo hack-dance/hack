@@ -31,6 +31,10 @@ import {
   invokeNativeRuntime,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
+import {
+  nativeRuntimeFirstRun,
+  nativeRuntimeNotSetUpError,
+} from "./native-runtime-setup-state.ts";
 
 const HEX32 = /^[a-f0-9]{32}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
@@ -1402,8 +1406,8 @@ export async function recoverNativeProjectRunFilesystem(opts: {
 }
 /**
  * A run mapping that another native home wrote for this exact checkout and
- * instance. Each launcher version has its own native home, so an upgrade leaves the
- * previous version's mapping behind. Its graph and retained data live only in that
+ * instance. Independent installs and older per-version managers can select a
+ * different home. The graph and retained data live only in the recorded
  * home; this home can neither restore nor stop it.
  */
 export type NativeProjectRunForeignHomeInspection = {
@@ -2362,6 +2366,17 @@ export async function loadNativeProjectRun(
   try {
     await scope(opts);
   } catch {
+    // Before hack native setup the home does not exist and nothing can have
+    // run: say so (HACK-2883) instead of reporting unsafe state.
+    if (
+      await nativeRuntimeFirstRun({
+        home: opts.nativeHome,
+        projectRoot: opts.projectRoot,
+        projectDir: opts.projectDir,
+      })
+    ) {
+      throw nativeRuntimeNotSetUpError();
+    }
     throw refused();
   }
   let stored: { readonly value: unknown; readonly identity: RunScopeIdentity };

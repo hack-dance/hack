@@ -7,6 +7,7 @@ mod guest_memory_peak;
 pub mod host_filesystem;
 mod interrupted;
 mod leased_trees;
+mod memory_return;
 mod operating_guard;
 mod pool_users;
 mod prepared_boot;
@@ -26,6 +27,7 @@ use super::{
     state::{self, Owner, io},
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
+pub use memory_return::run_memory_return_worker;
 pub use prepared_boot::{
     Built as PreparedBaseBuilt, build_prepared_base, prepared_base_status, remove_prepared_base,
     verify_prepared_base,
@@ -255,6 +257,9 @@ pub(super) fn recorded_process(
         ));
     }
     Ok(identity::ProcessIdentity {
+        linux_boot_id: None,
+        linux_pid_ns_ino: None,
+        linux_pidfs_ino: None,
         pid,
         start_micros: start,
         uid: unsafe { libc::geteuid() },
@@ -660,6 +665,7 @@ pub(super) struct OwnedGuest<'a> {
     _lock: state::Lock,
     lease_root: (u64, u64),
     allocation_allowed: bool,
+    had_live_runs_at_connect: bool,
     guard: Option<operating_guard::OperatingGuard>,
 }
 
@@ -674,7 +680,7 @@ fn operating_observation(
 impl<'a> OwnedGuest<'a> {
     /// A receipt-only test guest. Any attempt to inspect or mutate the engine
     /// fails verification because the fixture carries no provider process.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(super) fn receipt_only_fixture(candidate: &'a Candidate) -> Result<Self, CandidateError> {
         let root = root(candidate);
         let lock = state::Lock::acquire_existing(&root)?;
@@ -687,6 +693,7 @@ impl<'a> OwnedGuest<'a> {
             _lock: lock,
             lease_root: (directory.dev(), directory.ino()),
             allocation_allowed: false,
+            had_live_runs_at_connect: false,
             guard: None,
         })
     }
@@ -720,7 +727,7 @@ impl<'a> OwnedGuest<'a> {
                 "Provider mutation root changed.",
             ));
         }
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if self.allocation_allowed
             && self.owner.process.is_none()
             && super::engine::fixture::active(self.candidate)
@@ -730,7 +737,7 @@ impl<'a> OwnedGuest<'a> {
         verify_live(self.candidate, &self.owner)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(super) fn enable_fixture_allocation(&mut self) {
         assert!(self.owner.process.is_none());
         self.allocation_allowed = true;
@@ -849,13 +856,22 @@ impl<'a> OwnedGuest<'a> {
             None
         };
         lock.verify_path(&root(candidate))?;
+        // Work-admitting connections (`enforce_budget == true`) enforce the boot-bound
+        // dispatch fence and cancel any pending `scheduled` debounce; read-only/cleanup
+        // connections (`enforce_budget == false`, including `hack down`'s final
+        // `graph inspect`) intentionally preserve a scheduled timer.
+        memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
         let lease_root = fs::symlink_metadata(root(candidate)).map_err(io)?;
+        let had_live_runs_at_connect = !enforce_budget
+            && pool_users::live_graph_runs(&candidate.state_root)
+                .is_some_and(|runs| !runs.is_empty());
         Ok(Self {
             candidate,
             owner: current,
             _lock: lock,
             lease_root: (lease_root.dev(), lease_root.ino()),
             allocation_allowed: enforce_budget,
+            had_live_runs_at_connect,
             guard,
         })
     }
@@ -930,6 +946,10 @@ impl<'a> OwnedGuest<'a> {
         if allocation {
             self.before_effect()?;
         }
+        #[cfg(test)]
+        if super::engine::fixture::active(self.candidate) {
+            return super::engine::fixture::execute(self.candidate, script, arguments, input);
+        }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
         );
@@ -963,9 +983,9 @@ impl<'a> OwnedGuest<'a> {
         deadline: Instant,
     ) -> Result<String, CandidateError> {
         self.verify()?;
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if super::engine::fixture::active(self.candidate) {
-            return Ok(super::engine::fixture::execute(script, arguments, None));
+            return super::engine::fixture::execute(self.candidate, script, arguments, None);
         }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
@@ -989,9 +1009,9 @@ impl<'a> OwnedGuest<'a> {
         if allocation {
             self.before_effect()?;
         }
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         if super::engine::fixture::active(self.candidate) {
-            return Ok(super::engine::fixture::execute(script, arguments, input));
+            return super::engine::fixture::execute(self.candidate, script, arguments, input);
         }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
@@ -1010,6 +1030,29 @@ impl<'a> OwnedGuest<'a> {
         )?;
         self.verify()?;
         Ok(result)
+    }
+}
+
+impl Drop for OwnedGuest<'_> {
+    fn drop(&mut self) {
+        if !self.had_live_runs_at_connect || std::thread::panicking() {
+            return;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
+            return;
+        }
+        let now_idle = pool_users::require_idle(&self.candidate.state_root).is_ok()
+            && super::image_build::require_no_active_build(self.candidate).is_ok();
+        if !now_idle || self.verify().is_err() {
+            return;
+        }
+        memory_return::schedule_if_idle(
+            self.candidate,
+            self.had_live_runs_at_connect,
+            now_idle,
+            &self.owner,
+        );
     }
 }
 /// The host's Rosetta 2 Linux runtime, which SmolVM shares into the guest for x86_64
@@ -1162,6 +1205,8 @@ fn audit_with(
     if repair == Repair::Allowed {
         // The provider's own sockets share the bridge sockets' umask exposure.
         super::bridge::secure_provider_sockets(&owner.real_data_dir(candidate)?, repaired)?;
+    } else {
+        super::bridge::observe_provider_sockets(&owner.real_data_dir(candidate)?)?;
     }
     if let Some(bridge) = owner.application_bridge {
         let directory = owner.real_data_dir(candidate)?;
@@ -1651,6 +1696,112 @@ pub fn up_with_prepared_base(
     )
 }
 
+/// Outcome of the warm-only `runtime.up_warm` service fast path.
+pub enum WarmUpOutcome {
+    Running(Box<RuntimeStatus>),
+    NeedsFullUp,
+}
+
+/// Verify and report an already-running pool in-process without ever booting,
+/// repairing, restoring aliases, or running host admission. Any state that needs
+/// cold boot, recovery, alias restoration, or full CLI refusal returns
+/// [`WarmUpOutcome::NeedsFullUp`] so the caller transparently falls back to the
+/// direct CLI path.
+pub fn up_warm(
+    candidate: &Candidate,
+    profile: super::Profile,
+    sockets: super::SocketRequests,
+    network: Option<super::NetworkIntent>,
+    project_share: Option<super::ProjectShareIntent>,
+    start: super::prepared_start::Start<'_>,
+) -> Result<WarmUpOutcome, CandidateError> {
+    let (bridge_request, dependency_request) = sockets.resolve()?;
+    super::dependency_socket::check_capacity(
+        bridge_request.initial(),
+        dependency_request.initial(),
+    )?;
+    if let Some(share) = &project_share {
+        share.validate()?;
+    }
+    if let Some(intent) = &network {
+        intent.validate()?;
+    }
+    reject_aliased_state(&root(candidate))?;
+    if super::network_update::require_complete(candidate).is_err()
+        || super::share_update::require_complete(candidate).is_err()
+    {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let owner_path = root(candidate).join("owner.json");
+    if !owner_path.try_exists().map_err(io)? {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let Ok(owner) = Owner::load(candidate) else {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    };
+    if owner.phase != "running"
+        || owner.profile != profile
+        || !owner.created
+        || owner.process.is_none()
+        || owner.storage.is_none()
+        || owner.overlay.is_none()
+    {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    if owner.application_bridge.is_some() && !cfg!(feature = "native-stream-relay") {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    if start.amd64_emulation && require_host_translation().is_err() {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let request = running_start::StartRequest {
+        bridges: bridge_request,
+        network: network.as_ref(),
+        dependencies: dependency_request,
+        project_share: project_share.as_ref(),
+        amd64_emulation: start.amd64_emulation,
+        own_run: start.retained.map(|(run, _)| run),
+    };
+    if request.check(&owner, true).is_err() {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let running = match running_start::select(candidate, profile) {
+        Ok(Some(running)) => running,
+        Ok(None) | Err(_) => return Ok(WarmUpOutcome::NeedsFullUp),
+    };
+    #[cfg(target_os = "macos")]
+    let retained_guard = match start.retained {
+        Some((run, selection)) => {
+            match super::graph::retained_startup::Guard::acquire(candidate, run, selection) {
+                Ok(guard) => Some(guard),
+                Err(error) if error.code == state::SERVICE_LEASE_WAIT_FALLBACK_CODE => {
+                    return Err(error);
+                }
+                Err(_) => return Ok(WarmUpOutcome::NeedsFullUp),
+            }
+        }
+        None => None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    if start.retained.is_some() {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let resumed = crate::timings::measure(crate::timings::Step::VmReattach, None, |_| {
+        running_start::resume_read_only(candidate, running, &request, |_lease| {
+            #[cfg(target_os = "macos")]
+            if let Some(guard) = &retained_guard {
+                guard.verify(candidate, _lease)?;
+            }
+            Ok(())
+        })
+    });
+    match resumed {
+        Ok(status) => Ok(WarmUpOutcome::Running(Box::new(status))),
+        Err(error) if error.code == state::SERVICE_LEASE_WAIT_FALLBACK_CODE => Err(error),
+        Err(_) => Ok(WarmUpOutcome::NeedsFullUp),
+    }
+}
+
 fn start_pool(
     candidate: &Candidate,
     profile: super::Profile,
@@ -1689,6 +1840,24 @@ fn start_pool_observed(
     admission_reused: &mut Option<bool>,
 ) -> Result<RuntimeStatus, CandidateError> {
     // A mistyped setting is refused before any effect.
+    let vmm_backend = super::vm_backend::VmBackendKind::from_environment()?;
+    if vmm_backend == super::vm_backend::VmBackendKind::HackVmm {
+        use super::vm_backend::VmBackend as _;
+        let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
+        let report = backend.preflight()?;
+        if !report.ready {
+            return Err(CandidateError::new(
+                "hack_vmm_preflight_failed",
+                report.detail.unwrap_or_else(|| {
+                    "hack-vmm preflight reported backend is not ready.".to_owned()
+                }),
+            ));
+        }
+        return Err(CandidateError::new(
+            "hack_vmm_stage1_preflight_only",
+            "HACK_NATIVE_VMM=hack-vmm preflight succeeded; full native pool lifecycle cutover is gated on Stage 2 guest image integration.",
+        ));
+    }
     let hot_reload = super::hot_reload::Setting::from_environment()?;
     let admission_reuse = admission::opening::Reuse::from_environment()?;
     let requested = bridge_request.initial();
@@ -1835,10 +2004,7 @@ fn start_pool_observed(
         .inspect_err(|_| forget_record())?;
     if !admission.admitted {
         forget_record();
-        return Err(CandidateError::new(
-            "admission_rejected",
-            admission.reasons.join(" "),
-        ));
+        return Err(admission::rejected(&admission));
     }
     // Development qualifies on two chained samples at least the admission window apart:
     // this one, and one under the startup lease. The checks between them fill the window,
@@ -2053,6 +2219,7 @@ fn start_pool_observed(
             }
             verify_live(candidate, &owner)?;
             audit_boot(candidate, &owner)?;
+            memory_return::require_settled_for_admission(&root(candidate), &owner, true)?;
             status(candidate)
         });
     }
@@ -2081,6 +2248,7 @@ fn start_pool_observed(
         }
         verify_disks(candidate, &owner)?;
     }
+    memory_return::clear_after_boot_ended(&root(candidate));
     // The provider mounts every share at boot: each must still be its exact approved root.
     super::project_share::check_boot(&owner.project_shares())?;
     enable_amd64_emulation(
@@ -3161,6 +3329,9 @@ pub fn down(candidate: &Candidate, on_live: LiveRuns) -> Result<RuntimeStatus, C
             INTERRUPTED_OWNER_WAIT,
         );
     }
+    if result.is_ok() {
+        crate::service::retire_best_effort(&candidate.state_root, Duration::from_millis(500));
+    }
     result
 }
 
@@ -3231,6 +3402,7 @@ fn down_observed(
     if refuses_live_runs(on_live, &owner.phase, || provider_running(&owner))? {
         pool_users::refuse_live_runs(&candidate.state_root)?;
     }
+    memory_return::cancel_scheduled(&root(candidate));
     // When there is a pool to stop, one host sample is taken beside the stop, on its own
     // thread, so a start that follows soon need not wait out its admission window
     // (`admission::opening`). It is taken on the unowned basis, which claims nothing about
@@ -3258,6 +3430,7 @@ fn down_observed(
     };
     if stopped {
         release(&owner)?;
+        memory_return::clear_after_boot_ended(&root(candidate));
         return status(candidate);
     }
     if idle.is_none() {
@@ -3767,7 +3940,9 @@ fn finish_stopped(
             "Provider process absence is not established.",
         ));
     }
-    finish_absent(candidate, owner, value, true)
+    finish_absent(candidate, owner, value, true)?;
+    memory_return::clear_after_boot_ended(&root(candidate));
+    Ok(())
 }
 
 /// Record `value` once the provider's VM lock is free, the disk-holder scan names no process
@@ -4135,6 +4310,9 @@ mod tests {
     #[test]
     fn a_failed_boot_record_keeps_the_failure_message() {
         let process = identity::ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 41,
             start_micros: 7,
             uid: 501,
@@ -4175,10 +4353,13 @@ mod tests {
             .unwrap()
         };
         let live_pid = i32::try_from(std::process::id()).unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let live = identity::observe(live_pid).unwrap();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let live = identity::ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: live_pid,
             start_micros: 1,
             uid: 0,
@@ -4205,7 +4386,7 @@ mod tests {
                 observed_stopped(&owner(phase, Some(&dead))).unwrap(),
                 "{phase}"
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 // A live PID with a different birth belongs to a replacement process.
                 let mut reused = live.clone();

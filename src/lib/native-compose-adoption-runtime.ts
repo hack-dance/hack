@@ -8,6 +8,7 @@ import {
   type LegacyComposeJobState,
   legacyComposeJobStates,
 } from "./native-compose-adoption-jobs.ts";
+import { legacyAdoptionInternalOverridePath } from "./native-compose-adoption-projection.ts";
 import type { LegacyComposeReadinessState } from "./native-compose-adoption-readiness.ts";
 import { inspectNativeComposeContainers } from "./native-compose-batch-inspect.ts";
 import {
@@ -58,6 +59,12 @@ const ENV_OVERRIDE_SUFFIX = "/.hack/.internal/compose.env.override.yml";
  * caller's saved owners separately pin the Compose copy, the generated
  * override bytes and the managed env revision, so an unchanged label means the
  * container still runs the configuration proven at preparation.
+ *
+ * The same holds when the bound files include Hack's internal override, which
+ * `hack up` keeps in Hack's home (HACK-2967): the saved projection read binds
+ * its bytes and identity and names it when it changed, and rollback releases
+ * it, so a saved recheck compares the labels with the saved hashes and never
+ * hashes the live file again.
  */
 export async function inspectLegacyComposeRuntimeConfig(opts: {
   readonly binding: LegacyComposeVerifiedBinding;
@@ -96,10 +103,18 @@ export async function inspectLegacyComposeRuntimeConfig(opts: {
   ) {
     refuse();
   }
+  // A saved read binds the env override and Hack's internal override through
+  // the projection proof, so the preparation-time hashes stand for them; it
+  // never re-hashes the live files.
+  const internalOverride = legacyAdoptionInternalOverridePath(
+    opts.binding.projectRoot
+  );
   const savedOnly =
     opts.saved !== undefined &&
     opts.privateInterpolationEnv === undefined &&
-    expectedFiles.some((file) => file.endsWith(ENV_OVERRIDE_SUFFIX));
+    expectedFiles.some(
+      (file) => file.endsWith(ENV_OVERRIDE_SUFFIX) || file === internalOverride
+    );
   const hashes = savedOnly
     ? savedHashes({ binding: opts.binding, saved: opts.saved })
     : await composeHashes({

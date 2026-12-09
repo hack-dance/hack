@@ -38,7 +38,10 @@ import {
   planLegacyComposeAdoption,
   planLegacyComposeSourceBindAdoption,
 } from "../src/lib/native-compose-adoption-plan.ts";
-import { hasLegacyComposeGeneratedSources } from "../src/lib/native-compose-adoption-projection.ts";
+import {
+  hasLegacyComposeGeneratedSources,
+  legacyAdoptionInternalOverridePath,
+} from "../src/lib/native-compose-adoption-projection.ts";
 import { legacyComposeRetainedPlan } from "../src/lib/native-compose-adoption-readiness.ts";
 import { acquireNativeConfigImportInputs } from "../src/lib/native-config-import-inputs.ts";
 import { mapLegacyNativeStorageAdoption } from "../src/lib/native-config-import-plan.ts";
@@ -1295,6 +1298,337 @@ test("adoption accepts only a byte-identical foreground env alias in the canonic
   await save();
   await writeFile(alias, "services: {}\n");
   await refusal(observe());
+});
+
+test("adoption accepts hack up's file list with Hack's internal override in its place (HACK-2967)", async () => {
+  const priorHome = process.env.HACK_HOME;
+  process.env.HACK_HOME = join(root, "hack-home");
+  try {
+    const projectDir = join(projectRoot, ".hack");
+    const composeFile = join(projectDir, "docker-compose.yml");
+    const runtime = join(projectDir, ".internal/compose.runtime.override.yml");
+    const canonicalEnv = composeEnvOverridePath({ projectDir });
+    // The one path `hack up` writes for this checkout's base instance.
+    const internal = legacyAdoptionInternalOverridePath(projectRoot);
+    expect(
+      internal.startsWith(`${join(root, "hack-home/compose-overrides")}/`)
+    ).toBe(true);
+    const { intent } = planLegacyComposeAdoption({
+      configText: await readFile(join(projectDir, "hack.config.json"), "utf8"),
+      composeText: await readFile(composeFile, "utf8"),
+    });
+    if (!intent) {
+      throw new Error("expected a verified storage intent");
+    }
+    const observe = (composeFiles: readonly string[]) =>
+      inspectLegacyComposeAdoptionResources({
+        root: projectRoot,
+        intent,
+        composeFiles,
+        timeoutMs: FIXTURE_PROBE_DEADLINE_MS,
+      });
+    const recorded = async (files: readonly string[]) => {
+      container().configFiles = files.join(",");
+      await save();
+    };
+    // What a container started by `hack up` records: the project's file,
+    // Hack's internal override, then the generated overrides.
+    for (const files of [
+      [composeFile, internal, runtime],
+      [composeFile, internal, runtime, canonicalEnv],
+      [composeFile, internal],
+    ]) {
+      await recorded(files);
+      expect(await observe(files)).toMatchObject({
+        binding_version: 2,
+        composeFiles: files,
+        containers: [{ id: ID, name: "fixture-db-1", service: "db" }],
+      });
+    }
+    const upFiles = [composeFile, internal, runtime];
+    // A file the container recorded beyond the canonical list still refuses,
+    // whether or not the caller names it.
+    const extra = join(root, "extra.override.yml");
+    await recorded([...upFiles, extra]);
+    await refusal(observe(upFiles));
+    await refusal(observe([...upFiles, extra]));
+    await recorded([composeFile, extra, internal, runtime]);
+    await refusal(observe([composeFile, extra, internal, runtime]));
+    // Another project's stored override is not this checkout's.
+    const foreign = join(
+      root,
+      "hack-home/compose-overrides/other-0123456789abcdef/@base.yml"
+    );
+    await recorded([composeFile, foreign, runtime]);
+    await refusal(observe([composeFile, foreign, runtime]));
+    // Out of the place `hack up` gives it.
+    await recorded([composeFile, runtime, internal]);
+    await refusal(observe([composeFile, runtime, internal]));
+    // The container recorded it but the verified list leaves it out.
+    await recorded(upFiles);
+    await refusal(observe([composeFile, runtime]));
+  } finally {
+    restoreEnv("HACK_HOME", priorHome);
+  }
+});
+
+/**
+ * A project started by `hack up` after the local CA is exported (HACK-2982):
+ * Hack's home is under this case's root, the container records `hack up`'s
+ * file list, and `trust` holds the two binds the internal override adds, as
+ * the engine reports them.
+ */
+async function startedWithLocalCa() {
+  const home = join(root, "hack-home");
+  const projectDir = join(projectRoot, ".hack");
+  const composeFile = join(projectDir, "docker-compose.yml");
+  const runtime = join(projectDir, ".internal/compose.runtime.override.yml");
+  const priorHome = process.env.HACK_HOME;
+  process.env.HACK_HOME = home;
+  const files = [
+    composeFile,
+    legacyAdoptionInternalOverridePath(projectRoot),
+    runtime,
+  ];
+  const { intent } = planLegacyComposeAdoption({
+    configText: await readFile(join(projectDir, "hack.config.json"), "utf8"),
+    composeText: await readFile(composeFile, "utf8"),
+  });
+  if (!intent) {
+    throw new Error("expected a verified storage intent");
+  }
+  const own = [...(container().mounts as Record<string, unknown>[])];
+  const pki = join(home, "caddy/pki");
+  const trust = {
+    ca: {
+      type: "bind",
+      name: "",
+      source: join(pki, "caddy-local-authority.crt"),
+      target: "/etc/hack/ca/caddy-local-authority.crt",
+      rw: false,
+    },
+    bundle: {
+      type: "bind",
+      name: "",
+      source: join(pki, "caddy-host-trust-bundle.pem"),
+      target: "/etc/hack/ca/trust-bundle.pem",
+      rw: false,
+    },
+  };
+  return {
+    composeFile,
+    runtime,
+    files,
+    own,
+    pki,
+    trust,
+    /** Records the file list and the first container's mounts, then observes. */
+    observe: async (opts: {
+      readonly mounts: readonly Record<string, unknown>[];
+      readonly composeFiles?: readonly string[];
+    }) => {
+      const composeFiles = opts.composeFiles ?? files;
+      for (const row of fixture.container) {
+        row.configFiles = composeFiles.join(",");
+      }
+      container().mounts = [...opts.mounts];
+      await save();
+      return await inspectLegacyComposeAdoptionResources({
+        root: projectRoot,
+        intent,
+        composeFiles,
+        timeoutMs: FIXTURE_PROBE_DEADLINE_MS,
+      });
+    },
+    restore: () => restoreEnv("HACK_HOME", priorHome),
+  };
+}
+
+test("adoption accepts the local CA mounts hack up adds, and the binding does not grow (HACK-2982)", async () => {
+  const up = await startedWithLocalCa();
+  try {
+    const { own, trust } = up;
+    const plain = await up.observe({ mounts: own });
+    // The CA alone (no trust bundle on this home yet), both, in any order.
+    for (const mounts of [
+      [...own, trust.ca],
+      [...own, trust.ca, trust.bundle],
+      [trust.bundle, trust.ca, ...own],
+    ]) {
+      const binding = await up.observe({ mounts });
+      expect(binding).toMatchObject({
+        binding_version: 2,
+        composeFiles: up.files,
+        containers: [{ id: ID, name: "fixture-db-1", service: "db" }],
+      });
+      // The internal override that declares them is bound in the proof; the
+      // binding itself keeps its shape, so no saved version moves.
+      expect(binding).toEqual(plain);
+      expect(JSON.stringify(binding)).not.toContain("/etc/hack/ca");
+    }
+  } finally {
+    up.restore();
+  }
+});
+
+type LocalCaCase = Awaited<ReturnType<typeof startedWithLocalCa>>;
+const refusedLocalCaMounts: readonly (readonly [
+  string,
+  (up: LocalCaCase) => {
+    readonly mounts: readonly Record<string, unknown>[];
+    readonly composeFiles?: readonly string[];
+  },
+])[] = [
+  [
+    "the CA from another source path",
+    ({ own, trust }) => ({
+      mounts: [
+        ...own,
+        {
+          ...trust.ca,
+          source: join(root, "other-home/caddy/pki/caddy-local-authority.crt"),
+        },
+        trust.bundle,
+      ],
+    }),
+  ],
+  [
+    "the trust bundle from another source path",
+    ({ own, trust }) => ({
+      mounts: [
+        ...own,
+        trust.ca,
+        {
+          ...trust.bundle,
+          source: join(
+            root,
+            "other-home/caddy/pki/caddy-host-trust-bundle.pem"
+          ),
+        },
+      ],
+    }),
+  ],
+  [
+    "the CA file at another target",
+    ({ own, trust }) => ({
+      mounts: [
+        ...own,
+        { ...trust.ca, target: "/usr/local/share/ca-certificates/hack.crt" },
+      ],
+    }),
+  ],
+  [
+    "an extra mount beside the CA and the bundle",
+    ({ own, trust, pki }) => ({
+      mounts: [
+        ...own,
+        trust.ca,
+        trust.bundle,
+        {
+          ...trust.ca,
+          source: join(pki, "extra.pem"),
+          target: "/etc/hack/ca/extra.pem",
+        },
+      ],
+    }),
+  ],
+  [
+    "a writable CA mount",
+    ({ own, trust }) => ({ mounts: [...own, { ...trust.ca, rw: true }] }),
+  ],
+  [
+    "a writable trust bundle mount",
+    ({ own, trust }) => ({
+      mounts: [...own, trust.ca, { ...trust.bundle, rw: true }],
+    }),
+  ],
+  [
+    "a volume at the CA target",
+    ({ own, trust }) => ({
+      mounts: [...own, { ...trust.ca, type: "volume", name: "local-ca" }],
+    }),
+  ],
+  [
+    "the trust bundle without the CA",
+    ({ own, trust }) => ({ mounts: [...own, trust.bundle] }),
+  ],
+  [
+    "the CA mounted twice",
+    ({ own, trust }) => ({ mounts: [...own, trust.ca, trust.ca] }),
+  ],
+  [
+    "the CA mounts with no internal override in the verified file list",
+    ({ own, trust, composeFile, runtime }) => ({
+      mounts: [...own, trust.ca, trust.bundle],
+      composeFiles: [composeFile, runtime],
+    }),
+  ],
+];
+for (const [name, mounts] of refusedLocalCaMounts) {
+  test(`adoption refuses ${name} (HACK-2982)`, async () => {
+    const up = await startedWithLocalCa();
+    try {
+      // The same case without the odd mount is accepted, so the refusal is
+      // this mount's and not the fixture's.
+      await up.observe({ mounts: [...up.own, up.trust.ca, up.trust.bundle] });
+      await refusal(
+        up.observe(mounts(up)),
+        "E_LEGACY_COMPOSE_BINDING_IDENTITY"
+      );
+    } finally {
+      up.restore();
+    }
+  });
+}
+
+test("adoption refuses local CA mounts that differ between the project's services (HACK-2982)", async () => {
+  await writeFile(
+    join(projectRoot, ".hack/docker-compose.yml"),
+    `name: fixture\nservices:\n  db:\n    image: ${CANARY}\n    volumes:\n      - data:/var/lib/database\n  cache:\n    image: ${CANARY}\nvolumes:\n  data:\n    name: ${VOLUME}\n`
+  );
+  const cache = "c".repeat(64);
+  fixture.container.push({
+    ...container(),
+    id: cache,
+    name: "/fixture-cache-1",
+    service: "cache",
+    mounts: [],
+  });
+  network().containers = [ID, cache];
+  const up = await startedWithLocalCa();
+  try {
+    const { own, trust } = up;
+    const second = fixture.container[1];
+    if (!second) {
+      throw new Error("fixture missing");
+    }
+    // `hack up` gives every service the same two mounts.
+    second.mounts = [trust.ca, trust.bundle];
+    const binding = await up.observe({
+      mounts: [...own, trust.ca, trust.bundle],
+    });
+    expect(binding.containers.map((row) => row.service).sort()).toEqual([
+      "cache",
+      "db",
+    ]);
+    second.mounts = [];
+    await refusal(
+      up.observe({ mounts: [...own, trust.ca, trust.bundle] }),
+      "E_LEGACY_COMPOSE_BINDING_IDENTITY"
+    );
+    second.mounts = [trust.ca];
+    await refusal(
+      up.observe({ mounts: [...own, trust.ca, trust.bundle] }),
+      "E_LEGACY_COMPOSE_BINDING_IDENTITY"
+    );
+    second.mounts = [trust.ca, trust.bundle];
+    await refusal(
+      up.observe({ mounts: own }),
+      "E_LEGACY_COMPOSE_BINDING_IDENTITY"
+    );
+  } finally {
+    up.restore();
+  }
 });
 
 test("exact existing identities are private, frozen and repeatedly verified without writes", async () => {

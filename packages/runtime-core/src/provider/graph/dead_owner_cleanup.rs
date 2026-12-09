@@ -56,10 +56,19 @@ fn selected(receipt: &Receipt) -> Result<String, CandidateError> {
         &serde_json::to_vec_pretty(receipt).map_err(|_| refused())?,
     ))
 }
-/// A graph whose start completed: ready, or (with `--report-started`) every service
-/// started. Both are live runs a dead owner may leave behind across a boot.
-fn live(phase: &str) -> bool {
-    matches!(phase, "ready-observed" | STARTED_OBSERVED)
+/// A graph whose start completed: ready, sleeping (or mid sleep/wake intent), or
+/// (with `--report-started`) every service started. All are live runs a dead owner
+/// may leave behind across a boot.
+pub(super) fn live(phase: &str) -> bool {
+    matches!(
+        phase,
+        "ready-observed"
+            | STARTED_OBSERVED
+            | SLEEP_INTENT
+            | SLEEPING
+            | WAKE_INTENT
+            | "reconciled-cleanup-only"
+    )
 }
 
 /// A start whose owner died before it was ready, recovered across a boot
@@ -546,11 +555,31 @@ pub(super) fn current_completed_precedence(
     Ok(true)
 }
 
+/// Whether `run` is a native-format run: it keeps a native journal (live or
+/// archived) and no Compose journal. A Compose journal always wins, as for the
+/// bridge fence. A build without the native adapter has no native-format runs.
+fn native_format(candidate: &Candidate, run: &str) -> Result<bool, CandidateError> {
+    #[cfg(feature = "native-config-plan")]
+    {
+        Ok(!super::compose_journal_exists(candidate, run) && native::recorded(candidate, run)?)
+    }
+    #[cfg(not(feature = "native-config-plan"))]
+    {
+        let _ = (candidate, run);
+        Ok(false)
+    }
+}
+
 /// Holds the retired publisher and provider cleanup leases while an exact
 /// earlier-boot shared HTTPS owner is archived. Neither pathname absence nor
 /// a merely stopped graph grants this authority.
+///
+/// A native-format run (HACK-2908) keeps no Compose receipt and no publisher
+/// retirement: its route publisher was a child of its own graph owner. Its
+/// proof is its own journal instead, `removed` on the earlier boot with its
+/// owner unpublished (`retired` is `None`); see [`Self::verify_native`].
 pub(in crate::provider) struct HttpsArchiveGuard<'a> {
-    retired: foreground::transport::Retired,
+    retired: Option<foreground::transport::Retired>,
     engine: Engine<'a>,
     run: String,
     owner: String,
@@ -568,13 +597,26 @@ impl<'a> HttpsArchiveGuard<'a> {
         plan: &str,
         old_boot: &str,
     ) -> Result<Self, CandidateError> {
+        if native_format(candidate, run)? {
+            let guard = Self {
+                retired: None,
+                engine: Engine::connect_cleanup_wait(candidate)?,
+                run: run.into(),
+                owner: owner.into(),
+                namespace: namespace.into(),
+                plan: plan.into(),
+                old_boot: old_boot.into(),
+            };
+            guard.verify(candidate)?;
+            return Ok(guard);
+        }
         // Admission is held by the caller. The publisher lock precedes the
         // provider lease, matching the existing retained-data recovery order.
         let retired =
             foreground::transport::Retired::acquire(candidate, run)?.ok_or_else(refused)?;
         let engine = Engine::connect_cleanup_wait(candidate)?;
         let guard = Self {
-            retired,
+            retired: Some(retired),
             engine,
             run: run.into(),
             owner: owner.into(),
@@ -599,11 +641,25 @@ impl<'a> HttpsArchiveGuard<'a> {
         plan: &str,
         old_boot: &str,
     ) -> Result<Self, CandidateError> {
+        if native_format(candidate, run)? {
+            let guard = Self {
+                retired: None,
+                engine: Engine::connect_cleanup_wait(candidate)?,
+                run: run.into(),
+                owner: owner.into(),
+                namespace: namespace.into(),
+                plan: plan.into(),
+                old_boot: old_boot.into(),
+            };
+            guard.verify_native(candidate)?;
+            guard.engine.guest().verify()?;
+            return Ok(guard);
+        }
         let retired =
             foreground::transport::Retired::acquire(candidate, run)?.ok_or_else(refused)?;
         let engine = Engine::connect_cleanup_wait(candidate)?;
         let guard = Self {
-            retired,
+            retired: Some(retired),
             engine,
             run: run.into(),
             owner: owner.into(),
@@ -630,6 +686,14 @@ impl<'a> HttpsArchiveGuard<'a> {
 
     /// Recheck under both held leases immediately before each archive effect.
     pub(in crate::provider) fn verify(&self, candidate: &Candidate) -> Result<(), CandidateError> {
+        if self.retired.is_none() {
+            self.verify_native(candidate)?;
+            let authority = super::super::hostname_authority::managed::inspect(candidate)?;
+            if authority["authority"]["present"] != false {
+                return Err(refused());
+            }
+            return self.engine.guest().verify();
+        }
         self.verify_run(candidate)?;
         let (receipt, _) = load(candidate, &self.engine, &self.run)?;
         // HACK-2813: only this run's publications must be retired. Another
@@ -647,10 +711,49 @@ impl<'a> HttpsArchiveGuard<'a> {
         self.engine.guest().verify()
     }
 
+    /// A native-format run's own proof (HACK-2908), re-observed on every call:
+    /// its journal is `removed` on the earlier boot under this pool owner, with
+    /// the lease's namespace and review id; its owner is unpublished; every
+    /// resource it named is absent in the current boot; it holds no bridge
+    /// slot and no hostname publication. `removed` is terminal and a run id is
+    /// never reused, so none of this can change back while the archive runs.
+    fn verify_native(&self, candidate: &Candidate) -> Result<(), CandidateError> {
+        #[cfg(feature = "native-config-plan")]
+        {
+            native::verify_removed_ended_boot(
+                candidate,
+                &self.engine,
+                &self.run,
+                &self.owner,
+                &self.namespace,
+                &self.plan,
+                &self.old_boot,
+            )?;
+            let pool = Owner::load(candidate)?;
+            if pool.guest_boot_id.as_deref() != Some(self.engine.guest().boot_id())
+                || pool.token != self.owner
+                || !bridges::run_unassigned(candidate, &self.engine, &self.run)?
+            {
+                return Err(refused());
+            }
+            super::super::publication::require_no_run_claims_locked(
+                candidate,
+                &self.owner,
+                &self.run,
+            )
+        }
+        #[cfg(not(feature = "native-config-plan"))]
+        {
+            let _ = candidate;
+            Err(refused())
+        }
+    }
+
     /// This run's own recovered earlier-boot graph, unchanged: its receipt,
     /// cleanup intent, retained data, publisher retirement and bridges.
     fn verify_run(&self, candidate: &Candidate) -> Result<(), CandidateError> {
-        self.retired.verify()?;
+        let retired = self.retired.as_ref().ok_or_else(refused)?;
+        retired.verify()?;
         let (receipt, root) = load(candidate, &self.engine, &self.run)?;
         no_pending(&root)?;
         if receipt.phase != "stopped-data-retained"
@@ -691,7 +794,7 @@ impl<'a> HttpsArchiveGuard<'a> {
                 && w.publisher_sha256() == intent.owner_sha256
                 && w.matches_graph(&intent.original)
         });
-        self.retired.verify_recovery_with_rebind(
+        retired.verify_recovery_with_rebind(
             candidate,
             &self.run,
             &intent.owner_sha256,
@@ -1332,10 +1435,11 @@ fn execute(candidate: &Candidate, run: &str, expected: &str) -> Result<Value, Ca
         Ok(())
     };
     crate::provider::publication::retire_run(candidate, &receipt.owner, run, &fence)?;
-    let cleaned = cleanup_owned_fenced(candidate, &engine, receipt, &root, false, false, || {
-        fence()?;
-        crate::provider::publication::require_run_absent(candidate, &intent.original.owner, run)
-    })?;
+    let cleaned =
+        cleanup_owned_fenced_cross_boot(candidate, &engine, receipt, &root, false, false, || {
+            fence()?;
+            crate::provider::publication::require_run_absent(candidate, &intent.original.owner, run)
+        })?;
     #[cfg(test)]
     fault_pause(&root, run, "dead-owner-after-stop")?;
     host_relay::inspect_cleanup_recovery(
@@ -3466,5 +3570,158 @@ mod tests {
             &receipt,
             &owner
         ));
+    }
+
+    #[test]
+    fn cross_boot_recovery_interrupted_after_clearing_sleep_pending_retries_to_completion() {
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let mut owner = Owner::load(&fixture.candidate).unwrap();
+        let old_boot = owner.guest_boot_id.clone().unwrap();
+        let new_boot = "44444444-4444-4444-4444-444444444444".to_owned();
+        owner.previous_guest_boot_id = Some(old_boot.clone());
+        owner.guest_boot_id = Some(new_boot.clone());
+        owner.phase = "running".into();
+        owner.save(&fixture.candidate).unwrap();
+
+        let root = fixture.graph();
+        let mut original = fixture.receipt();
+        let web_id = original.resources["container:web"]
+            .id
+            .clone()
+            .expect("fixture web container id");
+        original.phase = "sleep-intent".into();
+        original.sleep_pending.insert(web_id.clone());
+        state::write(&root.join("state.json"), &original).unwrap();
+
+        let original_sha = selected(&original).unwrap();
+        let saved_intent = Intent {
+            version: 1,
+            original_sha256: original_sha.clone(),
+            owner_sha256: "2".repeat(64),
+            old_boot,
+            new_boot: Some(new_boot),
+            original: original.clone(),
+            environment: None,
+            bridges: None,
+            prior_bridges: None,
+            complete_sha256: None,
+            one_off_sha256: None,
+            enrollment: None,
+        };
+        state::write(&root.join(FILE), &saved_intent).unwrap();
+
+        // Step 1: Run cross-boot cleanup and interrupt IMMEDIATELY after `thaw_for_cleanup`
+        // clears old-boot `sleep_pending` on disk (before `cleanup-intent` or stop).
+        let web_id_req = web_id.clone();
+        let (err, _) = crate::provider::engine::fixture::with_provider(
+            &fixture.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == reqwest::Method::GET && path == "/version" {
+                    return Ok(json!({
+                        "Version": crate::provider::artifact::ENGINE_VERSION,
+                        "Os": "linux",
+                        "Arch": "arm64",
+                        "ApiVersion": "1.53",
+                    }));
+                }
+                if method == reqwest::Method::GET
+                    && path == format!("/v1.53/containers/{web_id_req}/json")
+                {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                panic!("unexpected interrupted cross-boot request {method} {path}");
+            },
+            |_, _, _| String::new(),
+            || {
+                let engine = Engine::connect_cleanup(&fixture.candidate).unwrap();
+                super::sleep::with_sleep_fault("thaw-after-cross-boot-clear", || {
+                    cleanup_owned_fenced_cross_boot(
+                        &fixture.candidate,
+                        &engine,
+                        original.clone(),
+                        &root,
+                        false,
+                        false,
+                        || Ok(()),
+                    )
+                    .unwrap_err()
+                })
+            },
+        );
+        assert_eq!(err.code, "graph_fault_injected");
+
+        // On disk: sleep_pending is now empty while intent.original still holds the old-boot entry.
+        let after_interrupt: Receipt = state::read(&root.join("state.json")).unwrap();
+        assert!(after_interrupt.sleep_pending.is_empty());
+        assert_eq!(after_interrupt.phase, "wake-intent");
+
+        // Step 2: Retry selection and intent validation MUST accept our own cross-boot progress!
+        assert_eq!(
+            recovery_selection(&fixture.candidate, &root, &after_interrupt, &owner, true).unwrap(),
+            Some(original_sha.clone())
+        );
+        validate(
+            &saved_intent,
+            &after_interrupt,
+            &saved_intent.original_sha256,
+            &saved_intent.owner_sha256,
+        )
+        .unwrap();
+
+        // Step 3: Retry cross-boot cleanup to completion and confirm stopped-data-retained.
+        let (cleaned, _) = crate::provider::engine::fixture::with_provider(
+            &fixture.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == reqwest::Method::GET && path == "/version" {
+                    return Ok(json!({
+                        "Version": crate::provider::artifact::ENGINE_VERSION,
+                        "Os": "linux",
+                        "Arch": "arm64",
+                        "ApiVersion": "1.53",
+                    }));
+                }
+                if method == reqwest::Method::GET && path.ends_with("/json") {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                if method == reqwest::Method::GET && path.starts_with("/v1.53/networks/") {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                if method == reqwest::Method::GET && path.starts_with("/v1.53/volumes/") {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                panic!("unexpected retry cross-boot request {method} {path}");
+            },
+            |script, _, _| {
+                if script == super::STORAGE_BARRIER {
+                    super::STORAGE_BARRIER_DONE.to_owned()
+                } else {
+                    String::new()
+                }
+            },
+            || {
+                let engine = Engine::connect_cleanup(&fixture.candidate).unwrap();
+                cleanup_owned_fenced_cross_boot(
+                    &fixture.candidate,
+                    &engine,
+                    after_interrupt.clone(),
+                    &root,
+                    false,
+                    false,
+                    || Ok(()),
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(cleaned.phase, "stopped-data-retained");
+        assert!(cleaned.sleep_pending.is_empty());
+        validate(
+            &saved_intent,
+            &cleaned,
+            &saved_intent.original_sha256,
+            &saved_intent.owner_sha256,
+        )
+        .unwrap();
     }
 }

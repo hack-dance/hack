@@ -62,7 +62,15 @@ pub enum Scope {
 pub fn classify(id: &str) -> Option<(Area, Scope)> {
     use Area::*;
     use Scope::*;
+    if id.starts_with("docker plugin: ") {
+        return Some((Engine, Machine));
+    }
     let exact = match id {
+        "install-path"
+        | "install-capabilities"
+        | "install-home-version"
+        | "install-global-stack" => (Engine, Machine),
+        "install-daemon-version" | "install-shared-home" | "install-leftovers" => (Daemon, Machine),
         "docker"
         | "docker compose"
         | "docker daemon"
@@ -120,11 +128,13 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "secrets hygiene"
         | "compose env at rest"
         | "env override coverage" => (EnvSecrets, Project),
+        "project registry" => (ProjectFiles, Machine),
         "project"
         | "runtime hygiene"
         | "lifecycle hygiene"
         | "compose networks"
         | "generated files"
+        | "native config"
         | "hack gitignore"
         | "worktree instances"
         | "sessions mux"
@@ -144,7 +154,8 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "native https route"
         | "native disk usage"
         | "native temporary aliases"
-        | "native pool idle" => (Native, Machine),
+        | "native pool idle"
+        | "native start capacity" => (Native, Machine),
         "native settings"
         | "native source size"
         | "amd64 emulation"
@@ -382,6 +393,19 @@ fn with_path(mut recipe: AuthoredRemedy, root: &Path) -> AuthoredRemedy {
 
 /// The one exact command for a card, or `None` when only a doc applies.
 fn command_for(id: &str, area: Area, detail: &str, affected: &Affected) -> Option<AuthoredRemedy> {
+    let preview = match id {
+        "install-path" => Some("hack doctor --fix --only install-path --json"),
+        "install-capabilities" => Some("hack update --check --json --observe"),
+        "install-daemon-version" => Some("hack doctor --fix --only install-daemon-version --json"),
+        "install-shared-home" => Some("hack doctor --fix --only install-shared-home --json"),
+        "install-home-version" => Some("hack upgrade check --json"),
+        "install-global-stack" => Some("hack global install --plan --json"),
+        "install-leftovers" => Some("hack doctor --fix --only install-leftovers --json"),
+        _ => None,
+    };
+    if let Some(command) = preview {
+        return Some(AuthoredRemedy::fixed(command));
+    }
     if matches!(id, "daemon" | "daemon service") {
         // The CLI's own named remedy wins: it knows cases the status words
         // do not show (an incompatible systemd hackd needs `install`, and
@@ -579,6 +603,22 @@ impl DoctorView {
             && self.failed_runs.is_empty()
             && self.groups.is_empty()
             && !self.projects_unread
+    }
+
+    /// Projects not checked because their folder is gone: stale registry
+    /// entries, fixed together by `hack projects prune`.
+    pub fn stale_projects(&self) -> impl Iterator<Item = &str> {
+        self.failed_runs
+            .iter()
+            .filter(|(_, why)| why == NOT_CHECKED_MISSING)
+            .map(|(who, _)| who.as_str())
+    }
+
+    /// Runs that failed for any other reason, with that reason.
+    pub fn unchecked_runs(&self) -> impl Iterator<Item = &(String, String)> {
+        self.failed_runs
+            .iter()
+            .filter(|(_, why)| why != NOT_CHECKED_MISSING)
     }
 
     /// Error red; anything found or unchecked amber; green only when clean.
@@ -876,6 +916,10 @@ pub fn aggregate(runs: &[DoctorRun]) -> DoctorView {
         projects_unread: false,
     }
 }
+
+/// Why a project with a missing folder has no Doctor report. Doctor never
+/// probes such a row; the view groups these into one stale-entries row.
+pub const NOT_CHECKED_MISSING: &str = "not checked (checkout missing)";
 
 /// Result of the last doctor refresh.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2111,6 +2155,7 @@ mod tests {
     #[test]
     fn new_doctor_categories_follow_the_check_scope() {
         for (id, area, scope) in [
+            ("project registry", Area::ProjectFiles, Scope::Machine),
             ("shared source installs", Area::ProjectFiles, Scope::Project),
             ("env override coverage", Area::EnvSecrets, Scope::Project),
             ("prerequisites", Area::ProjectFiles, Scope::Project),
@@ -2119,6 +2164,7 @@ mod tests {
             ("native runtime setup", Area::Native, Scope::Machine),
             ("native temporary aliases", Area::Native, Scope::Machine),
             ("native pool idle", Area::Native, Scope::Machine),
+            ("native start capacity", Area::Native, Scope::Machine),
             ("native image builder", Area::Native, Scope::Project),
             ("autostart login service", Area::Daemon, Scope::Machine),
         ] {

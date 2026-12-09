@@ -9,6 +9,7 @@ use hack_desktop_core::{
     state::{Action, ServiceView},
     viewmodel::{DetailView, InstanceKey, ServiceDestination},
 };
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
     components::{StyledExt as _, Ui, action_button, dot, icon, icon_button},
     icons::Glyph,
@@ -353,9 +354,12 @@ impl HackApp {
             ),
             ServiceTab::Logs => self.render_service_logs(detail, ui, cx),
             ServiceTab::Terminal => self.render_service_terminal(detail, ui, window, cx),
-            ServiceTab::Files => self
-                .project_files(detail, ui, window, cx)
-                .into_any_element(),
+            ServiceTab::Files => {
+                let view = self.project_files(detail, ui, window, cx);
+                // The side panel may have shown this pane narrow.
+                self.set_files_pane_stacked(false, cx);
+                view.into_any_element()
+            }
         };
         #[cfg(hack_terminal)]
         if self.service_pane.tab == ServiceTab::Terminal && self.panels.maximized(&detail.key) {
@@ -672,7 +676,7 @@ pub(crate) fn menu_row(
         .hover(move |d| d.bg(p.surface_1))
         .type_step(text::BODY)
         .text_color(p.text_primary)
-        .child(icon(glyph, size::ICON, p.text_secondary))
+        .child(glyph_icon(glyph, size::ICON, p.text_secondary))
         .child(label.into())
         .child(div().flex_1())
         .when(checked, |d| {

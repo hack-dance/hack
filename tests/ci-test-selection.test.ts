@@ -415,12 +415,54 @@ describe("PR matrix policy", () => {
       selection,
     });
     expect(plan.test_files).toBe(JSON.stringify(selection.files));
-    expect(plan.test_shards).toBe("[4,5,6,7,8]");
+    expect(plan.test_shards).toBe("[5,6,7,8]");
     expect(plan.defer_macos).toBe(true);
     const pools = await classifyTestPools({ repoRoot, files: selection.files });
     expect(pools.linux).toContain(file);
     expect(pools.macos).toContain(file);
     expect(pools.both).toContain(file);
+  }, 30_000);
+  test.each([
+    "src/commands/doctor.ts",
+    "src/lib/doctor-metadata.ts",
+  ])("light Doctor change gates the exact Doctor row list on Linux: %s", async (path) => {
+    // HACK-2858: two pull requests added Doctor rows while this file ran only
+    // on macOS, which ready pull requests defer.
+    expect(await Bun.file(resolve(repoRoot, path)).exists()).toBe(true);
+    const selection = selectTests({
+      repoRoot,
+      changed: [path],
+      graph: repoGraph,
+    });
+    expect(selection.mode).toBe("selected");
+    const file = "tests/native-ca-doctor-cli.test.ts";
+    expect(selection.files).toContain(file);
+    const plan = await planPullRequest({
+      repoRoot,
+      changed: [path],
+      draft: false,
+      full: false,
+      selection,
+    });
+    expect(plan.test_shards).toBe("[5,6,7,8]");
+    expect(plan.defer_macos).toBe(true);
+    const pools = await classifyTestPools({ repoRoot, files: selection.files });
+    expect(pools.linux).toContain(file);
+    expect(pools.macos).toContain(file);
+  }, 30_000);
+  test("every Doctor test file runs on the Linux shards of a pull request", async () => {
+    const doctorTests = discoverTestFiles({ repoRoot }).filter((file) =>
+      /(?:^|[/-])doctor[-.]/.test(file)
+    );
+    expect(doctorTests).toContain("tests/native-ca-doctor-cli.test.ts");
+    expect(doctorTests).toContain("tests/doctor-json.test.ts");
+    const pools = await classifyTestPools({ repoRoot, files: doctorTests });
+    // A file missing here is kept on macOS by the pool table
+    // (scripts/test-pools.json): check that it passes on Linux, then add it
+    // to DOCTOR_OUTPUT_TESTS.
+    expect(doctorTests.filter((file) => !pools.linux.includes(file))).toEqual(
+      []
+    );
   }, 30_000);
   test("ordinary light PRs defer platform and Docker inputs until opt-in or integration", async () => {
     const selection = {
@@ -449,7 +491,7 @@ describe("PR matrix policy", () => {
         docker_suite: false,
         defer_macos: true,
         build_smoke: false,
-        test_shards: "[4,5,6,7,8]",
+        test_shards: "[5,6,7,8]",
         test_files: JSON.stringify(selection.files),
       });
     }
@@ -472,7 +514,7 @@ describe("PR matrix policy", () => {
       runtime_core: true,
       docker_suite: true,
       build_smoke: false,
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
     });
     expect(await planPullRequest({ ...input, full: true })).toMatchObject({
       defer_macos: false,
@@ -511,7 +553,7 @@ describe("PR matrix policy", () => {
       defer_macos: true,
       docker_suite: false,
       build_smoke: false,
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
     });
     expect(await planPullRequest({ ...input, draft: true })).toMatchObject({
       runtime_core: false,
@@ -600,7 +642,7 @@ describe("PR matrix policy", () => {
       expect(plan).toMatchObject({
         selection_mode: "full",
         runtime_core: true,
-        test_shards: mac ? "[1,2,3,4,5,6,7,8]" : "[4,5,6,7,8]",
+        test_shards: mac ? "[1,2,3,4,5,6,7,8]" : "[5,6,7,8]",
         docker_suite: true,
         defer_macos: !mac,
         build_smoke: true,
@@ -627,7 +669,7 @@ describe("PR matrix policy", () => {
       draft: true,
       compiler_hosts: "[]",
       runtime_core: false,
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
       suite: true,
       test_focus: "",
     });
@@ -648,7 +690,7 @@ describe("PR matrix policy", () => {
         files: ["packages/db/tests/smoke.test.ts"],
       },
     });
-    expect(JSON.parse(linux.test_shards)).toEqual([4, 5, 6, 7, 8]);
+    expect(JSON.parse(linux.test_shards)).toEqual([5, 6, 7, 8]);
     const native = await planPullRequest({
       ...input,
       selection: {
@@ -710,6 +752,10 @@ describe("PR matrix policy", () => {
       true
     );
     expect(touchesRustInput("packages/hack-vm-agent/src/jobs.rs")).toBe(true);
+    expect(touchesRustInput("packages/hack-vmm/src/lib.rs")).toBe(true);
+    expect(touchesCandidate("packages/hack-vmm/src/lib.rs")).toBe(true);
+    expect(touchesRustInput("packages/hack-image-store/src/lib.rs")).toBe(true);
+    expect(touchesCandidate("packages/hack-image-store/src/lib.rs")).toBe(true);
     expect(touchesCandidate("packages/config-compiler/src/lib.rs")).toBe(true);
     expect(touchesCandidate("packages/runtime-core/src/main.rs")).toBe(true);
     expect(touchesCompilerHost("packages/config-compiler/src/lib.rs")).toBe(

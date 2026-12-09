@@ -10,8 +10,9 @@ use hack_desktop_core::{
     setup::{Remedy, Status},
     terminal::{CommandAvailability, CommandControl, CommandControlSize},
 };
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
-    components::{StyledExt as _, Ui, action_button, empty_pane, icon, primary_button},
+    components::{StyledExt as _, Ui, action_button, empty_pane, primary_button},
     icons::Glyph,
     tokens::{radius, space, text},
 };
@@ -62,7 +63,7 @@ impl Mark {
             Self::Skipped => (Glyph::Minus, p.text_muted),
             Self::Running => (Glyph::Loader, p.text_primary),
         };
-        icon(glyph, px(15.), fg).into_any_element()
+        glyph_icon(glyph, px(15.), fg)
     }
 }
 
@@ -70,8 +71,11 @@ pub enum Next {
     Repair(Repair),
     SingleRepair(Repair),
     Command(CommandControl),
+    /// `hack projects prune` for stale registry entries (`archive`).
+    Prune,
     Doc(String),
     Recheck,
+    SetupCli,
     Review,
     ReviewRelease,
     None,
@@ -107,7 +111,6 @@ fn setup_summary(card: &hack_desktop_core::setup::Card) -> String {
         }
         ("trust", Status::NeedsAttention) => "Browsers may warn on HTTPS project URLs".into(),
         ("login", Status::NeedsAttention) => "Hack won’t start when you sign in".into(),
-        (_, Status::Unknown) => "Couldn’t check".into(),
         _ => card.detail.clone(),
     }
 }
@@ -117,7 +120,17 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
     let mut machine = Vec::new();
     let mut projects = Vec::new();
     if app.doctor.filter.is_none() {
-        for (id, title) in MACHINE_ROWS {
+        for (id, title) in MACHINE_ROWS.into_iter().chain(
+            report
+                .cards
+                .iter()
+                .filter(|c| {
+                    c.id.starts_with("install-")
+                        || matches!(c.id.as_str(), "runtime-native" | "machine-doctor")
+                        || (c.id == "cli" && c.status != Status::Passed)
+                })
+                .map(|c| (c.id.as_str(), c.title.as_str())),
+        ) {
             let Some(card) = setup_card(report, id) else {
                 continue;
             };
@@ -126,7 +139,10 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
                 (Mark::Passed, Next::None)
             } else if card.status == Status::Unknown {
                 (Mark::Unknown, Next::Recheck)
-            } else if card.status == Status::NeedsAttention {
+            } else if matches!(
+                card.status,
+                Status::NeedsAttention | Status::VersionMismatch
+            ) {
                 let mark = if skipped {
                     Mark::Skipped
                 } else {
@@ -144,7 +160,7 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
             machine.push(Row {
                 id: id.into(),
                 title: title.into(),
-                details: (summary != card.detail && !card.detail.is_empty())
+                details: (!summary.contains(card.detail.as_str()) && !card.detail.is_empty())
                     .then(|| card.detail.clone()),
                 summary,
                 mark,
@@ -191,6 +207,26 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
             Affected::Machine => {}
         }
     }
+    // Projects whose folder is gone: one row and one fix, not one
+    // "Couldn't check" per entry.
+    let stale = stale_for(view, app.doctor.filter.as_deref());
+    if !stale.is_empty() {
+        projects.insert(
+            0,
+            Row {
+                id: "stale-entries".into(),
+                title: "Stale entries".into(),
+                summary: crate::archive::stale_count_label(stale.len()),
+                details: Some(format!(
+                    "Their folders no longer exist, so they were not checked: {}. \
+                     Remove them with hack projects prune.",
+                    stale.join(", ")
+                )),
+                mark: Mark::Warning,
+                next: Next::Prune,
+            },
+        );
+    }
     // Keep confirmed project rows visible above the collapsed passed list.
     for target in &app.health.confirmed {
         if let RepairTarget::Project(project) = target
@@ -214,8 +250,23 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
     (machine, projects)
 }
 
+/// Stale entries to show: all of them, or only the filtered project's, so
+/// Doctor opened for a project whose folder is gone still says why it was
+/// not checked and offers the prune.
+fn stale_for<'a>(view: &'a DoctorView, filter: Option<&str>) -> Vec<&'a str> {
+    view.stale_projects()
+        .filter(|name| filter.is_none_or(|filter| filter == *name))
+        .collect()
+}
+
 fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next {
     let report = app.health_report();
+    if matches!(
+        card.id.as_str(),
+        "cli" | "install-path" | "install-capabilities" | "install-shared-home"
+    ) {
+        return Next::SetupCli;
+    }
     if let Some(mut repair) = machine_repair(card, report) {
         if repair.control.label == "hack daemon restart"
             && app.model.daemon_recovery() != Some(DaemonRecovery::Restart)
@@ -231,6 +282,18 @@ fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next 
         return Next::Repair(repair);
     }
     match &card.remedy {
+        Remedy::Review(args) => match report.command(args.clone()) {
+            Ok(spec) => Next::Command(CommandControl {
+                id: format!("review-{}", card.id),
+                label: format!("hack {}", args.join(" ")),
+                title: "Terminal".into(),
+                availability: CommandAvailability::Ready(spec),
+                size: CommandControlSize::Compact,
+                cwd: None,
+                expects_password: false,
+            }),
+            Err(_) => Next::Recheck,
+        },
         Remedy::Doc(url) => Next::Doc(url.clone()),
         Remedy::Copy(cmd)
             if card.id == "daemon"
@@ -248,6 +311,9 @@ fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next 
 /// findings individually visible even when the corresponding setup row exists.
 fn covered(card: &Card, report: &hack_desktop_core::setup::Report) -> bool {
     let id = card.id.as_str();
+    if id.starts_with("install-") {
+        return setup_card(report, id).is_some();
+    }
     let step = match card.area {
         Area::RoutingDns
             if id == "coredns forwarding"
@@ -314,6 +380,7 @@ fn finding(
     };
     let title = project.map_or_else(|| card.area.label().into(), |p| p.name.clone());
     let summary = match (&card.severity, card.id.as_str()) {
+        (Severity::CouldNotCheck, _) if !card.detail.is_empty() => card.detail.clone(),
         (Severity::CouldNotCheck, _) => format!("Couldn’t check {}", card.id),
         (_, "hack gitignore") => "Project ignore rules are out of date".into(),
         (_, "generated files") => "Generated files need attention".into(),
@@ -322,8 +389,8 @@ fn finding(
     Row {
         id,
         title,
+        details: (!card.detail.is_empty() && summary != card.detail).then(|| card.detail.clone()),
         summary,
-        details: (!card.detail.is_empty()).then(|| card.detail.clone()),
         mark: match card.severity {
             Severity::Warn => Mark::Warning,
             Severity::Error => Mark::Error,
@@ -342,6 +409,14 @@ pub fn attention_count(app: &HackApp, view: &DoctorView) -> usize {
         })
         .count();
     machine
+        + report
+            .cards
+            .iter()
+            .filter(|c| {
+                (c.id.starts_with("install-") || matches!(c.id.as_str(), "cli" | "runtime-native"))
+                    && matches!(c.status, Status::NeedsAttention | Status::VersionMismatch)
+            })
+            .count()
         + view
             .cards()
             .filter(|card| !matches!(card.affected, Affected::Machine) || !covered(card, report))
@@ -465,7 +540,7 @@ pub fn render(app: &HackApp, ui: &Ui, window: &Window, cx: &mut Context<HackApp>
         )
         .into_any_element(),
         DoctorState::Error(why) => {
-            empty_pane(Glyph::CircleAlert, "Couldn’t check", why.clone(), None, ui)
+            empty_pane(Glyph::CircleAlert, "Doctor failed", why.clone(), None, ui)
                 .into_any_element()
         }
         DoctorState::Loaded(view) => groups(app, view, ui, window, cx),
@@ -479,6 +554,12 @@ pub fn render(app: &HackApp, ui: &Ui, window: &Window, cx: &mut Context<HackApp>
         .p(space::S7)
         .gap(space::S6)
         .child(header)
+        .children(app.health_report().selection_label().map(|label| {
+            div()
+                .type_step(text::SMALL)
+                .text_color(p.text_secondary)
+                .child(label)
+        }))
         .children(app.health.recent_failure.as_ref().map(|message| {
             div()
                 .type_step(text::SMALL)
@@ -636,7 +717,14 @@ fn groups(
                     ),
             );
     }
-    for (who, why) in &view.failed_runs {
+    // Stale entries have their own row above; every other run that gave no
+    // report says why on its line, with the full text under Details.
+    for (who, why) in view.unchecked_runs().filter(|(who, _)| {
+        app.doctor
+            .filter
+            .as_ref()
+            .is_none_or(|name| name == who || who == "machine")
+    }) {
         let id = format!("doctor-failed-{who}");
         let open = app.health.details_open.as_ref() == Some(&id);
         body = body.child(
@@ -651,7 +739,10 @@ fn groups(
                         .gap(space::S4)
                         .type_step(text::SMALL)
                         .text_color(p.states.degraded.fg)
-                        .child(format!("Couldn’t check {who}"))
+                        .child(format!(
+                            "{who}: {}",
+                            unchecked_reason(why.lines().next().unwrap_or("Doctor failed"))
+                        ))
                         .child(details(id, false, ui, cx)),
                 )
                 .children(open.then(|| {
@@ -852,6 +943,7 @@ fn row_action(
         Next::Command(command) => {
             crate::health_commands::render(app, command.clone(), None, busy, ui, window, cx)
         }
+        Next::Prune => crate::archive::render_prune(app, busy, ui, window, cx),
         Next::Doc(url) => {
             let url = url.clone();
             button(
@@ -864,6 +956,18 @@ fn row_action(
             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
             .into_any_element()
         }
+        Next::SetupCli if !busy => button(
+            format!("doctor-setup-{id}"),
+            Glyph::Stethoscope,
+            "Choose CLI",
+            true,
+            ui,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_setup(cx);
+            this.start_setup(cx);
+        }))
+        .into_any_element(),
         Next::Recheck if !busy => button(
             format!("doctor-check-{id}"),
             Glyph::Restart,
@@ -890,7 +994,7 @@ fn row_action(
             }))
             .into_any_element()
         }
-        Next::Recheck | Next::None => div().into_any_element(),
+        Next::Recheck | Next::SetupCli | Next::None => div().into_any_element(),
     };
     div()
         .flex()
@@ -904,6 +1008,20 @@ fn row_action(
         )
         .child(action)
         .into_any_element()
+}
+
+/// A run's failure as a sentence: "hack did not answer within 60s", and the
+/// CLI's terse "could not check (…)" forms without their prefix.
+fn unchecked_reason(why: &str) -> String {
+    let reason = why
+        .strip_prefix("could not check (")
+        .or_else(|| why.strip_prefix("not checked ("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(why);
+    let mut chars = reason.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 fn details(id: String, alongside_repair: bool, ui: &Ui, cx: &mut Context<HackApp>) -> AnyElement {
@@ -946,4 +1064,32 @@ fn button(
     action_button(id, glyph, label, enabled, ui)
         .h(px(28.))
         .flex_none()
+}
+
+#[cfg(test)]
+mod reason_tests {
+    #[test]
+    fn a_filtered_doctor_keeps_its_projects_stale_entry() {
+        use hack_desktop_core::doctor::{DoctorRun, NOT_CHECKED_MISSING, aggregate};
+        let view = aggregate(&[
+            DoctorRun::project("gone-a", "/missing/a", Err(NOT_CHECKED_MISSING.into())),
+            DoctorRun::project("gone-b", "/missing/b", Err(NOT_CHECKED_MISSING.into())),
+        ]);
+        assert_eq!(super::stale_for(&view, None), ["gone-a", "gone-b"]);
+        assert_eq!(super::stale_for(&view, Some("gone-b")), ["gone-b"]);
+        assert!(super::stale_for(&view, Some("storefront")).is_empty());
+    }
+
+    #[test]
+    fn unchecked_reasons_read_as_sentences() {
+        assert_eq!(
+            super::unchecked_reason("hack did not answer within 60s"),
+            "Hack did not answer within 60s"
+        );
+        assert_eq!(
+            super::unchecked_reason("could not check (no exact project evidence)"),
+            "No exact project evidence"
+        );
+        assert_eq!(super::unchecked_reason(""), "");
+    }
 }

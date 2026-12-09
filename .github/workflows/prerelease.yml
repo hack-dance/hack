@@ -14,6 +14,22 @@ on:
         type: boolean
         default: false
 
+    secrets:
+      APPLE_CERTIFICATE_P12:
+        required: true
+      APPLE_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_ID_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+
 permissions:
   contents: read
 
@@ -268,9 +284,24 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  desktop:
+    permissions:
+      contents: read
+    needs: plan
+    uses: ./.github/workflows/desktop-release.yml
+    with:
+      revision: ${{ needs.plan.outputs.source_revision }}
+      version: ${{ needs.plan.outputs.version }}
+    secrets:
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
   publish:
     if: ${{ inputs.publish }}
-    needs: [plan, build]
+    needs: [plan, build, desktop]
     # The native installer verifies signatures using macOS codesign.
     runs-on: macos-15
     # Allow setup, the 20-minute publish deadline and time to report its outcome.
@@ -299,5 +330,38 @@ jobs:
         with:
           name: v5-prerelease-${{ needs.plan.outputs.version }}
           path: ${{ runner.temp }}/prerelease-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: hack-desktop-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/desktop
       - name: Recheck exact head, CI, human approval and tag absence; publish once
+        env:
+          HACK_PRERELEASE_DESKTOP_ASSETS: ${{ runner.temp }}/desktop
         run: bun scripts/prerelease-plan.ts publish
+
+  publish-images:
+    if: ${{ inputs.publish }}
+    needs: [plan, publish]
+    uses: ./.github/workflows/publish-runtime-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      channel: prerelease
+      version: ${{ needs.plan.outputs.version }}
+      revision: ${{ needs.plan.outputs.source_revision }}
+      push: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  publish-devcontainer-feature:
+    if: ${{ inputs.publish }}
+    needs: [plan, publish]
+    uses: ./.github/workflows/publish-devcontainer-feature.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      revision: ${{ needs.plan.outputs.source_revision }}
+      push: true

@@ -1,32 +1,16 @@
-/**
- * The native backend's release status in 5.0.0 (HACK-2026): an opt-in beta for
- * Apple Silicon macOS, delivered by the `hack-next` channel. The stable
- * archives and the Homebrew formula carry no native runtime, so stable `hack`
- * can only point at the candidate.
- */
+/** Bundled Apple Silicon preview and explicitly selected Linux candidate builds. */
 export const NATIVE_BETA_DOCS_URL =
-  "https://github.com/hack-dance/hack/blob/main/docs/guides/candidate-install.md";
+  "https://github.com/hack-dance/hack/blob/main/docs/versions/v5/install.md#turn-on-the-native-engine-preview";
 
-/** The one line `hack up`, `hack status` and `hack doctor` print under native selection. */
 export function nativeBetaNotice(): string {
-  return `Native backend (beta): Apple Silicon macOS only, delivered by the hack-next channel. Limits and install: ${NATIVE_BETA_DOCS_URL}`;
+  return `Native engine (preview): Apple Silicon macOS; Linux KVM development builds. Setup and limits: ${NATIVE_BETA_DOCS_URL}`;
 }
 
-/**
- * Appended to the refusal for `HACK_RUNTIME_BACKEND=native` without a usable
- * candidate. The usual cause on stable `hack` is the variable alone, set from a
- * guide or a shell profile, with no candidate installed.
- */
-export function nativeBetaCandidatePointer(): string {
-  return `The native backend is a beta for Apple Silicon macOS. It is not part of stable hack: the hack-next channel installs it, and its hack-next launcher sets these paths. Install the candidate (${NATIVE_BETA_DOCS_URL}), or unset HACK_RUNTIME_BACKEND to use the default Compose backend.`;
+export function nativeRuntimeUnavailableMessage(): string {
+  return `Native (preview) requires the standard Apple Silicon macOS Hack install with its bundled runtime. Linux KVM builds are development-only; native project graph commands are unavailable. Reinstall Hack (${NATIVE_BETA_DOCS_URL}) or run with HACK_RUNTIME_BACKEND=compose.`;
 }
 
-/**
- * The refusal `hack native setup` gives first on a host that is not Apple
- * Silicon macOS (HACK-2329), or null on one that is. An explicit
- * `HACK_NATIVE_BINARY` skips it: that is a developer pointing at their own
- * build, and the binary itself decides.
- */
+/** Explicit development binaries keep their own platform validation. */
 export function nativePlatformRefusal(opts: {
   readonly platform: string;
   readonly arch: string;
@@ -39,9 +23,5 @@ export function nativePlatformRefusal(opts: {
     return null;
   }
   const host = `${opts.platform === "darwin" ? "macOS" : opts.platform} ${opts.arch}`;
-  const backend =
-    opts.env.HACK_RUNTIME_BACKEND === "native"
-      ? "Unset HACK_RUNTIME_BACKEND (or set it to compose) to use the Compose backend."
-      : "Use the Compose backend; it is the default here.";
-  return `The native runtime supports Apple Silicon macOS only; this host is ${host}. ${backend}`;
+  return `Native (preview) supports Apple Silicon macOS only. This host is ${host}. Run with HACK_RUNTIME_BACKEND=compose.`;
 }

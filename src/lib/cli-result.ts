@@ -28,6 +28,8 @@ export const HACK_ERROR_CODES = [
   "E_GLOBAL_STOPPED",
   "E_CONFIG_PARSE",
   "E_CONFIG_INVALID",
+  "E_CONFLICT",
+  "E_LAYER_READ_ONLY",
   "E_MIN_CLI_VERSION_REQUIRED",
   "E_INVALID_MIN_CLI_VERSION",
   "E_CLI_VERSION_TOO_OLD",
@@ -71,6 +73,9 @@ export const HACK_ERROR_CODES = [
   "E_CANCELLED",
   "E_LIFECYCLE_FAILED",
   "E_ENV_KEY_MISSING",
+  // A winning env entry is an external secret reference that this command
+  // cannot resolve (HACK-2882).
+  "E_ENV_SOURCE_UNAVAILABLE",
   "E_ENV_TOO_LARGE",
   "E_PERMISSION",
   "E_NO_SPACE",

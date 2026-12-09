@@ -3,8 +3,8 @@
 
 use gpui_kit::component::{Icon, Sizable as _, switch::Switch};
 use gpui_kit::{
-    Div, ElementId, Hsla, IntoElement, ParentElement, SharedString, Stateful, Styled, div,
-    prelude::*, px, relative,
+    Animation, AnimationExt as _, AnyElement, Div, ElementId, Hsla, IntoElement, ParentElement,
+    SharedString, Stateful, Styled, Transformation, div, percentage, prelude::*, px, relative,
 };
 
 use crate::icons::Glyph;
@@ -66,6 +66,27 @@ pub fn icon(glyph: Glyph, px_size: gpui_kit::Pixels, color: Hsla) -> Icon {
         .path(glyph.path())
         .with_size(px_size)
         .text_color(color)
+}
+
+/// One full turn of the loader.
+pub const SPIN: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// A glyph as an element. [`Glyph::Loader`] turns continuously, so a wait
+/// never looks frozen; when `App::reduce_motion` is set (the system's Reduce
+/// Motion on macOS), GPUI draws it still. Every glyph that can be the loader
+/// goes through here, not [`icon`].
+pub fn glyph_icon(glyph: Glyph, px_size: gpui_kit::Pixels, color: Hsla) -> AnyElement {
+    let shown = icon(glyph, px_size, color);
+    if glyph != Glyph::Loader {
+        return shown.into_any_element();
+    }
+    shown
+        .with_animation(
+            "loader-spin",
+            Animation::new(SPIN).repeat(),
+            |icon, turn| icon.transform(Transformation::rotate(percentage(turn))),
+        )
+        .into_any_element()
 }
 
 /// Rounded label pill: state, backend, counts.
@@ -227,7 +248,7 @@ pub fn icon_button(id: impl Into<ElementId>, glyph: Glyph, ui: &Ui) -> Stateful<
         .cursor_pointer()
         .hover(move |d| d.bg(p.surface_1))
         .active(move |d| d.bg(p.surface_2))
-        .child(icon(glyph, size::ICON, p.text_secondary))
+        .child(glyph_icon(glyph, size::ICON, p.text_secondary))
 }
 
 /// Sidebar machine row: leading icon, label, trailing dot or count.
@@ -250,7 +271,7 @@ pub fn machine_row(
         .rounded(radius::CONTROL)
         .cursor_pointer()
         .hover(move |d| d.bg(p.surface_1))
-        .child(icon(glyph, size::ICON_ROW, p.text_secondary))
+        .child(glyph_icon(glyph, size::ICON_ROW, p.text_secondary))
         .child(
             div()
                 .flex_1()
@@ -292,7 +313,7 @@ pub fn action_button(
                 .hover(move |d| d.bg(p.surface_1))
                 .active(move |d| d.bg(p.surface_2))
         })
-        .child(icon(glyph, size::ICON, fg))
+        .child(glyph_icon(glyph, size::ICON, fg))
         .child(label.into())
 }
 
@@ -318,7 +339,7 @@ pub fn primary_button(
         .type_step(text::BODY_STRONG)
         .cursor_pointer()
         .hover(move |d| d.opacity(0.88))
-        .child(icon(glyph, size::ICON, fg))
+        .child(glyph_icon(glyph, size::ICON, fg))
         .child(label.into())
 }
 
@@ -402,7 +423,6 @@ pub fn title_bar(show_traffic_lights: bool, ui: &Ui) -> Div {
         .flex()
         .items_center()
         .bg(p.title_bar())
-        .hairline_b(p.border)
         .child(lights)
         .child(
             div()
@@ -483,6 +503,7 @@ pub fn status_bar(items: Vec<(Option<Status>, String)>, version: Option<String>,
 }
 
 /// One row of the services table.
+#[derive(Clone)]
 pub struct ServiceRow {
     pub name: String,
     pub status: Status,
@@ -720,7 +741,7 @@ pub fn empty_pane(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(glyph, px(20.), p.text_secondary)),
+                .child(glyph_icon(glyph, px(20.), p.text_secondary)),
         )
         .child(
             div()
@@ -760,4 +781,27 @@ pub fn skeleton(width: f32, ui: &Ui) -> Div {
         .w(px(width))
         .rounded(px(4.))
         .bg(ui.p.surface_1)
+}
+
+#[cfg(test)]
+mod loader_tests {
+    /// Every loader turns: none is drawn with the static `icon()`. A glyph
+    /// that can be the loader goes through `glyph_icon`.
+    #[test]
+    fn no_view_draws_a_static_loader() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut offenders = Vec::new();
+        for dir in ["app/src", "ui/src"] {
+            for entry in std::fs::read_dir(root.join(dir)).expect("source dir") {
+                let path = entry.expect("dir entry").path();
+                if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("source");
+                    if text.contains(concat!("icon(Glyph::", "Loader")) {
+                        offenders.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "static loader in {offenders:?}");
+    }
 }

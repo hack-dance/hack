@@ -6470,6 +6470,10 @@
         "title": "OpenAI Codex cloud"
       },
       {
+        "slug": "guides/install-desktop",
+        "title": "Install Hack Desktop"
+      },
+      {
         "slug": "guides/desktop-app",
         "title": "Desktop app (preview)"
       },
@@ -6504,6 +6508,10 @@
       {
         "slug": "integrations",
         "title": "Agent integrations"
+      },
+      {
+        "slug": "guides/install-plugin",
+        "title": "Install the Hack plugin"
       },
       {
         "slug": "guides/agent-first-setup",

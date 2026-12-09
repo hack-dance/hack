@@ -1,6 +1,8 @@
 //! Foreground host publications. Intent precedes staging/exec; cleanup never adopts unknown files.
 #[cfg(test)]
 mod lookup_tests;
+#[cfg(test)]
+mod reach_tests;
 pub mod recovery;
 #[cfg(test)]
 mod retirement_tests;
@@ -9,7 +11,7 @@ use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
@@ -274,6 +276,113 @@ fn directory(e: &Entry) -> PathBuf {
 fn root(c: &Candidate) -> PathBuf {
     c.state_root.join("run/publications")
 }
+fn cached_binary_dir(c: &Candidate) -> Option<PathBuf> {
+    let dir = root(c).join("bin");
+    state::check_private_directory(&dir).ok()?;
+    let real = fs::canonicalize(&dir).ok()?;
+    state::check_private_directory(&real).ok()?;
+    Some(real)
+}
+fn is_cached_executable_shape(path: &Path, digest: &str) -> bool {
+    path.is_absolute()
+        && path.file_name() == Some(std::ffi::OsStr::new(digest))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "bin")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "publications")
+}
+fn is_cached_executable_for(c: &Candidate, e: &Entry) -> bool {
+    cached_binary_dir(c).is_some_and(|dir| e.process.executable == dir.join(&e.digest))
+}
+fn verify_cached_file(path: &Path, digest: &str, uid: u32) -> Result<BinaryStage, CandidateError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(state::io)?;
+    let m = file.metadata().map_err(state::io)?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != uid
+        || (m.mode() & 0o777) != 0o500
+        || m.len() > 512 * 1024
+    {
+        return Err(error());
+    }
+    let mut bytes = Vec::new();
+    file.take(512 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(state::io)?;
+    if bytes.len() > 512 * 1024 || format!("{:x}", crate::Hex(Sha256::digest(&bytes))) != digest {
+        return Err(error());
+    }
+    Ok(BinaryStage {
+        device: m.dev(),
+        inode: m.ino(),
+        ready: true,
+    })
+}
+/// Stage the host publisher binary once per content digest under the candidate
+/// state root so macOS reuses the already-evaluated executable inode instead of
+/// triggering a fresh Gatekeeper/AMFI scan on every per-service launch.
+fn ensure_cached_binary(
+    c: &Candidate,
+    digest: &str,
+    bytes: &[u8],
+    uid: u32,
+) -> Result<(PathBuf, BinaryStage), CandidateError> {
+    use std::os::unix::fs::PermissionsExt;
+    state::private_directory(&root(c))?;
+    let bin_dir = root(c).join("bin");
+    state::private_directory(&bin_dir)?;
+    let real_bin = fs::canonicalize(&bin_dir).map_err(state::io)?;
+    state::check_private_directory(&real_bin)?;
+    let path = real_bin.join(digest);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let stage = verify_cached_file(&path, digest, uid)?;
+            return Ok((path, stage));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(state::io(err)),
+    }
+    let pending = real_bin.join(format!("{digest}.pending.{}", std::process::id()));
+    let _ = fs::remove_file(&pending);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pending)
+        .map_err(state::io)?;
+    let write_result = (|| {
+        file.write_all(bytes).map_err(state::io)?;
+        file.set_permissions(fs::Permissions::from_mode(0o500))
+            .map_err(state::io)?;
+        file.sync_all().map_err(state::io)?;
+        Ok::<(), CandidateError>(())
+    })();
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&pending);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&pending, &path) {
+        let _ = fs::remove_file(&pending);
+        return Err(state::io(err));
+    }
+    File::open(&real_bin)
+        .map_err(state::io)?
+        .sync_all()
+        .map_err(state::io)?;
+    let stage = verify_cached_file(&path, digest, uid)?;
+    Ok((path, stage))
+}
 
 enum RegistryRead {
     Settled,
@@ -318,13 +427,21 @@ fn load_registry(
             }
         }
     };
-    validate(&entries, owner)?;
+    validate_for(Some(c), &entries, owner)?;
     Ok(entries)
 }
 fn validate(entries: &BTreeMap<String, Entry>, owner: &str) -> Result<(), CandidateError> {
+    validate_for(None, entries, owner)
+}
+fn validate_for(
+    c: Option<&Candidate>,
+    entries: &BTreeMap<String, Entry>,
+    owner: &str,
+) -> Result<(), CandidateError> {
     if !hex(owner, 32) || entries.len() > 32 {
         return Err(error());
     }
+    let cached_dir = c.and_then(cached_binary_dir);
     let mut ports = std::collections::BTreeSet::new();
     let mut slots = std::collections::BTreeSet::new();
     let mut hosts = std::collections::BTreeSet::new();
@@ -339,6 +456,12 @@ fn validate(entries: &BTreeMap<String, Entry>, owner: &str) -> Result<(), Candid
                 return Err(error());
             }
         }
+        let executable_valid = e.process.executable == directory(e).join("publisher")
+            || match &cached_dir {
+                Some(dir) => e.process.executable == dir.join(&e.digest),
+                None if c.is_none() => is_cached_executable_shape(&e.process.executable, &e.digest),
+                None => false,
+            };
         if !hex(owner, 32)
             || e.owner != owner
             || key != &e.reservation
@@ -358,7 +481,7 @@ fn validate(entries: &BTreeMap<String, Entry>, owner: &str) -> Result<(), Candid
             || e.binary
                 .as_ref()
                 .is_some_and(|b| b.inode == 0 || e.directory.is_none())
-            || e.process.executable != directory(e).join("publisher")
+            || !executable_valid
         {
             return Err(error());
         }
@@ -389,8 +512,8 @@ fn recover_pending_fenced(
         BTreeMap::new()
     };
     let after: BTreeMap<String, Entry> = state::read_bounded(&pending, 65536)?;
-    validate(&before, owner)?;
-    validate(&after, owner)?;
+    validate_for(Some(c), &before, owner)?;
+    validate_for(Some(c), &after, owner)?;
     let keys = before
         .keys()
         .chain(after.keys())
@@ -430,6 +553,7 @@ fn recover_pending_fenced(
             }
             (Some(old), Some(new)) => {
                 let mut expected = old.clone();
+                let mut verify_cached = false;
                 let allowed = match (&old.directory, &new.directory, &old.binary, &new.binary) {
                     _ if old.reaped.is_none() && new.reaped.as_ref() == Some(&old.process) => {
                         expected.reaped = new.reaped.clone();
@@ -437,6 +561,14 @@ fn recover_pending_fenced(
                     }
                     (None, Some(_), None, None) => {
                         expected.directory = new.directory;
+                        true
+                    }
+                    (None, Some(_), None, Some(stage))
+                        if stage.ready && is_cached_executable_for(c, new) =>
+                    {
+                        expected.directory = new.directory;
+                        expected.binary = new.binary.clone();
+                        verify_cached = true;
                         true
                     }
                     (Some(a), Some(b), None, Some(stage)) if a == b && !stage.ready => {
@@ -459,6 +591,9 @@ fn recover_pending_fenced(
                     return Err(error());
                 }
                 verify_directory(new)?;
+                if verify_cached {
+                    verify_staged_binary(new)?;
+                }
             }
             _ => return Err(error()),
         }
@@ -575,7 +710,7 @@ fn reap_child_with_lease(
                 continue;
             }
             let entries: BTreeMap<String, Entry> = state::read_bounded(&path, 65536)?;
-            validate(&entries, owner)?;
+            validate_for(Some(c), &entries, owner)?;
             if let Some(entry) = entries.get(reservation) {
                 if entry.run != run
                     || entry.process.pid != child.id() as i32
@@ -665,6 +800,75 @@ fn verify_directory(e: &Entry) -> Result<bool, CandidateError> {
     }
     Ok(true)
 }
+fn parse_socket_receipt(
+    bytes: &[u8],
+    pid: i32,
+    kind: &str,
+    token: &str,
+) -> Result<(u64, u64), CandidateError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| error())?;
+    let fields = text.split_ascii_whitespace().collect::<Vec<_>>();
+    if fields.len() != 5 {
+        return Err(error());
+    }
+    let device = fields[2].parse::<u64>().map_err(|_| error())?;
+    let inode = fields[3].parse::<u64>().map_err(|_| error())?;
+    if inode == 0 || text != format!("{kind} {pid} {device} {inode} {token}\n") {
+        return Err(error());
+    }
+    Ok((device, inode))
+}
+fn verify_socket_metadata(
+    socket: &fs::Metadata,
+    uid: u32,
+    device: u64,
+    inode: u64,
+) -> Result<(), CandidateError> {
+    if !socket.file_type().is_socket()
+        || socket.uid() != uid
+        || socket.mode() & 0o077 != 0
+        || socket.nlink() != 1
+        || socket.dev() != device
+        || socket.ino() != inode
+    {
+        return Err(error());
+    }
+    Ok(())
+}
+fn read_socket_receipt(
+    receipt: &Path,
+    e: &Entry,
+    kind: &str,
+    token: &str,
+) -> Result<(fs::Metadata, (u64, u64)), CandidateError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(receipt)
+        .map_err(state::io)?;
+    let m = file.metadata().map_err(state::io)?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != e.process.uid
+        || m.mode() & 0o077 != 0
+        || m.len() > 256
+    {
+        return Err(error());
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(257)
+        .read_to_end(&mut bytes)
+        .map_err(state::io)?;
+    let after = file.metadata().map_err(state::io)?;
+    if bytes.len() as u64 != m.len()
+        || FileFingerprint::from_metadata(&after) != FileFingerprint::from_metadata(&m)
+    {
+        return Err(error());
+    }
+    let identity = parse_socket_receipt(&bytes, e.process.pid, kind, token)?;
+    Ok((m, identity))
+}
 fn check_socket(
     e: &Entry,
     name: &str,
@@ -683,43 +887,10 @@ fn check_socket(
             Ok(())
         };
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&receipt)
-        .map_err(state::io)?;
-    let m = file.metadata().map_err(state::io)?;
-    if !m.is_file()
-        || m.nlink() != 1
-        || m.uid() != e.process.uid
-        || m.mode() & 0o077 != 0
-        || m.len() > 256
-    {
-        return Err(error());
-    }
-    let mut bytes = Vec::new();
-    file.take(257).read_to_end(&mut bytes).map_err(state::io)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| error())?;
-    let fields = text.split_ascii_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 {
-        return Err(error());
-    }
-    let device = fields[2].parse::<u64>().map_err(|_| error())?;
-    let inode = fields[3].parse::<u64>().map_err(|_| error())?;
-    if inode == 0 || text != format!("{kind} {} {device} {inode} {token}\n", e.process.pid) {
-        return Err(error());
-    }
+    let (m, (device, inode)) = read_socket_receipt(&receipt, e, kind, token)?;
     if present(&control) {
         let socket = fs::symlink_metadata(&control).map_err(state::io)?;
-        if !socket.file_type().is_socket()
-            || socket.uid() != e.process.uid
-            || socket.mode() & 0o077 != 0
-            || socket.nlink() != 1
-            || socket.dev() != device
-            || socket.ino() != inode
-        {
-            return Err(error());
-        }
+        verify_socket_metadata(&socket, e.process.uid, device, inode)?;
         if retire {
             fs::remove_file(control).map_err(state::io)?;
         }
@@ -757,6 +928,7 @@ fn cleanup(e: &Entry) -> Result<(), CandidateError> {
         return Ok(());
     }
     let dir = directory(e);
+    let legacy_binary = e.process.executable == dir.join("publisher");
     let staging = e.binary.as_ref().is_some_and(|b| !b.ready);
     if staging
         && [
@@ -783,7 +955,7 @@ fn cleanup(e: &Entry) -> Result<(), CandidateError> {
         {
             continue;
         }
-        if entry.file_name() != "publisher" {
+        if !legacy_binary || entry.file_name() != "publisher" {
             return Err(error());
         }
         let path = entry.path();
@@ -825,9 +997,11 @@ fn cleanup(e: &Entry) -> Result<(), CandidateError> {
         check_socket(e, "frontend", "HKPF1", &e.reservation, true)?;
     }
     check_socket(e, "control", "HKPC1", &e.token, true)?;
-    let binary = dir.join("publisher");
-    if binary.exists() {
-        fs::remove_file(binary).map_err(state::io)?;
+    if legacy_binary {
+        let binary = dir.join("publisher");
+        if binary.exists() {
+            fs::remove_file(binary).map_err(state::io)?;
+        }
     }
     fs::remove_dir(&dir).map_err(state::io)?;
     File::open("/private/tmp")
@@ -1065,35 +1239,621 @@ pub(crate) fn require_no_run_claims_locked(
     Ok(())
 }
 
+const MAX_CACHED_BINARIES: usize = 64;
+const MAX_CACHED_RECEIPTS: usize = 128;
+/// Two-second racy filesystem margin, matching `image_build::context` and
+/// `executable-digest-cache`: a file whose mtime or ctime is not strictly older
+/// than `read_started - RACY_WINDOW_NANOS` is never cached or trusted to skip
+/// a post-observation committed snapshot re-read.
+const RACY_WINDOW_NANOS: i128 = 2_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FileFingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    uid: u32,
+    nlink: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mode: m.mode(),
+            uid: m.uid(),
+            nlink: m.nlink(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime_sec: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+
+    fn timestamp_nanos(sec: i64, nsec: i64) -> Option<i128> {
+        if !(0..1_000_000_000).contains(&nsec) {
+            return None;
+        }
+        i128::from(sec)
+            .checked_mul(1_000_000_000)?
+            .checked_add(i128::from(nsec))
+    }
+
+    /// Strictly older than [`RACY_WINDOW_NANOS`] before `read_started_nanos`,
+    /// by both mtime and ctime.
+    fn settled_before(&self, read_started_nanos: i128) -> bool {
+        let Some(limit) = read_started_nanos.checked_sub(RACY_WINDOW_NANOS) else {
+            return false;
+        };
+        let (Some(mtime), Some(ctime)) = (
+            Self::timestamp_nanos(self.mtime_sec, self.mtime_nsec),
+            Self::timestamp_nanos(self.ctime_sec, self.ctime_nsec),
+        ) else {
+            return false;
+        };
+        mtime < limit && ctime < limit
+    }
+}
+
+fn system_now_nanos() -> Option<i128> {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i128::from(duration.as_secs())
+        .checked_mul(1_000_000_000)?
+        .checked_add(i128::from(duration.subsec_nanos()))
+}
+
+fn stat_dir_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    m.is_dir().then(|| FileFingerprint::from_metadata(&m))
+}
+
+fn stat_private_dir_fingerprint(path: &Path, uid: u32) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+        .then(|| FileFingerprint::from_metadata(&m))
+}
+
+fn stat_private_regular_fingerprint(path: &Path, uid: u32) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.is_file() && m.nlink() == 1 && m.uid() == uid && m.mode() & 0o077 == 0)
+        .then(|| FileFingerprint::from_metadata(&m))
+}
+
+fn stat_symlink_fingerprint(path: &Path, uid: u32) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.file_type().is_symlink() && m.uid() == uid).then(|| FileFingerprint::from_metadata(&m))
+}
+
+struct CachedOwner {
+    checkout: PathBuf,
+    state_root: PathBuf,
+    state_root_fp: FileFingerprint,
+    run_dir_fp: FileFingerprint,
+    smolvm_dir_fp: FileFingerprint,
+    owner_fp: FileFingerprint,
+    home_dir_fp: FileFingerprint,
+    short_home: PathBuf,
+    short_home_fp: FileFingerprint,
+    token: String,
+}
+
+struct CachedRegistry {
+    state_root: PathBuf,
+    state_root_fp: FileFingerprint,
+    run_dir_fp: FileFingerprint,
+    pub_root_fp: FileFingerprint,
+    state_fp: FileFingerprint,
+    owner: String,
+    entries: BTreeMap<String, Entry>,
+    by_hostname: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifiedBinaryKey {
+    path: PathBuf,
+    fingerprint: FileFingerprint,
+    expected_sha256: String,
+    expected_uid: u32,
+    legacy_binary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifiedReceiptKey {
+    path: PathBuf,
+    fingerprint: FileFingerprint,
+    pid: i32,
+    kind: &'static str,
+    token: String,
+    uid: u32,
+}
+
+/// Bounded in-memory verification cache for repeated hostname publication lookups.
+///
+/// Every cached record is keyed by exact file metadata fingerprints (device, inode,
+/// size, mode, uid, link count, mtime, ctime) and admitted only when both mtime
+/// and ctime are strictly older than `read_started - 2s` (git's racy-file rule).
+/// Ancestor symlink checks, private directory permissions, live sockets, and the
+/// publisher process incarnation are always verified fresh on every lookup.
+#[derive(Default)]
+pub struct PublicationLookupCache {
+    owner: Option<CachedOwner>,
+    registry: Option<CachedRegistry>,
+    verified_binaries: HashSet<VerifiedBinaryKey>,
+    verified_receipts: HashMap<VerifiedReceiptKey, (u64, u64)>,
+    #[cfg(test)]
+    clock_override_nanos: Option<i128>,
+    #[cfg(test)]
+    owner_hits: u64,
+    #[cfg(test)]
+    owner_misses: u64,
+    #[cfg(test)]
+    registry_hits: u64,
+    #[cfg(test)]
+    registry_misses: u64,
+    #[cfg(test)]
+    binary_hash_hits: u64,
+    #[cfg(test)]
+    binary_hash_misses: u64,
+    #[cfg(test)]
+    receipt_hits: u64,
+    #[cfg(test)]
+    receipt_misses: u64,
+    #[cfg(test)]
+    post_observation_rechecks: u64,
+}
+
+impl PublicationLookupCache {
+    /// Construct an empty lookup verification cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn now_nanos(&self) -> Option<i128> {
+        #[cfg(test)]
+        if let Some(overridden) = self.clock_override_nanos {
+            return Some(overridden);
+        }
+        system_now_nanos()
+    }
+
+    #[cfg(test)]
+    fn set_now_nanos_for_test(&mut self, now_nanos: Option<i128>) {
+        self.clock_override_nanos = now_nanos;
+    }
+
+    #[cfg(test)]
+    fn advance_clock_past_racy_window(&mut self) {
+        let base = system_now_nanos().unwrap_or(0);
+        self.clock_override_nanos = Some(base + RACY_WINDOW_NANOS + 3_000_000_000);
+    }
+}
+
 fn verify_staged_binary(e: &Entry) -> Result<(), CandidateError> {
+    verify_staged_binary_with_cache(e, None)
+}
+
+fn verify_staged_binary_with_cache(
+    e: &Entry,
+    mut cache: Option<&mut PublicationLookupCache>,
+) -> Result<(), CandidateError> {
+    // Always revalidate the publication directory and every ancestor on every lookup.
     if !verify_directory(e)? || !e.binary.as_ref().is_some_and(|b| b.ready) {
         return Err(error());
     }
+    let legacy_binary = e.process.executable == directory(e).join("publisher");
+    if !legacy_binary {
+        if !is_cached_executable_shape(&e.process.executable, &e.digest) {
+            return Err(error());
+        }
+        let bin_dir = e.process.executable.parent().ok_or_else(error)?;
+        state::check_private_directory(bin_dir)?;
+        let pub_root = bin_dir.parent().ok_or_else(error)?;
+        state::check_private_directory(pub_root)?;
+    }
+    let staged = e.binary.as_ref().ok_or_else(error)?;
+    let check_meta = |m: &fs::Metadata| -> Result<(), CandidateError> {
+        let mode_ok = if legacy_binary {
+            m.mode() & 0o077 == 0
+        } else {
+            (m.mode() & 0o777) == 0o500
+        };
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.uid() != e.process.uid
+            || !mode_ok
+            || m.len() > 512 * 1024
+            || m.dev() != staged.device
+            || m.ino() != staged.inode
+        {
+            return Err(error());
+        }
+        Ok(())
+    };
+    if let Some(cache) = cache.as_deref_mut() {
+        let now = cache.now_nanos();
+        let stat_meta = fs::symlink_metadata(&e.process.executable).map_err(state::io)?;
+        check_meta(&stat_meta)?;
+        let fp = FileFingerprint::from_metadata(&stat_meta);
+        let key = VerifiedBinaryKey {
+            path: e.process.executable.clone(),
+            fingerprint: fp,
+            expected_sha256: e.digest.clone(),
+            expected_uid: e.process.uid,
+            legacy_binary,
+        };
+        if now.is_some_and(|t| fp.settled_before(t)) && cache.verified_binaries.contains(&key) {
+            #[cfg(test)]
+            {
+                cache.binary_hash_hits += 1;
+            }
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            cache.binary_hash_misses += 1;
+        }
+    }
+    let read_started = cache.as_ref().and_then(|c| c.now_nanos());
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&e.process.executable)
         .map_err(state::io)?;
     let m = file.metadata().map_err(state::io)?;
-    let staged = e.binary.as_ref().expect("verified stage");
-    if !m.is_file()
-        || m.nlink() != 1
-        || m.uid() != e.process.uid
-        || m.mode() & 0o077 != 0
-        || m.len() > 512 * 1024
-        || m.dev() != staged.device
-        || m.ino() != staged.inode
+    check_meta(&m)?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(512 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(state::io)?;
+    let after_fd = file.metadata().map_err(state::io)?;
+    let opened_fp = FileFingerprint::from_metadata(&m);
+    if bytes.len() > 512 * 1024
+        || bytes.len() as u64 != m.len()
+        || FileFingerprint::from_metadata(&after_fd) != opened_fp
+        || format!("{:x}", crate::Hex(Sha256::digest(&bytes))) != e.digest
+    {
+        if let Some(cache) = cache {
+            cache
+                .verified_binaries
+                .retain(|k| k.path != e.process.executable);
+        }
+        return Err(error());
+    }
+    if let Some(cache) = cache {
+        let current_fp = fs::symlink_metadata(&e.process.executable)
+            .ok()
+            .map(|current| FileFingerprint::from_metadata(&current));
+        if current_fp == Some(opened_fp)
+            && read_started.is_some_and(|t| opened_fp.settled_before(t))
+        {
+            if cache.verified_binaries.len() >= MAX_CACHED_BINARIES {
+                cache.verified_binaries.clear();
+            }
+            cache.verified_binaries.insert(VerifiedBinaryKey {
+                path: e.process.executable.clone(),
+                fingerprint: opened_fp,
+                expected_sha256: e.digest.clone(),
+                expected_uid: e.process.uid,
+                legacy_binary,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_socket_cached(
+    e: &Entry,
+    name: &str,
+    kind: &'static str,
+    token: &str,
+    cache: &mut PublicationLookupCache,
+) -> Result<(), CandidateError> {
+    let dir = directory(e);
+    let control = dir.join(name);
+    let receipt = dir.join(format!("{name}.identity"));
+    let receipt_meta = match fs::symlink_metadata(&receipt) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(error()),
+        Err(err) => return Err(state::io(err)),
+    };
+    if !receipt_meta.is_file()
+        || receipt_meta.nlink() != 1
+        || receipt_meta.uid() != e.process.uid
+        || receipt_meta.mode() & 0o077 != 0
+        || receipt_meta.len() > 256
     {
         return Err(error());
     }
-    let mut bytes = Vec::new();
-    file.take(512 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(state::io)?;
-    if format!("{:x}", crate::Hex(Sha256::digest(bytes))) != e.digest {
+    let now = cache.now_nanos();
+    let fp = FileFingerprint::from_metadata(&receipt_meta);
+    let key = VerifiedReceiptKey {
+        path: receipt.clone(),
+        fingerprint: fp,
+        pid: e.process.pid,
+        kind,
+        token: token.to_owned(),
+        uid: e.process.uid,
+    };
+    if now.is_some_and(|t| fp.settled_before(t))
+        && let Some(&(device, inode)) = cache.verified_receipts.get(&key)
+    {
+        #[cfg(test)]
+        {
+            cache.receipt_hits += 1;
+        }
+        let socket = match fs::symlink_metadata(&control) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(error()),
+            Err(err) => return Err(state::io(err)),
+        };
+        return verify_socket_metadata(&socket, e.process.uid, device, inode);
+    }
+    #[cfg(test)]
+    {
+        cache.receipt_misses += 1;
+    }
+    let read_started = cache.now_nanos();
+    let (opened, (device, inode)) = match read_socket_receipt(&receipt, e, kind, token) {
+        Ok(value) => value,
+        Err(err) => {
+            cache.verified_receipts.retain(|k, _| k.path != receipt);
+            return Err(err);
+        }
+    };
+    let socket = match fs::symlink_metadata(&control) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(error()),
+        Err(err) => return Err(state::io(err)),
+    };
+    verify_socket_metadata(&socket, e.process.uid, device, inode)?;
+    let current = fs::symlink_metadata(&receipt).map_err(state::io)?;
+    if current.dev() != opened.dev() || current.ino() != opened.ino() {
         return Err(error());
     }
+    let opened_fp = FileFingerprint::from_metadata(&opened);
+    if FileFingerprint::from_metadata(&current) == opened_fp
+        && read_started.is_some_and(|t| opened_fp.settled_before(t))
+    {
+        if cache.verified_receipts.len() >= MAX_CACHED_RECEIPTS {
+            cache.verified_receipts.clear();
+        }
+        cache.verified_receipts.insert(
+            VerifiedReceiptKey {
+                path: receipt,
+                fingerprint: opened_fp,
+                pid: e.process.pid,
+                kind,
+                token: token.to_owned(),
+                uid: e.process.uid,
+            },
+            (device, inode),
+        );
+    }
     Ok(())
+}
+
+fn verify_cached_owner(
+    c: &Candidate,
+    cached: &CachedOwner,
+    now: Option<i128>,
+    uid: u32,
+) -> Result<bool, CandidateError> {
+    if cached.checkout != c.checkout || cached.state_root != c.state_root {
+        return Ok(false);
+    }
+    let run_dir = c.state_root.join("run");
+    let smolvm_dir = run_dir.join("smolvm");
+    let owner_path = smolvm_dir.join("owner.json");
+    let home_dir = smolvm_dir.join("home");
+    // Always revalidate the entire ancestor chain and private home directory on
+    // warm hits so a symlinked ancestor above state_root is refused immediately.
+    state::check_private_directory(&home_dir)?;
+    if let Some(parent) = cached.short_home.parent() {
+        crate::reject_aliased_state(parent)?;
+    }
+    Ok(now.is_some_and(|t| cached.owner_fp.settled_before(t))
+        && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
+        && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
+        && stat_private_dir_fingerprint(&smolvm_dir, uid) == Some(cached.smolvm_dir_fp)
+        && stat_private_regular_fingerprint(&owner_path, uid) == Some(cached.owner_fp)
+        && stat_private_dir_fingerprint(&home_dir, uid) == Some(cached.home_dir_fp)
+        && stat_symlink_fingerprint(&cached.short_home, uid) == Some(cached.short_home_fp)
+        && fs::read_link(&cached.short_home).ok().as_deref() == Some(home_dir.as_path()))
+}
+
+fn load_owner_token_cached(
+    c: &Candidate,
+    cache: &mut PublicationLookupCache,
+) -> Result<(String, Option<FileFingerprint>), CandidateError> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let run_dir = c.state_root.join("run");
+    let smolvm_dir = run_dir.join("smolvm");
+    let owner_path = smolvm_dir.join("owner.json");
+    let home_dir = smolvm_dir.join("home");
+    let now = cache.now_nanos();
+    if let Some(cached) = &cache.owner {
+        match verify_cached_owner(c, cached, now, uid) {
+            Ok(true) => {
+                let token = cached.token.clone();
+                let owner_fp = cached.owner_fp;
+                #[cfg(test)]
+                {
+                    cache.owner_hits += 1;
+                }
+                return Ok((token, Some(owner_fp)));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                cache.owner = None;
+                return Err(err);
+            }
+        }
+    }
+    cache.owner = None;
+    #[cfg(test)]
+    {
+        cache.owner_misses += 1;
+    }
+    let read_started = cache.now_nanos();
+    let before_owner_fp = stat_private_regular_fingerprint(&owner_path, uid);
+    let owner = state::Owner::load_for_hostname_lookup(c)?;
+    let after_owner_fp = stat_private_regular_fingerprint(&owner_path, uid);
+    // Only cache and allow a post-observation fast path when the live HOME alias
+    // symlink itself is present and verified. Clean-stopped owners with an absent
+    // alias always reload via `Owner::load_for_hostname_lookup` so a newly created
+    // `owner.pending` file is never missed.
+    if let Some(owner_fp) = after_owner_fp
+        && before_owner_fp == Some(owner_fp)
+        && read_started.is_some_and(|t| owner_fp.settled_before(t))
+        && let (
+            Some(state_root_fp),
+            Some(run_dir_fp),
+            Some(smolvm_dir_fp),
+            Some(home_dir_fp),
+            Some(short_home_fp),
+        ) = (
+            stat_dir_fingerprint(&c.state_root),
+            stat_dir_fingerprint(&run_dir),
+            stat_private_dir_fingerprint(&smolvm_dir, uid),
+            stat_private_dir_fingerprint(&home_dir, uid),
+            stat_symlink_fingerprint(&owner.short_home, uid),
+        )
+        && fs::read_link(&owner.short_home).ok().as_deref() == Some(home_dir.as_path())
+    {
+        cache.owner = Some(CachedOwner {
+            checkout: c.checkout.clone(),
+            state_root: c.state_root.clone(),
+            state_root_fp,
+            run_dir_fp,
+            smolvm_dir_fp,
+            owner_fp,
+            home_dir_fp,
+            short_home: owner.short_home,
+            short_home_fp,
+            token: owner.token.clone(),
+        });
+        return Ok((owner.token, Some(owner_fp)));
+    }
+    Ok((owner.token, None))
+}
+
+enum RegistrySnapshot<'a> {
+    Cached(&'a CachedRegistry),
+    Uncached(BTreeMap<String, Entry>),
+}
+
+impl RegistrySnapshot<'_> {
+    fn find_hostname(&self, name: &str) -> Option<&Entry> {
+        match self {
+            Self::Cached(reg) => reg
+                .by_hostname
+                .get(name)
+                .and_then(|reservation| reg.entries.get(reservation)),
+            Self::Uncached(entries) => entries
+                .values()
+                .find(|e| e.hostnames.iter().any(|hostname| hostname == name)),
+        }
+    }
+
+    fn entries(&self) -> &BTreeMap<String, Entry> {
+        match self {
+            Self::Cached(reg) => &reg.entries,
+            Self::Uncached(entries) => entries,
+        }
+    }
+}
+
+fn load_registry_cached<'a>(
+    c: &Candidate,
+    owner: &str,
+    cache: &'a mut PublicationLookupCache,
+) -> Result<(RegistrySnapshot<'a>, Option<FileFingerprint>), CandidateError> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let run_dir = c.state_root.join("run");
+    let pub_root = root(c);
+    let state_path = pub_root.join("state.json");
+    let now = cache.now_nanos();
+    let candidate_cached = cache
+        .registry
+        .as_ref()
+        .is_some_and(|cached| cached.state_root == c.state_root && cached.owner == owner);
+    let hit = if candidate_cached {
+        // Always revalidate the entire ancestor chain and private publication root
+        // before trusting any cached registry entries.
+        if let Err(err) = state::check_private_directory(&pub_root) {
+            cache.registry = None;
+            return Err(err);
+        }
+        cache.registry.as_ref().is_some_and(|cached| {
+            now.is_some_and(|t| cached.state_fp.settled_before(t))
+                && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
+                && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
+                && stat_private_dir_fingerprint(&pub_root, uid) == Some(cached.pub_root_fp)
+                && stat_private_regular_fingerprint(&state_path, uid) == Some(cached.state_fp)
+        })
+    } else {
+        false
+    };
+    if hit {
+        #[cfg(test)]
+        {
+            cache.registry_hits += 1;
+        }
+        let cached = cache.registry.as_ref().ok_or_else(error)?;
+        let state_fp = cached.state_fp;
+        Ok((RegistrySnapshot::Cached(cached), Some(state_fp)))
+    } else {
+        cache.registry = None;
+        #[cfg(test)]
+        {
+            cache.registry_misses += 1;
+        }
+        let read_started = cache.now_nanos();
+        let before_root_fp = stat_private_dir_fingerprint(&pub_root, uid);
+        let before_state_fp = stat_private_regular_fingerprint(&state_path, uid);
+        let entries = load_registry(c, owner, RegistryRead::Committed)?;
+        let after_root_fp = stat_private_dir_fingerprint(&pub_root, uid);
+        let after_state_fp = stat_private_regular_fingerprint(&state_path, uid);
+        if let (Some(pub_root_fp), Some(state_fp), Some(state_root_fp), Some(run_dir_fp)) = (
+            after_root_fp.filter(|fp| before_root_fp == Some(*fp)),
+            after_state_fp.filter(|fp| {
+                before_state_fp == Some(*fp) && read_started.is_some_and(|t| fp.settled_before(t))
+            }),
+            stat_dir_fingerprint(&c.state_root),
+            stat_dir_fingerprint(&run_dir),
+        ) {
+            let mut by_hostname = HashMap::new();
+            for (reservation, entry) in &entries {
+                for hostname in &entry.hostnames {
+                    by_hostname.insert(hostname.clone(), reservation.clone());
+                }
+            }
+            let cached = cache.registry.insert(CachedRegistry {
+                state_root: c.state_root.clone(),
+                state_root_fp,
+                run_dir_fp,
+                pub_root_fp,
+                state_fp,
+                owner: owner.to_owned(),
+                entries,
+                by_hostname,
+            });
+            return Ok((RegistrySnapshot::Cached(cached), Some(state_fp)));
+        }
+        Ok((RegistrySnapshot::Uncached(entries), None))
+    }
 }
 
 fn observe_publication(e: &Entry) -> Result<(), CandidateError> {
@@ -1108,6 +1868,17 @@ fn observe_publication(e: &Entry) -> Result<(), CandidateError> {
     check_socket(e, "control", "HKPC1", &e.token, false)?;
     // A second observation refuses death or identity change during filesystem checks.
     verify_publication_process(e)
+}
+
+fn observe_publication_files_cached(
+    entry: &Entry,
+    cache: &mut PublicationLookupCache,
+) -> Result<(), CandidateError> {
+    verify_staged_binary_with_cache(entry, Some(cache))?;
+    if entry.unix {
+        check_socket_cached(entry, "frontend", "HKPF1", &entry.reservation, cache)?;
+    }
+    check_socket_cached(entry, "control", "HKPC1", &entry.token, cache)
 }
 
 fn verify_publication_process(e: &Entry) -> Result<(), CandidateError> {
@@ -1153,42 +1924,119 @@ pub(super) fn observed_run_ports(
         })
         .collect()
 }
+
 /// A point-in-time observation, not a persistent capability or guest health claim.
 pub fn lookup_hostname(c: &Candidate, value: &str) -> Result<serde_json::Value, CandidateError> {
-    let name = normalize_hostname(value)?;
-    let entry = observe_hostname_claim(
+    let mut cache = PublicationLookupCache::new();
+    lookup_hostname_cached(c, value, &mut cache)
+}
+
+/// Point-in-time hostname observation reusing settled file metadata across requests.
+///
+/// Ancestor symlink checks, private directory permissions, live sockets, and the
+/// publisher process incarnation are always checked fresh on every lookup. Files
+/// written within [`RACY_WINDOW_NANOS`] of the read start are never cached and
+/// always trigger a fresh committed snapshot re-read after observation.
+pub fn lookup_hostname_cached(
+    c: &Candidate,
+    value: &str,
+    cache: &mut PublicationLookupCache,
+) -> Result<serde_json::Value, CandidateError> {
+    lookup_hostname_cached_inner(
         c,
-        &name,
-        || Ok(state::Owner::load_for_hostname_lookup(c)?.token),
-        observe_publication,
-    )?;
-    verify_publication_process(&entry)?;
-    Ok(
-        serde_json::json!({"hostname":name,"run":entry.run,"reservation":entry.reservation,
-        "endpoint":directory(&entry).join("frontend"),"state":"publication-observed",
-        "scope":"point-in-time-host-publication"}),
+        value,
+        cache,
+        observe_publication_files_cached,
+        verify_publication_process,
     )
 }
 
-fn observe_hostname_claim(
+#[cfg(all(test, target_os = "macos"))]
+fn lookup_hostname_cached_with(
     c: &Candidate,
-    name: &str,
-    load_owner: impl Fn() -> Result<String, CandidateError>,
-    observe: impl FnOnce(&Entry) -> Result<(), CandidateError>,
-) -> Result<Entry, CandidateError> {
-    let owner = load_owner()?;
-    let entries = load_registry(c, &owner, RegistryRead::Committed)?;
-    let entry = entries
-        .into_values()
-        .find(|e| e.hostnames.iter().any(|hostname| hostname == name))
-        .ok_or_else(error)?;
-    observe(&entry)?;
-    // Compare the selected claim across snapshots. A change to another run
-    // must not invalidate this one, even if it committed during observation.
-    let after_owner = load_owner()?;
-    let after = load_registry(c, &after_owner, RegistryRead::Committed)?;
-    verify_claim_snapshot(&entry, &after, &after_owner)?;
-    Ok(entry)
+    value: &str,
+    cache: &mut PublicationLookupCache,
+    verify_process: impl FnOnce(&Entry) -> Result<(), CandidateError>,
+) -> Result<serde_json::Value, CandidateError> {
+    lookup_hostname_cached_inner(
+        c,
+        value,
+        cache,
+        observe_publication_files_cached,
+        verify_process,
+    )
+}
+
+fn lookup_hostname_cached_inner(
+    c: &Candidate,
+    value: &str,
+    cache: &mut PublicationLookupCache,
+    observe_files: impl FnOnce(&Entry, &mut PublicationLookupCache) -> Result<(), CandidateError>,
+    verify_process: impl FnOnce(&Entry) -> Result<(), CandidateError>,
+) -> Result<serde_json::Value, CandidateError> {
+    let name = normalize_hostname(value)?;
+    let (owner, owner_fp_before) = load_owner_token_cached(c, cache)?;
+    let (entry, state_fp_before) = {
+        let (snapshot, state_fp) = load_registry_cached(c, &owner, cache)?;
+        let entry = snapshot.find_hostname(&name).ok_or_else(error)?.clone();
+        (entry, state_fp)
+    };
+    observe_files(&entry, cache)?;
+    // Recheck committed snapshots after filesystem observation. Only settled
+    // fingerprints (strictly older than `read_started - 2s`) with intact ancestor
+    // chains may skip re-reading the committed files; any racy or changed file
+    // forces a fresh committed read and selected-claim comparison.
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let now = cache.now_nanos();
+    let owner_unchanged = owner_fp_before.is_some_and(|before| {
+        cache.owner.as_ref().is_some_and(|cached| {
+            cached.owner_fp == before && verify_cached_owner(c, cached, now, uid).ok() == Some(true)
+        })
+    });
+    let state_unchanged = state_fp_before.is_some_and(|before| {
+        cache.registry.as_ref().is_some_and(|cached| {
+            let run_dir = c.state_root.join("run");
+            let pub_root = root(c);
+            cached.state_root == c.state_root
+                && cached.owner == owner
+                && cached.state_fp == before
+                && now.is_some_and(|t| before.settled_before(t))
+                && state::check_private_directory(&pub_root).is_ok()
+                && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
+                && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
+                && stat_private_dir_fingerprint(&pub_root, uid) == Some(cached.pub_root_fp)
+                && stat_private_regular_fingerprint(&pub_root.join("state.json"), uid)
+                    == Some(before)
+        })
+    });
+    if !(owner_unchanged && state_unchanged) {
+        if !owner_unchanged {
+            cache.owner = None;
+        }
+        if !state_unchanged {
+            cache.registry = None;
+        }
+        #[cfg(test)]
+        {
+            cache.post_observation_rechecks += 1;
+        }
+        let (after_owner, _) = load_owner_token_cached(c, cache)?;
+        let (after, _) = load_registry_cached(c, &after_owner, cache)?;
+        verify_claim_snapshot(&entry, after.entries(), &after_owner)?;
+    }
+    // Single live process observation after filesystem and snapshot checks:
+    // a process incarnation (pid, start_micros) cannot resurrect after exit,
+    // so observing it live here proves it was live across the entire lookup.
+    verify_process(&entry)?;
+    Ok(serde_json::json!({
+        "hostname": name,
+        "run": entry.run,
+        "reservation": entry.reservation,
+        "endpoint": directory(&entry).join("frontend"),
+        "state": "publication-observed",
+        "scope": "point-in-time-host-publication"
+    }))
 }
 
 /// Point-in-time observation of one owned loopback TCP publication, selected by
@@ -1216,6 +2064,232 @@ pub fn lookup_port(
         serde_json::json!({"host":"127.0.0.1","port":port,"run":entry.run,
         "reservation":entry.reservation,"state":"publication-observed",
         "scope":"point-in-time-host-publication"}),
+    )
+}
+
+/// What one reservation handshake through a published port's guest relay proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceReach {
+    /// The guest relay acknowledged: its connect to the service succeeded.
+    Reached,
+    /// The bridge or relay closed or refused before acknowledging: no listener.
+    Refused,
+    /// No acknowledgement within the wait, or an unexpected reply. Not proof.
+    Unconfirmed,
+}
+
+/// How long one probe waits for the guest relay's acknowledgement. Longer than
+/// the relay's own 5 s handshake budget, so the relay's verdict decides and this
+/// wait only ends a stalled exchange as `Unconfirmed`; it never counts as reached.
+const SERVICE_REACH_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Run the same reservation handshake the host publisher runs for each client
+/// connection, against the slot's host-side bridge socket. A guarded guest relay
+/// queues its one-byte acknowledgement when the header matches and sends it only
+/// once its connect to the service inside the container's network namespace has
+/// succeeded; a refused connect closes the flow without it. So the byte is a
+/// positive signal that the service accepted a connection; nothing else is.
+/// Writes no byte to the service and closes the connection at once.
+pub(crate) fn reach_upstream(
+    upstream: &Path,
+    reservation: &str,
+    wait: std::time::Duration,
+) -> ServiceReach {
+    use std::io::ErrorKind;
+    let deadline = std::time::Instant::now() + wait;
+    let mut stream = match connect_bounded(upstream, deadline) {
+        Ok(stream) => stream,
+        Err(reach) => return reach,
+    };
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+    };
+    // The whole exchange shares one deadline: connect, header and acknowledgement.
+    let Some(left) = remaining() else {
+        return ServiceReach::Unconfirmed;
+    };
+    if stream.set_write_timeout(Some(left)).is_err() {
+        return ServiceReach::Unconfirmed;
+    }
+    let mut header = Vec::with_capacity(36);
+    header.extend_from_slice(b"HKR1");
+    header.extend_from_slice(reservation.as_bytes());
+    match stream.write_all(&header) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return ServiceReach::Unconfirmed;
+        }
+        Err(_) => return ServiceReach::Refused,
+    }
+    let Some(left) = remaining() else {
+        return ServiceReach::Unconfirmed;
+    };
+    if stream.set_read_timeout(Some(left)).is_err() {
+        return ServiceReach::Unconfirmed;
+    }
+    let mut ack = [0u8; 1];
+    let reach = match stream.read(&mut ack) {
+        Ok(1) if ack[0] == 1 => ServiceReach::Reached,
+        Ok(0) => ServiceReach::Refused,
+        Ok(_) => ServiceReach::Unconfirmed,
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            ServiceReach::Unconfirmed
+        }
+        Err(_) => ServiceReach::Refused,
+    };
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    reach
+}
+
+/// Connect to a Unix socket without blocking past `deadline`: a full listen
+/// backlog must not hang the probe. Refused when nothing listens there.
+fn connect_bounded(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> Result<std::os::unix::net::UnixStream, ServiceReach> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: zeroed sockaddr_un is a valid empty address.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(ServiceReach::Refused);
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: plain socket creation; the descriptor is owned below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(ServiceReach::Unconfirmed);
+    }
+    // SAFETY: fd is a fresh descriptor this function owns.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    // As UnixStream::connect does: a concurrently spawned child must not keep the
+    // probe's connection open. Set before connecting (macOS has no SOCK_CLOEXEC).
+    // SAFETY: fcntl on a descriptor this function owns.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(ServiceReach::Unconfirmed);
+    }
+    if stream.set_nonblocking(true).is_err() {
+        return Err(ServiceReach::Unconfirmed);
+    }
+    // SAFETY: address is a valid sockaddr_un for the given length.
+    let connected = unsafe {
+        libc::connect(
+            fd,
+            (&address as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if connected != 0 {
+        match std::io::Error::last_os_error().raw_os_error() {
+            // Linux reports a full backlog as EAGAIN without queueing: retry later.
+            Some(libc::EAGAIN) => return Err(ServiceReach::Unconfirmed),
+            Some(libc::EINPROGRESS) | Some(libc::EINTR) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let mut poll = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let millis = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+                // SAFETY: one valid pollfd.
+                if unsafe { libc::poll(&mut poll, 1, millis) } != 1 {
+                    return Err(ServiceReach::Unconfirmed);
+                }
+                let mut error: libc::c_int = 0;
+                let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: valid out pointers sized for SO_ERROR.
+                let read = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut error as *mut libc::c_int).cast(),
+                        &mut length,
+                    )
+                };
+                if read != 0 || error != 0 {
+                    return Err(ServiceReach::Refused);
+                }
+            }
+            _ => return Err(ServiceReach::Refused),
+        }
+    }
+    if stream.set_nonblocking(false).is_err() {
+        return Err(ServiceReach::Unconfirmed);
+    }
+    Ok(stream)
+}
+
+/// The host-side end of a bridge slot: the VM maps it to the guest relay's socket.
+fn bridge_upstream(
+    c: &Candidate,
+    owner: &state::Owner,
+    slot: u8,
+) -> Result<PathBuf, CandidateError> {
+    let layout = owner.socket_layout.bridge(slot);
+    let name = Path::new(&layout).file_name().ok_or_else(error)?.to_owned();
+    let real = owner.real_data_dir(c)?.join(&name);
+    let m = fs::symlink_metadata(&real).map_err(state::io)?;
+    if !m.file_type().is_socket() || m.uid() != unsafe { libc::geteuid() } {
+        return Err(error());
+    }
+    // The short alias avoids sockaddr_un's limit; Owner::load verified its target.
+    Ok(owner.data_dir().join(name))
+}
+
+/// The host publisher must be live before the handshake and still live after it:
+/// an acknowledgement proves the relay-to-service hop only, so a publisher that
+/// died meanwhile fails the observation instead of reporting the port reached.
+fn observed_reach(
+    entry: &Entry,
+    observe: impl Fn(&Entry) -> Result<(), CandidateError>,
+    handshake: impl FnOnce() -> ServiceReach,
+) -> Result<ServiceReach, CandidateError> {
+    observe(entry)?;
+    let reach = handshake();
+    observe(entry)?;
+    Ok(reach)
+}
+
+/// Whether a connection through the live publication of `run` on loopback `port`
+/// reaches its service now (HACK-2860). Lease-free like [`lookup_port`]: the entry
+/// must be live before the handshake and unchanged after it. `service-reached` is
+/// the only state that is proof; every other state means try again.
+pub fn reach_port(
+    c: &Candidate,
+    run: &str,
+    port: u16,
+) -> Result<serde_json::Value, CandidateError> {
+    if !hex(run, 32) || port == 0 {
+        return Err(error());
+    }
+    let owner = state::Owner::load(c)?;
+    let entries = load(c, &owner.token)?;
+    let entry = entries
+        .values()
+        .find(|e| !e.unix && e.port == port && e.run == run)
+        .ok_or_else(error)?;
+    let upstream = bridge_upstream(c, &owner, entry.slot)?;
+    let reach = observed_reach(entry, observe_publication, || {
+        reach_upstream(&upstream, &entry.reservation, SERVICE_REACH_WAIT)
+    })?;
+    let after_owner = state::Owner::load(c)?;
+    let after = load(c, &after_owner.token)?;
+    verify_claim_snapshot(entry, &after, &after_owner.token)?;
+    let state = match reach {
+        ServiceReach::Reached => "service-reached",
+        ServiceReach::Refused => "service-refused",
+        ServiceReach::Unconfirmed => "service-unconfirmed",
+    };
+    Ok(
+        serde_json::json!({"host":"127.0.0.1","port":port,"run":entry.run,
+        "reservation":entry.reservation,"state":state,
+        "scope":"point-in-time-service-connection"}),
     )
 }
 
@@ -1321,6 +2395,13 @@ fn stage_launch(
         .read_exact(&mut random)
         .map_err(state::io)?;
     let token = random.iter().map(|b| format!("{b:02x}")).collect();
+    let digest = {
+        static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DIGEST
+            .get_or_init(|| format!("{:x}", crate::Hex(Sha256::digest(bytes))))
+            .clone()
+    };
+    let (cached_path, cached_stage) = ensure_cached_binary(c, &digest, bytes, process.uid)?;
     let mut e = Entry {
         owner: options.owner.into(),
         run: options.run.into(),
@@ -1331,18 +2412,18 @@ fn stage_launch(
         hostnames,
         token,
         process,
-        digest: format!("{:x}", crate::Hex(Sha256::digest(bytes))),
+        digest,
         directory: None,
         binary: None,
         reaped: None,
     };
     let dir = directory(&e);
-    e.process.executable = dir.join("publisher");
+    e.process.executable = cached_path;
     if dir.exists() || dir.is_symlink() {
         return Err(error());
     }
     entries.insert(e.reservation.clone(), e.clone());
-    validate(&entries, options.owner)?;
+    validate_for(Some(c), &entries, options.owner)?;
     save(c, &entries)?;
     fs::DirBuilder::new()
         .mode(0o700)
@@ -1354,35 +2435,7 @@ fn stage_launch(
         .map_err(state::io)?;
     let m = fs::symlink_metadata(&dir).map_err(state::io)?;
     e.directory = Some((m.dev(), m.ino()));
-    entries.insert(e.reservation.clone(), e.clone());
-    save(c, &entries)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&e.process.executable)
-        .map_err(state::io)?;
-    let metadata = file.metadata().map_err(state::io)?;
-    File::open(&dir)
-        .map_err(state::io)?
-        .sync_all()
-        .map_err(state::io)?;
-    e.binary = Some(BinaryStage {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        ready: false,
-    });
-    entries.insert(e.reservation.clone(), e.clone());
-    save(c, &entries)?;
-    file.write_all(bytes).map_err(state::io)?;
-    file.sync_all().map_err(state::io)?;
-    File::open(&dir)
-        .map_err(state::io)?
-        .sync_all()
-        .map_err(state::io)?;
-    drop(file);
-    e.binary.as_mut().expect("recorded staged file").ready = true;
+    e.binary = Some(cached_stage);
     entries.insert(e.reservation.clone(), e.clone());
     save(c, &entries)?;
     Ok(e)
@@ -1458,6 +2511,9 @@ mod release_tests {
             hostnames: vec![format!("r{reservation}.example.test")],
             token: "c".repeat(32),
             process: identity::ProcessIdentity {
+                linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: 4242,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },
@@ -2128,5 +3184,659 @@ mod tests {
         assert!(release(&c, &e.owner, None).is_err());
         assert!(root(&c).join("state.json").exists());
         fs::remove_dir_all(c.checkout).unwrap();
+    }
+
+    #[test]
+    fn cached_binary_reuses_same_inode_recovers_pending_and_survives_retirement() {
+        let (c, mut e) = fixture();
+        let payload = b"fixture-cached-host-publisher";
+        e.digest = format!("{:x}", crate::Hex(Sha256::digest(payload)));
+        let (path1, stage1) = ensure_cached_binary(&c, &e.digest, payload, e.process.uid).unwrap();
+        let (path2, stage2) = ensure_cached_binary(&c, &e.digest, payload, e.process.uid).unwrap();
+        assert_eq!(path1, path2);
+        assert!(stage1 == stage2);
+        assert!(stage1.ready);
+        let meta = fs::symlink_metadata(&path1).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o500);
+        assert_eq!(meta.nlink(), 1);
+
+        e.process.executable = path1.clone();
+        e.directory = None;
+        e.binary = None;
+        let before = BTreeMap::from([(e.reservation.clone(), e.clone())]);
+        save(&c, &before).unwrap();
+
+        let dir = directory(&e);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir_meta = fs::metadata(&dir).unwrap();
+        let mut committed = e.clone();
+        committed.directory = Some((dir_meta.dev(), dir_meta.ino()));
+        committed.binary = Some(stage1.clone());
+        verify_staged_binary(&committed).unwrap();
+
+        let after = BTreeMap::from([(committed.reservation.clone(), committed.clone())]);
+        pending(&c, &after);
+        assert!(load(&c, &e.owner).is_err());
+        release(&c, &e.owner, None).unwrap();
+        assert!(!dir.exists());
+        assert!(!root(&c).join("state.pending").exists());
+        assert!(load(&c, &e.owner).unwrap().is_empty());
+
+        // Shared cached binary survives retirement with the exact same inode.
+        let after_meta = fs::symlink_metadata(&path1).unwrap();
+        assert_eq!(after_meta.dev(), stage1.device);
+        assert_eq!(after_meta.ino(), stage1.inode);
+        fs::remove_dir_all(c.checkout).unwrap();
+    }
+
+    #[test]
+    fn cached_binary_rejects_tampering_mode_and_rogue_dir_publisher() {
+        let (c, mut e) = fixture();
+        let payload = b"fixture-cached-tamper";
+        e.digest = format!("{:x}", crate::Hex(Sha256::digest(payload)));
+        let (path, stage) = ensure_cached_binary(&c, &e.digest, payload, e.process.uid).unwrap();
+        let dir = directory(&e);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir_meta = fs::metadata(&dir).unwrap();
+        e.process.executable = path.clone();
+        e.directory = Some((dir_meta.dev(), dir_meta.ino()));
+        e.binary = Some(stage);
+        verify_staged_binary(&e).unwrap();
+
+        // Writable mode on the cached executable must fail closed.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ensure_cached_binary(&c, &e.digest, payload, e.process.uid).is_err());
+        assert!(verify_staged_binary(&e).is_err());
+
+        // Content mismatch even with 0500 mode must fail closed.
+        fs::write(&path, b"tampered-cached-bytes").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(ensure_cached_binary(&c, &e.digest, payload, e.process.uid).is_err());
+        assert!(verify_staged_binary(&e).is_err());
+
+        // Restore valid cached file; a rogue per-directory "publisher" must cause cleanup to refuse.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path, payload).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+        verify_staged_binary(&e).unwrap();
+        fs::write(dir.join("publisher"), payload).unwrap();
+        let entries = BTreeMap::from([(e.reservation.clone(), e.clone())]);
+        save(&c, &entries).unwrap();
+        assert!(release(&c, &e.owner, None).is_err());
+        assert!(dir.join("publisher").exists());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(c.checkout).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod cache_tests {
+    use super::*;
+    use std::{
+        os::unix::{
+            fs::{PermissionsExt, symlink},
+            net::UnixDatagram,
+        },
+        process::Child,
+        sync::atomic::{AtomicU64, Ordering},
+        time::Instant,
+    };
+
+    static CACHE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct FixtureDir(PathBuf);
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FixtureAlias(PathBuf);
+
+    impl Drop for FixtureAlias {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    struct FixtureChild(Child);
+
+    impl FixtureChild {
+        fn spawn() -> Self {
+            Self(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+        }
+    }
+
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct LiveLookupFixture {
+        candidate: Candidate,
+        binary_path: PathBuf,
+        binary_payload: Vec<u8>,
+        entry: Entry,
+        child_executable: PathBuf,
+        child: FixtureChild,
+        _frontend: UnixDatagram,
+        _control: UnixDatagram,
+        short_home: FixtureAlias,
+        pub_dir: FixtureDir,
+        _checkout: FixtureDir,
+    }
+
+    impl LiveLookupFixture {
+        fn new(binary_size: usize) -> Self {
+            let base = crate::private_test_root(&std::env::temp_dir(), "hack-pub-cache");
+            Self::new_in_checkout(base, binary_size)
+        }
+
+        fn new_in_checkout(base: PathBuf, binary_size: usize) -> Self {
+            let checkout = FixtureDir(base);
+            let candidate = Candidate::discover(&checkout.0).unwrap();
+            let seq = CACHE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            // Nextest starts each test in a separate process. The reservation carries
+            // the PID and sequence, and the random owner prefix distinguishes PID reuse.
+            let reservation = format!("{:016x}{seq:016x}", std::process::id());
+            let mut owner_bytes = [0u8; 16];
+            File::open("/dev/urandom")
+                .unwrap()
+                .read_exact(&mut owner_bytes)
+                .unwrap();
+            let owner_token = format!("{:x}", crate::Hex(owner_bytes));
+            let short_home =
+                Path::new(state::SHORT_HOME_PARENT).join(format!("hkl-{}", &owner_token[..12]));
+            let smolvm_dir = candidate.state_root.join("run/smolvm");
+            let home_dir = smolvm_dir.join("home");
+            state::private_directory(&smolvm_dir).unwrap();
+            state::private_directory(&home_dir).unwrap();
+            symlink(&home_dir, &short_home).unwrap();
+            let short_home = FixtureAlias(short_home);
+            let owner_json = serde_json::json!({
+                "version": 1,
+                "checkout": candidate.checkout,
+                "token": owner_token,
+                "machine": format!("hack-{}", &owner_token[..12]),
+                "short_home": short_home.0,
+                "created": false,
+                "phase": "running",
+                "process": null,
+                "storage": null,
+                "overlay": null,
+                "guest_boot_id": null,
+                "daemon_pid": null,
+                "daemon_start": null,
+                "rootfs_digest": null,
+            });
+            state::write(&smolvm_dir.join("owner.json"), &owner_json).unwrap();
+            assert_eq!(
+                state::Owner::load_for_hostname_lookup(&candidate)
+                    .unwrap()
+                    .token,
+                owner_token
+            );
+
+            let child = FixtureChild::spawn();
+            let observed_child = identity::observe(child.0.id() as i32).unwrap();
+            let child_executable = observed_child.executable.clone();
+
+            let mut binary_payload = vec![0x5au8; binary_size];
+            for (index, byte) in binary_payload.iter_mut().enumerate().take(64) {
+                *byte = (index as u8).wrapping_mul(31).wrapping_add(seq as u8);
+            }
+            let digest = format!("{:x}", crate::Hex(Sha256::digest(&binary_payload)));
+            let (binary_path, binary_stage) =
+                ensure_cached_binary(&candidate, &digest, &binary_payload, observed_child.uid)
+                    .unwrap();
+
+            let mut process = observed_child;
+            process.executable = binary_path.clone();
+            let mut entry = Entry {
+                owner: owner_token.clone(),
+                run: "b".repeat(32),
+                reservation: reservation.clone(),
+                slot: 0,
+                port: 0,
+                unix: true,
+                hostnames: vec!["api.demo.hack".into()],
+                token: "c".repeat(32),
+                process,
+                digest,
+                directory: None,
+                binary: Some(binary_stage),
+                reaped: None,
+            };
+
+            let pub_dir = directory(&entry);
+            fs::DirBuilder::new().mode(0o700).create(&pub_dir).unwrap();
+            // Arm cleanup only after exclusive creation succeeds.
+            let pub_dir = FixtureDir(pub_dir);
+            let dir_meta = fs::symlink_metadata(&pub_dir.0).unwrap();
+            entry.directory = Some((dir_meta.dev(), dir_meta.ino()));
+
+            let frontend_path = pub_dir.0.join("frontend");
+            let frontend = UnixDatagram::bind(&frontend_path).unwrap();
+            fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let frontend_meta = fs::symlink_metadata(&frontend_path).unwrap();
+            let frontend_receipt = pub_dir.0.join("frontend.identity");
+            fs::write(
+                &frontend_receipt,
+                format!(
+                    "HKPF1 {} {} {} {}\n",
+                    entry.process.pid,
+                    frontend_meta.dev(),
+                    frontend_meta.ino(),
+                    entry.reservation
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&frontend_receipt, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let control_path = pub_dir.0.join("control");
+            let control = UnixDatagram::bind(&control_path).unwrap();
+            fs::set_permissions(&control_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let control_meta = fs::symlink_metadata(&control_path).unwrap();
+            let control_receipt = pub_dir.0.join("control.identity");
+            fs::write(
+                &control_receipt,
+                format!(
+                    "HKPC1 {} {} {} {}\n",
+                    entry.process.pid,
+                    control_meta.dev(),
+                    control_meta.ino(),
+                    entry.token
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&control_receipt, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let entries = BTreeMap::from([(entry.reservation.clone(), entry.clone())]);
+            save(&candidate, &entries).unwrap();
+
+            Self {
+                candidate,
+                short_home,
+                pub_dir,
+                binary_path,
+                binary_payload,
+                entry,
+                child,
+                child_executable,
+                _frontend: frontend,
+                _control: control,
+                _checkout: checkout,
+            }
+        }
+
+        /// Real Darwin libproc check (`proc_pidinfo` + `proc_pidpath`) against the
+        /// fixture's real child executable (`/bin/sleep`).
+        fn verify_live_child(&self, e: &Entry) -> Result<(), CandidateError> {
+            let observed = identity::observe(e.process.pid)?;
+            let mut expected = e.process.clone();
+            expected.executable = self.child_executable.clone();
+            // SAFETY: geteuid has no preconditions.
+            identity::verify(&expected, &observed, &self.child_executable, unsafe {
+                libc::geteuid()
+            })
+        }
+
+        fn lookup(
+            &self,
+            hostname: &str,
+            cache: &mut PublicationLookupCache,
+        ) -> Result<serde_json::Value, CandidateError> {
+            lookup_hostname_cached_with(&self.candidate, hostname, cache, |e| {
+                self.verify_live_child(e)
+            })
+        }
+
+        /// Mirrors the pre-cache uncached lookup path (2x owner.json, 2x state.json,
+        /// full binary SHA-256, 2x receipt reads, 3x libproc observe).
+        fn legacy_uncached_lookup(
+            &self,
+            hostname: &str,
+        ) -> Result<serde_json::Value, CandidateError> {
+            let name = normalize_hostname(hostname)?;
+            let owner = state::Owner::load_for_hostname_lookup(&self.candidate)?.token;
+            let entries = load_registry(&self.candidate, &owner, RegistryRead::Committed)?;
+            let entry = entries
+                .into_values()
+                .find(|e| e.hostnames.iter().any(|h| h == &name))
+                .ok_or_else(error)?;
+            self.verify_live_child(&entry)?;
+            verify_staged_binary(&entry)?;
+            if entry.unix {
+                check_socket(&entry, "frontend", "HKPF1", &entry.reservation, false)?;
+            }
+            check_socket(&entry, "control", "HKPC1", &entry.token, false)?;
+            self.verify_live_child(&entry)?;
+            let after_owner = state::Owner::load_for_hostname_lookup(&self.candidate)?.token;
+            let after = load_registry(&self.candidate, &after_owner, RegistryRead::Committed)?;
+            verify_claim_snapshot(&entry, &after, &after_owner)?;
+            self.verify_live_child(&entry)?;
+            Ok(serde_json::json!({
+                "hostname": name,
+                "run": entry.run,
+                "reservation": entry.reservation,
+                "endpoint": directory(&entry).join("frontend"),
+                "state": "publication-observed",
+                "scope": "point-in-time-host-publication"
+            }))
+        }
+    }
+
+    #[test]
+    fn repeated_lookups_hit_cache_and_return_identical_route_results() {
+        let fixture = LiveLookupFixture::new(64 * 1024);
+        let expected = fixture.legacy_uncached_lookup("API.Demo.Hack.").unwrap();
+        let mut cache = PublicationLookupCache::new();
+        cache.advance_clock_past_racy_window();
+
+        // First lookup populates cache with exactly one read of each settled file.
+        let first = fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(first, expected);
+        assert_eq!(cache.owner_misses, 1);
+        assert_eq!(cache.owner_hits, 0);
+        assert_eq!(cache.registry_misses, 1);
+        assert_eq!(cache.registry_hits, 0);
+        assert_eq!(cache.binary_hash_misses, 1);
+        assert_eq!(cache.binary_hash_hits, 0);
+        assert_eq!(cache.receipt_misses, 2);
+        assert_eq!(cache.receipt_hits, 0);
+
+        // Subsequent lookups hit every cache layer and return identical JSON.
+        for iteration in 1..=10u64 {
+            let found = fixture.lookup("API.DEMO.HACK.", &mut cache).unwrap();
+            assert_eq!(found, expected);
+            assert_eq!(cache.owner_misses, 1);
+            assert_eq!(cache.owner_hits, iteration);
+            assert_eq!(cache.registry_misses, 1);
+            assert_eq!(cache.registry_hits, iteration);
+            assert_eq!(cache.binary_hash_misses, 1);
+            assert_eq!(cache.binary_hash_hits, iteration);
+            assert_eq!(cache.receipt_misses, 2);
+            assert_eq!(cache.receipt_hits, iteration * 2);
+        }
+    }
+
+    #[test]
+    fn warm_authority_lookup_refuses_aliased_ancestor_with_live_publisher_and_socket() {
+        let outer = FixtureDir(crate::private_test_root(
+            &std::env::temp_dir(),
+            "hack-pub-live-ancestor",
+        ));
+        let inner = outer.0.join("inner");
+        let checkout = inner.join("checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        let fixture = LiveLookupFixture::new_in_checkout(checkout, 16 * 1024);
+        let mut cache = PublicationLookupCache::new();
+        cache.advance_clock_past_racy_window();
+
+        // Warm all cache layers while publisher and sockets are live.
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.owner_hits, 1);
+        assert_eq!(cache.registry_hits, 1);
+        assert_eq!(cache.binary_hash_hits, 1);
+        assert_eq!(cache.receipt_hits, 2);
+
+        // Rename an ancestor above state_root and replace it with a symlink while
+        // the publisher process and Unix sockets remain alive and untouched.
+        let moved = outer.0.join("moved");
+        fs::rename(&inner, &moved).unwrap();
+        symlink(&moved, &inner).unwrap();
+        let err = fixture.lookup("api.demo.hack", &mut cache).unwrap_err();
+        assert_eq!(err.code, "aliased_state");
+
+        // Restore real path before fixture drop cleans up sockets/checkout.
+        fs::remove_file(&inner).unwrap();
+        fs::rename(&moved, &inner).unwrap();
+        drop(fixture);
+    }
+
+    #[test]
+    fn staged_binary_modification_or_replacement_invalidates_cache_and_fails_closed() {
+        let fixture = LiveLookupFixture::new(64 * 1024);
+        let mut cache = PublicationLookupCache::new();
+        cache.advance_clock_past_racy_window();
+
+        // Warm the cache.
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.binary_hash_hits, 1);
+
+        // 1. In-place modification (same inode, same length, restored mtime) still
+        // updates ctime, invalidates cache, and fails closed.
+        let original_mtime = fs::symlink_metadata(&fixture.binary_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mut tampered = fixture.binary_payload.clone();
+        tampered[0] ^= 0xff;
+        assert_eq!(tampered.len(), fixture.binary_payload.len());
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&fixture.binary_path, &tampered).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&fixture.binary_path)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        assert_eq!(cache.binary_hash_hits, 1);
+        assert_eq!(cache.binary_hash_misses, 2);
+
+        // Restore valid bytes -> succeeds and re-caches once settled past racy window.
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&fixture.binary_path, &fixture.binary_payload).unwrap();
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o500)).unwrap();
+        cache.advance_clock_past_racy_window();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.binary_hash_hits, 2);
+
+        // 2. Permission weakening must immediately fail closed.
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o500)).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+
+        // 3. Replacing with a fresh inode (even containing identical valid bytes) must fail closed.
+        let replacement = fixture.binary_path.with_extension("replacement");
+        fs::write(&replacement, &fixture.binary_payload).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::rename(&replacement, &fixture.binary_path).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+    }
+
+    #[test]
+    fn state_json_and_owner_json_updates_invalidate_cache_immediately() {
+        let mut fixture = LiveLookupFixture::new(16 * 1024);
+        let mut cache = PublicationLookupCache::new();
+        cache.advance_clock_past_racy_window();
+
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.registry_hits, 1);
+        assert_eq!(cache.owner_hits, 1);
+
+        // Updating state.json to add a second hostname is visible immediately.
+        fixture.entry.hostnames = vec!["api.demo.hack".into(), "web.demo.hack".into()];
+        let updated = BTreeMap::from([(fixture.entry.reservation.clone(), fixture.entry.clone())]);
+        save(&fixture.candidate, &updated).unwrap();
+        let web = fixture.lookup("web.demo.hack", &mut cache).unwrap();
+        assert_eq!(web["hostname"], "web.demo.hack");
+        assert_eq!(cache.registry_misses, 2);
+
+        // Removing the route from state.json immediately fails closed.
+        save(&fixture.candidate, &BTreeMap::new()).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        assert!(fixture.lookup("web.demo.hack", &mut cache).is_err());
+
+        // Restore state.json -> lookup succeeds again.
+        save(&fixture.candidate, &updated).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+
+        // Changing owner.json token immediately invalidates owner cache and fails closed.
+        let other_token = "f".repeat(32);
+        let smolvm_dir = fixture.candidate.state_root.join("run/smolvm");
+        let changed_owner = serde_json::json!({
+            "version": 1,
+            "checkout": fixture.candidate.checkout,
+            "token": other_token,
+            "machine": format!("hack-{}", &other_token[..12]),
+            "short_home": fixture.short_home.0,
+            "created": false,
+            "phase": "running",
+            "process": null,
+            "storage": null,
+            "overlay": null,
+            "guest_boot_id": null,
+            "daemon_pid": null,
+            "daemon_start": null,
+            "rootfs_digest": null,
+        });
+        state::write(&smolvm_dir.join("owner.json"), &changed_owner).unwrap();
+        let owner_misses_before = cache.owner_misses;
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        assert_eq!(cache.owner_misses, owner_misses_before + 1);
+    }
+
+    #[test]
+    fn dead_zombie_reused_pid_and_replaced_socket_fail_closed_even_when_cached() {
+        let mut fixture = LiveLookupFixture::new(16 * 1024);
+        let mut cache = PublicationLookupCache::new();
+        cache.advance_clock_past_racy_window();
+
+        // Warm the cache.
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.binary_hash_hits, 1);
+
+        // 1. Replacing the frontend socket while cache is warm must fail closed immediately.
+        let frontend_path = fixture.pub_dir.0.join("frontend");
+        fs::remove_file(&frontend_path).unwrap();
+        let replacement_sock = UnixDatagram::bind(&frontend_path).unwrap();
+        fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        drop(replacement_sock);
+        fs::remove_file(&frontend_path).unwrap();
+
+        // Restore matching frontend receipt for the new socket inode so we can test PID failure.
+        let restored = UnixDatagram::bind(&frontend_path).unwrap();
+        fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let fm = fs::symlink_metadata(&frontend_path).unwrap();
+        fs::write(
+            fixture.pub_dir.0.join("frontend.identity"),
+            format!(
+                "HKPF1 {} {} {} {}\n",
+                fixture.entry.process.pid,
+                fm.dev(),
+                fm.ino(),
+                fixture.entry.reservation
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            fixture.pub_dir.0.join("frontend.identity"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fixture._frontend = restored;
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+
+        // 2. Kill the publisher child without reaping (zombie) -> must fail closed immediately.
+        // SAFETY: signalling our own test child process.
+        assert_eq!(
+            unsafe { libc::kill(fixture.entry.process.pid, libc::SIGKILL) },
+            0
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while fixture.lookup("api.demo.hack", &mut cache).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "zombie publisher was not rejected"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 3. Reap the dead child -> still fails closed.
+        let _ = fixture.child.0.wait();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+
+        // 4. Simulate PID reuse: a new live child with the old recorded start_micros fails closed.
+        let reused_child = FixtureChild::spawn();
+        let reused_pid = reused_child.0.id() as i32;
+        fixture.entry.process.pid = reused_pid;
+        fixture.entry.process.start_micros =
+            fixture.entry.process.start_micros.saturating_sub(1).max(1);
+        for (name, kind, token) in [
+            ("frontend", "HKPF1", fixture.entry.reservation.as_str()),
+            ("control", "HKPC1", fixture.entry.token.as_str()),
+        ] {
+            let sm = fs::symlink_metadata(fixture.pub_dir.0.join(name)).unwrap();
+            let rp = fixture.pub_dir.0.join(format!("{name}.identity"));
+            fs::write(
+                &rp,
+                format!("{kind} {reused_pid} {} {} {token}\n", sm.dev(), sm.ino()),
+            )
+            .unwrap();
+            fs::set_permissions(&rp, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let entries = BTreeMap::from([(fixture.entry.reservation.clone(), fixture.entry.clone())]);
+        save(&fixture.candidate, &entries).unwrap();
+        let err = fixture.lookup("api.demo.hack", &mut cache).unwrap_err();
+        assert_eq!(err.code, "process_identity_mismatch");
+    }
+
+    #[test]
+    fn cached_lookup_microbenchmark_500_iterations() {
+        const ITERATIONS: usize = 500;
+        // 480 KiB staged binary matching real stream-relay-host size (~512 KiB max).
+        let fixture = LiveLookupFixture::new(480 * 1024);
+
+        // Uncached baseline (legacy path: 2x owner.json, 2x state.json, 480 KiB SHA-256, 3x libproc).
+        let uncached_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let v = fixture.legacy_uncached_lookup("api.demo.hack").unwrap();
+            assert_eq!(v["hostname"], "api.demo.hack");
+        }
+        let uncached_elapsed = uncached_start.elapsed();
+
+        // Cached path (1 warm-up + 500 cached lookups reusing PublicationLookupCache).
+        let mut cache = PublicationLookupCache::new();
+        cache.advance_clock_past_racy_window();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        let cached_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let v = fixture.lookup("api.demo.hack", &mut cache).unwrap();
+            assert_eq!(v["hostname"], "api.demo.hack");
+        }
+        let cached_elapsed = cached_start.elapsed();
+
+        let uncached_us = uncached_elapsed.as_secs_f64() * 1_000_000.0 / ITERATIONS as f64;
+        let cached_us = cached_elapsed.as_secs_f64() * 1_000_000.0 / ITERATIONS as f64;
+        let speedup = uncached_elapsed.as_secs_f64() / cached_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "publication lookup microbenchmark ({ITERATIONS} iters, 480 KiB binary): \
+             uncached={uncached_elapsed:?} ({uncached_us:.1} us/req), \
+             cached={cached_elapsed:?} ({cached_us:.1} us/req), \
+             speedup={speedup:.1}x"
+        );
+        assert_eq!(cache.binary_hash_misses, 1);
+        assert_eq!(cache.binary_hash_hits, ITERATIONS as u64);
+        assert_eq!(cache.owner_misses, 1);
+        assert_eq!(cache.owner_hits, ITERATIONS as u64);
+        assert_eq!(cache.registry_misses, 1);
+        assert_eq!(cache.registry_hits, ITERATIONS as u64);
+        assert!(
+            speedup >= 3.0,
+            "expected >= 3x speedup, got {speedup:.2}x (uncached={uncached_elapsed:?}, cached={cached_elapsed:?})"
+        );
     }
 }

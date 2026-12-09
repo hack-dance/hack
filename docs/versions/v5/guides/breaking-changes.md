@@ -18,10 +18,11 @@ v4. Each row gives the reason and what to do. The steps to move a machine are in
 | 8 | **The daemon's old env routes refuse YAML projects.** `POST /v1/env/set` and `/v1/env/unset` return HTTP 409 `yaml_env_mutation_unsupported`. `GET /v1/env` returns names and metadata, never values. | Writing through these routes would create a second, legacy copy of the values. | Use the `hack env` commands. |
 | 9 | **Hack no longer writes agent files.** It does not write `AGENTS.md` or `CLAUDE.md` sections, Cursor rules, session hooks or global skill copies. `hack setup sync` refuses, and `hack agent prime` only prints a retirement notice. | Agent guidance now comes from a plugin that your agent's plugin manager installs and keeps current, instead of files Hack wrote into your repository. | Install the optional plugin: see [Agent integrations](../integrations.md). Your existing files are left alone. Review them with `hack setup migrate`, which previews by default and can be rolled back. |
 | 10 | **Hosted features are retired:** account and team sign-in, the web dashboard, Hack Tickets, and the built-in GitHub and Linear integrations. | v5 is a local-first CLI. Nothing is hosted and you need no account. | Use your own tools for tickets and reviews. |
+| 11 | **Plain `hack init` writes the native-format `.hack/hack.config.json` by default** (with `"schema_version": 1` and no Compose file). | New projects start with one self-contained project file that both engines understand, without keeping a separate Compose file. Existing Compose-format `.hack/` projects keep working unchanged. | Pass `--compose` (`hack init --compose`) for the legacy `.hack/docker-compose.yml` layout. `--native` stays accepted as a compatibility alias. |
 
 Two smaller command changes can stop a script:
 
-- `hack init --with` takes `claude` or `codex`. `both` is gone.
+- `hack init --with` takes `claude` or `codex` (and requires `--compose`, because the onboarding prompt covers the Compose format only). `both` is gone.
 - `hack secrets delete` without a terminal needs `--yes`.
 
 Three changes are not breaking, but they surprise people:

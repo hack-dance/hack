@@ -42,7 +42,7 @@ if (nativeHome && command === JSON.stringify(["runtime", "setup", "inspect", "--
   console.log(${JSON.stringify(JSON.stringify(nativeSetupInspection("not_set_up")))});
   process.exit(0);
 }
-const readOnlyStatus = nativeHome && command === JSON.stringify(["runtime", "status", "--json"]);
+const readOnlyStatus = nativeHome && (command === JSON.stringify(["runtime", "status", "--json"]) || command === JSON.stringify(["runtime", "probe", "--profile", "development", "--json"]));
 if (!(allowed || readOnlyService || readOnlyStatus)) await Bun.write(${JSON.stringify(forbidden)}, "unexpected-effect");
 process.exit(1);\n`
     );
@@ -86,6 +86,46 @@ process.exit(1);\n`
 }
 
 for (const native of [false, true]) {
+  test(`machine ${native ? "native" : "Compose"} audit aggregates missing checkout roots`, async () => {
+    const f = await fixture();
+    try {
+      await Bun.write(
+        join(f.root, "state/projects.json"),
+        JSON.stringify({
+          version: 1,
+          projects: [
+            f.project,
+            join(f.root, "gone-one"),
+            join(f.root, "gone-two"),
+          ].map((repoRoot, i) => ({
+            id: `id-${i}`,
+            name: `project-${i}`,
+            repoRoot,
+            projectDir: join(repoRoot, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00.000Z",
+          })),
+        })
+      );
+      const result = await f.invoke(["--machine", "--json"], native);
+      expect(
+        result.json.data.checks.filter(
+          (row: { id: string }) => row.id === "project registry"
+        )
+      ).toEqual([
+        expect.objectContaining({
+          scope: "machine",
+          status: "warn",
+          detail: expect.stringContaining("2 stale project entries"),
+          fix: expect.objectContaining({
+            args: ["projects", "prune", "--dry-run"],
+          }),
+        }),
+      ]);
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  }, 30_000);
   test(`machine-only ${native ? "native" : "Compose"} audit bypasses invalid project and starts nothing`, async () => {
     const f = await fixture();
     try {
@@ -97,12 +137,18 @@ for (const native of [false, true]) {
       expect(Object.keys(result.json.data).sort()).toEqual([
         "checks",
         "counts",
+        "engine",
+        "engine_source",
         "schema",
         "summary",
       ]);
       expect(result.json).toMatchObject({
         ok: true,
-        data: { schema: MACHINE_SCHEMAS.doctorMachine },
+        data: {
+          schema: MACHINE_SCHEMAS.doctorMachine,
+          engine: native ? "native" : "compose",
+          engine_source: native ? "environment" : "default",
+        },
       });
       expect([0, 1]).toContain(result.code);
       const checks = result.json.data.checks as {
@@ -139,6 +185,9 @@ for (const native of [false, true]) {
         "hack.config.json",
         "hack.project.json",
       ]);
+      expect(checks.some((check) => check.id === "docker daemon")).toBe(
+        !native
+      );
       if (native) {
         expect(
           checks.find((check) => check.id === "native runtime setup")
@@ -156,6 +205,26 @@ for (const native of [false, true]) {
           scope: "machine",
           nativePool: { state: "unknown" },
         });
+        // HACK-3001: the start-capacity check asks the runtime's host probe,
+        // which reads counters only; the failed stub leaves it unknown too.
+        expect(
+          checks.find((check) => check.id === "native start capacity")
+        ).toMatchObject({
+          status: "warn",
+          scope: "machine",
+          nativeStartCapacity: { state: "unknown", reasons: [] },
+        });
+        const nativeCalls = (await Bun.file(f.calls).text())
+          .split("\n")
+          .filter((line) => line.startsWith("native-runtime "));
+        expect(
+          nativeCalls.some((line) =>
+            line.endsWith(" runtime probe --profile development --json")
+          )
+        ).toBe(true);
+        expect(nativeCalls.some((line) => line.includes(" runtime up"))).toBe(
+          false
+        );
       }
       if (!native) {
         expect(

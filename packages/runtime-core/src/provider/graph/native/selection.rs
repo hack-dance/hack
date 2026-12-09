@@ -96,6 +96,21 @@ struct SourceInput {
     env_metadata: EnvMetadata,
     #[serde(default)]
     hook_permit: Option<hooks::Pin>,
+    /// The frontend takes an HTTPS lease for the project's one route, so the
+    /// owner may admit and publish it. Ordinary sources and finite-hook
+    /// sources (version 3) only; a host-process source (version 5) refuses it.
+    #[serde(default)]
+    publish_route: bool,
+    /// The machine's routing domain the frontend acquired, so this review
+    /// resolves the same hostnames as the frontend's own. Accepted on the
+    /// same sources as `publish_route`.
+    #[serde(default)]
+    global_domain: Option<String>,
+    /// Authored image references the frontend resolved, each to the content
+    /// ID it found or pulled (HACK-3008). Accepted on every source version;
+    /// absent or empty, selection is exactly what it was without the field.
+    #[serde(default)]
+    image_pins: native::ImagePins,
 }
 /// Tagged public native-source selection, with no Compose or private-value fields.
 pub struct Source {
@@ -126,6 +141,16 @@ impl Source {
         } else {
             input.version == 2
         }) || (execution.is_none() && raw.get("hook_permit").is_some())
+            // HACK-2947: a finite-hook source may carry the route fields; a
+            // host-process source still may not.
+            || (execution.is_some()
+                && input.version != 3
+                && (input.publish_route || input.global_domain.is_some()))
+            || input
+                .global_domain
+                .as_ref()
+                .is_some_and(|domain| domain.is_empty() || domain.len() > 253)
+            || !native::valid_image_pins(&input.image_pins)
             || !matches!(input.kind, SourceKind::NativeGraphSource)
             || !super::hex(&input.run, 32)
         {
@@ -165,8 +190,11 @@ impl Source {
                 explicit_overlay,
                 metadata: self.input.env_metadata,
                 deadline,
+                publish_route: self.input.publish_route,
+                global_domain: self.input.global_domain.as_deref(),
             },
             self.hooks,
+            &self.input.image_pins,
         )?;
         selected.source = Some((self.path, self.snapshot));
         selected.assert_fresh(candidate)?;
@@ -188,20 +216,62 @@ fn optional_metadata(path: &Path) -> Result<Option<Metadata>, CandidateError> {
         Err(_) => Err(refused()),
     }
 }
-fn family(root: &Path) -> Result<(), CandidateError> {
+/// The earlier native project file name, still accepted.
+const NATIVE_PROJECT_FILE: &str = ".hack/hack.project.json";
+/// The single project file; native only when its JSON object has an own
+/// `schema_version` key, otherwise it is the legacy file and refuses.
+const NATIVE_CONFIG_FILE: &str = ".hack/hack.config.json";
+
+/// Verify an exact native input family and return the native project file
+/// (relative to `root`). Exactly one native file may exist. Any legacy input
+/// refuses, including a `.hack/hack.config.json` without `schema_version`; a
+/// candidate `hack.config.json` is read through the same strict `document`
+/// boundary as the project file.
+fn family(root: &Path) -> Result<&'static str, CandidateError> {
     directory(root)?;
     directory(&root.join(".hack"))?;
     if optional_metadata(&root.join(".dev"))?.is_some() {
         directory(&root.join(".dev"))?;
     }
-    for dirname in [".hack", ".dev"] {
-        for filename in ["docker-compose.yml", "hack.config.json", "hack.toml"] {
+    for (dirname, filenames) in [
+        (".hack", &["docker-compose.yml", "hack.toml"][..]),
+        (
+            ".dev",
+            &["docker-compose.yml", "hack.config.json", "hack.toml"][..],
+        ),
+    ] {
+        for filename in filenames {
             if optional_metadata(&root.join(dirname).join(filename))?.is_some() {
                 return Err(refused());
             }
         }
     }
-    Ok(())
+    let project = optional_metadata(&root.join(NATIVE_PROJECT_FILE))?.is_some();
+    if optional_metadata(&root.join(NATIVE_CONFIG_FILE))?.is_none() {
+        return Ok(NATIVE_PROJECT_FILE);
+    }
+    if project {
+        // A native or legacy hack.config.json beside hack.project.json conflicts.
+        return Err(refused());
+    }
+    let (_, text) = document(&root.join(NATIVE_CONFIG_FILE), true)?;
+    if native_config_marked(text.as_deref().unwrap_or_default()) {
+        Ok(NATIVE_CONFIG_FILE)
+    } else {
+        Err(refused())
+    }
+}
+/// Whether a `hack.config.json` text is the native format: a JSON object with
+/// an own `schema_version` key. Invalid JSON or any other shape is legacy.
+fn native_config_marked(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .as_object()
+                .map(|object| object.contains_key("schema_version"))
+        })
+        .unwrap_or(false)
 }
 fn document(
     path: &Path,
@@ -301,11 +371,19 @@ pub struct Options<'a> {
     pub metadata: EnvMetadata,
     /// Original ingress deadline, before authored selection and private preparation.
     pub deadline: Instant,
+    /// Admit the project's one supported route; the caller's owner publishes it
+    /// before reporting ready. With a frontend hook permit only when the
+    /// permit names no host processes.
+    pub publish_route: bool,
+    /// The global routing domain for the compiler request; the compiler
+    /// validates it. `None` leaves the project's own domain or the default.
+    pub global_domain: Option<&'a str>,
 }
 
 /// Opaque, ephemeral authored selection. No Debug/Serialize or raw request getter.
 pub struct Selected {
     pub(super) project_source: Option<super::source::Selection>,
+    publish_route: bool,
     source: Option<(PathBuf, Document)>,
     hooks: Option<hooks::Permit>,
     candidate_root: PathBuf,
@@ -313,12 +391,18 @@ pub struct Selected {
     branch: Option<String>,
     root_identity: Identity,
     hack_identity: Identity,
+    project_file: &'static str,
     project: Document,
     local: Option<Document>,
     git: GitMarker,
     request: Vec<u8>,
     profiles: Vec<String>,
     review: native_input::Review,
+    /// The review of the authored files before any image pin: what a fresh
+    /// compile at preparation must reproduce. Equal to `review` without pins.
+    authored_review: native_input::Review,
+    /// The caller's image pins, applied again to the freshly prepared inputs.
+    image_pins: native::ImagePins,
     deadline: Deadline,
 }
 /// Value-free authored input fence retained by the live owner for read-only control.
@@ -331,6 +415,7 @@ pub(super) struct ReadPin {
     branch: Option<String>,
     root_identity: Identity,
     hack_identity: Identity,
+    project_file: &'static str,
     project: Document,
     local: Option<Document>,
     git: GitMarker,
@@ -343,7 +428,9 @@ impl ReadPin {
                 return Err(refused());
             }
         }
-        family(&self.root)?;
+        if family(&self.root)? != self.project_file {
+            return Err(refused());
+        }
         let workspace = candidate
             .plan_with_branch(&self.root, self.branch.as_deref())
             .map_err(|_| refused())?;
@@ -352,16 +439,25 @@ impl ReadPin {
             || workspace.namespace != self.review.scope().namespace
             || directory(&self.root)? != self.root_identity
             || directory(&self.root.join(".hack"))? != self.hack_identity
-            || document(&self.root.join(".hack/hack.project.json"), true)?
+            // The authored inputs are pinned by their bytes (HACK-2927): an
+            // editor's rename-over save of identical bytes keeps the live
+            // selection, and any changed byte still refuses. The private
+            // source and hook permits above stay pinned by identity.
+            || document(&self.root.join(self.project_file), true)?
                 .0
-                .as_ref()
-                != Some(&self.project)
-            || document(&self.root.join(".hack/hack.local.json"), false)?.0 != self.local
+                .map(|document| document.digest)
+                != Some(self.project.digest)
+            || document(&self.root.join(".hack/hack.local.json"), false)?
+                .0
+                .map(|document| document.digest)
+                != self.local.as_ref().map(|document| document.digest)
             || git_marker(&self.root)? != self.git
         {
             return Err(refused());
         }
-        family(&self.root)?;
+        if family(&self.root)? != self.project_file {
+            return Err(refused());
+        }
         if directory(&self.root)? != self.root_identity
             || directory(&self.root.join(".hack"))? != self.hack_identity
         {
@@ -383,6 +479,7 @@ impl Selected {
             branch: self.branch.clone(),
             root_identity: self.root_identity.clone(),
             hack_identity: self.hack_identity.clone(),
+            project_file: self.project_file,
             project: self.project.clone(),
             local: self.local.clone(),
             git: self.git.clone(),
@@ -427,15 +524,28 @@ impl Selected {
                 profiles: &self.profiles,
                 managed_values: values,
             },
-            scope: self.review.scope(),
-            expected_review: &self.review,
+            scope: self.authored_review.scope(),
+            expected_review: &self.authored_review,
             deadline: self.remaining()?,
         };
         let prepared = if let Some(hooks) = &self.hooks {
-            native_input::prepare_frontend(options, &hooks.capability())?
+            if self.publish_route {
+                native_input::prepare_frontend_routed(
+                    options,
+                    &hooks.capability(),
+                    &native::RoutePermit::publishing_owner(),
+                )?
+            } else {
+                native_input::prepare_frontend(options, &hooks.capability())?
+            }
+        } else if self.publish_route {
+            native_input::prepare_routed(options, &native::RoutePermit::publishing_owner())?
         } else {
             native_input::prepare(options)?
         };
+        // HACK-3008: the fresh inputs run the same content IDs the review was
+        // made with, or preparation is stale.
+        let prepared = prepared.pin_images(&self.image_pins, &self.review)?;
         self.assert_fresh(candidate)?;
         Ok(Prepared {
             selected: self,
@@ -476,12 +586,13 @@ impl Prepared {
 }
 
 pub fn select(candidate: &Candidate, options: Options<'_>) -> Result<Selected, CandidateError> {
-    select_frontend(candidate, options, None)
+    select_frontend(candidate, options, None, &native::ImagePins::new())
 }
 fn select_frontend(
     candidate: &Candidate,
     options: Options<'_>,
     hooks: Option<hooks::Permit>,
+    image_pins: &native::ImagePins,
 ) -> Result<Selected, CandidateError> {
     let deadline = Deadline::from_instant(options.deadline)?;
     if !super::hex(options.run, 32)
@@ -500,7 +611,7 @@ fn select_frontend(
     {
         return Err(refused());
     }
-    family(root)?;
+    let project_file = family(root)?;
     let root_identity = directory(root)?;
     let hack_identity = directory(&root.join(".hack"))?;
     let workspace = candidate
@@ -509,7 +620,7 @@ fn select_frontend(
     if workspace.source != root {
         return Err(refused());
     }
-    let (project, text) = document(&root.join(".hack/hack.project.json"), true)?;
+    let (project, text) = document(&root.join(project_file), true)?;
     let (local, checkout_local) = document(&root.join(".hack/hack.local.json"), false)?;
     let git = git_marker(root)?;
     let mut writer = Bounded(Vec::new());
@@ -521,25 +632,52 @@ fn select_frontend(
             primary_local: None,
             checkout_local,
             explicit_overlay: options.explicit_overlay,
-            global_domain: None,
+            global_domain: options.global_domain.map(str::to_owned),
             explicit_domain: None,
             branch: options.branch.map(str::to_owned),
             env_metadata: options.metadata,
         },
     )
     .map_err(|_| refused())?;
-    let inputs = if let Some(hooks) = &hooks {
+    let mut inputs = if let Some(hooks) = &hooks {
         hooks.verify()?;
-        native::review_frontend(&writer.0, options.profiles, &hooks.capability())?
+        if options.publish_route {
+            // HACK-2947: a hook owner publishes the route like the plain graph
+            // owner. The review refuses a permit that names host processes.
+            native::review_frontend_routed(
+                &writer.0,
+                options.profiles,
+                &hooks.capability(),
+                &native::RoutePermit::publishing_owner(),
+            )?
+        } else {
+            native::review_frontend(&writer.0, options.profiles, &hooks.capability())?
+        }
+    } else if options.publish_route {
+        native::review_routed(
+            &writer.0,
+            options.profiles,
+            &native::RoutePermit::publishing_owner(),
+        )?
     } else {
         native::review_inputs(&writer.0, options.profiles)?
     };
     if matches!(git, GitMarker::Linked(_)) && inputs.local_resolution.inherit_local {
         return Err(refused());
     }
+    let scope = native_input::Scope {
+        namespace: &workspace.namespace,
+        run: options.run,
+    };
+    let authored_review = native_input::Review::new(scope, inputs.review_identity())?;
+    // HACK-3008: a caller that resolved a tag or a `repository@sha256:` digest
+    // hands over the content ID it found or pulled; that ID runs, and the
+    // review binds it.
+    inputs.pin_images(image_pins)?;
     // The consumer runs only immutable `sha256:` content IDs. A tag or a
-    // `repository@sha256:` digest is not one, so plan/frontend-plan refuse it with
-    // the lowering's own closed code, before startup reserves any intent or source.
+    // `repository@sha256:` digest that no pin resolved is not one, so
+    // plan/frontend-plan refuse it with the lowering's own closed code, before
+    // startup reserves any intent or source.
     if inputs
         .workloads
         .values()
@@ -547,15 +685,14 @@ fn select_frontend(
     {
         return Err(super::refused());
     }
-    let review = native_input::Review::new(
-        native_input::Scope {
-            namespace: &workspace.namespace,
-            run: options.run,
-        },
-        inputs.review_identity(),
-    )?;
+    let review = if image_pins.is_empty() {
+        authored_review.clone()
+    } else {
+        native_input::Review::new(scope, inputs.review_identity())?
+    };
     let selected = Selected {
         project_source: super::source::Selection::new(root, &inputs)?,
+        publish_route: options.publish_route,
         hooks,
         source: None,
         candidate_root: candidate.state_root.clone(),
@@ -563,12 +700,15 @@ fn select_frontend(
         branch: options.branch.map(str::to_owned),
         root_identity,
         hack_identity,
+        project_file,
         project: project.ok_or_else(refused)?,
         local,
         git,
         request: writer.0,
         profiles: options.profiles.to_owned(),
         review,
+        authored_review,
+        image_pins: image_pins.clone(),
         deadline,
     };
     selected.assert_fresh(candidate)?;

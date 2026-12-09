@@ -16,6 +16,7 @@ export type LogBackendName = "compose" | "loki";
 export type LogOutputFormat = "plain" | "pretty" | "json";
 
 export interface ComposeLogOptions {
+  readonly onUnreadableDriver?: () => Promise<number>;
   readonly composeFile: string;
   readonly cwd: string;
   readonly follow: boolean;
@@ -39,6 +40,7 @@ export interface ComposeLogOptions {
 }
 
 export interface LokiLogOptions {
+  readonly withinOpenStream?: boolean;
   readonly baseUrl: string;
   readonly query: string;
   readonly follow: boolean;
@@ -76,55 +78,12 @@ export type LokiLogBackend = LogBackend<LokiLogOptions> &
 export const composeLogBackend: ComposeLogBackend = {
   name: "compose",
   async run(opts) {
-    if (opts.format === "json") {
-      return await dockerComposeLogsJson({
-        composeFile: opts.composeFile,
-        cwd: opts.cwd,
-        follow: opts.follow,
-        tail: opts.tail,
-        services: opts.services,
-        projectName: opts.projectName,
-        composeProject: opts.composeProject,
-        profiles: opts.profiles,
-        env: opts.env,
-        since: opts.since,
-        until: opts.until,
-        streamContext: opts.streamContext,
-        lifecycle: opts.lifecycle,
-      });
-    }
-
-    if (opts.format === "pretty") {
-      return await dockerComposeLogsPretty({
-        composeFile: opts.composeFile,
-        cwd: opts.cwd,
-        follow: opts.follow,
-        tail: opts.tail,
-        services: opts.services,
-        projectName: opts.projectName,
-        composeProject: opts.composeProject,
-        profiles: opts.profiles,
-        env: opts.env,
-        since: opts.since,
-        until: opts.until,
-        lifecycle: opts.lifecycle,
-      });
-    }
-
-    return await dockerComposeLogsPlain({
-      composeFile: opts.composeFile,
-      cwd: opts.cwd,
-      follow: opts.follow,
-      tail: opts.tail,
-      services: opts.services,
-      projectName: opts.projectName,
-      composeProject: opts.composeProject,
-      profiles: opts.profiles,
-      env: opts.env,
-      since: opts.since,
-      until: opts.until,
-      lifecycle: opts.lifecycle,
-    });
+    const run = {
+      json: dockerComposeLogsJson,
+      pretty: dockerComposeLogsPretty,
+      plain: dockerComposeLogsPlain,
+    }[opts.format];
+    return await run(opts);
   },
 };
 
@@ -135,6 +94,7 @@ export const lokiLogBackend: LokiLogBackend = {
   },
   async run(opts) {
     return await lokiLogs({
+      withinOpenStream: opts.withinOpenStream,
       baseUrl: opts.baseUrl,
       query: opts.query,
       follow: opts.follow,
@@ -150,6 +110,7 @@ export const lokiLogBackend: LokiLogBackend = {
   },
   async snapshot(opts) {
     return await lokiSnapshot({
+      withinOpenStream: opts.withinOpenStream,
       baseUrl: opts.baseUrl,
       query: opts.query,
       follow: false,

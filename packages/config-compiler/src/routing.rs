@@ -114,6 +114,15 @@ pub enum DomainOrigin {
     CheckoutLocal,
     Explicit,
 }
+/// Which input set the project origin: `routes.origin` wins over
+/// `dev_host`, which wins over the host generated from `name` and the domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectOriginSource {
+    RouteOrigin,
+    DevHost,
+    Generated,
+}
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenPreferenceOrigin {
@@ -135,6 +144,20 @@ pub struct RoutingResolution {
     pub domain: String,
     pub domain_origin: DomainOrigin,
     pub project_origin: String,
+    /// Present only when the project sets `dev_host`, so saved resolutions
+    /// of other projects keep their earlier shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "ProjectOriginSource")]
+    pub project_origin_source: Option<ProjectOriginSource>,
+    /// Set when `dev_host` is set but `routes.origin` wins over it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub overridden_dev_host: Option<String>,
+    /// The OAuth alias origin derived from `oauth` as v4 does (alias name
+    /// `oauth`). Absent unless derived, so other resolutions keep their shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub derived_oauth_alias: Option<String>,
     pub aliases: BTreeMap<String, String>,
     pub oauth_alias: Option<String>,
     pub open_preference: OpenPreference,
@@ -294,6 +317,107 @@ pub(crate) fn hostname(value: &str) -> bool {
 fn origin(value: &str) -> Option<String> {
     Some(parse_origin(value)?.text())
 }
+/// The alias name a derived OAuth alias takes, as in v4 (`oauth`).
+pub const DERIVED_OAUTH_ALIAS: &str = "oauth";
+const DEFAULT_OAUTH_TLD: &str = "gy";
+
+struct DerivedOauth<'a> {
+    plan: &'a model::Plan,
+    source: ProjectOriginSource,
+    project_origin: &'a str,
+    branch: Option<&'a str>,
+}
+
+/// v4's OAuth alias host for a managed host: `<p>.hack` and `<p>.hack.local`
+/// map to `<p>.hack.<tld>`; any other host has no alias.
+pub fn oauth_alias_host(host: &str, tld: &str) -> Option<String> {
+    if let Some(prefix) = host.strip_suffix(".hack.local") {
+        return Some(format!("{prefix}.hack.{tld}"));
+    }
+    host.ends_with(".hack").then(|| format!("{host}.{tld}"))
+}
+
+/// The OAuth tld as v4 reads it: trimmed and lowercased; anything that is not
+/// a single label falls back to the default.
+fn oauth_tld(raw: Option<&str>) -> String {
+    // Unicode lowercasing, as v4's toLowerCase (for example U+212A becomes k).
+    // Trimmed as ECMAScript's String.prototype.trim (v4 and the CLI): Unicode
+    // White_Space plus U+FEFF, without U+0085.
+    let js_space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}';
+    let label = raw
+        .unwrap_or_default()
+        .trim_matches(js_space)
+        .to_lowercase();
+    let valid = label
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if valid {
+        label
+    } else {
+        DEFAULT_OAUTH_TLD.to_owned()
+    }
+}
+
+struct DerivedOauthAlias {
+    origin: String,
+    /// The alias host without a branch prefix.
+    unbranched: String,
+}
+
+fn derived_oauth_origin(opts: &DerivedOauth<'_>) -> Option<DerivedOauthAlias> {
+    let oauth = opts.plan.oauth.as_ref()?;
+    if oauth.enabled != Some(true) {
+        return None;
+    }
+    let routes = opts.plan.routes.as_ref();
+    if routes
+        .is_some_and(|r| r.oauth_alias.is_some() || r.aliases.contains_key(DERIVED_OAUTH_ALIAS))
+    {
+        return None;
+    }
+    // The unbranched project host the alias is derived from.
+    let base = match opts.source {
+        ProjectOriginSource::DevHost => opts.plan.dev_host.clone()?,
+        // v4 derives from <checkout>.hack whatever the routing domain; native
+        // uses `name` in place of the checkout directory name.
+        ProjectOriginSource::Generated => format!("{}.hack", opts.plan.name),
+        ProjectOriginSource::RouteOrigin => {
+            let host = opts.project_origin.split_once("://")?.1;
+            if host.contains(':') || host.contains('[') {
+                return None;
+            }
+            host.to_owned()
+        }
+    };
+    let alias = oauth_alias_host(&base, &oauth_tld(oauth.tld.as_deref()))?;
+    // Branch instances qualify the alias as v4 qualifies its hosts; a pinned
+    // routes.origin stays pinned, and so does its alias.
+    if !(dns_labels(&alias) && !numeric_last_label(&alias)) {
+        return None;
+    }
+    let hostname = match (opts.branch, opts.source) {
+        (Some(branch), ProjectOriginSource::DevHost | ProjectOriginSource::Generated) => {
+            format!("{branch}.{alias}")
+        }
+        _ => alias.clone(),
+    };
+    (dns_labels(&hostname) && !numeric_last_label(&hostname)).then(|| DerivedOauthAlias {
+        origin: format!("https://{hostname}"),
+        unbranched: alias,
+    })
+}
+
+fn dev_host_origin(host: &str, branch: Option<&str>) -> Option<String> {
+    let hostname = match branch {
+        Some(branch) => format!("{branch}.{host}"),
+        None => host.to_owned(),
+    };
+    (dns_labels(&hostname) && !numeric_last_label(&hostname)).then(|| format!("https://{hostname}"))
+}
 fn generated(project: &str, suffix: &str, branch: Option<&str>) -> Option<String> {
     if !label(project) {
         return None;
@@ -446,6 +570,8 @@ pub(crate) fn required(ctx: &Context<'_>) -> bool {
     } else {
         None
     };
+    // dev_host alone does not require routing: it only shapes the origins of
+    // declared routes, and a plan without routes or open serves none.
     plan.routes.is_some()
         || plan.open.is_some()
         || ctx.request.global_domain.is_some()
@@ -534,18 +660,35 @@ pub(crate) fn resolve(
         domain_value = value.clone();
         domain_origin = DomainOrigin::Explicit;
     }
-    let project_origin = if let Some(value) = plan.routes.as_ref().and_then(|r| r.origin.as_ref()) {
-        value.clone()
-    } else {
-        generated(&plan.name, &domain_value, ctx.request.branch.as_deref()).ok_or_else(|| {
-            at(
-                &ctx.compiled.positions,
-                DocumentRole::Project,
-                "invalid_origin",
-                "/name",
-            )
-        })?
-    };
+    let (project_origin, project_origin_source) =
+        if let Some(value) = plan.routes.as_ref().and_then(|r| r.origin.as_ref()) {
+            (value.clone(), ProjectOriginSource::RouteOrigin)
+        } else if let Some(host) = &plan.dev_host {
+            // As legacy: a branch instance is `<branch>.<dev_host>`.
+            let value = dev_host_origin(host, ctx.request.branch.as_deref()).ok_or_else(|| {
+                at(
+                    &ctx.compiled.positions,
+                    DocumentRole::Project,
+                    "invalid_origin",
+                    "/dev_host",
+                )
+            })?;
+            (value, ProjectOriginSource::DevHost)
+        } else {
+            let value = generated(&plan.name, &domain_value, ctx.request.branch.as_deref())
+                .ok_or_else(|| {
+                    at(
+                        &ctx.compiled.positions,
+                        DocumentRole::Project,
+                        "invalid_origin",
+                        "/name",
+                    )
+                })?;
+            (value, ProjectOriginSource::Generated)
+        };
+    let overridden_dev_host = (project_origin_source == ProjectOriginSource::RouteOrigin)
+        .then(|| plan.dev_host.clone())
+        .flatten();
     budget.charge(
         project_origin.len() * 2 + domain_value.len() + 128,
         &ctx,
@@ -583,8 +726,52 @@ pub(crate) fn resolve(
             aliases.insert(name.clone(), value);
         }
     }
-    let oauth_alias = plan.routes.as_ref().and_then(|r| r.oauth_alias.clone());
-    let selected_alias = oauth_alias.as_ref().and_then(|name| aliases.get(name));
+    // HACK-2854: `oauth` derives the v4 OAuth alias, unless the project
+    // declares its own (an `oauth` alias or `routes.oauth_alias` wins).
+    let derived_oauth = derived_oauth_origin(&DerivedOauth {
+        plan,
+        source: project_origin_source,
+        project_origin: &project_origin,
+        branch: ctx.request.branch.as_deref(),
+    });
+    // An alias equal to the project origin (for example a routing domain of
+    // hack.gy) is the same host: it is reported and used as the OAuth host,
+    // but it adds no second alias or route claim.
+    let derived_oauth_alias = derived_oauth.as_ref().map(|derived| derived.origin.clone());
+    let shared_oauth_origin = derived_oauth_alias
+        .as_ref()
+        .filter(|origin| **origin == project_origin)
+        .cloned();
+    let derived_oauth = derived_oauth.filter(|derived| derived.origin != project_origin);
+    if let Some(value) = derived_oauth.as_ref().map(|derived| &derived.origin) {
+        if !bases.insert(value.clone()) {
+            return Err(at(
+                &ctx.compiled.positions,
+                DocumentRole::Project,
+                "route_collision",
+                "/oauth",
+            ));
+        }
+        aliases.insert(DERIVED_OAUTH_ALIAS.to_owned(), value.clone());
+    }
+    let oauth_alias = plan
+        .routes
+        .as_ref()
+        .and_then(|r| r.oauth_alias.clone())
+        .or_else(|| {
+            // A derived alias, or a declared alias named `oauth` when oauth is
+            // enabled, is the OAuth alias (v4 has exactly one).
+            let declared = plan.oauth.as_ref().is_some_and(|o| o.enabled == Some(true))
+                && plan
+                    .routes
+                    .as_ref()
+                    .is_some_and(|r| r.aliases.contains_key(DERIVED_OAUTH_ALIAS));
+            (derived_oauth.is_some() || declared).then(|| DERIVED_OAUTH_ALIAS.to_owned())
+        });
+    let selected_alias = oauth_alias
+        .as_ref()
+        .and_then(|name| aliases.get(name))
+        .or(shared_oauth_origin.as_ref());
     let open_origin = match preference {
         OpenPreference::Alias => selected_alias.ok_or(preference_location)?.clone(),
         OpenPreference::Auto => selected_alias.unwrap_or(&project_origin).clone(),
@@ -595,7 +782,22 @@ pub(crate) fn resolve(
     if let Some(routes) = &plan.routes {
         for (name, route) in &routes.http {
             let pointer = child("/routes/http", name);
-            let origin = expand(&project_origin, &route.hostname).ok_or_else(|| {
+            // As legacy branch hosts: under dev_host, a hostname already
+            // ending in `.<branch>` is not qualified again.
+            let unqualified = match (&plan.dev_host, ctx.request.branch.as_deref()) {
+                (Some(host), Some(branch))
+                    if project_origin_source == ProjectOriginSource::DevHost
+                        && route.hostname.ends_with(&format!(".{branch}")) =>
+                {
+                    Some(format!("https://{host}"))
+                }
+                _ => None,
+            };
+            let origin = expand(
+                unqualified.as_ref().unwrap_or(&project_origin),
+                &route.hostname,
+            )
+            .ok_or_else(|| {
                 at(
                     &ctx.compiled.positions,
                     DocumentRole::Project,
@@ -619,14 +821,21 @@ pub(crate) fn resolve(
             let selected = plan.services.contains_key(&route.service);
             let mut route_aliases = BTreeMap::new();
             for (alias, base) in &aliases {
-                let alias_origin = expand(base, &route.hostname).ok_or_else(|| {
-                    at(
-                        &ctx.compiled.positions,
-                        DocumentRole::Project,
-                        "invalid_origin",
-                        &child(&pointer, "hostname"),
-                    )
-                })?;
+                // As for the primary route: under dev_host, a hostname already
+                // ending in `.<branch>` uses the unbranched derived alias.
+                let unbranched = derived_oauth
+                    .as_ref()
+                    .filter(|_| alias == DERIVED_OAUTH_ALIAS && unqualified.is_some())
+                    .map(|derived| format!("https://{}", derived.unbranched));
+                let alias_origin = expand(unbranched.as_ref().unwrap_or(base), &route.hostname)
+                    .ok_or_else(|| {
+                        at(
+                            &ctx.compiled.positions,
+                            DocumentRole::Project,
+                            "invalid_origin",
+                            &child(&pointer, "hostname"),
+                        )
+                    })?;
                 budget.charge(alias_origin.len() * 2 + alias.len() + 64, &ctx, &pointer)?;
                 if !claimed.insert(alias_origin.clone()) {
                     return Err(at(
@@ -658,6 +867,9 @@ pub(crate) fn resolve(
         domain: domain_value,
         domain_origin,
         project_origin,
+        project_origin_source: plan.dev_host.as_ref().map(|_| project_origin_source),
+        overridden_dev_host,
+        derived_oauth_alias,
         aliases,
         oauth_alias,
         open_preference: preference,

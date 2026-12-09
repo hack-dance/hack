@@ -11,7 +11,8 @@ import {
 import {
   discoverProjectInputs,
   inspectProjectInputsAtRoot,
-  NATIVE_PROJECT_FILENAME,
+  type NativeProjectFilename,
+  nativeProjectFilename,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import {
@@ -25,11 +26,12 @@ const MANAGED_ENV_FILENAME =
 
 /**
  * Fixed refusal when the selected root is not a native project (no
- * `.hack/hack.project.json`, or a Compose `.hack/hack.config.json` project). It names
- * the next step without disclosing any path or authored value.
+ * `.hack/hack.project.json` and no `.hack/hack.config.json` with
+ * `schema_version`). It names the next step without disclosing any path or
+ * authored value.
  */
 export const NATIVE_INPUT_FAMILY_REFUSAL =
-  "Project-aware native validation requires an exact native input family: a project root with .hack/hack.project.json. For a Compose project (.hack/hack.config.json), preview its native conversion with `hack config import --dry-run --path <project root>`; values omitted.";
+  "Project-aware native validation requires an exact native input family: a project root with .hack/hack.project.json, or .hack/hack.config.json with schema_version. For a legacy Compose project, preview its native conversion with `hack config import --dry-run --path <project root>`; values omitted.";
 
 /** Fixed failures never disclose authored bytes, paths, or filesystem error text. */
 export class NativeProjectInputError extends HackCliError {
@@ -62,13 +64,17 @@ export async function acquireNativeProjectInput(opts: {
     if (selected?.kind !== "native") {
       throw new NativeProjectInputError("unsupported");
     }
+    const filename = nativeProjectFilename(selected);
     const input = await readAuthoredNativeFile({
       projectRoot: selected.projectRoot,
-      filename: NATIVE_PROJECT_FILENAME,
+      filename,
       required: true,
       signal: opts.signal,
     });
-    await requireNativeFamilyAtRoot({ projectRoot: selected.projectRoot });
+    await requireNativeFamilyAtRoot({
+      projectRoot: selected.projectRoot,
+      filename,
+    });
     throwIfCancelled(opts.signal);
     if (!input) {
       throw new NativeProjectInputError("unsafe");
@@ -95,10 +101,10 @@ export async function acquireNativeLocalInputs(opts: {
   try {
     throwIfCancelled(opts.signal);
     const projectRoot = resolve(opts.projectRoot);
-    await requireNativeFamilyAtRoot({ projectRoot });
+    const filename = await requireNativeFamilyAtRoot({ projectRoot });
     await readAuthoredNativeFile({
       projectRoot,
-      filename: NATIVE_PROJECT_FILENAME,
+      filename,
       required: true,
       signal: opts.signal,
     });
@@ -109,10 +115,12 @@ export async function acquireNativeLocalInputs(opts: {
         signal: opts.signal,
       });
       if (primaryRoot) {
-        await requireNativeFamilyAtRoot({ projectRoot: primaryRoot });
+        const primaryFilename = await requireNativeFamilyAtRoot({
+          projectRoot: primaryRoot,
+        });
         await readAuthoredNativeFile({
           projectRoot: primaryRoot,
-          filename: NATIVE_PROJECT_FILENAME,
+          filename: primaryFilename,
           required: true,
           signal: opts.signal,
         });
@@ -122,7 +130,10 @@ export async function acquireNativeLocalInputs(opts: {
           required: false,
           signal: opts.signal,
         });
-        await requireNativeFamilyAtRoot({ projectRoot: primaryRoot });
+        await requireNativeFamilyAtRoot({
+          projectRoot: primaryRoot,
+          filename: primaryFilename,
+        });
       }
     }
     const checkoutLocal = await readAuthoredNativeFile({
@@ -131,7 +142,7 @@ export async function acquireNativeLocalInputs(opts: {
       required: false,
       signal: opts.signal,
     });
-    await requireNativeFamilyAtRoot({ projectRoot });
+    await requireNativeFamilyAtRoot({ projectRoot, filename });
     throwIfCancelled(opts.signal);
     return {
       ...(primaryLocal === undefined ? {} : { primaryLocal }),
@@ -142,9 +153,16 @@ export async function acquireNativeLocalInputs(opts: {
   }
 }
 
+/**
+ * Require a native root and return its selected file name. With `filename`,
+ * the selection must still name that file, so a switch between
+ * `hack.project.json` and a native `hack.config.json` during one acquisition
+ * refuses instead of mixing inputs.
+ */
 export async function requireNativeFamilyAtRoot(opts: {
   readonly projectRoot: string;
-}): Promise<void> {
+  readonly filename?: NativeProjectFilename;
+}): Promise<NativeProjectFilename> {
   const selected = await inspectProjectInputsAtRoot(opts);
   if (selected.kind === "conflict") {
     throw new ProjectInputSelectionError("conflict");
@@ -152,6 +170,11 @@ export async function requireNativeFamilyAtRoot(opts: {
   if (selected.kind !== "native") {
     throw new NativeProjectInputError("unsupported");
   }
+  const filename = nativeProjectFilename(selected);
+  if (opts.filename !== undefined && opts.filename !== filename) {
+    throw new NativeProjectInputError("unsafe");
+  }
+  return filename;
 }
 
 /** Verify an exact native root and its required marker without interpreting authored policy. */
@@ -162,14 +185,14 @@ export async function assertNativeProjectInputRoot(opts: {
   try {
     throwIfCancelled(opts.signal);
     const projectRoot = resolve(opts.projectRoot);
-    await requireNativeFamilyAtRoot({ projectRoot });
+    const filename = await requireNativeFamilyAtRoot({ projectRoot });
     await readAuthoredNativeFile({
       ...opts,
       projectRoot,
-      filename: NATIVE_PROJECT_FILENAME,
+      filename,
       required: true,
     });
-    await requireNativeFamilyAtRoot({ projectRoot });
+    await requireNativeFamilyAtRoot({ projectRoot, filename });
     throwIfCancelled(opts.signal);
   } catch (error: unknown) {
     throw redactAcquisitionError(error);

@@ -10,13 +10,26 @@ import {
 } from "../src/templates.ts";
 import { buildConfigCompiler } from "./build-config-compiler.ts";
 import { buildLifecycleSupervisor } from "./build-lifecycle-supervisor.ts";
+import { writeStableDownloadInstallers } from "./installer/stable-download.ts";
 import { CLI_COMPILE_DEFINE_ARGS } from "./lib/cli-compile-define.ts";
+
+const NATIVE_RELEASE_EXECUTABLES = [
+  "hack-native",
+  "hack-relay-guest",
+  "hack-storage-root-witness",
+] as const;
+const NATIVE_RELEASE_DATA = [
+  "native-storage-tool.json",
+  "provider-pins.json",
+  "native-provider.tar.gz",
+] as const;
 
 interface BuildArgs {
   readonly outDirRaw: string | null;
   readonly versionOverride: string | null;
   readonly skipTests: boolean;
   readonly noClean: boolean;
+  readonly nativeBundle: string | null;
 }
 
 interface ParseOk {
@@ -63,6 +76,13 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
       `Unsupported platform/arch: ${process.platform}/${process.arch}\n`
     );
     return 1;
+  }
+
+  if (
+    args.nativeBundle &&
+    (target.platform !== "darwin" || target.arch !== "arm64")
+  ) {
+    throw new Error("--native-bundle requires Apple Silicon macOS.");
   }
 
   const releaseDirName = `hack-${version}-release`;
@@ -189,12 +209,25 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
   });
 
   const installScriptPath = resolve(releaseDir, "install.sh");
-  await Bun.write(installScriptPath, renderInstallScript());
+  await Bun.write(
+    installScriptPath,
+    renderInstallScript({ nativeBundle: args.nativeBundle !== null })
+  );
   await chmodExecutable({ path: installScriptPath });
 
   const slimInstallScriptPath = resolve(releaseDir, "install-codex-slim.sh");
-  await Bun.write(slimInstallScriptPath, renderCodexSlimInstallScript());
+  await Bun.write(
+    slimInstallScriptPath,
+    renderCodexSlimInstallScript({ nativeBundle: args.nativeBundle !== null })
+  );
   await chmodExecutable({ path: slimInstallScriptPath });
+
+  if (args.nativeBundle) {
+    await stageNativeRelease({
+      bundle: resolve(args.nativeBundle),
+      releaseDir,
+    });
+  }
 
   const tarballPath = await writeReleaseArchive({
     releaseRoot,
@@ -202,26 +235,21 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
     target,
   });
 
-  const downloadScriptName = `hack-${version}-install.sh`;
-  const downloadScriptPath = resolve(releaseRoot, downloadScriptName);
+  await writeStableDownloadInstallers({
+    dir: releaseRoot,
+    version,
+    requireAll: false,
+  });
+  const downloadScriptPath = resolve(releaseRoot, `hack-${version}-install.sh`);
   const downloadScriptAltPath = resolve(releaseRoot, "hack-install.sh");
-  const downloadScript = renderDownloadInstallScript();
-  await Bun.write(downloadScriptPath, downloadScript);
-  await Bun.write(downloadScriptAltPath, downloadScript);
-  await chmodExecutable({ path: downloadScriptPath });
-  await chmodExecutable({ path: downloadScriptAltPath });
-
-  const slimDownloadScriptName = `hack-${version}-codex-install.sh`;
-  const slimDownloadScriptPath = resolve(releaseRoot, slimDownloadScriptName);
+  const slimDownloadScriptPath = resolve(
+    releaseRoot,
+    `hack-${version}-codex-install.sh`
+  );
   const slimDownloadScriptAltPath = resolve(
     releaseRoot,
     "hack-codex-install.sh"
   );
-  const slimDownloadScript = renderDownloadCodexSlimInstallScript();
-  await Bun.write(slimDownloadScriptPath, slimDownloadScript);
-  await Bun.write(slimDownloadScriptAltPath, slimDownloadScript);
-  await chmodExecutable({ path: slimDownloadScriptPath });
-  await chmodExecutable({ path: slimDownloadScriptAltPath });
 
   process.stdout.write(
     `${[
@@ -246,6 +274,7 @@ function parseArgs({
   let versionOverride: string | null = null;
   let skipTests = false;
   let noClean = false;
+  let nativeBundle: string | null = null;
 
   for (const arg of argv) {
     if (arg === "--skip-tests") {
@@ -254,6 +283,13 @@ function parseArgs({
     }
     if (arg === "--no-clean") {
       noClean = true;
+      continue;
+    }
+    if (arg.startsWith("--native-bundle=")) {
+      nativeBundle = arg.slice("--native-bundle=".length);
+      if (!nativeBundle) {
+        return { ok: false, message: "Invalid --native-bundle (empty)" };
+      }
       continue;
     }
     if (arg.startsWith("--out=")) {
@@ -280,7 +316,7 @@ function parseArgs({
           "",
           "Usage:",
           "  bun run scripts/build-release.ts [--out=dist/release] [--version=X.Y.Z]",
-          "                                   [--skip-tests] [--no-clean]",
+          "                                   [--skip-tests] [--no-clean] [--native-bundle=<dir>]",
           "",
         ].join("\n"),
       };
@@ -290,8 +326,26 @@ function parseArgs({
 
   return {
     ok: true,
-    args: { outDirRaw, versionOverride, skipTests, noClean },
+    args: { outDirRaw, versionOverride, skipTests, noClean, nativeBundle },
   };
+}
+
+async function stageNativeRelease(opts: {
+  readonly bundle: string;
+  readonly releaseDir: string;
+}): Promise<void> {
+  const nativeDir = resolve(opts.releaseDir, "assets/native");
+  await ensureDir(nativeDir);
+  await chmod(nativeDir, 0o700);
+  for (const name of [...NATIVE_RELEASE_EXECUTABLES, ...NATIVE_RELEASE_DATA]) {
+    const to = resolve(nativeDir, name);
+    await copyFile({ from: resolve(opts.bundle, name), to });
+    if (name === "hack-storage-root-witness") {
+      await chmod(to, 0o500);
+    } else if (name === "hack-native" || name === "hack-relay-guest") {
+      await chmodExecutable({ path: to });
+    }
+  }
 }
 
 async function run({
@@ -391,7 +445,67 @@ function installExecutableFunction(): readonly string[] {
   ];
 }
 
-export function renderInstallScript(): string {
+/**
+ * Copy the bundled assets into the install directory.
+ *
+ * With a native bundle, `assets/native` is installed file by file instead of by
+ * the recursive copy. A reinstall must replace `hack-storage-root-witness`,
+ * which is installed without owner write permission, and may run while the
+ * previous `hack-native` is still executing. Each file is staged beside its
+ * destination with the source mode and renamed into place, so the copy never
+ * opens an installed file for writing and a running runtime keeps its old file.
+ * The native directory is flat by construction (`stageNativeRelease`); anything
+ * else in it fails the install instead of being copied half-way.
+ */
+function installAssetsLines(opts: {
+  readonly nativeBundle: boolean;
+}): readonly string[] {
+  if (!opts.nativeBundle) {
+    return [
+      'if [ -d "$ASSETS_DIR" ]; then',
+      '  mkdir -p "$INSTALL_ASSETS"',
+      '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
+      "fi",
+    ];
+  }
+  return [
+    "install_native_assets() {",
+    '  local source="$ASSETS_DIR/native"',
+    '  local dest="$INSTALL_ASSETS/native"',
+    "  local entry name staged",
+    '  mkdir -p "$dest"',
+    '  chmod 700 "$dest"',
+    '  for entry in "$source"/*; do',
+    '    name="$(basename "$entry")"',
+    '    if [ -L "$entry" ] || [ ! -f "$entry" ]; then',
+    '      echo "Unexpected native asset: $name" >&2',
+    "      return 1",
+    "    fi",
+    '    staged="$(mktemp "$dest/.$name.XXXXXX")"',
+    '    if cp -p "$entry" "$staged" && mv -f "$staged" "$dest/$name"; then',
+    "      continue",
+    "    fi",
+    '    rm -f "$staged"',
+    '    echo "Failed to install $dest/$name" >&2',
+    "    return 1",
+    "  done",
+    "}",
+    "",
+    'if [ -d "$ASSETS_DIR" ]; then',
+    '  mkdir -p "$INSTALL_ASSETS"',
+    '  for entry in "$ASSETS_DIR"/* "$ASSETS_DIR"/.[!.]*; do',
+    '    [ -e "$entry" ] || continue',
+    '    [ "$(basename "$entry")" = native ] && continue',
+    '    cp -R "$entry" "$INSTALL_ASSETS/"',
+    "  done",
+    "  install_native_assets",
+    "fi",
+  ];
+}
+
+export function renderInstallScript(
+  opts: { readonly nativeBundle?: boolean } = {}
+): string {
   return [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
@@ -408,10 +522,7 @@ export function renderInstallScript(): string {
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
     'install_executable "$ROOT/hack" "$INSTALL_BIN/hack"',
     "",
-    'if [ -d "$ASSETS_DIR" ]; then',
-    '  mkdir -p "$INSTALL_ASSETS"',
-    '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
-    "fi",
+    ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',
@@ -472,7 +583,9 @@ export function renderInstallScript(): string {
     "if has_cmd docker; then",
     "  :",
     "else",
-    '  echo "Docker not found. Install Docker before running hack."',
+    opts.nativeBundle
+      ? '  echo "Docker not found. Compose projects need Docker; native projects (Apple Silicon) do not: run hack native setup."'
+      : '  echo "Docker not found. Install Docker to run Compose projects with hack."',
     "fi",
     "",
     'ensure_brew_pkg "chafa" "used for hack the planet" "y"',
@@ -512,7 +625,9 @@ export function renderInstallScript(): string {
     '  export HACK_ASSETS_DIR="$INSTALL_ASSETS"',
     "fi",
     'if prompt_confirm "Run \'hack global install\' now?" "y"; then',
-    '  "$INSTALL_BIN/hack" global install || true',
+    '  if ! "$INSTALL_BIN/hack" global install; then',
+    '    echo "hack global install did not finish. Fix the problem above, then rerun: hack global install"',
+    "  fi",
     "else",
     '  echo "Next: hack global install"',
     "fi",
@@ -520,7 +635,9 @@ export function renderInstallScript(): string {
   ].join("\n");
 }
 
-export function renderCodexSlimInstallScript(): string {
+export function renderCodexSlimInstallScript(
+  opts: { readonly nativeBundle?: boolean } = {}
+): string {
   return [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
@@ -539,10 +656,7 @@ export function renderCodexSlimInstallScript(): string {
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
     'install_executable "$ROOT/hack" "$REAL_BIN"',
     "",
-    'if [ -d "$ASSETS_DIR" ]; then',
-    '  mkdir -p "$INSTALL_ASSETS"',
-    '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
-    "fi",
+    ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',
@@ -568,134 +682,6 @@ export function renderCodexSlimInstallScript(): string {
     '  echo "  export PATH=\\"$INSTALL_BIN:\\$PATH\\""',
     "fi",
     'echo "Slim mode defaults: HACK_EXECUTION_MODE=${HACK_EXECUTION_MODE:-codex}, HACK_DAEMON_DISABLE_DOCKER_EVENTS=1"',
-    "",
-  ].join("\n");
-}
-
-export function renderDownloadInstallScript(): string {
-  return [
-    "#!/usr/bin/env bash",
-    "set -euo pipefail",
-    "",
-    'REPO_OWNER="hack-dance"',
-    'REPO_NAME="hack"',
-    'REPO="$REPO_OWNER/$REPO_NAME"',
-    'API_URL="https://api.github.com/repos/$REPO/releases/latest"',
-    'BASE_URL="${HACK_RELEASE_BASE_URL:-https://github.com/$REPO/releases/download}"',
-    "",
-    'if [ -n "${HACK_INSTALL_TAG:-}" ]; then',
-    '  TAG="$HACK_INSTALL_TAG"',
-    'elif [ -n "${HACK_INSTALL_VERSION:-}" ]; then',
-    '  TAG="v$HACK_INSTALL_VERSION"',
-    "else",
-    '  TAG=$(curl -fsSL "$API_URL" | sed -n \'s/.*"tag_name": "\\([^"]*\\)".*/\\1/p\' | head -n1)',
-    "fi",
-    "",
-    'if [ -z "$TAG" ]; then',
-    '  echo "Failed to resolve release tag."',
-    "  exit 1",
-    "fi",
-    "",
-    'VERSION="${TAG#v}"',
-    "OS=\"$(uname -s | tr '[:upper:]' '[:lower:]')\"",
-    'ARCH="$(uname -m)"',
-    'if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then',
-    '  ARCH="x86_64"',
-    'elif [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then',
-    '  ARCH="arm64"',
-    "else",
-    '  echo "Unsupported architecture: $ARCH"',
-    "  exit 1",
-    "fi",
-    "",
-    'if [ "$OS" != "darwin" ] && [ "$OS" != "linux" ]; then',
-    '  echo "Unsupported OS: $OS"',
-    "  exit 1",
-    "fi",
-    "",
-    'TARBALL="hack-$VERSION-$OS-$ARCH.tar.gz"',
-    'URL="$BASE_URL/$TAG/$TARBALL"',
-    "",
-    "tmpdir=$(mktemp -d)",
-    'cleanup() { rm -rf "$tmpdir"; }',
-    "trap cleanup EXIT",
-    "",
-    'echo "Downloading $URL"',
-    'curl -fsSL "$URL" -o "$tmpdir/$TARBALL"',
-    "# Install as the current user; archive builder IDs need not exist or be assignable here.",
-    'tar --no-same-owner -xzf "$tmpdir/$TARBALL" -C "$tmpdir"',
-    "",
-    'INSTALL_DIR="$tmpdir/hack-$VERSION-release"',
-    'if [ ! -d "$INSTALL_DIR" ]; then',
-    '  echo "Missing release directory: $INSTALL_DIR"',
-    "  exit 1",
-    "fi",
-    "",
-    'bash "$INSTALL_DIR/install.sh"',
-    "",
-  ].join("\n");
-}
-
-export function renderDownloadCodexSlimInstallScript(): string {
-  return [
-    "#!/usr/bin/env bash",
-    "set -euo pipefail",
-    "",
-    'REPO_OWNER="hack-dance"',
-    'REPO_NAME="hack"',
-    'REPO="$REPO_OWNER/$REPO_NAME"',
-    'API_URL="https://api.github.com/repos/$REPO/releases/latest"',
-    'BASE_URL="${HACK_RELEASE_BASE_URL:-https://github.com/$REPO/releases/download}"',
-    "",
-    'if [ -n "${HACK_INSTALL_TAG:-}" ]; then',
-    '  TAG="$HACK_INSTALL_TAG"',
-    'elif [ -n "${HACK_INSTALL_VERSION:-}" ]; then',
-    '  TAG="v$HACK_INSTALL_VERSION"',
-    "else",
-    '  TAG=$(curl -fsSL "$API_URL" | sed -n \'s/.*"tag_name": "\\([^"]*\\)".*/\\1/p\' | head -n1)',
-    "fi",
-    "",
-    'if [ -z "$TAG" ]; then',
-    '  echo "Failed to resolve release tag."',
-    "  exit 1",
-    "fi",
-    "",
-    'VERSION="${TAG#v}"',
-    "OS=\"$(uname -s | tr '[:upper:]' '[:lower:]')\"",
-    'ARCH="$(uname -m)"',
-    'if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then',
-    '  ARCH="x86_64"',
-    'elif [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then',
-    '  ARCH="arm64"',
-    "else",
-    '  echo "Unsupported architecture: $ARCH"',
-    "  exit 1",
-    "fi",
-    "",
-    'if [ "$OS" != "darwin" ] && [ "$OS" != "linux" ]; then',
-    '  echo "Unsupported OS: $OS"',
-    "  exit 1",
-    "fi",
-    "",
-    'TARBALL="hack-$VERSION-$OS-$ARCH.tar.gz"',
-    'URL="$BASE_URL/$TAG/$TARBALL"',
-    "",
-    "tmpdir=$(mktemp -d)",
-    'cleanup() { rm -rf "$tmpdir"; }',
-    "trap cleanup EXIT",
-    "",
-    'echo "Downloading $URL"',
-    'curl -fsSL "$URL" -o "$tmpdir/$TARBALL"',
-    "# Install as the current user; archive builder IDs need not exist or be assignable here.",
-    'tar --no-same-owner -xzf "$tmpdir/$TARBALL" -C "$tmpdir"',
-    "",
-    'INSTALL_DIR="$tmpdir/hack-$VERSION-release"',
-    'if [ ! -d "$INSTALL_DIR" ]; then',
-    '  echo "Missing release directory: $INSTALL_DIR"',
-    "  exit 1",
-    "fi",
-    "",
-    'bash "$INSTALL_DIR/install-codex-slim.sh"',
     "",
   ].join("\n");
 }
@@ -727,6 +713,30 @@ function resolveTarget(): ReleaseTarget | null {
   }
 
   return { platform, arch };
+}
+
+/** Recreate the stable archive after signing the staged Apple Silicon files. */
+export async function finalizeStableNativeArchive(
+  releaseRoot: string,
+  version: string
+): Promise<void> {
+  const target = resolveTarget();
+  if (!target || target.platform !== "darwin" || target.arch !== "arm64") {
+    throw new Error(
+      "Finalizing a stable native archive requires Apple Silicon macOS."
+    );
+  }
+  await writeReleaseArchive({
+    releaseRoot: resolve(releaseRoot),
+    version,
+    target,
+  });
+  // Signing changed the archive bytes; the installers pin the final digest.
+  await writeStableDownloadInstallers({
+    dir: resolve(releaseRoot),
+    version,
+    requireAll: false,
+  });
 }
 
 /** Preserve the archive contract used by installed v4 updaters. Tests exercise

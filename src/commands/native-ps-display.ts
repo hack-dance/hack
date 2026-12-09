@@ -4,7 +4,7 @@ import {
   type NativeProjectPsResult,
   nativeFailedServicesLabel,
 } from "../backends/native-project-observe.ts";
-import { NATIVE_PROVIDER_PIN_MESSAGE } from "../backends/native-runtime-client.ts";
+import { nativeProviderPinMessage } from "../backends/native-runtime-client.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { display } from "../ui/display.ts";
 import { logger } from "../ui/logger.ts";
@@ -46,7 +46,12 @@ export async function displayNativePs(
     });
     return;
   }
-  if (result.status === "not_started") {
+  if (result.status === "runtime_not_set_up") {
+    logger.info({
+      message:
+        "The native runtime is not set up yet. Run hack native setup, then hack up.",
+    });
+  } else if (result.status === "not_started") {
     logger.info({ message: "Native project has not been started." });
   } else if (result.status === "runtime_not_running") {
     logger.info({
@@ -58,7 +63,7 @@ export async function displayNativePs(
         "Native runtime is busy with another operation, such as a starting hack up; service state is available once it finishes or reports ready.",
     });
   } else if (result.status === "provider_pin_changed") {
-    logger.warn({ message: NATIVE_PROVIDER_PIN_MESSAGE });
+    logger.warn({ message: nativeProviderPinMessage() });
   } else if (result.status === "owner_unconfirmed" && !ps) {
     logger.warn({
       message:

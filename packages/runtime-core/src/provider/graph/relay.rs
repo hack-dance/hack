@@ -42,21 +42,26 @@ impl Relay {
 }
 #[cfg(feature = "native-stream-relay")]
 pub(super) fn payload() -> Result<(String, String), CandidateError> {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
-    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/stream-relay"));
-    let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
-    let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    zip.write_all(bytes).map_err(state::io)?;
-    let input = base64::engine::general_purpose::STANDARD.encode(zip.finish().map_err(state::io)?);
-    if input.len() > 48 * 1024 {
+    static PAYLOAD: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let payload = PAYLOAD.get_or_init(|| {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/stream-relay"));
+        let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
+        let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        zip.write_all(bytes).expect("in-memory gzip write");
+        let input = base64::engine::general_purpose::STANDARD
+            .encode(zip.finish().expect("in-memory gzip finish"));
+        (hash, input)
+    });
+    if payload.1.len() > 48 * 1024 {
         return Err(error(
             "bridge_payload",
             "Relay exceeds bounded transport capacity.",
         ));
     }
-    Ok((hash, input))
+    Ok(payload.clone())
 }
 #[cfg(not(feature = "native-stream-relay"))]
 pub(super) fn payload() -> Result<(String, String), CandidateError> {
@@ -188,6 +193,11 @@ pub(super) fn operate_all(
     };
     if selected.is_empty() || (action == "start") != input.is_some() {
         return Err(error("bridge_relay", "Unsupported batch relay action."));
+    }
+    if selected.len() == 1 {
+        let (slot, assignment) = selected[0];
+        let _ = operate(engine, slot, assignment, action, input)?;
+        return Ok(());
     }
     let mut args = Vec::with_capacity(2 + selected.len() * 11);
     // Every slot in a batch shares one run; tests select fault scripts by run.
@@ -1198,5 +1208,142 @@ mod tests {
         );
         value["transport"] = json!("unknown");
         assert!(serde_json::from_value::<Relay>(value).is_err());
+    }
+
+    #[test]
+    fn cached_relay_same_metadata_tampered_bytes_refuses_before_fork() {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::unique_test_root(&std::env::temp_dir(), "hack-relay-tamper");
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _remove = Remove(dir.clone());
+        let run_local = dir.join("run-hack-local");
+        let bin_dir = run_local.join("bin");
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Portable shims that preserve real mode/link-count checks while normalizing
+        // non-root test uid:gid to 0:0 and stubbing tmpfs mount inspection.
+        let stat_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" \"$(/usr/bin/stat -f %l \"$path\")\" ;;\n '%s') /usr/bin/stat -f %z \"$path\" ;;\n *) exit 1 ;;\nesac\n"
+        } else {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" \"$(/usr/bin/stat -c %h \"$path\")\" ;;\n '%s') /usr/bin/stat -c %s \"$path\" ;;\n *) exit 1 ;;\nesac\n"
+        };
+        let sha_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nexec /usr/bin/shasum -a 256 \"$@\"\n"
+        } else {
+            "#!/bin/sh\nexec /usr/bin/sha256sum \"$@\"\n"
+        };
+        for (name, body) in [
+            ("stat", stat_shim),
+            ("sha256sum", sha_shim),
+            ("findmnt", "#!/bin/sh\nprintf 'tmpfs\\n'\n"),
+        ] {
+            let p = tools.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let genuine = b"genuine-relay-binary-bytes";
+        let digest = format!("{:x}", crate::Hex(Sha256::digest(genuine)));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(genuine).unwrap();
+        let payload = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
+
+        let cached = bin_dir.join(format!("stream-relay-{digest}"));
+        std::fs::write(&cached, b"tampered-relay-binary-byte").unwrap();
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let fence_log = dir.join("fence-log");
+        let script = include_str!("relay.sh")
+            .replace("/run/hack-local", run_local.to_str().unwrap())
+            .replace(
+                "# RELAY_FENCE",
+                &format!(
+                    "serial=1\nfence_write() {{ printf '%s\\n' \"$1\" >> '{}'; exit 0; }}\n",
+                    fence_log.display()
+                ),
+            );
+
+        let invoke = |allocation: &str| {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &script,
+                    "relay-tamper-test",
+                    "start",
+                    allocation,
+                    "owner-marker",
+                    run_local.join("bridge-00.sock").to_str().unwrap(),
+                    &digest,
+                    "42",
+                    "100",
+                    "8080",
+                    "1",
+                    "0",
+                    "reservation-v1",
+                ])
+                .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        // 1. Same-metadata tampered cached binary must refuse BEFORE copy, fence_write, or fork,
+        //    and must not overwrite the pre-existing tampered file.
+        let alloc1 = "a".repeat(32);
+        let refused = invoke(&alloc1);
+        assert!(
+            !refused.status.success(),
+            "tampered cached relay was accepted"
+        );
+        let root1 = run_local.join("graph-relays").join(&alloc1);
+        assert!(!root1.join("relay").exists(), "tampered relay was copied");
+        assert!(!root1.join("process").exists(), "tampered relay was forked");
+        assert!(
+            !fence_log.exists(),
+            "launching fence written for tampered relay"
+        );
+        assert_eq!(
+            std::fs::read(&cached).unwrap(),
+            b"tampered-relay-binary-byte"
+        );
+
+        // 2. Genuine cached binary with matching SHA-256 passes both cached_binary and
+        //    pre-exec check_binary and reaches fence_write launching.
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&cached, genuine).unwrap();
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let alloc2 = "b".repeat(32);
+        let accepted = invoke(&alloc2);
+        assert!(
+            accepted.status.success(),
+            "genuine cached relay rejected: {}",
+            String::from_utf8_lossy(&accepted.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&fence_log).unwrap(), "launching\n");
+        assert_eq!(
+            std::fs::read(run_local.join("graph-relays").join(&alloc2).join("relay")).unwrap(),
+            genuine
+        );
     }
 }

@@ -70,6 +70,7 @@ Usage:
   hack-local graph storage-inventory [--json]
   hack-local runtime probe [--json]
   hack-local runtime publication-hostnames [--json]
+  hack-local runtime publication-port-reach --run-id <32-hex> --port <loopback-port> [--json]
   hack-local runtime hostname-authority --socket <path> [--json]
   hack-local runtime recover-hostname-authority --socket <path> --expect-sha256 <sha256> [--json]
   hack-local runtime managed-hostname-authority [--json]
@@ -102,6 +103,8 @@ Usage:
   hack-local graph unpublish-bridge --run-id <32-hex> --expect-reservation <32-hex> [--json]
   hack-local graph release-bridge --run-id <32-hex> --slot <index> --expect-reservation <32-hex> [--json]
   hack-local graph bridges|reconcile-bridges --run-id <32-hex> [--json]
+  hack-local graph sleep --run-id <32-hex> [--json]
+  hack-local graph wake --run-id <32-hex> [--expect-container <service>=<64-hex>]... [--json]
   hack-local runtime probe|up --profile research|development [--json]
   hack-local runtime up --profile research|development [--bridge-sockets <1..32> | --minimum-bridge-sockets <1..32>] [--dependency-sockets <1..32> | --minimum-dependency-sockets <1..32>] [--json]
   hack-local runtime up --profile development --project-share <exact-project-root> --unfiltered-source [--json]
@@ -121,10 +124,11 @@ Usage:
   hack-local runtime prepared-base status --profile research|development [--store <absolute-private-store>] [--json]
   hack-local runtime prepared-base remove --base-id <id> [--store <absolute-private-store>] [--json]
   hack-local runtime admit-image --reference <[registry/]repository[:tag][@sha256:digest]|sha256:image-id> --json [IMAGE-POLICY]
+  hack-local runtime admit-images --json [IMAGE-POLICY]
   hack-local runtime build-image --request <private-0600-request.json> --json
   hack-local runtime reclaim-build-images [--best-effort] --json
   hack-local runtime retain-build-bases --json [IMAGE-POLICY]
-  hack-local runtime ensure-image --reference <[registry/]repository[:tag]|[registry/]repository@sha256:digest|sha256:image-id> [--emulation native|prefer-native|amd64] --json [IMAGE-POLICY]
+  hack-local runtime ensure-image --reference <[registry/]repository[:tag]|[registry/]repository@sha256:digest|sha256:image-id> [--emulation native|prefer-native|amd64] --json [--report-download] [IMAGE-POLICY]
   hack-local runtime cache-image --reference REF [--emulation native|prefer-native|amd64] --json [IMAGE-POLICY]
   hack-local runtime image-tag-status --json [REFERENCE...]
   hack-local runtime up ... --amd64-emulation [--json]
@@ -166,6 +170,21 @@ fn main() {
                 1
             },
         );
+    }
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-memory-return-worker"))
+    {
+        let code = match std::env::args_os().nth(2) {
+            Some(root) => resolve_candidate_root(Path::new(&root))
+                .and_then(|resolved| discover_candidate(&resolved))
+                .map(|candidate| {
+                    hack_runtime_core::provider::run_memory_return_worker(&candidate);
+                    0
+                })
+                .unwrap_or(1),
+            None => 1,
+        };
+        hack_runtime_core::timings::exit(code);
     }
     if let Some(argument) = std::env::args_os()
         .nth(1)
@@ -508,8 +527,8 @@ fn run() -> Result<(), CandidateError> {
                 .take()
                 .expect("service serve arguments are parsed before dispatch");
             let notify = early_notify().take();
-            let served = hack_runtime_core::service::serve(
-                &candidate.state_root,
+            let served = hack_runtime_core::service::serve_candidate(
+                candidate,
                 hack_runtime_core::service::Options {
                     idle,
                     drain,
@@ -850,7 +869,9 @@ fn run() -> Result<(), CandidateError> {
             };
             let candidate = discover_candidate(&requested)?;
             if *action == "probe" {
-                print_json(&provider::probe_with_profile(&candidate, profile)?)?;
+                print_json(&provider::admission::Report::from(
+                    provider::probe_with_profile(&candidate, profile)?,
+                ))?;
             } else {
                 let started = provider::up_with_profile(&candidate, profile)?;
                 sweep_running_pool(&started.phase, started.process_alive);
@@ -1131,6 +1152,32 @@ fn run() -> Result<(), CandidateError> {
             print_json(&hack_runtime_core::provider::publication::lookup_hostname(
                 &discover_candidate(&requested)?,
                 name,
+            )?)?;
+        }
+        [
+            "runtime",
+            "publication-port-reach",
+            "--run-id",
+            run,
+            "--port",
+            port,
+        ]
+        | [
+            "runtime",
+            "publication-port-reach",
+            "--run-id",
+            run,
+            "--port",
+            port,
+            "--json",
+        ] => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| CandidateError::new("invalid_arguments", "Invalid --port."))?;
+            print_json(&hack_runtime_core::provider::publication::reach_port(
+                &discover_candidate(&requested)?,
+                run,
+                port,
             )?)?;
         }
         ["runtime", "publication-hostnames"] | ["runtime", "publication-hostnames", "--json"] => {
@@ -1439,6 +1486,39 @@ fn run() -> Result<(), CandidateError> {
                     &discover_candidate(&requested)?,
                 )?,
             )?;
+        }
+        ["runtime", "admit-images", "--json", policy @ ..] => {
+            use std::io::Read;
+            // Pure: no candidate discovery, network, credentials or runtime effects.
+            let mut input = Vec::new();
+            std::io::stdin()
+                .take(65_537)
+                .read_to_end(&mut input)
+                .map_err(|_| {
+                    CandidateError::new(
+                        "invalid_arguments",
+                        "Cannot read the image admission batch.",
+                    )
+                })?;
+            if input.len() > 65_536 {
+                return Err(CandidateError::new(
+                    "invalid_arguments",
+                    "Image admission batch exceeds its input bound.",
+                ));
+            }
+            let references: Vec<String> = serde_json::from_slice(&input).map_err(|_| {
+                CandidateError::new("invalid_arguments", "Invalid image admission batch.")
+            })?;
+            if references.len() > 64 {
+                return Err(CandidateError::new(
+                    "invalid_arguments",
+                    "Image admission batch exceeds its input bound.",
+                ));
+            }
+            print_json(&hack_runtime_core::provider::registry_image::admit_batch(
+                &references,
+                &image_policy(policy)?,
+            )?)?;
         }
         [
             "runtime",
@@ -2313,13 +2393,28 @@ fn image_for_command(
         )
     })?;
     let candidate = discover_candidate(requested)?;
+    let (report_download, flags) = image_report_download(command, flags);
     let policy = image_policy(flags)?;
     let result = if command == "cache-image" {
         image_ensure::cache(&candidate, reference, &policy, emulation)?
+    } else if report_download {
+        image_ensure::ensure_reporting_download(&candidate, reference, &policy, emulation)?
     } else {
         image_ensure::ensure_with(&candidate, reference, &policy, emulation)?
     };
     print_json(&result)
+}
+
+/// HACK-3032: `ensure-image` alone takes `--report-download`, as the first argument after
+/// `--json`: the caller asks to be told on stderr when the image's archive starts to
+/// download and when that ends. Returns whether it was given and the arguments left for
+/// the image policy. On any other request, or in any other position, it is left in
+/// place and the image policy parser refuses it.
+fn image_report_download<'a, 'b>(command: &str, flags: &'a [&'b str]) -> (bool, &'a [&'b str]) {
+    match flags {
+        ["--report-download", rest @ ..] if command == "ensure-image" => (true, rest),
+        _ => (false, flags),
+    }
 }
 
 fn image_policy(
@@ -2477,6 +2572,50 @@ mod usage_tests {
         assert!(super::HELP.contains(
             "hack-local graph serve|serve-restore ... [--report-started [--returned-at-started]]"
         ));
+    }
+    /// HACK-3032: only `ensure-image` takes `--report-download`, right after `--json`; any
+    /// other request or position leaves it for the image policy parser, which refuses it.
+    #[test]
+    fn only_ensure_image_takes_report_download_first_after_json() {
+        use super::{image_policy, image_report_download};
+        assert!(super::HELP.contains("runtime ensure-image --reference"));
+        assert!(super::HELP.contains("--json [--report-download] [IMAGE-POLICY]"));
+        let policy = ["--image-tag-mode", "refresh"];
+        let asked = ["--report-download", "--image-tag-mode", "refresh"];
+        assert_eq!(
+            image_report_download("ensure-image", &asked),
+            (true, &policy[..])
+        );
+        assert!(image_policy(&policy).is_ok());
+        assert_eq!(
+            image_report_download("ensure-image", &policy),
+            (false, &policy[..])
+        );
+        assert_eq!(image_report_download("ensure-image", &[]), (false, &[][..]));
+        for (command, flags) in [
+            ("cache-image", &asked[..]),
+            ("ensure-images", &asked[..]),
+            ("admit-image", &asked[..]),
+            (
+                "ensure-image",
+                &["--image-tag-mode", "refresh", "--report-download"][..],
+            ),
+            (
+                "ensure-image",
+                &["--report-download", "--report-download"][..],
+            ),
+        ] {
+            let (reported, rest) = image_report_download(command, flags);
+            if command != "ensure-image" {
+                assert!(!reported);
+                assert_eq!(rest, flags);
+            }
+            assert_eq!(
+                image_policy(rest).err().unwrap().code,
+                "image_policy",
+                "{command} {flags:?}"
+            );
+        }
     }
     /// HACK-2477: every `runtime down` form, in either flag order, and nothing else.
     #[test]

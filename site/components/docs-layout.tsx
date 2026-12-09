@@ -18,7 +18,15 @@ export function VersionedLayout({
     <DocsLayout
       githubUrl="https://github.com/hack-dance/hack"
       key={version}
-      nav={{ title: "hack.foo", url: "/" }}
+      nav={{
+        title: (
+          <>
+            <span aria-hidden="true" className="hack-mark" />
+            <span className="sr-only">Hack</span>
+          </>
+        ),
+        url: "/",
+      }}
       sidebar={{
         banner: (
           <label className="docs-version">

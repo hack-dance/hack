@@ -65,6 +65,15 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
     meaning: "A Hack configuration file could not be parsed.",
     readFirst: "`hack doctor --json`",
   },
+  E_CONFLICT: {
+    meaning: "A project config layer changed after it was read.",
+    readFirst:
+      "Run hack config show --json again before preparing a new patch.",
+  },
+  E_LAYER_READ_ONLY: {
+    meaning: "The selected project config layer cannot be edited.",
+    readFirst: "Check the layer’s writable flag and edit an authored layer.",
+  },
   E_CONFIG_INVALID: {
     meaning:
       "Project configuration or saved runtime input did not pass validation.",
@@ -226,6 +235,11 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
   E_ENV_KEY_MISSING: {
     meaning:
       "The selected env overlay cannot supply keys the command requires; the detail lists names only.",
+    readFirst: "`hack env explain <key> --service <service>`",
+  },
+  E_ENV_SOURCE_UNAVAILABLE: {
+    meaning:
+      "An env value the command needs is a reference to an outside secret store, and Hack could not supply it; the message lists names and providers only.",
     readFirst: "`hack env explain <key> --service <service>`",
   },
   E_ENV_TOO_LARGE: {

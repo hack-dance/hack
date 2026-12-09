@@ -38,6 +38,7 @@ import {
   type ProjectSharedHelperConfig,
   parseProjectSharedHelpers,
 } from "./project-shared-helpers.ts";
+import { parseRuntimeEngine, readEngineSetting } from "./runtime-engine.ts";
 
 export type ProjectDirName =
   | typeof HACK_PROJECT_DIR_PRIMARY
@@ -79,7 +80,7 @@ export async function findProjectContextAtRoot(opts: {
     : null;
 }
 
-function buildProjectContext(
+export function buildProjectContext(
   projectRoot: string,
   dirName: ProjectDirName
 ): ProjectContext {
@@ -100,6 +101,38 @@ export async function findRepoRootForInit(startDir: string): Promise<string> {
     const selected = await inspectProjectInputsAtRoot({ projectRoot: current });
     if (selected.kind === "native" || selected.kind === "conflict") {
       requireLegacyProjectInputs(selected);
+    }
+    if (await pathExists(resolve(current, "package.json"))) {
+      return current;
+    }
+    if (await pathExists(resolve(current, ".git"))) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return resolve(startDir);
+    }
+    current = parent;
+  }
+}
+
+/**
+ * Find the repository root for format-agnostic project-scoped commands such as
+ * `hack setup codex`, `hack setup mcp`, and `hack setup migrate`.
+ *
+ * Unlike {@link findRepoRootForInit}, this accepts native-format projects and
+ * stops at the nearest native project boundary, `package.json`, or `.git`
+ * boundary while still refusing conflicting native+legacy inputs.
+ */
+export async function findRepoRootForSetup(startDir: string): Promise<string> {
+  let current = resolve(startDir);
+  while (true) {
+    const selected = await inspectProjectInputsAtRoot({ projectRoot: current });
+    if (selected.kind === "conflict") {
+      requireLegacyProjectInputs(selected);
+    }
+    if (selected.kind === "native") {
+      return current;
     }
     if (await pathExists(resolve(current, "package.json"))) {
       return current;
@@ -216,7 +249,14 @@ export async function resolveEffectiveProjectName(
   ctx: ProjectContext
 ): Promise<string> {
   const cfg = await readProjectConfig(ctx);
-  const derived = defaultProjectSlugFromPath(ctx.projectRoot);
+  return projectNameForConfig(cfg, ctx.projectRoot);
+}
+
+export function projectNameForConfig(
+  cfg: ProjectConfig,
+  projectRoot: string
+): string {
+  const derived = defaultProjectSlugFromPath(projectRoot);
   const raw = (cfg.name ?? derived).trim();
   return sanitizeProjectSlug(raw.length > 0 ? raw : derived);
 }
@@ -225,13 +265,19 @@ export async function readProjectDevHost(
   ctx: ProjectContext
 ): Promise<string | null> {
   const cfg = await readProjectConfig(ctx);
-  if (cfg.devHost) {
-    return cfg.devHost;
-  }
+  return cfg.devHost ?? (await readLegacyProjectDevHost(ctx));
+}
 
+export async function readLegacyProjectDevHost(
+  ctx: ProjectContext
+): Promise<string | null> {
   // Legacy fallback: older scaffolds wrote DEV_HOST into `.hack/.env`.
   const envText = await readTextFile(ctx.envFile);
-  if (!envText) {
+  return legacyProjectDevHost(envText);
+}
+
+export function legacyProjectDevHost(envText: string | null): string | null {
+  if (envText === null) {
     return null;
   }
 
@@ -240,9 +286,25 @@ export async function readProjectDevHost(
   return typeof host === "string" && host.length > 0 ? host : null;
 }
 
+/** Routing namespace used by base instances without a configured hostname. */
+export function defaultProjectDevHost(projectRoot: string): string {
+  return `${defaultProjectSlugFromPath(projectRoot)}.${DEFAULT_PROJECT_TLD}`;
+}
+
 export async function readProjectDefaultEnvConfig(opts: {
   readonly projectDir: string;
 }): Promise<string | null> {
+  // A native-format project selects its overlay as its start does: the
+  // compiler's local resolution, including hack.local.json (HACK-2904).
+  const { nativeEnvLocalSelection } = await import(
+    "./native-env-local-selection.ts"
+  );
+  const native = await nativeEnvLocalSelection(
+    dirname(resolve(opts.projectDir))
+  );
+  if (native) {
+    return native.overlay;
+  }
   const config = await readProjectConfig({
     projectRoot: opts.projectDir,
     projectDirName: HACK_PROJECT_DIR_PRIMARY,
@@ -251,10 +313,21 @@ export async function readProjectDefaultEnvConfig(opts: {
     envFile: resolve(opts.projectDir, PROJECT_ENV_FILENAME),
     configFile: resolve(opts.projectDir, PROJECT_CONFIG_FILENAME),
   });
-  return config.env?.defaultOverlay ?? config.defaultEnvConfig ?? null;
+  return resolveProjectDefaultEnvOverlay(config);
+}
+
+export function resolveProjectDefaultEnvOverlay(
+  config: ProjectConfig
+): string | null {
+  return (
+    parseEnvConfigSelection(
+      config.env?.defaultOverlay ?? config.defaultEnvConfig
+    ) ?? null
+  );
 }
 
 export interface ProjectConfig {
+  readonly runtimeEngineSetting?: unknown;
   readonly prerequisites?: ProjectPrerequisiteValidation;
   readonly name?: string;
   readonly devHost?: string;
@@ -527,14 +600,20 @@ export function resolveWorktreeAutoBranch(
   return cfg?.worktree?.autoBranch !== false;
 }
 
+const OAUTH_TLD_LABEL = /^[a-z0-9][a-z0-9-]*$/;
+
+export function parseOauthTld(raw: string | undefined): string | null {
+  const label = raw?.trim().toLowerCase();
+  return label && OAUTH_TLD_LABEL.test(label) ? label : null;
+}
+
 export function resolveProjectOauthTld(
   cfg: ProjectOauthConfig | undefined
 ): string | null {
   if (!cfg?.enabled) {
     return null;
   }
-  const tld = cfg.tld?.trim().toLowerCase();
-  return tld && tld.length > 0 ? tld : DEFAULT_OAUTH_ALIAS_TLD;
+  return parseOauthTld(cfg.tld) ?? DEFAULT_OAUTH_ALIAS_TLD;
 }
 
 /**
@@ -690,6 +769,23 @@ function parseProjectConfigToml(opts: {
   return parseProjectConfigRecord(parsed, opts.path);
 }
 
+/** Return the authored overlay settings before normalization. */
+export function readAuthoredProjectOverlaySettings(
+  value: Record<string, unknown>
+) {
+  const envConfig = getRecord(value, "env");
+  return {
+    legacy: [
+      getString(value, "defaultEnvConfig"),
+      getString(value, "default_env_config"),
+    ],
+    current: [
+      envConfig ? getString(envConfig, "defaultOverlay") : undefined,
+      envConfig ? getString(envConfig, "default_overlay") : undefined,
+    ],
+  } as const;
+}
+
 /** Parse an already bounded configuration observation without additional file reads. */
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Project config parsing keeps schema migration and legacy compatibility explicit in one parser.
 export function parseProjectConfigRecord(
@@ -715,13 +811,9 @@ export function parseProjectConfigRecord(
     : undefined;
   const name = getString(value, "name");
   const devHost = getString(value, "dev_host");
-  const envConfig = getRecord(value, "env");
-  const defaultEnvConfigRaw =
-    getString(value, "defaultEnvConfig") ??
-    getString(value, "default_env_config");
-  const envDefaultOverlayRaw =
-    (envConfig ? getString(envConfig, "defaultOverlay") : undefined) ??
-    (envConfig ? getString(envConfig, "default_overlay") : undefined);
+  const { legacy, current } = readAuthoredProjectOverlaySettings(value);
+  const defaultEnvConfigRaw = legacy[0] ?? legacy[1];
+  const envDefaultOverlayRaw = current[0] ?? current[1];
   const logs = parseLogsConfig(getRecord(value, "logs"));
   const oauth = parseOauthConfig(getRecord(value, "oauth"));
   const parsedOpen = parseOpenConfig(getRecord(value, "open"));
@@ -730,6 +822,7 @@ export function parseProjectConfigRecord(
   const sessions = parseSessionsConfig(getRecord(value, "sessions"));
   const compose = parseComposeConfig(getRecord(value, "compose"));
   const native = parseNativeConfig(getRecord(value, "native"));
+  const runtimeEngineSetting = readEngineSetting(value);
   const localDirectories =
     value.localDirectories === undefined
       ? undefined
@@ -781,6 +874,10 @@ export function parseProjectConfigRecord(
     ...(parsedOpen.parseError ? [parsedOpen.parseError] : []),
     ...sharedHelpers.errors,
     ...(lifecycleRunnerError ? [lifecycleRunnerError] : []),
+    ...(runtimeEngineSetting !== undefined &&
+    !parseRuntimeEngine(runtimeEngineSetting)
+      ? ["Project runtime.engine must be compose or native."]
+      : []),
     // Kept in parseError so doctor, autostart and project views see an
     // invalid config; up, restart and run refuse before they print it.
     ...(localDirectoriesError ? [localDirectoriesError] : []),
@@ -803,6 +900,7 @@ export function parseProjectConfigRecord(
     ...(lifecycle ? { lifecycle } : {}),
     ...(compose ? { compose } : {}),
     ...(native ? { native } : {}),
+    ...(runtimeEngineSetting === undefined ? {} : { runtimeEngineSetting }),
     ...(localDirectories && "entries" in localDirectories
       ? { localDirectories: localDirectories.entries }
       : {}),

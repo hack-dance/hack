@@ -1,0 +1,5 @@
+{
+  "build": { "dockerfile": "Dockerfile", "context": ".." },
+  "install": "sudo service docker start && sh .cursor/hack-install.sh",
+  "start": "sudo service docker start && sh .cursor/hack-start.sh"
+}

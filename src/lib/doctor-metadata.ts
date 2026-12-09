@@ -21,6 +21,35 @@ export type DoctorMetadata = {
   };
 };
 
+export const INSTALL_FIXES = {
+  "install-path": ["doctor", "--fix", "--only", "install-path", "--json"],
+  "install-capabilities": ["update", "--check", "--json", "--observe"],
+  "install-daemon-version": [
+    "doctor",
+    "--fix",
+    "--only",
+    "install-daemon-version",
+    "--json",
+  ],
+  "install-shared-home": [
+    "doctor",
+    "--fix",
+    "--only",
+    "install-shared-home",
+    "--json",
+  ],
+  "install-home-version": ["upgrade", "check", "--json"],
+  "install-global-stack": ["global", "install", "--plan", "--json"],
+  "install-leftovers": [
+    "doctor",
+    "--fix",
+    "--only",
+    "install-leftovers",
+    "--json",
+  ],
+} as const;
+export type InstallId = keyof typeof INSTALL_FIXES;
+
 const DOC_URL =
   "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md";
 /** HACK-2323 checks link the runtime safety guide's existing-project section. */
@@ -52,6 +81,7 @@ const PROJECT_AREAS = {
   project: "project_files",
   "sessions mux": "project_files",
   "generated files": "project_files",
+  "native config": "project_files",
   "hack gitignore": "project_files",
   "root-owned checkout files": "project_files",
   "runtime hygiene": "engine",
@@ -83,6 +113,13 @@ const PROJECT_AREAS = {
   "shared source installs": "project_files",
 } as const satisfies Readonly<Record<string, DoctorArea>>;
 const MACHINE_AREAS = {
+  "install-path": "engine",
+  "install-capabilities": "engine",
+  "install-daemon-version": "daemon",
+  "install-shared-home": "daemon",
+  "install-home-version": "engine",
+  "install-global-stack": "engine",
+  "install-leftovers": "daemon",
   bun: "engine",
   docker: "engine",
   "docker compose": "engine",
@@ -97,6 +134,7 @@ const MACHINE_AREAS = {
   "go (optional)": "engine",
   "caddy (optional)": "routing_dns",
   "asdf (optional)": "other",
+  "project registry": "project_files",
   "global files": "routing_dns",
   daemon: "daemon",
   "daemon service": "daemon",
@@ -119,6 +157,7 @@ const MACHINE_AREAS = {
   "native hack.local route": "routing_dns",
   "native hack.local repair": "routing_dns",
   "native pool idle": "native",
+  "native start capacity": "native",
   "native disk usage": "native",
 } as const satisfies Readonly<Record<string, DoctorArea>>;
 
@@ -178,6 +217,24 @@ export function doctorMetadata(opts: {
     args: opts.id === "local ca trust" ? ["global", "trust"] : [],
     doc_url: DOC_URL,
   };
+  if (opts.id === "project registry") {
+    return {
+      area,
+      scope,
+      fix: { ...fix, args: ["projects", "prune", "--dry-run"] },
+    };
+  }
+  if (Object.hasOwn(INSTALL_FIXES, opts.id)) {
+    return {
+      area,
+      scope,
+      fix: {
+        kind: "manual",
+        args: INSTALL_FIXES[opts.id as InstallId],
+        doc_url: DOC_URL,
+      },
+    };
+  }
   if (opts.id === "hack gitignore") {
     return {
       area,

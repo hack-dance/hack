@@ -4,10 +4,9 @@ The Hack desktop app is a window over the `hack` CLI. It shows every project on
 your machine, its state and its services, and it gives you buttons for the
 commands you run most.
 
-It is an **unsupported preview**. No Hack release or installer includes it, and
-you do not need it to use Hack. To try it, build it from the repository; see
-[the app's README](https://github.com/hack-dance/hack/blob/next/apps/desktop/README.md).
-It needs macOS 15 or newer, or Linux with Wayland or X11 and Vulkan.
+It is an **unsupported preview**, and you do not need it to use Hack.
+It runs on macOS 15 or newer, or Linux with Wayland or X11 and Vulkan.
+[Download and install Hack Desktop](./install-desktop.md).
 
 ## What it is
 
@@ -34,21 +33,24 @@ in the Stats charts while the app is open.
 
 | Where | What you see | CLI behind it |
 | --- | --- | --- |
-| Project list | Every registered project and its branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
+| Project list | Every registered project and its branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). Projects whose folder is gone, and worktrees that were removed, move to a collapsed **Archived** group; **Remove all** there runs `hack projects prune`, which lists what it removes and asks first. | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
 | Project header | Start, Stop, Restart and Open, with live phases for local Compose lifecycle actions. Native projects can start when the project is stopped or the native runtime is off. Failed actions show the CLI code, diagnostic and any recovery guidance. | `hack up`, `down`, `restart`, `open`; Compose progress uses `--json --progress` |
 | Native startup timing | After Start, shows elapsed startup time and the observed container-start and service-readiness milestones. | Native `hack up --json`, `data.timings` |
 | Resources | Registered project containers and observed attachments, plus allocated and logical host file totals for the selected native home. Partial scans are labeled. | `hackd`; `hack ps --json`; `hack native disk-usage --json` |
-| Services tab | Each service, its state and its routes. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
+| Project header | The project name, an instance switcher, the state, the URL and Open, Restart and Stop (Start when stopped), on one row. Tabs: **Services**, **Instances**, **Env**, **Config** (Cmd-1 to 4, Ctrl on Linux; with a service selected, those keys switch its own views instead); **Files** (Cmd-B) opens a side panel (with a service selected, its Files view) and **Logs** (Cmd-L) the drawer, or the selected service's own Logs view. One line under the tabs says what is wrong or in progress. | `hackd`, `hack ps --json` |
+| Services tab | Each service, its state and its routes, with a filter and **Add service**. Finished one-shot services fold into one row. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. In the sidebar, a service row's ⋯ menu starts with **Edit service** and **Edit route**, which open Config › Services and routes with that row expanded and its Image or Route host focused. Double-clicking a sidebar service row does the same as Edit service; a row of this tab's table opens the service's details, as before. Editing happens only in Config. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
 | Service Stats | Up to 10 minutes of CPU, memory against the configured limit, and network rates for a Compose service. A short Info list shows the service's runtime details. | `hack usage --json --details --no-host`; `hackd` |
-| Logs tab | Live logs with pause, search and a filter for one service. | `hack logs --json` |
-| Files tab | Browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
+| Logs | In the bottom drawer: one pill per service (or **All**), **Pause**, and find with Cmd-F. Lines show a coloured service name, dim time and the level, read from JSON, logfmt (`level=warn msg=…`) or a leading `ERROR`/`WARN`/`INFO`/`DEBUG`. Builds without the drawer show a Logs tab instead. | `hack logs --pretty [<service>]` |
+| Files panel | The selected instance's checkout as a tree: a Hack file opens in **Config** › Source (the config Hack reads as the editable draft; a Compose file or a config Hack passes over is shown read-only, with a link back), other files open in your editor, and Hack's generated files are read-only. Or pick a service to browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
+| Instances tab | The project's copies that run side by side (the main checkout, branch instances and worktrees), one row each with state, backend, path and URL, and Open, Stop and Logs. | `hack ps --copies --json` |
+| Config tab | The selected instance's `.hack/hack.config.json`, by section, as a form or as source text. Overview shows what runs on `hack up` and `hack down` and the instance's routes. Lifecycle lists the steps of each stage and edits them in place; Add step adds a hook, a long-running process or a shared helper. Settings lists the options the file sets, each with a switch, a choice or a field, and **Add option** adds another with its default. Services and routes lists each service with its image, route port, dependencies and route; a row expands to edit its image, dependencies, route hostname and port, restart and command. A project that still keeps services in `docker-compose.yml` gets a notice and a link to that file. Both edit one draft. Save writes the file in place, keeps its formatting, and refuses if the file changed since it was read; you then pick Reload, Keep mine or Merge. Drafts stay while the window is open. Closing the window, or Cmd-Q on macOS, with unsaved changes asks first: **Save all** saves each file in Config with the usual checks and stops at the first one that needs you (the quit is cancelled there), **Discard** leaves without saving, **Cancel** stays. Env values stay on the Env tab. A legacy project (services in `docker-compose.yml`) shows a one-line notice and an Overview panel to **Convert to Hack config**. Preview runs `hack config import --dry-run` and `hack config adopt --dry-run --stop`, writes nothing, and lists what maps where with the line of anything that can't convert yet; the adoption preview decides whether Convert is on. Convert runs `hack config adopt --stop` in the terminal drawer: it stops the project, keeps its containers and volumes, moves `docker-compose.yml` and `hack.config.json` into Hack's keeping and writes `.hack/hack.project.json`. Undo runs `hack config adopt --rollback`; it works when the project is stopped. Saving `hack.project.json` with the same content is fine; if its content changed, `hack up` refuses and names Undo, and Undo keeps the edited file in Hack's adoption archive and prints its path. Until the CLI accepts a changed file, Config shows a converted project's `hack.project.json` read-only, with **Undo conversion** as the way back. | The app reads and writes the file itself. `hack config validate --json` only checks it. |
 | Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
-| Configuration | A small form for a few project and global settings. | `hack config get`, `set` (`--global`) |
-| Changes | Which Hack files in the checkout are modified or untracked. | `git status` on `.hack/` |
+| Global config | The global `hack.config.json`, with the same Form and Source editor as Config: default domain, session multiplexer, proxy address, log stack, daemon and gateway options, with other keys (such as extensions) edited in Source. The file is the one the selected CLI uses: `hack.config.json` in that CLI's own Hack home (a `hack-next` candidate has a private one), or `HACK_GLOBAL_CONFIG_PATH` when the CLI keeps the app's home. | Reads and writes the file directly |
+| Changes | Which Hack files in the checkout are modified or untracked: the count on the Config tab, which opens **Config › Not committed**. | `git status` on `.hack/` |
 | Terminal panel | Log and shell tabs inside the window. On Linux, only in a build with the `terminal` feature. | `hack logs --pretty`, shells |
 | Setup | A step-by-step flow for the CLI, `hackd`, Docker, local domains, HTTPS, and optional start at login. Passing checks advance automatically. | read-only checks and explicit Run actions |
-| Doctor | Machine checks once, and project checks for each registered checkout. | `hack doctor --json` |
+| Doctor | Machine checks once, and project checks for each registered checkout. Entries whose folder is gone are one **Stale entries** row with `hack projects prune`; a check that could not run says why on its row. | `hack doctor --json` |
 | hackd | Whether `hackd` runs and matches the CLI, and a summary of always-on projects. | `hack daemon status --json` |
 | Upgrade | The upgrade review pane. See below. | `hack upgrade check`, `review`, `snapshot`, `rollback` |
 
@@ -71,7 +73,7 @@ starts fresh each time you open the app or switch CLI installations.
 The app looks for two installs:
 
 - stable `hack` on your `PATH`;
-- the `hack-next` [native preview](../install.md#try-the-native-preview)
+- the `hack-next` [prerelease](../../guides/candidate-install.md)
   channel, on your `PATH` or at `~/.hack-next/bin/hack-next`.
 
 It offers only an install that no other user on the machine can change. Among
@@ -83,7 +85,7 @@ compatible install was confirmed. If no CLI was found, use **Set up Hack** in
 the main pane to check your install.
 
 The app then asks that CLI where its `hackd` is (`hack daemon status --json`)
-and reads that one. This matters with the preview channel: `hack-next` keeps its own
+and reads that one. This matters with the prerelease channel: `hack-next` keeps its own
 `hackd` and its own project list, apart from stable. If the app shows no
 projects, check which CLI the status bar names.
 
@@ -94,15 +96,39 @@ Your choice is saved in the app's settings file
 
 When the app cannot check `hackd`, use **Check again** in Setup. The routing
 card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
-details** to see each check's result and diagnostic.
+details** to see each check's result and diagnostic. A project's own domain,
+which Doctor does not check yet, is listed as **Not checked**; it does not
+change the count or block the step. When a piece is missing, the step offers
+`hack global install` in the terminal panel, where you type your password, and
+checks again when it ends.
 
-## The Files tab
+Doctor runs only tools in directories that no other user can change. A
+directory that only you and the macOS `admin` group can write, as Homebrew
+sets up `/opt/homebrew/bin`, is accepted. A directory that anyone can write,
+that another group can write, or that another user owns is refused, and the
+check names that directory and the permission. A script tool's `#!` line may
+pass bash, sh or dash only `-p`, `-u` and `-e` (as `brew` does with
+`#!/bin/bash -pu`); any other argument is refused and named.
 
-Choose a Compose service to start in its working directory. Click a directory
-to browse it, or enter a relative or absolute path under **Go to file**.
-**Show hidden** includes filenames that start with a dot.
+## The Files panel
 
-Each row shows where the file lives. **Worktree** files come from the checkout
+Press **Cmd-B** (Ctrl-Shift-B on Linux), or the panel button at the right
+of the tabs, to open Files beside the current tab. It starts at the selected
+instance's checkout, as a tree with `.hack` open:
+
+- Hack's own files (`.hack/…`) open in **Config**. Generated files under
+  `.hack/.internal` are read-only. Any other file opens in your editor.
+- **Filter files** narrows the tree. Symbolic links are listed but never
+  followed or opened, so the tree stays inside the checkout.
+- The tree reads the disk again when you open the panel or a folder; **Read
+  again** rereads all of it.
+
+The picker at the top switches the panel to one Compose service instead, which
+starts in its working directory. Click a directory to browse it, or enter a
+relative or absolute path under **Go to file**. **Show hidden** includes
+filenames that start with a dot.
+
+For a service, each row shows where the file lives. **Worktree** files come from the checkout
 and can open in your host editor. **Container** files and files in a named
 **volume** have read-only previews. **Copy path** copies the container path.
 The preview shows up to 64 KiB of text. The tab needs a CLI that exposes
@@ -128,6 +154,22 @@ the scope. [Overlay and scope](run-commands.md#overlay-and-scope) explains the t
   The value goes to the CLI on standard input. It is never a command argument.
 - **A missing key** is named on its own line. Without the key, secrets cannot be
   revealed, copied or edited.
+- **Declared by** appears when the checkout has a native config file
+  (`.hack/hack.project.json`, or a `.hack/hack.config.json` with a
+  `schema_version`).
+  It names each service whose `environment` takes the key through an
+  `env_ref`. Click it for every service and the path each `env_ref` sits at.
+  It lists declarations only: a service also gets stored keys under their own
+  name unless its config unsets them, so **not declared** does not mean the
+  service never receives the key.
+  With a native `.hack/hack.config.json` the list is a choice ("LOG_LEVEL goes
+  to"): tick the services that should take the key and **Apply**. Apply adds
+  `environment.<KEY>: { "env_ref": "<KEY>" }` to each newly ticked service and
+  removes the key's `env_ref`s from each unticked one, as an unsaved edit in
+  **Config**; save it there. The value stays in Env and never goes in the
+  file. A service that already sets that name another way (a literal, a
+  default, an unset) is left to Config. A converted project's
+  `hack.project.json` is listed read-only.
 
 Some things still need the CLI: creating an overlay
 (`hack env overlay add <name>`) and, when the key is missing, choosing another
@@ -140,7 +182,17 @@ The project pane shows the highest-priority follow-up. Dismiss it until the
 check changes or the app relaunches. Open **Doctor** to see machine and project
 checks, or **Check again** to refresh the results.
 
-In a build with the terminal panel, **Run** opens that panel. **Fix all** runs
+Setup shows the selected CLI, its version and, when the CLI reports it, the
+engine. The Docker step
+names the installed engine and offers **Skip — I only use native projects**.
+If Desktop refuses a Compose plugin, the Compose row names the path, reason
+and remedy. Docker engine, DNS and certificate rows show the selected CLI's
+results for their own checks.
+
+In a build with the terminal panel, **Run** opens that panel, including
+**Start at login** (`hack daemon install`), which first checks that this Hack
+home owns the login service. When a step's command cannot run, **Run** is
+disabled and the reason is shown under it. **Fix all** runs
 available repairs one at a time and checks each result before continuing. It
 stops when a repair fails, a check cannot confirm it, or you choose **Stop**.
 Enter a password only at the system prompt in the terminal. Use **Review** for

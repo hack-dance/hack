@@ -7,6 +7,35 @@
       ],
       "type": "string"
     },
+    "AwsSso": {
+      "enum": [
+        "aws-sso"
+      ],
+      "type": "string"
+    },
+    "AwsSsoRequirement": {
+      "additionalProperties": false,
+      "description": "An AWS SSO profile requirement.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/AwsSso"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "profile"
+      ],
+      "type": "object"
+    },
     "Build": {
       "additionalProperties": false,
       "properties": {
@@ -57,6 +86,37 @@
           "type": "object"
         }
       ]
+    },
+    "CommandRequirement": {
+      "additionalProperties": false,
+      "description": "A custom check and login command pair.",
+      "properties": {
+        "check": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "login": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "check",
+        "login"
+      ],
+      "type": "object"
     },
     "Dependency": {
       "anyOf": [
@@ -325,6 +385,31 @@
           "type": "object"
         }
       ]
+    },
+    "GcloudAdc": {
+      "enum": [
+        "gcloud-adc"
+      ],
+      "type": "string"
+    },
+    "GcloudAdcRequirement": {
+      "additionalProperties": false,
+      "description": "A gcloud application-default credentials requirement.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/GcloudAdc"
+        },
+        "tools": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
     },
     "HostBindingTarget": {
       "description": "`host` is the host loopback/gateway intent; an external hostname is a literal address.",
@@ -616,11 +701,57 @@
       ],
       "type": "object"
     },
+    "InternalSettings": {
+      "additionalProperties": false,
+      "description": "`internal`: Hack-provided DNS and TLS inside containers.",
+      "properties": {
+        "dns": {
+          "type": "boolean"
+        },
+        "extra_hosts": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra host name to address entries; the host names are the user's.",
+          "type": "object"
+        },
+        "tls": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "JobCondition": {
       "enum": [
         "completed"
       ],
       "type": "string"
+    },
+    "LogBackend": {
+      "enum": [
+        "compose",
+        "loki"
+      ],
+      "type": "string"
+    },
+    "LogsSettings": {
+      "additionalProperties": false,
+      "description": "`logs`: log backends and retention.",
+      "properties": {
+        "clear_on_down": {
+          "type": "boolean"
+        },
+        "follow_backend": {
+          "$ref": "#/$defs/LogBackend"
+        },
+        "retention_period": {
+          "type": "string"
+        },
+        "snapshot_backend": {
+          "$ref": "#/$defs/LogBackend"
+        }
+      },
+      "type": "object"
     },
     "Mount": {
       "anyOf": [
@@ -736,6 +867,27 @@
         }
       ]
     },
+    "NativeSettings": {
+      "additionalProperties": false,
+      "description": "`native`: settings the native backend reads.",
+      "properties": {
+        "sourceLimitMiB": {
+          "description": "Limit on selected project source content, in MiB (default 128).",
+          "format": "uint32",
+          "maximum": 512,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "startTimeoutSeconds": {
+          "description": "Graph start budget in seconds (default 300).",
+          "format": "uint32",
+          "maximum": 600,
+          "minimum": 60,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "Network": {
       "additionalProperties": false,
       "properties": {
@@ -754,6 +906,19 @@
             "type": "string"
           },
           "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "OauthSettings": {
+      "additionalProperties": false,
+      "description": "`oauth`: the OAuth alias host.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "tld": {
+          "type": "string"
         }
       },
       "type": "object"
@@ -896,6 +1061,20 @@
         }
       ]
     },
+    "Requirement": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AwsSsoRequirement"
+        },
+        {
+          "$ref": "#/$defs/GcloudAdcRequirement"
+        },
+        {
+          "$ref": "#/$defs/CommandRequirement"
+        }
+      ],
+      "description": "One entry of `requires`, keyed by a requirement name the user chooses."
+    },
     "Restart": {
       "description": "Retry count only applies to failure-triggered restart. Jobs cannot request perpetual restart.",
       "oneOf": [
@@ -1016,12 +1195,50 @@
       },
       "type": "object"
     },
+    "RuntimeEngine": {
+      "enum": [
+        "compose",
+        "native"
+      ],
+      "type": "string"
+    },
+    "RuntimeSettings": {
+      "additionalProperties": false,
+      "description": "Frontend engine preference. The compiler validates it without choosing an engine.",
+      "properties": {
+        "engine": {
+          "$ref": "#/$defs/RuntimeEngine"
+        }
+      },
+      "required": [
+        "engine"
+      ],
+      "type": "object"
+    },
     "ServiceCondition": {
       "enum": [
         "started",
         "ready"
       ],
       "type": "string"
+    },
+    "SessionMux": {
+      "enum": [
+        "auto",
+        "tmux",
+        "none"
+      ],
+      "type": "string"
+    },
+    "SessionsSettings": {
+      "additionalProperties": false,
+      "description": "`sessions`: the terminal multiplexer for `hack session`.",
+      "properties": {
+        "mux": {
+          "$ref": "#/$defs/SessionMux"
+        }
+      },
+      "type": "object"
     },
     "Shutdown": {
       "additionalProperties": false,
@@ -1122,6 +1339,65 @@
         "worktree"
       ],
       "type": "string"
+    },
+    "ToolOsSettings": {
+      "additionalProperties": false,
+      "description": "Per-OS override of a tool's binaries, version or install hint.",
+      "properties": {
+        "bins": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "install": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ToolSettings": {
+      "additionalProperties": false,
+      "description": "One entry of `tools`, keyed by a tool name the user chooses.",
+      "properties": {
+        "always": {
+          "type": "boolean"
+        },
+        "bins": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "install": {
+          "type": "string"
+        },
+        "lose": {
+          "type": "string"
+        },
+        "optional": {
+          "type": "boolean"
+        },
+        "os": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ToolOsSettings"
+          },
+          "description": "Overrides keyed by OS name.",
+          "type": "object"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bins"
+      ],
+      "type": "object"
     },
     "True": {
       "const": true,
@@ -1251,12 +1527,24 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
+  "dependentRequired": {
+    "requires": [
+      "min_cli_version"
+    ],
+    "tools": [
+      "min_cli_version"
+    ]
+  },
   "properties": {
     "configs": {
       "additionalProperties": {
         "$ref": "#/$defs/FileConfig"
       },
       "type": "object"
+    },
+    "dev_host": {
+      "description": "The project's development host name.",
+      "type": "string"
     },
     "environment": {
       "$ref": "#/$defs/EnvironmentSelection",
@@ -1276,6 +1564,9 @@
         "type": "string"
       },
       "type": "object"
+    },
+    "internal": {
+      "$ref": "#/$defs/InternalSettings"
     },
     "jobs": {
       "additionalProperties": {
@@ -1302,14 +1593,39 @@
       "default": {},
       "type": "object"
     },
+    "localDirectories": {
+      "description": "Checkout directories kept on the runtime's own disk; same rule as the legacy key.",
+      "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "pattern": "^(?!\\.git(/|$))(?!\\.hack(/|$))(?!.*(^|/)\\.\\.?(/|$))[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*$",
+        "type": "string"
+      },
+      "maxItems": 32,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "logs": {
+      "$ref": "#/$defs/LogsSettings"
+    },
+    "min_cli_version": {
+      "description": "Minimum Hack CLI SemVer; required with `tools` or `requires`.",
+      "type": "string"
+    },
     "name": {
       "type": "string"
+    },
+    "native": {
+      "$ref": "#/$defs/NativeSettings"
     },
     "networks": {
       "additionalProperties": {
         "$ref": "#/$defs/Network"
       },
       "type": "object"
+    },
+    "oauth": {
+      "$ref": "#/$defs/OauthSettings"
     },
     "open": {
       "$ref": "#/$defs/OpenConfig"
@@ -1321,8 +1637,17 @@
       },
       "type": "array"
     },
+    "requires": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Requirement"
+      },
+      "type": "object"
+    },
     "routes": {
       "$ref": "#/$defs/Routes"
+    },
+    "runtime": {
+      "$ref": "#/$defs/RuntimeSettings"
     },
     "schema_version": {
       "format": "uint32",
@@ -1343,6 +1668,9 @@
       "default": {},
       "type": "object"
     },
+    "sessions": {
+      "$ref": "#/$defs/SessionsSettings"
+    },
     "source": {
       "$ref": "#/$defs/Source",
       "default": {
@@ -1355,6 +1683,12 @@
         "$ref": "#/$defs/Storage"
       },
       "default": {},
+      "type": "object"
+    },
+    "tools": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ToolSettings"
+      },
       "type": "object"
     },
     "worktree": {

@@ -9,6 +9,14 @@ import { installLifecycleSignalCleanup } from "./project-lifecycle-controller.ts
 import { exec } from "./shell.ts";
 
 /** Only platform and Docker transport settings are inputs to inspect/logs/events. */
+/**
+ * Whether `name` is one of the variables that select or reach the container
+ * engine (the set {@link dockerHelperEnvironment} passes to Docker helpers).
+ */
+export function isDockerTransportName(name: string): boolean {
+  return DOCKER_HELPER_NAMES.has(name);
+}
+
 const DOCKER_HELPER_NAMES: ReadonlySet<string> = new Set([
   "PATH",
   "HOME",
@@ -367,10 +375,15 @@ const UNSUPPORTED_DOCKER_DAEMON_ID = new Set([
   "<nil>",
 ]);
 
+export const DOCKER_DAEMON_ID_TIMEOUT_MS = 1500;
+
 export type DockerDaemonObservation =
   | { readonly kind: "verified"; readonly id: string }
   | { readonly kind: "unsupported" }
-  | { readonly kind: "unverified" };
+  | {
+      readonly kind: "unverified";
+      readonly reason: "timeout" | "failed" | "invalid ID";
+    };
 
 /** A bounded read of the responding daemon's ID, independent of socket or context names. */
 export async function readDockerDaemonIdentity(opts: {
@@ -384,13 +397,16 @@ export async function readDockerDaemonIdentity(opts: {
       cwd: opts.cwd,
       ...dockerHelperRunEnvironment(opts.env),
       stdin: "ignore",
-      timeoutMs: 1500,
+      timeoutMs: DOCKER_DAEMON_ID_TIMEOUT_MS,
       maxStdoutBytes: 1024,
       maxStderrBytes: 1024,
     }
   ).catch(() => null);
   if (result?.exitCode !== 0) {
-    return { kind: "unverified" };
+    return {
+      kind: "unverified",
+      reason: result?.exitCode === 124 ? "timeout" : "failed",
+    };
   }
   const id = result.stdout.trim();
   if (UNSUPPORTED_DOCKER_DAEMON_ID.has(id)) {
@@ -398,7 +414,7 @@ export async function readDockerDaemonIdentity(opts: {
   }
   return DOCKER_DAEMON_ID.test(id)
     ? { kind: "verified", id }
-    : { kind: "unverified" };
+    : { kind: "unverified", reason: "invalid ID" };
 }
 
 export function dockerDaemonIdentityFingerprint(

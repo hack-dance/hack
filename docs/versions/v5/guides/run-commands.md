@@ -14,8 +14,9 @@ hack run web node --version
 hack host exec --scope web -- node --version
 ```
 
-Replace `web` and the command with your project's actual service and tool. The
-three examples report the installed Node version in three execution contexts; they
+Replace `web` and the command with your project's actual service and tool.
+`hack host exec` also accepts `--service web`, the name `hack env` commands use
+for the same scope. The three examples report the installed Node version in three execution contexts; they
 install nothing. The host path needs Node on the host.
 
 Hack options go before the command tail. After the service name or `--`, everything
@@ -168,8 +169,9 @@ it needs.
 
 `hack logs`, `hack ps` and `hack open` do not read an overlay at all.
 
-One exception: for a project with an authored `.hack/hack.project.json` (an
-experimental file that covers a bounded subset of configuration) on the
+One exception: for a project with a native project document (`.hack/hack.config.json`
+with `schema_version`, or `.hack/hack.project.json`; an experimental format that
+covers a bounded subset of configuration) on the
 Compose backend, `hack run` without `--env` uses the default overlay, not the
 running one. Pass the running overlay with `--env`.
 
@@ -186,7 +188,11 @@ session when stdin and stdout are terminals. Otherwise, or with
 `HACK_NO_INTERACTIVE=1`, it runs the command once with closed stdin. Name the
 shell yourself; Hack never adds one. Native `exec` refuses
 `--env`. Native `run` accepts only the overlay the project started with and
-refuses any other. Both use that overlay. A one-off `run` has
-closed stdin and no terminal, and it refuses a service with source or data
-mounts. See
+refuses any other. Both use that overlay. For a project with a native project
+document, `exec` and `run` also get the service's env values and secrets, as the
+service process does, and never another service's. A one-off `run` has
+closed stdin and no terminal. It refuses a service with source or data mounts or
+env files, and says nothing ran. If the service's env values changed since
+`hack up`, or the project was started by an earlier Hack, `exec` and `run` refuse
+and ask you to run `hack down`, then `hack up`. See
 [Native authored commands](../../reference/native-authored-commands.md).

@@ -254,12 +254,14 @@ test("unsupported build proof rejects unrelated diagnostics or accidental execut
     ok: false,
     diagnostics: [diagnostic],
   };
+  // HACK-3020: execution prints and carries the compiler's diagnostic.
   const execution = {
     ok: false,
     error: {
       code: "E_CONFIG_INVALID",
       message:
-        "Native execution inputs are invalid or changed; prepare a fresh generation. Values omitted.",
+        'The project file does not validate, so nothing was started or changed:\n  project unknown_field "/jobs/unsupported/build/secrets" (1:1): Unknown field.\nFix the file, check it with hack config validate, then run the command again.',
+      detail: { diagnostics: [{ ...diagnostic, line: 1, column: 1 }] },
     },
   };
   const verify = (compilerReport: unknown, executionReport: unknown): void =>
@@ -298,6 +300,19 @@ test("unsupported build proof rejects unrelated diagnostics or accidental execut
       error: { code: "E_COMPOSE_FAILED", message: "engine ran" },
     })
   ).toThrow();
+  for (const error of [
+    {
+      ...execution.error,
+      message: `${execution.error.message} private-build-refusal-canary`,
+    },
+    { ...execution.error, detail: { diagnostics: [] } },
+    {
+      ...execution.error,
+      message: execution.error.message.replace("/jobs/", "/services/"),
+    },
+  ]) {
+    expect(() => verify(compiler, { ...execution, error })).toThrow();
+  }
 });
 
 test("build renderer anchors context, keeps nested Dockerfile and stage without adding arguments", () => {

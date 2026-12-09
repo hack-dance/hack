@@ -1,4 +1,6 @@
 import { dirname, resolve } from "node:path";
+import { nativePlatformRefusal } from "../backends/native-beta.ts";
+import { installedNativeAvailable } from "../backends/native-runtime-client.ts";
 import type { CliContext, CommandHandlerFor } from "../cli/command.ts";
 import {
   CliUsageError,
@@ -6,36 +8,70 @@ import {
   defineOption,
   withHandler,
 } from "../cli/command.ts";
-import { optPath, optProject } from "../cli/options.ts";
+import { optJson, optPath, optProject } from "../cli/options.ts";
 import { resolveRegisteredProjectOption } from "../cli/project-selector.ts";
+import {
+  readProjectEngine,
+  resolveCliEngine,
+  selectEngineProject,
+} from "../cli/runtime-engine-selection.ts";
 import {
   GLOBAL_ONLY_EXTENSION_IDS,
   PROJECT_CONFIG_FILENAME,
   PROJECT_CONFIG_LEGACY_FILENAME,
 } from "../constants.ts";
+import {
+  emitCliResult,
+  errorResult,
+  HackCliError,
+  okResult,
+} from "../lib/cli-result.ts";
+import { readGlobalConfig } from "../lib/config.ts";
 import { resolveGlobalConfigPath } from "../lib/config-paths.ts";
 import {
   DEFAULT_DOMAIN_CONFIG_KEY,
   parseDefaultDomain,
 } from "../lib/default-domain.ts";
-import { ensureDir, readTextFile, writeTextFileIfChanged } from "../lib/fs.ts";
+import { withEnvLayerLock } from "../lib/env-layer-lock.ts";
+import {
+  ensureDir,
+  readTextFile,
+  writeTextFileAtomicIfChanged,
+  writeTextFileIfChanged,
+} from "../lib/fs.ts";
 import {
   LOGGING_ENABLED_CONFIG_KEY,
   parseLoggingEnabled,
 } from "../lib/global-logging.ts";
 import { isRecord } from "../lib/guards.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
+import {
+  compileNativeConfig,
+  readNativeConfigInput,
+} from "../lib/native-config-compiler.ts";
 import type { ProjectContext } from "../lib/project.ts";
 import { findProjectContext } from "../lib/project.ts";
-import { assertLegacyProjectDirectory } from "../lib/project-input-selection.ts";
+import {
+  assertLegacyProjectDirectory,
+  type ProjectInputSelection,
+  ProjectInputSelectionError,
+} from "../lib/project-input-selection.ts";
 import { upsertProjectRegistration } from "../lib/projects-registry.ts";
 import {
   PROXY_BIND_CONFIG_KEY,
   parseProxyBindAddress,
 } from "../lib/proxy-bind.ts";
+import {
+  ENGINE_CONFIG_KEY,
+  ENGINE_DATA_NOTICE,
+  parseRuntimeEngine,
+  type RuntimeEngine,
+  readEngineSetting,
+} from "../lib/runtime-engine.ts";
 import { parseSessionsMuxMode } from "../mux/mux-config.ts";
 import { logger } from "../ui/logger.ts";
 import { configAdoptCommand } from "./config-adopt.ts";
+import { configApplyCommand, configShowCommand } from "./config-editor.ts";
 import { configImportCommand } from "./config-import.ts";
 import { configPlanCommand } from "./config-plan.ts";
 import { configValidateCommand } from "./config-validate.ts";
@@ -45,6 +81,7 @@ type ConfigReadResult =
       readonly ok: true;
       readonly path: string;
       readonly value: Record<string, unknown>;
+      readonly text?: string | null;
     }
   | { readonly ok: false; readonly error: string };
 
@@ -64,10 +101,10 @@ const optGlobal = defineOption({
   description: "Read/write global ~/.hack/hack.config.json",
 } as const);
 
-const configGetOptions = [optPath, optProject, optGlobal] as const;
+const configGetOptions = [optPath, optProject, optGlobal, optJson] as const;
 const configGetPositionals = [{ name: "key", required: true }] as const;
 
-const configSetOptions = [optPath, optProject, optGlobal] as const;
+const configSetOptions = [optPath, optProject, optGlobal, optJson] as const;
 const configSetPositionals = [
   { name: "key", required: true },
   { name: "value", required: true },
@@ -75,7 +112,9 @@ const configSetPositionals = [
 
 const configGetSpec = defineCommand({
   name: "get",
-  summary: "Read a value from hack.config.json",
+  summary: "Read a config value",
+  description:
+    "Use runtime.engine --json to read the configured and active engine. Native is an Apple Silicon preview.",
   group: "Project",
   options: configGetOptions,
   positionals: configGetPositionals,
@@ -84,7 +123,9 @@ const configGetSpec = defineCommand({
 
 const configSetSpec = defineCommand({
   name: "set",
-  summary: "Update a value in hack.config.json",
+  summary: "Update a config value",
+  description:
+    "Set runtime.engine to compose or native (Apple Silicon preview). Stop running projects on the old engine first. Volumes and images stay with their original engine.",
   group: "Project",
   options: configSetOptions,
   positionals: configSetPositionals,
@@ -95,6 +136,17 @@ const handleConfigGet: CommandHandlerFor<typeof configGetSpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  const key = (args.positionals.key ?? "").trim();
+  if (key === ENGINE_CONFIG_KEY) {
+    const selected = await engineConfigTarget(ctx, args.options);
+    const data = await engineConfigData(selected);
+    if (args.options.json) {
+      emitCliResult({ result: okResult({ data }) });
+    } else {
+      process.stdout.write(`${data.configured ?? data.engine}\n`);
+    }
+    return 0;
+  }
   const project = await resolveProjectForArgs({
     ctx,
     pathOpt: args.options.path,
@@ -103,7 +155,6 @@ const handleConfigGet: CommandHandlerFor<typeof configGetSpec> = async ({
     touchRegistration: false,
   });
 
-  const key = (args.positionals.key ?? "").trim();
   if (key.length === 0) {
     throw new CliUsageError("Missing required argument: key");
   }
@@ -117,16 +168,18 @@ const handleConfigGet: CommandHandlerFor<typeof configGetSpec> = async ({
 
   const read = await readConfigObject({ target: project });
   if (!read.ok) {
-    logger.error({ message: read.error });
-    return 1;
+    return configReadError(read.error, args.options.json);
   }
 
   const value = getPathValue({ target: read.value, path: parsedKey });
   if (value === undefined) {
-    logger.error({ message: `Key not found: ${key}` });
-    return 1;
+    return configReadError(`Key not found: ${key}`, args.options.json);
   }
 
+  if (args.options.json) {
+    emitCliResult({ result: okResult({ data: { value } }) });
+    return 0;
+  }
   if (typeof value === "string") {
     process.stdout.write(`${value}\n`);
     return 0;
@@ -140,6 +193,38 @@ const handleConfigSet: CommandHandlerFor<typeof configSetSpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  const key = (args.positionals.key ?? "").trim();
+  if (key === ENGINE_CONFIG_KEY) {
+    const value = parseRuntimeEngine(
+      parseValue({ raw: args.positionals.value ?? "" })
+    );
+    if (!value) {
+      throw new CliUsageError("runtime.engine must be compose or native.");
+    }
+    const selected = await engineConfigTarget(ctx, args.options);
+    const changed = await writeEngineSetting(
+      ctx,
+      args.options,
+      selected,
+      value
+    );
+    if (args.options.json) {
+      emitCliResult({
+        result: okResult({
+          data: {
+            ...(await engineConfigData(selected)),
+            changed,
+            notice: ENGINE_DATA_NOTICE,
+          },
+        }),
+      });
+    } else {
+      process.stdout.write(
+        `${changed ? "Updated runtime.engine." : "No changes needed."} ${ENGINE_DATA_NOTICE} Start the project on the selected engine when ready.\n`
+      );
+    }
+    return 0;
+  }
   const project = await resolveProjectForArgs({
     ctx,
     pathOpt: args.options.path,
@@ -148,7 +233,6 @@ const handleConfigSet: CommandHandlerFor<typeof configSetSpec> = async ({
     touchRegistration: false,
   });
 
-  const key = (args.positionals.key ?? "").trim();
   if (key.length === 0) {
     throw new CliUsageError("Missing required argument: key");
   }
@@ -168,25 +252,45 @@ const handleConfigSet: CommandHandlerFor<typeof configSetSpec> = async ({
 
   const globalOnlyKey = resolveGlobalOnlyKey({ path: parsedKey });
   if (globalOnlyKey && project.scope === "project") {
-    logger.error({
-      message: `Key ${globalOnlyKey} is global-only. Re-run with --global.`,
-    });
+    const message = `Key ${globalOnlyKey} is global-only. Re-run with --global.`;
+    if (args.options.json) {
+      return configReadError(message, true);
+    }
+    logger.error({ message });
     logger.info({
       message: `Fix: hack config set --global '${key}' ${valueRaw}`,
     });
     return 1;
   }
 
+  const write = () =>
+    updateConfigValue(project, parsedKey, value, args.options.json);
+  if (project.scope === "global") {
+    return await write();
+  }
+  await assertLegacyProjectDirectory({
+    projectDir: project.project.projectDir,
+  });
+  return await withEnvLayerLock({
+    layerPath: project.project.configFile,
+    run: write,
+  });
+};
+
+async function updateConfigValue(
+  project: ConfigTarget,
+  parsedKey: readonly string[],
+  value: unknown,
+  json: boolean | undefined
+): Promise<number> {
   const read = await readConfigJsonForSet({ target: project });
   if (!read.ok) {
-    logger.error({ message: read.error });
-    return 1;
+    return configReadError(read.error, json);
   }
 
   const update = setPathValue({ target: read.value, path: parsedKey, value });
   if (update.error) {
-    logger.error({ message: update.error });
-    return 1;
+    return configReadError(update.error, json);
   }
   pruneLegacyControlPlaneExtensionEntry({
     target: read.value,
@@ -207,18 +311,189 @@ const handleConfigSet: CommandHandlerFor<typeof configSetSpec> = async ({
     await touchProjectRegistration(project.project);
   }
 
+  if (json) {
+    emitCliResult({ result: okResult({ data: { changed: result.changed } }) });
+    return 0;
+  }
   logger.success({
     message: result.changed ? `Updated ${read.path}` : "No changes needed.",
   });
   return 0;
+}
+
+type EngineConfigOptions = {
+  readonly path?: string;
+  readonly project?: string;
+  readonly global?: boolean;
 };
+
+async function engineConfigTarget(
+  ctx: CliContext,
+  options: EngineConfigOptions
+): Promise<ProjectInputSelection | null> {
+  if (options.global) {
+    if (options.path || options.project !== undefined) {
+      throw new CliUsageError("Use --global without --path or --project.");
+    }
+    return null;
+  }
+  const selected = await selectEngineProject({ cwd: ctx.cwd, ...options });
+  if (selected?.kind === "conflict") {
+    throw new ProjectInputSelectionError("conflict");
+  }
+  if (!selected) {
+    if (options.project !== undefined) {
+      await resolveRegisteredProjectOption({ projectOpt: options.project });
+    }
+    throw new MissingProjectContextError();
+  }
+  return selected;
+}
+
+async function engineConfigData(selected: ProjectInputSelection | null) {
+  const configured = selected
+    ? await readProjectEngine(selected)
+    : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
+  const effective = await resolveCliEngine({
+    selectProject: selected ? async () => selected : undefined,
+  });
+  return {
+    ...effective,
+    configured: configured ?? null,
+    native_available: installedNativeAvailable(),
+    native_preview: true,
+  };
+}
+
+async function writeEngineSetting(
+  ctx: CliContext,
+  options: EngineConfigOptions,
+  selected: ProjectInputSelection | null,
+  engine: RuntimeEngine
+): Promise<boolean> {
+  if (engine === "native") {
+    const reason = nativePlatformRefusal({
+      platform: process.platform,
+      arch: process.arch,
+      env: process.env,
+    });
+    if (reason) {
+      throw new HackCliError({
+        code: "E_UNSUPPORTED_PLATFORM",
+        message: reason,
+      });
+    }
+  }
+  if (selected?.kind === "native") {
+    return await writeAuthoredEngine(selected.nativeFile, engine);
+  }
+  const target = await resolveProjectForArgs({
+    ctx,
+    pathOpt: options.path,
+    projectOpt: options.project,
+    globalOpt: options.global === true,
+    touchRegistration: false,
+  });
+  const read = await readConfigJsonForSet({ target });
+  if (!read.ok) {
+    throw new CliUsageError(read.error);
+  }
+  const before = read.text;
+  if (readEngineSetting(read.value) === engine) {
+    return false;
+  }
+  const update = setPathValue({
+    target: read.value,
+    path: ["runtime", "engine"],
+    value: engine,
+  });
+  if (update.error) {
+    throw new CliUsageError(update.error);
+  }
+  if (!selected) {
+    await ensureDir(dirname(read.path));
+  }
+  return (
+    await writeTextFileAtomicIfChanged(
+      read.path,
+      `${JSON.stringify(read.value, null, 2)}\n`,
+      {
+        expectedExisting: before,
+        ...(target.scope === "project"
+          ? {
+              validatePath: () =>
+                assertLegacyProjectDirectory({
+                  projectDir: target.project.projectDir,
+                }),
+            }
+          : {}),
+      }
+    )
+  ).changed;
+}
+
+async function writeAuthoredEngine(
+  path: string,
+  engine: RuntimeEngine
+): Promise<boolean> {
+  const bytes = await readNativeConfigInput({ path });
+  const previous = await compileNativeConfig({ input: bytes });
+  if (!previous.ok) {
+    throw new CliUsageError(
+      "Validate and fix the native project file before setting its engine."
+    );
+  }
+  const text = new TextDecoder().decode(bytes);
+  const read = parseJsonObject({ text, path });
+  if (!read.ok) {
+    throw new CliUsageError("Cannot parse the native project file.");
+  }
+  if (readEngineSetting(read.value) === engine) {
+    return false;
+  }
+  const update = setPathValue({
+    target: read.value,
+    path: ["runtime", "engine"],
+    value: engine,
+  });
+  if (update.error) {
+    throw new CliUsageError(update.error);
+  }
+  const next = `${JSON.stringify(read.value, null, 2)}\n`;
+  if (
+    !(await compileNativeConfig({ input: new TextEncoder().encode(next) })).ok
+  ) {
+    throw new CliUsageError(
+      "Cannot validate the updated engine in the native project file."
+    );
+  }
+  return (
+    await writeTextFileAtomicIfChanged(path, next, {
+      expectedExisting: text,
+      noFollowTarget: true,
+    })
+  ).changed;
+}
+
+function configReadError(message: string, json: boolean | undefined): number {
+  if (json) {
+    emitCliResult({
+      result: errorResult({ code: "E_CONFIG_INVALID", message }),
+    });
+  } else {
+    logger.error({ message });
+  }
+  return 1;
+}
 
 export const configCommand = defineCommand({
   ...configSpec,
   subcommands: [
     withHandler(configGetSpec, handleConfigGet),
     withHandler(configSetSpec, handleConfigSet),
+    configShowCommand,
     configValidateCommand,
+    configApplyCommand,
     configPlanCommand,
     configImportCommand,
     configAdoptCommand,
@@ -423,13 +698,18 @@ async function readConfigJsonForSet(opts: {
   if (opts.target.scope === "global") {
     const jsonText = await readTextFile(opts.target.path);
     if (jsonText === null) {
-      return { ok: true, path: opts.target.path, value: {} };
+      return { ok: true, path: opts.target.path, value: {}, text: null };
     }
     const parsed = parseJsonObject({ text: jsonText, path: opts.target.path });
     if (!parsed.ok) {
       return parsed;
     }
-    return { ok: true, path: opts.target.path, value: parsed.value };
+    return {
+      ok: true,
+      path: opts.target.path,
+      value: parsed.value,
+      text: jsonText,
+    };
   }
 
   const jsonPath = resolve(
@@ -462,7 +742,7 @@ async function readConfigJsonForSet(opts: {
   if (!parsed.ok) {
     return parsed;
   }
-  return { ok: true, path: jsonPath, value: parsed.value };
+  return { ok: true, path: jsonPath, value: parsed.value, text: jsonText };
 }
 
 function parseJsonObject(opts: {

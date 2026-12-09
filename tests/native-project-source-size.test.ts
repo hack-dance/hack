@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { tmpdir } from "node:os";
 import {
   nativeCacheInitializers,
   nativeSharedSourceFlags,
@@ -29,6 +30,11 @@ import { nativeSourceSizeReceipt } from "./helpers/native-source-size.ts";
  * returns synthetic receipts; nothing here starts a runtime, Docker or a VM.
  */
 const runtime = { binary: "/candidate/hack-native", home: "/candidate/home" };
+/**
+ * Doctor first checks that the native runtime is set up (HACK-2883), so its
+ * checks run with a native home that exists; the runtime itself stays fake.
+ */
+const setUpRuntime = { ...runtime, home: tmpdir() };
 const MIB = 1024 * 1024;
 
 test("the source size request is a metadata-only runtime command on the exact root", async () => {
@@ -72,7 +78,7 @@ test("over the limit refuses with the size, limit, largest paths and both remedi
     "assets/video (",
     "Largest files: assets/video/intro.bin (",
     ".gitignore or .ignore",
-    "raise native.sourceLimitMiB in .hack/hack.config.json (maximum 512)",
+    "raise native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json) (maximum 512)",
   ]) {
     expect(error.message).toContain(fragment);
   }
@@ -91,7 +97,7 @@ test("a project already at the maximum limit is only told to exclude paths", asy
   }).catch((error: unknown) => error);
   const message = (refusal as HackCliError).message;
   expect(message).toContain(
-    "512 MiB (native.sourceLimitMiB in .hack/hack.config.json)"
+    "512 MiB (native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json))"
   );
   expect(message).not.toContain("raise native.sourceLimitMiB");
 });
@@ -137,7 +143,7 @@ test("byte sizes print in the closest binary unit", () => {
 
 test("doctor reports the size within the limit and warns over it", async () => {
   const ok = await checkNativeSourceSize({
-    runtime,
+    runtime: setUpRuntime,
     projectRoot: "/work/app",
     invoke: async () => nativeSourceSizeReceipt(),
   });
@@ -147,7 +153,7 @@ test("doctor reports the size within the limit and warns over it", async () => {
   expect(ok.nativeSource?.totalBytes).toBe(4096);
 
   const over = await checkNativeSourceSize({
-    runtime,
+    runtime: setUpRuntime,
     projectRoot: "/work/app",
     invoke: async () => nativeSourceSizeReceipt({ totalBytes: 140 * MIB }),
   });
@@ -160,7 +166,7 @@ test("doctor reports the size within the limit and warns over it", async () => {
 
 test("doctor warns when the runtime cannot measure the source", async () => {
   const failed = await checkNativeSourceSize({
-    runtime,
+    runtime: setUpRuntime,
     projectRoot: "/work/app",
     invoke: async () => {
       throw new NativeRuntimeRequestError({

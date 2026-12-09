@@ -12,8 +12,10 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { GLOBAL_DAEMON_DIR_NAME } from "../src/constants.ts";
+import { DAEMON_CLI_VERSION } from "../src/daemon/client.ts";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
 import { machineData } from "./helpers/machine-output.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -52,10 +54,17 @@ async function project(name: string, native = false) {
 }
 
 beforeEach(async () => {
-  root = await realpath(
-    await mkdtemp(join(tmpdir(), "hack-projects-observe-"))
-  );
+  // The fake daemon listens under HACK_HOME. Keep the root short even when
+  // TMPDIR is long so the client never searches the shared runtime directory.
+  root = await mkdtemp("/tmp/hack-projects-observe-");
+  root = await realpath(root);
   state = join(root, "state");
+  expect(
+    daemonSocketsFitInDir({
+      dir: join(state, GLOBAL_DAEMON_DIR_NAME),
+      platform: "darwin",
+    })
+  ).toBe(true);
   bin = join(root, "bin");
   await mkdir(state);
   await mkdir(bin);
@@ -72,7 +81,7 @@ beforeEach(async () => {
   const docker = join(bin, "docker");
   await writeFile(
     docker,
-    `#!${process.execPath}\nconst args=process.argv.slice(2);\nawait Bun.write(Bun.file(process.env.CALLS), (await Bun.file(process.env.CALLS).text().catch(()=>""))+JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]!=="inspect") process.exit(99);\n`
+    `#!${process.execPath}\nconst args=process.argv.slice(2);\n// One append per call: the CLI may run two docker commands at once.\nrequire("node:fs").appendFileSync(process.env.CALLS, JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]==="info") console.log("Docker Desktop");\nelse if(args[0]==="context") console.log("desktop-linux");\nelse if(args[0]!=="inspect") process.exit(99);\n`
   );
   await chmod(docker, 0o755);
   for (const name of [
@@ -102,6 +111,7 @@ async function run(args: string[], extra: Record<string, string> = {}) {
       root,
       env: {
         PATH: bin,
+        DOCKER_HOST: `unix://${join(root, "docker.sock")}`,
         HACK_HOME: state,
         HACK_GLOBAL_CONFIG_PATH: join(state, "hack.config.json"),
         CALLS: join(root, "calls"),
@@ -155,9 +165,12 @@ test("observe default preserves HOME and Hack home and never contacts Docker", a
     const native = payload.projects.find(
       (row: { name: string }) => row.name === "native-app"
     );
-    expect(native.backend).toBe("native");
+    // HACK-3022: a native-format project on the Compose engine is observed
+    // from the Compose runtime, which this default does not read.
+    expect(native.backend).toBe("compose");
     expect(native.state).toBe("unknown");
-    expect(native.state_reason).toBe("native-observer-required");
+    expect(native.state_reason).toBe("observation-unavailable");
+    expect(native.status).toBe("unknown");
     expect(native.started_at).toBeNull();
     expect(native.services).toEqual([]);
     expect(
@@ -196,12 +209,24 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
     // live service evidence when a native selection is available).
     expect(
       payload.projects.find(
+        (row: { name: string }) => row.name === "compose-app"
+      )
+    ).toMatchObject({
+      engine: "compose",
+      engine_source: "default",
+      provider: "Docker Desktop",
+    });
+    expect(
+      payload.projects.find(
         (row: { name: string }) => row.name === "native-app"
       )
     ).toMatchObject({
-      backend: "native",
+      // No container carries its instance name: stopped, with no services
+      // declared in its file to report.
+      backend: "compose",
       state: "unknown",
-      state_reason: "observation-unavailable",
+      state_reason: null,
+      status: "stopped",
       services: [],
     });
     expect(
@@ -221,7 +246,13 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
     .map((line) => JSON.parse(line));
   expect(calls.length).toBeGreaterThan(0);
   expect(
-    calls.every((args: string[]) => ["ps", "inspect"].includes(args[0] ?? ""))
+    calls.every(
+      (args: string[]) =>
+        ["ps", "inspect"].includes(args[0] ?? "") ||
+        JSON.stringify(args) ===
+          JSON.stringify(["info", "--format", "{{.OperatingSystem}}"]) ||
+        JSON.stringify(args) === JSON.stringify(["context", "show"])
+    )
   ).toBe(true);
   expect(await stat(join(root, "forbidden")).catch(() => null)).toBeNull();
 });
@@ -329,4 +360,129 @@ test("published plain projects JSON retains its unwrapped shape", async () => {
   expect(payload).not.toHaveProperty("ok");
   expect(payload).not.toHaveProperty("data");
   expect(payload).not.toHaveProperty("schema");
+});
+
+test("plain projects lists missing checkouts even with a live namesake or stale daemon snapshot", async () => {
+  cwd = root;
+  const live = await project("twin");
+  const removed = { ...(await project("gone")), name: live.name };
+  await rm(removed.repoRoot, { recursive: true });
+  await writeFile(
+    registry,
+    JSON.stringify({ version: 1, projects: [removed, live] })
+  );
+  const daemonDir = join(state, "daemon");
+  await mkdir(daemonDir);
+  let requests = 0;
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch(request) {
+      if (new URL(request.url).pathname === "/v1/status") {
+        return Response.json({ version: DAEMON_CLI_VERSION });
+      }
+      requests++;
+      return Response.json({
+        projects: [removed, live].map((p) => ({
+          project_id: p.id,
+          repo_root: p.repoRoot,
+          name: p.name,
+          status: "running",
+        })),
+      });
+    },
+  });
+  try {
+    for (const flags of [[], ["--no-daemon", "--summary"]]) {
+      const result = await run(["--json", ...flags], { OFFLINE: "1" });
+      expect(result.code, result.stderr).toBe(0);
+      const rows = JSON.parse(result.stdout).projects;
+      expect(rows).toContainEqual(
+        expect.objectContaining({ project_id: removed.id, status: "missing" })
+      );
+      expect(rows).toContainEqual(
+        expect.objectContaining({ project_id: live.id, status: "unknown" })
+      );
+    }
+    expect(requests).toBeGreaterThan(0);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("a cached missing project directory under a live root avoids another engine read", async () => {
+  cwd = root;
+  const live = await project("no-config");
+  await rm(live.projectDir, { recursive: true });
+  await writeFile(registry, JSON.stringify({ version: 1, projects: [live] }));
+  const daemonDir = join(state, "daemon");
+  await mkdir(daemonDir);
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch: (request) =>
+      new URL(request.url).pathname === "/v1/status"
+        ? Response.json({ version: DAEMON_CLI_VERSION })
+        : Response.json({
+            projects: [
+              {
+                project_id: live.id,
+                name: live.name,
+                repo_root: live.repoRoot,
+                status: "missing",
+              },
+            ],
+          }),
+  });
+  try {
+    const result = await run(["--json"]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).projects[0]).toMatchObject({
+      project_id: live.id,
+      status: "missing",
+    });
+    expect(await Bun.file(join(root, "calls")).exists()).toBe(false);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("a cached Compose row gets the provider label from one read of the engine", async () => {
+  const registered = JSON.parse(await readFile(registry, "utf8")).projects;
+  const daemonDir = join(state, "daemon");
+  await mkdir(daemonDir);
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch: (request) =>
+      new URL(request.url).pathname === "/v1/status"
+        ? Response.json({ version: DAEMON_CLI_VERSION })
+        : Response.json({
+            projects: registered.map(
+              (p: { id: string; name: string; repoRoot: string }) => ({
+                project_id: p.id,
+                name: p.name,
+                repo_root: p.repoRoot,
+                status: "running",
+                engine: p.name === "compose-app" ? "compose" : "native",
+              })
+            ),
+          }),
+  });
+  try {
+    const result = await run(["--json"]);
+    expect(result.code, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout).projects;
+    expect(
+      rows.find((row: { name: string }) => row.name === "compose-app").provider
+    ).toBe("Docker Desktop");
+    expect(
+      rows.find((row: { name: string }) => row.name === "native-app").provider
+    ).toBeNull();
+    const calls = (await readFile(join(root, "calls"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line)[0])
+      .sort();
+    expect(calls).toEqual(["context", "info"]);
+  } finally {
+    await server.stop(true);
+  }
 });

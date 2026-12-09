@@ -64,6 +64,7 @@ import {
   NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
   nativePoolBootProvenEnded,
 } from "./native-ended-boot-owner.ts";
+import { nativeExecutableDigests } from "./native-executable-hash.ts";
 import {
   adaptNativeGcloudEnvironment,
   hasNativeGcloudCredentialMount,
@@ -193,6 +194,7 @@ import {
   nativeFailedServicesLabel,
   nativeFailureAfterStarted,
   nativeFailureRetryNotice,
+  nativeProjectPs,
 } from "./native-project-observe.ts";
 import {
   ensuredPlatformAccepted,
@@ -255,12 +257,26 @@ import {
   nativeRuntimeStatusStopped,
 } from "./native-project-runtime-up.ts";
 import { selectNativeEnvFile } from "./native-project-selection.ts";
+import {
+  classifyWokenServices,
+  extractWokenContainerIdentity,
+  isNativeWakeContainersChangedError,
+  isSleepingReceiptPhase,
+  matchesWokenContainerIdentity,
+  type WokenContainerIdentity,
+  waitForWokenReadiness,
+  wakeNativeProjectRun,
+} from "./native-project-sleep.ts";
 import { preflightNativeProjectSource } from "./native-project-source-preflight.ts";
 import {
   requireCapturedNativeSourceWithinLimit,
   requireNativeSourceWithinLimit,
 } from "./native-project-source-size.ts";
 import { requireNativeStaticStartReview } from "./native-project-start-preflight.ts";
+import {
+  nativePublishedPortReached,
+  waitPublishedPortsForward,
+} from "./native-published-port-ready.ts";
 import { recordNativeResourceOwner } from "./native-resource-runs.ts";
 import {
   reportNativeManagedRestartNotices,
@@ -548,6 +564,12 @@ type Dependencies = {
   classifyLostProvider: typeof classifyNativeLostProvider;
   /** How long a start waits for such an owner to go (HACK-2572). */
   endedBootOwnerWaitMs: number;
+  /**
+   * Whether a connection through one published loopback port reaches its
+   * service now, from the guest relay's acknowledgement; the ready line and
+   * `--wait` wait for it on every port (HACK-2860).
+   */
+  publishedPortReached: typeof nativePublishedPortReached;
 };
 const DEFAULTS: Dependencies = {
   prepare: prepareNativeProjectInput,
@@ -586,6 +608,7 @@ const DEFAULTS: Dependencies = {
   watchPool: watchNativeStartPool,
   classifyLostProvider: classifyNativeLostProvider,
   endedBootOwnerWaitMs: NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
+  publishedPortReached: nativePublishedPortReached,
 };
 /**
  * Reports forwarded source names and unset-reference notices for active services.
@@ -696,6 +719,31 @@ function foregroundStartFailure(opts: {
     return new NativeStartupCanceledError(opts.interruptedExit, true);
   }
   return httpsCleanupFailure(opts.httpsAcquisitionFailure, opts.error);
+}
+/**
+ * The stop request a failed foreground start ended with, if any. This start's
+ * own recorded request wins, with its exit code. A runtime request child that
+ * the same terminal signal ended can report before this process has run its
+ * own signal handler (HACK-3042): that child's stop signal is then the stop
+ * request, with the signal's exit code. The controller is left as it is, so a
+ * handler that runs later still counts as the first request, not as a forced
+ * stop.
+ */
+function foregroundStartStop(opts: {
+  readonly error: unknown;
+  readonly aborted: boolean;
+  readonly interruptedExit: number;
+}): { readonly requested: boolean; readonly interruptedExit: number } {
+  if (opts.aborted) {
+    return { requested: true, interruptedExit: opts.interruptedExit };
+  }
+  if (isNativeRuntimeStopError(opts.error)) {
+    return {
+      requested: true,
+      interruptedExit: opts.error.stopSignal === "SIGTERM" ? 143 : 130,
+    };
+  }
+  return { requested: false, interruptedExit: opts.interruptedExit };
 }
 function canceled(): Error {
   return new NativeStartupCanceledError();
@@ -2215,8 +2263,18 @@ async function selectNativeStartup(opts: {
           aws: opts.aws,
           gcloud: opts.gcloud,
         };
-  const extend = async (run: NativeProjectRun) => {
-    const extension = await selectNativeGraphExtension({ ...opts, run });
+  const extend = async (
+    run: NativeProjectRun,
+    onSleeping?: (sleeping: {
+      readonly services: string[];
+      readonly containers: WokenContainerIdentity | null;
+    }) => void
+  ) => {
+    const extension = await selectNativeGraphExtension({
+      ...opts,
+      run,
+      onSleeping,
+    });
     return extension
       ? {
           retained: run,
@@ -2224,6 +2282,7 @@ async function selectNativeStartup(opts: {
           selection,
           retainedFlags: [],
           extension,
+          wakeSleeping: undefined,
         }
       : undefined;
   };
@@ -2263,20 +2322,45 @@ async function selectNativeStartup(opts: {
         error instanceof NativeRuntimeRequestError &&
         error.nativeCode === "graph_foreground_owner_running"
       ) {
-        const selected = await extend(retained).catch((refusal: unknown) => {
+        let sleepingInfo:
+          | {
+              readonly services: string[];
+              readonly containers: WokenContainerIdentity | null;
+            }
+          | undefined;
+        const selected = await extend(retained, (sleeping) => {
+          sleepingInfo = sleeping;
+        }).catch((refusal: unknown) => {
           if (refusal instanceof HackCliError) {
             throw refusal;
           }
           return undefined;
         });
+        if (sleepingInfo !== undefined) {
+          return {
+            retained,
+            restore: undefined,
+            selection,
+            retainedFlags: [] as string[],
+            extension: undefined,
+            wakeSleeping: {
+              run: retained,
+              services: sleepingInfo.services,
+              containers: sleepingInfo.containers,
+            },
+          };
+        }
         if (selected) {
-          return selected;
+          return { ...selected, wakeSleeping: undefined };
         }
       }
       throw error;
     });
-    if ("extension" in preflight) {
+    if ("wakeSleeping" in preflight && preflight.wakeSleeping !== undefined) {
       return preflight;
+    }
+    if ("extension" in preflight) {
+      return { ...preflight, wakeSleeping: undefined };
     }
     retainedFlags = preflight.flags;
     await confirmRunningRetainedGraph({
@@ -2289,7 +2373,14 @@ async function selectNativeStartup(opts: {
     });
   }
   const restore = opts.restore ?? retained ?? undefined;
-  return { retained, restore, selection, retainedFlags, extension: undefined };
+  return {
+    retained,
+    restore,
+    selection,
+    retainedFlags,
+    extension: undefined,
+    wakeSleeping: undefined,
+  };
 }
 
 function nativeGraphStillStarting() {
@@ -2306,6 +2397,10 @@ async function selectNativeGraphExtension(opts: {
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
   readonly signal?: AbortSignal;
+  readonly onSleeping?: (sleeping: {
+    readonly services: string[];
+    readonly containers: WokenContainerIdentity | null;
+  }) => void;
 }) {
   const { run, planId, namespace } = opts.run;
   const askOwner = (timeoutMs: number) =>
@@ -2362,6 +2457,51 @@ async function selectNativeGraphExtension(opts: {
     snapshot.receipt.phase === "started-observed"
   ) {
     throw nativeGraphStillStarting();
+  }
+  if (isSleepingReceiptPhase(snapshot.receipt.phase)) {
+    const owner = await askOwner(15_000);
+    rejectStarting(owner);
+    if (
+      !(
+        isRecord(owner) &&
+        owner.ok === true &&
+        owner.run === run &&
+        owner.plan === planId &&
+        owner.phase === snapshot.receipt.phase &&
+        owner.foreground_alive === true &&
+        owner.runtime_verified === true &&
+        typeof owner.generation === "string" &&
+        SHA.test(owner.generation)
+      )
+    ) {
+      throw unconfirmed("a live foreground owner for the sleeping graph");
+    }
+    if (opts.onSleeping) {
+      const services: string[] = [];
+      const containerItems: { service: string; container: string | null }[] =
+        [];
+      if (isRecord(snapshot.receipt.resources)) {
+        for (const resource of Object.values(snapshot.receipt.resources)) {
+          if (
+            isRecord(resource) &&
+            resource.kind === "container" &&
+            typeof resource.key === "string"
+          ) {
+            services.push(resource.key);
+            containerItems.push({
+              service: resource.key,
+              container: typeof resource.id === "string" ? resource.id : null,
+            });
+          }
+        }
+      }
+      services.sort();
+      opts.onSleeping({
+        services,
+        containers: extractWokenContainerIdentity(containerItems),
+      });
+    }
+    return undefined;
   }
   if (snapshot.receipt.phase !== "ready-observed") {
     return undefined;
@@ -3663,19 +3803,160 @@ async function startNativeProjectAttempt(
       invoke: deps.invoke,
       signal: opts.signal,
     });
-  const { retained, restore, selection, retainedFlags, extension } =
-    await selectNativeStartupRecoveringStoppedPool({
-      select,
-      runtime: opts.runtime,
-      projectRoot: opts.scope.projectRoot,
-      invoke: deps.invoke,
-      recover: opts.recoverStoppedPool,
-      warn: deps.warn,
-      signal: opts.signal,
-      poolBootEnded: deps.poolBootEnded,
-      endedBootOwnerWaitMs: deps.endedBootOwnerWaitMs,
-    });
+  const {
+    retained,
+    restore,
+    selection,
+    retainedFlags,
+    extension,
+    wakeSleeping,
+  } = await selectNativeStartupRecoveringStoppedPool({
+    select,
+    runtime: opts.runtime,
+    projectRoot: opts.scope.projectRoot,
+    invoke: deps.invoke,
+    recover: opts.recoverStoppedPool,
+    warn: deps.warn,
+    signal: opts.signal,
+    poolBootEnded: deps.poolBootEnded,
+    endedBootOwnerWaitMs: deps.endedBootOwnerWaitMs,
+  });
   requireActiveStartup(opts.signal);
+  if (wakeSleeping) {
+    const expectedContainers = wakeSleeping.containers;
+    if (!expectedContainers) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (containers_changed).",
+      });
+    }
+    let woken: Awaited<ReturnType<typeof wakeNativeProjectRun>>;
+    try {
+      woken = await wakeNativeProjectRun({
+        runtime: opts.runtime,
+        projectRoot: opts.scope.projectRoot,
+        run: wakeSleeping.run.run,
+        expectedContainers,
+        invoke: deps.invoke,
+        signal: opts.signal,
+      });
+    } catch (error) {
+      if (isNativeWakeContainersChangedError(error)) {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message:
+            "Native project containers changed before wake; nothing was unpaused (containers_changed).",
+        });
+      }
+      throw error;
+    }
+    if (woken.run !== wakeSleeping.run.run) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but readiness could not be confirmed (run_changed).",
+      });
+    }
+    const observeWoken = () =>
+      nativeProjectPs({
+        runtime: opts.runtime,
+        scope: opts.scope,
+        includeReadiness: true,
+        invoke: deps.invoke,
+        signal: opts.signal,
+      });
+    let initialItems = woken.services;
+    let initialPhase: string | null = woken.phase;
+    if (!initialItems || initialItems.length === 0) {
+      const observed = await observeWoken();
+      if (observed.status === "observed" && observed.run !== woken.run) {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message:
+            "Native project woke from sleep, but live service states could not be confirmed (run_changed). Inspect with hack ps.",
+        });
+      }
+      if (
+        observed.status !== "observed" ||
+        !(
+          observed.phase === "ready-observed" ||
+          observed.phase === "started-observed"
+        ) ||
+        observed.items.length === 0
+      ) {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but live service states could not be confirmed (${observed.status}). Inspect with hack ps.`,
+        });
+      }
+      initialItems = observed.items;
+      initialPhase = observed.phase;
+    }
+    if (!matchesWokenContainerIdentity(initialItems, expectedContainers)) {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message:
+          "Native project woke from sleep, but live service states could not be confirmed (containers_changed). Inspect with hack ps.",
+      });
+    }
+    let postState = classifyWokenServices(initialItems, {
+      phase: initialPhase,
+    });
+    if (postState.kind === "partial") {
+      throw new HackCliError({
+        code: "E_STARTUP_INCOMPLETE",
+        message: `Native project woke from sleep, but these services are not running: ${postState.down.join(", ")}. Inspect with hack ps and run hack restart.`,
+      });
+    }
+    if (opts.waitForReady === true && postState.readiness === "warming") {
+      const waited = await waitForWokenReadiness({
+        expectedRun: woken.run,
+        expectedContainers,
+        initial: postState,
+        observe: observeWoken,
+        signal: opts.signal,
+      });
+      if (waited.kind === "partial") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but these services stopped before becoming ready: ${waited.down.join(", ")}. Inspect with hack ps and run hack restart.`,
+        });
+      }
+      if (waited.kind === "timeout") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but these services did not become ready before the --wait deadline: ${waited.warming.join(", ")}.`,
+        });
+      }
+      if (waited.kind === "unconfirmed") {
+        throw new HackCliError({
+          code: "E_STARTUP_INCOMPLETE",
+          message: `Native project woke from sleep, but readiness could not be confirmed (${waited.reason}).`,
+        });
+      }
+      postState = waited;
+    }
+    overlayTiming?.();
+    graph.onSelected?.(true, wakeSleeping.run);
+    graph.onReady?.(wakeSleeping.run);
+    await opts.onReady?.(
+      {
+        started: postState.started,
+        completed: postState.completed,
+        readiness: postState.readiness,
+        warming: postState.warming,
+      },
+      []
+    );
+    progress({
+      phase: "ready",
+      services: wakeSleeping.services,
+      run: wakeSleeping.run.run,
+      endpoints: [],
+    });
+    return 0;
+  }
   graph.onSelected?.(restore !== undefined, restore);
   const runtimeMetadata = nativeRuntimeMetadataSelected({
     selection: opts.runtimeMetadata,
@@ -3842,45 +4123,58 @@ async function startNativeProjectAttempt(
     // A detached owner hands the line to the launcher, as image notices do.
     notice: imageNoticeOr(deps.warn),
   });
-  if (!extension) {
-    await deps.prepareStorage(opts.scope);
-  }
   // A graph that captures source (bind mounts or a dependency cache) measures it
   // before hooks, image work or runtime start, so an oversized project refuses with
   // its size and largest paths. An image-only graph never reads source content.
-  await requireCapturedNativeSourceWithinLimit({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    services: specs,
-    profiles,
-    signal: opts.signal,
-    invoke: deps.invoke,
-    check: deps.sourceSize,
-  });
+  await Promise.all([
+    extension ? Promise.resolve() : deps.prepareStorage(opts.scope),
+    requireCapturedNativeSourceWithinLimit({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      services: specs,
+      profiles,
+      signal: opts.signal,
+      invoke: deps.invoke,
+      check: deps.sourceSize,
+    }),
+  ]);
+  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
+  const hashRelayArtifact = async (): Promise<string> => {
+    const artifactFile = Bun.file(artifact);
+    if (
+      !(await artifactFile.exists()) ||
+      artifactFile.size > 16 * 1024 * 1024 ||
+      artifactFile.size === 0
+    ) {
+      throw new ClosedCliError(
+        "Native foreground up requires the bundled hack-relay-guest artifact."
+      );
+    }
+    return createHash("sha256")
+      .update(new Uint8Array(await artifactFile.arrayBuffer()))
+      .digest("hex");
+  };
   // Refuse malformed or unacquirable references before hooks, VM or provider start.
-  const canonicalImages = await admitNativeProjectImages({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    specs,
-    signal: opts.signal,
-    invoke: deps.invoke,
-  });
+  const [imagesResult, artifactHashResult] = await Promise.allSettled([
+    admitNativeProjectImages({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      specs,
+      signal: opts.signal,
+      invoke: deps.invoke,
+    }),
+    hashRelayArtifact(),
+  ]);
+  if (imagesResult.status === "rejected") {
+    throw imagesResult.reason;
+  }
+  const canonicalImages = imagesResult.value;
   requireActiveStartup(opts.signal);
   const minimumBridges = initialized ? activeBridges : bridgeCapacity;
-  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
-  const artifactFile = Bun.file(artifact);
-  if (
-    !(await artifactFile.exists()) ||
-    artifactFile.size > 16 * 1024 * 1024 ||
-    artifactFile.size === 0
-  ) {
-    throw new ClosedCliError(
-      "Native foreground up requires the bundled hack-relay-guest artifact."
-    );
+  if (artifactHashResult.status === "rejected") {
+    throw artifactHashResult.reason;
   }
-  const artifactHash = createHash("sha256")
-    .update(new Uint8Array(await artifactFile.arrayBuffer()))
-    .digest("hex");
+  const artifactHash = artifactHashResult.value;
   preflightTiming?.();
   const stopSignals = nativeForegroundStopSignals(opts);
   opts.onStopSignals?.();
@@ -4625,6 +4919,26 @@ async function startNativeProjectAttempt(
               invoke: deps.invoke,
             });
           };
+          // Ready requires each published port to reach its service, proven by
+          // the guest relay's acknowledgement, within the start's own budget.
+          const publishedPortsReached = (stopped: () => boolean) =>
+            waitPublishedPortsForward({
+              ports: reviewedNativeLoopbackPorts(review.report.plan),
+              stopped,
+              signal: controller.signal,
+              deadlineMs: Math.max(
+                0,
+                servicesRequestedAt + budgetSeconds * 1000 - performance.now()
+              ),
+              probe: (port, signal) =>
+                deps.publishedPortReached({
+                  runtime: opts.runtime,
+                  invoke: deps.invoke,
+                  run,
+                  port,
+                  signal,
+                }),
+            });
           // After a started return: the owner reported every goal met and
           // released the provider lease, so HTTPS is taken now, the routes are
           // checked and the run is reported ready.
@@ -4672,6 +4986,15 @@ async function startNativeProjectAttempt(
                 review.report.plan,
                 routes.services
               );
+              // A started container and a bound host publisher do not prove the
+              // service listens: ready waits for one connection to reach it.
+              const stopped = () =>
+                serveSettled || httpsClosing || controller.signal.aborted;
+              const reached = await publishedPortsReached(stopped);
+              // A run that went down meanwhile is not reported ready.
+              if (!reached || stopped()) {
+                return;
+              }
               progress({
                 phase: "all-ready",
                 elapsedMs: performance.now() - servicesRequestedAt,
@@ -4701,6 +5024,23 @@ async function startNativeProjectAttempt(
             servicesRequested = true;
             graph.onRequested?.();
             reviewTiming?.();
+            // Warm the TLA-checked executable digest cache while the runtime
+            // starts containers so HTTPS lease acquisition hits warm entries.
+            if (opts.https && routes.services.size > 0) {
+              const warmRefused = () => new Error("native_https_digest_warm");
+              void Promise.allSettled([
+                nativeExecutableDigests.sha256(process.execPath, {
+                  refused: warmRefused,
+                }),
+                nativeExecutableDigests.sha256(opts.runtime.binary, {
+                  refused: warmRefused,
+                }),
+                nativeExecutableDigests.sha256(opts.https.caddyBinary, {
+                  refused: warmRefused,
+                  singleLink: true,
+                }),
+              ]);
+            }
             code = await deps.serve({
               runtime: opts.runtime,
               projectRoot: opts.scope.projectRoot,
@@ -4826,6 +5166,10 @@ async function startNativeProjectAttempt(
                     review.report.plan,
                     routes.services
                   );
+                  // `--wait` is ready only once each published port reaches its
+                  // service, not when its host publisher is bound (HACK-2860).
+                  await publishedPortsReached(() => controller.signal.aborted);
+                  requireActiveStartup(controller.signal);
                 }
                 if (httpsFailure) {
                   throw httpsFailure;
@@ -5105,12 +5449,17 @@ async function startNativeProjectAttempt(
       }
       throw nativeStartOutcomeUnknown();
     }
+    const stop = foregroundStartStop({
+      error,
+      aborted: controller.signal.aborted,
+      interruptedExit: stopSignals.interruptedExit(),
+    });
     throw foregroundStartFailure({
       error,
-      stopRequested: controller.signal.aborted,
+      stopRequested: stop.requested,
       servicesRequested,
       httpsAcquisitionFailure,
-      interruptedExit: stopSignals.interruptedExit(),
+      interruptedExit: stop.interruptedExit,
     });
   } finally {
     cancelAwsExpiry?.();

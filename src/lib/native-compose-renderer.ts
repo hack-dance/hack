@@ -66,6 +66,8 @@ const PLAN_FIELDS = {
   host: true,
   routes: true,
   open: true,
+  dev_host: true,
+  oauth: true,
   host_bindings: true,
   selected_profiles: true,
   storage: true,
@@ -114,15 +116,78 @@ type PreparedCompose = {
   readonly sourceRoot: string;
 };
 
-/** Fixed failures never include authored strings, supplied values, or a partial private document. */
+/**
+ * Where a render refusal is (HACK-3015): the workload, by its validated name,
+ * and, when one field is known, the field and its closed value. Never a
+ * supplied value, path or command.
+ */
+export type NativeComposeRenderSubject = {
+  readonly workload: string;
+  readonly kind: "service" | "job";
+  /** The refused field under the workload, dotted (`readiness.kind`). */
+  readonly field?: string;
+  /** The field's value when it is one of the schema's closed options. */
+  readonly value?: string;
+};
+
+/** Fixed failures never include supplied values or a partial private document. */
 export class NativeComposeRenderError extends Error {
   readonly code: string;
+  readonly subject?: NativeComposeRenderSubject;
 
-  constructor(code: string) {
+  constructor(code: string, subject?: NativeComposeRenderSubject) {
     super("Native Compose rendering refused; no document was produced.");
     this.name = "NativeComposeRenderError";
     this.code = code;
+    if (subject) {
+      this.subject = subject;
+    }
   }
+}
+
+/**
+ * Readiness kinds the schema accepts that the Compose backend does not run:
+ * it runs only `exec`, a command inside the container.
+ */
+const COMPOSE_UNSUPPORTED_READINESS = new Set(["http", "tcp"]);
+
+/**
+ * Each service and job, in name order, whose readiness kind the Compose
+ * backend does not run (`http`, `tcp`; HACK-3015). Pure: `hack config
+ * validate` reports the same list before `hack up` refuses it. A plan of
+ * another shape gives an empty list; the renderer refuses it for that.
+ */
+export function nativeComposeUnsupportedReadiness(
+  plan: unknown
+): readonly NativeComposeRenderSubject[] {
+  if (!isRecord(plan)) {
+    return [];
+  }
+  const found: NativeComposeRenderSubject[] = [];
+  for (const kind of ["service", "job"] as const) {
+    const workloads = plan[kind === "service" ? "services" : "jobs"];
+    if (!isRecord(workloads)) {
+      continue;
+    }
+    for (const name of Object.keys(workloads).sort()) {
+      const workload = workloads[name];
+      const check = isRecord(workload) ? workload.readiness : undefined;
+      if (
+        named(name) &&
+        isRecord(check) &&
+        typeof check.kind === "string" &&
+        COMPOSE_UNSUPPORTED_READINESS.has(check.kind)
+      ) {
+        found.push({
+          workload: name,
+          kind,
+          field: "readiness.kind",
+          value: check.kind,
+        });
+      }
+    }
+  }
+  return found;
 }
 
 export type PrivateNativeComposeDocument = {
@@ -296,6 +361,18 @@ function prepare(opts: NativeComposeInputs): PreparedCompose {
   unsupportedOwners(plan, opts.beforeHooksOwned === true, files !== undefined);
   const services = workloadMap(plan.services);
   const jobs = workloadMap(plan.jobs);
+  // HACK-3015: name the first workload whose readiness the Compose backend
+  // does not run, before any other workload check.
+  const readinessRefusal = nativeComposeUnsupportedReadiness({
+    services,
+    jobs,
+  })[0];
+  if (readinessRefusal) {
+    throw new NativeComposeRenderError(
+      "E_COMPOSE_READINESS_UNSUPPORTED",
+      readinessRefusal
+    );
+  }
   assert(
     Object.keys(services).every((name) => !Object.hasOwn(jobs, name)),
     "E_COMPOSE_NAMESPACE"
@@ -369,17 +446,22 @@ function renderSelected(
       if (privateValues !== undefined) {
         assert(values !== undefined, "E_COMPOSE_ENV_NAMESPACE");
       }
-      return [
-        name,
-        renderWorkload({
-          workload,
+      const kind = Object.hasOwn(services, name) ? "service" : "job";
+      try {
+        return [
           name,
-          kind: Object.hasOwn(services, name) ? "service" : "job",
-          context,
-          bindings,
-          values,
-        }),
-      ];
+          renderWorkload({ workload, name, kind, context, bindings, values }),
+        ];
+      } catch (error: unknown) {
+        // HACK-3015: a refusal inside one workload names that workload.
+        if (error instanceof NativeComposeRenderError && !error.subject) {
+          throw new NativeComposeRenderError(error.code, {
+            workload: name,
+            kind,
+          });
+        }
+        throw error;
+      }
     })
   );
 }
@@ -809,6 +891,16 @@ function command(value: unknown, entrypoint: boolean): string[] {
     : ["/bin/sh", "-c", tagged.shell];
 }
 
+/** True for an authored `{ shell }` command or entrypoint; `command` validates its shape. */
+function shellForm(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.hasOwn(value, "shell")
+  );
+}
+
 function processPolicy(
   workload: Record<string, unknown>,
   output: JsonObject
@@ -816,6 +908,10 @@ function processPolicy(
   if (Object.hasOwn(workload, "init")) {
     assert(typeof workload.init === "boolean", "E_COMPOSE_PROCESS");
     output.init = workload.init;
+  } else if (shellForm(workload.command) || shellForm(workload.entrypoint)) {
+    // `/bin/sh -c` as process 1 neither forwards the stop signal nor exits on it, so
+    // every stop would wait out the grace period. An authored `init` always wins.
+    output.init = true;
   }
   if (Object.hasOwn(workload, "shutdown")) {
     const shutdown = record(workload.shutdown);

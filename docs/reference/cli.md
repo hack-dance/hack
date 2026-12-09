@@ -285,7 +285,7 @@ hack project task <subcommand> [options]
 
 ## `hack init`
 
-Initialize a repo (generate .hack/ with compose + config)
+Initialize a repo (generate native-format .hack/hack.config.json)
 
 ### Usage
 
@@ -298,14 +298,16 @@ hack init [options]
 | Option | Description |
 | --- | --- |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
-| `--manual` | Skip discovery and define services manually (or generate a minimal compose in --auto) |
+| `--manual` | Skip discovery and define services manually (or generate a minimal scaffold in --auto) |
 | `--auto` | Run non-interactive init with sensible defaults |
 | `--name <slug>` | Project slug (default: repo name) |
 | `--dev-host <host>` | DEV_HOST override (new projects use global default_domain, or hack.local) |
 | `--oauth` | Enable OAuth-safe alias host |
 | `--oauth-tld <tld>` | OAuth alias TLD override (default: gy) |
-| `--no-discovery` | Skip discovery and generate a minimal compose |
-| `--with <claude|codex>` | After init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
+| `--no-discovery` | Skip discovery and generate a minimal scaffold |
+| `--compose` | Legacy: write the Compose-format layout (.hack/docker-compose.yml plus settings-only .hack/hack.config.json) |
+| `--native` | Compatibility alias (default): write the native-format project file (.hack/hack.config.json with schema_version) |
+| `--with <claude|codex>` | With --compose: after init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -399,7 +401,7 @@ hack down [options]
 | `--service <name>` | Stop only this local Compose service, keeping its containers and project resources |
 | `--timeout <seconds>` | Compose backend: container stop timeout in seconds (0-600) passed to docker compose down --timeout |
 | `--prune-caches` | After down, remove confirmed Compose-owned disposable cache volumes |
-| `--remove-data` | Native backend: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
+| `--remove-data` | Native backend, or a native-format project on Compose: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
 | `--yes` | Confirm --prune-caches or --remove-data without prompting |
 | `--json` | Output JSON (machine-readable) |
 | `--progress` | With --json: stream ndjson progress lines before the result envelope (Compose backend) |
@@ -911,7 +913,7 @@ hack logs [service] [options]
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--expect-compose-project <name>` | Require this exact local Compose project |
-| `--follow, -f` | Follow logs (default for `hack logs`) |
+| `--follow, -f` | Follow logs. Default in a terminal; without a TTY or with --no-interactive, logs print and exit unless --follow is given |
 | `--no-follow` | Print logs and exit (do not follow) |
 | `--tail <n>` | Tail last N log lines (default: 200) |
 | `--pretty` | Pretty-print logs (best-effort JSON parsing + formatting) |
@@ -1123,9 +1125,11 @@ hack config <subcommand> [options]
 
 | Command | Summary |
 | --- | --- |
-| `hack config get <key>` | Read a value from hack.config.json |
-| `hack config set <key> <value>` | Update a value in hack.config.json |
+| `hack config get <key>` | Read a config value |
+| `hack config set <key> <value>` | Update a config value |
+| `hack config show` | Show Compose project config, layers, routes and env provenance |
 | `hack config validate` | Validate project configuration without starting workloads |
+| `hack config apply` | Apply a validated Compose project config patch from stdin |
 | `hack config plan` | Inspect native environment binding completeness without decrypting or starting workloads |
 | `hack config import` | Preview a bounded legacy config and Compose conversion without writes |
 | `hack config adopt` | Explicitly adopt a stopped, verified existing Compose instance |
@@ -1140,13 +1144,15 @@ hack config <subcommand> [options]
 
 ## `hack config get <key>`
 
-Read a value from hack.config.json
+Read a config value
 
 ### Usage
 
 ```bash
 hack config get <key> [options]
 ```
+
+Use runtime.engine --json to read the configured and active engine. Native is an Apple Silicon preview.
 
 ### Arguments
 
@@ -1161,19 +1167,22 @@ hack config get <key> [options]
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--global` | Read/write global ~/.hack/hack.config.json |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
 
 ## `hack config set <key> <value>`
 
-Update a value in hack.config.json
+Update a config value
 
 ### Usage
 
 ```bash
 hack config set <key> <value> [options]
 ```
+
+Set runtime.engine to compose or native (Apple Silicon preview). Stop running projects on the old engine first. Volumes and images stay with their original engine.
 
 ### Arguments
 
@@ -1189,6 +1198,29 @@ hack config set <key> <value> [options]
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--global` | Read/write global ~/.hack/hack.config.json |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+## `hack config show`
+
+Show Compose project config, layers, routes and env provenance
+
+### Usage
+
+```bash
+hack config show [options]
+```
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
+| `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -1203,7 +1235,7 @@ Validate project configuration without starting workloads
 hack config validate [options]
 ```
 
-Uses the matching bundled Rust compiler. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With HACK_RUNTIME_BACKEND=native, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode reads env values, writes state, or starts workloads.
+With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). With the Compose backend selected, a native-format project with an http or tcp readiness check is reported as not starting there yet, naming the service (compose_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
 
 ### Options
 
@@ -1212,7 +1244,31 @@ Uses the matching bundled Rust compiler. Without --file, discovers a Compose or 
 | `--file <path>` | Validate only this native project JSON file, without discovery or local overrides |
 | `--profile <names>` | Comma-separated declared native profiles |
 | `--domain <suffix>` | Select the generated native routing domain suffix |
+| `--stdin` | Read a JSON Compose config patch from stdin and check it (requires --json; not with --file, --profile or --domain) |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
+| `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+## `hack config apply`
+
+Apply a validated Compose project config patch from stdin
+
+### Usage
+
+```bash
+hack config apply [options]
+```
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
@@ -1229,7 +1285,7 @@ Inspect native environment binding completeness without decrypting or starting w
 hack config plan [options]
 ```
 
-Resolves the native project, permitted local env selection and routing preview, then inspects managed-env names, winning scopes and secret flags. Managed YAML is parsed by its existing owner; keys and values are never decrypted or returned. Required unresolved refs return a nonzero exit. This experimental report does not establish runtime admission or enable native execution; use config validate for validation without managed-document reads.
+Resolves the native project, permitted local env selection and routing preview, then inspects managed-env names, winning scopes and secret flags. Managed YAML is parsed by its existing owner; keys and values are never decrypted or returned. Required unresolved refs return a nonzero exit; --json lists each one per service or job in missing_env_references (names only). This experimental report does not establish runtime admission or enable native execution; use config validate for validation without managed-document reads.
 
 ### Options
 
@@ -1277,7 +1333,7 @@ Explicitly adopt a stopped, verified existing Compose instance
 hack config adopt [options]
 ```
 
-Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Local inheritance, generated overrides and container recreation remain unsupported.
+Qualifies a strict static legacy subset with exact existing data volumes. --dry-run reports fields without writes. Adoption journals the stopped format switch and holds original files for rollback; retained-container commands never create replacement data. Requires an upgraded launcher and the Compose backend, also for --dry-run; on another backend, rerun with HACK_RUNTIME_BACKEND=compose. Verified linked Git checkouts retain explicit existing identities. Containers started by 'hack up' keep the generated overrides they record: Hack's internal override in its home and the runtime and env overrides in .hack/.internal, each bound as preparation found it. Any other override file, local inheritance and container recreation remain unsupported.
 
 ### Options
 
@@ -2144,7 +2200,7 @@ hack resources remove <id> [options]
 
 ## `hack native`
 
-Set up or recover the opt-in native runtime
+Set up or recover the native runtime
 
 ### Usage
 
@@ -2157,6 +2213,7 @@ hack native <subcommand> [options]
 | Command | Summary |
 | --- | --- |
 | `hack native setup` | Download and prepare the pinned native runtime for this home |
+| `hack native prepare-share` | Prepare a project folder for the native pool's next boot |
 | `hack native recover` | Recover this home's native runtime after an interrupted or failed start |
 | `hack native temp-aliases` | List dangling native provider HOME aliases |
 | `hack native disk-usage` | Show host disk usage for the selected native home |
@@ -2195,6 +2252,28 @@ Verifies and resumes pinned downloads without starting a VM: the VM provider, th
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
 
+## `hack native prepare-share`
+
+Prepare a project folder for the native pool's next boot
+
+### Usage
+
+```bash
+hack native prepare-share [options]
+```
+
+Add this checkout's granted source share to an existing development pool without starting its services. Stops a running pool only if it is idle and the share is missing. Run once per additional folder before starting the projects together.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
 ## `hack native recover`
 
 Recover this home's native runtime after an interrupted or failed start
@@ -2205,7 +2284,7 @@ Recover this home's native runtime after an interrupted or failed start
 hack native recover [options]
 ```
 
-Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind, records the stopped state, and then a normal hack up starts again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.
+Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind and records the stopped state so you can start the project again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.
 
 ### Options
 
@@ -2319,12 +2398,13 @@ hack doctor [options]
 
 | Option | Description |
 | --- | --- |
+| `--install-checks` | Inspect CLI selection, desktop compatibility, hackd and global stack ownership without starting services |
 | `--disk` | Audit host file usage for the selected native home without starting the pool |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--fix` | Attempt safe auto-remediations (network + CoreDNS + CA) |
 | `--include-unverified-volumes` | With --fix, include native aliases whose volume may be unmounted |
 | `--machine` | Observe machine checks only, without discovering a project or repairing state |
-| `--only <id>` | With --fix, select exactly one allowlisted repair: 'hack gitignore' (needs --yes) or 'polling watchers' (shows the diff; --yes applies it) |
+| `--only <id>` | With --fix, preview one install-* finding, 'hack gitignore' (needs --yes) or 'polling watchers' (preview; --yes applies). --yes can clear stale daemon files or reconcile an older owned hackd. |
 | `--yes` | Consent to the one repair selected with --fix --only |
 | `--migrate-env-config` | Migrate legacy hack.env.json/.env state to the new env config files |
 | `--accept-tracked-env-changes` | With --migrate-env-config and no prompt, allow deleting or editing git-tracked files (hack.env.json, the Compose file) |
@@ -3642,7 +3722,7 @@ Alias for env add
 hack env set [key] [value] [options]
 ```
 
-Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments.
+Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments. With --ref, `hack env set --ref KEY=<reference>` stores a reference to a secret in an outside secret store instead of a value.
 
 ### Arguments
 
@@ -3659,6 +3739,7 @@ Same value rules as `hack env add`: pipe secrets with --value-stdin or use the h
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
+| `--ref` | Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider |
 | `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
@@ -3938,6 +4019,7 @@ Run a one-off command on the host with the selected Hack env overlay injected. U
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--scope <global|service>` | Resolve values for one env scope while still running the command on the host |
+| `--service <global|service>` | Same as --scope: the name `hack env` commands use |
 | `--target <host|compose>` | Env view for host commands (default: host rewrites container-oriented addresses for local host execution) |
 | `--shell <command>` | Run a shell command string via /bin/sh -lc after env injection so `$VAR` expansion happens inside the child shell |
 | `--timeout <seconds>` | Bound a non-TTY host command; terminate its process group and return 124 on expiry |
@@ -3966,6 +4048,7 @@ Start an interactive host shell with the selected Hack env overlay injected. Use
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--scope <global|service>` | Resolve values for one env scope while still running the command on the host |
+| `--service <global|service>` | Same as --scope: the name `hack env` commands use |
 | `--target <host|compose>` | Env view for host commands (default: host rewrites container-oriented addresses for local host execution) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |

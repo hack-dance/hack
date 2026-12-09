@@ -1,8 +1,8 @@
 import { realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
-
 import { YAML } from "bun";
+import { readAuthoredProjectEngine } from "../cli/runtime-engine-selection.ts";
 import {
   PROJECT_COMPOSE_FILENAME,
   PROJECT_CONFIG_FILENAME,
@@ -37,17 +37,26 @@ import {
   composeServiceActivation,
 } from "./compose-service-activation.ts";
 import { composeServiceReadiness } from "./compose-service-readiness.ts";
+import { readGlobalConfig } from "./config.ts";
+import {
+  ENGINE_CONFIG_KEY,
+  type EngineSelection,
+  parseRuntimeEngine,
+  runtimeEngineScope,
+  selectRuntimeEngine,
+} from "./runtime-engine.ts";
 
 // biome-ignore lint/performance/noBarrelFile: Preserve the existing project policy serializer import contract.
 export { serializeProjectAutostart } from "./autostart-view.ts";
 
-import { pathExists, readTextFile } from "./fs.ts";
+import { pathExists, pathIsMissing, readTextFile } from "./fs.ts";
 import {
   type GitWorktreeListEntry,
   listGitWorktrees,
   resolveGitRepositoryIdentity,
 } from "./git-worktree.ts";
 import { isRecord } from "./guards.ts";
+import { nativeComposeListingRuntime } from "./native-compose-listing.ts";
 import { withProcessDeadline } from "./process-deadline.ts";
 import {
   type ProjectConfig,
@@ -59,6 +68,7 @@ import {
 } from "./project.ts";
 import {
   assertLegacyProjectInputFamily,
+  nativeProjectFileAtRoot,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import { normalizeProjectName } from "./project-name.ts";
@@ -71,6 +81,10 @@ import {
   type ProjectRemoteStatus,
   projectRemoteStatuses,
 } from "./project-remote-status.ts";
+import {
+  type NativeProjectListing,
+  readNativeProjectListing,
+} from "./project-settings.ts";
 import type { ServiceReadiness } from "./project-state.ts";
 import type {
   RegisteredProject,
@@ -80,11 +94,14 @@ import { selectRegisteredProjectByName } from "./projects-registry.ts";
 import {
   countRunningServices,
   type RuntimeProject,
+  type RuntimeService,
   serializeRuntimeProject,
 } from "./runtime-projects.ts";
 import { exec, findExecutableInPath } from "./shell.ts";
 
 const NATIVE_OBSERVATION_CONCURRENCY = 4;
+/** The role the native renderer records on each container: `service` or `job`. */
+const NATIVE_WORKLOAD_LABEL = "io.hack.native-config.workload";
 
 export type BranchRuntime = {
   readonly branch: string;
@@ -158,6 +175,8 @@ export type ProjectLifecycleView = {
 };
 
 export type ProjectView = {
+  readonly engineSelection?: EngineSelection;
+  readonly configuredEngine?: "compose" | "native";
   readonly remotes?: readonly ProjectRemoteStatus[];
   readonly observation?: ProjectObservation;
   readonly serviceActivation?: ComposeServiceActivation;
@@ -175,6 +194,13 @@ export type ProjectView = {
   readonly serviceHosts: Readonly<Record<string, readonly string[]>> | null;
   readonly runtimeConfigured: boolean | null;
   readonly runtimeStatus: ProjectRuntimeStatus;
+  /**
+   * `native` for a registered native-format project read from its project
+   * file (HACK-3022). On the Compose engine its runtime is the saved
+   * instance's owned containers; on the native engine its state comes from the
+   * native observation. Absent for a Compose-format project.
+   */
+  readonly projectFormat?: "native";
   readonly inputDiagnostic?: {
     readonly code: ProjectInputSelectionError["code"];
     readonly message: string;
@@ -246,13 +272,19 @@ export async function buildProjectViews(
       name: opts.filter,
     });
   }
-  const names = new Set<string>();
-  for (const p of opts.registryProjects) {
-    names.add(p.name);
+  const registrationsByName = new Map<string, number>();
+  for (const project of opts.registryProjects) {
+    registrationsByName.set(
+      project.name,
+      (registrationsByName.get(project.name) ?? 0) + 1
+    );
   }
+  const rows: { name: string; catalog?: CheckoutCatalog }[] = [];
   if (opts.includeUnregistered) {
     for (const runtimeProject of opts.runtime) {
-      names.add(runtimeProject.project);
+      if (!registrationsByName.has(runtimeProject.project)) {
+        rows.push({ name: runtimeProject.project });
+      }
     }
   }
   const muxSessions = opts.muxSessions ?? (await listMuxSessions());
@@ -260,27 +292,25 @@ export async function buildProjectViews(
   // The desktop daemon request has a 3-second budget. Share one smaller
   // Git deadline across projects so a slow checkout cannot starve the list.
   const gitDeadline = performance.now() + 800;
-  const catalogs = new Map<string, CheckoutCatalog>();
   const checkoutOwners = new Map<string, string>();
   // A checkout registered directly takes precedence over a linked checkout
   // recorded by another registration.
   for (const registration of opts.registryProjects) {
-    checkoutOwners.set(canonicalPath(registration.repoRoot), registration.name);
-    checkoutOwners.set(
-      canonicalPath(registration.projectDir),
-      registration.name
-    );
+    checkoutOwners.set(canonicalPath(registration.repoRoot), registration.id);
+    checkoutOwners.set(canonicalPath(registration.projectDir), registration.id);
   }
   for (const registration of opts.registryProjects) {
     const catalog = await describeCheckoutCatalog({
       registration,
       deadline: gitDeadline,
     });
-    catalogs.set(registration.name, catalog);
+    rows.push({ name: registration.name, catalog });
     indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: true });
   }
-  for (const catalog of catalogs.values()) {
-    indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: false });
+  for (const { catalog } of rows) {
+    if (catalog) {
+      indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: false });
+    }
   }
   const runtimeOwners = new Map(
     opts.runtime.map((runtime) => [
@@ -293,8 +323,16 @@ export async function buildProjectViews(
   // Interpolated names use local Compose config. Share a budget across the
   // entire snapshot, independently of the Git discovery budget.
   const composeDeadline = Date.now() + COMPOSE_PROJECT_NAME_TIMEOUT_MS;
+  const environment = process.env.HACK_RUNTIME_BACKEND;
+  const global = parseRuntimeEngine(environment?.trim())
+    ? undefined
+    : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
+  const selectEngine = (project: ProjectView["configuredEngine"]) =>
+    selectRuntimeEngine({ environment, project, global });
   const out: ProjectView[] = [];
-  for (const name of [...names].sort((a, b) => a.localeCompare(b))) {
+  for (const { name, catalog } of rows.sort((a, b) =>
+    a.name.localeCompare(b.name)
+  )) {
     if (
       opts.filter &&
       normalizeProjectName(name) !== normalizeProjectName(opts.filter)
@@ -302,7 +340,6 @@ export async function buildProjectViews(
       continue;
     }
 
-    const catalog = catalogs.get(name);
     if (catalog) {
       out.push(
         await buildRegisteredProjectView({
@@ -313,13 +350,17 @@ export async function buildProjectViews(
             runtimeByProjectDir.get(
               canonicalPath(catalog.registration.projectDir)
             ) ?? [],
-          runtimeByName,
           allRuntime: opts.runtime.filter((runtime) => {
             const owner = runtimeOwners.get(runtime);
-            return owner === undefined || owner === name;
+            // Preserve legacy name matching only when the registration is unique.
+            return owner === undefined
+              ? registrationsByName.get(name) === 1
+              : owner === catalog.registration.id;
           }),
+          runtime: opts.runtime,
           runtimeOk: opts.runtimeOk,
           muxSessions,
+          selectEngine,
         })
       );
       continue;
@@ -352,7 +393,6 @@ export async function buildProjectViews(
   const visible = out.filter(
     (view) => view.kind === "registered" || !nestedRuntimeNames.has(view.name)
   );
-  const nativeSelected = process.env.HACK_RUNTIME_BACKEND?.trim() === "native";
   const observed: ProjectView[] = [];
   // Native status reads own subprocesses; keep registry size from becoming fan-out.
   for (
@@ -365,16 +405,28 @@ export async function buildProjectViews(
         visible
           .slice(offset, offset + NATIVE_OBSERVATION_CONCURRENCY)
           .map(async (view) => {
+            const selection =
+              view.kind === "registered"
+                ? selectEngine(view.configuredEngine)
+                : selectRuntimeEngine({});
             const base = projectObservation({
               view,
-              runtimeOk: opts.runtimeOk,
-              nativeSelected,
+              // An unverified native-format instance reports no state.
+              runtimeOk: opts.runtimeOk && view.runtimeStatus !== "unknown",
+              nativeSelected: selection.engine === "native",
             });
             const observation =
               opts.observeNative && base.backend === "native"
-                ? await observeNativeProject({ view })
+                ? await runtimeEngineScope.run(selection, () =>
+                    observeNativeProject({ view })
+                  )
                 : base;
-            return { ...view, observation };
+            return {
+              ...view,
+              ...nativeFormatObservedStatus({ view, observation }),
+              observation,
+              engineSelection: selection,
+            };
           })
       ))
     );
@@ -386,13 +438,15 @@ function resolveRegisteredRuntime(opts: {
   readonly registration: RegisteredProject;
   readonly baseName: string | null;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
-  readonly runtimeByName: ReadonlyMap<string, RuntimeProject>;
+  readonly allRuntime: readonly RuntimeProject[];
 }): RuntimeProject | null {
   for (const name of new Set([opts.baseName, opts.registration.name])) {
     if (name === null) {
       continue;
     }
-    const runtime = opts.runtimeByName.get(name);
+    const runtime = opts.allRuntime.find(
+      (candidate) => candidate.project === name
+    );
     if (
       runtime &&
       (!runtime.workingDir ||
@@ -417,10 +471,14 @@ async function buildRegisteredProjectView(opts: {
   readonly catalog: CheckoutCatalog;
   readonly composeDeadline: number;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
-  readonly runtimeByName: ReadonlyMap<string, RuntimeProject>;
   readonly allRuntime: readonly RuntimeProject[];
+  /** The whole snapshot: a native-format instance runs under a generated name. */
+  readonly runtime: readonly RuntimeProject[];
   readonly runtimeOk: boolean;
   readonly muxSessions: readonly MuxSession[];
+  readonly selectEngine: (
+    project: ProjectView["configuredEngine"]
+  ) => EngineSelection;
 }): Promise<ProjectView> {
   const { catalog } = opts;
   const registration = catalog.original;
@@ -432,17 +490,38 @@ async function buildRegisteredProjectView(opts: {
     if (!(error instanceof ProjectInputSelectionError)) {
       throw error;
     }
-    return buildUnavailableProjectView({
+    const nativeBranchRuntime =
+      error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
+        ? await describeAuthoredNativeBranchInstances({ registration })
+        : [];
+    const view = buildUnavailableProjectView({
       name: opts.name,
       registration,
       error,
-      nativeBranchRuntime:
-        error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
-          ? await describeAuthoredNativeBranchInstances({
-              registration,
-            })
-          : [],
+      nativeBranchRuntime,
     });
+    if (error.code !== "E_NATIVE_PROJECT_UNSUPPORTED") {
+      return view;
+    }
+    // The selected native file: hack.project.json or a native hack.config.json.
+    const nativeFile = await nativeProjectFileAtRoot({
+      projectRoot: registration.repoRoot,
+    }).catch(() => null);
+    const listing = nativeFile
+      ? await readNativeProjectListing(nativeFile)
+      : null;
+    if (listing) {
+      return await buildNativeFormatProjectView({
+        ...opts,
+        listing,
+        nativeBranchRuntime,
+      });
+    }
+    // An unreadable file keeps the refusal and its engine setting, if any.
+    const configuredEngine = nativeFile
+      ? await readAuthoredProjectEngine(nativeFile).catch(() => undefined)
+      : undefined;
+    return { ...view, configuredEngine };
   }
   const { projectDirOk } = catalog;
   const composeFile = resolve(
@@ -556,6 +635,7 @@ async function buildRegisteredProjectView(opts: {
     repoRoot: registration.repoRoot,
     projectDir: registration.projectDir,
     ownership: config && !config.parseError ? config.ownership : null,
+    configuredEngine: parseRuntimeEngine(config?.runtimeEngineSetting),
     ...(remotes.length > 0 ? { remotes } : {}),
     definedServices,
     serviceReadiness: composeDefinition?.readiness,
@@ -802,10 +882,20 @@ function indexLinkedCheckoutOwners(opts: {
     for (const path of [checkout.root, checkout.projectDir]) {
       const key = canonicalPath(path);
       if (!opts.checkoutOwners.has(key)) {
-        opts.checkoutOwners.set(key, registration.name);
+        opts.checkoutOwners.set(key, registration.id);
       }
     }
   }
+}
+
+/** Used by fresh and cached listings to recognize a missing checkout. */
+export async function registeredProjectDirPresent(
+  registration: RegisteredProject
+): Promise<boolean> {
+  return (
+    !(await pathIsMissing(registration.repoRoot)) &&
+    (await pathExists(registration.projectDir))
+  );
 }
 
 /** Extend only this observation's checkout catalog. The registry payload stays as saved. */
@@ -814,7 +904,7 @@ async function describeCheckoutCatalog(opts: {
   readonly deadline: number;
 }): Promise<CheckoutCatalog> {
   const { registration } = opts;
-  const projectDirOk = await pathExists(registration.projectDir);
+  const projectDirOk = await registeredProjectDirPresent(registration);
   const timeoutMs = remainingGitTime(opts.deadline);
   const gitWorktrees =
     projectDirOk && timeoutMs > 0
@@ -1186,6 +1276,131 @@ function buildUnavailableProjectView(opts: {
   };
 }
 
+/**
+ * A registered native-format project (HACK-3022): services from its project
+ * file, state from the selected engine. On the Compose engine the runtime is
+ * the default instance's containers under the saved Compose project name with
+ * the saved owner label, the identity `hack ps` uses; nothing is matched by
+ * the project's own name or folder. On the native engine the state is left to
+ * the native observation (see `nativeFormatObservedStatus`).
+ */
+async function buildNativeFormatProjectView(opts: {
+  readonly name: string;
+  readonly catalog: CheckoutCatalog;
+  readonly listing: NativeProjectListing;
+  readonly nativeBranchRuntime: readonly NativeBranchRuntime[];
+  readonly runtime: readonly RuntimeProject[];
+  readonly runtimeOk: boolean;
+  readonly muxSessions: readonly MuxSession[];
+  readonly selectEngine: (
+    project: ProjectView["configuredEngine"]
+  ) => EngineSelection;
+}): Promise<ProjectView> {
+  const registration = opts.catalog.original;
+  const { settings } = opts.listing;
+  const configuredEngine = parseRuntimeEngine(settings.runtimeEngineSetting);
+  const compose = opts.selectEngine(configuredEngine).engine === "compose";
+  const instance = compose
+    ? await nativeComposeListingRuntime({
+        projectRoot: registration.repoRoot,
+        runtime: opts.runtime,
+      })
+    : null;
+  const jobs = new Set(opts.listing.jobs);
+  const runtime =
+    instance?.status === "owned" ? withoutJobs(instance.runtime, jobs) : null;
+  // The native engine's state arrives with its observation.
+  let status: "running" | "stopped" | "missing" | "unknown" = "unknown";
+  if (!opts.catalog.projectDirOk) {
+    status = "missing";
+  } else if (opts.runtimeOk && instance && instance.status !== "unverified") {
+    status = countRunningServices(runtime) > 0 ? "running" : "stopped";
+  }
+  return {
+    projectId: registration.id,
+    autostart: registration.autostart,
+    name: opts.name,
+    devHost: registration.devHost ?? null,
+    repoRoot: registration.repoRoot,
+    projectDir: registration.projectDir,
+    ownership: settings.parseError ? null : (settings.ownership ?? null),
+    configuredEngine,
+    projectFormat: "native",
+    definedServices: opts.listing.services,
+    serviceActivation: opts.listing.activation,
+    extensionsEnabled: null,
+    features: null,
+    serviceHosts: null,
+    runtimeConfigured: true,
+    runtimeStatus: status,
+    runtime,
+    ...(instance?.composeProject
+      ? { composeProject: instance.composeProject }
+      : {}),
+    branchRuntime: [],
+    nativeBranchRuntime: opts.nativeBranchRuntime,
+    openUrl: null,
+    sessions: collectProjectSessions({
+      projectName: opts.name,
+      repoRoot: registration.repoRoot,
+      muxSessions: opts.muxSessions,
+    }),
+    lifecycle: null,
+    worktrees: registration.worktrees ?? null,
+    kind: "registered",
+    status,
+  };
+}
+
+/**
+ * Leaves out job containers by the role the renderer recorded on them
+ * (`io.hack.native-config.workload`), so a job removed or renamed in the file
+ * since it ran is still not a service. The file's job names apply only to a
+ * container without that label.
+ */
+function withoutJobs(
+  runtime: RuntimeProject,
+  jobNames: ReadonlySet<string>
+): RuntimeProject {
+  const services = new Map<string, RuntimeService>();
+  for (const [name, service] of runtime.services) {
+    const containers = service.containers.filter((container) => {
+      const role = container.labels?.[NATIVE_WORKLOAD_LABEL];
+      return role === undefined ? !jobNames.has(name) : role !== "job";
+    });
+    if (containers.length > 0) {
+      services.set(name, { ...service, containers });
+    }
+  }
+  return { ...runtime, services };
+}
+
+/**
+ * A native-format project on the native engine has no Compose runtime; its
+ * listed status follows the native observation, which the listing reads only
+ * when asked to (`observeNative`). Other rows keep their status.
+ */
+function nativeFormatObservedStatus(opts: {
+  readonly view: ProjectView;
+  readonly observation: ProjectObservation;
+}): Pick<ProjectView, "status" | "runtimeStatus"> | Record<string, never> {
+  if (
+    opts.view.projectFormat !== "native" ||
+    opts.observation.backend !== "native" ||
+    opts.view.status === "missing"
+  ) {
+    return {};
+  }
+  const { state } = opts.observation;
+  let status: "running" | "stopped" | "unknown" = "running";
+  if (state === "unknown") {
+    status = "unknown";
+  } else if (state === "stopped" || state === "failed") {
+    status = "stopped";
+  }
+  return { status, runtimeStatus: status };
+}
+
 function buildUnregisteredProjectView(opts: {
   readonly name: string;
   readonly runtime: RuntimeProject | null;
@@ -1239,6 +1454,7 @@ export function serializeProjectSummary(
           view.runtimeStatus !== "unavailable",
         nativeSelected: false,
       })),
+    ...view.engineSelection,
     project_id: view.projectId ?? null,
     autostart: serializeProjectAutostart(view.autostart),
     name: view.name,
@@ -1276,6 +1492,7 @@ export function serializeProjectView(
           view.runtimeStatus !== "unavailable",
         nativeSelected: false,
       })),
+    ...view.engineSelection,
     project_id: view.projectId ?? null,
     autostart: serializeProjectAutostart(view.autostart),
     name: view.name,

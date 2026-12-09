@@ -140,7 +140,12 @@ versions refuse; omitted fields retain their documented defaults.
   exclusive. It rejects explicit null, `if_not_present`, timed policies such as
   `daily`, `weekly` or `every_12h`, and other values. Inactive workloads are still
   validated. Omission stays absent in the normalized plan and preserves earlier
-  plan hashes; the compiler does not invent an acquisition default.
+  plan hashes; the compiler does not invent an acquisition default. The native
+  engine does not apply a pull policy to a native-format project yet: `hack up`
+  and, with the native engine selected, `hack config validate` and `hack doctor`
+  refuse an image workload that sets one, by service
+  (`native_image_pull_policy`). Without the field a missing image is pulled and
+  a present one is used as it is.
 - Acquisition policy is intent only. Validation and metadata planning do not
   inspect an image cache, contact a registry, build an image or authenticate a
   registry. Backend lowering and execution must qualify details such as Compose's
@@ -158,6 +163,9 @@ versions refuse; omitted fields retain their documented defaults.
   `{ "exec": [] }` form clears the image entrypoint; an empty `command.exec`
   still refuses. A nonempty argv needs a nonempty executable. Omission preserves
   image defaults. Optional `init` is a strict boolean; explicit false stays false.
+  On the Compose backend a `shell` command or entrypoint with no authored `init`
+  runs under an init process so that it stops promptly; see
+  [stopping a shell command](native-compose-renderer.md#stopping-a-shell-command).
 - Optional `shutdown` has `signal`, `grace`, or both. Signals use the 31 canonical
   `SIG`-prefixed Linux names enumerated in the schema; aliases, numeric
   signals and realtime signal tokens refuse. Grace is a positive integer in
@@ -299,7 +307,12 @@ Optional `routes` declares project origins, aliases and named HTTP routes:
 explicit `--domain`, checkout local, inherited verified primary local, project,
 global `default_domain`, then `hack.local`, in that order. A global domain is
 read as one scalar from a bounded regular config file; private global fields are
-not sent to the compiler. Invalid or redirected policy files refuse.
+not sent to the compiler. The directory part of the configured path is resolved
+once, so a home or Hack directory reached through a symbolic link is read. The
+policy file itself must be a regular file, not a symbolic link. A file or
+directory that changes while it is read refuses instead of being followed. Each
+refusal (`E_CONFIG_INPUT`) names its cause and the configured path (escaped), never file
+contents. A missing global file is not a refusal: the next source applies.
 
 Generated origins are `https://[branch.]NAME.SUFFIX`. Branch names are derived
 from a verified linked Git worktree and normalized with the existing branch
@@ -308,7 +321,32 @@ namespace rules. Primary checkouts, non-Git projects, CI, slim mode and
 when a branch is required. `inherit_local:false` disables primary settings without
 disabling branch isolation.
 
-`routes.origin` pins an explicit HTTP(S) project origin. An alias selects exactly
+`routes.origin` pins an explicit HTTP(S) project origin. Without it, a top-level
+`dev_host` sets the project origin to `https://<dev_host>`, and a branch instance to
+`https://<branch>.<dev_host>`, as in the legacy file; a domain (`routes.domain`,
+local or `--domain`) only changes generated hosts. When both are set,
+`routes.origin` wins, the routing report names the `dev_host` it overrode
+(`overridden_dev_host`), and `config validate` and `config plan` say so. Without
+either, the origin is generated from `name` and the domain. As legacy branch hosts,
+under `dev_host` a route hostname that already ends in `.<branch>` is not qualified
+again. `dev_host` alone does not add routing: without `routes` or `open` nothing is
+served, though it still sets `HACK_DEV_HOST`. Case is folded; `dev_host` must be a
+domain with no trailing dot (`invalid_domain` at `/dev_host`). The report fields
+`project_origin_source` and `overridden_dev_host` appear only when `dev_host` is set.
+As in v4, an enabled `oauth` derives the alias `oauth`: a `<p>.hack` or
+`<p>.hack.local` host (the `dev_host`; `<name>.hack` when `dev_host` is unset,
+whatever the routing domain; or the host of a `routes.origin` without a port) maps to
+`https://<p>.hack.<tld>` (`tld` trimmed as JavaScript trims and Unicode-lowercased;
+`gy` by default or when it is not one label; no alias when the branch-qualified
+result is not a valid host). When the alias equals the project origin (a routing
+domain of `hack.gy`), one host serves both: it is still reported as
+`derived_oauth_alias` and used as the OAuth origin, but adds no second alias or route. It is
+branch-qualified like other hosts, with the same `.<branch>` suffix rule as routes
+under `dev_host` (a pinned `routes.origin` keeps its alias pinned), becomes
+`oauth_alias`, and is reported as `derived_oauth_alias`. Other hosts get no alias. A
+declared `routes.oauth_alias` wins and nothing is derived; a declared alias named
+`oauth` is selected as `oauth_alias` in place of the derived one; a declared alias with
+the same origin collides (`route_collision` at `/oauth`). An alias selects exactly
 one `domain` or `origin`; generated domain aliases follow the same branch namespace,
 while explicit origins remain pinned. Origins normalize scheme/host case and
 default ports. Credentials, paths (including `/`), queries, fragments, wildcards,
@@ -498,12 +536,21 @@ no project discovery or origin resolution. It cannot be combined with `--path`,
 `--env` or `--domain`.
 
 Image references are backend-neutral: a registry tag or `repository@sha256:` digest
-is valid authored configuration, and the Compose backend runs it. With an
-explicit `HACK_RUNTIME_BACKEND=native`, both modes also refuse a selected service or
-job image that is not a `sha256:` image content ID. The refusal is the native
-consumer's own closed `native_graph_admission` code and message, so validation
-predicts the refusal that `graph native plan` returns before startup reserves
-anything. Only image identity is checked here, not the rest of the native subset.
+is valid authored configuration on both engines. With the native engine selected,
+both modes also check each selected service or job image the way `hack up` does
+before it starts anything. A `name:tag`, a name with a registry host, a
+`repository@sha256:` digest and a `sha256:` image content ID are accepted; `hack up`
+resolves the first three to a content ID when the project starts
+([image references](native-authored-commands.md#image-references)). Any other form
+is refused by service and reference with `native_image_reference`, and an image
+workload that sets `pull_policy` with `native_image_pull_policy`. `--json` lists the
+refusals in `error.images` (`workloads`, `reference` when it can be shown, `code`,
+`reason`); `error.code` is the first refusal's code, and the message ends with the
+code `hack up` refuses the project with. When a native runtime is installed, its own
+form check is asked too (`runtime admit-image`, which uses no VM and no registry);
+without one, only this frontend's check runs. Nothing is pulled, so a valid result
+does not prove that an image exists or can be pulled. Only images are checked here,
+not the rest of the native subset.
 `--json` returns the authored normalized plan, including
 authored public literals and commands. Those values are intentionally visible;
 diagnostic redaction does not turn the plan into a secret-safe storage format.

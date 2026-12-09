@@ -21,6 +21,7 @@ import {
   isSharedHostProcessRunning,
   parseSharedHostClaim,
   releaseSharedHostHelper,
+  SHARED_HOST_CENSUS_TIMEOUT_MS,
   SHARED_HOST_KILL_CONFIRM_MS,
   type SharedHostEvent,
   type SharedHostHelperSpec,
@@ -46,16 +47,25 @@ const starters: Bun.Subprocess<"pipe", "pipe", "ignore">[] = [];
 const claimedHelpers: { pid: number; birth: string }[] = [];
 const roots: string[] = [];
 
+/**
+ * Cleanup can take a census or two (each up to the shared host guard) plus
+ * process exits, so it gets the same budget as a test instead of Bun's 5 s
+ * hook default. It takes this test's resources up front: a hook that overran
+ * its timeout would otherwise keep running into the next test and remove that
+ * test's scratch root, which showed up there as `claim-invalid`.
+ */
 afterEach(async () => {
-  for (const proc of [...starters.splice(0), ...foreign.splice(0)]) {
+  const ownRoots = roots.splice(0);
+  const ownProcesses = [...starters.splice(0), ...foreign.splice(0)];
+  const owned = [...claimedHelpers.splice(0)];
+  for (const proc of ownProcesses) {
     proc.kill("SIGKILL");
     await proc.exited;
   }
   // Reap every helper the library claimed, through the shared birth-verified
   // tree primitives rather than the code under test, so a failing or mutated
   // run cannot leak fixture processes onto a shared host.
-  const owned = [...claimedHelpers.splice(0)];
-  for (const root of roots) {
+  for (const root of ownRoots) {
     const text = await readFile(
       join(root, "state", "issuer-bridge.claim.json"),
       "utf8"
@@ -65,23 +75,45 @@ afterEach(async () => {
       owned.push({ pid: claim.pid, birth: claim.birth });
     }
   }
-  const census = await readProcessIdentities();
+  // Cleanup tolerates a failed census rather than masking the test's result.
+  const rows = await readProcessIdentities({
+    timeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS,
+  });
   for (const identity of owned) {
     if (
-      census.some(
+      rows.some(
         (row) => row.pid === identity.pid && row.birth === identity.birth
       )
     ) {
       await signalVerifiedProcessTree(
-        selectProcessTree(census, identity.pid),
-        "SIGKILL"
+        selectProcessTree(rows, identity.pid),
+        "SIGKILL",
+        { censusTimeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS }
       );
     }
   }
-  for (const root of roots.splice(0)) {
+  for (const root of ownRoots) {
     await rm(root, { recursive: true, force: true });
   }
-});
+}, TIMEOUT);
+
+/**
+ * The test's own process census, with the product's shared host hang guard.
+ * A failed read (no row for this process) is no observation, so it is read
+ * again; after three failures it throws instead of returning `[]`, so a blind
+ * census can never pass as "that process is gone".
+ */
+async function census() {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const rows = await readProcessIdentities({
+      timeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS,
+    });
+    if (rows.some((row) => row.pid === process.pid)) {
+      return rows;
+    }
+  }
+  throw new Error("process census failed");
+}
 
 function childEnv(home: string): Record<string, string> {
   return { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home };
@@ -277,9 +309,7 @@ async function starterResult(starter: ReturnType<typeof startStarter>) {
 }
 
 async function identityOf(pid: number) {
-  const row = (await readProcessIdentities()).find(
-    (entry) => entry.pid === pid
-  );
+  const row = (await census()).find((entry) => entry.pid === pid);
   return row ? { pid: row.pid, birth: row.birth } : null;
 }
 
@@ -289,12 +319,12 @@ async function identityOf(pid: number) {
  * by init or a subreaper, which may lag behind the stop that observed its exit.
  */
 async function isAlive(identity: { pid: number; birth: string }) {
-  return isSharedHostProcessRunning(await readProcessIdentities(), identity);
+  return isSharedHostProcessRunning(await census(), identity);
 }
 
 /** Whether the exact process is still in the census at all, zombie or not. */
 async function isPresent(identity: { pid: number; birth: string }) {
-  return (await readProcessIdentities()).some(
+  return (await census()).some(
     (row) => row.pid === identity.pid && row.birth === identity.birth
   );
 }
@@ -509,7 +539,10 @@ test(
       { mode: "identity" as const, helper: "unrelated-dev-server" },
     ]) {
       const root = await scratch();
-      const spec = specFor({ root, port: freePort(), deadlineMs: 3000 });
+      // The first probe decides; the deadline only bounds it. It must leave
+      // room for the lock, a census and one full probe on a loaded host, or a
+      // cut-short probe reads as `deadline` instead.
+      const spec = specFor({ root, port: freePort(), deadlineMs: 15_000 });
       const existing = await startForeign({
         ...fixture,
         port: spec.port,
@@ -556,9 +589,12 @@ test(
       starterResult(first),
       starterResult(second),
     ]);
+    // Whole results first, so a failure shows its reason.
+    expect(results).toMatchObject([
+      { state: "ready", ownership: "owned" },
+      { state: "ready", ownership: "owned" },
+    ]);
     const owned = await trackClaimedHelper(spec);
-    expect(results.map((entry) => entry.state)).toEqual(["ready", "ready"]);
-    expect(results.map((entry) => entry.ownership)).toEqual(["owned", "owned"]);
     expect(results.map((entry) => entry.pid)).toEqual([owned.pid, owned.pid]);
     expect(results.filter((entry) => entry.spawned === true)).toHaveLength(1);
     const spawnedEvents = [first, second].filter((starter) =>
@@ -750,7 +786,10 @@ test(
       },
     });
     expect(result).toMatchObject({ state: "failed", reason: "deadline" });
-    expect(performance.now() - started).toBeLessThan(5000);
+    // Retries end at the 800 ms deadline; stopping the owned child adds its
+    // TERM grace and kill-confirm waits plus censuses, which take seconds on a
+    // loaded host. Retries that ignored the deadline would hit the test timeout.
+    expect(performance.now() - started).toBeLessThan(15_000);
     expect(await isAlive(owned ?? { pid: 0, birth: "" })).toBe(false);
     expect(await readClaim(spec)).toBeNull();
   },
@@ -894,7 +933,7 @@ test(
     const result = await ensureSharedHostHelper({ spec, holder: "branch-a" });
     expect(result).toMatchObject({ state: "ready", ownership: "owned" });
     const owned = await trackClaimedHelper(spec);
-    const grandchildRow = (await readProcessIdentities()).find(
+    const grandchildRow = (await census()).find(
       (row) => row.parentPid === owned.pid
     );
     expect(grandchildRow).toBeDefined();
@@ -1363,6 +1402,44 @@ test(
   TIMEOUT
 );
 
+test(
+  "a census slower than two seconds, as on a loaded host, still stops the owned helper",
+  async () => {
+    // A busy machine gives `ps` a small share of the CPU. A census that takes
+    // longer than the process-tree default guard must still be usable, not
+    // read as `census-unavailable`.
+    const root = await scratch();
+    const spec = specFor({ root, port: freePort() });
+    expect(
+      await ensureSharedHostHelper({ spec, holder: "branch-a" })
+    ).toMatchObject({ state: "ready", ownership: "owned" });
+    const owned = await trackClaimedHelper(spec);
+    const realPs = Bun.which("ps");
+    expect(realPs).not.toBeNull();
+    const bin = join(root, "bin");
+    const slowOnce = join(root, "slow-census-used");
+    await mkdir(bin);
+    await writeFile(
+      join(bin, "ps"),
+      `#!/bin/sh\nif [ ! -e '${slowOnce}' ]; then : > '${slowOnce}'; sleep 2.5; fi\nexec '${realPs}' "$@"\n`,
+      { mode: 0o755 }
+    );
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}:${savedPath ?? "/usr/bin:/bin"}`;
+    try {
+      expect(
+        await releaseSharedHostHelper({ spec, holder: "branch-a" })
+      ).toEqual({ state: "stopped" });
+    } finally {
+      restoreEnv("PATH", savedPath);
+    }
+    expect(await Bun.file(slowOnce).exists()).toBe(true);
+    expect(await isAlive(owned)).toBe(false);
+    expect(await readClaim(spec)).toBeNull();
+  },
+  TIMEOUT
+);
+
 /** Mirrors `SLOW_TERM_MS` in fixtures/shared-host-helper.ts. */
 const SLOW_TERM_MS = 600;
 
@@ -1612,8 +1689,10 @@ test(
       root,
       port: freePort(),
       mode: "placeholder",
-      deadlineMs: 20_000,
-      backoff: { initialMs: 5000, maxMs: 5000 },
+      deadlineMs: 120_000,
+      // A sleep far longer than the bound below, so only an interrupted sleep
+      // can pass, with room for stopping the owned child on a loaded host.
+      backoff: { initialMs: 60_000, maxMs: 60_000 },
     });
     const controller = new AbortController();
     let abortedAt = 0;
@@ -1636,7 +1715,7 @@ test(
     });
     expect(result).toMatchObject({ state: "failed", reason: "cancelled" });
     expect(abortedAt).toBeGreaterThan(0);
-    expect(performance.now() - abortedAt).toBeLessThan(2500);
+    expect(performance.now() - abortedAt).toBeLessThan(15_000);
     expect(await isAlive(owned ?? { pid: 0, birth: "" })).toBe(false);
   },
   TIMEOUT
@@ -1787,7 +1866,7 @@ test(
       expect(await readClaim(spec)).toBeNull();
       // The helper really is an unreaped zombie, so this run exercised the
       // zombie path rather than an ordinary reaped exit.
-      const row = (await readProcessIdentities()).find(
+      const row = (await census()).find(
         (entry) => entry.pid === owned.pid && entry.birth === owned.birth
       );
       expect(row).toMatchObject({ parentPid: starter.proc.pid, zombie: true });
@@ -1809,7 +1888,7 @@ test(
     const root = await scratch();
     const spec = specFor({ root, port: freePort() });
     const children = async () =>
-      (await readProcessIdentities())
+      (await census())
         .filter((row) => row.parentPid === process.pid)
         .map((row) => ({ pid: row.pid, birth: row.birth }));
     const before = new Set((await children()).map((row) => row.pid));

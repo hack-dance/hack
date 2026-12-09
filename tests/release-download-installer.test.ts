@@ -1,22 +1,32 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmod,
   copyFile,
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
+  readlink,
   rm,
   stat,
+  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   renderCodexSlimInstallScript,
-  renderDownloadCodexSlimInstallScript,
-  renderDownloadInstallScript,
   renderInstallScript,
 } from "../scripts/build-release.ts";
+import {
+  renderDownloadCodexSlimInstallScript,
+  renderDownloadInstallScript,
+  STABLE_ARCHIVE_TARGETS,
+  stableArchiveName,
+  stableChecksumAssetName,
+  writeStableDownloadInstallers,
+} from "../scripts/installer/stable-download.ts";
 
 const version = "0.0.0-fixture";
 const payload = "synthetic release payload\n";
@@ -34,6 +44,12 @@ with tarfile.open(sys.argv[1], "w:gz", format=tarfile.USTAR_FORMAT) as archive:
         entry.mode, entry.size = mode, len(data)
         archive.addfile(entry, io.BytesIO(data))
 `;
+
+async function sha256(path: string): Promise<string> {
+  return createHash("sha256")
+    .update(await readFile(path))
+    .digest("hex");
+}
 
 function fixtureInstaller(kind: string): string {
   return [
@@ -79,6 +95,51 @@ async function run(opts: {
     await child.exited;
   }
 }
+
+test("local-bin installer links both binaries from the extracted release", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-local-bin-installer-"));
+  try {
+    const bundle = join(root, "extracted release");
+    const bin = join(root, "bin");
+    const home = join(root, "home");
+    await mkdir(bundle);
+    await mkdir(home);
+    const files = ["hack", "hack-lifecycle-supervisor"];
+    for (const file of files) {
+      const source = join(bundle, file);
+      await Bun.write(source, `staged release bytes for ${file}\n`);
+      await chmod(source, 0o755);
+    }
+
+    await run({
+      cmd: [
+        process.execPath,
+        "--no-env-file",
+        resolve(import.meta.dir, "../scripts/install-cli.ts"),
+        "--mode=bin",
+        `--bin-dir=${bundle}`,
+        `--dir=${bin}`,
+      ],
+      cwd: root,
+      env: {
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+        HOME: home,
+        PATH: `${bin}:/usr/bin:/bin`,
+      },
+    });
+
+    for (const file of files) {
+      const installed = join(bin, file);
+      expect(await readlink(installed)).toBe(join(bundle, file));
+      expect(await Bun.file(installed).text()).toBe(
+        `staged release bytes for ${file}\n`
+      );
+    }
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 for (const [kind, render] of [
   ["standard", renderDownloadInstallScript],
@@ -132,9 +193,17 @@ for (const [kind, render] of [
         env,
       });
       const installer = join(root, "download.sh");
-      const script = render();
+      const script = render({
+        version,
+        digests: { [`${process.platform}-${arch}`]: await sha256(archive) },
+      });
       // Non-root tar defaults can hide regressions in root/capability-limited runners.
       expect(script).toContain('tar --no-same-owner -xzf "$tmpdir/$TARBALL"');
+      // A bare `mktemp -d` ignores TMPDIR on macOS, which would make the
+      // empty-TMPDIR assertion below prove nothing there.
+      expect(script).toContain(
+        'tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/hack-install.XXXXXX")'
+      );
       await Bun.write(installer, script);
       await run({ cmd: ["bash", installer], cwd: root, env });
       const installed = join(env.HACK_INSTALL_BIN, "hack");
@@ -275,3 +344,472 @@ for (const [kind, render, running] of [
     }
   });
 }
+
+// A reinstall over an existing native install must replace the storage-root
+// witness, which is installed without owner write permission, and must not
+// write into a `hack-native` that is still running.
+for (const [kind, render] of [
+  ["standard", renderInstallScript],
+  ["slim", renderCodexSlimInstallScript],
+] as const) {
+  test(`bundled ${kind} installer reinstalls the native assets`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "hack-native-reinstall-"));
+    const shell = Bun.which("bash", { PATH: "/usr/bin:/bin" });
+    if (shell === null) {
+      throw new Error("Bundled installer test needs a system bash binary");
+    }
+    let runtime: ReturnType<typeof Bun.spawn> | null = null;
+    try {
+      const bundle = join(root, "bundle");
+      const bin = join(root, "installed", "bin");
+      const assets = join(root, "installed", "assets");
+      const home = join(root, "home");
+      const native = join(bundle, "assets", "native");
+      await Promise.all(
+        [native, join(bundle, "assets", "schemas"), bin, home].map((path) =>
+          mkdir(path, { recursive: true })
+        )
+      );
+      for (const name of [
+        "hack",
+        "hack-config-compiler",
+        "hack-lifecycle-supervisor",
+      ]) {
+        await Bun.write(join(bundle, name), `#!/bin/sh\necho ${name}\n`);
+      }
+      await Bun.write(join(bundle, "assets", "schemas", "a.json"), "{}\n");
+      await Bun.write(join(bundle, "assets", ".marker"), "dotfile\n");
+      const writeNative = async (version: string): Promise<void> => {
+        await chmod(native, 0o700);
+        for (const [name, mode] of [
+          ["hack-relay-guest", 0o755],
+          ["hack-storage-root-witness", 0o500],
+          ["native-storage-tool.json", 0o644],
+        ] as const) {
+          const path = join(native, name);
+          await rm(path, { force: true });
+          await Bun.write(path, `${name} ${version}\n`);
+          await chmod(path, mode);
+        }
+      };
+      // The runtime is a real executable so the first install can keep running.
+      await copyFile(shell, join(native, "hack-native"));
+      await chmod(join(native, "hack-native"), 0o755);
+      await writeNative("one");
+      const installer = join(bundle, "install.sh");
+      await Bun.write(installer, render({ nativeBundle: true }));
+      const install = async (): Promise<{ code: number; stderr: string }> => {
+        const child = Bun.spawn(["bash", installer], {
+          cwd: root,
+          env: {
+            PATH: `${bin}:/usr/bin:/bin`,
+            HOME: home,
+            HACK_INSTALL_BIN: bin,
+            HACK_INSTALL_ASSETS: assets,
+          },
+          stdin: new TextEncoder().encode("n\n"),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [code, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stderr).text(),
+          new Response(child.stdout).text(),
+        ]);
+        return { code, stderr };
+      };
+
+      expect(await install()).toEqual({ code: 0, stderr: "" });
+      const installed = join(assets, "native");
+      const runningPath = join(installed, "hack-native");
+      const before = await stat(runningPath);
+      runtime = Bun.spawn(
+        [runningPath, "-c", "while :; do sleep 1; done", "previous-native"],
+        {
+          env: { PATH: "/usr/bin:/bin" },
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        }
+      );
+      await Bun.sleep(200);
+      expect(runtime.exitCode).toBeNull();
+
+      await writeNative("two");
+      expect(await install()).toEqual({ code: 0, stderr: "" });
+
+      expect(runtime.exitCode).toBeNull();
+      // Replaced by rename, not rewritten in place.
+      expect((await stat(runningPath)).ino).not.toBe(before.ino);
+      expect((await stat(installed)).mode & 0o777).toBe(0o700);
+      for (const [name, mode] of [
+        ["hack-native", 0o755],
+        ["hack-relay-guest", 0o755],
+        ["hack-storage-root-witness", 0o500],
+        ["native-storage-tool.json", 0o644],
+      ] as const) {
+        expect([
+          name,
+          (await stat(join(installed, name))).mode & 0o777,
+        ]).toEqual([name, mode]);
+      }
+      for (const name of [
+        "hack-relay-guest",
+        "hack-storage-root-witness",
+        "native-storage-tool.json",
+      ]) {
+        expect(await Bun.file(join(installed, name)).text()).toBe(
+          `${name} two\n`
+        );
+      }
+      // Nothing staged is left behind, and the other assets still arrive.
+      expect((await readdir(installed)).sort()).toEqual([
+        "hack-native",
+        "hack-relay-guest",
+        "hack-storage-root-witness",
+        "native-storage-tool.json",
+      ]);
+      expect(await Bun.file(join(assets, "schemas", "a.json")).text()).toBe(
+        "{}\n"
+      );
+      expect(await Bun.file(join(assets, ".marker")).text()).toBe("dotfile\n");
+    } finally {
+      runtime?.kill("SIGKILL");
+      await runtime?.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}
+
+// HACK-2879: the archive is checked against a digest from outside the archive
+// before anything in it is unpacked or run.
+const hostArch = process.arch === "x64" ? "x86_64" : process.arch;
+const hostTarget = `${process.platform}-${hostArch}`;
+const officialBase = "https://github.com/hack-dance/hack/releases/download";
+/** A `curl` that serves two local trees and records every URL it was asked for. */
+const fakeCurl = `#!/usr/bin/env bash
+set -euo pipefail
+url=""; out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --proto|--tlsv1.2|-fsSL) [ "$1" = --proto ] && shift; shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$FAKE_CURL_LOG"
+case "$url" in
+  ${officialBase}/*) source="$FAKE_OFFICIAL/\${url#${officialBase}/}" ;;
+  https://mirror.invalid/*) source="$FAKE_MIRROR/\${url#https://mirror.invalid/}" ;;
+  *) exit 22 ;;
+esac
+[ -f "$source" ] || exit 22
+cp "$source" "$out"
+`;
+
+async function installerFixture() {
+  const uid = process.getuid?.();
+  if (uid === undefined) {
+    throw new Error("Release installer checks require a Unix user ID");
+  }
+  const root = await mkdtemp(join(tmpdir(), "hack-installer-digest-"));
+  const dirs = {
+    temporary: join(root, "temporary"),
+    home: join(root, "home"),
+    tools: join(root, "tools"),
+    official: join(root, "official", `v${version}`),
+    mirror: join(root, "mirror", `v${version}`),
+  };
+  await Promise.all(
+    Object.values(dirs).map((path) => mkdir(path, { recursive: true }))
+  );
+  await writeFile(join(dirs.tools, "curl"), fakeCurl, { mode: 0o755 });
+  const log = join(root, "curl.log");
+  const env = {
+    PATH: `${dirs.tools}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+    HOME: dirs.home,
+    TMPDIR: dirs.temporary,
+    HACK_INSTALL_TAG: `v${version}`,
+    HACK_INSTALL_BIN: join(root, "installed"),
+    FAKE_CURL_LOG: log,
+    FAKE_OFFICIAL: join(root, "official"),
+    FAKE_MIRROR: join(root, "mirror"),
+  };
+  const name = `hack-${version}-${hostTarget}.tar.gz`;
+  const archive = join(dirs.mirror, name);
+  await run({
+    cmd: [
+      "python3",
+      "-I",
+      "-S",
+      "-c",
+      archiveProgram,
+      archive,
+      payload,
+      fixtureInstaller("standard"),
+      fixtureInstaller("slim"),
+      String(uid),
+    ],
+    cwd: root,
+    env,
+  });
+  const install = async (
+    script: string,
+    extra: Record<string, string>,
+    args: readonly string[] = []
+  ) => {
+    const installer = join(root, "download.sh");
+    await Bun.write(installer, script);
+    const child = Bun.spawn(["bash", installer, ...args], {
+      cwd: root,
+      env: { ...env, ...extra },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 10_000,
+    });
+    const [code, , stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return {
+      code,
+      stderr,
+      installed: await Bun.file(join(env.HACK_INSTALL_BIN, "hack")).exists(),
+      requests: (await Bun.file(log).exists())
+        ? (await readFile(log, "utf8")).trim().split("\n")
+        : [],
+      scratch: await readdir(dirs.temporary),
+    };
+  };
+  return { root, dirs, name, archive, install };
+}
+
+/** Flip one bit of one byte, keeping the length. */
+async function changeOneByte(path: string) {
+  const bytes = await readFile(path);
+  const index = Math.floor(bytes.length / 2);
+  bytes[index] = (bytes[index] ?? 0) ^ 0x01;
+  await writeFile(path, bytes);
+}
+
+const mirrorEnv = { HACK_RELEASE_BASE_URL: "https://mirror.invalid" };
+
+for (const [kind, render] of [
+  ["standard", renderDownloadInstallScript],
+  ["slim", renderDownloadCodexSlimInstallScript],
+] as const) {
+  test(`generated ${kind} installer refuses an archive with one changed byte`, async () => {
+    const f = await installerFixture();
+    try {
+      const pin = {
+        version,
+        digests: { [hostTarget]: await sha256(f.archive) },
+      };
+      await changeOneByte(f.archive);
+      const result = await f.install(render(pin), mirrorEnv);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain(`Checksum mismatch for ${f.name}`);
+      expect(result.stderr).toContain("Nothing was unpacked or installed.");
+      // The inner installer never ran and the scratch directory is gone.
+      expect(result.installed).toBe(false);
+      expect(result.scratch).toEqual([]);
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a mirror serves the archive while the digest comes from the official release", async () => {
+  const f = await installerFixture();
+  try {
+    const sums = stableChecksumAssetName(version);
+    const line = `${await sha256(f.archive)}  ${f.name}\n`;
+    await writeFile(join(f.dirs.official, sums), line);
+    // A mirror that also offers a checksum file is never asked for it.
+    await changeOneByte(f.archive);
+    await writeFile(
+      join(f.dirs.mirror, sums),
+      `${await sha256(f.archive)}  ${f.name}\n`
+    );
+    const refused = await f.install(renderDownloadInstallScript(), mirrorEnv);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("Checksum mismatch");
+    expect(refused.installed).toBe(false);
+    expect(refused.requests).toEqual([
+      `${officialBase}/v${version}/${sums}`,
+      `https://mirror.invalid/v${version}/${f.name}`,
+    ]);
+
+    await changeOneByte(f.archive);
+    const accepted = await f.install(renderDownloadInstallScript(), mirrorEnv);
+    expect({ code: accepted.code, stderr: accepted.stderr }).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(accepted.installed).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("without any published digest the installer refuses before downloading the archive", async () => {
+  const f = await installerFixture();
+  try {
+    const result = await f.install(renderDownloadInstallScript(), mirrorEnv);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("No published checksum");
+    expect(result.stderr).toContain("HACK_INSTALL_SHA256");
+    expect(result.installed).toBe(false);
+    expect(result.requests).toEqual([
+      `${officialBase}/v${version}/${stableChecksumAssetName(version)}`,
+    ]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("HACK_INSTALL_SHA256 overrides the pin and malformed digests are refused", async () => {
+  const f = await installerFixture();
+  try {
+    const digest = await sha256(f.archive);
+    const stale = renderDownloadInstallScript({
+      version,
+      digests: { [hostTarget]: "0".repeat(64) },
+    });
+    const malformed = await f.install(stale, {
+      ...mirrorEnv,
+      HACK_INSTALL_SHA256: digest.toUpperCase(),
+    });
+    expect(malformed.code).toBe(1);
+    expect(malformed.stderr).toContain("lowercase hex SHA-256");
+    expect(malformed.requests).toEqual([]);
+    const pinned = await f.install(stale, mirrorEnv);
+    expect(pinned.code).toBe(1);
+    expect(pinned.installed).toBe(false);
+    const overridden = await f.install(stale, {
+      ...mirrorEnv,
+      HACK_INSTALL_SHA256: digest,
+    });
+    expect(overridden.code).toBe(0);
+    expect(overridden.installed).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a published installer installs its own release, not latest, without asking the API", async () => {
+  const f = await installerFixture();
+  try {
+    const pin = { version, digests: { [hostTarget]: await sha256(f.archive) } };
+    // No HACK_INSTALL_TAG: the fake curl refuses the latest-release API call.
+    const result = await f.install(renderDownloadCodexSlimInstallScript(pin), {
+      ...mirrorEnv,
+      HACK_INSTALL_TAG: "",
+    });
+    expect({ code: result.code, stderr: result.stderr }).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(result.installed).toBe(true);
+    expect(result.requests).toEqual([
+      `https://mirror.invalid/v${version}/${f.name}`,
+    ]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a version argument selects the release and wins over the environment", async () => {
+  const f = await installerFixture();
+  try {
+    const sums = stableChecksumAssetName(version);
+    await writeFile(
+      join(f.dirs.official, sums),
+      `${await sha256(f.archive)}  ${f.name}\n`
+    );
+    const result = await f.install(
+      renderDownloadCodexSlimInstallScript(),
+      { ...mirrorEnv, HACK_INSTALL_TAG: "v0.0.1" },
+      [version]
+    );
+    expect({ code: result.code, stderr: result.stderr }).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(result.installed).toBe(true);
+    expect(result.requests).toEqual([
+      `${officialBase}/v${version}/${sums}`,
+      `https://mirror.invalid/v${version}/${f.name}`,
+    ]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a malformed version argument is refused before any download", async () => {
+  const f = await installerFixture();
+  try {
+    for (const args of [
+      ["latest"],
+      ["5.0.0/../x"],
+      ["5x.0.0"],
+      ["5.0.0junk"],
+      ["5.0.0.."],
+      [version, "extra"],
+    ]) {
+      const result = await f.install(
+        renderDownloadCodexSlimInstallScript(),
+        mirrorEnv,
+        args
+      );
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("Nothing was installed.");
+      expect(result.installed).toBe(false);
+      expect(result.requests).toEqual([]);
+    }
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("the publish step pins all four archives and writes the checksum asset", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-installer-publish-"));
+  try {
+    const expected: string[] = [];
+    for (const target of STABLE_ARCHIVE_TARGETS) {
+      const name = stableArchiveName(version, target);
+      await writeFile(join(root, name), `archive for ${target}\n`);
+      expected.push(`${await sha256(join(root, name))}  ${name}\n`);
+    }
+    await writeStableDownloadInstallers({
+      dir: root,
+      version,
+      requireAll: true,
+    });
+    expect(
+      await readFile(join(root, stableChecksumAssetName(version)), "utf8")
+    ).toBe(expected.join(""));
+    for (const script of ["hack-install.sh", "hack-codex-install.sh"]) {
+      const text = await readFile(join(root, script), "utf8");
+      for (const line of expected) {
+        const [digest, name] = line.trim().split("  ");
+        expect(text).toContain(`    ${name}) printf '%s' '${digest}' ;;`);
+      }
+      expect(await readFile(join(root, script), "utf8")).toBe(
+        await readFile(
+          join(root, script.replace("hack-", `hack-${version}-`)),
+          "utf8"
+        )
+      );
+      expect((await stat(join(root, script))).mode & 0o111).not.toBe(0);
+    }
+    await rm(join(root, stableArchiveName(version, "linux-arm64")));
+    await expect(
+      writeStableDownloadInstallers({ dir: root, version, requireAll: true })
+    ).rejects.toThrow("Missing release archive");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

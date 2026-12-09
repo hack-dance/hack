@@ -36,27 +36,44 @@ hack init
 ```
 
 Follow the service and domain prompts. Discovery suggests services from your
-app's packages; review the images and commands it proposes. If `.hack/` already
-exists, review that setup instead of replacing it.
+app's packages and writes one native-format `.hack/hack.config.json`
+(`"schema_version": 1`) with no Compose file; review the images and commands it
+proposes. If `.hack/` already exists, review that setup instead of replacing it.
 
-To bring an existing Compose app, run `hack init --manual` for a scaffold, then
-put your service definitions in `.hack/docker-compose.yml`. Adjust relative
-build and mount paths for that file's location. Keep the original Compose file
-until the app works under Hack.
+To bring an existing Compose app (or use the legacy Compose layout), run
+`hack init --compose --manual` for a scaffold, then put your service
+definitions in `.hack/docker-compose.yml`. Adjust relative build and mount
+paths for that file's location. Keep the original Compose file until the app
+works under Hack.
 
 For a non-interactive setup, `hack init --auto` uses discovery defaults. If it
 warns **"No runnable service was found"**, discovery wrote a placeholder `app`
-service. Set that service's image and command to how your app really starts
-before `hack up`.
+service in `.hack/hack.config.json`. Set that service's image and command to
+how your app really starts before `hack up`.
 
-Check `.hack/docker-compose.yml`: its images, commands, ports and mounts should
-match your app. Commit the `.hack/` configuration, but never the project key
-`.hack.secret.key` or local env layers. [Project setup](guides/init-project.md)
-explains discovery and custom domains.
+Check `.hack/hack.config.json` with `hack config validate`: its images,
+commands, routes and mounts should match your app. Commit the `.hack/`
+configuration, but never the project key `.hack.secret.key` or local env
+layers. [Project setup](guides/init-project.md) explains discovery, custom
+domains and the legacy `--compose` layout.
+
+The desktop project's **Config** tab shows routes, service dependencies and
+which file supplies each setting. Choose **Viewing as** to inspect a checkout
+and **Env** to select an overlay. Save edits to the layer shown. Route changes
+offer a restart, and env-only changes apply the next time a service starts.
+The OAuth alias suffix defaults to `gy`. To use a custom suffix, set
+`oauth.tld` to one DNS label, such as `dev-test`.
+Use `hack config show --json` for the same Compose model from the CLI.
+Config omits recognized credentials from service and dependency diagnostics
+and hides env overlay names, keys and scopes that contain recognized credentials.
+Env cells and Source mask values under password and session credential keys,
+including `DB_PWD`, `SESSION_ID` and `COOKIE`. Config also masks recognized
+Stripe secret keys under ordinary names.
 
 ## Start and open
 
 ```sh
+hack config validate
 hack up --detach
 hack ps
 hack open
@@ -126,7 +143,9 @@ hack logs --follow
 ```
 
 The first command prints recent lines. The second keeps watching; Ctrl-C stops
-watching, not the project. Logs can contain secret values, so don't paste raw
+watching, not the project. Plain `hack logs` follows in a terminal; without one
+(a script, a CI job, an agent) or with `--no-interactive`, it prints what exists
+and exits unless you pass `--follow`. Logs can contain secret values, so don't paste raw
 logs into a public issue.
 
 ```sh
@@ -137,6 +156,12 @@ This stops the project. It keeps named volumes, so your data survives, and it
 leaves the shared proxy running for other projects. In a foreground `hack up`,
 Ctrl-C also stops the project, but skips `down` hooks; use `hack down` when the
 project declares them.
+
+A native-format project (`"schema_version": 1` in `.hack/hack.config.json`)
+accepts both forms too. Its foreground `hack up` prints the address line and then
+follows the service logs; Ctrl-C there runs the same stop as `hack down`, down
+hooks included. `hack up --detach`, `hack restart` and `hack down` end with the
+same closing lines as above.
 
 ## Next steps
 

@@ -504,10 +504,21 @@ test(
           return Response.json({ version: packageJson.version });
         }
         if (url.pathname === "/v1/projects") {
+          const filter = url.searchParams.get("filter");
           return Response.json({
             source: "fake-daemon",
-            filter: url.searchParams.get("filter"),
-            projects: [],
+            filter,
+            // The CLI discards a snapshot that omits a registered checkout, so
+            // the listing names the registered project the way hackd does.
+            projects:
+              filter === "my-app"
+                ? [
+                    {
+                      project_id: "my-app-id",
+                      repo_root: join(requireRoot(), "my-app-repo"),
+                    },
+                  ]
+                : [],
           });
         }
         return Response.json({ error: "not_found" }, { status: 404 });

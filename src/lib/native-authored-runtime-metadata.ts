@@ -1,6 +1,13 @@
 import { DEFAULT_NEW_PROJECT_TLD } from "../constants.ts";
+import { isRecord } from "./guards.ts";
 import type { NativeDeclaredWorkloads } from "./native-env-plan-protocol.ts";
 import type { NativeRoutingResolution } from "./native-routing-plan-protocol.ts";
+import {
+  aliasHostIsValid,
+  nativeOauthOrigin,
+  oauthAliasHost,
+  oauthTld,
+} from "./native-routing-plan-protocol.ts";
 import {
   buildEffectiveRuntimeHostMetadataEnvironments,
   RUNTIME_HOST_METADATA_KEY_NAMES,
@@ -94,12 +101,37 @@ function serviceHosts(
  * project, computed by the same shared builder Compose-backed and native image
  * projects use. The compiler's routing resolution supplies the effective
  * (already branch-applied) development, OAuth alias and service hosts; without
- * one, the development host is the compiler's generated `<name>.hack.local`
- * origin. Every declared workload receives the full key set: the compiler binds
+ * one, the development host is the plan's `dev_host` (branch-qualified as
+ * legacy), else the compiler's generated `<name>.hack.local` origin. Every declared workload receives the full key set: the compiler binds
  * these values below managed and authored env, so explicit values win there.
  */
+function routedOauthAliasHost(routing: NativeRoutingResolution): string | null {
+  return originHost(nativeOauthOrigin(routing));
+}
+
+/** Without routing, v4 still derives the OAuth alias host from the dev host. */
+function unroutedOauthAliasHost(opts: {
+  readonly oauth: unknown;
+  readonly host: string;
+  readonly branch: string | null;
+}): string | null {
+  if (!(isRecord(opts.oauth) && opts.oauth.enabled === true)) {
+    return null;
+  }
+  const alias = oauthAliasHost(opts.host, oauthTld(opts.oauth.tld));
+  if (alias === null) {
+    return null;
+  }
+  const host = [opts.branch, alias].filter((part) => part !== null).join(".");
+  return aliasHostIsValid(host) ? host : null;
+}
+
 export function nativeAuthoredRuntimeMetadata(opts: {
   readonly projectName: string;
+  /** The plan's dev_host: the development host when no routing resolves. */
+  readonly devHost?: string;
+  /** The plan's oauth: the v4 OAuth alias host when no routing resolves. */
+  readonly oauth?: unknown;
   readonly declaredWorkloads: NativeDeclaredWorkloads;
   readonly routing: NativeRoutingResolution | undefined;
   readonly selection: NativeAuthoredRuntimeMetadataSelection;
@@ -108,13 +140,21 @@ export function nativeAuthoredRuntimeMetadata(opts: {
   const branch = routing ? (routing.branch ?? null) : selection.branch;
   const effectiveDevHost =
     originHost(routing?.project_origin) ??
+    (opts.devHost === undefined
+      ? undefined
+      : [branch, opts.devHost]
+          .filter((part): part is string => typeof part === "string")
+          .join(".")) ??
     [branch, opts.projectName, DEFAULT_NEW_PROJECT_TLD]
       .filter((part): part is string => typeof part === "string")
       .join(".");
-  const effectiveAliasHost =
-    routing?.oauth_alias === null || routing?.oauth_alias === undefined
-      ? null
-      : originHost(routing.aliases[routing.oauth_alias]);
+  const effectiveAliasHost = routing
+    ? routedOauthAliasHost(routing)
+    : unroutedOauthAliasHost({
+        oauth: opts.oauth,
+        host: opts.devHost ?? `${opts.projectName}.${DEFAULT_NEW_PROJECT_TLD}`,
+        branch,
+      });
   const hosts = serviceHosts(routing);
   const services = new Map<string, RuntimeHostMetadataService>(
     Object.keys(opts.declaredWorkloads).map((name) => [

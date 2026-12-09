@@ -21,7 +21,7 @@ const repository = resolve(import.meta.dirname, "../..");
 test("the headline and description are the published ones", () => {
   expect(tagline).toBe("Hack on your project, not your setup");
   expect(description).toBe(
-    "One command starts your API, your database and the tunnel to staging, and catches the sign-in you forgot. Every branch gets its own running copy. One config, any machine."
+    "One command starts your API, your database and the tunnel to staging, and catches the sign-in you forgot. Every branch gets its own running copy. One config brings the right env to any machine or sandbox."
   );
 });
 

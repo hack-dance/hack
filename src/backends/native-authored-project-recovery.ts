@@ -38,6 +38,7 @@ import {
   type NativeAuthoredProjectRunScope,
   type NativeAuthoredProjectRunSelection,
   type NativeAuthoredProjectStartSelection,
+  nativeAuthoredProjectNamespace,
   parseNativeAuthoredProjectRunSelection,
   parseNativeAuthoredProjectStartSelection,
   withNativeAuthoredProjectRecoveryStorage,
@@ -50,6 +51,7 @@ import {
   parseNativeAuthoredRecoverySelection,
   parseNativeAuthoredTakeoverRemoval,
 } from "./native-authored-recovery-protocol.ts";
+import { boundedLeaseWait } from "./native-authored-route-https.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
   NativeAuthoredHookChangedError,
@@ -58,6 +60,7 @@ import {
   NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredTakeoverRequiredError,
 } from "./native-authored-stop-errors.ts";
+import { recoverNativeHttpsLease } from "./native-https-owner.ts";
 import {
   invokeNativeRuntime,
   NativeRuntimeRequestError,
@@ -627,6 +630,12 @@ async function bindings(
     }
     await store.assertPreReadyHosts(record.native.run);
   }
+  await checkRecoveryFiles(store, record);
+  await admissionBinding(store, record, held);
+}
+
+/** Check exactly the files this phase may still retain, without acquiring recovery. */
+async function checkRecoveryFiles(store: Store, record: Intent): Promise<void> {
   const phase = rank(record);
   for (const [path, expected, retirement] of [
     [store.ready, record.ready?.identity ?? null, 2],
@@ -641,7 +650,6 @@ async function bindings(
       await expectedFile(path, expected, phase === retirement);
     }
   }
-  await admissionBinding(store, record, held);
 }
 
 async function admissionBinding(
@@ -850,6 +858,8 @@ type RecoveryOptions = {
    * with `NativeAuthoredTakeoverRequiredError`.
    */
   readonly takeover?: NativeAuthoredStopTakeover;
+  /** Test seam for releasing the lost run's HTTPS lease; production passes none. */
+  readonly recoverHttps?: typeof recoverNativeHttpsLease;
 };
 
 /**
@@ -1647,6 +1657,43 @@ export async function recoverNativeAuthoredProject(
   await awaitLostFrontendOwner(opts);
   return await recoverUsing(opts);
 }
+/**
+ * HACK-2908: the lost run's route held a shared HTTPS lease. The run is proven
+ * removed, so release it by its recorded identity before the frontend's
+ * records are retired; a refused release keeps the record and the recovery
+ * resumes here. As for a Compose-format recovery, the release may archive the
+ * shared HTTPS owner of an earlier pool boot: the owner decides that from the
+ * current boot and the lease's owner generation, so a resumed recovery needs
+ * no memory of whether the boot ended.
+ */
+async function releaseHttpsLease(opts: {
+  readonly store: Pick<Store, "httpsLease">;
+  readonly run: string;
+  readonly runtime: NativeRuntimeSelection;
+  readonly recover: typeof recoverNativeHttpsLease;
+  /** The recovery's own stall budget and cancellation bound the wait. */
+  readonly remaining: () => number;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const identity = await opts.store.httpsLease.read(opts.run);
+  if (!identity) {
+    return;
+  }
+  // The budget is read before the work starts (HACK-2965).
+  const ms = opts.remaining();
+  await boundedLeaseWait({
+    work: opts.recover({
+      runtime: opts.runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    }),
+    ms,
+    signal: opts.signal,
+  });
+  await opts.store.httpsLease.remove(opts.run);
+}
+
 async function recoverUsing(
   opts: RecoveryOptions,
   held?: NativeComposeMutationLease
@@ -1909,6 +1956,14 @@ async function recoverUsing(
             await store.retireHooks(selected.run);
             await retireLiveStop(store, retirement, remaining);
             await retireFiles(store, retirement);
+            await releaseHttpsLease({
+              store,
+              run: selected.run,
+              runtime,
+              recover: opts.recoverHttps ?? recoverNativeHttpsLease,
+              remaining,
+              signal,
+            });
             await retireAdmission(store, retirement, lease, held);
             const removed = await inspect();
             await bindings(store, saved.record, remaining, held);
@@ -2014,6 +2069,39 @@ async function recoverUsing(
           return await primaryRun(lease);
         }
       );
+    }
+  );
+}
+
+/** Read-only status of a pending recovery. Hold its scope and check the selected
+ * files and intent on both sides of the pool observation. */
+export async function nativeAuthoredStoppedRecoveryRun(
+  scope: NativeAuthoredProjectRunScope,
+  poolStopped: () => Promise<boolean>
+): Promise<string | null> {
+  return await withNativeAuthoredProjectRecoveryStorage(
+    scope,
+    async (store) => {
+      const saved = await readIntent(store);
+      if (
+        !saved ||
+        recoveryCompleted(saved.record) ||
+        saved.record.start.record.review.provenance.namespace !==
+          nativeAuthoredProjectNamespace(scope)
+      ) {
+        return null;
+      }
+      await store.check();
+      await checkRecoveryFiles(store, saved.record);
+      if (!(await poolStopped())) {
+        return null;
+      }
+      await checkRecoveryFiles(store, saved.record);
+      const current = await readIntent(store);
+      await store.check();
+      return JSON.stringify(current) === JSON.stringify(saved)
+        ? saved.record.native.run
+        : null;
     }
   );
 }

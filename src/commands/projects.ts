@@ -32,6 +32,7 @@ import {
   resolveGlobalCaddyIp,
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
+import { readComposeProvider } from "../lib/compose-provider.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
 import { noteBrowserTargetsForLocalNetworkHint } from "../lib/local-network-hint.ts";
@@ -54,26 +55,33 @@ import {
 } from "../lib/project-name.ts";
 import { assertPruneRuntimeOwnership } from "../lib/project-prune-ownership.ts";
 import {
-  findMissingRegistryEntries,
   findOrphanRuntimeProjects,
   type OrphanedRuntimeProject,
 } from "../lib/project-runtime-hygiene.ts";
 import type { ProjectView } from "../lib/project-views.ts";
 import {
   buildProjectViews,
+  registeredProjectDirPresent,
   serializeProjectAutostart,
   serializeProjectSummary,
   serializeProjectView,
 } from "../lib/project-views.ts";
 import {
   findDeadProjectRegistrations,
+  findMissingWorktreeRecords,
   getDefaultAutostartGlobal,
+  type MissingWorktreeRecord,
   type RegisteredProject,
   readProjectsRegistry,
   removeProjectsById,
+  removeWorktreeRecords,
   selectRegisteredProjectByName,
   touchProjectRegistration,
 } from "../lib/projects-registry.ts";
+import {
+  activeEngineLabel,
+  activeRuntimeEngine,
+} from "../lib/runtime-engine.ts";
 import type {
   RuntimeContainer,
   RuntimeProject,
@@ -290,46 +298,108 @@ type PruneRegistryCandidate = {
 };
 
 /**
- * Collect registry entries eligible for pruning: entries whose repo root is
- * gone plus entries whose project dir / compose file is missing, deduped by
- * registration id.
+ * Worktree records of projects that stay registered whose path is gone (a
+ * removed linked worktree). A project being removed takes its records with it.
  */
-async function collectPruneRegistryCandidates(opts: {
+async function collectPruneWorktreeCandidates(opts: {
   readonly projects: readonly RegisteredProject[];
-}): Promise<PruneRegistryCandidate[]> {
-  const [dead, missing] = await Promise.all([
-    findDeadProjectRegistrations({ projects: opts.projects }),
-    findMissingRegistryEntries({ projects: opts.projects }),
-  ]);
+  readonly removing: readonly PruneRegistryCandidate[];
+}): Promise<MissingWorktreeRecord[]> {
+  const removing = new Set(opts.removing.map((entry) => entry.project.id));
+  return await findMissingWorktreeRecords({
+    projects: opts.projects.filter((project) => !removing.has(project.id)),
+  });
+}
 
-  const byId = new Map<string, PruneRegistryCandidate>();
-  for (const entry of [...dead, ...missing]) {
-    if (!byId.has(entry.project.id)) {
-      byId.set(entry.project.id, entry);
-    }
+/** The interactive prune preview: one table per kind of candidate. */
+async function showPruneCandidates(opts: {
+  readonly candidates: readonly PruneRegistryCandidate[];
+  readonly worktrees: readonly MissingWorktreeRecord[];
+  readonly orphaned: readonly OrphanedRuntimeProject[];
+}): Promise<void> {
+  const { candidates, worktrees, orphaned } = opts;
+  await display.section("Prune candidates");
+
+  if (candidates.length > 0) {
+    await display.section("Registry entries");
+    await display.table({
+      columns: ["Project", "Repo Root", "Reason"],
+      rows: candidates.map((entry) => [
+        entry.project.name,
+        entry.project.repoRoot,
+        entry.reason,
+      ]),
+    });
   }
-  return [...byId.values()];
+
+  if (worktrees.length > 0) {
+    await display.section("Worktree records");
+    await display.table({
+      columns: ["Project", "Worktree", "Reason"],
+      rows: worktrees.map((entry) => [
+        entry.project.name,
+        entry.worktree.path,
+        entry.reason,
+      ]),
+    });
+  }
+
+  if (orphaned.length > 0) {
+    await display.section("Orphaned containers");
+    await display.table({
+      columns: ["Compose Project", "Working Dir", "Reason", "Containers"],
+      rows: orphaned.map((entry) => [
+        entry.project,
+        entry.workingDir ?? "",
+        entry.reason,
+        entry.containerIds.length,
+      ]),
+    });
+  }
 }
 
 async function applyPrune(opts: {
   readonly candidates: readonly PruneRegistryCandidate[];
+  readonly worktrees: readonly MissingWorktreeRecord[];
   readonly orphaned: readonly OrphanedRuntimeProject[];
-}): Promise<void> {
-  if (opts.candidates.length > 0) {
-    await removeProjectsById({
-      ids: opts.candidates.map((entry) => entry.project.id),
-    });
-  }
+}): Promise<{
+  readonly registry: readonly PruneRegistryCandidate[];
+  readonly worktrees: readonly MissingWorktreeRecord[];
+}> {
+  // Only the records the under-lock recheck actually removed: a checkout
+  // restored after the preview keeps its record and is not reported.
+  const { removed: removedPaths } = await removeWorktreeRecords({
+    records: opts.worktrees.map((entry) => ({
+      id: entry.project.id,
+      path: entry.worktree.path,
+    })),
+  });
+  const gone = new Set(removedPaths.map((r) => `${r.id}\0${r.path}`));
+  const worktrees = opts.worktrees.filter((entry) =>
+    gone.has(`${entry.project.id}\0${entry.worktree.path}`)
+  );
+  const { removed } = await removeProjectsById({
+    ids: opts.candidates.map((entry) => entry.project.id),
+    onlyMissingRoots: true,
+  });
   if (opts.orphaned.length > 0) {
     const ids = opts.orphaned.flatMap((entry) => entry.containerIds);
     await removeContainerIds(ids);
   }
+  return {
+    registry: removed.map((project) => ({
+      project,
+      reason: "missing repo root" as const,
+    })),
+    worktrees,
+  };
 }
 
 /**
  * `hack projects prune`: removes registry entries whose checkout no longer
- * exists (missing repo root, project dir, or compose file) and stops
- * containers of compose projects whose working dir is gone.
+ * exists (missing repo root), worktree records whose path is gone from
+ * projects that stay, and stops containers of compose projects whose working
+ * dir is gone.
  *
  * A missing Docker runtime only skips the container half — registry pruning
  * never requires Docker. `--json` runs non-interactively, applies the prune,
@@ -346,7 +416,11 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     projects: registry.projects,
     filter,
   });
-  const candidates = await collectPruneRegistryCandidates({ projects });
+  const candidates = await findDeadProjectRegistrations({ projects });
+  const worktrees = await collectPruneWorktreeCandidates({
+    projects,
+    removing: candidates,
+  });
 
   const runtimeResult = await readRuntimeProjects({ includeGlobal });
   const runtime = filterPruneRuntimeProjects({
@@ -371,6 +445,11 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
         projectDir: entry.project.projectDir,
         reason: entry.reason,
       })),
+      worktreeCandidates: worktrees.map((entry) => ({
+        name: entry.project.name,
+        path: entry.worktree.path,
+        reason: entry.reason,
+      })),
       orphanedProjects: orphaned.map((entry) => ({ ...entry })),
       candidateContainerCount: orphanedContainerCount,
     };
@@ -387,17 +466,23 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
   }
 
   if (json) {
-    await applyPrune({ candidates, orphaned });
+    const removed = await applyPrune({ candidates, worktrees, orphaned });
     emitCliResult({
       result: okResult({
         data: {
           runtimeOk: runtimeResult.ok,
           runtimeError: runtimeResult.ok ? null : (runtimeResult.error ?? null),
-          removedRegistryEntries: candidates.map((entry) => ({
+          removedRegistryEntries: removed.registry.map((entry) => ({
             id: entry.project.id,
             name: entry.project.name,
             repoRoot: entry.project.repoRoot,
             projectDir: entry.project.projectDir,
+            reason: entry.reason,
+          })),
+          removedWorktreeRecords: removed.worktrees.map((entry) => ({
+            id: entry.project.id,
+            name: entry.project.name,
+            path: entry.worktree.path,
             reason: entry.reason,
           })),
           removedOrphanedProjects: orphaned.map((entry) => ({
@@ -424,44 +509,25 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     });
   }
 
-  if (candidates.length === 0 && orphaned.length === 0) {
+  if (
+    candidates.length === 0 &&
+    worktrees.length === 0 &&
+    orphaned.length === 0
+  ) {
     await display.panel({
       title: "Prune",
       tone: "info",
-      lines: ["No stale registry entries or orphaned containers found."],
+      lines: [
+        "No stale registry entries, worktree records or orphaned containers found.",
+      ],
     });
     return 0;
   }
 
-  await display.section("Prune candidates");
-
-  if (candidates.length > 0) {
-    await display.section("Registry entries");
-    await display.table({
-      columns: ["Project", "Repo Root", "Reason"],
-      rows: candidates.map((entry) => [
-        entry.project.name,
-        entry.project.repoRoot,
-        entry.reason,
-      ]),
-    });
-  }
-
-  if (orphaned.length > 0) {
-    await display.section("Orphaned containers");
-    await display.table({
-      columns: ["Compose Project", "Working Dir", "Reason", "Containers"],
-      rows: orphaned.map((entry) => [
-        entry.project,
-        entry.workingDir ?? "",
-        entry.reason,
-        entry.containerIds.length,
-      ]),
-    });
-  }
+  await showPruneCandidates({ candidates, worktrees, orphaned });
 
   const ok = await confirmSafe({
-    message: `Remove ${candidates.length} registry entr${candidates.length === 1 ? "y" : "ies"} and stop ${orphanedContainerCount} container${orphanedContainerCount === 1 ? "" : "s"} from ${orphaned.length} orphaned project${orphaned.length === 1 ? "" : "s"}?`,
+    message: `Remove ${candidates.length} registry entr${candidates.length === 1 ? "y" : "ies"} and ${worktrees.length} worktree record${worktrees.length === 1 ? "" : "s"}, and stop ${orphanedContainerCount} container${orphanedContainerCount === 1 ? "" : "s"} from ${orphaned.length} orphaned project${orphaned.length === 1 ? "" : "s"}?`,
     initialValue: false,
     nonInteractive: "fail",
     hint: "Pass --json to apply the prune non-interactively.",
@@ -470,13 +536,14 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     return 0;
   }
 
-  await applyPrune({ candidates, orphaned });
+  const removed = await applyPrune({ candidates, worktrees, orphaned });
 
   await display.panel({
     title: "Prune complete",
     tone: "success",
     lines: [
-      `Registry entries removed: ${candidates.length}`,
+      `Registry entries removed: ${removed.registry.length}`,
+      `Worktree records removed: ${removed.worktrees.length}`,
       `Orphaned containers removed: ${orphanedContainerCount}`,
     ],
   });
@@ -495,6 +562,9 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  if (!args.options.json) {
+    await display.kv({ entries: [["Engine", activeEngineLabel()]] });
+  }
   const native = resolveNativeRuntimeSelection();
   if (native) {
     return await runNativeStatus({
@@ -510,6 +580,7 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
     selector,
     includeGlobal: args.options.includeGlobal === true,
     includeUnregistered: args.options.all === true,
+    status: true,
     details: true,
     meta: args.options.meta === true,
     json: args.options.json === true,
@@ -536,6 +607,11 @@ async function runNativeStatus(opts: {
   readonly readRegistry?: typeof readProjectsRegistry;
   readonly serviceReady?: typeof readAutostartServiceReady;
 }): Promise<number> {
+  const engine = {
+    engine: "native" as const,
+    engine_source: activeRuntimeEngine().engine_source,
+    provider: null,
+  };
   // Once, whichever native observer answers (HACK-2026).
   noteNativeBackendBeta({ json: opts.json });
   // A native-authored project (`.hack/hack.project.json`) has its own observer,
@@ -570,6 +646,7 @@ async function runNativeStatus(opts: {
         await (opts.serviceReady ?? readAutostartServiceReady)()
       );
       return {
+        ...engine,
         autostart: projectAutostartFromGlobal({
           project: registration ?? undefined,
           global,
@@ -636,7 +713,12 @@ async function runNativeStatus(opts: {
   if (opts.json) {
     emitCliResult({
       result: okResult({
-        data: { ...withImageTags, autostart, autostart_global: global },
+        data: {
+          ...withImageTags,
+          ...engine,
+          autostart,
+          autostart_global: global,
+        },
       }),
     });
   } else {
@@ -661,6 +743,7 @@ async function runProjects(opts: {
    * matching; output and the daemon query see `resolveListingFilter` instead.
    */
   readonly selector: ProjectSelector | null;
+  readonly status?: boolean;
   readonly includeGlobal: boolean;
   readonly includeUnregistered: boolean;
   readonly details: boolean;
@@ -679,6 +762,16 @@ async function runProjects(opts: {
   const { filter, filterLabel, filterRedacted } = await resolveListingFilter(
     opts.selector
   );
+  // Read on first use. A daemon snapshot with no Compose row answers without
+  // an engine read, so the label must not cost one either.
+  let providerRead: Promise<string | null> | undefined;
+  const provider = (): Promise<string | null> => {
+    providerRead ??=
+      opts.json && (!opts.observe || opts.observeRuntime)
+        ? readComposeProvider()
+        : Promise.resolve(null);
+    return providerRead;
+  };
   const daemonRuntimeMeta =
     opts.json || opts.noDaemon ? null : await readDaemonRuntimeRecoveryMeta();
 
@@ -688,10 +781,18 @@ async function runProjects(opts: {
     opts.json &&
     !opts.noDaemon &&
     !filterRedacted &&
-    (await outputDaemonProjects({ opts, filterLabel, profiler, started }))
+    (await outputDaemonProjects({
+      opts,
+      filterLabel,
+      profiler,
+      started,
+      provider,
+    }))
   ) {
     return 0;
   }
+  // The direct listing reads the runtime anyway; start the label beside it.
+  const directProvider = provider();
 
   const runtime = await readListingRuntime(opts, profiler);
 
@@ -723,6 +824,8 @@ async function runProjects(opts: {
   );
   if (opts.json) {
     outputProjectsJson({
+      status: opts.status === true,
+      provider: await directProvider,
       autostartGlobal: global,
       observe: opts.observe === true,
       observeRuntime: opts.observeRuntime === true,
@@ -778,11 +881,15 @@ async function runProjects(opts: {
     ],
     rows: views.map((p) => {
       const definedCount = p.definedServices ? p.definedServices.length : null;
-      const runningCount = runtime.ok ? countRunningServices(p.runtime) : null;
+      const runningCount = listedRunningCount({
+        project: p,
+        runtimeOk: runtime.ok,
+      });
       const servicesCell = formatServicesCell({
         definedCount,
         runningCount,
-        runtimeOk: runtime.ok,
+        // A native observation can answer without the Compose runtime.
+        runtimeOk: runningCount !== null,
       });
       const autostartState = serializeProjectAutostart(p.autostart, {
         globallyPaused: global.paused,
@@ -828,6 +935,36 @@ async function runProjects(opts: {
   return 0;
 }
 
+/**
+ * Running services for the Services column. A native-format project on the
+ * native engine has no Compose runtime; its count comes from the native
+ * observation (HACK-3022), and is unknown when that read had no answer.
+ */
+function listedRunningCount(opts: {
+  readonly project: ProjectView;
+  readonly runtimeOk: boolean;
+}): number | null {
+  const { observation } = opts.project;
+  if (
+    opts.project.projectFormat === "native" &&
+    observation?.backend === "native"
+  ) {
+    return observation.state === "unknown"
+      ? null
+      : observation.services.filter((service) => service.state === "running")
+          .length;
+  }
+  // An unverified native-format instance has no runtime to count, which is
+  // not the same as no running services.
+  if (
+    opts.project.projectFormat === "native" &&
+    opts.project.runtimeStatus === "unknown"
+  ) {
+    return null;
+  }
+  return opts.runtimeOk ? countRunningServices(opts.project.runtime) : null;
+}
+
 /** Socket contact can activate a stopped engine; default observation must not dial it. */
 async function readListingRuntime(
   opts: Parameters<typeof runProjects>[0],
@@ -869,12 +1006,15 @@ async function outputDaemonProjects({
   filterLabel,
   profiler,
   started,
+  provider,
 }: {
   readonly opts: Parameters<typeof runProjects>[0];
   /** Filter safe to send (and have echoed back); see `resolveListingFilter`. */
   readonly filterLabel: string | null;
   readonly profiler: OperationTimings;
   readonly started: number;
+  /** Starts the Compose provider read on first call. */
+  readonly provider: () => Promise<string | null>;
 }): Promise<boolean> {
   const daemon = await profiler.measure("daemon_request_ms", () =>
     requestDaemonJson({
@@ -899,6 +1039,15 @@ async function outputDaemonProjects({
     const { profiling, state_token: _stateToken, ...cached } = daemon.json;
     // Policy changes do not wait for Docker's next cache refresh.
     const registry = await readProjectsRegistry();
+    if (
+      !(await cachedRegistrationsCurrent(
+        cached.projects,
+        registry.projects,
+        filterLabel
+      ))
+    ) {
+      return false;
+    }
     const payload = overlayAutostartPolicy({
       cached,
       projects: registry.projects,
@@ -907,8 +1056,25 @@ async function outputDaemonProjects({
         await readAutostartServiceReady()
       ),
     });
+    const composeProvider =
+      opts.status || hasComposeRow(payload.projects) ? await provider() : null;
     writeProfiledProjects({
-      payload,
+      payload: {
+        ...payload,
+        ...(opts.status
+          ? { ...activeRuntimeEngine(), provider: composeProvider }
+          : {}),
+        projects: Array.isArray(payload.projects)
+          ? payload.projects.map((row: unknown) =>
+              isRecord(row)
+                ? {
+                    ...row,
+                    provider: row.engine === "compose" ? composeProvider : null,
+                  }
+                : row
+            )
+          : payload.projects,
+      },
       profiler,
       started,
       enabled: opts.timings === true,
@@ -918,6 +1084,54 @@ async function outputDaemonProjects({
     return true;
   }
   return false;
+}
+
+/** Whether any listed row runs on Compose, the only rows that carry a provider label. */
+function hasComposeRow(rows: unknown): boolean {
+  return (
+    Array.isArray(rows) &&
+    rows.some((row: unknown) => isRecord(row) && row.engine === "compose")
+  );
+}
+
+/** Discard a snapshot that predates checkout deletion, restoration or pruning. */
+async function cachedRegistrationsCurrent(
+  rows: unknown,
+  projects: readonly RegisteredProject[],
+  filter: string | null
+): Promise<boolean> {
+  if (!Array.isArray(rows)) {
+    return false;
+  }
+  const selected = projects.filter(
+    (project) =>
+      !filter ||
+      normalizeProjectName(project.name) === normalizeProjectName(filter)
+  );
+  const byId = new Map(selected.map((project) => [project.id, project]));
+  const present = new Map(
+    await Promise.all(
+      selected.map(
+        async (project) =>
+          [project.id, await registeredProjectDirPresent(project)] as const
+      )
+    )
+  );
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.project_id !== "string") {
+      continue;
+    }
+    const project = byId.get(row.project_id);
+    if (
+      !project ||
+      project.repoRoot !== row.repo_root ||
+      present.get(project.id) === (row.status === "missing")
+    ) {
+      return false;
+    }
+    byId.delete(row.project_id);
+  }
+  return byId.size === 0;
 }
 
 /** Machine intent is fresh even when runtime rows came from an older daemon snapshot. */
@@ -968,6 +1182,8 @@ type RuntimeRecoveryNotice = {
 };
 
 function outputProjectsJson(opts: {
+  readonly status: boolean;
+  readonly provider: string | null;
   readonly autostartGlobal: AutostartGlobalView;
   readonly observe: boolean;
   readonly observeRuntime: boolean;
@@ -988,6 +1204,9 @@ function outputProjectsJson(opts: {
 }): void {
   const runtimeMeta = formatRuntimeMeta({ runtime: opts.runtime });
   const payload = {
+    ...(opts.status
+      ? { ...activeRuntimeEngine(), provider: opts.provider }
+      : {}),
     autostart_global: opts.autostartGlobal,
     ...(opts.observe
       ? { observe: true, runtime_requested: opts.observeRuntime }
@@ -1018,6 +1237,8 @@ function outputProjectsJson(opts: {
         ...(opts.summary
           ? serializeProjectSummary(view)
           : serializeProjectView(view)),
+        provider:
+          view.engineSelection?.engine === "compose" ? opts.provider : null,
         autostart: serializeProjectAutostart(view.autostart, {
           globallyPaused: opts.autostartGlobal.paused,
           starting:
@@ -1285,7 +1506,9 @@ async function buildMetaByProjectName(opts: {
         p.kind === "registered" &&
         p.repoRoot &&
         p.projectDir &&
-        !p.inputDiagnostic
+        !p.inputDiagnostic &&
+        // Metadata reads the Compose-format files a native-format project lacks.
+        p.projectFormat !== "native"
     )
     .map(async (p) => {
       if (!(p.repoRoot && p.projectDir)) {
@@ -1760,7 +1983,10 @@ export const __testOnlyProjectsCommand = {
   runNativeStatus,
   filterPruneRegistryProjects,
   filterPruneRuntimeProjects,
+  collectPruneWorktreeCandidates,
   parseDaemonRuntimeRecoveryMeta,
+  applyPrune,
+  listedRunningCount,
 };
 
 /**

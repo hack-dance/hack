@@ -1,5 +1,8 @@
 <p align="center">
-  <img alt="Hack" src="./apps/macos/512@2x.png" width="160" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/hack-mark-dark.svg" />
+    <img alt="Hack" src="./assets/brand/hack-mark-light.svg" width="132" />
+  </picture>
 </p>
 
 # Hack
@@ -53,6 +56,8 @@ them wait for another to stop.
 
 You need a running Docker-compatible engine with Docker Compose. Hack runs on
 macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64).
+
+[Download Hack Desktop for macOS or Linux](docs/versions/v5/guides/install-desktop.md).
 
 ```bash
 brew install hack-dance/tap/hack
@@ -224,11 +229,11 @@ open, test and read logs from without touching anyone else's.
   prompts. See [machine-readable output](docs/reference/machine-readable-output.md).
 - Hack does not write `AGENTS.md` or `CLAUDE.md` sections, Cursor rules or global
   skill copies on its own. Everything below is optional.
-- The `hack` plugin gives Codex, Claude Code and Cursor eight Hack skills through
+- The `hack` plugin gives Codex, Claude Code and Cursor ten Hack skills through
   the client's own plugin manager. The separate `hack-mcp` plugin is for clients
   without shell access.
-- `hack init --with claude|codex` and `hack agent onboard` hand project setup to an
-  agent.
+- `hack init --compose --with claude|codex` and `hack agent onboard` hand
+  Compose-format project setup to an agent.
 
 ```bash
 codex plugin marketplace add hack-dance/hack && codex plugin add hack@hack-dance
@@ -268,10 +273,13 @@ CLI or a language runtime; Docker and Compose do not supply those. It gets the
 project's key as the environment variable `HACK_ENV_SECRET_KEY`, from its own
 secret settings. Hack adds no isolation there: it runs inside whatever machine
 you give it. [Another machine or a cloud agent sandbox](https://hack.foo/docs/v5/guides/cloud-environments)
-lists where this has been run and where it has not. For settings and host
-commands without containers, see
-[managed environments](docs/guides/codex-managed-environments.md); a slim
-image, `hackdance/hack:slim`, is built for that.
+lists where this has been run and where it has not. v5 publishes a plain
+Hack + Docker CLI + Compose v2 image (`ghcr.io/hack-dance/hack:next` /
+`hackdance/hack:next`, moving to `:latest` at v5.0.0), a Dev Container Feature
+(`ghcr.io/hack-dance/hack/features/hack:1`), and a slim image for settings and
+host commands without Docker (`ghcr.io/hack-dance/hack:next-slim` /
+`hackdance/hack:next-slim`, `:slim` at v5.0.0; see
+[managed environments](docs/guides/codex-managed-environments.md)).
 
 ## What Hack is not
 

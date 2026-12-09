@@ -8,21 +8,12 @@ import {
   parseLifecycleLogRecord,
 } from "../lib/lifecycle-runtime.ts";
 import { parseTimeInput } from "../lib/time.ts";
+import { createComposeLogRecordWriter } from "./compose-log-records.ts";
 import { readLinesFromStream } from "./lines.ts";
 import { formatPrettyLogLine } from "./log-format.ts";
 import { createStructuredLogGrouper } from "./log-group.ts";
-import {
-  type LogJsonEntry,
-  parseComposeLogLine,
-  writeJsonLogLine,
-} from "./log-json.ts";
+import { type LogJsonEntry, parseComposeLogLine } from "./log-json.ts";
 import type { LogStreamContext } from "./log-stream.ts";
-import {
-  buildLogStreamEndEvent,
-  buildLogStreamLogEvent,
-  buildLogStreamStartEvent,
-  writeLogStreamEvent,
-} from "./log-stream.ts";
 
 const SERVICE_INSTANCE_REGEX = /^(.*?)-(\d+)$/;
 
@@ -40,6 +31,7 @@ type LifecycleTailHandle = {
 };
 
 export interface DockerComposeLogsParams {
+  readonly onUnreadableDriver?: () => Promise<number>;
   readonly composeFile: string;
   readonly cwd: string;
   readonly follow: boolean;
@@ -57,9 +49,64 @@ export interface DockerComposeLogsParams {
   readonly lifecycle?: LifecycleCompanionOptions;
 }
 
+function composeLogFailure(opts: DockerComposeLogsParams) {
+  let driverDiagnostic: (() => void) | undefined;
+  return {
+    stderr(line: string, write: (line: string) => void) {
+      if (
+        opts.onUnreadableDriver &&
+        !line.includes("|") &&
+        line
+          .trimEnd()
+          .toLowerCase()
+          .endsWith("configured logging driver does not support reading")
+      ) {
+        driverDiagnostic = () => write(line);
+      } else {
+        write(line);
+      }
+    },
+    async finish(code: number | null, lifecycle: LifecycleTailHandle | null) {
+      let composeResult = code;
+      let lifecycleResult = 0;
+      try {
+        if (
+          code !== null &&
+          code !== 0 &&
+          driverDiagnostic &&
+          opts.onUnreadableDriver
+        ) {
+          composeResult = await opts.onUnreadableDriver();
+        } else {
+          driverDiagnostic?.();
+        }
+      } finally {
+        // Follow the companion until the active Compose or Loki reader finishes.
+        // A snapshot tail drains on its own, as does a lifecycle-only selection.
+        if (lifecycle) {
+          if (
+            opts.follow &&
+            code !== null &&
+            lifecycle.proc.exitCode === null
+          ) {
+            lifecycle.proc.kill();
+          }
+          [lifecycleResult] = await Promise.all([
+            lifecycle.proc.exited,
+            lifecycle.stdoutTask,
+            lifecycle.stderrTask,
+          ]);
+        }
+      }
+      return composeResult ?? lifecycleResult;
+    },
+  };
+}
+
 export async function dockerComposeLogsPlain(
   opts: DockerComposeLogsParams
 ): Promise<number> {
+  const failure = composeLogFailure(opts);
   const composeProc = await spawnComposeLogs({
     composeFile: opts.composeFile,
     cwd: opts.cwd,
@@ -116,40 +163,21 @@ export async function dockerComposeLogsPlain(
     ? consumeComposeStream({
         stream: composeProc.stderr ?? null,
         output: "stderr",
-        onLine: (line) => process.stderr.write(`${line}\n`),
+        onLine: (line) =>
+          failure.stderr(line, (value) => process.stderr.write(`${value}\n`)),
       })
     : Promise.resolve();
 
   const composeExitCode = composeProc ? await composeProc.exited : null;
   await Promise.all([composeStdoutTask, composeStderrTask]);
 
-  // A follow's `tail -F` never ends, so it stops with Compose. A snapshot's
-  // `tail -n` ends by itself; killing it could drop lines it has not printed.
-  if (
-    opts.follow &&
-    composeProc &&
-    lifecycleHandle &&
-    lifecycleHandle.proc.exitCode === null
-  ) {
-    lifecycleHandle.proc.kill();
-  }
-  const lifecycleExitCode = lifecycleHandle
-    ? await lifecycleHandle.proc.exited
-    : 0;
-  await Promise.all([
-    lifecycleHandle?.stdoutTask ?? Promise.resolve(),
-    lifecycleHandle?.stderrTask ?? Promise.resolve(),
-  ]);
-
-  if (composeExitCode !== null) {
-    return composeExitCode;
-  }
-  return lifecycleExitCode;
+  return await failure.finish(composeExitCode, lifecycleHandle);
 }
 
 export async function dockerComposeLogsPretty(
   opts: DockerComposeLogsParams
 ): Promise<number> {
+  const failure = composeLogFailure(opts);
   const composeProc = await spawnComposeLogs({
     composeFile: opts.composeFile,
     cwd: opts.cwd,
@@ -230,49 +258,30 @@ export async function dockerComposeLogsPretty(
     ? consumeComposeStream({
         stream: composeProc.stderr ?? null,
         output: "stderr",
-        onLine: (line) => {
-          const rewritten = rewriteComposePrefix({
-            line,
-            projectName: opts.projectName,
-          });
-          stderrGrouper.handleLine(rewritten);
-        },
+        onLine: (value) =>
+          failure.stderr(value, (line) => {
+            const rewritten = rewriteComposePrefix({
+              line,
+              projectName: opts.projectName,
+            });
+            stderrGrouper.handleLine(rewritten);
+          }),
       })
     : Promise.resolve();
 
   const composeExitCode = composeProc ? await composeProc.exited : null;
   await Promise.all([composeStdoutTask, composeStderrTask]);
 
-  // A follow's `tail -F` never ends, so it stops with Compose. A snapshot's
-  // `tail -n` ends by itself; killing it could drop lines it has not printed.
-  if (
-    opts.follow &&
-    composeProc &&
-    lifecycleHandle &&
-    lifecycleHandle.proc.exitCode === null
-  ) {
-    lifecycleHandle.proc.kill();
-  }
-  const lifecycleExitCode = lifecycleHandle
-    ? await lifecycleHandle.proc.exited
-    : 0;
-  await Promise.all([
-    lifecycleHandle?.stdoutTask ?? Promise.resolve(),
-    lifecycleHandle?.stderrTask ?? Promise.resolve(),
-  ]);
-
+  const exitCode = await failure.finish(composeExitCode, lifecycleHandle);
   stdoutGrouper.flush();
   stderrGrouper.flush();
-
-  if (composeExitCode !== null) {
-    return composeExitCode;
-  }
-  return lifecycleExitCode;
+  return exitCode;
 }
 
 export async function dockerComposeLogsJson(
   opts: DockerComposeLogsParams
 ): Promise<number> {
+  const failure = composeLogFailure(opts);
   const composeProc = await spawnComposeLogs({
     composeFile: opts.composeFile,
     cwd: opts.cwd,
@@ -287,42 +296,11 @@ export async function dockerComposeLogsJson(
     composeDisabled: opts.lifecycle?.composeDisabled === true,
   });
 
-  if (opts.streamContext) {
-    writeLogStreamEvent({
-      event: buildLogStreamStartEvent({ context: opts.streamContext }),
-    });
-  }
-
-  const writeEntry = (entry: LogJsonEntry) => {
-    if (opts.streamContext) {
-      writeLogStreamEvent({
-        event: buildLogStreamLogEvent({
-          context: opts.streamContext,
-          entry,
-        }),
-      });
-      return;
-    }
-    writeJsonLogLine(entry);
-  };
-
-  const stdoutWriter = createJsonLogWriter({
-    stream: "stdout",
+  const records = createComposeLogRecordWriter({
     projectName: opts.projectName,
-    writeEntry,
+    streamContext: opts.streamContext,
   });
-  const stderrWriter = createJsonLogWriter({
-    stream: "stderr",
-    projectName: opts.projectName,
-    writeEntry,
-  });
-
-  const stdoutGrouper = createStructuredLogGrouper({
-    write: stdoutWriter,
-  });
-  const stderrGrouper = createStructuredLogGrouper({
-    write: stderrWriter,
-  });
+  records.start();
 
   const window = lifecycleTimeWindow(opts);
   const lifecycleHandle = await startLifecycleTail({
@@ -342,11 +320,12 @@ export async function dockerComposeLogsJson(
       ) {
         return;
       }
-      const entry = lifecycleRecordToJsonEntry({
-        record,
-        projectName: opts.projectName,
-      });
-      writeEntry(entry);
+      records.entry(
+        lifecycleRecordToJsonEntry({
+          record,
+          projectName: opts.projectName,
+        })
+      );
     },
   });
 
@@ -354,71 +333,25 @@ export async function dockerComposeLogsJson(
     ? consumeComposeStream({
         stream: composeProc.stdout ?? null,
         output: "stdout",
-        onLine: (line) => stdoutGrouper.handleLine(line),
-      }).then(() => stdoutGrouper.flush())
+        onLine: (line) => records.line("stdout", line),
+      }).then(() => records.flush("stdout"))
     : Promise.resolve();
   const composeStderrTask = composeProc
     ? consumeComposeStream({
         stream: composeProc.stderr ?? null,
         output: "stderr",
-        onLine: (line) => stderrGrouper.handleLine(line),
-      }).then(() => stderrGrouper.flush())
+        onLine: (line) =>
+          failure.stderr(line, (value) => records.line("stderr", value)),
+      }).then(() => records.flush("stderr"))
     : Promise.resolve();
 
   const composeExitCode = composeProc ? await composeProc.exited : null;
   await Promise.all([composeStdoutTask, composeStderrTask]);
 
-  // A follow's `tail -F` never ends, so it stops with Compose. A snapshot's
-  // `tail -n` ends by itself; killing it could drop lines it has not printed.
-  if (
-    opts.follow &&
-    composeProc &&
-    lifecycleHandle &&
-    lifecycleHandle.proc.exitCode === null
-  ) {
-    lifecycleHandle.proc.kill();
-  }
-  const lifecycleExitCode = lifecycleHandle
-    ? await lifecycleHandle.proc.exited
-    : 0;
-  await Promise.all([
-    lifecycleHandle?.stdoutTask ?? Promise.resolve(),
-    lifecycleHandle?.stderrTask ?? Promise.resolve(),
-  ]);
-
-  const exitCode = composeExitCode ?? lifecycleExitCode;
-  if (opts.streamContext) {
-    writeLogStreamEvent({
-      event: buildLogStreamEndEvent({
-        context: opts.streamContext,
-        reason: exitCode === 0 ? "eof" : `exit:${exitCode}`,
-      }),
-    });
-  }
+  const exitCode = await failure.finish(composeExitCode, lifecycleHandle);
+  records.end(exitCode);
 
   return exitCode;
-}
-
-function createJsonLogWriter(opts: {
-  readonly stream: "stdout" | "stderr";
-  readonly projectName?: string;
-  readonly writeEntry: (entry: LogJsonEntry) => void;
-}): (text: string) => void {
-  return (text) => {
-    const lines = text.split("\n");
-    for (const line of lines) {
-      if (line.trim().length === 0) {
-        continue;
-      }
-      opts.writeEntry(
-        parseComposeLogLine({
-          line,
-          stream: opts.stream,
-          projectName: opts.projectName,
-        })
-      );
-    }
-  };
 }
 
 async function spawnComposeLogs(opts: {

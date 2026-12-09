@@ -433,7 +433,105 @@ impl From<RunError> for CopiesError {
     }
 }
 
+use crate::config::{
+    ConfigError, ConfigPatch, ConfigReport, ConfigSaved, ConfigTarget, ConfigValidation, run_config,
+};
+
 pub trait Source: Send + Sync {
+    fn config_show(
+        &self,
+        _root: &Path,
+        _target: &ConfigTarget,
+    ) -> Result<ConfigReport, ConfigError> {
+        Err(ConfigError::unavailable())
+    }
+
+    fn config_validate(
+        &self,
+        _root: &Path,
+        _target: &ConfigTarget,
+        _patch: &ConfigPatch,
+    ) -> Result<ConfigValidation, ConfigError> {
+        Err(ConfigError::unavailable())
+    }
+
+    fn config_apply(
+        &self,
+        _root: &Path,
+        _target: &ConfigTarget,
+        _patch: &ConfigPatch,
+    ) -> Result<ConfigSaved, ConfigError> {
+        Err(ConfigError::unavailable())
+    }
+
+    fn config_restart(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+    ) -> Result<ActionOutcome, SourceError> {
+        self.act(root, false, target.branch.as_deref(), Action::Restart)
+    }
+
+    /// Convert to Hack config, previewed: `hack config import --dry-run
+    /// --json` maps the files, and when that maps everything, `hack config
+    /// adopt --dry-run --json` checks the exact conversion (the instance
+    /// and its data included). Nothing is written.
+    fn config_convert_preview(&self, _root: &Path) -> crate::config_edit::convert::Preview {
+        crate::config_edit::convert::Preview {
+            mapping: Err("Conversion isn't available for this source.".into()),
+            conversion: None,
+        }
+    }
+
+    /// `hack config adopt --stop` (convert) or `--rollback` (undo) for the
+    /// terminal drawer, in the checked execution context with the Compose
+    /// backend the converter needs. `cleanup`, when set, is a private
+    /// directory the command uses (the checked Docker plugin overlay): the
+    /// caller removes it once the command has finished.
+    fn config_convert_command(
+        &self,
+        _root: &Path,
+        _undo: bool,
+    ) -> Result<crate::config_edit::convert::Handoff, String> {
+        Err("Conversion isn't available for this source.".into())
+    }
+
+    fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {
+        Err("The Hack CLI is unavailable.".into())
+    }
+
+    /// The global config file the selected CLI reads and writes, by the
+    /// CLI's own rule; `None` when the environment can't say.
+    fn global_config_path(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Check a native config draft with `hack config validate --file` before
+    /// it is saved. The CLI only checks; it never writes the file.
+    fn config_check_draft(
+        &self,
+        _file: &Path,
+        _text: &str,
+    ) -> crate::config_edit::validate::CliCheck {
+        crate::config_edit::validate::CliCheck::Unavailable("The Hack CLI is unavailable.".into())
+    }
+
+    /// Whether Config may write into this checkout: the same trust gate
+    /// every other project action uses. `Err` carries a calm reason.
+    /// `repairing`: the open config was deleted (the user is recreating it)
+    /// or its disk copy no longer marks a native project (broken, or saved
+    /// without `schema_version`; the user is fixing it), so the marker
+    /// the CLI selects by may be missing or unrecognizable; ownership and
+    /// permission checks still apply.
+    fn config_trust(&self, _root: &Path, _repairing: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Check a saved project with `hack config validate --path`.
+    fn config_check_checkout(&self, _root: &Path) -> crate::config_edit::validate::CliCheck {
+        crate::config_edit::validate::CliCheck::Unavailable("The Hack CLI is unavailable.".into())
+    }
+
     fn resource_inventory(&self) -> Result<crate::resource_inventory::InventoryReport, String> {
         Err("Resource inventory is unavailable for this source.".into())
     }
@@ -781,6 +879,15 @@ pub trait Source: Send + Sync {
         "Fixture: no action executed".into()
     }
 
+    /// The fresh ownership preflight before hackd's login service is
+    /// installed from the terminal drawer ([crate::setup_io::install_preflight]).
+    ///
+    /// # Errors
+    /// Why the install must not run.
+    fn install_preflight(&self, _checked: &crate::setup::Report) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Start a log stream for the Logs tab (`args` from `LogsModel::cli_args`).
     /// `branch` streams that branch instance (`--branch <branch>` is added
     /// after the subcommand). Dropping the feed stops the stream.
@@ -880,6 +987,55 @@ fn is_plain_host(h: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+pub(crate) struct DoctorOptions {
+    pub browser_url: bool,
+    pub install_checks: bool,
+}
+
+impl DoctorOptions {
+    pub fn missing_setup_option(&self) -> Option<&'static str> {
+        if !self.browser_url {
+            Some("--browser-url")
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn doctor_options(
+    runner: &CliRunner,
+    timeout: Duration,
+) -> Result<DoctorOptions, String> {
+    let (out, err, code) = runner
+        .run_raw(&["doctor", "--help"], None, timeout)
+        .map_err(|e| format!("Doctor help failed: {e}"))?;
+    if code != Some(0) {
+        return Err(doctor_exit(code, &out, &err));
+    }
+    let has = |flag: &str| {
+        out.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|word| word.trim_end_matches(',') == flag)
+    };
+    Ok(DoctorOptions {
+        browser_url: has("--browser-url"),
+        install_checks: has("--install-checks"),
+    })
+}
+
+fn doctor_exit(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let output = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    format!(
+        "Doctor exited with {}: {}",
+        code.map_or_else(|| "a signal".into(), |c| c.to_string()),
+        output.trim().chars().take(2048).collect::<String>()
+    )
+}
+
 fn read_doctor(
     runner: &CliRunner,
     root: Option<&Path>,
@@ -888,7 +1044,32 @@ fn read_doctor(
 ) -> Result<crate::models::DoctorReport, String> {
     // Doctor invokes Git read commands. Repository config must never turn
     // those observations into fsmonitor or hook execution.
-    let v: serde_json::Value = runner
+    let began = std::time::Instant::now();
+    if browser_url.is_some()
+        && !doctor_options(runner, timeout.min(Duration::from_secs(5)))?.browser_url
+    {
+        return Err(
+            "Desktop requires doctor --browser-url. Select a compatible Hack CLI in Setup.".into(),
+        );
+    }
+    read_doctor_report(
+        runner,
+        &match browser_url {
+            Some(url) => vec!["doctor", "--json", "--browser-url", url],
+            None => vec!["doctor", "--json"],
+        },
+        root,
+        timeout.saturating_sub(began.elapsed()),
+    )
+}
+
+pub(crate) fn read_doctor_report(
+    runner: &CliRunner,
+    args: &[&str],
+    root: Option<&Path>,
+    timeout: Duration,
+) -> Result<crate::models::DoctorReport, String> {
+    let (out, err, code) = runner
         .clone()
         .with_env("GIT_CONFIG_PARAMETERS", "")
         .with_env("GIT_CONFIG_COUNT", "2")
@@ -896,20 +1077,24 @@ fn read_doctor(
         .with_env("GIT_CONFIG_VALUE_0", "false")
         .with_env("GIT_CONFIG_KEY_1", "core.hooksPath")
         .with_env("GIT_CONFIG_VALUE_1", "/dev/null")
-        .run_json(
-            &match browser_url {
-                Some(url) => vec!["doctor", "--json", "--browser-url", url],
-                None => vec!["doctor", "--json"],
-            },
-            root,
-            timeout,
-        )
-        .map_err(|e| e.to_string())?;
+        .run_raw(args, root, timeout)
+        .map_err(|e| format!("Doctor failed: {e}"))?;
+    let v = crate::runner::parse_result(&out, &err, code).map_err(|e| match e {
+        crate::runner::RunError::Exit { .. } => doctor_exit(code, &out, &err),
+        other => format!("Doctor failed: {other}"),
+    })?;
+    if !matches!(code, Some(0 | 1)) {
+        return Err(doctor_exit(code, &out, &err));
+    }
     if !v
         .get("checks")
         .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()))
     {
-        return Err("doctor printed no checks list".into());
+        return Err(if code == Some(0) {
+            "doctor printed no checks list".into()
+        } else {
+            doctor_exit(code, &out, &err)
+        });
     }
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
@@ -954,6 +1139,34 @@ pub(crate) fn checked_cli_runner(runner: &CliRunner) -> Result<(CliRunner, Strin
 
 /// `hack daemon status --json` as JSON, without starting the daemon. Exit
 /// status 1 still carries the report when hackd is not running.
+/// Docker plugin discovery for `runner`, checked as Doctor checks it
+/// (`doctor_plugins::checked_overlay`), into `private`: the environment a
+/// command must run with, empty when the selected config is safe as it is.
+/// With an overlay, Docker reads it (`DOCKER_CONFIG`) and keeps the original
+/// certificates (`DOCKER_CERT_PATH`, unless set), as Doctor's wrapper does.
+fn docker_checked_env(runner: &CliRunner, private: &Path) -> Result<Vec<(String, String)>, String> {
+    let discovery = crate::doctor_plugins::Discovery::from_runner(runner);
+    let overlay = crate::doctor_plugins::checked_overlay(&discovery, private)
+        .map_err(|why| format!("Hack won't run Docker Compose for this: {why}"))?;
+    let Some(overlay) = overlay else {
+        return Ok(Vec::new());
+    };
+    let text = |path: &Path| {
+        path.to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "Docker's config path isn't UTF-8.".to_owned())
+    };
+    let mut env = vec![("DOCKER_CONFIG".to_owned(), text(&overlay)?)];
+    if runner
+        .env_value("DOCKER_CERT_PATH")
+        .is_none_or(|path| path.is_empty())
+        && let Some(original) = &discovery.config_dir
+    {
+        env.push(("DOCKER_CERT_PATH".to_owned(), text(original)?));
+    }
+    Ok(env)
+}
+
 pub(crate) fn read_daemon_status(
     runner: &CliRunner,
     timeout: Duration,
@@ -970,32 +1183,108 @@ pub(crate) fn trusted_tool_path(path: &Path, uid: u32, directory: bool) -> Optio
     trusted_tool_path_with(path, uid, directory, |_, _| false)
 }
 
-fn trusted_tool_path_with(
+/// The macOS `admin` group. Homebrew makes its directories (such as
+/// `/opt/homebrew/bin`) writable by it; its members can already change any
+/// file with sudo, so its write access is not a privilege boundary.
+const MACOS_ADMIN_GID: u32 = 80;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests stand in their own group for `admin` (they cannot chgrp to 80).
+    pub(crate) static TEST_ADMIN_GID: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn admin_gid() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(gid) = TEST_ADMIN_GID.with(std::cell::Cell::get) {
+        return Some(gid);
+    }
+    cfg!(target_os = "macos").then_some(MACOS_ADMIN_GID)
+}
+
+/// A directory only its owner and the admin group can write: group write is
+/// fine for that one group, never for any other, and never for everyone.
+pub(crate) fn admin_group_dir(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.mode() & 0o002 == 0 && admin_gid() == Some(meta.gid())
+}
+
+pub(crate) fn trusted_tool_path_with(
     path: &Path,
     uid: u32,
     directory: bool,
-    writable_dir: fn(&Path, &std::fs::Metadata) -> bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
 ) -> Option<PathBuf> {
+    check_tool_path_with(path, uid, directory, writable_dir).ok()
+}
+
+/// Why a tool path is refused: the first directory or file that fails, and
+/// the permission that failed, for the refusal shown to the user.
+pub(crate) fn tool_path_refusal(path: &Path, uid: u32, directory: bool) -> String {
+    check_tool_path_with(path, uid, directory, |_, _| false)
+        .err()
+        .unwrap_or_else(|| format!("{} is not owner-controlled", path.display()))
+}
+
+fn check_tool_path_with(
+    path: &Path,
+    uid: u32,
+    directory: bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
+) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
-    if !crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir) {
-        return None;
-    }
-    let real = std::fs::canonicalize(path).ok()?;
+    // Both checks must pass; the resolved path's is run first because it
+    // can name the exact directory and permission that failed.
+    let guarded =
+        crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir);
+    let real = std::fs::canonicalize(path)
+        .map_err(|e| format!("{} could not be resolved: {e}", path.display()))?;
     for (index, component) in real.ancestors().enumerate() {
-        let meta = std::fs::metadata(component).ok()?;
+        let shown = component.display();
+        let meta =
+            std::fs::metadata(component).map_err(|e| format!("{shown} could not be read: {e}"))?;
         let sticky_root = index > 0 && meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !crate::doctor_acl::controlled(component)
-            || (index > 0 || directory) && !meta.is_dir()
-            || (index == 0 && !directory && (!meta.is_file() || meta.mode() & 0o111 == 0))
-            || (meta.uid() != uid && meta.uid() != 0)
-            || (meta.mode() & 0o022 != 0
-                && !sticky_root
-                && !(index > 0 && writable_dir(component, &meta)))
+        let mode = meta.mode() & 0o7777;
+        if !crate::doctor_acl::controlled(component) {
+            return Err(format!(
+                "{shown} has an access list that lets others change it"
+            ));
+        }
+        if (index > 0 || directory) && !meta.is_dir() {
+            return Err(format!("{shown} is not a directory"));
+        }
+        if index == 0 && !directory && (!meta.is_file() || meta.mode() & 0o111 == 0) {
+            return Err(format!("{shown} is not an executable file"));
+        }
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Err(format!(
+                "{shown} is owned by user {}, not by you or root",
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0
+            && !sticky_root
+            && !(index > 0 && writable_dir(component, &meta))
+            && !admin_group_dir(&meta)
         {
-            return None;
+            return Err(if meta.mode() & 0o002 != 0 {
+                format!("{shown} is writable by everyone (mode {mode:o})")
+            } else {
+                format!(
+                    "{shown} is writable by group {} (mode {mode:o})",
+                    meta.gid()
+                )
+            });
         }
     }
-    Some(real)
+    if !guarded {
+        return Err(format!(
+            "{} or a link on the way to it is not owner-controlled",
+            path.display()
+        ));
+    }
+    Ok(real)
 }
 
 /// A script's `#!` interpreter runs with the script's authority, so it must
@@ -1009,52 +1298,118 @@ fn trusted_tool_path_with(
 /// PATH, so `#!/usr/bin/env <name>` resolves to a checked tool. Callers whose
 /// children use an ordinary PATH must pass false, which refuses the env form.
 pub(crate) fn trusted_interpreter(real: &Path, uid: u32, depth: u8, wrapper_path: bool) -> bool {
+    check_interpreter(real, uid, depth, wrapper_path).is_ok()
+}
+
+/// The shells whose own short options a `#!` line may pass (by real path).
+const OPTION_SHELLS: [&str; 6] = [
+    "/bin/bash",
+    "/bin/sh",
+    "/bin/dash",
+    "/usr/bin/bash",
+    "/usr/bin/sh",
+    "/usr/bin/dash",
+];
+
+/// `-p`, `-u`, `-e` and their combinations (`-pu`, as in Homebrew's
+/// `#!/bin/bash -pu`). They only change error and environment handling:
+/// `-p` keeps bash from reading `BASH_ENV` and startup files, `-u` and `-e`
+/// stop on unset variables and errors. No accepted option takes an argument
+/// or reads code from elsewhere.
+fn shell_safe_options(token: &[u8]) -> bool {
+    token.len() > 1
+        && token[0] == b'-'
+        && token[1..].iter().all(|b| matches!(b, b'p' | b'u' | b'e'))
+}
+
+/// Why a script's `#!` line is refused, for the user; `Ok` when its
+/// interpreter and arguments are accepted ([trusted_interpreter]).
+pub(crate) fn check_interpreter(
+    real: &Path,
+    uid: u32,
+    depth: u8,
+    wrapper_path: bool,
+) -> Result<(), String> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
-    let mut file = match std::fs::File::open(real) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
+    let unreadable = || "its first line could not be read".to_owned();
+    let mut file = std::fs::File::open(real).map_err(|_| unreadable())?;
     let mut head = [0_u8; 512];
-    let Ok(read) = file.read(&mut head) else {
-        return false;
-    };
+    let read = file.read(&mut head).map_err(|_| unreadable())?;
     let Some(line) = head[..read].strip_prefix(b"#!") else {
-        return true;
+        return Ok(());
     };
     let Some(end) = line.iter().position(|b| *b == b'\n') else {
-        return false;
+        return Err("its #! line is too long to check".into());
     };
+    let shown = format!("#!{}", String::from_utf8_lossy(&line[..end]).trim());
     let tokens: Vec<&[u8]> = line[..end]
         .split(|b| *b == b' ' || *b == b'\t')
         .filter(|token| !token.is_empty())
         .collect();
     let Some((interpreter, args)) = tokens.split_first() else {
-        return false;
+        return Err("its #! line is empty".into());
     };
     let interpreter = Path::new(std::ffi::OsStr::from_bytes(interpreter));
-    if depth == 0 || !interpreter.is_absolute() {
-        return false;
+    if depth == 0 {
+        return Err(format!(
+            "its #! line ({shown}) nests interpreters too deeply"
+        ));
     }
-    let Some(real_interpreter) = trusted_tool_path(interpreter, uid, false) else {
-        return false;
-    };
-    // Only two forms are accepted; anything else (options, file or path
+    if !interpreter.is_absolute() {
+        return Err(format!(
+            "its #! line ({shown}) names a relative interpreter"
+        ));
+    }
+    let real_interpreter =
+        check_tool_path_with(interpreter, uid, false, |_, _| false).map_err(|why| {
+            format!("the interpreter on its #! line ({shown}) is not owner-controlled: {why}")
+        })?;
+    // Three forms are accepted; anything else (other options, file or path
     // arguments, variables, assignments) fails closed as Unknown:
     // - `#!<trusted interpreter>` with no arguments;
+    // - `#!<bash, sh or dash> -<p|u|e…>`: one token of the shell's own
+    //   short options from [shell_safe_options] (Homebrew's `brew` is
+    //   `#!/bin/bash -pu`; older releases `-p`). `-c`, `-o`, `-O`, `-s`,
+    //   `-i`, `-l`, long options and `+` forms are refused;
     // - exactly `#!/usr/bin/env <name>` (env identified by real path), whose
     //   name resolves only through Doctor's private wrapper PATH.
+    let nested = |interpreter: &Path| {
+        check_interpreter(interpreter, uid, depth - 1, wrapper_path)
+            .map_err(|why| format!("its interpreter {}: {why}", interpreter.display()))
+    };
+    let refused = || {
+        Err(format!(
+            "its #! line ({shown}) passes an argument to the interpreter that Doctor does not accept"
+        ))
+    };
     match args {
-        [] => trusted_interpreter(&real_interpreter, uid, depth - 1, wrapper_path),
-        [name] => {
-            wrapper_path
-                && real_interpreter == Path::new("/usr/bin/env")
-                && !name.starts_with(b"-")
+        [] => nested(&real_interpreter),
+        [flags]
+            if shell_safe_options(flags)
+                && OPTION_SHELLS
+                    .iter()
+                    .any(|shell| real_interpreter == Path::new(shell)) =>
+        {
+            nested(&real_interpreter)
+        }
+        [name] if real_interpreter == Path::new("/usr/bin/env") => {
+            if !wrapper_path {
+                return Err(format!(
+                    "its #! line ({shown}) looks up a name through env, which Doctor allows only through its private PATH"
+                ));
+            }
+            if !name.starts_with(b"-")
                 && name
                     .iter()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+            {
+                Ok(())
+            } else {
+                refused()
+            }
         }
-        _ => false,
+        _ => refused(),
     }
 }
 
@@ -1062,14 +1417,33 @@ pub(crate) fn trusted_interpreter(real: &Path, uid: u32, depth: u8, wrapper_path
 /// Wrappers exec the original absolute path so shims keep their normal $0.
 /// No credential/context values are stored. Drop removes only this owned scratch.
 #[derive(Debug)]
-struct ProbeTools {
+pub(crate) struct ProbeTools {
     dir: PathBuf,
     coverage: Option<&'static str>,
     unchecked: std::collections::BTreeSet<&'static str>,
+    docker_discovery_refused: bool,
+    refusals: std::collections::BTreeMap<&'static str, String>,
 }
 
 impl ProbeTools {
-    fn path(&self) -> &std::ffi::OsStr {
+    fn refused(&mut self, tool: &'static str, path: &Path, why: &str) {
+        self.unchecked.insert(tool);
+        self.refusals.entry(tool).or_insert_with(|| {
+            let name = if tool == "docker" { "Docker" } else { tool };
+            let fix = match why {
+                "the code signature verifier could not finish" | "Doctor could not pin the Docker executable" | "the application changed during verification" | "the signature cache is unavailable" =>
+                    "Check again after the application finishes installing or updating.",
+                "the application is not Docker Desktop or OrbStack" =>
+                    "Select a supported Docker CLI or an owner-controlled standalone CLI, then check again.",
+                "the code signature is missing or invalid" | "the code signature does not match the expected Developer ID" =>
+                    "Restore the signed installation from the publisher and check again.",
+                _ => "Choose an owner-controlled installation and check its permissions, then check again.",
+            };
+            format!("Found {name} at {} but didn’t run it because {why}. {fix}", path.display())
+        });
+    }
+
+    pub(crate) fn path(&self) -> &std::ffi::OsStr {
         self.dir.as_os_str()
     }
 }
@@ -1088,6 +1462,20 @@ fn trusted_probe_path_with_limits(
     path: &std::ffi::OsStr,
     max_dirs: usize,
     max_entries: usize,
+) -> Result<ProbeTools, String> {
+    scan_probe_path(
+        path,
+        max_dirs,
+        max_entries,
+        crate::signed_docker::pin_if_bundled,
+    )
+}
+
+pub(crate) fn scan_probe_path(
+    path: &std::ffi::OsStr,
+    max_dirs: usize,
+    max_entries: usize,
+    pin_docker: impl Fn(&Path, u32, &Path) -> Option<Result<(), &'static str>>,
 ) -> Result<ProbeTools, String> {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1114,6 +1502,8 @@ fn trusted_probe_path_with_limits(
         dir,
         coverage: None,
         unchecked: std::collections::BTreeSet::new(),
+        docker_discovery_refused: false,
+        refusals: Default::default(),
     };
     if trusted_tool_path(&tools.dir, uid, true).is_none() {
         return Err("Doctor tool scratch is not private".into());
@@ -1140,7 +1530,14 @@ fn trusted_probe_path_with_limits(
                 }
                 if !matches!(std::fs::symlink_metadata(p.join(tool)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                 {
-                    tools.unchecked.insert(tool);
+                    tools.refused(
+                        tool,
+                        &p.join(tool),
+                        &format!(
+                            "its PATH directory is not owner-controlled: {}",
+                            tool_path_refusal(&p, uid, true)
+                        ),
+                    );
                 }
             }
             continue;
@@ -1167,6 +1564,26 @@ fn trusted_probe_path_with_limits(
             if names.contains(&name) {
                 continue;
             }
+            // On a case-insensitive disk (the macOS default) a `Docker` wrapper
+            // would also answer `docker` without the pinning below; so could a
+            // non-ASCII lookalike the disk folds to it. Doctor's tools all
+            // have ASCII names, so non-ASCII names are not offered at all.
+            if !name.to_str().is_some_and(str::is_ascii)
+                || (name != "docker" && name.eq_ignore_ascii_case("docker"))
+            {
+                continue;
+            }
+            if name == "docker"
+                && let Some(result) = pin_docker(&p.join(&name), uid, &tools.dir)
+            {
+                match result {
+                    Ok(()) => {
+                        names.insert(name);
+                    }
+                    Err(reason) => tools.refused("docker", &p.join(&name), reason),
+                }
+                continue;
+            }
             if trusted_tool_path(&entry.path(), uid, false)
                 .is_none_or(|real| !trusted_interpreter(&real, uid, 4, true))
             {
@@ -1174,8 +1591,25 @@ fn trusted_probe_path_with_limits(
                     .iter()
                     .find(|tool| name == std::ffi::OsStr::new(**tool))
                 {
-                    tools.unchecked.insert(tool);
+                    let why = match trusted_tool_path(&entry.path(), uid, false) {
+                        None => format!(
+                            "its executable or link target is not owner-controlled: {}",
+                            tool_path_refusal(&entry.path(), uid, false)
+                        ),
+                        Some(real) => check_interpreter(&real, uid, 4, true)
+                            .err()
+                            .unwrap_or_else(|| "its #! line could not be checked".to_owned()),
+                    };
+                    tools.refused(tool, &p.join(&name), &why);
                 }
+                continue;
+            }
+            // The scratch directory is on a case-insensitive disk on macOS. A
+            // name that differs only by case from an earlier one (`obsidian`
+            // from Homebrew, `Obsidian` from an app bundle) is already there;
+            // the earlier PATH entry wins, as a lookup on that disk would. The
+            // directory is private and new, so only this scan wrote it.
+            if std::fs::symlink_metadata(tools.dir.join(&name)).is_ok() {
                 continue;
             }
             write_wrapper(&tools.dir, &name, &entry.path())?;
@@ -1193,7 +1627,9 @@ fn trusted_probe_path_with_limits(
                     .is_some_and(|real| trusted_interpreter(&real, uid, 4, true))
             })
     {
-        write_wrapper(&tools.dir, std::ffi::OsStr::new("dirname"), found)?;
+        if std::fs::symlink_metadata(tools.dir.join("dirname")).is_err() {
+            write_wrapper(&tools.dir, std::ffi::OsStr::new("dirname"), found)?;
+        }
         names.insert("dirname".into());
     }
     if tools.coverage.is_some() {
@@ -1229,6 +1665,72 @@ fn write_wrapper(dir: &Path, name: &std::ffi::OsStr, target: &Path) -> Result<()
     file.write_all(&script).map_err(|e| e.to_string())
 }
 
+/// Only the Docker child receives the private discovery config. Keep its
+/// original basename for multicall vendors and preserve default TLS paths.
+pub(crate) fn install_docker_config(
+    docker: &Path,
+    config: &Path,
+    original: &Path,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let bin = config.join("bin");
+    let pinned = bin.join("docker");
+    let quoted = |p: &Path| {
+        p.to_str()
+            .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
+            .ok_or("Docker path is not UTF-8")
+    };
+    let script = format!(
+        "#!/bin/sh\nexport DOCKER_CONFIG={}\nif [ -z \"$DOCKER_CERT_PATH\" ]; then export DOCKER_CERT_PATH={}; fi\nexec {} \"$@\"\n",
+        quoted(config)?,
+        quoted(original)?,
+        quoted(&pinned)?
+    );
+    std::fs::create_dir(&bin)
+        .and_then(|()| std::fs::rename(docker, pinned))
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(docker)
+        })
+        .and_then(|mut f| f.write_all(script.as_bytes()))
+        .map_err(|e| format!("Could not isolate Docker plugin discovery: {e}"))
+}
+
+fn apply_plugin_coverage(
+    runs: &mut [DoctorRun],
+    refused: &std::collections::BTreeMap<String, String>,
+) {
+    for (name, why) in refused {
+        let id = if name == "docker-compose" {
+            "docker compose".to_owned()
+        } else {
+            format!("docker plugin: {name}")
+        };
+        for run in runs.iter_mut() {
+            let Ok(report) = &mut run.result else {
+                continue;
+            };
+            if let Some(check) = report.checks.iter_mut().find(|check| check.id == id) {
+                check.status = "unknown".into();
+                check.detail.clone_from(why);
+                check.fix = None;
+            } else if run.project.is_none() && report.checks.iter().any(|c| c.id == "docker daemon")
+            {
+                report.checks.push(crate::models::DoctorCheck {
+                    id: id.clone(),
+                    status: "unknown".into(),
+                    detail: why.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
 fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
     if tools.unchecked.is_empty() {
         return;
@@ -1239,9 +1741,13 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
         .copied()
         .collect::<Vec<_>>()
         .join(", ");
-    let note = format!(
+    let mut note = format!(
         "Doctor did not check tools: {names}; install location/target permissions or bounded PATH scan prevented validation"
     );
+    for message in tools.refusals.values() {
+        note.push('\n');
+        note.push_str(message);
+    }
     for run in runs.iter_mut() {
         if let Ok(report) = &mut run.result {
             for check in &mut report.checks {
@@ -1251,23 +1757,49 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
                     .any(|tool| crate::doctor_tools::affected(tool, &check.id))
                 {
                     check.status = "unknown".into();
-                    check.detail = "A required tool was filtered or not searched; this check could not be established".into();
+                    check.detail = tools.refusals.iter()
+                        .find(|(tool, _)| crate::doctor_tools::affected(tool, &check.id))
+                        .map(|(_, message)| message.clone())
+                        .unwrap_or_else(|| "A required tool was filtered or not searched; this check could not be established".into());
                 }
             }
         }
     }
+    let docker_only = tools.unchecked.len() == 1 && tools.docker_discovery_refused;
     let mut coverage = DoctorRun::machine(Ok(crate::models::DoctorReport {
-        checks: vec![crate::models::DoctorCheck {
-            native_pool: None,
-            id: "desktop tool coverage".into(),
-            status: "unknown".into(),
-            detail: note,
-            fix: None,
-        }],
+        checks: (!docker_only)
+            .then_some(crate::models::DoctorCheck {
+                native_pool: None,
+                id: "desktop tool coverage".into(),
+                status: "unknown".into(),
+                detail: note,
+                fix: None,
+            })
+            .into_iter()
+            .collect(),
         summary: vec![],
     }));
+    // A CLI with no usable Docker may omit the engine row entirely. Keep
+    // the refusal on the coverage run, separate from native backend evidence.
+    if let Some(reason) = tools.refusals.get("docker")
+        && !runs
+            .iter()
+            .filter(|r| r.project.is_none())
+            .filter_map(|r| r.result.as_ref().ok())
+            .any(|report| report.checks.iter().any(|c| c.id == "docker daemon"))
+        && let Ok(report) = &mut coverage.result
+    {
+        report.checks.push(crate::models::DoctorCheck {
+            id: "docker daemon".into(),
+            status: "unknown".into(),
+            detail: reason.clone(),
+            ..Default::default()
+        });
+    }
     coverage.probe_started = false;
-    runs.push(coverage);
+    if coverage.result.as_ref().is_ok_and(|r| !r.checks.is_empty()) {
+        runs.push(coverage);
+    }
 }
 
 /// Live data from a matching hackd. CLI listing fallback needs R18:
@@ -1396,32 +1928,9 @@ impl LiveSource {
         discovery: &crate::doctor_plugins::Discovery,
     ) -> Vec<DoctorRun> {
         let deadline = std::time::Instant::now() + budget;
-        let native_pin = match crate::doctor_plugins::validate_helpers(&self.runner)
-            .and_then(|pin| crate::doctor_plugins::validate(discovery).map(|()| pin))
-        {
-            Ok(pin) => pin,
-            Err(reason) => {
-                let why = format!("Could not check Doctor executable discovery: {reason}");
-                let report = crate::models::DoctorReport {
-                    checks: vec![crate::models::DoctorCheck {
-                        native_pool: None,
-                        id: "desktop preflight".into(),
-                        status: "unknown".into(),
-                        detail: why.clone(),
-                        fix: None,
-                    }],
-                    summary: vec![],
-                };
-                let mut machine = DoctorRun::machine(Ok(report));
-                machine.probe_started = false;
-                return std::iter::once(machine)
-                    .chain(projects.iter().map(|t| t.run(Err(why.clone()))))
-                    .collect();
-            }
-        };
         // Resolve once per refresh, not once per project. The private PATH
         // stays alive until every bounded child has completed.
-        let tools = match trusted_probe_path(
+        let mut tools = match trusted_probe_path(
             self.runner
                 .env_value("PATH")
                 .unwrap_or_default()
@@ -1434,11 +1943,76 @@ impl LiveSource {
                     .collect();
             }
         };
+        // Docker discovery controls only Docker. The selected Hack CLI can
+        // still measure DNS, certificates and project files with Docker absent.
+        let docker = tools.dir.join("docker");
+        let mut refused_plugins = Default::default();
+        let discovery_result =
+            crate::doctor_plugins::prepare(discovery, &tools.dir).and_then(|plugins| {
+                if let Some(config) = plugins.config
+                    && docker.is_file()
+                {
+                    install_docker_config(
+                        &docker,
+                        &config,
+                        discovery.config_dir.as_deref().unwrap(),
+                    )?;
+                }
+                refused_plugins = plugins.refused;
+                Ok(())
+            });
+        if let Err(why) = discovery_result {
+            let original =
+                crate::runner::resolve_on_path("docker", self.runner.env_value("PATH").as_deref());
+            if let Err(e) = std::fs::remove_file(&docker)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                let why = format!("Could not isolate Docker for Doctor: {e}");
+                return std::iter::once(DoctorRun::machine(Err(why.clone())))
+                    .chain(projects.iter().map(|t| t.run(Err(why.clone()))))
+                    .collect();
+            }
+            tools.docker_discovery_refused = true;
+            tools.unchecked.insert("docker");
+            tools.refusals.entry("docker").or_insert_with(|| {
+                original.map_or_else(
+                    || format!("Docker discovery: {why}"),
+                    |p| {
+                        format!(
+                            "Found Docker at {} but didn’t run it because {why}.",
+                            p.display()
+                        )
+                    },
+                )
+            });
+        }
         let Some(tool_path) = tools.path().to_str() else {
             let why = "Doctor tool PATH is not UTF-8".to_owned();
             return std::iter::once(DoctorRun::machine(Err(why.clone())))
                 .chain(projects.iter().map(|t| t.run(Err(why.clone()))))
                 .collect();
+        };
+        let dirs = crate::doctor_plugins::companion_dirs(&self.runner);
+        let supervisor = crate::doctor_plugins::validate_supervisor(&dirs);
+        let mutagen = crate::doctor_plugins::validate_mutagen(&self.runner);
+        let native = crate::doctor_plugins::validate_native(&self.runner, &dirs);
+        let native_pin = native
+            .clone()
+            .unwrap_or(crate::doctor_plugins::NativePin::Unavailable);
+        let probe_runner = |runner: CliRunner| {
+            let mut runner = native_pin
+                .apply(runner, &tools.dir)
+                .with_env("PATH", tool_path)
+                .without_interpreter_startup()
+                .with_term_grace(DOCTOR_TERM_GRACE);
+            if mutagen.is_err() {
+                // Explicit absolute override wins over both managed and PATH selections.
+                runner = runner.with_env(
+                    "HACK_MUTAGEN_PATH",
+                    &format!("{tool_path}/.unavailable/mutagen"),
+                );
+            }
+            runner
         };
         // Each call's timeout leaves room for its SIGTERM grace, so stopping
         // a slow check also finishes within the overall budget.
@@ -1465,12 +2039,7 @@ impl LiveSource {
         candidates.push(std::path::PathBuf::from("/"));
         let machine = match crate::doctor::neutral_dir(&candidates) {
             Some(dir) if !left().is_zero() => read(
-                &native_pin
-                    .apply(self.runner.clone(), &tools.dir)
-                    .with_env("PATH", tool_path)
-                    .without_interpreter_startup()
-                    .with_cwd(dir)
-                    .with_term_grace(DOCTOR_TERM_GRACE),
+                &probe_runner(self.runner.clone()).with_cwd(dir),
                 None,
                 None,
                 per_call.min(left()),
@@ -1484,18 +2053,17 @@ impl LiveSource {
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|t| {
-                        let runner = native_pin
-                            .apply(self.runner_for(t.native), &tools.dir)
-                            .with_env("PATH", tool_path)
-                            .without_interpreter_startup()
-                            .with_term_grace(DOCTOR_TERM_GRACE);
+                        let runner = probe_runner(self.runner_for(t.native));
+                        let probe_runner = &probe_runner;
                         let timeout = per_call.min(left());
                         s.spawn(move || {
                             let before = (t.native && !t.missing)
                                 .then(|| exact_doctor_root(&t.repo_root))
                                 .flatten();
                             let result = if t.missing {
-                                Err("not checked (checkout missing)".into())
+                                Err(crate::doctor::NOT_CHECKED_MISSING.into())
+                            } else if let Err(why) = supervisor {
+                                Err(format!("Could not run project Doctor because its lifecycle supervisor was refused: {why}"))
                             } else if timeout.is_zero() {
                                 Err(NOT_CHECKED_BUDGET.to_owned())
                             } else {
@@ -1521,11 +2089,7 @@ impl LiveSource {
                             {
                                 let timeout = per_call.min(left());
                                 if !timeout.is_zero() {
-                                    let compose = self
-                                        .runner_for(false)
-                                        .with_env("PATH", tool_path)
-                                        .without_interpreter_startup()
-                                        .with_term_grace(DOCTOR_TERM_GRACE);
+                                    let compose = probe_runner(self.runner_for(false));
                                     if let Ok(report) =
                                         read(&compose, Some(&t.repo_root), None, timeout)
                                         && crate::doctor::adopted_project_evidence(
@@ -1554,6 +2118,27 @@ impl LiveSource {
             });
             runs.extend(chunk_runs);
         }
+        for check in runs
+            .iter_mut()
+            .filter_map(|r| r.result.as_mut().ok())
+            .flat_map(|r| &mut r.checks)
+        {
+            let refused = match check.id.as_str() {
+                "mutagen" => mutagen.err().map(|why| ("Mutagen", why)),
+                "native runtime setup" | "native pool idle" | "native start capacity" => {
+                    native.as_ref().err().map(|why| ("native runtime", *why))
+                }
+                _ => None,
+            };
+            if let Some((name, why)) = refused {
+                check.status = "unknown".into();
+                check.detail = format!(
+                    "Doctor did not run the {name} helper: {why}. Check its path and permissions."
+                );
+                check.fix = None;
+            }
+        }
+        apply_plugin_coverage(&mut runs, &refused_plugins);
         apply_tool_coverage(&mut runs, &tools);
         runs
     }
@@ -1701,6 +2286,8 @@ impl LiveSource {
         // Which checkout owns each branch instance, by canonical paths.
         for row in &mut projects.projects {
             row.resolve_branch_owners();
+            // Old temp checkouts and removed worktrees: archived, not listed.
+            row.mark_gone_checkouts(|path| Path::new(path).exists());
         }
         // Project views do not read native projects: `hack ps` does, one CLI
         // start each. Marked here, read by the caller.
@@ -2356,6 +2943,10 @@ impl Source for LiveSource {
         crate::setup_io::run_safe(action, checked)
     }
 
+    fn install_preflight(&self, checked: &crate::setup::Report) -> Result<(), String> {
+        crate::setup_io::install_preflight(checked)
+    }
+
     fn cli_choice(&self) -> Option<crate::cli_choice::Choice> {
         self.cache.choice.lock().ok()?.clone()
     }
@@ -2399,6 +2990,241 @@ impl Source for LiveSource {
 
     fn native_ps(&self, repo_root: &Path) -> Option<crate::models::NativePs> {
         Self::read_native_ps(&Self::native_runner(&self.runner.fixed()), repo_root)
+    }
+
+    fn config_show(&self, root: &Path, target: &ConfigTarget) -> Result<ConfigReport, ConfigError> {
+        if root.is_absolute() && root.is_dir() && !cli_selects_exactly(root) {
+            return Ok(ConfigReport::default());
+        }
+        let root = trusted_root(root).map_err(|_| ConfigError::unavailable())?;
+        run_config(self.runner_for(false), &root, target, "show", None)
+    }
+
+    fn config_validate(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+        patch: &ConfigPatch,
+    ) -> Result<ConfigValidation, ConfigError> {
+        let root = env_root(root).ok_or_else(ConfigError::unavailable)?;
+        run_config(
+            self.runner_for(false),
+            &root,
+            target,
+            "validate",
+            Some(patch),
+        )
+    }
+
+    fn config_apply(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+        patch: &ConfigPatch,
+    ) -> Result<ConfigSaved, ConfigError> {
+        let root = env_root(root).ok_or_else(ConfigError::unavailable)?;
+        run_config(self.runner_for(false), &root, target, "apply", Some(patch))
+    }
+
+    fn config_restart(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+    ) -> Result<ActionOutcome, SourceError> {
+        let Some(overlay) = target.overlay.as_deref() else {
+            return self.act(root, false, target.branch.as_deref(), Action::Restart);
+        };
+        let branch = target.branch.as_deref().map(validate_branch).transpose()?;
+        let root = trusted_root(root)?;
+        let mut args = with_branch(Action::Restart.cli_args(), branch);
+        args.extend(["--env", overlay]);
+        Ok(ActionOutcome::Lifecycle(
+            self.runner_for(false)
+                .run_json_to_completion(&args, Some(&root))?,
+        ))
+    }
+
+    /// The CLI's own home decides, not the app's: a launcher (such as
+    /// `hack-next` in native mode) can give the selected version a private
+    /// `HACK_HOME` and drop `HACK_GLOBAL_CONFIG_PATH`. `hack daemon status
+    /// --json` reports the socket in that home, so the home is read from
+    /// it. A failed lookup returns `None` rather than guess a file.
+    fn config_convert_preview(&self, root: &Path) -> crate::config_edit::convert::Preview {
+        use crate::config_edit::convert::{self, Preview};
+        // Both previews reach `docker compose`, which loads plugins from the
+        // selected client config: only when that discovery is owner-only,
+        // and with the verified overlay when one was needed.
+        let private = match crate::doctor_plugins::private_dir("convert-preview") {
+            Ok(dir) => dir,
+            Err(why) => {
+                return Preview {
+                    mapping: Err(why),
+                    conversion: None,
+                };
+            }
+        };
+        let docker = match docker_checked_env(&self.runner_for(false), &private) {
+            Ok(env) => env,
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&private);
+                return Preview {
+                    mapping: Err(why),
+                    conversion: None,
+                };
+            }
+        };
+        let ask = |args: &[&str],
+                   read: fn(&str) -> Result<convert::Report, String>|
+         -> Result<convert::Report, String> {
+            let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
+            let path = root.to_string_lossy().into_owned();
+            let mut args = args.to_vec();
+            args.extend(["--json", "--path", path.as_str()]);
+            // A refused preview exits 1 with its report on stdout.
+            let (stdout, _, _) = checked_cli_runner(&self.runner_for(false))
+                .map(|(runner, _)| {
+                    docker
+                        .iter()
+                        .fold(runner, |runner, (key, value)| runner.with_env(key, value))
+                        .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
+                })?
+                .run_raw(&args, Some(&root), Self::READ)
+                .map_err(|_| "The CLI didn't answer. Check again.".to_owned())?;
+            read(&stdout).map_err(|_| convert::cli_error(&stdout))
+        };
+        let mapping = ask(&["config", "import", "--dry-run"], convert::parse);
+        // The same adoption Convert runs, with --stop so running original
+        // containers are planned to stop rather than refused. Always asked:
+        // the import preview refuses named volumes, which adoption needs,
+        // so it can't gate this (`config_edit::convert::Preview`).
+        let conversion = Some(ask(
+            &["config", "adopt", "--dry-run", "--stop"],
+            convert::parse_adoption,
+        ));
+        let _ = std::fs::remove_dir_all(&private);
+        Preview {
+            mapping,
+            conversion,
+        }
+    }
+
+    fn config_convert_command(
+        &self,
+        root: &Path,
+        undo: bool,
+    ) -> Result<crate::config_edit::convert::Handoff, String> {
+        let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
+        let runner = self.runner_for(false);
+        let program = runner
+            .resolve_program()
+            .map_err(|_| "The Hack CLI is unavailable.")?;
+        // The verified plugin overlay must outlive this call: it is the
+        // command's DOCKER_CONFIG until the drawer run ends.
+        let private = crate::doctor_plugins::private_dir("convert")?;
+        let built = (|| {
+            let docker = docker_checked_env(&runner, &private)?;
+            let mut context =
+                crate::execution::ExecutionContext::capture(&runner)?.for_conversion()?;
+            for (key, value) in &docker {
+                context = context.with_value(key, value)?;
+            }
+            Ok::<_, String>((context, docker.is_empty()))
+        })();
+        let (context, unused) = match built {
+            Ok(built) => built,
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&private);
+                return Err(why);
+            }
+        };
+        if unused {
+            let _ = std::fs::remove_dir_all(&private);
+        }
+        let spec = context.bind(&crate::terminal::CommandSpec {
+            program: program
+                .to_str()
+                .ok_or("The Hack CLI path is unavailable.")?
+                .into(),
+            args: vec![
+                "config".into(),
+                "adopt".into(),
+                if undo { "--rollback" } else { "--stop" }.into(),
+                "--path".into(),
+                root.to_str()
+                    .ok_or("The checkout path isn't UTF-8.")?
+                    .into(),
+            ],
+        });
+        match spec {
+            Ok(spec) => Ok(crate::config_edit::convert::Handoff {
+                spec,
+                cleanup: (!unused).then_some(private),
+            }),
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&private);
+                Err(why)
+            }
+        }
+    }
+
+    fn global_config_path(&self) -> Option<PathBuf> {
+        let runner = self.runner.fixed();
+        let context = crate::execution::ExecutionContext::capture(&runner).ok()?;
+        let report = checked_daemon_runner(&runner)
+            .and_then(|runner| read_daemon_status(&runner, Self::DAEMON_STATUS))
+            .ok()?;
+        let socket = match report.get("socket_path") {
+            Some(value) => Some(PathBuf::from(value.as_str()?)),
+            // An older CLI that doesn't name its socket uses the home it
+            // inherits.
+            None => None,
+        };
+        crate::execution::global_config_path_for(&context, socket.as_deref())
+    }
+
+    fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {
+        let runner = self.runner_for(false);
+        let program = runner
+            .resolve_program()
+            .map_err(|_| "The Hack CLI is unavailable.")?;
+        crate::execution::ExecutionContext::capture(&runner)?.init_command(
+            program
+                .to_str()
+                .ok_or("The Hack CLI path is unavailable.")?,
+        )
+    }
+
+    fn config_check_draft(
+        &self,
+        file: &Path,
+        text: &str,
+    ) -> crate::config_edit::validate::CliCheck {
+        // The same checkout gate as every other command run in a project.
+        let trusted = file
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| trusted_root(root).is_ok());
+        if !trusted {
+            return crate::config_edit::validate::CliCheck::Unavailable(
+                "Hack couldn't check this checkout.".into(),
+            );
+        }
+        crate::config_edit::validate::check_native_draft(&self.runner_for(false), file, text)
+    }
+
+    fn config_trust(&self, root: &Path, repairing: bool) -> Result<(), String> {
+        config_trust(root, repairing)
+    }
+
+    fn config_check_checkout(&self, root: &Path) -> crate::config_edit::validate::CliCheck {
+        match trusted_root(root) {
+            Ok(root) => {
+                crate::config_edit::validate::check_checkout(&self.runner_for(false), &root)
+            }
+            Err(_) => crate::config_edit::validate::CliCheck::Unavailable(
+                "Hack couldn't check this checkout.".into(),
+            ),
+        }
     }
 
     fn copies(&self, root: &Path, native: bool) -> Result<CopiesReport, CopiesError> {
@@ -2684,7 +3510,45 @@ pub fn parse_log_tail(out: &str, err: &str, code: Option<i32>) -> Result<Vec<Log
 ///
 /// # Errors
 /// `E_APP_UNTRUSTED_ROOT` with the reason.
+/// The project trust gate for Config's direct writes, with the refusal as a
+/// short reason ("the project folder is not yours alone (...)"). While the
+/// user recreates a deleted config or repairs one whose disk copy no longer
+/// marks a native project, the CLI-selection check is skipped (its marker may be the file
+/// being repaired); ownership and permissions stay.
+pub fn config_trust(root: &Path, repairing: bool) -> Result<(), String> {
+    trusted_checkout(root, !repairing)
+        .map(|_| ())
+        .map_err(|error| match error {
+            SourceError::Cli { message, .. } => message
+                .strip_prefix("Not running this action: ")
+                .map_or(message.clone(), |why| why.trim_end_matches('.').to_owned()),
+            _ => "this checkout could not be checked".to_owned(),
+        })
+}
+
 pub fn trusted_root(root: &Path) -> Result<PathBuf, SourceError> {
+    trusted_checkout(root, true)
+}
+
+/// Init starts from a checkout before a Hack project marker exists.
+pub fn trusted_init_root(root: &Path) -> Result<PathBuf, SourceError> {
+    let root = trusted_checkout(root, false)?;
+    let repo = root
+        .ancestors()
+        .find(|ancestor| ancestor.join("package.json").exists() || ancestor.join(".git").exists());
+    if repo.is_some_and(|repo| repo != root) {
+        return Err(SourceError::Cli {
+            code: "E_APP_UNTRUSTED_ROOT".into(),
+            message:
+                "Hack init would configure a parent repository. Select that repository to continue."
+                    .into(),
+            failed: vec![],
+        });
+    }
+    Ok(root)
+}
+
+fn trusted_checkout(root: &Path, require_config: bool) -> Result<PathBuf, SourceError> {
     use std::os::unix::fs::MetadataExt;
     let refuse = |why: String| SourceError::Cli {
         code: "E_APP_UNTRUSTED_ROOT".into(),
@@ -2738,7 +3602,7 @@ pub fn trusted_root(root: &Path) -> Result<PathBuf, SourceError> {
         Ok(())
     };
     // The CLI must select exactly this root (see `discoverProjectInputs`).
-    if !cli_selects_exactly(&real) {
+    if require_config && !cli_selects_exactly(&real) {
         return Err(refuse(
             "the project folder is not the project the CLI would select from it".into(),
         ));
@@ -2771,14 +3635,14 @@ fn exact_doctor_root(root: &Path) -> Option<DoctorRootWitness> {
     if !cli_selects_exactly(&real) {
         return None;
     }
-    let marker = [
-        ".hack/hack.project.json",
-        ".hack/docker-compose.yml",
-        ".dev/docker-compose.yml",
-    ]
-    .into_iter()
-    .map(|p| real.join(p))
-    .find(|p| p.is_file())?;
+    let marker = native_project_file(&real)
+        .into_iter()
+        .chain(
+            [".hack/docker-compose.yml", ".dev/docker-compose.yml"]
+                .into_iter()
+                .map(|p| real.join(p)),
+        )
+        .find(|p| p.is_file())?;
     let meta = std::fs::metadata(&marker).ok()?;
     Some(DoctorRootWitness(
         real,
@@ -2790,23 +3654,56 @@ fn exact_doctor_root(root: &Path) -> Option<DoctorRootWitness> {
     ))
 }
 
+/// The native project file at `dir`, mirroring the CLI's input selection:
+/// `.hack/hack.project.json` when it exists, otherwise a
+/// regular `.hack/hack.config.json` whose JSON object has an own
+/// `schema_version` key. A `hack.config.json` without it is the legacy file.
+fn native_project_file(dir: &Path) -> Option<PathBuf> {
+    let project = dir.join(".hack/hack.project.json");
+    if project.exists() {
+        return Some(project);
+    }
+    let config = dir.join(".hack/hack.config.json");
+    if !config.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&config).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .as_object()
+        .is_some_and(|object| object.contains_key("schema_version"))
+        .then_some(config)
+}
+
 /// Mirror of `discoverProjectInputs`: native or .hack Compose at this root
 /// wins; .dev Compose may lose to an ancestor .hack before a native boundary.
+///
+/// A schema-versioned `.hack/hack.config.json` is native only to CLIs that
+/// read `schema_version`; an older selected CLI treats it as a legacy file and
+/// keeps searching ancestors. Where that difference could pick another
+/// project, this fails closed: such a root is accepted only with no ancestor
+/// project of any kind, and such an ancestor never serves as a boundary.
 fn cli_selects_exactly(root: &Path) -> bool {
     let native = |d: &Path| d.join(".hack/hack.project.json").exists();
+    let config_native = |d: &Path| !native(d) && native_project_file(d).is_some();
     let hack_compose = |d: &Path| d.join(".hack/docker-compose.yml").is_file();
     let dev_compose = |d: &Path| d.join(".dev/docker-compose.yml").is_file();
     if native(root) || hack_compose(root) {
         return true;
     }
-    if !dev_compose(root) {
+    let config_root = config_native(root);
+    if !config_root && !dev_compose(root) {
         return false;
     }
     for a in root.ancestors().skip(1) {
         if native(a) {
-            return true;
+            // An older CLI skips a config-only root and selects this ancestor.
+            return !config_root;
         }
-        if hack_compose(a) {
+        if config_native(a) {
+            return false;
+        }
+        if hack_compose(a) || (config_root && dev_compose(a)) {
             return false;
         }
     }
@@ -3507,16 +4404,23 @@ esac
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // The listed checkouts exist: a missing folder is archived and not read.
+        let roots = |text: &str| text.replace("/work/", &format!("{}/", dir.display()));
+        for name in ["svc", "nat"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
         let hack = dir.join("hack");
         crate::test_support::script(
             &hack,
-            r#"#!/bin/sh
+            roots(
+                r#"#!/bin/sh
 case "$1" in
   version) echo '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}'  ;;
   projects) echo '{"runtime_ok":true,"projects":[{"name":"svc","status":"running","repo_root":"/work/svc"},{"name":"nat","status":"unavailable","repo_root":"/work/nat","input_diagnostic":{"code":"E_NATIVE_PROJECT_UNSUPPORTED","message":"m"}}]}' ;;
   ps) if [ "$HACK_RUNTIME_BACKEND" = native ]; then echo '{"ok":true,"data":{"backend":"native","status":"pending","items":[]}}'; else echo '{"ok":false,"error":{"code":"E_NATIVE_PROJECT_UNSUPPORTED","message":"m"}}'; exit 1; fi ;;
 esac
 "#,
+            ),
         );
         // Complete macOS first-launch scanning before the fake daemon's
         // bounded accept window starts. version --json has no fixture effects.
@@ -3526,9 +4430,10 @@ esac
             .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
             .version(Duration::from_secs(60))
             .unwrap();
-        let (daemon, server) = fake_daemon(
+        let listing = roots(
             r#"{"runtime_ok":true,"projects":[{"name":"svc","status":"running","repo_root":"/work/svc"},{"name":"nat","status":"unavailable","repo_root":"/work/nat","backend":"native"}]}"#,
         );
+        let (daemon, server) = fake_daemon(&listing);
         let src = LiveSource {
             cache: Default::default(),
             runner: fixture_runner(&hack)
@@ -3988,6 +4893,50 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Convert runs `docker compose` with the selected client config: a
+    /// plugin directory another account can write is refused before any
+    /// preview or command runs.
+    #[test]
+    fn conversion_refuses_docker_plugins_others_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("convert-plugin-dir", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let client = root.join("client");
+        let plugins = client.join("cli-plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let plugin = plugins.join("docker-compose");
+        std::fs::write(&plugin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let discovery = crate::doctor_plugins::Discovery {
+            config_dir: Some(client.clone()),
+            unsupported_extra_selector: false,
+            docker_host: None,
+            context: None,
+            system_dirs: vec![],
+        };
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        // Owner-only: safe as it is, nothing private needed.
+        assert_eq!(
+            crate::doctor_plugins::checked_overlay(&discovery, &private),
+            Ok(None),
+            "positive control"
+        );
+        let _ = std::fs::remove_dir_all(&private);
+        // Each check gets its own private directory, as each command does.
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        let runner = fixture_runner(&hack).with_env("DOCKER_CONFIG", client.to_str().unwrap());
+        assert_eq!(docker_checked_env(&runner, &private), Ok(Vec::new()));
+        let _ = std::fs::remove_dir_all(&private);
+        std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        assert!(crate::doctor_plugins::checked_overlay(&discovery, &private).is_err());
+        let _ = std::fs::remove_dir_all(&private);
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        assert!(docker_checked_env(&runner, &private).is_err());
+        let _ = std::fs::remove_dir_all(&private);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn plugins_and_native_runtime_require_a_trusted_interpreter() {
         use std::os::unix::fs::PermissionsExt;
@@ -4284,6 +5233,43 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
     }
 
     #[test]
+    fn setup_names_a_refused_docker_even_if_machine_doctor_omitted_the_engine_row() {
+        for reason in [
+            "the code signature is missing or invalid",
+            "the code signature does not match the expected Developer ID",
+        ] {
+            let mut tools = trusted_probe_path(std::ffi::OsStr::new("")).unwrap();
+            tools.refused("docker", Path::new("/fixture/bin/docker"), reason);
+            let mut runs = vec![DoctorRun::machine(Ok(Default::default()))];
+            apply_tool_coverage(&mut runs, &tools);
+            let report = crate::setup::derive(
+                Ok("5.0.0"),
+                None,
+                None,
+                None,
+                &runs,
+                crate::setup::Platform::Mac,
+            );
+            let docker = report.cards.iter().find(|c| c.id == "docker").unwrap();
+            assert_eq!(docker.status, crate::setup::Status::Unknown);
+            assert!(
+                docker
+                    .detail
+                    .contains("Found Docker at /fixture/bin/docker")
+                    && docker.detail.contains(reason)
+                    && docker.detail.contains("publisher")
+            );
+            assert!(
+                runs.iter()
+                    .filter_map(|run| run.result.as_ref().ok())
+                    .flat_map(|r| &r.checks)
+                    .any(|check| check.id == "desktop tool coverage"
+                        && check.detail.contains(reason))
+            );
+        }
+    }
+
+    #[test]
     fn rejected_later_path_directory_cannot_invalidate_selected_tool() {
         use std::os::unix::fs::PermissionsExt;
         let hack = fake_hack("doctor-path-priority", "echo '{}'");
@@ -4379,6 +5365,172 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Two PATH directories can hold names that differ only by case. On a
+    /// case-insensitive disk (the macOS default) the second wrapper cannot be
+    /// created; the scan keeps the first and goes on instead of failing the
+    /// whole read. On a case-sensitive disk both wrappers are made.
+    #[test]
+    fn names_that_differ_only_by_case_do_not_fail_the_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-case-collision", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [(&first, "obsidian"), (&second, "Obsidian")] {
+            std::fs::create_dir(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = trusted_probe_path(&path).expect("a case collision must not fail the scan");
+        let kept = std::fs::read_to_string(tools.dir.join("obsidian")).unwrap();
+        assert!(
+            kept.contains(&first.join("obsidian").display().to_string()),
+            "the earlier PATH entry wins: {kept}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A file already in the scratch directory (here written by the docker
+    /// pin hook, as a case-insensitive disk would see `Obsidian` after
+    /// `obsidian`) is kept; the scan goes on instead of failing on EEXIST,
+    /// for PATH tools and for the `dirname` fallback.
+    #[test]
+    fn an_existing_wrapper_is_kept_and_the_scan_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-existing-wrapper", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [(&first, "docker"), (&second, "obsidian")] {
+            std::fs::create_dir(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = scan_probe_path(&path, 64, 8192, |_, _, dest| {
+            for name in ["docker", "obsidian", "dirname"] {
+                std::fs::write(dest.join(name), "kept").unwrap();
+            }
+            Some(Ok(()))
+        })
+        .expect("an existing wrapper must not fail the scan");
+        for name in ["obsidian", "dirname"] {
+            assert_eq!(
+                std::fs::read_to_string(tools.dir.join(name)).unwrap(),
+                "kept"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `Docker` (or a non-ASCII lookalike) earlier on PATH never becomes a
+    /// wrapper: on a case-insensitive disk it would answer for the pinned
+    /// `docker`.
+    #[test]
+    fn a_case_variant_of_docker_never_stands_in_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-docker-case", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [
+            (&first, "Docker"),
+            (&first, "doc\u{212A}er"),
+            (&second, "docker"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = scan_probe_path(&path, 64, 8192, |_, _, dest| {
+            std::fs::write(dest.join("docker"), "pinned").unwrap();
+            Some(Ok(()))
+        })
+        .unwrap();
+        let names: Vec<_> = std::fs::read_dir(&tools.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "Docker" || n == "doc\u{212A}er"),
+            "{names:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tools.dir.join("docker")).unwrap(),
+            "pinned"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Homebrew's `brew` starts `#!/bin/bash -pu` (older: `-p`). A shell's
+    /// own `-p`, `-u` and `-e` are accepted; options that take an argument,
+    /// read code or change startup, and anything past one token, are not,
+    /// and the refusal names the `#!` line.
+    #[test]
+    fn a_shell_may_take_its_safe_short_options_on_the_hashbang_line() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let dir = std::env::temp_dir().join(format!("hack-hashbang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|s| trusted_tool_path(Path::new(s), uid, false).is_some())
+            .expect("a trusted system shell");
+        let script = |line: &str| {
+            let path = dir.join("tool");
+            std::fs::write(&path, format!("#!{line}\necho ok\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check_interpreter(&path, uid, 4, true)
+        };
+        for ok in ["-p", "-pu", "-e", "-eu"] {
+            assert_eq!(script(&format!("{shell} {ok}")), Ok(()), "{shell} {ok}");
+        }
+        assert_eq!(script(shell), Ok(()));
+        // The same safe flag for an interpreter outside the shell list (an
+        // owned copy of the shell under another real path) is refused: for
+        // perl, ruby or node, `-e`/`-p` would run arguments as code.
+        let copy = dir.join("other-interpreter");
+        std::fs::copy(std::fs::canonicalize(shell).unwrap(), &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let line = format!("{} -p", copy.display());
+        assert_eq!(
+            script(&line),
+            Err(format!(
+                "its #! line (#!{line}) passes an argument to the interpreter that Doctor does not accept"
+            ))
+        );
+        for refused in [
+            "-c true",
+            "-o posix",
+            "-O extglob",
+            "-s",
+            "-i",
+            "-l",
+            "--login",
+            "+e",
+            "-p -u",
+            "-pc",
+            "-",
+            "/tmp/other",
+        ] {
+            let why = script(&format!("{shell} {refused}")).expect_err(refused);
+            assert_eq!(
+                why,
+                format!(
+                    "its #! line (#!{shell} {refused}) passes an argument to the interpreter that Doctor does not accept"
+                ),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn private_path_always_offers_dirname_for_candidate_launchers() {
         use std::os::unix::fs::PermissionsExt;
@@ -4437,7 +5589,11 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             ("/usr/bin/env -P bin sh", false),
             ("/usr/bin/env -- sh", false),
             (renamed_env.as_str(), false),
-            ("/bin/sh -eu", false),
+            // The shell's own -p/-u/-e are accepted (Homebrew's brew is
+            // `#!/bin/bash -pu`); options that take an argument are not.
+            ("/bin/sh -eu", true),
+            ("/bin/sh -c true", false),
+            ("/bin/sh -o posix", false),
             // A plain argument can be a script file the shell would run.
             ("/bin/sh payload", false),
             ("/usr/bin/env sh extra", false),
@@ -4666,17 +5822,14 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         let refused_runs =
             source.doctor_runs_with_discovery(&[], DOCTOR_BUDGET, DOCTOR_TIMEOUT, &refused);
         assert!(
-            !refused_runs[0].probe_started,
-            "stage=negative-preflight-control"
+            refused_runs[0].probe_started,
+            "independent checks still run"
         );
+        let docker = &refused_runs[0].result.as_ref().unwrap().checks[0];
+        assert_eq!(docker.status, "unknown");
+        assert!(docker.detail.contains("DOCKER_CLI_PLUGIN_EXTRA_DIRS"));
         let refused_view = crate::doctor::aggregate(&refused_runs);
-        assert!(!refused_view.machine_checked);
-        assert!(
-            !refused_view
-                .cards()
-                .any(|card| card.id == "desktop tool coverage"),
-            "stage=preflight-must-not-masquerade-as-scan"
-        );
+        assert!(refused_view.machine_checked);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4795,12 +5948,113 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         ));
     }
 
+    /// Homebrew's directories are `user:admin` mode 775. Group write is fine
+    /// for the admin group only: never for another group, never for everyone,
+    /// and never in a directory another user owns. A refusal names the
+    /// directory and the permission that failed.
+    #[test]
+    fn admin_group_write_is_trusted_and_other_write_is_not() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!("hack-admin-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = dir.join("brew");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode =
+            |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let group = std::fs::metadata(&dir).unwrap().gid();
+        let admin = |gid: Option<u32>| TEST_ADMIN_GID.with(|cell| cell.set(gid));
+
+        // user:admin 775, like /opt/homebrew/bin.
+        mode(0o775);
+        admin(Some(group));
+        assert!(trusted_tool_path(&dir, uid, true).is_some());
+        assert!(
+            trusted_tool_path(&tool, uid, false).is_some(),
+            "and the tools in it"
+        );
+        assert!(crate::doctor_plugins::guarded_names(
+            &tool, uid, &mut 64, false
+        ));
+
+        // Write for any other group.
+        admin(Some(group.wrapping_add(1)));
+        assert!(trusted_tool_path(&dir, uid, true).is_none());
+        let why = tool_path_refusal(&dir, uid, true);
+        assert!(
+            why.contains(&dir.display().to_string())
+                && why.contains(&format!("writable by group {group} (mode 775)")),
+            "{why}"
+        );
+
+        // World-writable, even for the admin group.
+        admin(Some(group));
+        mode(0o777);
+        assert!(trusted_tool_path(&dir, uid, true).is_none());
+        let why = tool_path_refusal(&dir, uid, true);
+        assert!(why.contains("writable by everyone (mode 777)"), "{why}");
+
+        // Owned by another user (root-owned directories are always allowed,
+        // so this case needs a non-root test user).
+        mode(0o775);
+        if uid != 0 {
+            let other = uid.wrapping_add(1);
+            assert!(trusted_tool_path(&dir, other, true).is_none());
+            assert!(
+                tool_path_refusal(&dir, other, true).contains(&format!("is owned by user {uid}"))
+            );
+        }
+
+        admin(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refused_absolute_helpers_leave_independent_machine_checks_available() {
+        let hack = fake_hack(
+            "isolated-helpers",
+            r#"
+[ ! -e "$HACK_MUTAGEN_PATH" ] && [ ! -e "$HACK_NATIVE_BINARY" ] || exit 7
+echo '{"checks":[{"id":"mutagen","status":"error"},{"id":"native runtime setup","status":"error"},{"id":"local ca trust","status":"ok","detail":"CLI observed trust"}]}'
+"#,
+        );
+        let root = hack.parent().unwrap();
+        let source = LiveSource::new(
+            fixture_runner(&hack)
+                .with_env("HACK_MUTAGEN_PATH", "relative/mutagen")
+                .with_env("HACK_NATIVE_BINARY", "relative/hack-native"),
+            None,
+        );
+        let runs = source.fixture_doctor_runs(&[]);
+        assert!(runs[0].probe_started);
+        let checks = &runs[0].result.as_ref().unwrap().checks;
+        assert_eq!(checks[0].status, "unknown");
+        assert!(checks[0].detail.contains("Mutagen"));
+        assert_eq!(checks[1].status, "unknown");
+        assert!(checks[1].detail.contains("native runtime"));
+        assert_eq!(
+            (&*checks[2].status, &*checks[2].detail),
+            ("ok", "CLI observed trust")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn docker_plugin_preflight_preserves_context_and_blocks_untrusted_or_unknown_discovery() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let hack = fake_hack(
             "plugin-context",
-            "printf called > \"$HACK_HOME/hack-ran\"\ndocker compose ps >/dev/null || exit 7\necho '{\"ok\":true,\"data\":{\"checks\":[{\"id\":\"docker daemon\",\"status\":\"ok\",\"detail\":\"fixture\"}]}}'",
+            r#"printf called > "$HACK_HOME/hack-ran"
+engine=error
+compose=error
+docker info && engine=ok
+docker compose ps && compose=ok
+printf '{"checks":[{"id":"docker daemon","status":"%s","detail":"engine observation"},{"id":"docker compose","status":"%s","detail":"compose observation"},{"id":"local ca trust","status":"ok","detail":"CA observation"},{"id":"host tls trust","status":"ok","detail":"TLS observation"},{"id":"resolver:hack","status":"ok","detail":"DNS observation"}]}' "$engine" "$compose""#,
         );
         let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
         let client = root.join("client");
@@ -4825,7 +6079,20 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         symlink(&target, plugins.join("docker-compose")).unwrap();
         symlink(&target, mutable_alias.join("plugin-hop")).unwrap();
         let docker = bin.join("docker");
-        std::fs::write(&docker, "#!/bin/sh\n[ \"$DOCKER_CONFIG\" = \"$HACK_HOME/client\" ] || exit 91\n[ \"$HOME\" = \"$HACK_HOME/home\" ] || exit 92\n[ \"$DOCKER_CONTEXT\" = fixture-context ] || exit 93\nexec \"$DOCKER_CONFIG/cli-plugins/docker-compose\" \"$@\"\n").unwrap();
+        std::fs::write(
+            &docker,
+            r#"#!/bin/sh
+[ "$HOME" = "$HACK_HOME/home" ] || exit 92
+[ "$DOCKER_CONTEXT" = fixture-context ] || exit 93
+if [ "$DOCKER_CONFIG" != "$HACK_HOME/client" ]; then
+    [ -f "$DOCKER_CONFIG/contexts/meta/$FIXTURE_CONTEXT_HASH/meta.json" ] || exit 94
+    [ "$DOCKER_CERT_PATH" = "$HACK_HOME/client" ] || exit 95
+fi
+[ "$1" = info ] && exit 0
+exec "$DOCKER_CONFIG/cli-plugins/docker-compose" "$@"
+"#,
+        )
+        .unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = serde_json::json!({"currentContext":"fixture-context", "cliPluginsExtraDirs":[extra_link], "auths":{"example.invalid":{"auth":"NOT_A_REAL_CREDENTIAL"}}});
         std::fs::write(
@@ -4846,6 +6113,7 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         let source = LiveSource {
             cache: Default::default(),
             runner: fixture_runner(&hack)
+                .with_env("FIXTURE_CONTEXT_HASH", &context_dir("fixture-context"))
                 .with_env("PATH", &bin.to_string_lossy())
                 .with_env("HACK_HOME", &root.to_string_lossy())
                 .with_env("HOME", &home.to_string_lossy())
@@ -4922,17 +6190,82 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
                 }
                 _ => {}
             }
-            let runs =
-                source.doctor_runs_with_discovery(&[], DOCTOR_BUDGET, DOCTOR_TIMEOUT, &discovery);
+            let mut projects = targets(1);
+            projects[0].repo_root = root.clone();
+            let runs = source.doctor_runs_with_discovery(
+                &projects,
+                DOCTOR_BUDGET,
+                DOCTOR_TIMEOUT,
+                &discovery,
+            );
+            assert!(
+                runs.iter()
+                    .any(|run| run.project.is_some() && run.result.is_ok())
+            );
             let view = crate::doctor::aggregate(&runs);
             assert!(!view.is_clean());
-            assert!(!view.machine_checked, "preflight did not invoke the CLI");
-            let card = view.cards().next().unwrap();
-            assert_eq!(card.severity, crate::doctor::Severity::CouldNotCheck);
-            assert!(card.detail.contains(reason), "{case}: {}", card.detail);
-            assert!(!card.detail.contains("NOT_A_REAL_CREDENTIAL"));
-            assert!(card.authored_remedy.is_none());
-            assert!(!root.join("hack-ran").exists() && !root.join("plugin-ran").exists());
+            assert!(
+                view.machine_checked,
+                "the Hack CLI still supplies machine evidence"
+            );
+            let report = runs[0].result.as_ref().unwrap();
+            let row = |id| report.checks.iter().find(|c| c.id == id).unwrap();
+            for (id, detail) in [
+                ("local ca trust", "CA observation"),
+                ("host tls trust", "TLS observation"),
+                ("resolver:hack", "DNS observation"),
+            ] {
+                assert_eq!((&*row(id).status, &*row(id).detail), ("ok", detail));
+            }
+            let plugin_only = matches!(case, "file" | "symlink-hop");
+            let setup = crate::setup::derive(
+                Ok("5.0.0-next.35"),
+                None,
+                None,
+                None,
+                &runs,
+                crate::setup::Platform::Mac,
+            );
+            let card = |id| setup.cards.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(card("trust").status, crate::setup::Status::Passed);
+            assert_eq!(card("trust").detail, "CA observation");
+            assert!(
+                card("docker")
+                    .checks
+                    .iter()
+                    .all(|c| c.id.starts_with("docker"))
+            );
+            assert_eq!(card("docker").status, crate::setup::Status::Unknown);
+            let problem = if plugin_only {
+                row("docker compose")
+            } else {
+                row("docker daemon")
+            };
+            assert_eq!(problem.status, "unknown");
+            assert!(
+                problem.detail.contains(reason),
+                "{case}: {}",
+                problem.detail
+            );
+            if plugin_only {
+                assert_eq!(row("docker daemon").status, "ok");
+                assert!(
+                    problem
+                        .detail
+                        .contains(&plugins.join("docker-compose").display().to_string())
+                );
+            } else {
+                assert!(
+                    problem
+                        .detail
+                        .contains(&format!("Found Docker at {}", docker.display()))
+                );
+            }
+            assert!(!problem.detail.contains("NOT_A_REAL_CREDENTIAL"));
+            assert!(problem.fix.is_none());
+            assert!(root.join("hack-ran").exists());
+            assert!(!root.join("plugin-ran").exists());
+            assert!(!view.cards().any(|c| c.id == "desktop preflight"));
         }
         assert_eq!(
             source.runner.env_value("DOCKER_CONTEXT").unwrap(),
@@ -5219,6 +6552,45 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
     }
 
     #[test]
+    fn config_writes_follow_the_project_trust_gate() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !host_temp_is_trustworthy() {
+            eprintln!("skipped: temp dir ancestors are not private on this host");
+            return;
+        }
+        let b = base("config-trust");
+        let project = b.join("p");
+        make_project(&project, ".hack", "docker-compose.yml");
+        assert_eq!(config_trust(&project, false), Ok(()));
+        // The only marker deleted: refused normally, allowed for Recreate.
+        std::fs::remove_file(project.join(".hack/docker-compose.yml")).unwrap();
+        assert!(config_trust(&project, false).is_err());
+        assert_eq!(config_trust(&project, true), Ok(()));
+        // A native config that no longer parses isn't recognized as the
+        // marker: refused normally, allowed while the open draft repairs it.
+        std::fs::write(
+            project.join(".hack/hack.config.json"),
+            "{\"schema_version\": 1,",
+        )
+        .unwrap();
+        assert!(config_trust(&project, false).is_err());
+        assert_eq!(config_trust(&project, true), Ok(()));
+        // Saved without schema_version: no marker either, same rule.
+        std::fs::write(
+            project.join(".hack/hack.config.json"),
+            "{\"name\": \"shop\"}",
+        )
+        .unwrap();
+        assert!(config_trust(&project, false).is_err());
+        assert_eq!(config_trust(&project, true), Ok(()));
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let why = config_trust(&project, true).unwrap_err();
+        assert!(why.contains("not yours alone"), "{why}");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
     fn trusted_root_accepts_real_projects_and_returns_the_real_path() {
         if !host_temp_is_trustworthy() {
             eprintln!("skipped: temp dir ancestors are not private on this host");
@@ -5259,6 +6631,138 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
             trusted_root(&link).unwrap(),
             std::fs::canonicalize(&compose).unwrap()
         );
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn init_checkout_cannot_resolve_to_a_parent_repository() {
+        if !host_temp_is_trustworthy() {
+            return;
+        }
+        let root = base("init-root");
+        let checkout = root.join("checkout");
+        let child = checkout.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(checkout.join("package.json"), "{}").unwrap();
+        assert!(untrusted(trusted_init_root(&child)));
+        assert_eq!(
+            trusted_init_root(&checkout).unwrap(),
+            checkout.canonicalize().unwrap()
+        );
+        assert!(untrusted(trusted_root(&checkout)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_project_file_reads_schema_version_and_keeps_legacy_config_legacy() {
+        let b = base("native-file");
+        let write = |dir: &str, file: &str, text: &str| {
+            let d = b.join(dir).join(".hack");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), text).unwrap();
+            b.join(dir)
+        };
+        let config = write(
+            "config",
+            "hack.config.json",
+            r#"{"schema_version":1,"name":"acme-web"}"#,
+        );
+        assert_eq!(
+            native_project_file(&config),
+            Some(config.join(".hack/hack.config.json"))
+        );
+        for (dir, text) in [
+            ("legacy", r#"{"name":"acme-web"}"#),
+            ("invalid", "{ invalid json"),
+            ("array", r#"[{"schema_version":1}]"#),
+            ("nested", r#"{"meta":{"schema_version":1}}"#),
+        ] {
+            let root = write(dir, "hack.config.json", text);
+            assert_eq!(native_project_file(&root), None, "{dir}");
+        }
+        let project = write("project", "hack.project.json", "{}");
+        assert_eq!(
+            native_project_file(&project),
+            Some(project.join(".hack/hack.project.json"))
+        );
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn trusted_root_accepts_a_native_hack_config_json_and_refuses_a_legacy_one_alone() {
+        if !host_temp_is_trustworthy() {
+            eprintln!("skipped: temp dir ancestors are not private on this host");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let b = base("config");
+        let native = b.join("native");
+        make_project(&native, ".hack", "hack.config.json");
+        let file = native.join(".hack/hack.config.json");
+        std::fs::write(&file, r#"{"schema_version":1,"name":"acme-web"}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            trusted_root(&native).unwrap(),
+            std::fs::canonicalize(&native).unwrap()
+        );
+        assert!(exact_doctor_root(&native).is_some_and(|w| w.1.ends_with("hack.config.json")));
+        let legacy = b.join("legacy");
+        make_project(&legacy, ".hack", "hack.config.json");
+        assert!(
+            untrusted(trusted_root(&legacy)),
+            "legacy config alone is not selected"
+        );
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn native_hack_config_json_fails_closed_where_cli_versions_could_disagree() {
+        let b = base("config-boundary");
+        let write = |dir: &Path, rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let native_config = r#"{"schema_version":1,"name":"acme-web"}"#;
+        // Grandparent .hack Compose, parent native hack.config.json, checkout .dev Compose.
+        let grand = b.join("grand");
+        write(&grand, ".hack/docker-compose.yml", "services: {}\n");
+        let parent = grand.join("parent");
+        write(&parent, ".hack/hack.config.json", native_config);
+        let child = parent.join("child");
+        write(&child, ".dev/docker-compose.yml", "services: {}\n");
+        assert!(
+            !cli_selects_exactly(&child),
+            "parent is not a boundary for every CLI"
+        );
+        // A native hack.config.json root under any Compose ancestor refuses.
+        assert!(!cli_selects_exactly(&parent));
+        let dev_grand = b.join("dev-grand");
+        write(&dev_grand, ".dev/docker-compose.yml", "services: {}\n");
+        let lone = dev_grand.join("lone");
+        write(&lone, ".hack/hack.config.json", native_config);
+        assert!(!cli_selects_exactly(&lone));
+        // With no ancestor project it is selected; hack.project.json stays a boundary.
+        let free = b.join("free");
+        write(&free, ".hack/hack.config.json", native_config);
+        let real_free = std::fs::canonicalize(&free).unwrap();
+        let ancestor_project = real_free.ancestors().skip(1).any(|a| {
+            a.join(".hack/docker-compose.yml").is_file()
+                || a.join(".dev/docker-compose.yml").is_file()
+                || a.join(".hack/hack.config.json").exists()
+        });
+        assert_eq!(cli_selects_exactly(&real_free), !ancestor_project);
+        // A config-only root below a hack.project.json ancestor refuses.
+        let native_parent = b.join("native-parent");
+        write(&native_parent, ".hack/hack.project.json", "{}");
+        let config_child = native_parent.join("config-child");
+        write(&config_child, ".hack/hack.config.json", native_config);
+        assert!(!cli_selects_exactly(&config_child));
+        let boundary = grand.join("boundary");
+        write(&boundary, ".hack/hack.project.json", "{}");
+        let below = boundary.join("below");
+        write(&below, ".dev/docker-compose.yml", "services: {}\n");
+        assert!(cli_selects_exactly(&below));
         let _ = std::fs::remove_dir_all(&b);
     }
 
@@ -5718,7 +7222,7 @@ exit 1
         let hack = dir.join("hack");
         crate::test_support::script(
             &hack,
-            "#!/bin/sh\necho \"$*\" > \"$HACK_HOME/args\"\necho '{\"checks\":[{\"id\":\"x\",\"status\":\"ok\"}]}'\n",
+            "#!/bin/sh\nif [ \"$*\" = 'doctor --help' ]; then echo --browser-url; exit; fi\necho \"$*\" > \"$HACK_HOME/args\"\necho '{\"checks\":[{\"id\":\"x\",\"status\":\"ok\"}]}'\n",
         );
         let runner = fixture_runner(&hack);
         read_doctor(
@@ -5732,6 +7236,26 @@ exit 1
             std::fs::read_to_string(dir.join("args")).unwrap().trim(),
             "doctor --json --browser-url https://nat.hack"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn doctor_reports_usage_output_and_timeout() {
+        let dir = private_temp_dir("doctor-errors");
+        let cli = dir.join("hack");
+        crate::test_support::script(
+            &cli,
+            "#!/bin/sh\necho 'Unknown option --browser-url'\nexit 2\n",
+        );
+        let runner = fixture_runner(&cli);
+        let usage = read_doctor(&runner, None, None, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            usage.contains("exited with 2") && usage.contains("Unknown option --browser-url"),
+            "{usage}"
+        );
+        crate::test_support::script(&cli, "#!/bin/sh\nexec /bin/sleep 5\n");
+        let timeout = read_doctor(&runner, None, None, Duration::from_millis(100)).unwrap_err();
+        assert!(timeout.contains("did not answer within"), "{timeout}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5899,7 +7423,7 @@ exit 1
         let hack = dir.join("hack");
         crate::test_support::script(
             &hack,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HACK_HOME/argv\"\nif [ \"$1\" = logs ]; then echo '{\"type\":\"start\"}'; echo '{\"type\":\"end\",\"reason\":\"eof\"}'; exit 0; fi\necho '{\"ok\":true,\"data\":{\"action\":\"up\",\"url\":\"https://fix-login.storefront.hack\",\"services\":{\"failed\":[]}}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HACK_HOME/argv\"\nprintf '%s\\n' \"$HACK_RUNTIME_BACKEND\" > \"$HACK_HOME/backend\"\nif [ \"$1\" = logs ]; then echo '{\"type\":\"start\"}'; echo '{\"type\":\"end\",\"reason\":\"eof\"}'; exit 0; fi\necho '{\"ok\":true,\"data\":{\"action\":\"up\",\"url\":\"https://fix-login.storefront.hack\",\"services\":{\"failed\":[]}}}'\n",
         );
         hack
     }
@@ -5909,6 +7433,40 @@ exit 1
         let lines: Vec<String> = a.lines().map(str::to_owned).collect();
         let _ = std::fs::remove_file(dir.join("argv"));
         lines
+    }
+
+    #[test]
+    fn files_reads_put_the_checkout_before_the_service_and_path() {
+        let b = std::fs::canonicalize(base("files-argv")).expect("canonical test root");
+        let hack = argv_hack(&b);
+        let src = LiveSource::new(fixture_runner(&hack), None);
+        let target = crate::files::Target {
+            root: b.clone(),
+            branch: Some("feature-x".into()),
+            compose_project: "msp".into(),
+            service: "admin".into(),
+        };
+        // The fake CLI's reply is not a Files report; only the argv matters.
+        let _ = src.service_files(&target, crate::files::Read::List, "/app");
+        let root = b.to_string_lossy().into_owned();
+        assert_eq!(
+            argv(&b),
+            [
+                "files",
+                "ls",
+                "--json",
+                "--no-interactive",
+                "--branch",
+                "feature-x",
+                "--expect-compose-project",
+                "msp",
+                "--path",
+                root.as_str(),
+                "--",
+                "admin",
+                "/app",
+            ]
+        );
     }
 
     #[test]
@@ -6007,6 +7565,29 @@ exit 1
             }
             src.act(&p, false, None, Action::Start).unwrap();
             assert!(!argv(&b).iter().any(|a| a == "--branch"));
+            let native = LiveSource::new(
+                fixture_runner(&hack).with_env("HACK_RUNTIME_BACKEND", "native"),
+                None,
+            );
+            for overlay in [Some("qa"), Some("default"), None] {
+                native
+                    .config_restart(
+                        &p,
+                        &ConfigTarget {
+                            branch: Some("fix-login".into()),
+                            overlay: overlay.map(str::to_owned),
+                        },
+                    )
+                    .unwrap();
+                let got = argv(&b);
+                assert_eq!(got[..3], ["restart", "--branch", "fix-login"]);
+                let passed = got.windows(2).find(|args| args[0] == "--env");
+                assert_eq!(passed.map(|args| args[1].as_str()), overlay);
+                assert_eq!(
+                    std::fs::read_to_string(b.join("backend")).unwrap().trim(),
+                    "compose"
+                );
+            }
         } else {
             eprintln!("skipped actions: temp dir ancestors are not private on this host");
         }

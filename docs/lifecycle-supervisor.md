@@ -289,8 +289,12 @@ The CLI opt-in is `lifecycle.runner = "mux" | "supervisor"`, default
 lifecycle unit and e2e scenarios. The release build (`scripts/build-release.ts`,
 `scripts/build-lifecycle-supervisor.ts`) puts the binary in every stable archive,
 the Homebrew formula installs it in `libexec`, and self-update replaces it with
-`hack`. `scripts/check-release-lifecycle-supervisor.ts` checks the installed
-artifact.
+`hack`. `scripts/check-release-lifecycle-supervisor.ts` qualifies the normal,
+slim, and local-bin installs against the extracted archive. The local-bin check
+passes `--bin-dir` to `scripts/install-cli.ts` so both symlinks point into that
+archive. On Apple Silicon, release signing changes the staged binaries before
+repacking. The checkout's `dist/` still contains the build output from before
+signing.
 
 Default migration removes the Python/FIFO wrapper in
 `src/lib/project-lifecycle-controller.ts` and the shell execution gate in

@@ -186,8 +186,8 @@ export function renderOnboardingFrame(opts: {
       return {
         before:
           entryPoint.scaffold === "created"
-            ? "Handoff from `hack init --with`: this run scaffolded `.hack/`. Treat the generated config as a starting point and refine it instead of re-running `hack init`.\n\n"
-            : "Handoff from `hack init --with`: `.hack/` already existed, so init was skipped and nothing was scaffolded.\n\n",
+            ? "Handoff from `hack init --compose --with`: this run scaffolded `.hack/`. Treat the generated config as a starting point and refine it instead of re-running `hack init`.\n\n"
+            : "Handoff from `hack init --compose --with`: `.hack/` already existed, so init was skipped and nothing was scaffolded.\n\n",
         after: "",
       };
     case "agent-init":
@@ -280,7 +280,7 @@ function renderIntro(opts: { readonly mode: OnboardingMode }): string[] {
       ? "Your goal: make the requested local development workflow work with Hack and verify it. Full containerization, backing-services-only, or toolchain-only adoption are all valid."
       : "Your goal: complete the requested parts of this project's Hack setup and verify the chosen container and host workflows.";
   return [
-    "You are a coding agent setting this repository up to run with the hack CLI (local-first runtime orchestration: compose, DNS/TLS, logs, env).",
+    "You are a coding agent setting this repository up to run with the hack CLI (local-first runtime orchestration: services on the Compose or native engine, project config in `.hack/`, managed env, routed HTTPS URLs, logs).",
     goal,
     "Use the phases relevant to the requested scope; infer routine details from existing config and ask only for unresolved blockers. Prefer `hack` commands over raw `docker` / `docker compose`. Run `hack help <cmd>` when unsure about flags.",
   ];
@@ -312,7 +312,7 @@ function renderSetupPhase(opts: {
     (opts.mode === "new-project" ? "<project>.hack.local" : "<dev_host>");
   const bootstrap =
     opts.mode === "new-project"
-      ? "- Scaffold config: run `hack init --auto` (add `--name <slug>` / `--dev-host <host>` when the defaults are wrong). If `.hack/` already exists, edit the config instead of re-running init."
+      ? "- Scaffold config: run `hack init --auto --compose` (add `--name <slug>` / `--dev-host <host>` when the defaults are wrong; this onboarding prompt covers the Compose format). If `.hack/` already exists, edit the config instead of re-running init."
       : "- `.hack/` already exists: review `.hack/hack.config.json` and `.hack/docker-compose.yml` and refine them; do not re-run `hack init` unless the user asks for a reset.";
 
   return [

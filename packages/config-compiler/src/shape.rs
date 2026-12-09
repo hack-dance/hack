@@ -22,6 +22,14 @@ fn optional_object(document: &json::Document, pointer: &str) -> Result<(), Diagn
 pub(crate) fn project(document: &json::Document) -> Result<(), Diagnostic> {
     object(document, "")?;
     for key in [
+        "runtime",
+        "internal",
+        "oauth",
+        "sessions",
+        "logs",
+        "tools",
+        "requires",
+        "native",
         "source",
         "environment",
         "worktree",
@@ -34,13 +42,14 @@ pub(crate) fn project(document: &json::Document) -> Result<(), Diagnostic> {
     ] {
         optional_object(document, &json::child("", key))?;
     }
-    for namespace in ["configs", "secrets"] {
+    for namespace in ["configs", "secrets", "tools", "requires"] {
         if let Some(entries) = document.value.get(namespace).and_then(Value::as_object) {
             for name in entries.keys() {
                 object(document, &json::child(&format!("/{namespace}"), name))?;
             }
         }
     }
+    settings(document)?;
     if let Some(bindings) = document
         .value
         .get("host_bindings")
@@ -180,6 +189,53 @@ fn host_invocation(document: &json::Document, pointer: &str) -> Result<(), Diagn
                     "{}/endpoint",
                     json::child(&format!("{pointer}/environment"), name)
                 ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// A present value at `pointer` must be a JSON string: Serde would otherwise
+/// accept the `{ "variant": null }` form for a unit enum.
+fn optional_string(document: &json::Document, pointer: &str) -> Result<(), Diagnostic> {
+    match document.value.pointer(pointer) {
+        Some(value) if !value.is_string() => {
+            Err(diagnostic_at(&document.positions, "invalid_shape", pointer))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Object and enum boundaries inside the settings namespaces, plus the
+/// fixed top-level unit enums (`open.prefer`, `source.mode`).
+fn settings(document: &json::Document) -> Result<(), Diagnostic> {
+    optional_object(document, "/internal/extra_hosts")?;
+    for pointer in [
+        "/runtime/engine",
+        "/open/prefer",
+        "/source/mode",
+        "/sessions/mux",
+        "/logs/follow_backend",
+        "/logs/snapshot_backend",
+    ] {
+        optional_string(document, pointer)?;
+    }
+    if let Some(tools) = document.value.get("tools").and_then(Value::as_object) {
+        for (name, tool) in tools {
+            let os = json::child(&json::child("/tools", name), "os");
+            optional_object(document, &os)?;
+            if let Some(entries) = tool.get("os").and_then(Value::as_object) {
+                for platform in entries.keys() {
+                    object(document, &json::child(&os, platform))?;
+                }
+            }
+        }
+    }
+    if let Some(requires) = document.value.get("requires").and_then(Value::as_object) {
+        for name in requires.keys() {
+            optional_string(
+                document,
+                &json::child(&json::child("/requires", name), "kind"),
             )?;
         }
     }

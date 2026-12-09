@@ -73,7 +73,18 @@ from `items[].state` and `items[].health` (`readiness` is not in ordinary `ps` o
 ### Project detail: header per state
 
 Header: name, state pill (+ uptime when known), backend pill, URL, buttons,
-"Always on" switch. Tabs: Services · Logs · Env · Activity.
+"Always on" switch. Tabs: Services · Env · Instances · Changes · Add service · Files.
+
+Since Dec 2026 the project header is one 48 px row (name, instance
+switcher, state, URL, Open/Restart/Stop or Start, and a menu with Always on,
+Copy path, Open in terminal and Show in Finder) plus a 36 px tab row:
+Services · Instances │ Env · Config, with a Files toggle (Cmd-B) that opens a
+side panel. Logs open in the drawer (Cmd-L). Add service is a button on
+Services; uncommitted Hack files show as a count on the Config tab. Anything
+wrong or busy shows on one notice line under the tabs, worst first.
+With the terminal drawer (always on macOS), logs live only in the drawer; a
+build without it keeps a Logs tab. Projects whose folder is gone and
+worktrees that were removed are listed under a collapsed Archived group.
 
 ![Project states](diagrams/project-state.svg) ([source](diagrams/project-state.mmd))
 
@@ -391,7 +402,8 @@ The 24 numbered requests (R1–R18) this design needs from the CLI and daemon ar
 | v0 | Window, sidebar, detail header, Services table, log tail, status bar, light/dark; Start, Stop, Restart, Open, follow logs; `--fixtures <state>`. Compose detail; native row state only. |
 | v0.1 | Logs tab, Doctor view, onboarding, Env tab (names), always-on and daemon states, upgrade flow; Homebrew cask; Linux tarball. |
 | Later | Menu bar popover (open/start/stop, "Pause always-on"); activity charts; env editing through `hack env set`; branch instances; resource graphs. |
-| Never | Edit Compose files or Hack config; export or bulk-reveal Hack's secret values, or read one except by name through the CLI when the user asks; install, start or manage Docker itself; ask for or store a password; an embedded terminal, editor or agent; remote/gateway/tickets; its own database. |
+| Config | Edit the project's `hack.config.json` (and, on a legacy project, its `docker-compose.yml`) directly on disk: text patches that keep the file's formatting, an atomic save that refuses when the file changed since it was read, and Reload, Keep mine or Merge when it did. The CLI only checks (`hack config validate`). Source edits only Hack's own files. Convert to Hack config. |
+| Never | Write the generated Compose output; export or bulk-reveal Hack's secret values, or read one except by name through the CLI when the user asks; install, start or manage Docker itself; ask for or store a password; an embedded terminal, general code editor or agent; remote/gateway/tickets; its own database. |
 
 Menu bar: gpui-kit 0.9.1 and GPUI have no tray or status item API (only the app
 menu, dock menu and in-window menus). The popover needs a separate crate such as

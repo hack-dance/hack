@@ -17,6 +17,7 @@ import { writeBranchesFile } from "../src/lib/branches.ts";
 import { withProcessDeadline } from "../src/lib/process-deadline.ts";
 import {
   buildProjectViews,
+  serializeProjectSummary,
   serializeProjectView,
 } from "../src/lib/project-views.ts";
 import type { RegisteredProject } from "../src/lib/projects-registry.ts";
@@ -215,6 +216,43 @@ function branchEntries(
 ): BranchEntry[] {
   return payload[field] as BranchEntry[];
 }
+
+test("namesake registrations only count branch containers from their own checkout", async () => {
+  const live = await createProject({});
+  const missingRoot = join(requireRoot(), "removed");
+  const missing = {
+    ...live,
+    id: "removed-id",
+    repoRoot: missingRoot,
+    projectDir: join(missingRoot, ".hack"),
+  };
+  const owned = branchRuntime({ slug: "feature", workingDir: live.projectDir });
+  const unowned = branchRuntime({
+    slug: "legacy",
+    workingDir: join(requireRoot(), "external"),
+  });
+  const views = await buildProjectViews({
+    registryProjects: [missing, live],
+    runtime: [owned, unowned],
+    runtimeOk: true,
+    filter: null,
+    includeUnregistered: false,
+    muxSessions: [],
+  });
+  expect(views).toHaveLength(2);
+  for (const view of views) {
+    const isLive = view.projectId === live.id;
+    expect(
+      branchEntries(serializeProjectView(view), "branch_runtime").map(
+        (entry) => entry.branch
+      )
+    ).toEqual(isLive ? ["feature"] : []);
+    expect(serializeProjectSummary(view)).toMatchObject({
+      container_count: isLive ? 2 : 0,
+      branch_count: isLive ? 1 : 0,
+    });
+  }
+});
 
 test("compose: recorded name, owning checkout, label hosts and alias URL", async () => {
   const registration = await createProject({});
@@ -1009,9 +1047,9 @@ test("native authored project: instances by their given name, no guessed URL", a
     branch: null,
   });
   const payload = await serializedProject({ registration, runtime: [] });
-  expect((payload.input_diagnostic as { code: string }).code).toBe(
-    "E_NATIVE_PROJECT_UNSUPPORTED"
-  );
+  // HACK-3022: a readable native-format file is listed without a refusal.
+  expect(payload).not.toHaveProperty("input_diagnostic");
+  expect(payload.defined_services).toEqual([]);
   expect(payload.open_url).toBeNull();
   expect(branchEntries(payload, "native_branch_runtime")).toEqual([
     {

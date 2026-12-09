@@ -1,14 +1,22 @@
+import { realpath } from "node:fs/promises";
 import { CliUsageError } from "../cli/command.ts";
 import { HackCliError } from "./cli-result.ts";
+import { nativeAuthoredCommandEnvironment } from "./native-authored-command.ts";
+import { nativeAuthoredOpen } from "./native-authored-open.ts";
 import { selectLegacyComposeAdoptedRoot } from "./native-compose-adoption-command.ts";
-import { openLegacyComposeAdoptedGenerationStore } from "./native-compose-adoption-generation.ts";
+import {
+  LegacyComposeAdoptedGenerationError,
+  openLegacyComposeAdoptedGenerationStore,
+} from "./native-compose-adoption-generation.ts";
 import { openNativeComposeGenerationStore } from "./native-compose-generation.ts";
+import { isDirectoryModeRefusal } from "./native-compose-private-state.ts";
 import { readNativeComposeRouteMetadata } from "./native-compose-route-owner.ts";
 import {
   requireNativeComposeBackend,
   selectNativeComposeProject,
 } from "./native-compose-selection.ts";
 import type { NativeRoutingResolution } from "./native-routing-plan-protocol.ts";
+import { activeRuntimeEngine } from "./runtime-engine.ts";
 
 export type NativeComposeOpenOptions = {
   readonly cwd: string;
@@ -30,6 +38,18 @@ function unsupported(): never {
 function invalidSavedRouting(error: unknown): never {
   if (error instanceof HackCliError || error instanceof CliUsageError) {
     throw error;
+  }
+  if (
+    isDirectoryModeRefusal(error) ||
+    (error instanceof LegacyComposeAdoptedGenerationError &&
+      error.code === "E_LEGACY_ADOPTION_EDITED")
+  ) {
+    // Keep the folder and the chmod that fixes it, or the way out of an
+    // edited adopted project file (HACK-2905); both are fixed text.
+    throw new HackCliError({
+      code: "E_CONFIG_INVALID",
+      message: error.message,
+    });
   }
   throw new HackCliError({
     code: "E_CONFIG_INVALID",
@@ -57,6 +77,25 @@ function preferredOrigin(opts: {
   return opts.automatic;
 }
 
+/**
+ * `auto` without `--prefer` follows the saved preference; an explicit
+ * `--prefer auto` overrides it and takes the OAuth alias when there is one,
+ * as v4's `hack open --prefer auto` does.
+ */
+function automaticOrigin(opts: {
+  readonly explicitAuto: boolean;
+  readonly defaults: boolean;
+  readonly alias?: string;
+  readonly origin: string;
+  readonly saved: string;
+  readonly route: string;
+}): string {
+  if (opts.explicitAuto) {
+    return opts.alias ?? opts.origin;
+  }
+  return opts.defaults ? opts.saved : opts.route;
+}
+
 /** Select only admitted saved origins; this does not assert that a stopped app is reachable. */
 export function resolveNativeComposeOpenOrigin(opts: {
   readonly resolution: NativeRoutingResolution;
@@ -78,17 +117,30 @@ export function resolveNativeComposeOpenOrigin(opts: {
   }
   const origin = route?.origin ?? opts.resolution.project_origin;
   const aliases = route?.aliases ?? opts.resolution.aliases;
-  const alias =
+  // A derived OAuth origin that is the project origin itself makes the
+  // route's own origin its OAuth origin (one host serving both).
+  const shared =
+    opts.resolution.oauth_alias === null &&
+    opts.resolution.derived_oauth_alias === opts.resolution.project_origin;
+  const declared =
     opts.resolution.oauth_alias &&
     Object.hasOwn(aliases, opts.resolution.oauth_alias)
       ? aliases[opts.resolution.oauth_alias]
       : undefined;
+  const alias = declared ?? (shared ? origin : undefined);
   const automaticRouteOrigin =
     alias && opts.resolution.open_preference !== "dev" ? alias : origin;
   const selected = preferredOrigin({
     origin,
     alias,
-    automatic: defaults ? opts.resolution.open_origin : automaticRouteOrigin,
+    automatic: automaticOrigin({
+      explicitAuto: opts.prefer === "auto",
+      defaults,
+      alias,
+      origin,
+      saved: opts.resolution.open_origin,
+      route: automaticRouteOrigin,
+    }),
     preference,
   });
   const declaredOrigins = Object.values(opts.resolution.routes).flatMap(
@@ -101,9 +153,15 @@ export function resolveNativeComposeOpenOrigin(opts: {
 }
 
 /**
- * Select native inputs before legacy context/registration. Read the immutable saved
- * routing report under its generation lease. Retained routing also rechecks its
- * original resource owner; neither path compiles, decrypts or invents a host.
+ * Select native inputs before legacy context/registration. On the Compose
+ * backend, read the immutable saved routing report under its generation lease.
+ * Retained routing also rechecks its original resource owner; neither of those
+ * paths compiles, decrypts or invents a host.
+ *
+ * A native-format project on the native engine has no saved generation: its
+ * address is resolved from its configuration and the machine's native HTTPS
+ * port, whether or not it runs (HACK-3024, {@link nativeAuthoredOpen}). An
+ * adopted Compose project still needs the Compose backend.
  */
 export async function tryNativeComposeOpen(
   input: NativeComposeOpenOptions
@@ -111,7 +169,7 @@ export async function tryNativeComposeOpen(
   const opts = { ...input };
   const adopted = await selectLegacyComposeAdoptedRoot(opts);
   if (adopted) {
-    requireNativeComposeBackend({ backend: process.env.HACK_RUNTIME_BACKEND });
+    requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
     if (opts.instance !== undefined) {
       return unsupported();
     }
@@ -151,7 +209,17 @@ export async function tryNativeComposeOpen(
   if (!selected) {
     return null;
   }
-  requireNativeComposeBackend({ backend: process.env.HACK_RUNTIME_BACKEND });
+  if (activeRuntimeEngine().engine === "native") {
+    return await nativeAuthoredOpen({
+      // The root a start uses: machine settings are kept for that path.
+      projectRoot: await realpath(selected.projectRoot),
+      instance: opts.instance,
+      target: opts.target,
+      prefer: opts.prefer,
+      env: nativeAuthoredCommandEnvironment(),
+    });
+  }
+  requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
   try {
     const store = await openNativeComposeGenerationStore({
       projectRoot: selected.projectRoot,

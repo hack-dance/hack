@@ -600,10 +600,22 @@ function isLocalInheritanceDisabledByEnv(): boolean {
 export async function resolvePrimaryLocalProjectDir(opts: {
   readonly projectRoot: string;
   readonly projectDir: string;
+  readonly inheritLocal?: boolean;
 }): Promise<string | null> {
+  // A native-format project inherits as its start does (HACK-2904): its
+  // compiled inherit_local and the shared policy, not the legacy variable.
+  const { nativeEnvLocalSelection } = await import(
+    "./native-env-local-selection.ts"
+  );
+  const native =
+    opts.inheritLocal === undefined
+      ? await nativeEnvLocalSelection(opts.projectRoot)
+      : null;
   if (
-    !shouldInheritPrimaryLocalInputs({ inheritLocal: true }) ||
-    isLocalInheritanceDisabledByEnv()
+    !shouldInheritPrimaryLocalInputs({
+      inheritLocal: opts.inheritLocal ?? native?.inheritLocal ?? true,
+    }) ||
+    (!native && isLocalInheritanceDisabledByEnv())
   ) {
     return null;
   }
@@ -621,15 +633,17 @@ export async function resolvePrimaryLocalProjectDir(opts: {
   if (!marker?.isFile()) {
     return null;
   }
-  const cfg = await readProjectConfig({
-    ...opts,
-    projectDirName: name,
-    composeFile: resolve(opts.projectDir, "docker-compose.yml"),
-    envFile: resolve(opts.projectDir, ".env"),
-    configFile: resolve(opts.projectDir, "hack.config.json"),
-  });
-  if (cfg.worktree?.inheritLocal === false) {
-    return null;
+  if (opts.inheritLocal === undefined && !native) {
+    const cfg = await readProjectConfig({
+      ...opts,
+      projectDirName: name,
+      composeFile: resolve(opts.projectDir, "docker-compose.yml"),
+      envFile: resolve(opts.projectDir, ".env"),
+      configFile: resolve(opts.projectDir, "hack.config.json"),
+    });
+    if (cfg.worktree?.inheritLocal === false) {
+      return null;
+    }
   }
   const primaryRoot = await resolveVerifiedPrimaryWorktreeRoot({
     projectRoot: opts.projectRoot,
@@ -699,6 +713,7 @@ async function assertProjectConfigReadable(opts: {
 export async function hasPrimaryLocalInputs(opts: {
   readonly projectRoot: string;
   readonly projectDir: string;
+  readonly inheritLocal?: boolean;
 }): Promise<boolean> {
   const primaryDir = await resolvePrimaryLocalProjectDir(opts);
   if (primaryDir === null) {

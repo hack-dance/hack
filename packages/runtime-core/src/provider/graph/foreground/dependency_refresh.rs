@@ -11,6 +11,7 @@ use transport::DependencyRefreshRequest;
 /// thread, and `check` runs before every attempt: the owner passes its signal and
 /// disconnect checks, so a shutdown signal is not held behind another command's
 /// lease.
+#[cfg(test)]
 fn selection(
     candidate: &Candidate,
     run: &str,
@@ -143,15 +144,22 @@ pub(super) fn handle(
     // handled within one backoff step instead of after the wait.
     let watch = transport::ClientWatch::half_closed(stream)?;
     let cancelled = || signals.pending() || watch.disconnected() || Instant::now() >= deadline;
-    let current = selection(candidate, run, deadline, &owner_lease_check(&cancelled))
+    let engine = Engine::connect_command(candidate, deadline, &owner_lease_check(&cancelled))
         .map_err(owner_selection_refusal)?;
+    let current = leased_selection(candidate, &engine, run).map_err(owner_selection_refusal)?;
     if selected.plan != current.plan
         || selected.generation != current.generation
         || selected.boot != current.boot
     {
         return Err(refused());
     }
-    runtime.refresh_dependencies(candidate, run, &selected.generation, cancelled)
+    runtime.refresh_dependencies_with_engine(
+        candidate,
+        &engine,
+        run,
+        &selected.generation,
+        cancelled,
+    )
 }
 
 pub(super) fn automatic(
@@ -163,23 +171,13 @@ pub(super) fn automatic(
     // An authenticated guest request can still hold the provider lease while its
     // failed stream unwinds. Keep this one notice until bounded acquisition;
     // there is no idle retry loop or replay of the application request.
-    let selected = {
-        let engine =
-            Engine::connect_until(candidate, Instant::now() + Duration::from_secs(15), || {
-                signals.pending()
-            })?;
-        let (receipt, _) = super::super::load(candidate, &engine, run)?;
-        if receipt.phase != "ready-observed" {
-            return Err(refused());
-        }
-        DependencyRefreshRequest {
-            plan: receipt.plan_id.clone(),
-            generation: redelivery::generation(&receipt)?,
-            boot: engine.guest().boot_id().to_owned(),
-        }
-    };
+    let engine =
+        Engine::connect_until(candidate, Instant::now() + Duration::from_secs(15), || {
+            signals.pending()
+        })?;
+    let selected = leased_selection(candidate, &engine, run)?;
     let deadline = Instant::now() + Duration::from_secs(170);
-    runtime.refresh_dependencies(candidate, run, &selected.generation, || {
+    runtime.refresh_dependencies_with_engine(candidate, &engine, run, &selected.generation, || {
         signals.pending() || Instant::now() >= deadline
     })
 }

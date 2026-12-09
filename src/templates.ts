@@ -27,6 +27,7 @@ import {
 } from "./constants.ts";
 import { parseDefaultDomain } from "./lib/default-domain.ts";
 import { PROXY_PORTS, renderProxyPortMapping } from "./lib/proxy-bind.ts";
+import { ENGINE_VALUES } from "./lib/runtime-engine.ts";
 import projectPrivateFiles from "./project-private-files.json";
 
 /**
@@ -72,6 +73,7 @@ export function renderGlobalCaddyCompose(opts?: {
     `name: ${GLOBAL_CADDY_PROJECT_NAME}`,
     "services:",
     "  caddy:",
+    "    restart: unless-stopped",
     "    image: lucaslorentz/caddy-docker-proxy:2.10.0-alpine",
     "    command:",
     "      - docker-proxy",
@@ -108,6 +110,7 @@ export function renderGlobalCaddyCompose(opts?: {
       : []),
     "",
     "  coredns:",
+    "    restart: unless-stopped",
     "    image: coredns/coredns:1.11.1",
     `    command: -conf /etc/coredns/${GLOBAL_COREDNS_FILENAME}`,
     "    volumes:",
@@ -181,6 +184,7 @@ export function renderGlobalLoggingCompose(opts?: {
     `name: ${GLOBAL_LOGGING_PROJECT_NAME}`,
     "services:",
     "  loki:",
+    "    restart: unless-stopped",
     "    image: grafana/loki:2.9.4",
     "    command: -config.file=/etc/loki/config.yaml",
     "    ports:",
@@ -201,6 +205,7 @@ export function renderGlobalLoggingCompose(opts?: {
     `      - ${DEFAULT_LOGGING_NETWORK}`,
     "",
     "  alloy:",
+    "    restart: unless-stopped",
     "    image: grafana/alloy:v1.12.0",
     "    volumes:",
     "      - /var/run/docker.sock:/var/run/docker.sock",
@@ -221,6 +226,7 @@ export function renderGlobalLoggingCompose(opts?: {
     `      - ${DEFAULT_LOGGING_NETWORK}`,
     "",
     "  grafana:",
+    "    restart: unless-stopped",
     "    image: grafana/grafana:10.4.0",
     "    environment:",
     "      GF_SECURITY_ADMIN_PASSWORD: admin",
@@ -662,6 +668,15 @@ export function renderProjectConfigSchemaJson(): string {
     },
     properties: {
       $schema: { type: "string" },
+      runtime: {
+        type: "object",
+        properties: {
+          engine: {
+            enum: ENGINE_VALUES,
+            description: "Runtime engine. Native is an Apple Silicon preview.",
+          },
+        },
+      },
       min_cli_version: {
         type: "string",
         description: "Minimum Hack CLI SemVer for this project.",

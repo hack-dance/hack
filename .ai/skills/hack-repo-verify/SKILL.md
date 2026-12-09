@@ -63,6 +63,24 @@ compiler, native planning or config-import changes, run them locally after
 new `scripts/check-native-*-plan-cli.ts` is missing from that command or from CI.
 CI also lints those scripts and runs their transport tests; lint changed ones explicitly.
 
+For Compose daemon changes and host-process ownership, build the current supervisor
+and run the autostart and controller regressions with the binary required:
+
+```sh
+cargo build --locked --manifest-path packages/lifecycle-supervisor/Cargo.toml --target-dir .hack-local/target/lifecycle-integration
+HACK_TEST_REQUIRE_SUPERVISOR=1 HACK_TEST_SUPERVISOR_BINARY="$PWD/.hack-local/target/lifecycle-integration/debug/hack-lifecycle-supervisor" bun test tests/autostart-lifecycle-intent.test.ts tests/lifecycle-supervisor-controller.test.ts
+```
+
+For desktop release-unit checks, run Cargo from `apps/desktop`. Both mise and
+rustup read [the desktop toolchain](../../../apps/desktop/rust-toolchain.toml).
+Clear an inherited `RUSTUP_TOOLCHAIN` when using rustup. Check `rustc --version`
+there before running the [desktop checks](../../../apps/desktop/TESTING.md).
+
+Provider crash durability requires a synchronous commit acknowledged on the
+mounted data directory before abrupt provider exit. Qualification must restart
+on a new boot using the same disks and read the committed row back through SQL.
+Restarting PostgreSQL alone exercises database recovery within one provider boot.
+
 Runtime-core and other candidate bundle changes must at least `cargo check` every target and feature set
 built by `scripts/build-native-candidate.sh`; host-only checks do not cover the
 guest's libc API. Read that script for the current invocations. With Rust 1.97.1,
@@ -78,6 +96,12 @@ runs it on every PR that selects that job. It compiles macOS-gated code; it does
 macOS tests. Linux checks do not replace the macOS host check or
 actual candidate bundle build. List target/feature commands and results in the
 ready note; do not infer guest compilation from host tests or green hosted jobs.
+
+Off macOS, authored (native-format) dispatch refuses every native-engine form with
+`E_NATIVE_PROJECT_UNSUPPORTED`, so a refusal row for a form macOS supports still passes
+on hosted Linux CI (#1422). State each such row's platform with
+`tests/helpers/native-authored-platform.ts` (`unsupportedEverywhere`, `supportedOnMacos`,
+`refusedOnMacosAs`); they check the row against the source's macOS form checks on any host.
 
 After merging runtime changes, run the whole `bun run test:local` suite on the
 merged tree, not only the previously touched test filters. A clean text merge can
@@ -127,6 +151,10 @@ environment filtering; no fallback, build or download occurs during preflight.
 Host and container `dist` remain separate. This checks compatibility, not exact
 source provenance. Raw `bun test <paths>` remains available for focused tests;
 it bypasses the suite preflight and does not prepare compiler-dependent fixtures.
+
+Stage intended changes before starting focused Bun tests. The checkout write
+guard compares full Git status entries, including index status. Staging a
+file during the run changes its entry even when its contents stay identical.
 
 All test files share one Bun process. `bunfig.toml` preloads
 private tmux isolation before the state guard: every run owns a short socket
@@ -178,6 +206,11 @@ This validates event globs and reusable workflow contexts; Bun YAML parsing alon
 before the final gate, or rerun it after staging: an earlier pass does not cover
 untracked candidate additions. Keep private artifacts excluded from the index.
 
+When editing links in versioned guides, install the locked dependencies in
+`site/`, then run `bun run docs:prepare` and `bun run docs:check` from the
+repository root. A target present in the checkout can be missing from the
+pinned corpus published for that version.
+
 ## Match the harness to the claim
 
 | Change | Existing loop and required observation |
@@ -199,7 +232,7 @@ Read [CI](../../../.github/workflows/ci.yml) for current hosted gates. A local p
 does not mean CI ran.
 
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
-light PRs run only the five Linux shards and report selected macOS paths as
+light PRs run only the four Linux shards and report selected macOS paths as
 deferred to the integration run. `ci:mac`/`ci:e2e` opt into selected tiers;
 `ci:full` opts into all ordinary PR tiers. Ready CLI-source PRs (`src/`, `index.ts`, `packages/cli/`) retain Linux x64
 Config compiler and relocated acceptance, including refusal HOME/output contracts.

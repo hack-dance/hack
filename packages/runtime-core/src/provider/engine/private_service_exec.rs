@@ -79,6 +79,30 @@ impl Reason {
     }
 }
 
+/// The owner's selection check around each private-exec step before the values
+/// are released (HACK-2944 review): before create, between create and start, and
+/// after start immediately before delivery. Until the last byte of the values
+/// document is released the launcher has not run the command, so a changed
+/// selection at any of these points refuses with the check's own error and the
+/// command never starts; the values are never sent.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "environment-launcher")),
+    allow(dead_code)
+)]
+fn checked_until_release<S, T>(
+    fresh: &dyn Fn() -> Result<(), CandidateError>,
+    create: impl FnOnce() -> Result<String, CandidateError>,
+    start: impl FnOnce(&String) -> Result<S, CandidateError>,
+    release: impl FnOnce(S) -> Result<T, CandidateError>,
+) -> Result<(String, T), CandidateError> {
+    fresh()?;
+    let id = create()?;
+    fresh()?;
+    let started = start(&id)?;
+    fresh()?;
+    Ok((id, release(started)?))
+}
+
 pub(super) fn failed(stage: Stage, reason: Reason) -> CandidateError {
     let error = if stage.may_have_run() {
         CandidateError::new(
@@ -178,7 +202,7 @@ fn frame(
 fn expiry_seconds(remaining: Duration) -> u64 {
     remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
 }
-fn deliver(
+pub(super) fn deliver(
     stream: &mut UnixStream,
     deadline: Instant,
     values: &BTreeMap<String, String>,
@@ -277,7 +301,7 @@ const INSPECT_GRACE: Duration = Duration::from_secs(5);
 /// for `idle_grace`, or keeps going past `ceiling`, is uncertain. Retained output is the
 /// streaming capture's first 1 MiB of each stream; the rest is read and counted
 /// (HACK-2759: a 4 MiB bound on the raw stream failed a larger output as uncertain).
-fn read_capture(
+pub(super) fn read_capture(
     stream: &UnixStream,
     deadline: Instant,
 ) -> Result<super::service_exec::Capture, CandidateError> {
@@ -380,6 +404,8 @@ fn drain_queued(
 }
 #[cfg(all(target_os = "macos", feature = "environment-launcher"))]
 impl super::Engine<'_> {
+    // The values, their deadline and the selection check belong to one delivery.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::provider) fn service_exec_private(
         &self,
         container: &str,
@@ -388,6 +414,7 @@ impl super::Engine<'_> {
         deadline: Instant,
         values_deadline: Instant,
         values: &BTreeMap<String, String>,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
     ) -> Result<super::service_exec::ExecOutput, CandidateError> {
         use reqwest::Method;
         // The values' lifetime bounds every step until they are delivered; afterwards only
@@ -413,38 +440,53 @@ impl super::Engine<'_> {
                 failed(stage, past_or(deadline_for_values, Reason::Io))
             }
         };
-        let created =
-            super::Transport::new(&socket, remaining(deadline_for_values, Stage::Create)?)
-                .map_err(|error| tagged(Stage::Create, error))?
-                .request(
-                    Method::POST,
-                    &format!("/v1.53/containers/{container}/exec"),
-                    Some(&body),
-                )
-                .map_err(|error| tagged(Stage::Create, error))?;
-        let id = created["Id"]
-            .as_str()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| failed(Stage::Create, Reason::Protocol))?;
-        self.guest.verify()?;
-        self.guest.before_effect()?;
-        let mut stream = crate::provider::agent::connect_until(&socket, deadline_for_values)
-            .map_err(|_| failed(Stage::Connect, past_or(deadline_for_values, Reason::Io)))?;
-        super::relay_exec::start_classified(&mut stream, id, deadline_for_values).map_err(
-            |failure| {
-                use super::relay_exec::StartFailure;
-                failed(
-                    Stage::Start,
-                    match failure {
-                        StartFailure::Deadline => Reason::Deadline,
-                        StartFailure::Closed => Reason::Closed,
-                        StartFailure::Io => past_or(deadline_for_values, Reason::Io),
-                        StartFailure::Protocol => Reason::Protocol,
+        let (id, stream) = checked_until_release(
+            fresh,
+            || {
+                let created =
+                    super::Transport::new(&socket, remaining(deadline_for_values, Stage::Create)?)
+                        .map_err(|error| tagged(Stage::Create, error))?
+                        .request(
+                            Method::POST,
+                            &format!("/v1.53/containers/{container}/exec"),
+                            Some(&body),
+                        )
+                        .map_err(|error| tagged(Stage::Create, error))?;
+                created["Id"]
+                    .as_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_owned)
+                    .ok_or_else(|| failed(Stage::Create, Reason::Protocol))
+            },
+            |id: &String| {
+                self.guest.verify()?;
+                self.guest.before_effect()?;
+                let mut stream =
+                    crate::provider::agent::connect_until(&socket, deadline_for_values).map_err(
+                        |_| failed(Stage::Connect, past_or(deadline_for_values, Reason::Io)),
+                    )?;
+                super::relay_exec::start_classified(&mut stream, id, deadline_for_values).map_err(
+                    |failure| {
+                        use super::relay_exec::StartFailure;
+                        failed(
+                            Stage::Start,
+                            match failure {
+                                StartFailure::Deadline => Reason::Deadline,
+                                StartFailure::Closed => Reason::Closed,
+                                StartFailure::Io => past_or(deadline_for_values, Reason::Io),
+                                StartFailure::Protocol => Reason::Protocol,
+                            },
+                        )
                     },
-                )
+                )?;
+                Ok(stream)
+            },
+            |mut stream| {
+                deliver(&mut stream, deadline_for_values, values)?;
+                Ok(stream)
             },
         )?;
-        deliver(&mut stream, deadline_for_values, values)?;
+        let id = id.as_str();
         let output = read_capture(&stream, deadline)?;
         self.guest
             .verify()
@@ -819,6 +861,63 @@ mod tests {
         assert_eq!(error.code, "graph_service_exec_uncertain");
         assert_eq!(stage_of(&error)["stage"], "release");
         assert_eq!(stage_of(&error)["command_may_have_run"], true);
+    }
+    /// HACK-2944 review: a selection that changes after create or after start
+    /// refuses with the check's own error before the values are released, so the
+    /// launcher never runs the command.
+    #[test]
+    fn a_changed_selection_between_private_exec_steps_never_releases_the_values() {
+        use std::cell::{Cell, RefCell};
+        let changed = || CandidateError::new("selection_changed", "changed");
+        // `fail_at` is the 1-based check that reports a changed selection.
+        for fail_at in 1..=3 {
+            let checks = Cell::new(0);
+            let steps = RefCell::new(Vec::new());
+            let fresh = || {
+                checks.set(checks.get() + 1);
+                if checks.get() == fail_at {
+                    Err(changed())
+                } else {
+                    Ok(())
+                }
+            };
+            let result = checked_until_release(
+                &fresh,
+                || {
+                    steps.borrow_mut().push("create");
+                    Ok("a".repeat(64))
+                },
+                |_| {
+                    steps.borrow_mut().push("start");
+                    Ok(())
+                },
+                |()| {
+                    steps.borrow_mut().push("release");
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap_err().code, "selection_changed");
+            assert!(!steps.borrow().contains(&"release"), "check {fail_at}");
+            let expected: &[&str] = match fail_at {
+                1 => &[],
+                2 => &["create"],
+                _ => &["create", "start"],
+            };
+            assert_eq!(steps.borrow().as_slice(), expected);
+        }
+        let steps = RefCell::new(Vec::new());
+        let (id, ()) = checked_until_release(
+            &|| Ok(()),
+            || Ok("b".repeat(64)),
+            |_| Ok(()),
+            |()| {
+                steps.borrow_mut().push("release");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(id, "b".repeat(64));
+        assert_eq!(steps.borrow().as_slice(), ["release"]);
     }
     #[test]
     fn every_stage_names_itself_and_only_release_and_later_may_have_run() {

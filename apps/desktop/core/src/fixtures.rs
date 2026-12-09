@@ -28,6 +28,8 @@ pub enum Fixture {
     EnvLong,
     EnvEdit,
     EnvRevealed,
+    /// The Declared by list open as a choice, two services ticked.
+    EnvDeclare,
     // List states.
     Loading,
     Empty,
@@ -135,6 +137,7 @@ impl Fixture {
         Self::EnvLong,
         Self::EnvEdit,
         Self::EnvRevealed,
+        Self::EnvDeclare,
         Self::Loading,
         Self::Empty,
         Self::DaemonDown,
@@ -223,6 +226,7 @@ impl Fixture {
             Self::EnvLong => "env-long",
             Self::EnvEdit => "env-edit",
             Self::EnvRevealed => "env-revealed",
+            Self::EnvDeclare => "env-declare",
             Self::Loading => "loading",
             Self::Empty => "empty",
             Self::DaemonDown => "daemon-down",
@@ -685,6 +689,19 @@ pub fn project(f: Fixture) -> ProjectsPayload {
     projects.extend(others());
     if f == Fixture::GroupedSidebar {
         projects.push(simple("example-sync", "stopped", "compose", false));
+        // Stale entries: test checkouts under a temp dir that no longer
+        // exist, and a removed worktree. The list archives them.
+        for name in ["capacity-3f9c1e2a", "e2e-8d41b7c0"] {
+            let mut gone = simple(name, "missing", "compose", false);
+            gone.repo_root = Some(format!("/private/var/folders/xy/T/{name}"));
+            projects.push(gone);
+        }
+        let old = "/work/storefront/.worktrees/old-spike";
+        projects[0].worktrees.push(Worktree {
+            path: Some(old.into()),
+            branch: Some("old-spike".into()),
+        });
+        projects[0].gone_checkouts.insert(old.into());
     }
     if f == Fixture::NeedsAttention {
         // Unrelated: a second way to need attention.
@@ -1372,6 +1389,16 @@ pub fn doctor_runs(f: Fixture) -> Vec<crate::doctor::DoctorRun> {
             "/work/notes",
             Err("hack did not answer within 60s".into()),
         ),
+        DoctorRun::project(
+            "capacity-3f9c1e2a",
+            "/private/var/folders/xy/T/capacity-3f9c1e2a",
+            Err(crate::doctor::NOT_CHECKED_MISSING.into()),
+        ),
+        DoctorRun::project(
+            "e2e-8d41b7c0",
+            "/private/var/folders/xy/T/e2e-8d41b7c0",
+            Err(crate::doctor::NOT_CHECKED_MISSING.into()),
+        ),
     ]
 }
 
@@ -1384,7 +1411,12 @@ mod tests {
         let v = crate::doctor::aggregate(&doctor_runs(Fixture::Doctor));
         // daemon, caddy ca, resolver, unknown (machine); env key, generated files (project).
         assert_eq!(v.attention_count(), 6);
-        assert_eq!(v.failed_runs.len(), 1);
+        assert_eq!(v.failed_runs.len(), 3);
+        assert_eq!(
+            v.stale_projects().collect::<Vec<_>>(),
+            ["capacity-3f9c1e2a", "e2e-8d41b7c0"]
+        );
+        assert_eq!(v.unchecked_runs().count(), 1);
         let clean = crate::doctor::aggregate(&doctor_runs(Fixture::DoctorClean));
         assert_eq!(clean.attention_count(), 0);
         assert!(clean.passed >= 8);

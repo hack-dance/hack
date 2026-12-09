@@ -13,6 +13,7 @@ pub mod persistent_data;
 mod runtime;
 #[cfg(target_os = "macos")]
 pub(super) use log_follow::follow_logs;
+pub(super) mod routes;
 pub mod selection;
 mod source;
 pub use journal::{BootCheck, Phase, Receipt, boot_check};
@@ -21,6 +22,8 @@ pub(super) use runtime::reservations;
 pub(super) use runtime::reservations_except;
 pub use runtime::run_with_storage_tool;
 pub use runtime::{Snapshot, cleanup, inspect, run};
+#[cfg(target_os = "macos")]
+pub(super) use runtime::{recorded, verify_removed_ended_boot};
 
 /// True only when this pool owner's run has fully retired: its journal passes the
 /// strict same-owner read, no staging file or data-tool intent remains, and its phase
@@ -134,6 +137,12 @@ fn configuration_with_source(
         || inputs.source.root != "."
         || inputs.workloads.len() != inputs.graph.services.len()
         || inputs.workloads.keys().ne(inputs.graph.services.keys())
+        || inputs.route.as_ref().is_some_and(|route| {
+            !super::routes::valid_intent(&route.routing)
+                || inputs.workloads.get(&route.service).is_none_or(|workload| {
+                    !matches!(workload.kind, hack_config_compiler::WorkloadKind::Service)
+                })
+        })
     {
         return Err(refused());
     }
@@ -203,7 +212,12 @@ fn configuration_with_source(
             return Err(refused());
         }
         let resource = Resource {
-            routing: None,
+            // Present only for a publishing owner's admitted route.
+            routing: inputs
+                .route
+                .as_ref()
+                .filter(|route| route.service == *name)
+                .map(|route| route.routing.clone()),
             networks: Some(attachments.keys().cloned().collect()),
             outbound: false,
             cache: None,

@@ -21,14 +21,15 @@ import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-n
 import { nativeRunMappingPath } from "../src/backends/native-project-run.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
 import {
-  NATIVE_PROVIDER_PIN_MESSAGE,
   nativeIdlePoolNote,
+  nativeProviderPinMessage,
 } from "../src/backends/native-runtime-client.ts";
 import {
   retireNativeOwnerStderr,
   saveNativeOwnerStderr,
 } from "../src/lib/native-detached-stderr.ts";
 import {
+  NATIVE_DETACHED_UNCONFIRMED,
   NATIVE_HOOK_OUTPUT_TERMINAL_ONLY,
   nativeDetachedOwnerArgs,
   nativePrestartHookLines,
@@ -314,7 +315,7 @@ for (const mode of [
           error: { code: "E_STARTUP_INCOMPLETE" },
         });
         expect(result.error.message).toContain("provider_pin_changed");
-        expect(result.error.message).toContain(NATIVE_PROVIDER_PIN_MESSAGE);
+        expect(result.error.message).toContain(nativeProviderPinMessage());
         expect(stdout).not.toContain("synthetic-private-value");
       } else {
         expect(code).not.toBe(0);
@@ -810,8 +811,10 @@ test("HACK-2339: a refusal before VM work reaches the launcher as the foreground
       } else {
         // After VM work starts, or for an error that is not a closed refusal,
         // nothing crosses: the start stays unconfirmed, as before.
-        expect(error.code).toBe("E_STARTUP_INCOMPLETE");
-        expect(error.message).toContain("was not confirmed");
+        expect(error).toEqual({
+          code: "E_STARTUP_INCOMPLETE",
+          message: NATIVE_DETACHED_UNCONFIRMED,
+        });
         expect(stderr).toBe("");
         expect(stdout + stderr).not.toContain("synthetic-private-value");
       }
@@ -1231,7 +1234,11 @@ test("a detached fixture owner exits when its root disappears", async () => {
 const PRESTART_LONG_MESSAGE = `Selected source is too large. ${"assets/deeply/nested/".repeat(2100)}`;
 
 /** Run one HACK-2339 fixture mode through a real launcher and owner. */
-async function prestartRun(mode: string, terminal = false) {
+async function prestartRun(
+  mode: string,
+  terminal = false,
+  env: Record<string, string> = {}
+) {
   const root = await fixtureRoot("native-detached-prestart-");
   const launcher = Bun.spawn(
     [process.execPath, fixture, "launcher", root, mode],
@@ -1239,6 +1246,7 @@ async function prestartRun(mode: string, terminal = false) {
       env: {
         ...fixtureEnv(root),
         ...(terminal ? { FIXTURE_STDERR_TERMINAL: "1" } : {}),
+        ...env,
       },
       stdin: "ignore",
       stdout: "pipe",
@@ -1324,6 +1332,164 @@ test("HACK-2339: a failed hook's lines reach only a terminal stderr; otherwise o
     "a",
   ]);
 }, 60_000);
+
+// HACK-3012: a native-format `up -d` whose graph owner failed after the pool
+// was ready printed "startup was not confirmed" for an image that was not in
+// the native VM and for a pool without capacity for a route, with no cause.
+// The fixture's owner fails the way the command does and its launcher prints
+// what the foreground prints.
+const AUTHORED_OWNER_FAILURES = [
+  {
+    mode: "authored-image-missing",
+    outcome: "removed",
+    left: "exact native cleanup was confirmed",
+    nativeCode: "graph_image_not_loaded",
+    cause: {
+      code: "graph_image_not_loaded",
+      service: "web",
+      image: `sha256:${"a".repeat(64)}`,
+      reason: `Service web: image sha256:${"a".repeat(64)} is not loaded in the native VM, and an image named by its content ID cannot be pulled. Name the image by tag or as name@sha256:<digest> in the project configuration; the start then pulls it.`,
+    },
+  },
+  {
+    mode: "authored-bridge-capacity",
+    outcome: "unreserved",
+    left: "native runtime state was never reserved; the startup intent was retired and nothing is retained",
+    nativeCode: "bridge_unavailable",
+    cause: {
+      code: "bridge_unavailable",
+      reason: expect.stringMatching(
+        /^Runtime: The pool has no application bridge capacity\. The native VM of this home was created without capacity for routes and published ports, and an existing VM is not given more\. To start with fresh volumes, .* Keep the original home for its data\.$/
+      ),
+    },
+  },
+  {
+    mode: "authored-retained",
+    outcome: "retained",
+    left: "startup evidence is retained; inspect owned state before retrying",
+    nativeCode: "graph_port_publication",
+    cause: {
+      code: "graph_port_publication",
+      service: "web",
+      reason:
+        "Service web: Native publishes only TCP ports; keep UDP publication on the Compose backend.",
+    },
+  },
+  {
+    mode: "authored-no-cause",
+    outcome: "removed",
+    left: "exact native cleanup was confirmed",
+    nativeCode: undefined,
+    cause: undefined,
+  },
+] as const;
+
+for (const failure of AUTHORED_OWNER_FAILURES) {
+  test(`HACK-3012: a native-format owner that fails after the pool is ready sends its code and sentence (${failure.mode})`, async () => {
+    const json = await prestartRun(failure.mode);
+    expect(json.code).toBe(1);
+    expect(json.stderr).toBe("Pool: ready\n");
+    const { error } = JSON.parse(json.stdout) as {
+      error: {
+        code: string;
+        message: string;
+        detail: { cause?: { reason: string } };
+      };
+    };
+    const head = `Native authored startup failed${failure.nativeCode ? ` (${failure.nativeCode})` : ""}; stage runtime; ${failure.left}. Values omitted.`;
+    expect<unknown>(error).toEqual({
+      code: "E_STARTUP_INCOMPLETE",
+      message: failure.cause ? `${head}\n${error.detail.cause?.reason}` : head,
+      detail: {
+        outcome: failure.outcome,
+        canceled: false,
+        stage: "runtime",
+        ...(failure.nativeCode ? { nativeCode: failure.nativeCode } : {}),
+        ...(failure.cause ? { cause: failure.cause } : {}),
+      },
+    });
+    expect(json.stdout).not.toContain("was not confirmed");
+    expect(json.stdout).not.toContain("retained owners");
+
+    // The text form: progress on stderr, then the code and the same
+    // sentences as the CLI prints an error, and no stack.
+    const text = await prestartRun(failure.mode, false, {
+      FIXTURE_TEXT_OUTPUT: "1",
+    });
+    expect(text.code).toBe(1);
+    expect(text.stderr).toBe("Pool: ready\n");
+    const [first, ...rest] = error.message.split("\n");
+    expect(text.stdout).toContain(`E_STARTUP_INCOMPLETE: ${first}`);
+    for (const line of rest) {
+      expect(text.stdout).toContain(line);
+    }
+    expect(text.stdout).not.toContain("was not confirmed");
+    expect(text.stdout + text.stderr).not.toMatch(/^\s+at /m);
+    expect(text.stdout + text.stderr).not.toContain("synthetic hook output");
+  }, 30_000);
+}
+
+/**
+ * HACK-3054: the detached refusal a native-format start sends when its pool
+ * has no capacity for a route. `hack up -d` prints it once, with its code and
+ * the runtime sentence, and no stack; `--json` prints one JSON error and only
+ * the progress line on stderr. With HACK_DEBUG=1 the stack's frames follow,
+ * but the refusal is still printed once (a real run with HACK_DEBUG=1 printed
+ * it twice, the second time as `HackCliError:` and its stack).
+ */
+test("HACK-3054: a detached prestart refusal is printed once, with no stack unless HACK_DEBUG=1", async () => {
+  const mode = "authored-bridge-capacity";
+  const json = await prestartRun(mode);
+  expect(json.code).toBe(1);
+  expect(json.stderr).toBe("Pool: ready\n");
+  // One JSON document on stdout, nothing else.
+  const envelope = JSON.parse(json.stdout) as {
+    ok: boolean;
+    error: { code: string; message: string };
+  };
+  expect(envelope.ok).toBe(false);
+  expect(envelope.error.code).toBe("E_STARTUP_INCOMPLETE");
+  const [head, runtime] = envelope.error.message.split("\n");
+  expect(head).toContain("(bridge_unavailable)");
+  expect(runtime).toStartWith(
+    "Runtime: The pool has no application bridge capacity."
+  );
+
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  for (const debug of [false, true]) {
+    const text = await prestartRun(mode, false, {
+      FIXTURE_TEXT_OUTPUT: "1",
+      ...(debug ? { HACK_DEBUG: "1" } : {}),
+    });
+    const all = text.stdout + text.stderr;
+    expect(text.code).toBe(1);
+    expect(text.stderr).toBe("Pool: ready\n");
+    expect(count(all, `E_STARTUP_INCOMPLETE: ${head}`)).toBe(1);
+    expect(count(all, head ?? "")).toBe(1);
+    expect(count(all, runtime ?? "")).toBe(1);
+    expect(all).not.toContain("HackCliError:");
+    expect(/^\W*\s+at /m.test(all)).toBe(debug);
+  }
+}, 60_000);
+
+test("HACK-3012: only an owner that reports nothing is unconfirmed, and that text claims no kept evidence", async () => {
+  const json = await prestartRun("authored-silent");
+  expect(json.code).toBe(1);
+  expect(json.stderr).toBe("Pool: ready\n");
+  expect(json.stdout).not.toContain("synthetic-private-value");
+  expect(JSON.parse(json.stdout)).toEqual({
+    ok: false,
+    error: {
+      code: "E_STARTUP_INCOMPLETE",
+      message: NATIVE_DETACHED_UNCONFIRMED,
+    },
+  });
+  expect(NATIVE_DETACHED_UNCONFIRMED).toBe(
+    "Native detached startup was not confirmed: the start ended without reporting a result. Run hack ps to see what it left. If hack ps shows a run or retained state of this project, run hack down first, then start again."
+  );
+  expect(NATIVE_DETACHED_UNCONFIRMED).not.toContain("preserved");
+  expect(NATIVE_DETACHED_UNCONFIRMED).not.toContain("evidence");
+}, 30_000);
 
 test("detached JSON retains every image refusal and recovery action", async () => {
   const result = await prestartRun("image-batch-errors");

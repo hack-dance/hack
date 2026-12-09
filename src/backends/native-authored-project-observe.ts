@@ -1,16 +1,22 @@
-import { parseNativeAuthoredControl } from "./native-authored-graph-protocol.ts";
+import { isRecord } from "../lib/guards.ts";
+import {
+  nativeAuthoredRouteAddress,
+  parseNativeAuthoredControl,
+} from "./native-authored-graph-protocol.ts";
 import {
   type NativeAuthoredProjectRunScope,
   nativeAuthoredProjectNamespace,
   withNativeAuthoredProjectStatus,
 } from "./native-authored-project-run.ts";
 import { withPinnedRuntimeBinary } from "./native-authored-runtime-binary.ts";
+import { isNativeStoppedPoolPhase } from "./native-https-pool-boot.ts";
 import {
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
+import { nativeRuntimeFirstRun } from "./native-runtime-setup-state.ts";
 
 function refused(): never {
   throw new Error(
@@ -29,6 +35,12 @@ type Item = {
   readonly health: string | null;
   readonly exitCode: number | null;
   readonly readiness?: "started" | "healthy" | "completed";
+  /**
+   * The published route of this service (HACK-3013), as `hack up` reports it:
+   * `https://<hostname>` with the machine's native HTTPS port unless it is 443.
+   * Absent for a service without a published route and when no port was given.
+   */
+  readonly address?: string;
 };
 export type NativeAuthoredProjectStatus = {
   readonly backend: "native";
@@ -38,10 +50,13 @@ export type NativeAuthoredProjectStatus = {
    */
   readonly status:
     | "not_started"
+    /** `hack native setup` has not run and the project has no native state (HACK-2883). */
+    | "runtime_not_set_up"
     | "pending"
     | "runtime_busy"
     | "runtime_not_running"
     | "observed";
+  readonly recovery_pending?: true;
   readonly run: string | null;
   readonly phase: string | null;
   readonly items: readonly Item[];
@@ -52,6 +67,39 @@ export type NativeAuthoredProjectStatus = {
   readonly frontend?: "lost";
 };
 
+/** One service of an observed run: its container, fresh state and published route. */
+function observedItem(
+  current: ReturnType<typeof parseNativeAuthoredControl>,
+  service: string,
+  opts: {
+    readonly includeReadiness: boolean | undefined;
+    readonly httpsPort: number | null | undefined;
+    readonly preferredHostname: string | undefined;
+  }
+): Item {
+  const observation = current.observations?.[service];
+  const resource = current.receipt.resources[`container:${service}`];
+  if (!resource?.id) {
+    return refused();
+  }
+  const address = nativeAuthoredRouteAddress({
+    route: resource.routing,
+    httpsPort: opts.httpsPort,
+    preferred: opts.preferredHostname,
+  });
+  return {
+    service,
+    ...(address === undefined ? {} : { address }),
+    ...(opts.includeReadiness
+      ? { readiness: current.receipt.readiness[service] }
+      : {}),
+    container: resource.id,
+    state: observation?.state ?? "absent",
+    health: observation?.state === "running" ? observation.health : null,
+    exitCode: observation?.state === "exited" ? observation.code : null,
+  };
+}
+
 /** One authenticated current status request, with no input acquisition or mutation.
  * Receipt phase is historical; only fresh member observations supply state/health. */
 export async function nativeAuthoredProjectPs(input: {
@@ -59,6 +107,13 @@ export async function nativeAuthoredProjectPs(input: {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly signal?: AbortSignal;
   readonly includeReadiness?: boolean;
+  /** The machine's native HTTPS port; a routed service's `address` needs it. */
+  readonly httpsPort?: number | null;
+  /**
+   * The host `hack open` gives (HACK-3048). A routed service's `address`
+   * shows it when the run serves it, and the route's first host otherwise.
+   */
+  readonly preferredHostname?: string;
   readonly invoke?: typeof invokeNativeRuntime;
   /** Control seam; production always uses the held saved-status owner. */
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
@@ -75,6 +130,21 @@ export async function nativeAuthoredProjectPs(input: {
   active(signal);
   if (runtime.home !== scope.nativeHome) {
     return refused();
+  }
+  if (
+    await nativeRuntimeFirstRun({
+      home: scope.nativeHome,
+      projectRoot: scope.projectRoot,
+      projectDir: scope.projectDir,
+    })
+  ) {
+    return {
+      backend: "native",
+      status: "runtime_not_set_up",
+      run: null,
+      phase: null,
+      items: [],
+    };
   }
   let result: NativeAuthoredProjectStatus;
   try {
@@ -152,29 +222,13 @@ export async function nativeAuthoredProjectPs(input: {
               receipt,
               "observe"
             );
-            const items: Item[] = Object.entries(current.receipt.readiness).map(
-              ([service]) => {
-                const observation = current.observations?.[service];
-                const resource =
-                  current.receipt.resources[`container:${service}`];
-                if (!resource?.id) {
-                  return refused();
-                }
-                return {
-                  service,
-                  ...(input.includeReadiness
-                    ? { readiness: current.receipt.readiness[service] }
-                    : {}),
-                  container: resource.id,
-                  state: observation?.state ?? "absent",
-                  health:
-                    observation?.state === "running"
-                      ? observation.health
-                      : null,
-                  exitCode:
-                    observation?.state === "exited" ? observation.code : null,
-                };
-              }
+            const items = Object.keys(current.receipt.readiness).map(
+              (service) =>
+                observedItem(current, service, {
+                  includeReadiness: input.includeReadiness,
+                  httpsPort: input.httpsPort,
+                  preferredHostname: input.preferredHostname,
+                })
             );
             await check();
             return {
@@ -189,28 +243,64 @@ export async function nativeAuthoredProjectPs(input: {
       }
     );
   } catch (error) {
-    // HACK-2619: after `down --recover`, only the authenticated completed
-    // recovery record remains, and the saved-status owner refuses its path.
-    // That is history with nothing saved, so it reads as not started, as
-    // `recover` already treats it. A Ready run or any other evidence keeps
-    // the refusal: the history check requires all of it absent.
+    // Recovery owns these files, so the ordinary saved-status reader must refuse.
     active(signal);
+    const recovery = await import("./native-authored-project-recovery.ts");
     const isEmpty =
       input.completedRecoveryIsEmpty ??
-      (await import("./native-authored-project-recovery.ts"))
-        .nativeAuthoredCompletedRecoveryIsEmpty;
-    if (!(await isEmpty(scope).catch(() => false))) {
+      recovery.nativeAuthoredCompletedRecoveryIsEmpty;
+    if (await isEmpty(scope).catch(() => false)) {
+      active(signal);
+      return {
+        backend: "native",
+        status: "not_started",
+        run: null,
+        phase: null,
+        items: [],
+      };
+    }
+    const run = await recovery
+      .nativeAuthoredStoppedRecoveryRun(scope, () =>
+        withPinnedRuntimeBinary(
+          { binary: runtime.binary, signal, refused },
+          async (pin) => {
+            await pin.check();
+            const status = await invoke({
+              runtime,
+              cwd: scope.projectRoot,
+              args: ["runtime", "status", "--json"],
+              timeoutMs: 15_000,
+              signal,
+            });
+            await pin.check();
+            return stoppedPool(status);
+          }
+        )
+      )
+      .catch(() => null);
+    active(signal);
+    if (run === null) {
       throw error;
     }
-    active(signal);
     return {
       backend: "native",
-      status: "not_started",
-      run: null,
+      status: "runtime_not_running",
+      recovery_pending: true,
+      run,
       phase: null,
       items: [],
     };
   }
   active(signal);
   return result;
+}
+
+/** Transitional phases (including quiescing) and incomplete status replies prove nothing. */
+function stoppedPool(status: unknown): boolean {
+  return (
+    isRecord(status) &&
+    ((isNativeStoppedPoolPhase(status.phase) &&
+      (status.process_alive === null || status.process_alive === false)) ||
+      (status.phase === "process-exited" && status.process_alive === false))
+  );
 }

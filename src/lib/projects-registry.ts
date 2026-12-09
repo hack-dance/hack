@@ -8,7 +8,7 @@ import { assertAutostartFileAclsTrusted } from "./autostart-path-acl.ts";
 import { releasesAutostartClaim } from "./autostart-refusal.ts";
 import { HackCliError } from "./cli-result.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
-import { ensureDir, pathExists } from "./fs.ts";
+import { ensureDir, pathExists, pathIsMissing } from "./fs.ts";
 import {
   resolveGitCurrentBranch,
   resolveGitRegistrationMetadata,
@@ -20,9 +20,11 @@ import {
   defaultProjectSlugFromPath,
   findProjectContextAtRoot,
   readProjectConfig,
+  readProjectConfigFiles,
 } from "./project.ts";
 import {
   assertLegacyProjectDirectory,
+  assertNativeFormatProjectDirectory,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import {
@@ -457,6 +459,15 @@ async function readProjectsRegistryForMutation(): Promise<ProjectsRegistry> {
 
 type RegistrationUpsertOptions = {
   readonly project: ProjectContext;
+  /**
+   * Format of the project being registered. The default, `legacy`, refuses a
+   * native-format directory as before. `native` registers a project whose
+   * `.hack/hack.config.json` is in the native format and refuses any other
+   * shape. `hack init --native` passes it for the file it just wrote, and
+   * the listing's runtime auto-registration for a running native-format
+   * project (HACK-3022).
+   */
+  readonly inputFamily?: RegistrationInputFamily;
   readonly nowIso?: string;
   /** Optional maintenance may abandon a busy lock without waiting or reclaiming it. */
   readonly waitForLock?: boolean;
@@ -477,11 +488,31 @@ export async function upsertProjectRegistration(
   return await upsertObservedRegistration({ options: opts });
 }
 
+type RegistrationInputFamily = "legacy" | "native";
+
+/** The project-format guard a registration write runs before and under the lock. */
+async function assertRegistrationInputFamily(opts: {
+  readonly projectDir: string;
+  readonly inputFamily: RegistrationInputFamily;
+}): Promise<void> {
+  if (opts.inputFamily === "native") {
+    await assertNativeFormatProjectDirectory({ projectDir: opts.projectDir });
+    return;
+  }
+  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+}
+
 async function readRegistrationObservation(
-  project: ProjectContext
+  project: ProjectContext,
+  inputFamily: RegistrationInputFamily = "legacy"
 ): Promise<RegistrationObservation> {
   const [cfg, repoRoot, projectDir] = await Promise.all([
-    readProjectConfig(project),
+    // `name` and `dev_host` are the same keys in both formats. The legacy
+    // reader refuses a native-format directory, so the native family reads
+    // the file without that check, after its own guard admitted it.
+    inputFamily === "native"
+      ? readProjectConfigFiles(project.projectDir)
+      : readProjectConfig(project),
     tryRealpath(project.projectRoot),
     tryRealpath(project.projectDir),
   ]);
@@ -499,7 +530,11 @@ async function upsertObservedRegistration(input: {
   readonly observation?: RegistrationObservation;
 }): Promise<RegisterOutcome> {
   const opts = input.options;
-  await assertLegacyProjectDirectory({ projectDir: opts.project.projectDir });
+  const inputFamily = opts.inputFamily ?? "legacy";
+  await assertRegistrationInputFamily({
+    projectDir: opts.project.projectDir,
+    inputFamily,
+  });
   const nowIso = opts.nowIso ?? new Date().toISOString();
   const registryPath = getRegistryPath();
   const registryDir = dirname(registryPath);
@@ -516,15 +551,17 @@ async function upsertObservedRegistration(input: {
   // A touch can reuse only its own observation. Public upserts always observe
   // independently after admission; registry mutation still rereads under lock.
   const observation =
-    input.observation ?? (await readRegistrationObservation(opts.project));
+    input.observation ??
+    (await readRegistrationObservation(opts.project, inputFamily));
   const { repoIdentity, gitBranch } = await resolveGitRegistrationMetadata({
     repoRoot: observation.repoRoot,
   });
 
   return await withRegistryLock(
     async () => {
-      await assertLegacyProjectDirectory({
+      await assertRegistrationInputFamily({
         projectDir: opts.project.projectDir,
+        inputFamily,
       });
       const current = await readProjectsRegistryForMutation();
       const update = await upsertInMemory({
@@ -543,6 +580,7 @@ async function upsertObservedRegistration(input: {
         registryPath,
         signal: opts.signal,
         projectDir: opts.project.projectDir,
+        inputFamily,
       });
     },
     { waitForLock: opts.waitForLock, signal: opts.signal }
@@ -555,13 +593,18 @@ async function commitRegistrationUpdate(opts: {
   readonly registryPath: string;
   readonly signal?: AbortSignal;
   readonly projectDir: string;
+  /** Omitted means `legacy`. */
+  readonly inputFamily?: RegistrationInputFamily;
 }): Promise<RegisterOutcome> {
   const { project, status } = opts.update;
   if (status.status === "conflict") {
     return status;
   }
   if (status.status !== "noop" || status.changed) {
-    await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+    await assertRegistrationInputFamily({
+      projectDir: opts.projectDir,
+      inputFamily: opts.inputFamily ?? "legacy",
+    });
     await writeRegistryAtomic(
       opts.registryPath,
       { ...opts.registry, projects: status.projects },
@@ -1456,6 +1499,7 @@ async function assertObservedLegacyRepairProject(opts: {
 /** Validate every requested ID under ownership before removing any entry. */
 export async function removeProjectsById(opts: {
   readonly ids: readonly string[];
+  readonly onlyMissingRoots?: boolean;
   readonly signal?: AbortSignal;
 }): Promise<{ readonly removed: readonly RegisteredProject[] }> {
   if (opts.ids.length === 0) {
@@ -1468,18 +1512,111 @@ export async function removeProjectsById(opts: {
       for (const id of removeIds) {
         selectRegisteredProjectById({ projects: current.projects, id });
       }
-      const removed = current.projects.filter((p) => removeIds.has(p.id));
+      const selected = current.projects.filter((p) => removeIds.has(p.id));
+      const removed = opts.onlyMissingRoots
+        ? (await findDeadProjectRegistrations({ projects: selected })).map(
+            (entry) => entry.project
+          )
+        : selected;
       if (removed.length === 0) {
         return { removed: [] };
       }
 
-      const next = current.projects.filter((p) => !removeIds.has(p.id));
+      const removedIds = new Set(removed.map((project) => project.id));
+      const next = current.projects.filter((p) => !removedIds.has(p.id));
       await writeRegistryAtomic(
         getRegistryPath(),
         {
           ...current,
           projects: next,
         },
+        opts.signal
+      );
+      return { removed };
+    },
+    { signal: opts.signal }
+  );
+}
+
+export type MissingWorktreeRecord = {
+  readonly project: RegisteredProject;
+  readonly worktree: RegisteredProjectWorktree;
+  readonly reason: "missing worktree path";
+};
+
+/**
+ * Worktree records whose path no longer exists, for projects whose own
+ * checkout does. Detection only: pair with {@link removeWorktreeRecords}.
+ */
+export async function findMissingWorktreeRecords(opts: {
+  readonly projects: readonly RegisteredProject[];
+}): Promise<MissingWorktreeRecord[]> {
+  const records = opts.projects.flatMap((project) =>
+    (project.worktrees ?? []).map((worktree) => ({ project, worktree }))
+  );
+  const exists = await Promise.all(
+    records.map((record) => pathExists(record.worktree.path))
+  );
+  return records
+    .filter((_, index) => exists[index] === false)
+    .map((record) => ({ ...record, reason: "missing worktree path" as const }));
+}
+
+/**
+ * Remove the named worktree records (by project ID and exact path) under the
+ * registry lock. Each path is checked again under the lock, so a checkout
+ * restored after the preview keeps its record. Records added meanwhile, and
+ * every other field, are kept. Returns the records actually removed.
+ */
+export async function removeWorktreeRecords(opts: {
+  readonly records: readonly { readonly id: string; readonly path: string }[];
+  readonly signal?: AbortSignal;
+}): Promise<{
+  readonly removed: readonly { readonly id: string; readonly path: string }[];
+}> {
+  if (opts.records.length === 0) {
+    return { removed: [] };
+  }
+  const byId = new Map<string, Set<string>>();
+  for (const record of opts.records) {
+    const paths = byId.get(record.id) ?? new Set<string>();
+    paths.add(record.path);
+    byId.set(record.id, paths);
+  }
+  return await withRegistryLock(
+    async () => {
+      const current = await readProjectsRegistryForMutation();
+      const named = current.projects.map((project) => ({
+        ...project,
+        worktrees: (project.worktrees ?? []).filter((w) =>
+          byId.get(project.id)?.has(w.path)
+        ),
+      }));
+      const stillMissing = new Set(
+        (await findMissingWorktreeRecords({ projects: named })).map(
+          (record) => `${record.project.id}\0${record.worktree.path}`
+        )
+      );
+      const removed: { id: string; path: string }[] = [];
+      const next = current.projects.map((project) => {
+        if (!(byId.has(project.id) && project.worktrees)) {
+          return project;
+        }
+        const kept = project.worktrees.filter((w) => {
+          const gone = stillMissing.has(`${project.id}\0${w.path}`);
+          if (gone) {
+            removed.push({ id: project.id, path: w.path });
+          }
+          return !gone;
+        });
+        return { ...project, worktrees: kept };
+      });
+      if (removed.length === 0) {
+        return { removed };
+      }
+      await writeRegistryAtomic(
+        getRegistryPath(),
+        { ...current, projects: next },
         opts.signal
       );
       return { removed };
@@ -1504,10 +1641,10 @@ export async function findDeadProjectRegistrations(opts: {
   readonly projects: readonly RegisteredProject[];
 }): Promise<DeadProjectRegistration[]> {
   const checks = await Promise.all(
-    opts.projects.map((project) => pathExists(project.repoRoot))
+    opts.projects.map((project) => pathIsMissing(project.repoRoot))
   );
   return opts.projects
-    .filter((_, index) => checks[index] === false)
+    .filter((_, index) => checks[index])
     .map((project) => ({ project, reason: "missing repo root" as const }));
 }
 

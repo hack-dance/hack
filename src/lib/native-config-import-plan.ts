@@ -31,11 +31,13 @@ import {
   legacyRoutingStorageDocument,
   mapLegacyComposeRouting,
 } from "./native-config-import-routing.ts";
+import { mapLegacySettings } from "./native-config-import-settings.ts";
 import {
   mapLegacyComposeSourceBindStorage,
   mapLegacyComposeStorage,
 } from "./native-config-import-storage.ts";
 import { normalizeEnvConfigName } from "./project.ts";
+import { parseRuntimeEngine } from "./runtime-engine.ts";
 
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -177,6 +179,7 @@ type NativeImportPurpose =
  * Completeness here describes mapping coverage; the preview owner separately requires
  * authoritative compiler validation before exposing a complete public preview.
  */
+
 function mapLegacyNativeInput(opts: {
   readonly configText: string;
   readonly composeText: string;
@@ -209,6 +212,15 @@ function mapLegacyNativeInput(opts: {
   ) {
     mark("config", "/$schema", "", "editor_metadata");
   }
+  const runtime = config.value.runtime;
+  const engine = isRecord(runtime)
+    ? parseRuntimeEngine(runtime.engine)
+    : undefined;
+  if (engine) {
+    candidate.runtime = { engine };
+    mark("config", "/runtime", "/runtime");
+    mark("config", "/runtime/engine", "/runtime/engine");
+  }
   if (Object.hasOwn(compose.value, "name")) {
     if (compose.value.name === name && typeof name === "string") {
       mark("compose", "/name", "/name");
@@ -229,6 +241,12 @@ function mapLegacyNativeInput(opts: {
   }
   mapOverlay(context);
   mapWorktree(context);
+  // Convert preview only: adoption purposes keep their existing contracts
+  // (including routing's and branch storage's own dev_host/oauth handling)
+  // until the convert apply path is widened.
+  if (opts.purpose === "preview") {
+    mapLegacySettings({ config: config.value, candidate, mark, refuse });
+  }
   if (opts.purpose === "branch-storage-adoption") {
     if (
       typeof config.value.dev_host === "string" &&

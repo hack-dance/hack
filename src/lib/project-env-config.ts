@@ -124,6 +124,7 @@ import {
   parseEnvConfigSelection,
   readProjectDefaultEnvConfig,
 } from "./project.ts";
+import { ProjectEnvValueDecryptError } from "./project-env-decrypt-error.ts";
 import {
   decryptProjectEnvValueV2,
   encryptProjectEnvValueV2,
@@ -139,8 +140,11 @@ import {
 } from "./project-env-key-override.ts";
 import { assertProjectEnvLayerPath } from "./project-env-layer-path.ts";
 import {
+  assertEnvLayerProjectDirectory,
+  assertEnvLayerProjectInputFamily,
   assertLegacyProjectDirectory,
   assertLegacyProjectInputFamily,
+  inspectProjectInputsAtRoot,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import {
@@ -205,10 +209,29 @@ type ProjectEnvSecretValue = {
   readonly secure: string;
 };
 
-/** Null is an explicit removal of a value from earlier layers. */
+/**
+ * A reference to a value held in an outside secret store (HACK-2882), such as
+ * `op://vault/item/field`. The text before the first `:` names the provider.
+ * A reference is not ciphertext: it needs no project key, and writers keep
+ * the string exactly.
+ */
+export type ProjectEnvReferenceValue = {
+  readonly ref: string;
+};
+
+/**
+ * Null is an explicit removal of a value from earlier layers.
+ *
+ * Three properties of an entry are kept apart:
+ * - it needs the project key: only `{ secure }` ({@link isProjectEnvSecretValue});
+ * - it is external: only `{ ref }` ({@link isProjectEnvReferenceValue});
+ * - it is sensitive, so its value is never shown or treated as plain text:
+ *   both ({@link isProjectEnvSensitiveValue}).
+ */
 export type ProjectEnvStoredValue =
   | ProjectEnvScalar
   | ProjectEnvSecretValue
+  | ProjectEnvReferenceValue
   | null;
 
 export type ProjectEnvValuesByScope = Record<
@@ -488,7 +511,16 @@ export type ProjectEnvSelection = {
 
 type EffectiveEnvMetadata = Record<
   string,
-  Record<string, { readonly scope: string; readonly secret: boolean }>
+  Record<
+    string,
+    {
+      readonly scope: string;
+      /** Sensitive: an encrypted value or an external reference. */
+      readonly secret: boolean;
+      /** Present, and true, only for an external reference; names its provider. */
+      readonly external?: { readonly provider: string };
+    }
+  >
 >;
 
 /** Names, winning scopes and secret flags only; never carries stored values. */
@@ -511,6 +543,26 @@ export type ProjectEnvResolvedConfig = ProjectEnvResolvedMetadata & {
   readonly serviceEnv: Readonly<
     Record<string, Readonly<Record<string, string>>>
   >;
+  /**
+   * With `encrypted: "omit-without-key"` and no key: the names left
+   * undecrypted in the global and host-global env, which select the engine
+   * and Compose project, sorted. Empty otherwise.
+   */
+  readonly omittedEncrypted: readonly string[];
+  /** The external references that win in each delivered map. */
+  readonly externalEntries: ProjectEnvExternalEntries;
+};
+
+/**
+ * The winning external references of each delivered map: variable name to
+ * reference text. `compose.global` and `compose[service]` are what Compose
+ * services receive; `host.global` and `host[service]` are what host commands
+ * and lifecycle processes receive. A map with no reference is absent. This
+ * holds stored text only, never a value.
+ */
+export type ProjectEnvExternalEntries = {
+  readonly compose: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly host: Readonly<Record<string, Readonly<Record<string, string>>>>;
 };
 
 /** Select names and flags with the same scope refusal as value selection. */
@@ -805,10 +857,10 @@ export async function ensureHackDirGitignore(opts: {
   /** Test seam; see {@link HackDirGitignoreWriteAccess}. */
   readonly checkWriteAccess?: HackDirGitignoreWriteAccess;
 }): Promise<HackDirGitignoreEnsureResult> {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
   // Owner-only write, whatever the umask: Hack never creates a group-writable .hack.
   await ensureDirForWrite(opts.projectDir, 0o755);
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
   const options = hackDirGitignoreFileOptions({ projectDir: opts.projectDir });
   const current = await readReplaceablePrivateFile(options);
   const next = mergeHackDirGitignore({ existing: current?.text ?? null });
@@ -1704,6 +1756,23 @@ function parseProjectEnvStoredValue(opts: {
   }
 
   if (isRecord(opts.valueRaw)) {
+    // The two object shapes are exclusive. A reference object holds `ref`
+    // and nothing else, so an entry can never be read as either.
+    if (Object.hasOwn(opts.valueRaw, "ref")) {
+      const ref = opts.valueRaw.ref;
+      if (
+        Object.keys(opts.valueRaw).length === 1 &&
+        typeof ref === "string" &&
+        isProjectEnvReferenceText(ref)
+      ) {
+        return { ok: true, value: { ref } };
+      }
+      return {
+        ok: false,
+        error:
+          "an external reference must be { ref: <provider>:<reference> } with no other field",
+      };
+    }
     const secure = getString(opts.valueRaw, "secure");
     if (typeof secure === "string" && secure.length > 0) {
       return { ok: true, value: { secure } };
@@ -1712,8 +1781,33 @@ function parseProjectEnvStoredValue(opts: {
 
   return {
     ok: false,
-    error: "expected null, a scalar or { secure: <ciphertext> }",
+    error:
+      "expected null, a scalar, { secure: <ciphertext> } or { ref: <reference> }",
   };
+}
+
+/** Longest reference Hack stores, in UTF-8 bytes. */
+const PROJECT_ENV_REFERENCE_MAX_BYTES = 1024;
+const PROJECT_ENV_REFERENCE_PATTERN = /^([a-z][a-z0-9]*):\S/;
+// Any C0 control character or DEL; a reference is one printable line.
+const PROJECT_ENV_REFERENCE_CONTROL = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Shape of a stored reference: `<provider>:<rest>`, one printable line, at
+ * most 1,024 bytes. Each provider checks its own syntax before it runs.
+ */
+function isProjectEnvReferenceText(ref: string): boolean {
+  return (
+    PROJECT_ENV_REFERENCE_PATTERN.test(ref) &&
+    !PROJECT_ENV_REFERENCE_CONTROL.test(ref) &&
+    ref.isWellFormed() &&
+    Buffer.byteLength(ref, "utf8") <= PROJECT_ENV_REFERENCE_MAX_BYTES
+  );
+}
+
+/** The provider a reference names: the text before its first `:`. */
+function projectEnvReferenceProvider(value: ProjectEnvReferenceValue): string {
+  return value.ref.slice(0, value.ref.indexOf(":"));
 }
 
 export async function resolveProjectEnvSelection(opts: {
@@ -1768,6 +1862,21 @@ export async function resolveProjectEnvSelection(opts: {
 }
 
 /** Read the same ordered layers for injection and requested-key disclosure. */
+/**
+ * No layer exists and the caller may fall back to the legacy format. A
+ * native-format project has no legacy env: with no layer yet its env is
+ * empty, as its start resolves it (HACK-2904).
+ */
+async function noProjectEnvLayers(
+  reads: readonly ({ readonly exists?: boolean } | null)[],
+  projectRoot: string
+): Promise<boolean> {
+  return (
+    !reads.some((read) => read?.exists) &&
+    (await inspectProjectInputsAtRoot({ projectRoot })).kind !== "native"
+  );
+}
+
 async function readProjectEnvLayers(opts: {
   readonly projectRoot: string;
   readonly projectDir: string;
@@ -1873,7 +1982,7 @@ async function readProjectEnvLayers(opts: {
     localDefaultRead,
     localOverlayRead,
   ];
-  if (!reads.some((read) => read?.exists)) {
+  if (await noProjectEnvLayers(reads, opts.projectRoot)) {
     return null;
   }
   for (const read of reads) {
@@ -1920,6 +2029,17 @@ export async function resolveProjectEnvValue(opts: {
   readonly serviceNames: readonly string[];
   readonly scope?: string;
   readonly key: string;
+  /**
+   * Called when the winning entry is an external reference, to get its
+   * value. Only this one key's reference is ever passed, so another
+   * variable's unavailable reference cannot block this read. Without it, a
+   * reference is refused by name.
+   */
+  readonly resolveReference?: (entry: {
+    readonly key: string;
+    readonly provider: string;
+    readonly reference: string;
+  }) => Promise<string>;
 }): Promise<{ readonly value: string | null } | null> {
   const layers = await readProjectEnvLayers(opts);
   if (!layers) {
@@ -1950,6 +2070,19 @@ export async function resolveProjectEnvValue(opts: {
   if (!entry) {
     return { value: null };
   }
+  if (isProjectEnvReferenceValue(entry.value)) {
+    const provider = projectEnvReferenceProvider(entry.value);
+    if (!opts.resolveReference) {
+      throw new ProjectEnvSourceUnavailableError([{ key: opts.key, provider }]);
+    }
+    return {
+      value: await opts.resolveReference({
+        key: opts.key,
+        provider,
+        reference: entry.value.ref,
+      }),
+    };
+  }
   const keyText = isProjectEnvSecretValue(entry.value)
     ? await resolveProjectEnvKey({
         projectRoot: opts.projectRoot,
@@ -1970,6 +2103,15 @@ type ProjectEnvResolveOptions = {
   readonly projectDir: string;
   readonly envName?: string | null;
   readonly serviceNames: readonly string[];
+  /**
+   * `"decrypt"` (default) opens every encrypted entry and needs the project
+   * env key when any exists. `"omit-without-key"` (HACK-2939) behaves the
+   * same when a key is found; when none is, encrypted entries are not
+   * decrypted, resolve to {@link OMITTED_ENCRYPTED_PLACEHOLDER}, and the names
+   * omitted from the global and host-global env come back in
+   * `omittedEncrypted`. For commands that pass no value to a new process.
+   */
+  readonly encrypted?: "decrypt" | "omit-without-key";
 };
 
 type ProjectEnvLayers = NonNullable<
@@ -2056,7 +2198,8 @@ export async function resolveProjectEnvMetadataWithPlaintext(
   });
   const plaintextValues: Record<string, string> = {};
   for (const [key, entry] of Object.entries(entries)) {
-    if (!isProjectEnvSecretValue(entry.value)) {
+    // A reference is not plain text: neither it nor its value is listed.
+    if (!isProjectEnvSensitiveValue(entry.value)) {
       plaintextValues[key] = String(entry.value);
     }
   }
@@ -2270,8 +2413,8 @@ export async function createProjectEnvOverlay(opts: {
   ) {
     throw new ClosedCliError(PROJECT_ENV_OVERLAY_NAME_INVALID_MESSAGE);
   }
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const path = resolveProjectEnvConfigPath({
     projectDir: opts.projectDir,
     envName: opts.name,
@@ -2881,7 +3024,11 @@ export async function resolveProjectEnvConfigForNativeSelection(
       signal: opts.signal,
     });
   } catch (error: unknown) {
-    if (error instanceof EnvMigrationPendingError) {
+    if (
+      error instanceof EnvMigrationPendingError ||
+      // Names and providers only; the caller needs it to say what to fix.
+      error instanceof ProjectEnvSourceUnavailableError
+    ) {
       throw error;
     }
     if (
@@ -2930,6 +3077,12 @@ async function resolveNativeProjectEnvValues(opts: {
         return target.hostScopeNames;
       }),
     ];
+    // Before the key is read or any value is opened, and across every
+    // requested map, so the refusal names them all.
+    assertNoWinningExternalEntries({
+      layers: selected.envLayers,
+      scopeSets: requestedScopes,
+    });
     const required = requestedScopes.some((scopeNames) =>
       Object.values(
         resolveEffectiveStoredEntries({
@@ -2962,6 +3115,10 @@ async function resolveNativeProjectEnvValues(opts: {
         layers: selected.envLayers,
         scopeNames,
       });
+      const external = externalEntryNames(entries);
+      if (external.length > 0) {
+        throw new ProjectEnvSourceUnavailableError(external);
+      }
       for (const [key, entry] of Object.entries(entries)) {
         checkNativeEnvCancellation(opts.signal);
         const value = decryptProjectEnvStoredValue({
@@ -3014,6 +3171,10 @@ async function resolveNativeProjectEnvValues(opts: {
       error instanceof NativeConfigCompilerError &&
       error.code === "E_COMPILER_CANCELLED"
     ) {
+      throw error;
+    }
+    // Names and providers only, so it passes through as it is.
+    if (error instanceof ProjectEnvSourceUnavailableError) {
       throw error;
     }
     throw nativeEnvValuesError();
@@ -3100,6 +3261,9 @@ function readonlyNativeEnvMetadata(
 }
 
 function redactNativeEnvRevisionError(error: unknown): Error {
+  if (error instanceof ProjectEnvSourceUnavailableError) {
+    return error;
+  }
   return error instanceof NativeConfigCompilerError &&
     error.code === "E_COMPILER_CANCELLED"
     ? error
@@ -3218,6 +3382,9 @@ async function acquireExplicitProjectEnvExecution(opts: {
 }
 
 function redactLegacyAdoptionEnvError(error: unknown): Error {
+  if (error instanceof ProjectEnvSourceUnavailableError) {
+    return error;
+  }
   return error instanceof NativeConfigCompilerError &&
     error.code === "E_COMPILER_CANCELLED"
     ? new NativeConfigCompilerError(
@@ -3430,30 +3597,215 @@ function projectEnvScopeProjection(opts: {
   };
 }
 
+/**
+ * Variable names Hack and its engines read as settings. A reference may not
+ * supply one: the value would steer Docker, Compose or Hack itself instead
+ * of being handed to the user's process, and would enter engine identity.
+ */
+const PROJECT_ENV_CONTROL_NAME = /^(?:DOCKER|COMPOSE|BUILDKIT|BUILDX|HACK)_/;
+
+/** Whether `name` is one of the settings an external reference may not supply. */
+export function isProjectEnvControlName(name: string): boolean {
+  return PROJECT_ENV_CONTROL_NAME.test(name);
+}
+
+/** One variable whose winning entry is an external reference. */
+export type ProjectEnvExternalEntry = {
+  readonly key: string;
+  readonly provider: string;
+  readonly reference: string;
+};
+
+/**
+ * The environment of one delivery target (`global` or one service, for the
+ * host or for Compose), with its external references resolved.
+ *
+ * Only that target's winning entries count: a reference that another service
+ * holds, or that a later layer replaced or removed for this target, is not
+ * resolved and does not refuse. Everything comes from one read of the
+ * layers, so the values belong to exactly the entries that were selected.
+ *
+ * Order, which callers rely on: the references are found and checked first,
+ * with no key read; then `resolveReferences` is called once with all of
+ * them, and only if there are any; then the key is read, and only if this
+ * target has an encrypted entry. Nothing is returned unless every entry has
+ * its value, so a caller that starts a process after this has started
+ * nothing when it fails.
+ *
+ * `resolveReferences` returns values by variable name and throws to refuse.
+ */
+export async function resolveProjectEnvForTarget(
+  opts: ProjectEnvResolveOptions & {
+    readonly scopeName?: string | null;
+    readonly target: "host" | "compose";
+    readonly resolveReferences: (
+      entries: readonly ProjectEnvExternalEntry[]
+    ) => Promise<ReadonlyMap<string, string>>;
+  }
+): Promise<{
+  readonly env: Record<string, string>;
+  readonly effectiveEnvName: string | null;
+} | null> {
+  const layers = await readProjectEnvLayers(opts);
+  if (!layers) {
+    return null;
+  }
+  const projection = projectEnvProjection({
+    layers,
+    serviceNames: opts.serviceNames,
+  });
+  const scope = normalizeProjectEnvScopeName({ scopeName: opts.scopeName });
+  const service = projection.serviceTargets.find(
+    (candidate) => candidate.serviceName === scope
+  );
+  if (scope !== "global" && !service) {
+    throw new ClosedCliError(
+      unknownProjectEnvScopeMessage({
+        configuredScopes: projection.serviceTargets.map(
+          (candidate) => candidate.serviceName
+        ),
+      })
+    );
+  }
+  const composeScopeNames = service?.composeScopeNames ?? ["global"];
+  const hostScopeNames =
+    service?.hostScopeNames ?? projection.globalHostScopeNames;
+  const entries = resolveEffectiveStoredEntries({
+    layers: layers.envLayers,
+    scopeNames: opts.target === "host" ? hostScopeNames : composeScopeNames,
+  });
+
+  const external: ProjectEnvExternalEntry[] = [];
+  for (const [key, entry] of Object.entries(entries)) {
+    if (isProjectEnvReferenceValue(entry.value)) {
+      external.push({
+        key,
+        provider: projectEnvReferenceProvider(entry.value),
+        reference: entry.value.ref,
+      });
+    }
+  }
+  const control = external
+    .map((entry) => entry.key)
+    .filter((key) => PROJECT_ENV_CONTROL_NAME.test(key))
+    .sort((left, right) => left.localeCompare(right));
+  if (control.length > 0) {
+    throw new ClosedCliError(
+      `Refusing to resolve ${control.join(", ")}: a variable whose name starts with DOCKER_, COMPOSE_, BUILDKIT_, BUILDX_ or HACK_ is a setting for those tools, and an external secret reference may not supply one. Store it as an ordinary value, or give the secret another name. No provider was contacted and nothing was started.`
+    );
+  }
+  const resolved =
+    external.length === 0
+      ? new Map<string, string>()
+      : await opts.resolveReferences(external);
+
+  const needsKey = Object.values(entries).some((entry) =>
+    isProjectEnvSecretValue(entry.value)
+  );
+  const keyText = needsKey
+    ? await resolveProjectEnvKey({
+        projectRoot: opts.projectRoot,
+        required: true,
+      })
+    : null;
+  const env: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    if (isProjectEnvReferenceValue(entry.value)) {
+      const value = resolved.get(key);
+      if (value === undefined) {
+        // The resolver answered without this variable: never start without it.
+        throw new ProjectEnvSourceUnavailableError([
+          { key, provider: projectEnvReferenceProvider(entry.value) },
+        ]);
+      }
+      env[key] = value;
+    } else {
+      env[key] = decryptProjectEnvStoredValue({
+        storedValue: entry.value,
+        keyText,
+        context: projectEnvValueContext(entry.layer, entry.scope, key),
+      });
+    }
+  }
+  return { env, effectiveEnvName: layers.selection.effectiveEnv };
+}
+
 export async function resolveProjectEnvConfig(
-  opts: ProjectEnvResolveOptions
+  opts: ProjectEnvResolveOptions & {
+    /**
+     * What to do with a winning entry that is an external reference.
+     * Defaults to `refuse`; only a command that looks and never hands values
+     * to a process passes `omit`.
+     */
+    readonly external?: ProjectEnvExternalMode;
+    /**
+     * Values a command has already resolved, by reference text. A winning
+     * reference found here is delivered with that value in every map; one
+     * that is not found is handled by `external` as before. The caller
+     * resolved them first, for exactly the maps it delivers, and checks
+     * `externalEntries` of the result against what it resolved.
+     */
+    readonly externalValues?: ReadonlyMap<string, string>;
+  }
 ): Promise<ProjectEnvResolvedConfig | null> {
   const layers = await readProjectEnvLayers(opts);
   if (!layers) {
     return null;
   }
   const { envLayers, merged } = layers;
-  const keyText = await resolveProjectEnvKey({
-    projectRoot: opts.projectRoot,
-    required: hasSecretEntries({ config: merged }),
-  });
   const projection = projectEnvProjection({
     layers,
     serviceNames: opts.serviceNames,
   });
-  const resolveScopes = (scopeNames: readonly string[]) =>
+  const external = opts.external ?? "refuse";
+  const externalValues = opts.externalValues;
+  if (external === "refuse") {
+    // Refuse once, naming every winning reference that has no value, before
+    // any key is read.
+    assertNoWinningExternalEntries({
+      layers: envLayers,
+      scopeSets: deliveredProjectEnvScopeSets(projection),
+      resolved: externalValues,
+    });
+  }
+  // The key is touched only when a winning entry is encrypted. Every winning
+  // entry is also the merged value of its own scope, so a merged view with no
+  // encrypted value means nothing here needs the key: plain values and
+  // external references are readable whatever state the key is in.
+  const needsKey = hasSecretEntries({ config: merged });
+  const keyText = needsKey
+    ? await resolveProjectEnvKey({
+        projectRoot: opts.projectRoot,
+        // "omit-without-key" (HACK-2939) reads a key when there is one and
+        // otherwise leaves encrypted entries undecrypted.
+        required: opts.encrypted !== "omit-without-key",
+      })
+    : null;
+  const omit = needsKey && keyText === null;
+  const omitted = new Set<string>();
+  const resolveScopes = (
+    scopeNames: readonly string[],
+    selectsTarget = false
+  ) =>
     resolveLayeredProjectEnvValuesForScopes({
       layers: envLayers,
       scopeNames,
       keyText,
+      external,
+      externalValues,
+      omit,
+      omitted: selectsTarget ? omitted : undefined,
     });
-  const globalEnv = resolveScopes(["global"]);
-  const hostEnv = resolveScopes(projection.hostScopeNames);
+  const globalEnv = resolveScopes(["global"], true);
+  // The bare `host` scope on its own is a description of the overrides, not a
+  // delivered map, so a reference in it is left out rather than refused.
+  const hostEnv = resolveLayeredProjectEnvValuesForScopes({
+    layers: envLayers,
+    scopeNames: projection.hostScopeNames,
+    keyText,
+    external: "omit",
+    omit,
+  });
   const serviceEnv: Record<string, Record<string, string>> = {};
   const hostTargetEnv: Record<string, Record<string, string>> = {};
   for (const {
@@ -3464,7 +3816,7 @@ export async function resolveProjectEnvConfig(
     serviceEnv[serviceName] = resolveScopes(composeScopeNames);
     hostTargetEnv[serviceName] = resolveScopes(hostScopeNames);
   }
-  hostTargetEnv.global = resolveScopes(projection.globalHostScopeNames);
+  hostTargetEnv.global = resolveScopes(projection.globalHostScopeNames, true);
   return {
     ...projection.metadata,
     merged,
@@ -3472,7 +3824,128 @@ export async function resolveProjectEnvConfig(
     hostEnv,
     hostTargetEnv,
     serviceEnv,
+    omittedEncrypted: [...omitted].sort(),
+    externalEntries: projectEnvExternalEntries({
+      layers: envLayers,
+      projection,
+    }),
   };
+}
+
+/** The winning references of every delivered map; reads no key and no value. */
+function projectEnvExternalEntries(opts: {
+  readonly layers: readonly (ProjectEnvConfig | null)[];
+  readonly projection: {
+    readonly globalHostScopeNames: readonly string[];
+    readonly serviceTargets: readonly {
+      readonly serviceName: string;
+      readonly composeScopeNames: readonly string[];
+      readonly hostScopeNames: readonly string[];
+    }[];
+  };
+}): ProjectEnvExternalEntries {
+  const references = (
+    scopeNames: readonly string[]
+  ): Record<string, string> | null => {
+    const found: Record<string, string> = {};
+    for (const [key, entry] of Object.entries(
+      resolveEffectiveStoredEntries({ layers: opts.layers, scopeNames })
+    )) {
+      if (isProjectEnvReferenceValue(entry.value)) {
+        found[key] = entry.value.ref;
+      }
+    }
+    return Object.keys(found).length > 0 ? found : null;
+  };
+  const compose: Record<string, Record<string, string>> = {};
+  const host: Record<string, Record<string, string>> = {};
+  const add = (
+    into: Record<string, Record<string, string>>,
+    name: string,
+    scopeNames: readonly string[]
+  ): void => {
+    const found = references(scopeNames);
+    if (found !== null) {
+      into[name] = found;
+    }
+  };
+  add(compose, "global", ["global"]);
+  add(host, "global", opts.projection.globalHostScopeNames);
+  for (const target of opts.projection.serviceTargets) {
+    add(compose, target.serviceName, target.composeScopeNames);
+    add(host, target.serviceName, target.hostScopeNames);
+  }
+  return { compose, host };
+}
+
+/**
+ * Which variables are external references in each delivered map, without
+ * reading a key or opening a value. A command that delivers values calls
+ * this first to learn what it has to resolve. `null` when the project has no
+ * env layers.
+ */
+export async function resolveProjectEnvExternalEntries(
+  opts: ProjectEnvResolveOptions
+): Promise<ProjectEnvExternalEntries | null> {
+  const layers = await readProjectEnvLayers(opts);
+  if (!layers) {
+    return null;
+  }
+  return projectEnvExternalEntries({
+    layers: layers.envLayers,
+    projection: projectEnvProjection({
+      layers,
+      serviceNames: opts.serviceNames,
+    }),
+  });
+}
+
+/**
+ * The maps a command can deliver. The bare `host` scope is not one of them: a
+ * host target is `global` and the service with `host` on top, and a later
+ * layer can replace or remove a `host` entry there.
+ */
+function deliveredProjectEnvScopeSets(projection: {
+  readonly globalHostScopeNames: readonly string[];
+  readonly serviceTargets: readonly {
+    readonly composeScopeNames: readonly string[];
+    readonly hostScopeNames: readonly string[];
+  }[];
+}): readonly (readonly string[])[] {
+  return [
+    ["global"],
+    projection.globalHostScopeNames,
+    ...projection.serviceTargets.flatMap((target) => [
+      target.composeScopeNames,
+      target.hostScopeNames,
+    ]),
+  ];
+}
+
+/**
+ * Refuse once when any of these delivered maps has an external reference as
+ * a winning entry, naming every variable and provider pair. It reads no key
+ * and opens no value, so callers run it before both.
+ */
+function assertNoWinningExternalEntries(opts: {
+  readonly layers: readonly (ProjectEnvConfig | null)[];
+  readonly scopeSets: readonly (readonly string[])[];
+  /** References the caller already holds a value for; these do not refuse. */
+  readonly resolved?: ReadonlyMap<string, string>;
+}): void {
+  // Two scopes can give one name to different providers; keep both pairs.
+  const found = new Map<string, { key: string; provider: string }>();
+  for (const scopeNames of opts.scopeSets) {
+    for (const entry of externalEntryNames(
+      resolveEffectiveStoredEntries({ layers: opts.layers, scopeNames }),
+      opts.resolved
+    )) {
+      found.set(`${entry.key}\u0000${entry.provider}`, entry);
+    }
+  }
+  if (found.size > 0) {
+    throw new ProjectEnvSourceUnavailableError([...found.values()]);
+  }
 }
 
 function mergeProjectEnvConfigLayers(opts: {
@@ -3514,15 +3987,46 @@ function mergeProjectEnvConfigLayers(opts: {
  * overlay global value. Each winning entry is opened with the context of the
  * layer and scope it came from.
  */
+/**
+ * What an encrypted value resolves to when it is left undecrypted. Not empty,
+ * so a Compose file's `${NAME:?}` still parses while `down` or `logs` work
+ * without the key; it is never a value any container receives.
+ */
+export const OMITTED_ENCRYPTED_PLACEHOLDER =
+  "hack-encrypted-value-not-decrypted";
+
 function resolveLayeredProjectEnvValuesForScopes(opts: {
   readonly layers: readonly (ProjectEnvConfig | null)[];
   readonly scopeNames: readonly string[];
   readonly keyText: string | null;
+  readonly external: ProjectEnvExternalMode;
+  /** Values the caller already resolved, by reference text. */
+  readonly externalValues?: ReadonlyMap<string, string>;
+  /** Leave encrypted entries undecrypted, as the placeholder. */
+  readonly omit?: boolean;
+  /** Where to record the names left undecrypted, if anywhere. */
+  readonly omitted?: Set<string>;
 }): Record<string, string> {
+  const entries = resolveEffectiveStoredEntries(opts);
+  const external = externalEntryNames(entries, opts.externalValues);
+  if (external.length > 0 && opts.external === "refuse") {
+    throw new ProjectEnvSourceUnavailableError(external);
+  }
   const out: Record<string, string> = {};
-  for (const [key, entry] of Object.entries(
-    resolveEffectiveStoredEntries(opts)
-  )) {
+  for (const [key, entry] of Object.entries(entries)) {
+    if (isProjectEnvReferenceValue(entry.value)) {
+      // Delivered only with a value the caller resolved; otherwise left out.
+      const value = opts.externalValues?.get(entry.value.ref);
+      if (value !== undefined) {
+        out[key] = value;
+      }
+      continue;
+    }
+    if (opts.omit && isProjectEnvSecretValue(entry.value)) {
+      opts.omitted?.add(key);
+      out[key] = OMITTED_ENCRYPTED_PLACEHOLDER;
+      continue;
+    }
     out[key] = decryptProjectEnvStoredValue({
       storedValue: entry.value,
       keyText: opts.keyText,
@@ -3569,7 +4073,17 @@ function resolveMetadata(
   return Object.fromEntries(
     Object.entries(resolveEffectiveStoredEntries(opts)).map(([key, entry]) => [
       key,
-      { scope: entry.scope, secret: isProjectEnvSecretValue(entry.value) },
+      {
+        scope: entry.scope,
+        secret: isProjectEnvSensitiveValue(entry.value),
+        ...(isProjectEnvReferenceValue(entry.value)
+          ? {
+              external: {
+                provider: projectEnvReferenceProvider(entry.value),
+              },
+            }
+          : {}),
+      },
     ])
   );
 }
@@ -3587,10 +4101,69 @@ function hasSecretEntries(opts: {
   return false;
 }
 
+/** An encrypted value: the only kind that needs the project key. */
 function isProjectEnvSecretValue(
   value: ProjectEnvStoredValue
 ): value is ProjectEnvSecretValue {
-  return isRecord(value) && typeof value.secure === "string";
+  return isRecord(value) && "secure" in value;
+}
+
+/** A reference to a value in an outside secret store. */
+function isProjectEnvReferenceValue(
+  value: ProjectEnvStoredValue
+): value is ProjectEnvReferenceValue {
+  return isRecord(value) && "ref" in value;
+}
+
+/** A value that is never shown or handled as plain text. */
+function isProjectEnvSensitiveValue(
+  value: ProjectEnvStoredValue
+): value is ProjectEnvSecretValue | ProjectEnvReferenceValue {
+  return isProjectEnvSecretValue(value) || isProjectEnvReferenceValue(value);
+}
+
+/**
+ * How a reader treats a winning entry that is an external reference.
+ * - `refuse` (the default): stop with `E_ENV_SOURCE_UNAVAILABLE`. A command
+ *   that would hand values to a process must never run without one silently.
+ * - `omit`: leave the entry out of the values. For commands that only look
+ *   (list, explain, Doctor, project metadata) and start no provider.
+ */
+export type ProjectEnvExternalMode = "refuse" | "omit";
+
+/**
+ * A winning env entry is a reference to an outside secret store and this
+ * command cannot supply its value. Names only: the reference text can name
+ * vaults and items, so it is not shown here.
+ */
+export class ProjectEnvSourceUnavailableError extends HackCliError {
+  constructor(entries: readonly { key: string; provider: string }[]) {
+    const names = [...entries]
+      .sort((left, right) => left.key.localeCompare(right.key))
+      .map((entry) => `${entry.key} (${entry.provider})`);
+    super({
+      code: "E_ENV_SOURCE_UNAVAILABLE",
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this command does not resolve them yet. In this version \`hack env get <KEY>\`, \`hack env exec\`, \`hack env shell\`, \`hack host exec\`, \`hack host shell\`, and \`hack up\`, \`hack restart\` and \`hack run\` on the Compose engine do. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
+    });
+    this.name = "ProjectEnvSourceUnavailableError";
+  }
+}
+
+/**
+ * The external references among winning entries, as names and providers,
+ * leaving out those the caller already holds a value for.
+ */
+function externalEntryNames(
+  entries: Readonly<
+    Record<string, { value: Exclude<ProjectEnvStoredValue, null> }>
+  >,
+  resolved?: ReadonlyMap<string, string>
+): { key: string; provider: string }[] {
+  return Object.entries(entries).flatMap(([key, entry]) =>
+    isProjectEnvReferenceValue(entry.value) && !resolved?.has(entry.value.ref)
+      ? [{ key, provider: projectEnvReferenceProvider(entry.value) }]
+      : []
+  );
 }
 
 function decryptProjectEnvStoredValue(opts: {
@@ -3598,6 +4171,16 @@ function decryptProjectEnvStoredValue(opts: {
   readonly keyText: string | null;
   readonly context: ProjectEnvValueContext | null;
 }): string {
+  if (isProjectEnvReferenceValue(opts.storedValue)) {
+    // Every caller filters or refuses references first; this is the backstop
+    // that keeps a reference from ever being delivered as a value.
+    throw new ProjectEnvSourceUnavailableError([
+      {
+        key: opts.context?.name ?? "(unnamed)",
+        provider: projectEnvReferenceProvider(opts.storedValue),
+      },
+    ]);
+  }
   if (!isProjectEnvSecretValue(opts.storedValue)) {
     return String(opts.storedValue);
   }
@@ -3740,8 +4323,8 @@ type ProtectionOptions = {
 
 /** Inspect this checkout's layers only; inherited primary layers are not mutation targets. */
 async function protectionLayers(opts: ProtectionOptions) {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const legacyLocal = await isLegacyTrackedLocalOverlay(opts);
   const layers: {
     filePath: string;
@@ -3790,7 +4373,8 @@ function plaintextEntries(opts: {
   const entries: ProjectEnvPlaintextEntry[] = [];
   for (const [scope, values] of Object.entries(opts.config.values)) {
     for (const [key, value] of Object.entries(values)) {
-      if (value !== null && !isProjectEnvSecretValue(value)) {
+      // A reference is not plain text to protect: it holds no value.
+      if (value !== null && !isProjectEnvSensitiveValue(value)) {
         entries.push({ key, scope, ...opts.layer });
       }
     }
@@ -3848,7 +4432,8 @@ async function protectionKey(
             (target.scope === undefined || target.scope === scope)
           ) {
             matched.add(index);
-            hasPlaintext ||= value !== null && !isProjectEnvSecretValue(value);
+            hasPlaintext ||=
+              value !== null && !isProjectEnvSensitiveValue(value);
           }
         }
       }
@@ -3945,7 +4530,8 @@ export async function protectProjectEnvEntries(
             !scope ||
             value === undefined ||
             value === null ||
-            isProjectEnvSecretValue(value)
+            // Protect never encrypts a reference; the string stays as it is.
+            isProjectEnvSensitiveValue(value)
           ) {
             continue;
           }
@@ -3984,7 +4570,17 @@ export type ProjectEnvLayerChange = {
   readonly scope: string;
   readonly key: string;
 } & (
-  | { readonly op: "set"; readonly value: string; readonly secret: boolean }
+  | {
+      readonly op: "set";
+      readonly value: string;
+      readonly secret: boolean;
+      /**
+       * `value` is an external reference to store as `{ ref }`, not a value.
+       * Never together with `secret`: a reference is not encrypted and needs
+       * no key.
+       */
+      readonly reference?: boolean;
+    }
   | { readonly op: "unset" }
 );
 
@@ -4050,6 +4646,45 @@ export async function setProjectEnvValue(
   return { ...result, scope, local: opts.local === true };
 }
 
+/** Whether `reference` has the stored shape `<provider>:<rest>`. Syntax only. */
+export function isProjectEnvReference(reference: string): boolean {
+  return isProjectEnvReferenceText(reference);
+}
+
+/**
+ * Store an external reference for a variable, replacing whatever the layer
+ * held for it. It checks the stored shape only: no provider is contacted, no
+ * project key is read or created, and the reference is written as given.
+ */
+export async function setProjectEnvReference(
+  opts: ProjectEnvLayerTarget & {
+    readonly scope: string;
+    readonly key: string;
+    readonly reference: string;
+  }
+): Promise<ProjectEnvMutationResult> {
+  if (!isProjectEnvReferenceText(opts.reference)) {
+    throw new ClosedCliError(
+      "Refusing to store this external reference: it must be <provider>:<reference> on one printable line of at most 1,024 bytes. Nothing was written."
+    );
+  }
+  const scope = assertValidProjectEnvScopeName({ scopeName: opts.scope });
+  const result = await mutateProjectEnvLayer({
+    ...opts,
+    changes: [
+      {
+        op: "set",
+        scope,
+        key: opts.key,
+        value: opts.reference,
+        secret: false,
+        reference: true,
+      },
+    ],
+  });
+  return { ...result, scope, local: opts.local === true };
+}
+
 export async function unsetProjectEnvValue(
   opts: ProjectEnvLayerTarget & { readonly scope: string; readonly key: string }
 ): Promise<{ readonly changed: boolean; readonly filePath: string }> {
@@ -4079,8 +4714,8 @@ export async function mutateProjectEnvLayer(
   readonly filePath: string;
   readonly createdKey: boolean;
 }> {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   for (const change of opts.changes) {
     if (!PROJECT_ENV_KEY_PATTERN.test(change.key)) {
       throw new ClosedCliError(ENV_KEY_INVALID_MESSAGE);
@@ -4276,7 +4911,13 @@ function applyProjectEnvLayerChange(opts: {
 }): boolean {
   const { values, change } = opts;
   const entries = { ...values[change.scope] };
-  if (change.op === "set") {
+  if (change.op === "set" && change.reference === true) {
+    const previous = entries[change.key] ?? null;
+    if (isProjectEnvReferenceValue(previous) && previous.ref === change.value) {
+      return false;
+    }
+    entries[change.key] = { ref: change.value };
+  } else if (change.op === "set") {
     entries[change.key] =
       change.secret && opts.keyText !== null
         ? stableProjectEnvSecretValue({
@@ -4435,8 +5076,8 @@ export async function hydrateProjectEnvLocalLayer(opts: {
   readonly entries: ReadonlyMap<string, string>;
   readonly secret: boolean;
 }): Promise<ProjectEnvHydrationResult> {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   for (const key of opts.entries.keys()) {
     if (!PROJECT_ENV_KEY_PATTERN.test(key)) {
       throw new ClosedCliError(ENV_KEY_INVALID_MESSAGE);
@@ -4639,6 +5280,12 @@ async function resolveProjectEnvHydrationKey(opts: {
   readonly secret: boolean;
   readonly refuse: ProjectEnvHydrationRefuse;
 }): Promise<{ readonly keyText: string | null; readonly createdKey: boolean }> {
+  const existingSecrets = projectEnvLayerSecrets(opts.config);
+  if (!opts.secret && existingSecrets.length === 0) {
+    // Plain values into a layer with no ciphertext: no key takes part, so
+    // none is looked for, whatever state a leftover key is in.
+    return { keyText: null, createdKey: false };
+  }
   const override = currentProjectEnvKeyOverride();
   const fileKey = override
     ? null
@@ -4650,7 +5297,6 @@ async function resolveProjectEnvHydrationKey(opts: {
     : process.env[PROJECT_ENV_SECRET_KEY_ENV]?.trim() || null;
   // The same priority `resolveProjectEnvKey` gives readers of this layer.
   const readerKey = fileKey ?? environmentKey;
-  const existingSecrets = projectEnvLayerSecrets(opts.config);
   const opensAll =
     readerKey !== null &&
     existingSecrets.every((secret) =>
@@ -4724,7 +5370,7 @@ function projectEnvSetKeyRefusal(
 ): ProjectEnvKeyRefusalError {
   if (reason === "key_env_only") {
     return new ProjectEnvKeyRefusalError(
-      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. Store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry; nothing was written.`
+      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. To use that key for this run, retry with --key-env ${PROJECT_ENV_SECRET_KEY_ENV}; to keep it, store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry. Nothing was written.`
     );
   }
   return new ProjectEnvKeyRefusalError(
@@ -4803,6 +5449,16 @@ function sameProjectEnvStoredValue(
       isProjectEnvSecretValue(previous) &&
       isProjectEnvSecretValue(next) &&
       previous.secure === next.secure
+    );
+  }
+  if (
+    isProjectEnvReferenceValue(previous) ||
+    isProjectEnvReferenceValue(next)
+  ) {
+    return (
+      isProjectEnvReferenceValue(previous) &&
+      isProjectEnvReferenceValue(next) &&
+      previous.ref === next.ref
     );
   }
   return previous === next;
@@ -5258,7 +5914,7 @@ async function acquireProjectEnvHydrationLock(opts: {
   // A symlinked or non-directory `.internal` (including a dangling link) is
   // refused as E_PATH_CONFLICT; the lock is never created through it.
   await ensureRealDirectoryForWrite(dirname(opts.lockPath), 0o700);
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
   try {
     await createPrivateFileExclusive({
       path: opts.lockPath,
@@ -5376,7 +6032,7 @@ async function writeProjectEnvConfigFile(opts: {
       message: "The updated env layer exceeds the config file size limit.",
     });
   }
-  await assertLegacyProjectDirectory({ projectDir: dirname(opts.path) });
+  await assertEnvLayerProjectDirectory({ projectDir: dirname(opts.path) });
   if (opts.machineLocal === true) {
     await assertMachineLocalLayerWriteDestination({
       projectRoot: opts.projectRoot,
@@ -5723,6 +6379,8 @@ export async function inspectProjectEnvMaterialization(opts: {
     projectDir: opts.projectDir,
     envName: opts.envName,
     serviceNames: opts.serviceNames,
+    // An inspection compares files and selection; it resolves no reference.
+    external: "omit",
   });
   if (!resolved) {
     // Every recorded input is gone (e.g. inheritance disabled or removed).
@@ -6592,7 +7250,7 @@ export async function ensureProjectEnvSecretKey(opts: {
       "Refusing to create or adopt a project env key file while --key-file or --key-env is given. Run without the override to create one."
     );
   }
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const sharedLocation = await resolveProjectEnvSharedKeyLocation({
     projectRoot: opts.projectRoot,
   });
@@ -6682,7 +7340,7 @@ async function ensureProjectEnvSecretKeyUnlocked(opts: {
   readonly projectRoot: string;
   readonly newKeyFormat?: "v2" | "legacy";
 }): Promise<EnsureProjectEnvSecretKeyResult> {
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const keyPath = resolveProjectEnvKeyPath({ projectRoot: opts.projectRoot });
   const sharedLocation = await resolveProjectEnvSharedKeyLocation({
     projectRoot: opts.projectRoot,
@@ -6829,7 +7487,7 @@ async function writeProjectEnvKeyWithFallback(opts: {
 
   // The ignore entry comes first: if it cannot be written, no key file exists
   // for a retry to pick up unignored.
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   await ensureProjectEnvKeyIgnored({
     projectRoot: opts.projectRoot,
     keyPath: opts.localKeyPath,
@@ -6923,9 +7581,9 @@ async function writeProjectEnvKeyFile(opts: {
   readonly path: string;
   readonly keyText: string;
 }): Promise<string> {
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   await ensureDirForWrite(dirname(opts.path), 0o755);
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const published = await publishPrivateFileExclusive({
     path: opts.path,
     text: `${opts.keyText}\n`,
@@ -7053,7 +7711,7 @@ function encryptProjectEnvValue(opts: {
 }
 
 function invalidSecureEnvValueError(): Error {
-  return new Error("Invalid secure env value.");
+  return new ProjectEnvValueDecryptError();
 }
 
 /**
@@ -10759,7 +11417,7 @@ function scopedValuesReplacedForTarget(opts: {
       scope !== null &&
       scope !== "global" &&
       value !== undefined &&
-      !isProjectEnvSecretValue(value) &&
+      !isProjectEnvSensitiveValue(value) &&
       String(value) !== target.before[key];
     return replaced
       ? [
@@ -11555,6 +12213,9 @@ export async function classifyMaterializedDotenv(opts: {
     projectDir: opts.projectDir,
     envName: stateRead.ok ? stateRead.state.selectedOverlay : null,
     serviceNames: opts.serviceNames,
+    // `hack env materialize` refuses an external reference, so a file it
+    // wrote never holds one; leaving references out compares like with like.
+    external: "omit",
   });
   if (!resolved) {
     return "absent";

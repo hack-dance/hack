@@ -16,6 +16,14 @@ stateDiagram-v2
   Clean --> Deleted : Check [file gone]
   Dirty --> Deleted : Check [file gone]
   Deleted --> Dirty : Recreate
+  Clean --> [*] : Quit [no edits]
+  Dirty --> Asking : Quit
+  Asking --> Dirty : Cancel
+  Asking --> [*] : Discard
+  Asking --> SavingAll : Save all
+  SavingAll --> [*] : Save [draft clean]
+  SavingAll --> Dirty : Save [still dirty]
+  SavingAll --> ChangedOutside : Check [disk changed]
   note right of Dirty
     INV NoBlindOverwrite
     Save replaces only Base
@@ -29,9 +37,16 @@ stateDiagram-v2
   note left of Clean
     INV NoopWritesNothing
   end note
+  note right of SavingAll
+    INV QuitKeepsEdits
+    quits with edits only
+    by Discard
+  end note
   classDef live stroke-width:1.6px
   classDef wait stroke-dasharray:2 2
   classDef fail stroke-width:2px
   class Dirty live
   class ChangedOutside wait
   class Deleted fail
+  class Asking wait
+  class SavingAll live

@@ -197,8 +197,9 @@ test("trusted base policy executes against merge-tree data, not merge-tree code"
     ci_evidence: "scoped",
     compiler_hosts: '[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]',
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     defer_macos: "true",
+    guest_macos: "false",
     docker_suite: "false",
     build_smoke: "false",
     resource_e2e: "false",
@@ -225,6 +226,8 @@ for (const path of [
   "src/lib/cli-result.ts",
   "packages/config-compiler/Cargo.toml",
   "packages/config-compiler/rust-toolchain.toml",
+  "docker/runtime/Dockerfile",
+  "devcontainer/src/hack/install.sh",
 ]) {
   test(`protected input ${path} retains full Linux/Docker/build tiers and defers macOS`, async () => {
     const outputs = await scope({ path });
@@ -233,7 +236,7 @@ for (const path of [
     expect(outputs.test_files).toBe("");
     expect(outputs.compiler_hosts).toBe(linuxCompilerHosts);
     expect(outputs.runtime_core).toBe("true");
-    expect(outputs.test_shards).toBe("[4,5,6,7,8]");
+    expect(outputs.test_shards).toBe("[5,6,7,8]");
     expect(outputs.docker_suite).toBe("true");
     expect(outputs.defer_macos).toBe("true");
     expect(outputs.build_smoke).toBe("true");
@@ -252,8 +255,9 @@ test("bootstrap and unavailable diffs retain full Linux tiers without executing 
         Object.entries({
           ...fullPushPlan({ releaseHosts: false }),
           compiler_hosts: linuxCompilerHosts,
-          test_shards: "[4,5,6,7,8]",
+          test_shards: "[5,6,7,8]",
           defer_macos: true,
+          guest_macos: false,
           ci_evidence: "scoped",
         }).map(([key, value]) => [key, String(value)])
       )
@@ -344,7 +348,7 @@ test("independent full guard preserves the non-mergeable draft tier", async () =
     draft: "true",
     compiler_hosts: "[]",
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     test_files: "",
   });
 });
@@ -361,7 +365,7 @@ test("ready PRs into main retain every tier and Intel without release evidence",
     runtime_core: "false",
     docker_suite: "false",
     build_smoke: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     draft: "true",
     ci_evidence: "scoped",
   });
@@ -385,7 +389,7 @@ for (const path of [
     expect(outputs).toMatchObject({
       runtime_core: "true",
       compiler_rust: "true",
-      test_shards: "[4,5,6,7,8]",
+      test_shards: "[5,6,7,8]",
       defer_macos: "true",
       docker_suite: "false",
       build_smoke: "false",
@@ -409,6 +413,44 @@ for (const path of [
     expect(mac.defer_macos).toBe("false");
   });
 }
+// HACK-3131: guest crate changes keep the macOS guest-protocol leg without a
+// ci:mac label, while the rest of the PR still defers macOS.
+for (const path of [
+  "packages/hack-vmm/src/lib.rs",
+  "packages/hack-image-store/src/index.rs",
+  "packages/hack-vm-protocol/src/lib.rs",
+  "packages/hack-vmm/Cargo.toml",
+]) {
+  test(`guest crate ${path} keeps macOS guest-protocol without a label`, async () => {
+    expect(await scope({ path })).toMatchObject({
+      runtime_core: "true",
+      test_shards: "[5,6,7,8]",
+      defer_macos: "true",
+      guest_macos: "true",
+    });
+    expect(await scope({ path, tierPlan: true, mac: true })).toMatchObject({
+      defer_macos: "false",
+      guest_macos: "true",
+    });
+    expect(await scope({ path, draft: true })).toMatchObject({
+      runtime_core: "false",
+      defer_macos: "true",
+      guest_macos: "false",
+    });
+  });
+}
+test.each([
+  "packages/hack-vmm/README.md",
+  "packages/hack-vm-protocol/docs/notes.md",
+  "packages/hack-vm-agent/src/main.rs",
+  "packages/runtime-core/src/provider/setup.rs",
+  "src/value.ts",
+])("non-guest-crate change %s keeps macOS guest-protocol deferred", async (path) => {
+  expect(await scope({ path })).toMatchObject({
+    defer_macos: "true",
+    guest_macos: "false",
+  });
+});
 // Each case owns one repository. Exercise the host-tier variants once rather
 // than rebuilding all six repositories for each variant (18 fixtures in one test).
 test.each([
@@ -423,7 +465,7 @@ test.each([
     policy: "base",
     compiler_hosts: '[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]',
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     defer_macos: "true",
     docker_suite: "false",
   });
@@ -468,7 +510,7 @@ test("merge queue trees receive full Linux qualification without a predecessor",
     compiler_rust: "true",
     suite: "true",
     runtime_core: "true",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     defer_macos: "true",
     docker_suite: "true",
     draft: "false",
@@ -499,6 +541,7 @@ test("next push runs trusted before policy only after a successful predecessor",
     data: "topic",
     ci_evidence: "scoped",
     defer_macos: "false",
+    guest_macos: "true",
     build_smoke: "true",
     resource_e2e: "false",
   });
@@ -578,7 +621,7 @@ test("PR labels opt into independent tiers without widening the other tier", asy
   expect(await scope({ ...input, e2e: true })).toMatchObject({
     compiler_hosts: '[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]',
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     docker_suite: "true",
     defer_macos: "true",
     build_smoke: "false",
@@ -596,7 +639,7 @@ test("PR labels opt into independent tiers without widening the other tier", asy
   ).toMatchObject({
     compiler_hosts: "[]",
     runtime_core: "false",
-    test_shards: "[4,5,6,7,8]",
+    test_shards: "[5,6,7,8]",
     docker_suite: "false",
     defer_macos: "true",
     build_smoke: "false",

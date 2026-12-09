@@ -588,6 +588,58 @@ both fixture roots and a private identity receipt for recovery. Successful clean
 keeps the normal harness behavior. `HACK_E2E_KEEP=1` also keeps fixtures for debugging
 when an earlier assertion fails but owned teardown succeeds.
 
+## Routed conversion through the global proxy
+
+`config-adopt-routed` is a `docker-e2e` scenario for the conversion the desktop
+app's Convert action runs on a routed Compose-format project that `hack up`
+started (HACK-2967). With the Compose backend and the scenario's own
+`HACK_HOME`, it runs `global install`, exports that home's local CA with
+`global ca --print` and places a trust bundle beside it, then runs `up`. It
+checks that both containers record the project's Compose file followed by
+Hack's internal override, `compose-overrides/<project>-<digest>/@base.yml` in
+that home, and that both carry the read-only CA and bundle mounts that
+override adds (HACK-2982). The
+import preview refuses a Caddy route by design (exit 1) and must match
+`tests/fixtures/config-adopt-routed/import-preview.json`; the adoption preview
+with `--stop` must be complete (exit 0). Both previews must leave the tree
+unchanged.
+
+The scenario then converts with `config adopt --stop`, runs `up`, checks that
+the original containers were kept, and requests the route over HTTPS through
+the published proxy port with `curl --resolve`, verifying TLS against the
+exported CA. After `down` it appends one byte to the internal
+override: the next `up` must refuse, name
+`compose-overrides/<project>/@base.yml` and point to
+`hack config adopt --rollback`. That rollback must then succeed with the file
+still changed, and every file outside `.git` must be byte-identical to the
+pre-adoption snapshot apart from the adoption record.
+
+The scenario logs each command's exit code and wall time. Publication and
+rollback of a routed adoption each run under a fixed 60-second proof clock
+when `hack config adopt` is the caller, so a slow engine shows in those lines
+before it shows as a refusal.
+
+The CA is exported before `up` on purpose: a machine where Hack is installed
+has it, `hack up` then mounts it into each service through the internal
+override, and adoption used to refuse containers with those mounts. The
+scenario writes the bundle itself, as a copy of the CA, because
+`hack global trust` would change the host's trust store. It does not cover a
+project started before the CA was exported, a storage-only project or a second
+Hack home.
+
+It runs on Linux only: `global install` also bootstraps host DNS, which on
+macOS writes Homebrew's dnsmasq config outside `HACK_HOME`, while on Linux
+without a prompt it only reports the plan. It skips when `DOCKER_CONTEXT` is set
+(the CLI never receives it) and when the engine already has a `hack-dev-proxy`
+container or data volume, because it installs and removes its own proxy. Cleanup removes the
+fixture's containers, volume and network and the proxy containers and volume;
+the shared `hack-dev` network stays. It needs free host ports 80 and 443, so run
+it on a clean runner rather than a machine whose proxy ports are taken:
+
+```sh
+HACK_E2E_CLI_BIN=./dist/hack HACK_E2E_DOCKER=1 HACK_E2E_REQUIRE_DOCKER=1 bun tests/e2e/run.ts --only=config-adopt-routed
+```
+
 ## Domain migration routing qualification
 
 The local `domain-migration-files` scenario checks the real CLI with both default
@@ -708,7 +760,9 @@ start a daemon as part of the command. `tests/gateway-e2e.test.ts` needs
   `lifecycle-host-process`, `worktree-parallel-up`. When docker or the network
   is missing these SKIP with a reason instead of failing. Lifecycle host
   processes only start via `hack up` (no standalone lifecycle command), which
-  is why that scenario is tier 2.
+  is why that scenario is tier 2. After `down`, the lifecycle scenarios
+  check for live members of the recorded process groups. An exited process
+  can still answer a signal-zero probe while its parent is reaping it.
 
 ## Agent surface freeze
 
@@ -720,7 +774,7 @@ sentinel client config (`~/.claude/settings.json`, `~/.claude.json`,
 `hack-cli` copies). It also commits customized `AGENTS.md`, `CLAUDE.md`,
 `.cursor/rules/hack.mdc`, `.codex/skills/hack-cli/SKILL.md`,
 `.claude/settings.local.json` and `.mcp.json` into two fixtures. It then runs
-`init --auto`, `init --auto --with codex`, `agent prime`,
+`init --auto`, `init --auto --compose --with codex`, `agent prime`,
 `agent prime --check`, `agent onboard`, `agent patterns`, `doctor --json`,
 `doctor --fix --no-interactive`, `setup sync --check`, refresh-only
 `setup sync --all-scopes`, the read-only `setup migrate --all-scopes` preview,

@@ -108,7 +108,7 @@ native/authored logs path.
 
 ## Decision: no handles, cursors or idempotency keys (no-go)
 
-Status: no-go for now (HACK-1134). This decision adds no cursor implementation.
+Hack does not implement stream handles, resume cursors, or idempotency keys for MCP logs.
 
 We considered three additions:
 

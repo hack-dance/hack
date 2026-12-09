@@ -51,6 +51,7 @@ import {
   parseNativeAuthoredRecoverySelection,
   parseNativeAuthoredTakeoverRemoval,
 } from "./native-authored-recovery-protocol.ts";
+import { boundedLeaseWait } from "./native-authored-route-https.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
   NativeAuthoredHookChangedError,
@@ -59,6 +60,7 @@ import {
   NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredTakeoverRequiredError,
 } from "./native-authored-stop-errors.ts";
+import { recoverNativeHttpsLease } from "./native-https-owner.ts";
 import {
   invokeNativeRuntime,
   NativeRuntimeRequestError,
@@ -856,6 +858,8 @@ type RecoveryOptions = {
    * with `NativeAuthoredTakeoverRequiredError`.
    */
   readonly takeover?: NativeAuthoredStopTakeover;
+  /** Test seam for releasing the lost run's HTTPS lease; production passes none. */
+  readonly recoverHttps?: typeof recoverNativeHttpsLease;
 };
 
 /**
@@ -1653,6 +1657,43 @@ export async function recoverNativeAuthoredProject(
   await awaitLostFrontendOwner(opts);
   return await recoverUsing(opts);
 }
+/**
+ * HACK-2908: the lost run's route held a shared HTTPS lease. The run is proven
+ * removed, so release it by its recorded identity before the frontend's
+ * records are retired; a refused release keeps the record and the recovery
+ * resumes here. As for a Compose-format recovery, the release may archive the
+ * shared HTTPS owner of an earlier pool boot: the owner decides that from the
+ * current boot and the lease's owner generation, so a resumed recovery needs
+ * no memory of whether the boot ended.
+ */
+async function releaseHttpsLease(opts: {
+  readonly store: Pick<Store, "httpsLease">;
+  readonly run: string;
+  readonly runtime: NativeRuntimeSelection;
+  readonly recover: typeof recoverNativeHttpsLease;
+  /** The recovery's own stall budget and cancellation bound the wait. */
+  readonly remaining: () => number;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const identity = await opts.store.httpsLease.read(opts.run);
+  if (!identity) {
+    return;
+  }
+  // The budget is read before the work starts (HACK-2965).
+  const ms = opts.remaining();
+  await boundedLeaseWait({
+    work: opts.recover({
+      runtime: opts.runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    }),
+    ms,
+    signal: opts.signal,
+  });
+  await opts.store.httpsLease.remove(opts.run);
+}
+
 async function recoverUsing(
   opts: RecoveryOptions,
   held?: NativeComposeMutationLease
@@ -1915,6 +1956,14 @@ async function recoverUsing(
             await store.retireHooks(selected.run);
             await retireLiveStop(store, retirement, remaining);
             await retireFiles(store, retirement);
+            await releaseHttpsLease({
+              store,
+              run: selected.run,
+              runtime,
+              recover: opts.recoverHttps ?? recoverNativeHttpsLease,
+              remaining,
+              signal,
+            });
             await retireAdmission(store, retirement, lease, held);
             const removed = await inspect();
             await bindings(store, saved.record, remaining, held);

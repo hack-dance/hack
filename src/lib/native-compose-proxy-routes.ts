@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isRecord } from "./guards.ts";
+import { NATIVE_COMPOSE_PROXY_ROUTE_FORMAT } from "./native-compose-engine-reads.ts";
 import {
   type NativeComposeIngressBinding,
   observeNativeComposeIngress,
@@ -9,8 +10,7 @@ import { NativeComposeRoutingError } from "./native-compose-routing.ts";
 
 const ID = /^[a-f0-9]{64}$/;
 const HTTP_STATUS = /^[1-5][0-9]{2}$/;
-const INSPECT =
-  '{"id":{{json .Id}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"owner":{{json (index .Config.Labels "io.hack.native-config.owner")}},"instance":{{json (index .Config.Labels "io.hack.native-config.instance")}},"generation":{{json (index .Config.Labels "io.hack.native-config.generation")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"running":{{json .State.Running}},"network":{{with (index .NetworkSettings.Networks "hack-dev")}}{{json .NetworkID}}{{else}}null{{end}},"ip":{{with (index .NetworkSettings.Networks "hack-dev")}}{{json .IPAddress}}{{else}}null{{end}}}';
+const INSPECT = NATIVE_COMPOSE_PROXY_ROUTE_FORMAT;
 
 export type NativeComposeProxyRoute = {
   readonly hostnames: readonly string[];
@@ -87,20 +87,30 @@ export class NativeComposeProxyAccessError extends Error {
   }
 }
 
-/** Verify live read access before any project effect; never repair or replace the proxy here. */
+/**
+ * Verify live read access before any project effect; never repair or replace the proxy here.
+ *
+ * The admin read sits between two reads of the binding. With `opening: "caller"`
+ * the caller read `binding` from the engine in the statement before this call
+ * and nothing ran in between, so that read is the opening one and this reads the
+ * binding only after the admin read.
+ */
 export async function assertNativeComposeProxyAccess(opts: {
   readonly binding: NativeComposeIngressBinding;
   readonly signal?: AbortSignal;
+  readonly opening?: "caller";
 }): Promise<void> {
   try {
     const selected = {
       binding: Object.freeze({ ...opts.binding }),
       signal: opts.signal,
     };
-    await observeNativeComposeIngress({
-      expected: selected.binding,
-      signal: selected.signal,
-    });
+    if (opts.opening !== "caller") {
+      await observeNativeComposeIngress({
+        expected: selected.binding,
+        signal: selected.signal,
+      });
+    }
     nativeComposeProxyRoutesMatch({
       servers: await readActiveProxy(selected),
       expected: [],

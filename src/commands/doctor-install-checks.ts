@@ -11,14 +11,19 @@ import {
   requestDaemonJson,
 } from "../daemon/client.ts";
 import { resolveExecutingCliPath } from "../daemon/executing-cli.ts";
-import { resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  type DaemonPaths,
+  daemonRuntimeSocketDir,
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import {
   isUnixSocketAccepting,
   removeDaemonFilesIfStale,
 } from "../daemon/process.ts";
 import { readProcessImage } from "../daemon/process-image.ts";
 import { DAEMON_RECONCILE_ONLY_ENV } from "../daemon/reconcile.ts";
-import { diagnoseDaemonDirectory } from "../daemon/socket-permissions.ts";
+import { diagnoseDaemonPaths } from "../daemon/socket-permissions.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import { currentCandidateLauncher } from "../lib/candidate-launcher.ts";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
@@ -293,9 +298,10 @@ export async function inspectInstallChecks(
 export async function repairInstallLeftovers(apply: boolean) {
   const paths = resolveDaemonPaths({});
   const state = await readDaemonStatus({ paths });
+  const socketPath = resolveActiveDaemonSocketPath({ paths });
   if (
     state.running ||
-    (state.socketExists && (await isUnixSocketAccepting(paths.socketPath)))
+    (state.socketExists && (await isUnixSocketAccepting(socketPath)))
   ) {
     return finding(
       "install-leftovers",
@@ -315,8 +321,10 @@ export async function repairInstallLeftovers(apply: boolean) {
   }
   const result = await removeDaemonFilesIfStale({
     pidPath: paths.pidPath,
-    socketPath: paths.socketPath,
+    socketPath,
     observedPid: state.pid,
+    socketPathRecordPath: paths.socketPathRecordPath,
+    runtimeSocketDir: daemonRuntimeSocketDir(paths),
   });
   return finding(
     "install-leftovers",
@@ -327,11 +335,15 @@ export async function repairInstallLeftovers(apply: boolean) {
   );
 }
 
-export async function checkDaemonStatus() {
-  const paths = resolveDaemonPaths({});
+export async function checkDaemonStatus(opts?: {
+  readonly paths?: DaemonPaths;
+  readonly platform?: NodeJS.Platform;
+}) {
+  const paths = opts?.paths ?? resolveDaemonPaths({});
   const status = await readDaemonStatus({ paths });
+  const socketPath = resolveActiveDaemonSocketPath({ paths });
   const probe = status.socketExists
-    ? await probeDaemonApi({ socketPath: paths.socketPath, timeoutMs: 500 })
+    ? await probeDaemonApi({ socketPath, timeoutMs: 500 })
     : { reachable: false, compatible: false, version: null };
 
   const report = await withSystemdIncompatibleNextStep({
@@ -351,7 +363,7 @@ export async function checkDaemonStatus() {
     startRefusal:
       report.status === "running"
         ? null
-        : diagnoseDaemonDirectory({ root: paths.root }),
+        : diagnoseDaemonPaths({ paths, platform: opts?.platform }),
   });
 }
 

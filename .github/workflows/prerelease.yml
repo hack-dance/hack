@@ -25,6 +25,10 @@ on:
         required: true
       APPLE_TEAM_ID:
         required: true
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -248,6 +252,49 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build and verify complete native bundle
         run: scripts/build-native-candidate.sh "$HACK_PRERELEASE_BUNDLE" "--version=$HACK_PRERELEASE_VERSION"
+      - name: Sign and notarize native and VMM binaries
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          vmm_bundle="${HACK_PRERELEASE_BUNDLE}.vmm"
+          test -x "$vmm_bundle/assets/native/hack-vmm"
+          test -x "$vmm_bundle/assets/native/hack-image-store"
+          test -x "$vmm_bundle/assets/native/hack-vm-agent"
+          sign_stage=$(mktemp -d "$RUNNER_TEMP/native-sign-stage.XXXXXX")
+          trap 'rm -rf "$sign_stage"' EXIT
+          chmod 700 "$sign_stage"
+          mkdir -m 700 "$sign_stage/assets" "$sign_stage/assets/native"
+          cp -p "$HACK_PRERELEASE_BUNDLE/hack-cli" "$sign_stage/hack-cli"
+          cp -p "$HACK_PRERELEASE_BUNDLE/hack-native" "$sign_stage/hack-native"
+          cp -p "$HACK_PRERELEASE_BUNDLE/hack-config-compiler" "$sign_stage/hack-config-compiler"
+          cp -p "$HACK_PRERELEASE_BUNDLE/hack-lifecycle-supervisor" "$sign_stage/hack-lifecycle-supervisor"
+          cp -p "$vmm_bundle/assets/native/hack-vmm" "$sign_stage/assets/native/hack-vmm"
+          cp -p "$vmm_bundle/assets/native/hack-image-store" "$sign_stage/assets/native/hack-image-store"
+          bash scripts/sign-stable-native.sh "$sign_stage"
+          cp -p "$sign_stage/hack-cli" "$HACK_PRERELEASE_BUNDLE/hack-cli"
+          cp -p "$sign_stage/hack-native" "$HACK_PRERELEASE_BUNDLE/hack-native"
+          cp -p "$sign_stage/hack-config-compiler" "$HACK_PRERELEASE_BUNDLE/hack-config-compiler"
+          cp -p "$sign_stage/hack-lifecycle-supervisor" "$HACK_PRERELEASE_BUNDLE/hack-lifecycle-supervisor"
+          cp -p "$sign_stage/assets/native/hack-vmm" "$vmm_bundle/assets/native/hack-vmm"
+          cp -p "$sign_stage/assets/native/hack-image-store" "$vmm_bundle/assets/native/hack-image-store"
+          cp -p "$sign_stage/notarization.json" "$vmm_bundle/notarization.json"
+          cp -p "$sign_stage/notarized-binaries.sha256" "$vmm_bundle/notarized-binaries.sha256"
+          (
+            cd "$HACK_PRERELEASE_BUNDLE"
+            shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-v5 provider-pins.json README.md prerelease.json > SHA256SUMS
+            shasum -a 256 hack-lifecycle-supervisor hack-config-compiler hack.project.schema.json hack.local.schema.json >> SHA256SUMS
+            shasum -a 256 mcp/*/manifest.json mcp/*/hack-mcp-adapter mcp/*/hack-mcp-owner mcp/*/hack-mcp-backend >> SHA256SUMS
+          )
+          (
+            cd "$vmm_bundle"
+            shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent notarization.json notarized-binaries.sha256 > SHA256SUMS
+          )
       # HACK-2263: with a fake stable `hack` first on PATH and a temp HOME,
       # the bundle's launcher must start the bundle's own hackd, and the CLI
       # and hackd must report this release version.
@@ -277,6 +324,13 @@ jobs:
         with:
           name: v5-prerelease-${{ needs.plan.outputs.version }}
           path: ${{ runner.temp }}/prerelease-assets/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain signed VMM native bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: v5-prerelease-vmm-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/native-candidate.vmm/**
           if-no-files-found: error
           retention-days: 7
 
@@ -334,3 +388,30 @@ jobs:
         env:
           HACK_PRERELEASE_DESKTOP_ASSETS: ${{ runner.temp }}/desktop
         run: bun scripts/prerelease-plan.ts publish
+
+  publish-images:
+    if: ${{ inputs.publish }}
+    needs: [plan, publish]
+    uses: ./.github/workflows/publish-runtime-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      channel: prerelease
+      version: ${{ needs.plan.outputs.version }}
+      revision: ${{ needs.plan.outputs.source_revision }}
+      push: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  publish-devcontainer-feature:
+    if: ${{ inputs.publish }}
+    needs: [plan, publish]
+    uses: ./.github/workflows/publish-devcontainer-feature.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      revision: ${{ needs.plan.outputs.source_revision }}
+      push: true

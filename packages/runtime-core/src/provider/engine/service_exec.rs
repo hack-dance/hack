@@ -476,17 +476,6 @@ const EXIT_POLL: Duration = if cfg!(test) {
 };
 
 impl Engine<'_> {
-    pub(in crate::provider) fn service_exec(
-        &self,
-        container: &str,
-        argv: &[String],
-        workdir: Option<&str>,
-        timeout: Duration,
-    ) -> Result<ExecOutput, CandidateError> {
-        self.service_exec_until(container, argv, workdir, Instant::now() + timeout, &|| {
-            Ok(())
-        })
-    }
     /// Caller-owned identity checks share the original observation deadline.
     pub(in crate::provider) fn service_exec_until(
         &self,
@@ -660,28 +649,7 @@ impl Engine<'_> {
             name,
             config,
             fresh,
-            |method, path, body| {
-                self.guest.verify()?;
-                if method == Method::POST {
-                    self.guest.before_effect()?;
-                }
-                let remaining = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                    .ok_or_else(one_off_uncertain)?;
-                let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
-                let bytes = transport
-                    .request_bytes(method, path, body)
-                    .map_err(|error| {
-                        if error.code == "engine_not_found" {
-                            error
-                        } else {
-                            one_off_uncertain()
-                        }
-                    })?;
-                self.guest.verify().map_err(|_| one_off_uncertain())?;
-                Ok(bytes)
-            },
+            |method, path, body| self.one_off_request(deadline, method, path, body),
             |path| {
                 let stream = self
                     .upgraded(path, None, deadline)
@@ -689,6 +657,87 @@ impl Engine<'_> {
                 Attached::read(stream, deadline).map_err(|()| one_off_uncertain())
             },
         )
+    }
+
+    /// One one-off engine request within `deadline`: the effect guard runs before
+    /// a POST, and the guest is verified after the response.
+    fn one_off_request(
+        &self,
+        deadline: Instant,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>, CandidateError> {
+        self.guest.verify()?;
+        if method == Method::POST {
+            self.guest.before_effect()?;
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(one_off_uncertain)?;
+        let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
+        let bytes = transport
+            .request_bytes(method, path, body)
+            .map_err(|error| {
+                if error.code == "engine_not_found" {
+                    error
+                } else {
+                    one_off_uncertain()
+                }
+            })?;
+        self.guest.verify().map_err(|_| one_off_uncertain())?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(all(
+    feature = "native-config-plan",
+    feature = "environment-launcher",
+    target_os = "macos"
+))]
+impl Engine<'_> {
+    /// [`Engine::service_one_off_until`] of a one-off whose launcher reads its
+    /// service's fresh values from its attached stdin (HACK-2948). The caller's
+    /// check, which ends at the values' deadline, runs before every step until
+    /// release; the attach and the delivery are bounded by that deadline too.
+    /// Afterwards only the one-off's own deadline applies.
+    // The values, their deadline and the selection check belong to one delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::provider) fn service_one_off_private_until(
+        &self,
+        name: &str,
+        config: &Value,
+        deadline: Instant,
+        values_deadline: Instant,
+        values: &std::collections::BTreeMap<String, String>,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffOutput, CandidateError> {
+        if self.cleanup_only {
+            return Err(failure("A cleanup connection cannot execute commands."));
+        }
+        let deadline_for_values = values_deadline.min(deadline);
+        crate::timings::measure(crate::timings::Step::ContainerRun, None, |_| {
+            one_off_private(
+                name,
+                config,
+                fresh,
+                // The caller's check also ends at the values' deadline (`run.rs`).
+                |method, path, body| self.one_off_request(deadline, method, path, body),
+                |path| {
+                    self.upgraded(path, None, deadline_for_values)
+                        .map_err(|_| one_off_uncertain())
+                },
+                |stream| {
+                    super::private_service_exec::deliver(stream, deadline_for_values, values)
+                        .map_err(|_| one_off_uncertain())
+                },
+                |stream| {
+                    super::private_service_exec::read_capture(&stream, deadline)
+                        .map_err(|_| one_off_uncertain())
+                },
+            )
+        })
     }
 }
 
@@ -730,6 +779,25 @@ fn one_off(
     mut request: impl FnMut(Method, &str, Option<&Value>) -> Result<Vec<u8>, CandidateError>,
     mut attach: impl FnMut(&str) -> Result<Attached, CandidateError>,
 ) -> Result<OneOffOutput, CandidateError> {
+    let id = one_off_create(name, config, &mut request)?;
+    let attached = attach(&format!(
+        "/v1.53/containers/{id}/attach?stream=1&stdout=1&stderr=1"
+    ))?;
+    request(Method::POST, &format!("/v1.53/containers/{id}/start"), None)?;
+    // The attach ends when the container exits; read it before the wait, so a
+    // full output pipe never stalls the command.
+    let output = attached.capture().map_err(|_| one_off_uncertain())?;
+    one_off_finish(id, name, output, request)
+}
+
+/// Validate a named one-off selection and create its container; the engine
+/// identity of the created container is returned. Nothing is started.
+#[cfg(any(all(feature = "native-config-plan", target_os = "macos"), test))]
+fn one_off_create(
+    name: &str,
+    config: &Value,
+    request: &mut impl FnMut(Method, &str, Option<&Value>) -> Result<Vec<u8>, CandidateError>,
+) -> Result<String, CandidateError> {
     if name.is_empty()
         || name.len() > 128
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -743,18 +811,22 @@ fn one_off(
         Some(config),
     )?;
     let created: Value = serde_json::from_slice(&created).map_err(|_| one_off_uncertain())?;
-    let id = created["Id"]
+    Ok(created["Id"]
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(one_off_uncertain)?
-        .to_owned();
-    let attached = attach(&format!(
-        "/v1.53/containers/{id}/attach?stream=1&stdout=1&stderr=1"
-    ))?;
-    request(Method::POST, &format!("/v1.53/containers/{id}/start"), None)?;
-    // The attach ends when the container exits; read it before the wait, so a
-    // full output pipe never stalls the command.
-    let output = attached.capture().map_err(|_| one_off_uncertain())?;
+        .to_owned())
+}
+
+/// Wait for the read one-off, prove its exact identity and exit, then remove it
+/// and prove its absence.
+#[cfg(any(all(feature = "native-config-plan", target_os = "macos"), test))]
+fn one_off_finish(
+    id: String,
+    name: &str,
+    output: Capture,
+    mut request: impl FnMut(Method, &str, Option<&Value>) -> Result<Vec<u8>, CandidateError>,
+) -> Result<OneOffOutput, CandidateError> {
     let waited = request(Method::POST, &format!("/v1.53/containers/{id}/wait"), None)?;
     let waited: Value = serde_json::from_slice(&waited).map_err(|_| one_off_uncertain())?;
     let status = waited["StatusCode"]
@@ -790,6 +862,76 @@ fn one_off(
         stderr_dropped: output.stderr_dropped,
         tail_lost: output.tail_lost,
     })
+}
+
+/// The launcher entry of a one-off that reads its service's values from stdin.
+#[cfg(any(
+    all(
+        feature = "native-config-plan",
+        feature = "environment-launcher",
+        target_os = "macos"
+    ),
+    test
+))]
+const STDIN_LAUNCHER: [&str; 2] = [
+    "/run/hack-environment-launcher",
+    "--exec-environment-stdin-v1",
+];
+
+/// A one-off whose service's fresh values reach only its own launcher's stdin
+/// (HACK-2948), as a private exec's do (`service_exec_private`). The container
+/// is created with an open, once-only stdin behind the launcher, attached with
+/// stdin before its start, and started; the launcher then waits for the values.
+/// The caller's selection check runs before and after each step and once more
+/// immediately before `release` writes the last value byte and closes stdin.
+/// Until that byte the launcher holds no complete document, so a failed check
+/// or step never runs the command. As for the plain one-off, a check before a
+/// step keeps its own error and a check after a response or a failed step is
+/// uncertain; the caller's record of a created container is retained for reaping.
+#[cfg(any(
+    all(
+        feature = "native-config-plan",
+        feature = "environment-launcher",
+        target_os = "macos"
+    ),
+    test
+))]
+fn one_off_private<S>(
+    name: &str,
+    config: &Value,
+    fresh: &dyn Fn() -> Result<(), CandidateError>,
+    mut request: impl FnMut(Method, &str, Option<&Value>) -> Result<Vec<u8>, CandidateError>,
+    attach: impl FnOnce(&str) -> Result<S, CandidateError>,
+    release: impl FnOnce(&mut S) -> Result<(), CandidateError>,
+    capture: impl FnOnce(S) -> Result<Capture, CandidateError>,
+) -> Result<OneOffOutput, CandidateError> {
+    let entry = config["Entrypoint"].as_array();
+    if config["OpenStdin"] != true
+        || config["StdinOnce"] != true
+        || config["AttachStdin"] != true
+        || config["Tty"] != false
+        || entry
+            .is_none_or(|entry| entry.len() < 2 || entry[..2] != STDIN_LAUNCHER.map(Value::from))
+    {
+        return Err(failure("Invalid private one-off container selection."));
+    }
+    let mut guarded = |method: Method, path: &str, body: Option<&Value>| {
+        fresh()?;
+        let result = request(method, path, body)?;
+        fresh().map_err(|_| one_off_uncertain())?;
+        Ok(result)
+    };
+    let id = one_off_create(name, config, &mut guarded)?;
+    fresh()?;
+    let mut stream = attach(&format!(
+        "/v1.53/containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=1"
+    ))?;
+    guarded(Method::POST, &format!("/v1.53/containers/{id}/start"), None)?;
+    // The launcher is waiting for the values: the last check before release.
+    fresh()?;
+    release(&mut stream)?;
+    let output = capture(stream)?;
+    one_off_finish(id, name, output, guarded)
 }
 
 /// The caller's original selection spans each transport, including create/start.
@@ -1390,6 +1532,164 @@ mod tests {
         );
         assert_eq!(calls, 0);
     }
+    fn private_one_off_config() -> Value {
+        let mut config = one_off_config();
+        config["Entrypoint"] = json!([
+            "/run/hack-environment-launcher",
+            "--exec-environment-stdin-v1",
+            "/bin/entry"
+        ]);
+        config["OpenStdin"] = json!(true);
+        config["StdinOnce"] = json!(true);
+        config["AttachStdin"] = json!(true);
+        config["Tty"] = json!(false);
+        config
+    }
+    /// HACK-2948: a private one-off creates, attaches with stdin before its
+    /// start, starts, checks the selection once more, releases the values, and
+    /// only then reads, waits, inspects and removes, each exactly once.
+    #[test]
+    fn a_private_one_off_releases_its_values_only_after_its_attached_start() {
+        use std::cell::RefCell;
+        let name = format!("hkn-{}-oneoff-{}", "b".repeat(32), "c".repeat(32));
+        let id = "e".repeat(64);
+        let config = private_one_off_config();
+        let steps = RefCell::new(Vec::<String>::new());
+        let result = one_off_private(
+            &name,
+            &config,
+            &|| {
+                steps.borrow_mut().push("check".into());
+                Ok(())
+            },
+            |method, path, body| {
+                steps.borrow_mut().push(format!("{method} {path}"));
+                Ok(match (method, path) {
+                    (Method::POST, p) if p.contains("/create?name=") => {
+                        assert_eq!(body.unwrap(), &config);
+                        serde_json::to_vec(&json!({"Id":id})).unwrap()
+                    }
+                    (Method::POST, p) if p.ends_with("/start") => vec![],
+                    (Method::POST, p) if p.ends_with("/wait") => {
+                        serde_json::to_vec(&json!({"StatusCode":4})).unwrap()
+                    }
+                    (Method::GET, p) if p.ends_with("/json") => {
+                        if steps.borrow().iter().any(|step| step.starts_with("DELETE")) {
+                            return Err(CandidateError::new("engine_not_found", "absent"));
+                        }
+                        serde_json::to_vec(&json!({"Id":id,"Name":format!("/{name}"),"State":{"Running":false,"ExitCode":4}})).unwrap()
+                    }
+                    (Method::DELETE, _) => vec![],
+                    _ => panic!("unexpected {path}"),
+                })
+            },
+            |path| {
+                assert_eq!(
+                    path,
+                    format!("/v1.53/containers/{id}/attach?stream=1&stdin=1&stdout=1&stderr=1")
+                );
+                steps.borrow_mut().push("attach".into());
+                Ok(Vec::<u8>::new())
+            },
+            |stream| {
+                steps.borrow_mut().push("release".into());
+                stream.extend_from_slice(&frame(1, b"out"));
+                Ok(())
+            },
+            |stream| {
+                let mut capture = Capture::default();
+                capture.feed(&stream).unwrap();
+                Ok(capture.finish().unwrap())
+            },
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, 4);
+        assert_eq!(result.stdout, b"out");
+        let steps = steps.into_inner();
+        let position = |step: &str| steps.iter().position(|s| s.starts_with(step)).unwrap();
+        assert!(position("POST /v1.53/containers/create") < position("attach"));
+        assert!(position("attach") < position("POST /v1.53/containers/e"));
+        let start = steps.iter().position(|s| s.ends_with("/start")).unwrap();
+        let release = position("release");
+        assert!(start < release);
+        // A check runs between the start's response and the release.
+        assert_eq!(steps[release - 1], "check");
+        assert_eq!(steps.iter().filter(|s| s.ends_with("/start")).count(), 1);
+        assert_eq!(steps.iter().filter(|s| *s == "release").count(), 1);
+    }
+    /// A changed selection at any check before release, or a config that is not
+    /// a stdin launcher, never releases the values; nothing is replayed.
+    #[test]
+    fn a_private_one_off_never_releases_after_a_failed_check_or_without_its_stdin_launcher() {
+        use std::cell::Cell;
+        let name = format!("hkn-{}-oneoff-{}", "b".repeat(32), "c".repeat(32));
+        let id = "e".repeat(64);
+        // Checks before release: create (before, after), attach (before), start
+        // (before, after) and the release's own.
+        for fail_at in 1..=6 {
+            let checks = Cell::new(0);
+            let released = Cell::new(false);
+            let creates = Cell::new(0);
+            let result = one_off_private(
+                &name,
+                &private_one_off_config(),
+                &|| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == fail_at {
+                        Err(CandidateError::new("selection_changed", "changed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, path, _| {
+                    if path.contains("/create?name=") {
+                        creates.set(creates.get() + 1);
+                        return Ok(serde_json::to_vec(&json!({"Id":id})).unwrap());
+                    }
+                    Ok(vec![])
+                },
+                |_| Ok(()),
+                |()| {
+                    released.set(true);
+                    Ok(())
+                },
+                |()| Ok(Capture::default()),
+            );
+            let error = result.err().unwrap();
+            assert!(!released.get(), "check {fail_at}");
+            assert_eq!(creates.get(), usize::from(fail_at > 1), "check {fail_at}");
+            // A check before a step keeps its own code; one after a response is uncertain.
+            assert_eq!(
+                error.code,
+                if [1, 3, 4, 6].contains(&fail_at) {
+                    "selection_changed"
+                } else {
+                    "graph_service_one_off_uncertain"
+                },
+                "check {fail_at}"
+            );
+        }
+        for change in ["OpenStdin", "StdinOnce", "AttachStdin", "Tty", "Entrypoint"] {
+            let mut config = private_one_off_config();
+            config[change] = match change {
+                "Tty" => json!(true),
+                "Entrypoint" => json!(["/bin/entry"]),
+                _ => json!(false),
+            };
+            let error = one_off_private(
+                &name,
+                &config,
+                &|| Ok(()),
+                |_, _, _| panic!("requested"),
+                |_| -> Result<(), CandidateError> { panic!("attached") },
+                |()| panic!("released"),
+                |()| panic!("captured"),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.code, "engine_protocol", "{change}");
+        }
+    }
     /// A fake engine socket: each accepted connection reads one request and
     /// writes its response. A 101 answer is an upgraded stream, written on its
     /// own thread as an engine does, so a one-off can start while attached.
@@ -1464,7 +1764,7 @@ mod tests {
     }
     fn socket_path() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        std::env::temp_dir().join(format!(
+        crate::socket_test_parent().join(format!(
             "hce-{}-{}.sock",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

@@ -154,11 +154,15 @@ impl Engine<'_> {
             ));
         }
         self.guest.verify()?;
-        let result = self.transport.request(
-            Method::POST,
-            &format!("/v1.53/containers/{id}/update"),
-            Some(&serde_json::json!({"RestartPolicy":{"Name":"no","MaximumRetryCount":0}})),
-        );
+        let body = serde_json::json!({"RestartPolicy":{"Name":"no","MaximumRetryCount":0}});
+        let path = format!("/v1.53/containers/{id}/update");
+        #[cfg(test)]
+        if fixture::active(self.guest.candidate()) {
+            let result = fixture::request(self.guest.candidate(), Method::POST, &path, Some(&body));
+            self.guest.verify()?;
+            return result.map(|_| ());
+        }
+        let result = self.transport.request(Method::POST, &path, Some(&body));
         self.guest.verify()?;
         result.map(|_| ())
     }
@@ -169,6 +173,28 @@ impl Engine<'_> {
     ) -> Result<(), StopBatchFailure> {
         validate(stops).map_err(StopBatchFailure::plain)?;
         self.guest.verify().map_err(StopBatchFailure::plain)?;
+        #[cfg(test)]
+        if fixture::active(self.guest.candidate()) {
+            for (id, grace) in stops {
+                let path = format!("/v1.53/containers/{id}/stop?t={grace}");
+                if let Err(error) =
+                    fixture::request(self.guest.candidate(), Method::POST, &path, None)
+                {
+                    if error.code != "engine_not_found" {
+                        return Err(StopBatchFailure {
+                            error,
+                            failures: vec![StopFailure {
+                                id: id.clone(),
+                                stage: StopFailureStage::Response,
+                            }]
+                            .into_boxed_slice(),
+                        });
+                    }
+                }
+            }
+            self.guest.verify().map_err(StopBatchFailure::plain)?;
+            return Ok(());
+        }
         let result = crate::timings::measure(crate::timings::Step::ContainerStop, None, |_| {
             batch(
                 &self.transport.client,
@@ -469,7 +495,7 @@ mod tests {
     }
 
     fn socket_path(label: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
+        crate::socket_test_parent().join(format!(
             "hs-{label}-{}-{}.sock",
             std::process::id(),
             crate::node::now()

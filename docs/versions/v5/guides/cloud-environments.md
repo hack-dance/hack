@@ -3,37 +3,104 @@
 The `.hack/` folder you commit with your code holds what Hack needs to run the
 project. The same folder and the same commands start the project on your laptop
 and on another machine with Docker. The table below says where that has been
-run. Cloud agent sandboxes are listed there and have not been run yet.
+run.
 
 Hack does not provide the machine or the sandbox, and it adds no isolation: it
 runs inside whatever you give it, with that environment's rules for Docker,
 secrets, network and persistence.
 
 On Linux, Hack's Compose backend needs a Docker Engine the user can reach, and
-Docker Compose v2. Stable releases publish Linux x86_64 and arm64 archives;
-[Any Linux machine with Docker](cloud-linux-docker.md#steps) shows the install
-command. The runs recorded below used a `hack` built from source before those
-archives were published, and have not been repeated with them.
+Docker Compose v2.
+
+## Until 5.0 is stable: the pages install the v5 prerelease
+
+These pages install the v5 prerelease (`5.0.0-next.34`) with its own installer,
+`hack-next-install.sh`. It needs `curl` and no sudo, installs the command
+`hack-next` under `~/.hack-next`, and does not change PATH or your shell
+profile. Every command on these pages is therefore `hack-next`, run as
+`"$HOME/.hack-next/bin/hack-next"` or after
+`export PATH="$HOME/.hack-next/bin:$PATH"`. Error messages and other pages say
+`hack`: it is the same CLI.
+
+Do not use the stable installer (`releases/latest`) here yet. It installs Hack
+4.3.1, which has no Linux arm64 archive and ignores `proxy.bind_address`: the
+setting is saved, but the proxy still listens on every interface.
+
+When 5.0 is stable, these pages and scripts will install the stable release
+with `releases/latest/download/hack-install.sh`, and `hack-next` becomes `hack`.
+
+## Setup files to copy
+
+Each environment has checked-in setup files in
+[`examples/cloud`](https://github.com/hack-dance/hack/tree/next/examples/cloud)
+that the pages below show in full. An agent can copy them as they are. Each
+script can run again safely, installs `hack-next` when it is missing, and ends
+with a one-line health check: `hack: https://<project host> answers (HTTP <code>)`
+once the project answers through Hack's proxy, or an error and exit status 1.
+
+## Network hosts and release archives
+
+A pinned `hack-next` install needs HTTPS to `github.com`,
+`release-assets.githubusercontent.com` (release downloads redirect there) and
+`api.github.com` (the installer's manager looks up the release). Behind a proxy
+that blocks `github.com`, downloads fail with HTTP 403; without `api.github.com`,
+the installer stops with
+`hack-next: Network unavailable or interrupted; installation unchanged.`
+`global install` also pulls the proxy images from Docker Hub
+(`registry-1.docker.io`, `auth.docker.io`, and `production.cloudfront.docker.com`
+for the layers), and tries to download mutagen from `github.com/mutagen-io`,
+which may fail with only a warning.
+
+What each release publishes for Linux:
+
+| Release | Linux archives | Checksums |
+| --- | --- | --- |
+| `4.3.1` (current `latest`) | `hack-4.3.1-linux-x86_64.tar.gz` only | none outside the archive |
+| v5 prereleases (`5.0.0-next.N`) | `hack-<version>-linux-x86_64-compose.tar.gz` and `-linux-arm64-compose.tar.gz`, through `hack-next-install.sh` | `SHA256SUMS-linux`, `INSTALLER-SHA256SUMS` |
+
+## Agent guidance in cloud sessions
+
+A Hack plugin or skill installed on your own machine is not available in a cloud
+session: Codex does not sync personal skills, and Claude Code loads only
+the repository's `CLAUDE.md`, `.claude/` skills and settings. Commit the
+guidance with the code: `hack-next setup codex` writes Hack's Codex skills into
+the repository (`.codex/skills/`), and each page below gives the session hook,
+start script or `AGENTS.md` section to commit. Keep setup scripts in the
+repository too, and have the environment's form only call them.
+
+## Container images and Dev Container Feature
+
+v5 publishes multi-arch (`linux/amd64`, `linux/arm64`) OCI artifacts from
+releases:
+
+| Artifact | Prerelease tag (`next`) | Stable tag (v5.0.0+) | What is inside |
+| --- | --- | --- | --- |
+| Runtime image | `ghcr.io/hack-dance/hack:next` (and `hackdance/hack:next`) | `:latest` and `:<version>` | Plain Debian image with `hack`, `hack-lifecycle-supervisor`, `hack-config-compiler`, Docker CLI, Compose v2, `git`, `curl`, `tmux`. No daemon or gateway entrypoint. |
+| Slim image | `ghcr.io/hack-dance/hack:next-slim` (and `hackdance/hack:next-slim`) | `:slim` and `:<version>-slim` | `hack` + Bun for env and host commands without Docker (`HACK_EXECUTION_MODE=codex`). |
+| Dev Container Feature | `ghcr.io/hack-dance/hack/features/hack:1` (`"version": "next"`) | `"version": "latest"` or `"5.x"` | Checksum-verified `hack` install for glibc Linux (`x86_64`, `arm64`) dev containers. |
+
+Until `v5.0.0` ships on `main`, `:latest` still points to the legacy v4 remote
+image. Use `:next` / `:next-slim` (or pin a specific `5.0.0-next.N` tag) for v5
+prereleases. Where an environment builds from a Dockerfile, using a runtime image
+avoids the run-time install step because it ships `hack` directly rather than a
+`hack-next` channel.
 
 ## Pick your environment
 
-Each page says at the top whether it was run, when, and with which build.
-
-| Environment | Status | Page |
+| Environment | Verification scope | Page |
 | --- | --- | --- |
-| Any Linux machine with Docker | Verified 2026-11-19 (`next` at `6447491b33`) | [Any Linux machine with Docker](cloud-linux-docker.md) |
-| Dev containers (local) | Verified 2026-11-19 (`next` at `6447491b33`) | [Codespaces and dev containers](cloud-dev-containers.md) |
-| GitHub Codespaces | Not run yet | [Codespaces and dev containers](cloud-dev-containers.md) |
-| Claude Code on the web | Not run yet | [Claude Code on the web](cloud-claude-code.md) |
-| Cursor cloud agents | Not run yet | [Cursor cloud agents](cloud-cursor.md) |
-| boat.dev | Not run yet | [boat.dev](cloud-boat.md) |
-| Daytona | Not run yet | [Daytona](cloud-daytona.md) |
-| OpenAI Codex cloud | Not run yet; Docker not documented | [Codex cloud](cloud-codex.md) |
+| Any Linux machine with Docker | Verified in an Ubuntu 24.04 container with Docker Engine and Compose v2 | [Any Linux machine with Docker](cloud-linux-docker.md) |
+| Dev containers (local) | Verified with the Dev Container CLI and the Hack Dev Container Feature | [Codespaces and dev containers](cloud-dev-containers.md) |
+| GitHub Codespaces | Uses the same `devcontainer.json`; not verified live in Codespaces | [Codespaces and dev containers](cloud-dev-containers.md) |
+| Claude Code on the web | Verified in a local Ubuntu 24.04 container matching the documented environment | [Claude Code on the web](cloud-claude-code.md) |
+| Cursor cloud agents | Verified in a local privileged Ubuntu 24.04 container matching the documented setup | [Cursor cloud agents](cloud-cursor.md) |
+| OpenAI Codex cloud | Env-only setup verified in `codex-universal`; full stack requires Docker when available | [Codex cloud](cloud-codex.md) |
+| boat.dev | Based on provider documentation; reuses the Linux Docker setup script | [boat.dev](cloud-boat.md) |
+| Daytona | Based on provider documentation; reuses the root Docker start flow | [Daytona](cloud-daytona.md) |
 
-Not covered: Google Jules (read-only since 2026-11-11, closing 2026-12-31) and
-Cube Computer (closing 2026-12-20). Other sandboxes that document a Docker
-daemon include E2B, Modal (VM runtime), Vercel Sandbox, Cloudflare Sandbox and
-Coder. They have no page yet.
+Other sandboxes that provide a Docker daemon (such as E2B, Modal, Vercel
+Sandbox, Cloudflare Sandbox and Coder) can use the [Linux machine with Docker](cloud-linux-docker.md)
+guide as a starting point.
 
 ## What is the same everywhere
 
@@ -59,9 +126,13 @@ Coder. They have no page yet.
   shows.
 - **Provider preview URLs and forwarded ports** send their own host name. Hack's
   proxy has no route for it yet, so they do not show the app.
+- **Install at run time, not in an image:** run the installer in the
+  environment's setup or start step, as the scripts do. A `~/.hack-next`
+  installed during a Dockerfile build is refused at run time, because image
+  layers give its directory a new identity.
 - **Keep the proxy on loopback:** every recipe runs
-  `hack config set --global proxy.bind_address 127.0.0.1` before
-  `hack global install`. Without it, Hack's proxy listens on every interface,
+  `hack-next config set --global proxy.bind_address 127.0.0.1` before
+  `hack-next global install`. Without it, Hack's proxy listens on every interface,
   and anyone who can reach the machine's ports 80 and 443 can open the app,
   and with the opt-in logging stack on (`hack global up --logging`) also
   query Hack's log store (Loki, whose API has no authentication) and reach the
@@ -69,7 +140,10 @@ Coder. They have no page yet.
   unless you change it. Leave it unset only if you want that
   exposure and protect it yourself.
 - **Persistence:** running containers do not survive a sandbox stop or a
-  snapshot restore. Run `hack up` from the environment's start hook.
+  snapshot restore, and Hack's proxy does not restart by itself. Run
+  `hack-next global up` (or `global install`, which also starts it) and then
+  `hack-next up` from the environment's start hook. Without the proxy, `up`
+  can still report success while nothing answers on ports 80 and 443.
 
 For env-only use without containers (resolving values, running host commands),
 see [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
@@ -117,9 +191,10 @@ When something is missing, it stops with one line that says what and what to do
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `E_DOCKER_UNAVAILABLE` "This machine has no `docker` command…" | No Docker CLI on PATH. | Install Docker Engine and Docker Compose v2, or turn on the environment's Docker option. An environment that cannot run a container engine cannot start the project with Hack. |
+| `E_DOCKER_UNAVAILABLE` "This machine has no `docker` command…" | No Docker CLI on PATH. | Install Docker Engine and Docker Compose v2, or turn on the environment's Docker option. Where no container engine can run, `hack up` cannot start the project, but `hack env exec --service <service> -- <command>` still runs host commands with the project's env (see [Codex cloud](cloud-codex.md)). |
 | `E_PERMISSION` "Permission denied connecting to the Docker engine…" | Docker runs, but this user cannot open its socket. | Add the user to the `docker` group and start a new login session, or select a usable engine with `docker context use`. |
 | `E_DOCKER_UNAVAILABLE` "The Docker engine is not reachable…" | The CLI is there, but no engine answers (not started, or `DOCKER_HOST` points elsewhere). | Start the engine (in a container sandbox, `dockerd` must already run or be started by the environment's setup), then retry. |
 | `E_DOCKER_UNAVAILABLE` "…Hack needs the Docker Compose v2 plugin" | `docker compose version` fails. | Install the Compose plugin (`docker-compose-v2` or `docker-compose-plugin` on Ubuntu and Debian). |
 | `E_GLOBAL_INFRA_DOWN` "This project joins Hack's shared network hack-dev…" | A service that this `up` starts joins Hack's shared network, and `hack global install` has not run on this Docker engine yet. | Run `hack global install` once. Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped. |
+| `E_GLOBAL_INFRA_DOWN` "Global proxy is stopped (caddy, coredns)…" | Hack's proxy containers exist but are stopped, as after a sandbox restart or snapshot restore. `5.0.0-next.34` (which these pages install) and `5.0.0-next.35` do not refuse here: they start the project anyway, and nothing answers on ports 80 and 443. Later releases refuse. | Run `hack global up`, then retry. The setup scripts do this on every start. |
 | `E_ENV_KEY_MISSING` "Missing project env key at …" | The project has encrypted values and this checkout has no key. | Provide the same key as `HACK_ENV_SECRET_KEY` through the environment's secret settings, or copy `.hack.secret.key` from a checkout that has it. A new key cannot decrypt existing values. |

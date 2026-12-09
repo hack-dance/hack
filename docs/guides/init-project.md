@@ -10,7 +10,7 @@ hack open
 ```
 
 Notes:
-- `hack init` writes `.hack/` files (Compose + config).
+- `hack init` writes the native-format `.hack/hack.config.json` (`"schema_version": 1`, no Compose file) by default; pass `--compose` for the legacy Compose layout (`.hack/docker-compose.yml` + settings-only `.hack/hack.config.json`). `--native` stays accepted as a compatibility alias.
 - New projects default to `<project>.hack.local`. Set a different machine-wide
   suffix with `hack config set --global default_domain hack.gy` (or a dedicated
   domain suffix you control, such as `dev.example.com`), then run

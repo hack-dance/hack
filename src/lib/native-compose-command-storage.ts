@@ -425,3 +425,298 @@ export async function reconcileNativeComposeCommandStorage(opts: {
     });
   }
 }
+
+type SeedPorts = Ports & {
+  /** Container IDs carrying this instance's Compose project label. */
+  readonly workloads: (opts: {
+    readonly composeProject: string;
+    readonly signal: AbortSignal;
+  }) => Promise<readonly string[]>;
+};
+
+async function projectContainers(opts: {
+  readonly composeProject: string;
+  readonly signal: AbortSignal;
+}): Promise<readonly string[]> {
+  const text = await createNativeComposeProbe({ signal: opts.signal })([
+    "container",
+    "ls",
+    "-a",
+    "--no-trunc",
+    "--filter",
+    `label=com.docker.compose.project=${opts.composeProject}`,
+    "--format",
+    "{{json .ID}}",
+  ]);
+  return text.trim() === "" ? [] : text.trim().split("\n");
+}
+
+/** One target of a seed. `resume` means it was enrolled by an interrupted
+ * attempt of this same seed and was emptied before this fill. */
+export type NativeComposeSeedTarget = {
+  readonly name: string;
+  readonly storage: string;
+  readonly resume: boolean;
+};
+
+/**
+ * Seed a first generation's storage without starting any workload (HACK-2905).
+ *
+ * The generation's every declared volume is created and witness-enrolled
+ * exactly as a fresh native volume is: the same cold-absence check, the same
+ * `initial-create` admission and the same Docker provision. `fill` then copies
+ * data into each enrolled target, and the existing full re-proof runs on every
+ * target before the receipt commits the generation current and stopped.
+ *
+ * The receipt's pending operation is `seed` throughout. Seed has no workload
+ * ("effect") authority, and while it is pending every other operation refuses,
+ * including `down --recover`, so an enrolled target that may hold a partial
+ * copy is never mounted by a workload and never committed by another path.
+ *
+ * A crash leaves the pending seed. Running the seed again with the same
+ * generation resumes it: each already enrolled target is re-proved, emptied
+ * through `empty`, and filled again; a target never enrolled follows the fresh
+ * path. A seed whose enrollment outcome is unknown (an Expected witness or an
+ * unsettled helper journal) refuses to resume; only
+ * `abandonNativeComposeUnusedSeed` can then end it.
+ */
+export async function seedNativeComposeCommandStorage(opts: {
+  readonly store: NativeComposeGenerationStore;
+  readonly mutation: NativeComposeMutation;
+  readonly generation: NativeComposeGeneration;
+  readonly signal: AbortSignal;
+  readonly assertFresh: () => Promise<void>;
+  /** Fill one enrolled, empty target; resolve only after the copy is verified. */
+  readonly fill: (target: NativeComposeSeedTarget) => Promise<void>;
+  /** Remove every entry below an enrolled target's root; the root and its
+   * witness marker stay. Called only when resuming an interrupted seed. */
+  readonly empty: (target: NativeComposeSeedTarget) => Promise<void>;
+  readonly ports?: SeedPorts;
+}): Promise<"complete" | "uncertain"> {
+  const { store, mutation, generation, signal, assertFresh } = opts;
+  const engine = opts.ports?.engine ?? observeNativeComposeFileEngine;
+  const createCarrier =
+    opts.ports?.carrier ?? createNativeComposeDockerStorageXattrCarrier;
+  const names = opts.ports?.volumeNames ?? volumeNames;
+  const workloads = opts.ports?.workloads ?? projectContainers;
+  const initial = await store.loadCurrent();
+  const resume = initial.pending?.operation === "seed";
+  if (
+    initial.generation !== null ||
+    initial.beforeHooksPending ||
+    (initial.pending !== null && !resume) ||
+    (resume && initial.pending?.generationId !== generation.generationId)
+  ) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+  if (initial.storageWitnessesPending) {
+    throw new HackCliError({
+      code: "E_RECOVERY_REQUIRED",
+      message:
+        "An interrupted storage seed left a volume whose enrollment is unknown. Abandon the unused seed, then seed again. Values omitted.",
+    });
+  }
+  const document = await store.readGenerationDocument(generation);
+  const selected = nativeComposeDocumentStorage(document);
+  const enrolled = initial.storageWitnesses ?? [];
+  if (
+    selected.length === 0 ||
+    selected.some(
+      (volume) =>
+        volume.name !==
+        nativeComposeStorageVolumeName({
+          runtimeIdentity: store.identity.composeProject,
+          storage: volume.storage,
+        })
+    ) ||
+    (!resume &&
+      (enrolled.length > 0 || (initial.retainedStorage?.length ?? 0) > 0)) ||
+    enrolled.some(
+      (entry) =>
+        entry.state !== "enrolled" ||
+        entry.reference.version !== 3 ||
+        entry.admission !== "initial-create" ||
+        entry.generationId !== generation.generationId ||
+        !selected.some(
+          (volume) =>
+            volume.name === entry.name && volume.storage === entry.storage
+        )
+    )
+  ) {
+    return refuse();
+  }
+  const engineId = await engine({ signal });
+  const carrier = (): Promise<NativeComposeStorageXattrCarrier> =>
+    createCarrier({
+      store,
+      authority: mutation.materialAuthority,
+      engineId,
+      signal,
+      deadline: Date.now() + resolveNativeStorageTimeoutMs(),
+      originalCommandRecords: true,
+    });
+  // The pinned helper dependency is checked before any intent or volume.
+  await carrier();
+  const assertNoWorkload = async () => {
+    await engine({ expected: engineId, signal });
+    const found = await workloads({
+      composeProject: store.identity.composeProject,
+      signal,
+    });
+    if (found.length > 0) {
+      throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_STATE");
+    }
+  };
+  const assertAbsent = async (volume: Selection) => {
+    await assertFresh();
+    await engine({ expected: engineId, signal });
+    if ((await names(signal)).includes(volume.name)) {
+      return refuse();
+    }
+    await engine({ expected: engineId, signal });
+    await assertFresh();
+  };
+  if (!resume) {
+    for (const volume of selected) {
+      await assertAbsent(volume);
+    }
+  }
+  const proveAll = async () => {
+    const current = await store.loadCurrent();
+    if (current.storageWitnessesPending) {
+      throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+    }
+    const witnesses = current.storageWitnesses ?? [];
+    if (
+      witnesses.length !== selected.length ||
+      witnesses.some(
+        (entry) =>
+          entry.state !== "enrolled" ||
+          entry.reference.version !== 3 ||
+          entry.engineId !== engineId
+      )
+    ) {
+      return refuse();
+    }
+    for (const entry of witnesses) {
+      if (entry.state !== "enrolled") {
+        return refuse();
+      }
+      await verifyNativeComposeStorageXattrWitness({
+        authority: mutation.materialAuthority,
+        generation,
+        engineId,
+        reference: entry.reference,
+        carrier: await carrier(),
+      });
+    }
+  };
+  const result = await mutation.runEffect({
+    generation,
+    operation: "seed",
+    ...(resume ? { recoverPending: true } : {}),
+    assertFresh,
+    assertOwned: assertNoWorkload,
+    storageWitnesses: { kind: "directory-xattr", engineId, carrier },
+    effect: async () => {
+      let stage: NativeComposeEffectRefusal["stage"] = "storage-selection";
+      try {
+        for (const volume of selected) {
+          const existing = enrolled.find(
+            (entry) =>
+              entry.name === volume.name && entry.storage === volume.storage
+          );
+          const target = Object.freeze({ ...volume, resume: !!existing });
+          if (existing) {
+            // Effect entry re-proved this target's marker; its content may be
+            // a partial copy, so it is emptied before any fill.
+            stage = "storage-seed";
+            await opts.empty(target);
+          } else {
+            stage = "storage-cold-absence";
+            await assertAbsent(volume);
+            stage = "storage-dependency";
+            const enrollment = await prepareNativeComposeStorageXattrWitness({
+              authority: mutation.materialAuthority,
+              generation,
+              engineId,
+              volume,
+              admission: "initial-create",
+              assertAdmission: assertFresh,
+              carrier: await carrier(),
+            });
+            await enrollNativeComposeStorageXattrWitness({ enrollment });
+          }
+          stage = "storage-seed";
+          await assertNoWorkload();
+          await opts.fill(target);
+          await assertNoWorkload();
+        }
+        // The fill ran with write access to the target roots. Re-prove every
+        // marker before the receipt can name this generation current.
+        stage = "storage-verify";
+        await proveAll();
+        return { value: undefined, outcome: "complete" as const };
+      } catch (error) {
+        retainNativeComposeEffectRefusal(error, {
+          stage,
+          reason: nativeComposeEffectReason(error),
+        });
+        throw error;
+      }
+    },
+  });
+  return result.outcome;
+}
+
+/** Engine side of abandoning an unused seed: see
+ * `NativeComposeMutation.abandonUnusedSeed`. */
+export type NativeComposeUnusedSeedRemoval = (input: {
+  readonly identity: NativeComposeGenerationStore["identity"];
+  readonly generation: NativeComposeGeneration;
+  readonly targets: readonly {
+    readonly name: string;
+    readonly storage: string;
+    /** Engine birth of an enrolled target; null while enrollment was unknown. */
+    readonly createdAt: string | null;
+  }[];
+  readonly signal: AbortSignal;
+}) => Promise<void>;
+
+/**
+ * Remove only the volumes an uncommitted seed provisioned and return the
+ * instance to its fresh state (HACK-2905). The store proves from its journal
+ * that the seed never committed and that no other operation ran since it
+ * began; `remove` proves on the engine that each present target carries this
+ * seed's private provision record and that no container references it.
+ * Originals and every other volume are never selected. Rerunning after a
+ * crash is safe: an already removed target is absent.
+ */
+export async function abandonNativeComposeUnusedSeed(opts: {
+  readonly store: NativeComposeGenerationStore;
+  readonly mutation: NativeComposeMutation;
+  readonly signal: AbortSignal;
+  readonly assertFresh: () => Promise<void>;
+  readonly remove: NativeComposeUnusedSeedRemoval;
+}): Promise<void> {
+  const { store, mutation, signal } = opts;
+  await mutation.abandonUnusedSeed({
+    assertFresh: opts.assertFresh,
+    remove: async ({ generation, targets }) =>
+      await opts.remove({
+        identity: store.identity,
+        generation,
+        targets: targets.map((entry) =>
+          Object.freeze({
+            name: entry.name,
+            storage: entry.storage,
+            createdAt:
+              entry.state === "enrolled"
+                ? entry.reference.volume.createdAt
+                : null,
+          })
+        ),
+        signal,
+      }),
+  });
+}

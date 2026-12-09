@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 27] = [
+const FRAMES: [&str; 34] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -115,6 +115,13 @@ const FRAMES: [&str; 27] = [
     "config-add-option-empty",
     "config-services",
     "config-services-legacy",
+    "config-convert-panel",
+    "config-convert-blocked",
+    "config-convert-ready",
+    "config-convert-done",
+    "config-converted-read-only",
+    "config-quit-prompt",
+    "config-quit-stopped",
     "global-config",
     "global-config-invalid",
     "global-config-add-option",
@@ -200,6 +207,47 @@ fn setup(
         }
         return;
     }
+    if frame == "config-converted-read-only" {
+        // After Convert: the CLI pins hack.project.json, so it is shown
+        // read-only with Undo as the way back (HACK-2905).
+        let file = Path::new(ROOT).join(".hack/hack.project.json");
+        let mut converted = Buffer::from_text(&file, Format::Json, NATIVE);
+        converted.set_read_only(true);
+        app.config.file = file.clone();
+        app.config.buffers.insert(file, converted);
+        app.config.load = Load::Ready;
+        app.config.converted = true;
+        app.config.refresh_issues();
+        app.config.section = Section::Services;
+        return;
+    }
+    if let Some(state) = frame.strip_prefix("config-convert-") {
+        // Real CLI output, captured from scratch projects
+        // (`core/tests/fixtures/convert`).
+        use hack_desktop_core::config_edit::convert::{Preview, parse, parse_adoption};
+        macro_rules! fixture {
+            ($name:literal) => {
+                include_str!(concat!("../../../core/tests/fixtures/convert/", $name))
+            };
+        }
+        install(app, buffer(LEGACY));
+        app.config.section = Section::Overview;
+        app.config.convert = match state {
+            "blocked" => super::convert::Flow::Preview(Preview {
+                mapping: parse(fixture!("import-route-refused.json")),
+                conversion: Some(parse_adoption(fixture!("adopt-dry-no-instance.json"))),
+            }),
+            "ready" => super::convert::Flow::Preview(Preview {
+                mapping: parse(fixture!("import-volumes-refused.json")),
+                conversion: Some(parse_adoption(fixture!("adopt-dry-stop-ready.json"))),
+            }),
+            "done" => super::convert::Flow::Done {
+                at: SystemTime::now(),
+            },
+            _ => super::convert::Flow::Closed,
+        };
+        return;
+    }
     match frame {
         "config-source" | "config-form-syntax" => {
             let mut draft = buffer(NATIVE);
@@ -252,6 +300,43 @@ fn setup(
                 .expect("fixture edit");
             install(app, draft);
             app.config.section = Section::Lifecycle;
+        }
+        "config-quit-prompt" | "config-quit-stopped" => {
+            let mut draft = buffer(LEGACY);
+            let stopped = frame == "config-quit-stopped";
+            draft
+                .edit(Op::Set {
+                    path: JsonPath::parse("/lifecycle/up/before/1/command"),
+                    value: json!("bun run db:migrate:dev"),
+                })
+                .expect("fixture edit");
+            install(app, draft);
+            app.note_draft_owner(&config_path(Path::new(ROOT)));
+            app.config.section = Section::Lifecycle;
+            if stopped {
+                // Save all's save didn't land (a raced write): the quit was
+                // cancelled and Config shows the file, still dirty.
+                app.config.error = Some(super::quit::STOPPED.into());
+            } else {
+                // A second draft: the global file, waiting in the other pane.
+                let global = Path::new(super::global::FIXTURE_PATH);
+                let mut other = Buffer::from_text(
+                    global,
+                    Format::Json,
+                    "{\n  \"sessions\": { \"mux\": \"tmux\" }\n}\n",
+                );
+                other.set_text("{\n  \"sessions\": { \"mux\": \"none\" }\n}\n");
+                app.parked_config
+                    .buffers
+                    .insert(global.to_path_buf(), other);
+                app.draft_owners
+                    .insert(global.to_path_buf(), super::DraftOwner::Global);
+                let files = app.dirty_drafts().len();
+                app.quit = hack_desktop_core::config_edit::quit::Flow::Asking {
+                    intent: hack_desktop_core::config_edit::quit::Intent::Quit,
+                    files,
+                };
+            }
         }
         "config-saved" => {
             install(app, buffer(NATIVE));

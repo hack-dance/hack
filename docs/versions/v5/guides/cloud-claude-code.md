@@ -1,13 +1,11 @@
 # Claude Code on the web
 
-> **Not run yet.** This page follows the provider's documentation as read on
-> 2026-11-18 ([cloud environments](https://code.claude.com/docs/en/cloud-environments)).
-> The install step is the one in
-> [Any Linux machine with Docker](cloud-linux-docker.md#steps).
-
-Each cloud session is an Ubuntu 24.04 x86_64 VM that runs as root, with
-`docker`, `dockerd` and `docker compose` installed. The default network
-allowlist includes Docker Hub, `ghcr.io` and GitHub release downloads.
+Each Claude Code cloud session runs in an Ubuntu 24.04 x86_64 VM as root, with
+`docker`, `dockerd` and `docker compose` installed. (These steps were verified
+in a local Ubuntu 24.04 container matching the documented environment; check
+network proxy rules in your own cloud session.) Until 5.0 is stable, the
+hook installs the v5 prerelease as `hack-next`; see
+[the hub page](cloud-environments.md#until-50-is-stable-the-pages-install-the-v5-prerelease).
 
 ## Set up the environment
 
@@ -21,17 +19,27 @@ never reaches the VM, though, and gives programs only a placeholder that cannot
 decrypt anything. So for this key the environment variable is the only kind that
 works; use a non-production key.
 
-**Network access:** the default **Limited** with **Allow package managers**
-already covers Docker Hub, `ghcr.io` and GitHub release downloads.
+**Network access:** the default **Limited** with **Allow package managers**.
+Allow these hosts: `github.com`, `api.github.com` and
+`release-assets.githubusercontent.com` (Hack's installer and release),
+`registry-1.docker.io`, `auth.docker.io` and
+`production.cloudfront.docker.com` (Docker Hub image manifests and layer
+downloads). If a pull fails with `Filtered` or a 403 from the proxy, add the
+named host under **Allowed domains**. `hack-next global install` also tries to
+download mutagen from `github.com/mutagen-io`; when that fails it only warns.
 
-**Setup script** (optional; it runs once, before the environment's variables are
-set, and its result is cached): pre-pull large images so new sessions have them.
+**Setup script:** leave Hack out of it. The setup script's result is saved and
+restored for later sessions, and a `~/.hack-next` that comes back with a new
+directory identity is refused. Let the session hook install Hack instead. To
+save time on later sessions you may pre-pull the project's images there.
 
 **Session hook** in the repository's `.claude/settings.json`. It runs on every
 session start and resume, also in local sessions, so the script exits at once
-outside the cloud. It installs `hack` with the release installer on first start
-and starts the project:
+outside the cloud. Copy the `.claude/` folder from
+[`examples/cloud/claude-code`](https://github.com/hack-dance/hack/tree/next/examples/cloud/claude-code)
+into the repository, merging `settings.json` into yours:
 
+<!-- include: examples/cloud/claude-code/.claude/settings.json -->
 ```json
 {
   "hooks": {
@@ -53,28 +61,66 @@ and starts the project:
 
 `.claude/hack-up.sh`:
 
+<!-- include: examples/cloud/claude-code/.claude/hack-up.sh -->
 ```sh
 #!/bin/sh
-# Cloud sessions only; local sessions keep their own Hack setup.
+# SessionStart hook. Cloud sessions only; local sessions keep their own setup.
 [ "${CLAUDE_CODE_REMOTE:-}" = "true" ] || exit 0
 set -eu
 cd "$CLAUDE_PROJECT_DIR"
-[ -x "$HOME/.hack/bin/hack" ] || curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | HACK_INSTALL_NONINTERACTIVE=1 bash
-export PATH="$HOME/.hack/bin:$PATH"
+# Hack v5 prerelease until 5.0 is stable; see the page for the stable line.
+hack="$HOME/.hack-next/bin/hack-next"
+if ! "$hack" --version >/dev/null 2>&1; then
+  tmp=$(mktemp -d)
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+    --output "$tmp/hack-next-install.sh"
+  sh "$tmp/hack-next-install.sh"
+  rm -rf "$tmp"
+fi
 pgrep -x dockerd >/dev/null || (dockerd >/var/log/dockerd.log 2>&1 &)
 for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
-hack config set --global proxy.bind_address 127.0.0.1
-hack global install --no-interactive
-hack up --detach --no-interactive --json
+"$hack" config set --global proxy.bind_address 127.0.0.1
+"$hack" global install --no-interactive
+"$hack" up --detach --no-interactive --json
+# Health check: the project's address answers through Hack's proxy on loopback.
+host=$("$hack" open --json 2>/dev/null | sed -n 's|^ *"url": "https://\([^/"]*\).*|\1|p')
+for i in $(seq 1 30); do
+  code=$(curl --silent --insecure --noproxy '*' --resolve "$host:443:127.0.0.1" \
+    --connect-timeout 5 --max-time 10 \
+    --output /dev/null --write-out '%{http_code}' "https://$host/" || true)
+  case "$code" in 000|502|503|504) sleep 1 ;; *) break ;; esac
+done
+case "$code" in 000|502|503|504) echo "hack: https://$host did not answer (HTTP $code)" >&2; exit 1 ;; esac
+echo "hack: https://$host answers (HTTP $code)"
 ```
+
+Nothing in the install depends on Bun fetching packages: the installer uses
+`curl`, and the downloads Hack makes itself honor `HTTPS_PROXY`. The documented
+Bun proxy issue affects `bun install` in your project, not Hack. `dockerd`,
+started by the hook, inherits the session's proxy settings for image pulls.
+
+## Cloud credentials
+
+A browser sign-in cannot run here: Claude Code's documentation lists
+"Interactive auth like AWS SSO" as not supported in cloud sessions. For API
+keys and tokens it documents *network secrets*, which its proxy attaches to
+requests for the hosts you list, so the key stays outside the VM. It documents
+no OIDC or workload-identity federation; for private networks it points to
+self-hosted environments. See
+[cloud environments](https://code.claude.com/docs/en/cloud-environments).
 
 ## Check it
 
-Ask the session to run (with your project's host):
+The hook's output ends with `hack: https://<project host> answers (HTTP <code>)`.
+To check again, ask the session to run (with your project's host):
 
 ```sh
-curl --noproxy hello.hack.local --resolve hello.hack.local:443:127.0.0.1 -k https://hello.hack.local/
+curl --noproxy '*' --resolve myapp.hack.local:443:127.0.0.1 -k https://myapp.hack.local/
 ```
+
+`--noproxy '*'` matters here: the session's HTTPS proxy would otherwise get the
+request.
 
 ## Expected differences
 
@@ -83,8 +129,11 @@ curl --noproxy hello.hack.local --resolve hello.hack.local:443:127.0.0.1 -k http
 - Running containers do not survive a paused or reclaimed VM. The session hook
   starts them again.
 
-## Not known yet
+## Caveats
 
-Whether `dockerd` already runs at session start, and whether the VM allows
-binding ports 80 and 443. The first run should record both. Hooks do not run in
-sessions with several repositories; start one repository per session.
+In live Claude Code cloud sessions, verify that your session's network policy
+permits downloading `hack-dance/hack` release assets (GitHub's per-repository
+proxy can return HTTP 403 for unattached repositories), whether `dockerd` is
+already running at session start, and whether the VM allows binding ports 80
+and 443. Hooks do not run in sessions with several repositories; start one
+repository per session.

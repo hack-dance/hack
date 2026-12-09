@@ -24,7 +24,7 @@ use gpui_kit::{
 use hack_desktop_core::{
     config::ConfigTarget,
     config_edit::{
-        Buffer, DiskCheck, Format, JsonPath, MergeBlock, OpenError, Phase, SaveError, Saved,
+        Buffer, DiskCheck, Format, JsonPath, MergeBlock, Op, OpenError, Phase, SaveError, Saved,
         Section,
         clock::short_time,
         disk,
@@ -42,9 +42,12 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
+mod convert;
 mod global;
 mod lifecycle;
 mod overview;
+mod quit;
+pub(crate) use quit::DraftOwner;
 #[cfg(feature = "screenshots")]
 pub(crate) mod screenshots;
 mod services;
@@ -88,7 +91,7 @@ pub(crate) enum Mode {
     Source,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Selection {
     cli: Option<PathBuf>,
     root: PathBuf,
@@ -194,9 +197,19 @@ pub(crate) struct ConfigPane {
     settings_scroll: gpui_kit::ScrollHandle,
     /// The global `sessions.mux`, for "Overrides global".
     global_mux: settings::GlobalMux,
+    /// Convert to Hack config, for a legacy project.
+    convert: convert::Flow,
+    /// The open file is a converted project's `hack.project.json`, which
+    /// the CLI pins: it is shown read-only (HACK-2905).
+    converted: bool,
+    /// Not now: Overview's Convert panel is folded to the strip.
+    convert_dismissed: bool,
     /// The service row expanded in Services and routes, by name.
     expanded_service: Option<String>,
     service_inputs: Option<services::ServiceInputs>,
+    /// Focus the expanded service's Route host (`true`) or Image once its
+    /// inputs exist: Edit route or Edit service from the Services tab.
+    focus_service: Option<bool>,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -216,6 +229,12 @@ impl ConfigPane {
             buffers,
             ..Self::default()
         };
+    }
+
+    /// Services and routes shows `name` expanded (Edit service).
+    #[cfg(feature = "screenshots")]
+    pub(crate) fn edits_service(&self, name: &str) -> bool {
+        self.section == Section::Services && self.expanded_service.as_deref() == Some(name)
     }
 
     pub(crate) fn is_global(&self) -> bool {
@@ -242,6 +261,10 @@ impl ConfigPane {
         self.copies_task = None;
         if matches!(self.global_mux, settings::GlobalMux::Reading(_)) {
             self.global_mux = settings::GlobalMux::Unread;
+        }
+        // A preview's answer would land on the other pane: ask again.
+        if matches!(self.convert, convert::Flow::Checking(_)) {
+            self.convert = convert::Flow::Closed;
         }
     }
 
@@ -698,8 +721,15 @@ impl HackApp {
         self.config.checkout_untrusted = verdict.clone();
         // A file opened from Files that Hack doesn't read is only looked at.
         let viewing = self.config.viewing.is_some();
+        // Until HACK-2905 is fixed, a converted project's file must not
+        // change: the real CLI refuses `hack up` and Undo after any change,
+        // even the same valid edit written in place (same inode). So it is
+        // never saved; Undo conversion is the way back.
+        let converted = self.config.file.ends_with(PROJECT_FILE)
+            && hack_desktop_core::config_edit::convert::converted(&self.config.selection.root);
+        self.config.converted = converted;
         if let Some(buffer) = self.config.buffer_mut() {
-            buffer.set_read_only(verdict.is_some() || viewing);
+            buffer.set_read_only(verdict.is_some() || viewing || converted);
         }
     }
 
@@ -753,6 +783,7 @@ impl HackApp {
             .retain(|_, buffer| buffer.is_dirty() || !buffer.moved());
         if let Some(buffer) = self.config.buffers.get_mut(&file) {
             buffer.recheck_access();
+            self.note_draft_owner(&file);
             self.config.load = Load::Ready;
             self.config.editor = None;
             self.config.refresh_issues();
@@ -801,6 +832,7 @@ impl HackApp {
             if let Some(buffer) = self.config.buffers.get_mut(&file) {
                 buffer.recheck_access();
             }
+            self.note_draft_owner(&file);
             self.config.file = file;
             self.config.load = Load::Ready;
             self.config.editor = None;
@@ -846,6 +878,7 @@ impl HackApp {
         self.config.editor = None;
         match result {
             Ok(buffer) => {
+                self.note_draft_owner(&file);
                 self.config.buffers.insert(file, buffer);
                 self.config.load = Load::Ready;
                 self.refresh_checkout_trust();
@@ -1103,11 +1136,41 @@ impl HackApp {
         cx.notify();
     }
 
+    /// Env › Review in Config: show Config for `root`, the checkout whose
+    /// draft Env just patched, even if Config last showed another.
+    pub(crate) fn review_config_draft(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.set_tab(TAB, cx);
+        if self.config.selection.root != root {
+            let choice = self
+                .config
+                .choices
+                .iter()
+                .find(|(_, choice)| choice.root == root)
+                .map(|(_, choice)| choice.clone())
+                .unwrap_or_else(|| Selection {
+                    root: root.to_path_buf(),
+                    ..self.config.selection.clone()
+                });
+            self.select_config_target(choice, cx);
+        } else if self.config.viewing.is_some() {
+            // A file opened read-only from Files is on screen: go back to
+            // the config, which reuses the patched draft.
+            self.config.viewing = None;
+            self.config.viewing_reads = None;
+            self.config.editor = None;
+            self.open_config(cx);
+        }
+        cx.notify();
+    }
+
     fn select_config_target(&mut self, selection: Selection, cx: &mut Context<Self>) {
         if self.config.selection == selection || self.config.restarting {
             return;
         }
         self.config.selection = selection;
+        // A preview (or one being asked for) describes the checkout it was
+        // made for; Convert must never run it against another.
+        self.config.convert = convert::Flow::Closed;
         self.config.viewing = None;
         self.config.editor = None;
         self.config.saved_at = None;
@@ -1677,11 +1740,14 @@ impl HackApp {
     fn config_ready(&mut self, ui: &Ui, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bar = self.config_bar(ui, cx);
         let read_only = self.config.buffer().is_some_and(Buffer::read_only);
-        let body = if self.config.mode == Mode::Source {
+        let body = if self.config.convert.is_open() {
+            self.convert_view(ui, cx)
+        } else if self.config.mode == Mode::Source {
             self.config_source(ui, window, cx)
         } else {
             self.config_form(ui, window, cx)
         };
+        let strip = self.convert_strip(ui, cx);
         div()
             .flex()
             .flex_col()
@@ -1690,8 +1756,13 @@ impl HackApp {
             .px(space::S7)
             .child(bar)
             .when(self.config.global, |d| d.child(self.global_path_line(ui)))
+            .children(strip)
             .when_some(self.viewed_note(ui, cx), |d, note| d.child(note))
-            .when(read_only && self.config.viewing.is_none(), |d| {
+            .when(
+                read_only && self.config.viewing.is_none() && self.config.converted,
+                |d| d.child(self.converted_note(ui, cx)),
+            )
+            .when(read_only && self.config.viewing.is_none() && !self.config.converted, |d| {
                 let reason = self
                     .config
                     .checkout_untrusted
@@ -2991,6 +3062,128 @@ fn text_link(
         .underline()
         .cursor_pointer()
         .child(label.into())
+}
+
+/// Env › Declared by writes declarations through Config's draft, like any
+/// Form edit: the ops patch the text, nothing is saved, and Config's dock
+/// then shows the change for review and Save.
+impl HackApp {
+    /// The project pane, shown or parked.
+    fn project_config(&mut self) -> &mut ConfigPane {
+        if self.config.global {
+            &mut self.parked_config
+        } else {
+            &mut self.config
+        }
+    }
+
+    /// The project's draft of `file` if Config holds one, and whether it
+    /// has unsaved edits.
+    pub(crate) fn config_draft_text(&self, file: &Path) -> Option<(String, bool)> {
+        let pane = if self.config.global {
+            &self.parked_config
+        } else {
+            &self.config
+        };
+        pane.buffers
+            .get(file)
+            .map(|buffer| (buffer.draft().to_owned(), buffer.is_dirty()))
+    }
+
+    /// Patch the project's draft of `file`, opening the file first if Config
+    /// hasn't. `make` derives the ops from the draft text as it is now, so
+    /// they never rest on an older read. Nothing is written to disk; the
+    /// draft's CLI check is asked again. `Err` is a calm sentence; the
+    /// draft is then unchanged.
+    pub(crate) fn patch_config_draft(
+        &mut self,
+        file: &Path,
+        make: impl FnOnce(&str) -> Result<Vec<Op>, String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let shown = !self.config.global;
+        let pane = self.project_config();
+        if !pane.buffers.contains_key(file) {
+            let buffer = Buffer::open(file, Format::Json)
+                .map_err(|_| "Hack couldn't read hack.config.json. Nothing changed.".to_owned())?;
+            pane.buffers.insert(file.to_path_buf(), buffer);
+        }
+        let Some(buffer) = pane.buffers.get_mut(file) else {
+            return Err("Hack couldn't read hack.config.json. Nothing changed.".into());
+        };
+        // A clean draft may be older than the file (Config stops watching
+        // off its tab): take the disk's version first. A dirty one keeps the
+        // user's edits and Config's outside-change handling.
+        if !buffer.is_dirty() {
+            let _ = buffer.check_disk();
+        }
+        if buffer.read_only() || buffer.untrusted().is_some() {
+            return Err(
+                "Hack can't change hack.config.json in this checkout. Nothing changed.".into(),
+            );
+        }
+        if buffer.syntax_error().is_some() {
+            return Err("hack.config.json has a syntax error. Fix it in Config first.".into());
+        }
+        let ops = make(buffer.draft())?;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        buffer.edit_all(ops).map_err(|_| {
+            "Hack couldn't change hack.config.json this way. Nothing changed.".to_owned()
+        })?;
+        if pane.file == file {
+            pane.refresh_issues();
+            if shown {
+                // The edit reset the CLI answer; ask again, or Save would
+                // stay off until another edit.
+                self.queue_config_check(cx);
+            } else {
+                // Parked behind Global config: the check runs on return.
+                pane.recheck = Some(false);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Other views' tests reach the pane's drafts through these.
+#[cfg(all(test, feature = "screenshots"))]
+impl ConfigPane {
+    pub(crate) fn insert_draft(&mut self, buffer: Buffer) {
+        self.buffers.insert(buffer.path().to_path_buf(), buffer);
+    }
+
+    pub(crate) fn drafts(&self) -> &HashMap<PathBuf, Buffer> {
+        &self.buffers
+    }
+
+    /// Show `file` as the open config, as opening it would.
+    pub(crate) fn show_file(&mut self, file: &Path) {
+        self.file = file.to_path_buf();
+        self.load = Load::Ready;
+        self.refresh_issues();
+    }
+
+    /// Config shows this checkout.
+    pub(crate) fn set_root_for_test(&mut self, root: &Path) {
+        self.selection.root = root.to_path_buf();
+    }
+
+    /// A file opened read-only from Files is on screen.
+    pub(crate) fn set_viewing_for_test(&mut self, file: &Path) {
+        self.viewing = Some(file.to_path_buf());
+        self.file = file.to_path_buf();
+    }
+
+    pub(crate) fn is_viewing(&self) -> bool {
+        self.viewing.is_some()
+    }
+
+    /// A CLI check of the draft is queued or running.
+    pub(crate) fn check_pending(&self) -> bool {
+        self.check_task.is_some() || matches!(self.cli, CliState::Checking)
+    }
 }
 
 #[cfg(test)]

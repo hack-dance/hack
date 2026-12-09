@@ -7,7 +7,7 @@ import {
 } from "./ci-change-scope.ts";
 import { selectTests, type TestSelection } from "./ci-test-selection.ts";
 import { requiresWorkflowFull } from "./ci-workflow-guard.ts";
-import { classifyTestPools } from "./test-shard-plan.ts";
+import { classifyTestPools, POOLED_MACOS_SHARDS } from "./test-shard-plan.ts";
 
 export type PullRequestPlan = ReturnType<typeof scopeOutputs> & {
   readonly draft: boolean;
@@ -19,6 +19,8 @@ export type PullRequestPlan = ReturnType<typeof scopeOutputs> & {
   readonly docker_suite: boolean;
   readonly resource_e2e: boolean;
   readonly defer_macos: boolean;
+  /** The guest-protocol job keeps its macOS leg even when the plan defers macOS. */
+  readonly guest_macos: boolean;
   readonly build_smoke: boolean;
 };
 
@@ -54,6 +56,15 @@ function selectedCompilerHosts(opts: {
   );
 }
 
+/** Hosted `test shard i/8` jobs: the macOS pool's shards, then the Linux pool's. */
+const TEST_SHARDS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
+const MACOS_TEST_SHARDS = TEST_SHARDS.filter(
+  (shard) => shard <= POOLED_MACOS_SHARDS
+);
+const LINUX_TEST_SHARDS = TEST_SHARDS.filter(
+  (shard) => shard > POOLED_MACOS_SHARDS
+);
+
 /** Main and explicit release qualification retain every compiler architecture. */
 export function fullPushPlan(
   opts: { readonly releaseHosts?: boolean } = {}
@@ -63,18 +74,19 @@ export function fullPushPlan(
     compiler_hosts: JSON.stringify(compilerHosts(opts.releaseHosts !== false)),
     draft: false,
     test_files: "",
-    test_shards: "[1,2,3,4,5,6,7,8]",
+    test_shards: JSON.stringify(TEST_SHARDS),
     selection_mode: "full",
     docker_suite: true,
     resource_e2e: true,
     defer_macos: false,
+    guest_macos: true,
     build_smoke: true,
   };
 }
 
 /** Inputs copied/compiled by the candidate job, including its qualification scripts. */
 export function touchesCandidate(path: string): boolean {
-  return /^(?:tests\/models\/tla\/guest-execution\/|packages\/(?:runtime-core|hack-vm-(?:agent|protocol)|config-compiler|relay-guest)\/|hack-local$|scripts\/(?:build-hack-local|native-|.*candidate|.*provider)|mise\.toml$|\.github\/|(?:.*\/)?(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?)$)/.test(
+  return /^(?:tests\/models\/tla\/guest-execution\/|packages\/(?:runtime-core|hack-vm-(?:agent|protocol)|hack-vmm|hack-image-store|config-compiler|relay-guest)\/|hack-local$|scripts\/(?:build-hack-local|native-|.*candidate|.*provider)|mise\.toml$|\.github\/|(?:.*\/)?(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?)$)/.test(
     path
   );
 }
@@ -86,12 +98,35 @@ export function touchesCompilerHost(path: string): boolean {
   );
 }
 
+/**
+ * Guest crates whose macOS guest-protocol leg stays on for ready PRs, with or
+ * without a ci:mac label (HACK-3131). Markdown-only changes are exempt.
+ */
+export function touchesMacGuestCrate(path: string): boolean {
+  return (
+    /^packages\/(?:hack-vmm|hack-image-store|hack-vm-protocol)\//.test(path) &&
+    !path.endsWith(".md")
+  );
+}
+
+/** Ready PRs keep the macOS guest-protocol leg for guest crate changes. */
+function keepsGuestMacos(opts: {
+  readonly mac: boolean;
+  readonly draft: boolean;
+  readonly changed: readonly string[] | null;
+}): boolean {
+  return (
+    opts.mac ||
+    (!opts.draft && opts.changed?.some(touchesMacGuestCrate) === true)
+  );
+}
+
 /** Rust crate inputs retain Linux checks even when the PR defers macOS. */
 export function touchesRustInput(path: string): boolean {
   return (
     /^tests\/models\/tla\/guest-execution\//.test(path) ||
     /^packages\/relay-guest\//.test(path) ||
-    (/^packages\/(?:runtime-core|config-compiler|hack-vm-(?:agent|protocol))\//.test(
+    (/^packages\/(?:runtime-core|config-compiler|hack-vm-(?:agent|protocol)|hack-vmm|hack-image-store)\//.test(
       path
     ) &&
       !path.endsWith(".md"))
@@ -172,8 +207,8 @@ export async function planPullRequest(opts: {
   const e2e =
     !opts.draft &&
     (integration || (full && !dockerExempt) || opts.e2e === true);
-  const macos = mac && pools.macos.length > 0 ? [1, 2, 3] : [];
-  const linux = [4, 5, 6, 7, 8];
+  const macos = mac && pools.macos.length > 0 ? MACOS_TEST_SHARDS : [];
+  const linux = LINUX_TEST_SHARDS;
   const allJobs = full;
   const compiler = selectedCompilerHosts({
     draft: opts.draft,
@@ -206,6 +241,11 @@ export async function planPullRequest(opts: {
     docker_suite: e2e && coarse.suite,
     resource_e2e: full || opts.changed?.some(touchesResourceInventory) === true,
     defer_macos: !mac,
+    guest_macos: keepsGuestMacos({
+      mac,
+      draft: opts.draft,
+      changed: opts.changed,
+    }),
     build_smoke: !opts.draft && (integration || full),
   };
 }

@@ -1,0 +1,308 @@
+{
+  "report_version": 1,
+  "complete": false,
+  "adoption": "not_performed",
+  "fields": [
+    {
+      "document": "compose",
+      "pointer": "/name",
+      "line": 1,
+      "column": 1,
+      "status": "exact",
+      "code": "exact",
+      "target": "/name"
+    },
+    {
+      "document": "compose",
+      "pointer": "/networks",
+      "line": 15,
+      "column": 1,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/networks/hack-dev",
+      "line": 16,
+      "column": 3,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/networks/hack-dev/external",
+      "line": 17,
+      "column": 5,
+      "status": "refused",
+      "code": "unsupported_network_policy"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services",
+      "line": 2,
+      "column": 1,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db",
+      "line": 11,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/db"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/command",
+      "line": 13,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/db/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/command/0",
+      "line": 13,
+      "column": 15,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/db/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/command/1",
+      "line": 13,
+      "column": 21,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/db/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/command/2",
+      "line": 13,
+      "column": 27,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/db/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/image",
+      "line": 12,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/db/image"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/volumes",
+      "line": 14,
+      "column": 5,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/db/volumes/0",
+      "line": 14,
+      "column": 15,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web",
+      "line": 3,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command",
+      "line": 5,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/0",
+      "line": 5,
+      "column": 15,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/1",
+      "line": 5,
+      "column": 22,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/2",
+      "line": 5,
+      "column": 28,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/image",
+      "line": 4,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/image"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels",
+      "line": 6,
+      "column": 5,
+      "status": "refused",
+      "code": "one_shot_label_contract_unsupported"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels/caddy",
+      "line": 7,
+      "column": 7,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels/caddy.reverse_proxy",
+      "line": 8,
+      "column": 7,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/labels/caddy.tls",
+      "line": 9,
+      "column": 7,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/networks",
+      "line": 10,
+      "column": 5,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/networks/0",
+      "line": 10,
+      "column": 16,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/networks/1",
+      "line": 10,
+      "column": 26,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/volumes",
+      "line": 18,
+      "column": 1,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "compose",
+      "pointer": "/volumes/data",
+      "line": 19,
+      "column": 3,
+      "status": "refused",
+      "code": "unsupported_field"
+    },
+    {
+      "document": "config",
+      "pointer": "/dev_host",
+      "line": 3,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/dev_host"
+    },
+    {
+      "document": "config",
+      "pointer": "/name",
+      "line": 2,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/name"
+    },
+    {
+      "document": "config",
+      "pointer": "/oauth",
+      "line": 4,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/oauth"
+    },
+    {
+      "document": "config",
+      "pointer": "/oauth/enabled",
+      "line": 5,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/oauth/enabled"
+    },
+    {
+      "document": "config",
+      "pointer": "/oauth/tld",
+      "line": 6,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/oauth/tld"
+    },
+    {
+      "document": "config",
+      "pointer": "/worktree",
+      "line": 8,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/worktree"
+    },
+    {
+      "document": "config",
+      "pointer": "/worktree/auto_branch",
+      "line": 9,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/worktree/auto_branch"
+    }
+  ]
+}

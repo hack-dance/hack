@@ -8,6 +8,7 @@ import {
   checkLegacyProjectAgentArtifacts,
   checkLegacyUserAgentArtifacts,
 } from "../agents/legacy-artifacts.ts";
+import { nativeAuthoredImageFormRefusals } from "../backends/native-authored-images.ts";
 import {
   describeNativeDiskBytes,
   readNativeDiskUsage,
@@ -71,7 +72,10 @@ import {
   probeDaemonApi,
   resolveDaemonAutostartAccess,
 } from "../daemon/client.ts";
-import { resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import {
   resolveSystemdUnitPath,
@@ -115,6 +119,7 @@ import {
   adoptedProjectNotApplicableResults,
   type DoctorAdoptedProject,
   findDoctorAdoptedProject,
+  findDoctorNativeFormatProject,
   preflightDoctorProject,
 } from "../lib/doctor-adopted-project.ts";
 import {
@@ -162,6 +167,11 @@ import {
   NATIVE_BUILDER_CHECK,
   type NativeBuilderReport,
 } from "../lib/doctor-native-builder.ts";
+import {
+  NATIVE_START_CAPACITY_CHECK,
+  type NativeStartCapacityReport,
+  nativeStartCapacityCheck,
+} from "../lib/doctor-native-capacity.ts";
 import {
   AMD64_EMULATION_CHECK,
   type Amd64EmulationReport,
@@ -254,6 +264,10 @@ import {
   getMutagenPath,
 } from "../lib/mutagen.ts";
 import {
+  nativeAuthoredImageRefusalCode,
+  nativeAuthoredImageRefusalText,
+} from "../lib/native-authored-image-references.ts";
+import {
   inspectNativeCaTrust,
   type NativeCaDoctorDependencies,
   repairNativeCaTrust,
@@ -264,6 +278,7 @@ import {
   readNativeComposeDocument,
   readNativePlatformModes,
 } from "../lib/native-compose-backend-features.ts";
+import { NativeConfigCompilerError } from "../lib/native-config-compiler.ts";
 import {
   NATIVE_DATA_CHECK,
   type NativeDataReport,
@@ -286,6 +301,7 @@ import {
   type NativeProcessReport,
   nativeProcessCheckFromCompose,
 } from "../lib/native-process-wrappers.ts";
+import { prepareNativeProjectSelection } from "../lib/native-project-validation.ts";
 import { isLinux, isMac } from "../lib/os.ts";
 import { readPrivateEnvFile } from "../lib/private-env-file.ts";
 import {
@@ -366,6 +382,7 @@ import {
 import { type DisplayStatusItem, display } from "../ui/display.ts";
 import { getFzfPath } from "../ui/fzf.ts";
 import { getGumPath } from "../ui/gum.ts";
+import { validatedEngine } from "./config-validate.ts";
 import { resolveSystemdSummary } from "./daemon-systemd.ts";
 import {
   type DevPerformanceReport,
@@ -432,6 +449,8 @@ interface CheckResult {
   readonly devPerformance?: DevPerformanceReport;
   /** Native pool idleness: state, graph count and memory; no paths. */
   readonly nativePool?: NativePoolReport;
+  /** Whether the native VM would boot now: host numbers and closed reasons. */
+  readonly nativeStartCapacity?: NativeStartCapacityReport;
   /** A count of build services and the image builder's closed state. */
   readonly nativeBuilder?: NativeBuilderReport;
 }
@@ -671,6 +690,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "native ca repair",
       "native https route",
       NATIVE_POOL_IDLE_CHECK,
+      NATIVE_START_CAPACITY_CHECK,
     ]),
   },
   {
@@ -947,6 +967,7 @@ async function runDoctorAudit(
     : await preflightDoctorProject({
         startDir: resolveDoctorStartDir(args.options.path),
       });
+  assertDoctorModesApplyTo(adopted, args.options);
   const mappingResult = await maybeRunNativeMappingRecovery(args);
   if (mappingResult !== null) {
     return mappingResult;
@@ -1808,6 +1829,15 @@ async function handleNativeDoctor(opts: {
       { timeoutMs: 15_000 }
     )
   );
+  // HACK-3001: what a refused start would say, before the user tries one.
+  results.push(
+    await runCheck(
+      progress,
+      NATIVE_START_CAPACITY_CHECK,
+      () => checkNativeStartCapacity({ runtime: opts.runtime }),
+      { timeoutMs: 25_000 }
+    )
+  );
   if (opts.browser.url) {
     results.push(
       await runCheck(
@@ -1901,6 +1931,13 @@ async function handleNativeDoctor(opts: {
       )
     );
   }
+  results.push(
+    ...(await nativeFormatProjectChecks({
+      ...opts,
+      progress,
+      legacyProject: nativeProject !== null,
+    }))
+  );
   await appendNativeMachineChecks({ ...opts, progress, results });
   results.push(
     ...(await checkTempAliasesOnMac({
@@ -2097,6 +2134,43 @@ async function checkNativePoolIdle(opts: {
 }
 
 /**
+ * Whether the native runtime would boot its VM now (HACK-3001). Both requests
+ * are read-only. A running VM is not probed: a start joins it without a
+ * capacity check, and the probe would count the VM's own memory against it.
+ */
+async function checkNativeStartCapacity(opts: {
+  readonly runtime: NativeRuntimeSelection;
+}): Promise<CheckResult> {
+  const ask = async (args: readonly string[]): Promise<unknown> => {
+    try {
+      // invokeNativeRuntime bounds the child itself (SIGKILL at its timeout).
+      return await invokeNativeRuntime({
+        runtime: opts.runtime,
+        cwd: process.cwd(),
+        args: [...args],
+        timeoutMs: 10_000,
+      });
+    } catch {
+      return null;
+    }
+  };
+  const status = await ask(["runtime", "status", "--json"]);
+  const running =
+    isRecord(status) &&
+    status.phase === "running" &&
+    status.process_alive === true;
+  return {
+    ...nativeStartCapacityCheck({
+      running,
+      probe: running
+        ? null
+        : await ask(["runtime", "probe", "--profile", "development", "--json"]),
+    }),
+    scope: "machine",
+  };
+}
+
+/**
  * Native doctor's `--migrate-env-config`: the same project-file migration as
  * Compose doctor, including its consent for git-tracked files. It needs no
  * Docker and no native runtime.
@@ -2280,6 +2354,8 @@ export type DoctorJsonCheck = DoctorMetadata & {
   readonly devPerformance?: DevPerformanceReport;
   /** Present only on the native pool idle machine check. */
   readonly nativePool?: NativePoolReport;
+  /** Present only on the native start capacity machine check. */
+  readonly nativeStartCapacity?: NativeStartCapacityReport;
   /** Present only on the native image builder check: a count and a closed state. */
   readonly nativeBuilder?: NativeBuilderReport;
 };
@@ -2313,6 +2389,7 @@ const DOCTOR_REPORT_FIELDS = [
   "nativeSource",
   "devPerformance",
   "nativePool",
+  "nativeStartCapacity",
   "nativeBuilder",
 ] as const satisfies readonly (keyof CheckResult)[];
 
@@ -3571,6 +3648,8 @@ async function checkProjectEnvOverlayWarnings({
       projectDir: ctx.projectDir,
       envName: undefined,
       serviceNames,
+      // Doctor only looks; it never resolves an external reference.
+      external: "omit",
     });
     if (!modern || modern.unknownScopes.length === 0) {
       return {
@@ -4272,12 +4351,14 @@ async function findComposeEnvAtRestProject(opts: {
   const adopted = await selectLegacyComposeAdoptedRoot({
     cwd: opts.startDir,
   }).catch(() => null);
-  return adopted
-    ? {
-        projectDir: join(adopted, HACK_PROJECT_DIR_PRIMARY),
-        projectDirName: HACK_PROJECT_DIR_PRIMARY,
-      }
-    : null;
+  if (adopted) {
+    return {
+      projectDir: join(adopted, HACK_PROJECT_DIR_PRIMARY),
+      projectDirName: HACK_PROJECT_DIR_PRIMARY,
+    };
+  }
+  // A native-format project can carry an earlier generated override too.
+  return await findDoctorNativeFormatProject(opts).catch(() => null);
 }
 
 /**
@@ -4496,11 +4577,146 @@ async function runAdoptedProjectChecks(opts: {
       () => checkSecretsHygiene({ startDir: opts.startDir }),
       { timeoutMs: 10_000 }
     ),
-    ...adoptedProjectNotApplicableResults().map((result) => ({
+    ...(adopted.source === "native-format"
+      ? [
+          await runCheck(progress, NATIVE_CONFIG_CHECK, () =>
+            checkNativeFormatConfig(adopted)
+          ),
+        ]
+      : []),
+    ...adoptedProjectNotApplicableResults(adopted.source).map((result) => ({
       ...result,
       durationMs: 0,
     })),
   ];
+}
+
+/**
+ * Native doctor's project checks for a native-format project (HACK-2923):
+ * its file validates, its env key, and its source size. The legacy project
+ * checks above need Compose inputs it does not have.
+ */
+async function nativeFormatProjectChecks(opts: {
+  readonly progress: DoctorProgress;
+  readonly runtime: Parameters<typeof checkNativeSourceSize>[0]["runtime"];
+  readonly startDir: string;
+  readonly machine: boolean;
+  readonly legacyProject: boolean;
+}): Promise<TimedCheckResult[]> {
+  if (opts.machine || opts.legacyProject) {
+    return [];
+  }
+  const project = await findDoctorNativeFormatProject({
+    startDir: opts.startDir,
+  });
+  if (!project) {
+    return [];
+  }
+  return [
+    await runCheck(opts.progress, NATIVE_CONFIG_CHECK, () =>
+      checkNativeFormatConfig(project)
+    ),
+    await runCheck(
+      opts.progress,
+      ENV_KEY_CHECK,
+      () => checkEnvKeyAtRoot({ projectRoot: project.projectRoot }),
+      { timeoutMs: 5000 }
+    ),
+    await runCheck(
+      opts.progress,
+      NATIVE_SOURCE_CHECK,
+      () =>
+        checkNativeSourceSize({
+          runtime: opts.runtime,
+          projectRoot: project.projectRoot,
+        }),
+      { timeoutMs: 25_000 }
+    ),
+  ];
+}
+
+/**
+ * `--domain-migration`, `--native-run-mapping` and `--native-cleanup` inspect
+ * Compose-format or legacy native run state. A native-format project has
+ * neither, so each refuses with that reason instead of the legacy-reader
+ * refusal (HACK-2923).
+ */
+function assertDoctorModesApplyTo(
+  project: DoctorAdoptedProject | null,
+  options: {
+    readonly domainMigration?: unknown;
+    readonly nativeRunMapping?: unknown;
+    readonly nativeCleanup?: unknown;
+  }
+): void {
+  if (project?.source !== "native-format") {
+    return;
+  }
+  const mode = [
+    ["--domain-migration", options.domainMigration],
+    ["--native-run-mapping", options.nativeRunMapping],
+    ["--native-cleanup", options.nativeCleanup],
+  ].find(([, value]) => value !== undefined)?.[0];
+  if (mode) {
+    throw new CliUsageError(
+      `hack doctor ${mode} inspects Compose-format or legacy native project state; this project is native-format, so it has none. Run hack doctor without ${mode}.`
+    );
+  }
+}
+
+/** `native config`: a native-format project's file validates (HACK-2923). */
+const NATIVE_CONFIG_CHECK = "native config";
+
+export async function checkNativeFormatConfig(
+  project: DoctorAdoptedProject
+): Promise<CheckResult> {
+  try {
+    const prepared = await prepareNativeProjectSelection({
+      startDir: project.projectRoot,
+    });
+    if (
+      prepared.result.ok &&
+      (await validatedEngine({
+        file: undefined,
+        startDir: project.projectRoot,
+      })) === "native"
+    ) {
+      // As `hack config validate` decides it for the selected native engine
+      // (HACK-3008): only an image `hack up` refuses before it starts
+      // anything (a reference form, or a pull_policy) is reported.
+      const images = await nativeAuthoredImageFormRefusals({
+        plan: prepared.result.plan,
+        projectRoot: project.projectRoot,
+      });
+      if (images.length > 0) {
+        return {
+          name: NATIVE_CONFIG_CHECK,
+          status: "warn",
+          message: `${nativeAuthoredImageRefusalCode(images)}: ${images.map(nativeAuthoredImageRefusalText).join(" ")} Run hack config validate for details.`,
+        };
+      }
+    }
+    if (prepared.result.ok) {
+      return {
+        name: NATIVE_CONFIG_CHECK,
+        status: "ok",
+        message: `${project.nativeFile ?? project.projectDir} is valid.`,
+      };
+    }
+    return {
+      name: NATIVE_CONFIG_CHECK,
+      status: "warn",
+      message: `${project.nativeFile ?? project.projectDir} does not validate (${prepared.result.diagnostics.length} problem(s)). Run hack config validate for details.`,
+    };
+  } catch (error: unknown) {
+    const code =
+      error instanceof NativeConfigCompilerError ? ` (${error.code})` : "";
+    return {
+      name: NATIVE_CONFIG_CHECK,
+      status: "warn",
+      message: `Could not validate the native file${code}. Run hack config validate for details.`,
+    };
+  }
 }
 
 /**
@@ -4511,7 +4727,10 @@ async function runAdoptedProjectChecks(opts: {
 async function findDoctorLegacyProjectContext(
   startDir: string
 ): Promise<Awaited<ReturnType<typeof findProjectContext>>> {
-  if (await findDoctorAdoptedProject({ startDir })) {
+  if (
+    (await findDoctorAdoptedProject({ startDir })) ||
+    (await findDoctorNativeFormatProject({ startDir }))
+  ) {
     return null;
   }
   return await findProjectContext(startDir);
@@ -5124,6 +5343,25 @@ export function doctorEnvCleanupCandidates(opts: {
   ].sort((left, right) => left.localeCompare(right));
 }
 
+/**
+ * A project whose inputs are not Compose inputs doctor may read: an adoption
+ * owns them, or the project is native-format (HACK-2923).
+ */
+async function findDoctorOwnedProject(
+  startDir: string
+): Promise<DoctorAdoptedProject | null> {
+  return (
+    (await findDoctorAdoptedProject({ startDir })) ??
+    (await findDoctorNativeFormatProject({ startDir }))
+  );
+}
+
+function doctorOwnedProjectStep(project: DoctorAdoptedProject): string {
+  return project.source === "native-format"
+    ? "Leave the native-format project's file to 'hack config validate' and its editor; --fix changes none of it."
+    : "Leave the adopted Compose project's inputs, retained containers and adoption state to 'hack config adopt'; --fix changes none of them.";
+}
+
 export async function buildDoctorRemediationPlanLines(opts: {
   readonly startDir: string;
   readonly migrateEnvConfig: boolean;
@@ -5132,14 +5370,12 @@ export async function buildDoctorRemediationPlanLines(opts: {
     "Review and repair global Docker networks, CoreDNS, CA, host TLS env, and daemon drift where needed.",
   ];
 
-  const adopted = await findDoctorAdoptedProject({ startDir: opts.startDir });
+  const adopted = await findDoctorOwnedProject(opts.startDir);
   const project = adopted ? null : await findProjectContext(opts.startDir);
   // Generated files and env values at rest are checked for either kind.
   const target = adopted ?? project;
   if (adopted) {
-    steps.push(
-      "Leave the adopted Compose project's inputs, retained containers and adoption state to 'hack config adopt'; --fix changes none of them."
-    );
+    steps.push(doctorOwnedProjectStep(adopted));
   }
   if (project) {
     steps.push(
@@ -5276,7 +5512,7 @@ async function maybeUntrackGeneratedFiles(opts: {
   // An adopted project gets the git-index change and the root key entry only:
   // its `.hack/` belongs to the adoption, and the legacy `.hack/.gitignore`
   // writer refuses it as native input (HACK-1311).
-  const adopted = await findDoctorAdoptedProject({ startDir: opts.startDir });
+  const adopted = await findDoctorOwnedProject(opts.startDir);
   const project = adopted ?? (await findProjectContext(opts.startDir));
   if (!project) {
     return;
@@ -5888,7 +6124,7 @@ async function resolveDaemonReportForDoctorFix(): Promise<
   const daemonStatus = await readDaemonStatus({ paths: daemonPaths });
   const probe = daemonStatus.socketExists
     ? await probeDaemonApi({
-        socketPath: daemonPaths.socketPath,
+        socketPath: resolveActiveDaemonSocketPath({ paths: daemonPaths }),
         timeoutMs: 500,
       })
     : { reachable: false, compatible: false, version: null };

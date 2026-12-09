@@ -27,13 +27,13 @@ const {
   fixture,
   artifacts,
   failure,
-  macTest,
+  nativeHostTest,
   holdSecondFrontendPlan,
   holdFirstPaneQuery,
   groupEnded,
 } = createNativeAuthoredStartHarness();
 
-macTest(
+nativeHostTest(
   "startup keeps the native failure when missing receipt inspection also refuses",
   async () => {
     const selected = await fixture({ failBeforeReceipt: true });
@@ -55,7 +55,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-1300: a planner image refusal retains nothing and never reaches serve",
   async () => {
     // The native planner now refuses a repository@digest or tag image with the
@@ -93,7 +93,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "unscoped native frontend binds the canonical project namespace",
   async () => {
     const selected = await fixture({ branch: null });
@@ -120,7 +120,7 @@ macTest(
 );
 
 for (const cleanup of ["live", "missing", "foreign-id"] as const) {
-  macTest(
+  nativeHostTest(
     `native frontend ${cleanup} cleanup cannot retire ready mapping or startup intent`,
     async () => {
       const selected = await fixture({ cleanup });
@@ -157,7 +157,70 @@ for (const cleanup of ["live", "missing", "foreign-id"] as const) {
   );
 }
 
-macTest(
+// HACK-2962: with the command line's `exitOnOwnerLost`, a settled owner whose
+// run a fresh inspection still shows ends the frontend as a crash would, with
+// its records and admission lock in place. An inspection that refuses (no
+// journal) or returns a foreign receipt proves nothing about the run: the hook
+// is not called and the start refuses with "retained", as the tests above
+// (which pass no hook) show for all three.
+for (const cleanup of ["live", "missing", "foreign-id"] as const) {
+  nativeHostTest(
+    `native frontend ${cleanup} cleanup with the owner-lost exit: ${
+      cleanup === "live" ? "exits as a crash would" : "still refuses, no exit"
+    }`,
+    async () => {
+      const selected = await fixture({ cleanup });
+      const runs = join(
+        selected.scope.projectDir,
+        ".internal",
+        "native-authored-runs"
+      );
+      let kept: string[] | undefined;
+      await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run,
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+          exitOnOwnerLost: async () => {
+            kept = (await readdir(runs)).sort();
+            // The real exit never returns; the seam throws instead.
+            throw new Error("ended as a crash would");
+          },
+        }),
+        "retained"
+      );
+      if (cleanup === "live") {
+        const names = kept ?? [];
+        for (const suffix of [
+          ".admission.lock",
+          ".start.json",
+          ".live-stop.json",
+        ]) {
+          expect(names.some((name) => name.endsWith(suffix))).toBe(true);
+        }
+      } else {
+        expect(kept).toBeUndefined();
+      }
+      // Either way the run's records are kept and a second start refuses.
+      expect(await loadNativeAuthoredProjectRun(selected.scope)).not.toBeNull();
+      const retained = await artifacts(selected.scope);
+      expect(retained).toHaveLength(4);
+      expect(retained.some((name) => name.endsWith(".live-stop.json"))).toBe(
+        true
+      );
+      await failure(
+        serveNativeAuthoredProject({
+          ...selected,
+          run: "9".repeat(32),
+          startupTimeoutMs: STARTUP_TIMEOUT_MS,
+        }),
+        "retained"
+      );
+    }
+  );
+}
+
+nativeHostTest(
   "native frontend admission blocks a second consumer across the ready callback",
   async () => {
     const selected = await fixture();
@@ -190,7 +253,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "private source selection failure after reservation retains intent without spawning the consumer",
   async () => {
     const selected = await fixture({ changeDuringPlan: true });
@@ -209,7 +272,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "compiler-selected literal-only environment does not acquire private delivery",
   async () => {
     const selected = await fixture({ noManaged: true });
@@ -225,7 +288,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "native frontend keeps the original startup deadline through input acquisition",
   async () => {
     const selected = await fixture();
@@ -242,7 +305,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "caller selection mutation cannot redirect an admitted native frontend",
   async () => {
     const selected = await fixture();
@@ -273,7 +336,7 @@ macTest(
   }
 );
 
-if (process.platform !== "darwin") {
+if (process.platform !== "darwin" && process.platform !== "linux") {
   test("unsupported native frontend platform refuses before compiler inputs or provider work", async () => {
     const selected = await fixture();
     await failure(
@@ -289,7 +352,7 @@ if (process.platform !== "darwin") {
   });
 }
 
-macTest(
+nativeHostTest(
   "failed up.before records known completion and starts no native consumer or later hook",
   async () => {
     const selected = await fixture({ finiteHooks: true, failBefore: true });
@@ -317,7 +380,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "malformed unnormalized host processes refuse before any hook or native operation",
   async () => {
     const selected = await fixture({ finiteHooks: true, persistent: true });
@@ -336,7 +399,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "Source5 supervised persistent process spans ready and ordinary down without private argv values",
   async () => {
     const selected = await fixture({ finiteHooks: true, hostProcesses: true });
@@ -381,7 +444,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "Source5 failed up.before leaves no host intent or mux effect",
   async () => {
     const selected = await fixture({
@@ -412,7 +475,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "Source5 cancellation after readiness settles exact host processes before retiring hooks",
   async () => {
     const selected = await fixture({ finiteHooks: true, hostProcesses: true });
@@ -441,7 +504,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "a retained no-host stop record blocks startup before compiler or provider work",
   async () => {
     const selected = await fixture();
@@ -483,7 +546,7 @@ macTest(
 // after the host processes started and before the startup intent exists must
 // stop them. Their teardown freshness check used the startup inputs, bound to
 // the aborted startup signal, so it always refused and left the groups running.
-macTest(
+nativeHostTest(
   "HACK-1458: cancellation after host processes start and before reservation stops them",
   async () => {
     const selected = await fixture({ finiteHooks: true, hostProcesses: true });
@@ -527,7 +590,7 @@ macTest(
 // before its ready record left the launched group running: teardown required
 // a ready record, and recovery never converts a bare launch intent into
 // authority. The launch now ends what it started through its session token.
-macTest(
+nativeHostTest(
   "HACK-1458: cancellation during the host process launch ends the launched group",
   async () => {
     const selected = await fixture({ finiteHooks: true, hostProcesses: true });

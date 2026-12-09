@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 /// Cap for control frames (spec 4.2). Frames that carry private input arrive in a
 /// later slice with their own, larger cap.
 pub const CONTROL_FRAME_LIMIT: usize = 128 * 1024;
+/// Cap for `graph.exec` replies: stdout and stderr are each bounded to 1 MiB
+/// before base64 encoding, so a valid response envelope stays under 4 MiB.
+pub const EXEC_RESPONSE_FRAME_LIMIT: usize = 4 * 1024 * 1024;
 /// Time for the rest of a frame once its first byte arrived, and for a whole write.
 pub const FRAME_DEADLINE: Duration = Duration::from_secs(2);
 

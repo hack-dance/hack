@@ -16,14 +16,17 @@
 //!   outside-change handling.
 //! - [`validate`]: syntax, local checks and the CLI check.
 //! - [`diff`]: line counts and the patch a Reload copies.
+//! - [`quit`]: quitting or closing the window with unsaved drafts.
 
 pub mod buffer;
 pub mod clock;
+pub mod convert;
 pub mod diff;
 pub mod disk;
 pub mod json;
 pub mod lifecycle;
 pub mod patch;
+pub mod quit;
 pub mod sections;
 pub mod services;
 pub mod settings;

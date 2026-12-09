@@ -132,13 +132,12 @@ fn native(
     let mut terminal = Terminal::open()?;
     let ingress = Instant::now();
     let (leash, payload) = Leash::receive(frontend)?;
-    if options.native && !payload.is_empty() {
-        return Err(refused());
-    }
     let managed = if payload.is_empty() {
         None
     } else {
-        if options.expected_container.is_none() {
+        // A Compose-format exec pins its container; a native authored exec is bound
+        // by its owner's exact review (`plan`) and run instead (HACK-2944).
+        if options.expected_container.is_none() != options.native {
             return Err(refused());
         }
         Some(managed_environment::receive_interactive_bytes(
@@ -158,7 +157,16 @@ fn native(
     let admission = if options.native {
         #[cfg(feature = "native-config-plan")]
         {
-            super::native::foreground::interactive(candidate, options, console_size, &leash)
+            if let Some(managed) = &managed {
+                super::service_exec::selected_fresh_values(managed, options.service)?;
+            }
+            super::native::foreground::interactive(
+                candidate,
+                options,
+                console_size,
+                &leash,
+                managed.is_some(),
+            )
         }
         #[cfg(not(feature = "native-config-plan"))]
         {

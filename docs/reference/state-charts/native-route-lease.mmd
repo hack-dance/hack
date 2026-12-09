@@ -1,0 +1,28 @@
+stateDiagram-v2
+    [*] --> OwnerReady
+    OwnerReady --> Recorded: Record
+    Recorded --> Requested: Request [recorded]
+    Requested --> Held: Grant
+    Held --> Announced: Announce [held]
+    OwnerReady --> Removed: Remove
+    Recorded --> Removed: Remove
+    Requested --> Removed: Remove
+    Held --> Removed: Remove
+    Announced --> Removed: Remove
+    Removed --> Released: Release [removed]
+    Released --> Cleared: Clear
+    Cleared --> Retired: Retire [released]
+    Removed --> Retired: Retire [no lease]
+    Retired --> [*]
+
+    note right of Requested
+      FrontLost at any state:
+      the record stays, hack down
+      releases by identity
+    end note
+
+    class Announced ok
+    class Held live
+    class Recorded,Requested wait
+    class Removed,Released,Cleared idle
+    class Retired ok

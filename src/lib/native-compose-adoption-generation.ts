@@ -52,6 +52,7 @@ import {
   planLegacyComposeSourceBindAdoption,
 } from "./native-compose-adoption-plan.ts";
 import {
+  LegacyAdoptionInternalOverrideChangedError,
   readSavedLegacyComposeAdoptionProjection,
   savedLegacyComposeEnvOverrideChanged,
 } from "./native-compose-adoption-projection.ts";
@@ -71,6 +72,7 @@ import {
   type Anchor,
   type Artifact,
   type Checkout,
+  type EditedArtifact,
   type FileIdentity,
   type Publication,
   type Receipt,
@@ -224,7 +226,9 @@ type Code =
   | "E_LEGACY_ADOPTION_UNSUPPORTED"
   | "E_LEGACY_ADOPTION_CANCELLED"
   | "E_LEGACY_ADOPTION_DEADLINE"
-  | "E_LEGACY_ADOPTION_LITERAL_ENV";
+  | "E_LEGACY_ADOPTION_LITERAL_ENV"
+  | "E_LEGACY_ADOPTION_EDITED"
+  | "E_LEGACY_ADOPTION_INTERNAL_OVERRIDE";
 /** Fixed diagnostics never retain source values, resource facts, compiler output or abort reasons. */
 export class LegacyComposeAdoptedGenerationError extends Error {
   readonly code: Code;
@@ -245,6 +249,17 @@ export class LegacyComposeAdoptedGenerationError extends Error {
           "Legacy adoption operation reached its caller deadline before it could finish; values omitted.",
         E_LEGACY_ADOPTION_LITERAL_ENV:
           "Legacy adoption refused: this generation is bound to a .hack/.internal/compose.env.override.yml that holds literal env values written by an earlier Hack version, and publishing it would keep them on disk. Run 'hack config adopt --recover --rollback' to release it. Values omitted.",
+        // The active .hack/hack.project.json bytes differ from the published
+        // candidate (HACK-2905). It names only what works today; the
+        // `--finish` change adds its own way out to this sentence.
+        E_LEGACY_ADOPTION_EDITED:
+          "This project was converted with hack config adopt and its file changed. Run hack config adopt --rollback to go back; it keeps your edited file in Hack's adoption archive and prints its path.",
+        // Hack's internal Compose override, which `hack up` keeps in Hack's
+        // home and the saved proof binds, differs from the bound file
+        // (HACK-2967). Rollback releases it, so the sentence names rollback
+        // in both forms: plain from `active`, `--recover` from a pending one.
+        E_LEGACY_ADOPTION_INTERNAL_OVERRIDE:
+          "Legacy adoption source changed: Hack's internal Compose override for this project (compose-overrides/<project>/@base.yml in Hack's home) no longer matches the file this adoption bound, so adopted commands refuse. Rollback does not read that file: with the project's containers stopped, run 'hack config adopt --rollback', or 'hack config adopt --recover --rollback' if a switch is pending. Values omitted.",
       }[code]
     );
     this.name = "LegacyComposeAdoptedGenerationError";
@@ -319,6 +334,21 @@ export function legacyAdoptionProbePhaseMs(opts: {
     opts.timeoutMs ?? LEGACY_ADOPTION_PROBE_PHASE_MAX_MS,
     LEGACY_ADOPTION_PROBE_PHASE_MAX_MS,
     remaining
+  );
+}
+
+/**
+ * The one clock of a routed publication or rollback: from its first read to its
+ * last routing proof. Each runs many inspection phases under that clock (every
+ * owner recheck inside the proof is a phase of its own), so a caller that names
+ * no bound gets the largest phase clock, not the default of a single phase.
+ * With the single-phase default, `hack config adopt --rollback` of a routed
+ * project ran out of time on a real engine with nothing changed (HACK-2967).
+ */
+function routingProofBudgetMs(ctx: Context): number {
+  return Math.min(
+    ctx.timeoutMs ?? LEGACY_ADOPTION_PROBE_PHASE_MAX_MS,
+    LEGACY_ADOPTION_PROBE_PHASE_MAX_MS
   );
 }
 
@@ -404,6 +434,8 @@ function recordPublicationRefusal(
           reason = "legacy-busy";
           break;
         case "E_LEGACY_ADOPTION_CHANGED":
+        case "E_LEGACY_ADOPTION_EDITED":
+        case "E_LEGACY_ADOPTION_INTERNAL_OVERRIDE":
           reason = "legacy-changed";
           break;
         case "E_LEGACY_ADOPTION_UNSUPPORTED":
@@ -668,6 +700,10 @@ export type LegacyComposeAdoptedGeneration = {
     readonly volumes: number;
   };
 };
+/** HACK-2905: where rollback kept a changed `.hack/hack.project.json`, if any. */
+export type LegacyComposeRollbackResult = {
+  readonly archivedEdit: string | null;
+};
 export type LegacyComposeAdoptedGenerationStore = {
   /** Self-acquires source and the existing binding; callers cannot supply resource names or identity claims. */
   readonly prepare: (opts?: {
@@ -684,7 +720,11 @@ export type LegacyComposeAdoptedGenerationStore = {
     readonly generation: LegacyComposeAdoptedGeneration;
     readonly binary?: string;
   }) => Promise<void>;
-  readonly rollback: () => Promise<void>;
+  /**
+   * Restores the held originals. A changed active candidate is archived, not
+   * refused; the result names its private archive path (never its contents).
+   */
+  readonly rollback: () => Promise<LegacyComposeRollbackResult>;
   /**
    * Read-only, lock-free hint for a refusal message: true when a `switching`
    * publication's bound env override was moved or changed since preparation
@@ -696,7 +736,7 @@ export type LegacyComposeAdoptedGenerationStore = {
   readonly repairPublication: (opts: {
     readonly action: "complete" | "rollback";
     readonly binary?: string;
-  }) => Promise<void>;
+  }) => Promise<LegacyComposeRollbackResult>;
   /** Private exact original source/candidate/binding; neither lease nor preparation performs engine effects. */
   readonly withLease: <T>(opts: {
     readonly generation: LegacyComposeAdoptedGeneration;
@@ -1064,6 +1104,120 @@ function requireRetainedClaimContext(opts: {
     refuse();
   }
 }
+type LoadedInputs = Awaited<ReturnType<typeof readInputs>>;
+/**
+ * A read that takes its Docker facts from `observed` and still reads source,
+ * receipt and claim authority from disk. `observed` is a complete read this
+ * process finished under the same lock, with nothing since but read-only
+ * admission, Hack's own claim write or its private receipt commit: none of
+ * them changes a Docker fact, the saved manifest or the runtime configuration.
+ * It never replaces the read nearest an effect.
+ */
+async function readWithObservation<T>(
+  ctx: Context,
+  observed: {
+    readonly binding: LegacyComposeVerifiedBinding;
+    readonly runtimeConfig: unknown;
+    readonly manifestText: string;
+  },
+  read: (current: Context) => Promise<T>
+): Promise<T> {
+  if (retainedRouteObservations.has(ctx)) {
+    refuse();
+  }
+  // A context copy must not snapshot the caller's remaining proof budget.
+  const current: Context = {
+    ...ctx,
+    get timeoutMs() {
+      return ctx.timeoutMs;
+    },
+  };
+  let active = true;
+  const assertActive = () => {
+    cancelled(current.signal);
+    if (!active) {
+      refuse();
+    }
+  };
+  retainedRouteObservations.set(current, {
+    binding: observed.binding,
+    runtimeConfig: observed.runtimeConfig,
+    assertActive,
+    assertManifest: (meta) => {
+      assertActive();
+      if (JSON.stringify(meta) !== observed.manifestText) {
+        refuse();
+      }
+    },
+  });
+  try {
+    return await read(current);
+  } finally {
+    active = false;
+  }
+}
+function observationOf(loaded: LoadedInputs) {
+  return {
+    binding: loaded.inputs.binding,
+    runtimeConfig: loaded.manifest.runtimeConfig,
+    manifestText: JSON.stringify(loaded.manifest),
+  };
+}
+/**
+ * The Docker facts a routed generation was saved with, for the lock-free load
+ * only. Its text is pinned by the receipt and equals a fresh observation or
+ * the next locked read refuses. Only the fields that load uses are narrowed.
+ */
+function savedRoutedBinding(value: unknown): LegacyComposeVerifiedBinding {
+  if (
+    !(
+      isRecord(value) &&
+      value.binding_version === 14 &&
+      typeof value.engineId === "string" &&
+      typeof value.composeProject === "string" &&
+      Array.isArray(value.containers) &&
+      Array.isArray(value.volumes) &&
+      isRecord(value.routing) &&
+      isRecord(value.routing.ingress) &&
+      typeof value.routing.ingress.proxyId === "string" &&
+      typeof value.routing.ingress.networkId === "string"
+    )
+  ) {
+    refuse();
+  }
+  return value as unknown as LegacyComposeVerifiedBinding;
+}
+/**
+ * The lock-free load of a routed generation: saved files, the receipt and the
+ * route claims, with the Docker facts the generation was saved with. Every
+ * caller then takes the lock, and its first read there is a complete fresh one
+ * before anything is written or run (HACK-2986). Other families keep the full
+ * read.
+ */
+async function loadSavedActive(ctx: Context, selected: Anchor) {
+  const saved = await json(
+    join(ctx.generationsRoot, selected.id, "manifest.json")
+  );
+  if (
+    !sameFile(saved.info, selected.manifest) ||
+    hash(saved.text) !== selected.manifest.hash
+  ) {
+    refuse();
+  }
+  const meta = manifest(saved.value, ctx.root, selected.id);
+  if (meta.adoption_generation_version !== 14) {
+    return await readInputs(ctx, selected, false, "saved");
+  }
+  return await readWithObservation(
+    ctx,
+    {
+      binding: savedRoutedBinding(meta.binding),
+      runtimeConfig: meta.runtimeConfig,
+      manifestText: JSON.stringify(meta),
+    },
+    async (current) => await readInputs(current, selected, false, "saved")
+  );
+}
 async function assertRetainedRouteState(
   ctx: Context,
   loaded: Awaited<ReturnType<typeof readInputs>>,
@@ -1074,14 +1228,18 @@ async function assertRetainedRouteState(
   ) => Promise<Awaited<ReturnType<typeof readInputs>>>,
   entryObserved = false,
   refusalStage?: LegacyComposePublicationRefusal["stage"]
-): Promise<void> {
+): Promise<Awaited<ReturnType<typeof readInputs>>> {
   const binding = loaded.inputs.binding;
   if (binding.binding_version !== 14 || retainedRouteObservations.has(ctx)) {
     refuse();
   }
-  // The caller just completed this full resource proof. Only read-only admission
-  // or an uncommitted receipt staging write may intervene. Scoped observations
-  // recheck source/receipt authority; exit still performs a full fresh binding.
+  // The caller just completed this full resource proof. Only read-only admission,
+  // an uncommitted receipt staging write, or Hack's own private receipt commit
+  // and route claim release (rollback, which hands over the previous proof's
+  // exit observation) may intervene: none of them changes a Docker fact, the
+  // saved manifest or the runtime configuration, which is all an observation
+  // carries. Scoped observations recheck source/receipt/claim authority from
+  // disk; exit still performs a full fresh binding.
   const first = entryObserved ? loaded : await assertOwner(ctx);
   if (
     first.manifest.id !== loaded.manifest.id ||
@@ -1142,7 +1300,9 @@ async function assertRetainedRouteState(
   }
   // The original context performs a complete fresh binding/runtime proof again,
   // including foreign resources, final volumes and inventories, before success.
-  await assertOwner(ctx);
+  // It is this proof's last read, directly before the caller's commit or
+  // release, and the observation a directly following proof may enter with.
+  return await assertOwner(ctx);
 }
 function selectedMapper(routing: boolean, basic: boolean) {
   if (routing) {
@@ -1161,6 +1321,22 @@ function selectedPlanner(routing: boolean, basic: boolean) {
     return planLegacyComposeRetainedBasicBuildAdoption;
   }
   return planLegacyComposeAdoption;
+}
+/**
+ * The saved projection read. A changed internal override keeps its own code
+ * and sentence; every other refusal stays the projection's value-free error.
+ */
+async function readSavedProjection(
+  opts: Parameters<typeof readSavedLegacyComposeAdoptionProjection>[0]
+) {
+  try {
+    return await readSavedLegacyComposeAdoptionProjection(opts);
+  } catch (error: unknown) {
+    if (error instanceof LegacyAdoptionInternalOverrideChangedError) {
+      refuse("E_LEGACY_ADOPTION_INTERNAL_OVERRIDE");
+    }
+    throw error;
+  }
 }
 /**
  * `envOverride: "released"` is rollback's read only: rollback never reads,
@@ -1294,7 +1470,7 @@ async function readInputs(
       meta.adoption_generation_version === 14 ||
       meta.adoption_generation_version === 3 ||
       meta.adoption_generation_version === 4
-        ? await readSavedLegacyComposeAdoptionProjection(projectionOpts)
+        ? await readSavedProjection(projectionOpts)
         : undefined;
     if (!(mapped.candidate && planned.intent)) {
       refuse();
@@ -1383,7 +1559,15 @@ async function readInputs(
         observed
       );
       try {
-        const attempt = await claims.reopen(meta.routingClaims);
+        // One scan of the claim journals per read. The held check reads every
+        // journal a reopen reads and returns the attempt it proved, so the
+        // attempt is compared from the scan that also proved the tokens. Only
+        // a release in progress, which no longer holds them, reopens instead.
+        const current = preparing ? undefined : await publicationState(ctx);
+        const attempt =
+          current?.routingHandoff === "releasing"
+            ? await claims.reopen(meta.routingClaims)
+            : await claims.assertHeld(meta.routingClaims);
         if (
           attempt.reference.generationIdentity !== selected.id ||
           JSON.stringify(attempt.hostnames) !==
@@ -1396,10 +1580,6 @@ async function readInputs(
             )
         ) {
           refuse();
-        }
-        const current = preparing ? undefined : await publicationState(ctx);
-        if (current?.routingHandoff !== "releasing") {
-          await claims.assertHeld(meta.routingClaims);
         }
       } finally {
         await claims.close();
@@ -1451,7 +1631,7 @@ async function readInputs(
     );
     await recheckDirectories([held]);
     if (projection) {
-      await readSavedLegacyComposeAdoptionProjection(projectionOpts);
+      await readSavedProjection(projectionOpts);
     }
     if (selectedBranch) {
       await acquireLegacyComposeBranch({
@@ -1506,6 +1686,8 @@ async function save(
   expected: Receipt,
   opts?: {
     readonly beforeCommit?: () => Promise<void>;
+    /** Called once the rename has replaced the receipt, before any later check. */
+    readonly committed?: () => void;
     readonly publication?: true;
   }
 ): Promise<Receipt> {
@@ -1513,6 +1695,8 @@ async function save(
   const publication = opts?.publication === true;
   let stage: LegacyComposePublicationRefusal["stage"] =
     "publication-save-active-context";
+  // The staged write this save created, until its rename commits it.
+  let uncommitted: string | undefined;
   try {
     await ctx.check();
     stage = "publication-save-active-previous";
@@ -1528,6 +1712,7 @@ async function save(
     const temporary = join(ctx.stateRoot, `${token()}.receipt`);
     stage = "publication-save-active-staging";
     await writeExclusive(temporary, JSON.stringify(value));
+    uncommitted = temporary;
     const staged = await readPrivate(temporary, STATE_LIMIT);
     stage = "publication-save-active-staged-context";
     await ctx.check();
@@ -1555,6 +1740,8 @@ async function save(
     }
     stage = "publication-save-active-rename";
     await rename(temporary, ctx.receiptPath);
+    uncommitted = undefined;
+    opts?.committed?.();
     stage = "publication-save-active-sync";
     await ctx.directories.at(-2)?.file.sync();
     stage = "publication-save-active-published";
@@ -1572,6 +1759,12 @@ async function save(
     ctx.receiptSnapshots.set(result, published);
     return result;
   } catch (error: unknown) {
+    if (uncommitted !== undefined) {
+      // A refused save commits nothing and leaves nothing staged: `beforeCommit`
+      // is the only proof some callers run before this write. The refusal
+      // itself is what the caller sees, whether or not the discard succeeds.
+      await unlink(uncommitted).catch(() => undefined);
+    }
     if (publication) {
       recordPublicationRefusal(error, stage);
     }
@@ -1680,10 +1873,37 @@ function preparedManifestVersion(opts: {
     opts.files
   );
 }
+/** Ends a preparation's live route claim attempt: kept when its receipt was saved. */
+async function settleRouteAttempt(
+  claims: NativeComposeRouteClaims | undefined,
+  attempt: NativeComposeRouteAttempt | undefined,
+  saved: boolean
+) {
+  try {
+    if (!saved && attempt) {
+      await claims?.rollback(attempt);
+    }
+  } finally {
+    await claims?.close();
+  }
+}
+/**
+ * A new generation folder and, for a routed project, its route claim.
+ *
+ * A routed preparation's claim is held by a live attempt that only this call's
+ * claim store can roll back, and no receipt names it until the caller saves
+ * one. The caller owns that attempt after a return: it calls `settle` exactly
+ * once, with whether the receipt that names the generation was committed.
+ * `settle(false)` rolls the claim back; both close the claim store. A refusal
+ * inside this call rolls the claim back itself.
+ */
 async function prepare(
   ctx: Context,
   binary: string | undefined
-): Promise<Anchor> {
+): Promise<{
+  readonly generation: Anchor;
+  readonly settle: (saved: boolean) => Promise<void>;
+}> {
   const binding = await acquireLegacyComposeAdoptionPreparationBinding({
     projectRoot: ctx.root,
     requestedBranch: ctx.requestedBranch,
@@ -1865,23 +2085,41 @@ async function prepare(
     await held.file.sync();
     await ctx.directories.at(-1)?.file.sync();
     await recheckDirectories([held]);
-    await binding.assertFresh({ projectRoot: ctx.root, signal: ctx.signal });
+    // A routed preparation wrote only its own generation folder and route
+    // claim since the complete read before them, so this recheck keeps its
+    // source, layout and projection checks and takes no Docker read
+    // (HACK-2986).
+    const recheck =
+      acquired.binding.binding_version === 14
+        ? binding.assertSourceFresh
+        : binding.assertFresh;
+    await recheck({ projectRoot: ctx.root, signal: ctx.signal });
     await ctx.check();
     if (routeAttempt) {
       await routeClaims?.assertHeld(routeAttempt.reference);
-      await binding.assertFresh({ projectRoot: ctx.root, signal: ctx.signal });
+      // Only the claim read came since the recheck above, and the caller's
+      // complete read of the new generation follows with the claim still
+      // able to roll back (HACK-2987). This recheck takes no Docker read.
+      await binding.assertSourceFresh({
+        projectRoot: ctx.root,
+        signal: ctx.signal,
+      });
       await ctx.check();
     }
     prepared = true;
-    return { id, manifest: { ...fileIdentity(written), hash: hash(text) } };
+    const claims = routeClaims;
+    const attempt = routeAttempt;
+    return {
+      generation: {
+        id,
+        manifest: { ...fileIdentity(written), hash: hash(text) },
+      },
+      settle: (saved) => settleRouteAttempt(claims, attempt, saved),
+    };
   } finally {
     try {
-      try {
-        if (!prepared && routeAttempt) {
-          await routeClaims?.rollback(routeAttempt);
-        }
-      } finally {
-        await routeClaims?.close();
+      if (!prepared) {
+        await settleRouteAttempt(routeClaims, routeAttempt, false);
       }
     } finally {
       await held.file.close();
@@ -2132,10 +2370,166 @@ async function restoreOriginal(
   await holding.file.sync();
   await requireOriginal(ctx, location.active, location);
 }
+const ACTIVE_CANDIDATE = ".hack/hack.project.json";
+/** Rollback's distinct archive name for a changed active candidate (HACK-2905). */
+const EDITED_CANDIDATE = "originals/native.edited";
+type ActiveCandidate =
+  /** Same bytes, same pinned dev/ino. */
+  | { readonly kind: "pinned"; readonly native: Artifact }
+  /** Same bytes in a new private file, e.g. an editor's rename-over save. */
+  | { readonly kind: "drifted"; readonly native: Artifact }
+  /** Different bytes in a regular, singly linked, caller-owned file. */
+  | { readonly kind: "edited"; readonly record: EditedArtifact };
+/** Exact identity and content of an edited candidate or its archive. */
+function editedRecord(info: Stats, bytes: Uint8Array): EditedArtifact {
+  return {
+    ...fileIdentity(info),
+    hash: createHash("sha256").update(bytes).digest("hex"),
+    mode: info.mode,
+    nlink: 1,
+  };
+}
+function sameEdited(
+  left: EditedArtifact | undefined,
+  right: EditedArtifact | undefined
+): boolean {
+  if (!(left && right)) {
+    return left === right;
+  }
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.hash === right.hash &&
+    left.mode === right.mode &&
+    left.nlink === right.nlink
+  );
+}
+/** Reads a regular, singly linked, caller-owned file (O_NOFOLLOW) as a record. */
+async function observeEdited(
+  ctx: Context,
+  path: string
+): Promise<EditedArtifact> {
+  const read = await readNativeConfigImportSourceFile({
+    path,
+    signal: ctx.signal,
+  });
+  if (read.info.uid !== process.getuid?.() || read.info.nlink !== 1) {
+    refuse();
+  }
+  return editedRecord(read.info, read.bytes);
+}
+/** The archive must be exactly the journaled edit, never any file there. */
+async function requireJournaledEdit(
+  ctx: Context,
+  path: string,
+  record: EditedArtifact | undefined
+) {
+  if (!(record && sameEdited(await observeEdited(ctx, path), record))) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+}
+/**
+ * Classifies the published `.hack/hack.project.json` against its pin
+ * (HACK-2905). Only content identity decides "same configuration": identical
+ * bytes in a new inode are `drifted` and still must be a private file (one
+ * link, mode 0600, owner, O_NOFOLLOW), exactly as the pinned read requires.
+ * Changed bytes are `edited` when the file is a regular, singly linked,
+ * caller-owned file; a symlink, an extra link or a missing file refuses.
+ * Never returns or logs file contents.
+ */
+async function classifyActiveCandidate(
+  ctx: Context,
+  native: Artifact
+): Promise<ActiveCandidate> {
+  const path = join(ctx.root, ACTIVE_CANDIDATE);
+  const read = await readNativeConfigImportSourceFile({
+    path,
+    signal: ctx.signal,
+  });
+  if (read.info.uid !== process.getuid?.()) {
+    refuse();
+  }
+  if (createHash("sha256").update(read.bytes).digest("hex") !== native.hash) {
+    return { kind: "edited", record: editedRecord(read.info, read.bytes) };
+  }
+  const pinned = await readPrivate(path, NATIVE_CONFIG_INPUT_LIMIT);
+  if (hash(pinned.text) !== native.hash) {
+    refuse("E_LEGACY_ADOPTION_EDITED");
+  }
+  const observed = { ...fileIdentity(pinned.info), hash: native.hash };
+  return {
+    kind: sameFile(pinned.info, native) ? "pinned" : "drifted",
+    native: observed,
+  };
+}
+/**
+ * Re-pins an identical-bytes active candidate whose identity drifted
+ * (HACK-2905). Callers hold the generation mutation lock; the receipt is
+ * re-read here and the observation is repeated before the atomic journal
+ * commit, so a concurrent change refuses instead of being pinned. Only an
+ * `active` publication, or a `rolling-back` one whose staged
+ * `native.publish` is gone, has a singly linked active candidate to re-pin.
+ * Every other pin (originals, staged/held candidates, the private snapshot,
+ * env inputs) keeps its exact identity.
+ */
+async function repinActiveCandidate(
+  ctx: Context,
+  state: Receipt
+): Promise<Receipt> {
+  const publication = state.publication;
+  if (
+    !(
+      publication?.native &&
+      (publication.phase === "active" || publication.phase === "rolling-back")
+    )
+  ) {
+    return state;
+  }
+  const native = publication.native;
+  if (
+    (await absent(join(ctx.root, ACTIVE_CANDIDATE))) ||
+    !(await absent(
+      join(
+        ctx.generationsRoot,
+        publication.generation.id,
+        "originals/native.publish"
+      )
+    ))
+  ) {
+    return state;
+  }
+  const observed = await classifyActiveCandidate(ctx, native);
+  if (observed.kind !== "drifted") {
+    return state;
+  }
+  return await save(
+    ctx,
+    { ...state, publication: { ...publication, native: observed.native } },
+    state,
+    {
+      beforeCommit: async () => {
+        const latest = await classifyActiveCandidate(ctx, native);
+        if (
+          latest.kind !== "drifted" ||
+          JSON.stringify(latest.native) !== JSON.stringify(observed.native)
+        ) {
+          refuse();
+        }
+      },
+    }
+  );
+}
+/**
+ * Requires the published candidate. A changed file refuses with the closed
+ * `E_LEGACY_ADOPTION_EDITED` sentence unless rollback asks to archive it;
+ * identity drift with identical bytes refuses unless the caller accepts it
+ * (lock-free reads) because locked callers re-pin first.
+ */
 async function requireActiveCandidate(
   ctx: Context,
   publication: Publication,
-  input: PrivateInputs
+  input: PrivateInputs,
+  accept: { readonly drift?: true; readonly edited?: true } = {}
 ) {
   if (
     !publication.native ||
@@ -2143,10 +2537,13 @@ async function requireActiveCandidate(
   ) {
     refuse();
   }
-  await readArtifact(
-    join(ctx.root, ".hack/hack.project.json"),
-    publication.native
-  );
+  const active = await classifyActiveCandidate(ctx, publication.native);
+  if (active.kind === "edited" && !accept.edited) {
+    refuse("E_LEGACY_ADOPTION_EDITED");
+  }
+  if (active.kind === "drifted" && !accept.drift) {
+    refuse();
+  }
   for (const relative of [
     ".hack/hack.config.json",
     ".hack/docker-compose.yml",
@@ -2259,14 +2656,146 @@ async function finishArchivedCandidate(
   }
   await readArtifact(held, native);
 }
+/**
+ * Rollback keeps a changed active candidate instead of refusing (HACK-2905):
+ * one atomic rename moves the same inode, bytes unchanged, into the
+ * generation's private archive next to where `native.rollback` would hold the
+ * published bytes. The edit's exact identity and hash are journaled first
+ * ({@link journalEditedCandidate}); the rename moves only that file, and the
+ * archive must equal the record afterwards.
+ */
+async function archiveEditedCandidate(opts: {
+  readonly ctx: Context;
+  readonly active: string;
+  readonly edited: string;
+  readonly observed: EditedArtifact;
+  readonly record: EditedArtifact | undefined;
+}) {
+  if (!sameEdited(opts.observed, opts.record)) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+  await requireJournaledEdit(opts.ctx, opts.active, opts.record);
+  await opts.ctx.check();
+  await rename(opts.active, opts.edited);
+  await requireJournaledEdit(opts.ctx, opts.edited, opts.record);
+}
+/**
+ * Without a staged pair the active file must be the pinned candidate or the
+ * journaled edit; an edit is archived (true). Drift was re-pinned before the
+ * journal, and a pinned candidate must not carry an edit record.
+ */
+async function archiveIfEdited(opts: {
+  readonly ctx: Context;
+  readonly publication: Publication;
+  readonly active: string;
+  readonly edited: string;
+}): Promise<boolean> {
+  const native = opts.publication.native;
+  if (!native) {
+    refuse();
+  }
+  const current = await classifyActiveCandidate(opts.ctx, native);
+  if (current.kind === "edited") {
+    await archiveEditedCandidate({
+      ctx: opts.ctx,
+      active: opts.active,
+      edited: opts.edited,
+      observed: current.record,
+      record: opts.publication.edited,
+    });
+    return true;
+  }
+  if (current.kind !== "pinned" || opts.publication.edited) {
+    refuse();
+  }
+  return false;
+}
+/**
+ * An earlier attempt already archived the journaled edit. Only a recorded
+ * edit counts, and the archive must match that record exactly; an occupied
+ * `native.edited` without a record is never proof of archival.
+ */
+async function editedAlreadyArchived(opts: {
+  readonly ctx: Context;
+  readonly record: EditedArtifact | undefined;
+  readonly held: string;
+  readonly staged: string;
+  readonly edited: string;
+}): Promise<boolean> {
+  if (!opts.record) {
+    return false;
+  }
+  if (!((await absent(opts.held)) && (await absent(opts.staged)))) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+  await requireJournaledEdit(opts.ctx, opts.edited, opts.record);
+  return true;
+}
+/**
+ * Journals the exact edited candidate before rollback archives it
+ * (HACK-2905), using the receipt's atomic write; the observation repeats
+ * before commit. A changed file before the rename replaces the record, but
+ * never while `native.edited` is occupied. Callers hold the mutation lock.
+ */
+async function journalEditedCandidate(
+  ctx: Context,
+  state: Receipt
+): Promise<Receipt> {
+  const publication = state.publication;
+  if (publication?.phase !== "rolling-back" || !publication.native) {
+    return state;
+  }
+  const native = publication.native,
+    originals = join(
+      ctx.generationsRoot,
+      publication.generation.id,
+      "originals"
+    );
+  if (
+    (await absent(join(ctx.root, ACTIVE_CANDIDATE))) ||
+    !(await absent(join(originals, "native.publish"))) ||
+    !(await absent(join(originals, "native.rollback")))
+  ) {
+    return state;
+  }
+  const observe = async () => {
+    const current = await classifyActiveCandidate(ctx, native);
+    return current.kind === "edited" ? current.record : undefined;
+  };
+  const wanted = await observe();
+  if (sameEdited(wanted, publication.edited)) {
+    return state;
+  }
+  if (
+    !(await absent(
+      join(ctx.generationsRoot, publication.generation.id, EDITED_CANDIDATE)
+    ))
+  ) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+  const { edited: _previous, ...rest } = publication;
+  return await save(
+    ctx,
+    { ...state, publication: wanted ? { ...rest, edited: wanted } : rest },
+    state,
+    {
+      beforeCommit: async () => {
+        if (!sameEdited(await observe(), wanted)) {
+          refuse("E_LEGACY_ADOPTION_CHANGED");
+        }
+      },
+    }
+  );
+}
 async function archiveCandidate(
   ctx: Context,
   selected: Anchor,
   publication: Publication,
   input: PrivateInputs
 ) {
-  const active = join(ctx.root, ".hack/hack.project.json"),
-    held = join(ctx.generationsRoot, selected.id, "originals/native.rollback");
+  const active = join(ctx.root, ACTIVE_CANDIDATE),
+    held = join(ctx.generationsRoot, selected.id, "originals/native.rollback"),
+    edited = join(ctx.generationsRoot, selected.id, EDITED_CANDIDATE);
   if (await absent(active)) {
     if (publication.native !== null) {
       const staged = join(
@@ -2274,11 +2803,21 @@ async function archiveCandidate(
         selected.id,
         "originals/native.publish"
       );
-      await finishArchivedCandidate(ctx, held, staged, publication.native);
+      if (
+        !(await editedAlreadyArchived({
+          ctx,
+          record: publication.edited,
+          held,
+          staged,
+          edited,
+        }))
+      ) {
+        await finishArchivedCandidate(ctx, held, staged, publication.native);
+      }
     }
     return;
   }
-  if (!(await absent(held))) {
+  if (!((await absent(held)) && (await absent(edited)))) {
     refuse("E_LEGACY_ADOPTION_CHANGED");
   }
   const staged = join(
@@ -2299,10 +2838,8 @@ async function archiveCandidate(
     ) {
       refuse();
     }
-  } else if (publication.native) {
-    await readArtifact(active, publication.native);
-  } else {
-    refuse();
+  } else if (await archiveIfEdited({ ctx, publication, active, edited })) {
+    return;
   }
   await ctx.check();
   await rename(active, held);
@@ -2317,7 +2854,8 @@ async function archiveCandidate(
 async function completePublication(
   ctx: Context,
   state: Receipt,
-  binary?: string
+  binary?: string,
+  observed?: LoadedInputs
 ) {
   let stage: LegacyComposePublicationRefusal["stage"] = "publication-state";
   try {
@@ -2331,14 +2869,21 @@ async function completePublication(
     ) {
       refuse();
     }
-    const routingDeadline =
-      Date.now() +
-      Math.min(
-        ctx.timeoutMs ?? LEGACY_ADOPTION_PROBE_PHASE_DEFAULT_MS,
-        LEGACY_ADOPTION_PROBE_PHASE_MAX_MS
-      );
+    const routingDeadline = Date.now() + routingProofBudgetMs(ctx);
     stage = "publication-inputs";
-    const loaded = await readInputs(ctx, publication.generation);
+    // `publish` hands over the complete read it took before its own private
+    // "switching" commit. For a routed generation this read rechecks source,
+    // receipt and claim authority from disk with that read's Docker facts;
+    // the first stop proof enters with the result and still ends with a
+    // complete fresh read before any original moves. Repair, and every other
+    // family, reads the engine here (HACK-2986).
+    const loaded = observed?.inputs.retainedRouting
+      ? await readWithObservation(
+          ctx,
+          observationOf(observed),
+          async (current) => await readInputs(current, publication.generation)
+        )
+      : await readInputs(ctx, publication.generation);
     // Publishing pins the bound override for the adoption's life. An earlier
     // version could prepare over its literal file; publication and repair
     // completion both refuse it before any original moves, leaving the
@@ -2431,8 +2976,8 @@ async function completePublication(
       stage = "publication-save-active";
       let beforeCommit: (() => Promise<void>) | undefined;
       if (loaded.inputs.retainedRouting) {
-        beforeCommit = () =>
-          assertPublicationRoutingStopped(
+        beforeCommit = async () => {
+          await assertPublicationRoutingStopped(
             transaction,
             finalInputs,
             current,
@@ -2441,6 +2986,7 @@ async function completePublication(
             true,
             "publication-save-active-routing"
           );
+        };
       } else if (loaded.manifest.adoption_generation_version === 8) {
         beforeCommit = async () => {
           await readInputs(transaction, publication.generation);
@@ -2471,17 +3017,16 @@ async function completePublication(
     throw error;
   }
 }
-async function completeRollback(ctx: Context, state: Receipt) {
+/** The archived edited candidate's path, or null when none was archived. */
+async function completeRollback(
+  ctx: Context,
+  state: Receipt
+): Promise<string | null> {
   let publication = state.publication;
   if (!publication || publication.phase !== "rolling-back") {
     refuse();
   }
-  const routingDeadline =
-    Date.now() +
-    Math.min(
-      ctx.timeoutMs ?? LEGACY_ADOPTION_PROBE_PHASE_DEFAULT_MS,
-      LEGACY_ADOPTION_PROBE_PHASE_MAX_MS
-    );
+  const routingDeadline = Date.now() + routingProofBudgetMs(ctx);
   const loaded = await readInputs(
     ctx,
     publication.generation,
@@ -2522,6 +3067,11 @@ async function completeRollback(ctx: Context, state: Receipt) {
       publication = { ...publication, native };
       current = await save(transaction, { ...state, publication }, state);
     }
+    current = await journalEditedCandidate(transaction, current);
+    if (current.publication?.phase !== "rolling-back") {
+      refuse();
+    }
+    publication = current.publication;
     await archiveCandidate(
       transaction,
       publication.generation,
@@ -2543,7 +3093,7 @@ async function completeRollback(ctx: Context, state: Receipt) {
     if (!(await absent(join(transaction.root, ".hack/hack.project.json")))) {
       refuse();
     }
-    await readInputs(
+    const restoredRead = await readInputs(
       transaction,
       publication.generation,
       false,
@@ -2552,29 +3102,37 @@ async function completeRollback(ctx: Context, state: Receipt) {
     );
     await requireStopped(transaction, loaded.inputs.binding);
     await recheckDirectories([held]);
-    if (loaded.inputs.retainedRouting) {
-      await assertPublicationRoutingStopped(
+    // Rollback's complete stop proof. Each run ends with a full fresh owner
+    // proof, and that exit is the last read before the commit or release it
+    // guards. The first run enters with the complete read taken after the
+    // originals were restored: only one stop read, a directory recheck and the
+    // staged receipt lie between (HACK-2986). Between two runs Hack only
+    // commits its private receipt or releases its own route claims, so a later
+    // run enters with the earlier exit observation instead of repeating the
+    // same full proof at once.
+    let observed = restoredRead;
+    const proveStoppedAndRestored = async () => {
+      observed = await assertPublicationRoutingStopped(
         transaction,
-        loaded,
+        observed,
         current,
         routingDeadline,
+        true,
         true
       );
-      if (current.routingHandoff !== "releasing") {
+    };
+    if (loaded.inputs.retainedRouting) {
+      if (current.routingHandoff === "releasing") {
+        // A retried handoff: no "releasing" save follows to carry the proof.
+        await proveStoppedAndRestored();
+      } else {
+        // The save runs the proof after staging and commits only if it holds;
+        // a refusal discards the staged write. No separate proof precedes it.
         current = await save(
           transaction,
           { ...current, routingHandoff: "releasing" },
           current,
-          {
-            beforeCommit: () =>
-              assertPublicationRoutingStopped(
-                transaction,
-                loaded,
-                current,
-                routingDeadline,
-                true
-              ),
-          }
+          { beforeCommit: proveStoppedAndRestored }
         );
       }
       const routingGeneration = publication.generation.id;
@@ -2592,18 +3150,23 @@ async function completeRollback(ctx: Context, state: Receipt) {
               claim,
               handoff: true,
             });
-            await assertPublicationRoutingStopped(
-              transaction,
-              loaded,
-              current,
-              routingDeadline,
-              true
-            );
+            await proveStoppedAndRestored();
           },
         });
       } finally {
         await claims.close();
       }
+    }
+    const edited = join(
+      transaction.generationsRoot,
+      publication.generation.id,
+      EDITED_CANDIDATE
+    );
+    // Only the journaled edit, matched exactly, is reported as preserved.
+    let archivedEdit: string | null = null;
+    if (publication.edited) {
+      await requireJournaledEdit(transaction, edited, publication.edited);
+      archivedEdit = edited;
     }
     await save(
       transaction,
@@ -2613,25 +3176,18 @@ async function completeRollback(ctx: Context, state: Receipt) {
       },
       current,
       loaded.inputs.retainedRouting
-        ? {
-            beforeCommit: () =>
-              assertPublicationRoutingStopped(
-                transaction,
-                loaded,
-                current,
-                routingDeadline,
-                true
-              ),
-          }
+        ? { beforeCommit: proveStoppedAndRestored }
         : undefined
     );
+    return archivedEdit;
   } finally {
     await held.file.close();
   }
 }
 
 /** Retained originals remain present. This proves their stopped state and no
- * proxy route; the native ABSENT-only release boundary remains unchanged. */
+ * proxy route; the native ABSENT-only release boundary remains unchanged.
+ * Returns the complete fresh observation the proof ended with. */
 async function assertPublicationRoutingStopped(
   ctx: Context,
   loaded: Awaited<ReturnType<typeof readInputs>>,
@@ -2640,9 +3196,9 @@ async function assertPublicationRoutingStopped(
   restored = false,
   entryObserved = false,
   refusalStage?: LegacyComposePublicationRefusal["stage"]
-): Promise<void> {
+): Promise<Awaited<ReturnType<typeof readInputs>>> {
   if (!loaded.inputs.retainedRouting) {
-    return;
+    return loaded;
   }
   if (
     state.pendingOperation !== null ||
@@ -2650,13 +3206,22 @@ async function assertPublicationRoutingStopped(
   ) {
     refuse("E_LEGACY_ADOPTION_BUSY");
   }
-  await assertRetainedRouteState(
+  return await assertRetainedRouteState(
     ctx,
     loaded,
     "stopped",
     deadline,
     async (current) => {
-      const fresh = await readInputs(current, state.prepared ?? refuse());
+      // Rollback's stop proof is rollback's read: it releases the generated
+      // env override and Hack's internal override like every other rollback
+      // read, so a changed one never blocks restoring the originals.
+      const fresh = await readInputs(
+        current,
+        state.prepared ?? refuse(),
+        false,
+        "verify",
+        restored ? "released" : "bound"
+      );
       await requireStopped(current, fresh.inputs.binding);
       if (restored) {
         await requireRestoredRoutingSourceInputs(current, fresh);
@@ -2899,7 +3464,9 @@ async function mutateRetainedContainers(
       (deadlineAborts.has(bounded.ctx.signal) || Date.now() >= deadline) &&
       !(
         error instanceof LegacyComposeAdoptedGenerationError &&
-        error.code === "E_LEGACY_ADOPTION_CHANGED"
+        (error.code === "E_LEGACY_ADOPTION_CHANGED" ||
+          error.code === "E_LEGACY_ADOPTION_EDITED" ||
+          error.code === "E_LEGACY_ADOPTION_INTERNAL_OVERRIDE")
       )
     ) {
       refuseMutationDeadline();
@@ -2981,6 +3548,7 @@ async function mutateRetainedContainersWithinBudget(
 ): Promise<number> {
   let state = await publicationState(ctx);
   requireStablePublication(state);
+  state = await repinActiveCandidate(ctx, state);
   const owned = known.get(captured.generation);
   const activePublication = mutationPublication(state, owned, preparationStop);
   if (!owned) {
@@ -3112,7 +3680,20 @@ async function mutateRetainedContainersWithinBudget(
     if (routeClaims && routeAttempt && !captured.recover) {
       await routeClaims.markEffectsPossible(routeAttempt);
     }
-    await readInputs(ctx, owned, false, material);
+    if (routing) {
+      // Since the first read Hack only compacted and acquired its own route
+      // claim and committed its private receipt. This read rechecks source,
+      // receipt and claim authority from disk with that read's Docker facts.
+      // The routing runner's complete fresh read directly before the engine
+      // call stays (HACK-2986).
+      await readWithObservation(
+        ctx,
+        observationOf(loaded),
+        async (current) => await readInputs(current, owned, false, material)
+      );
+    } else {
+      await readInputs(ctx, owned, false, material);
+    }
     await requireMutationInputs(ctx, activePublication, loaded);
     await requireReceiptSnapshot(ctx, state);
     requireMutationDeadline(captured, retainedPlan);
@@ -3180,7 +3761,9 @@ async function mutateRetainedContainersWithinBudget(
       outcome = code;
     }
     await ctx.check();
-    await readInputs(ctx, owned, false, material);
+    // The complete read after the engine effect. For a routed generation it is
+    // also the observation the first routing proof enters with.
+    let settledRead = await readInputs(ctx, owned, false, material);
     await requireMutationInputs(ctx, activePublication, loaded);
     const completed = await inspectLegacyComposeContainerStates({
       binding: loaded.inputs.binding,
@@ -3302,14 +3885,23 @@ async function mutateRetainedContainersWithinBudget(
       ) {
         refuse("E_LEGACY_ADOPTION_CHANGED");
       }
-      await readInputs(ctx, owned, false, material);
+      settledRead = await readInputs(ctx, owned, false, material);
       await requireMutationInputs(ctx, activePublication, loaded);
     }
     requireMutationDeadline(captured, retainedPlan);
+    // Each routing proof ends with a complete fresh read, and that exit is the
+    // last read before the claim completion or the receipt commit it guards.
+    // The first proof enters with the read taken after the engine effect: only
+    // one container state read and Hack's own claim file reads lie between.
+    // The second enters with the first proof's exit: only Hack's claim
+    // completion and its staged receipt lie between. Neither changes a Docker
+    // fact, the saved manifest or the runtime configuration, and each entry
+    // still rechecks source, receipt and claim authority from disk (HACK-2986).
+    let routeObserved = settledRead;
     const confirmRoutingCommit = async () => {
-      await assertRetainedRouteState(
+      routeObserved = await assertRetainedRouteState(
         ctx,
-        loaded,
+        routeObserved,
         captured.operation === "stop" ? "stopped" : "active",
         captured.deadline ?? 0,
         async (current) => {
@@ -3318,7 +3910,8 @@ async function mutateRetainedContainersWithinBudget(
           await requireReceiptSnapshot(current, state);
           requireMutationDeadline(captured, retainedPlan);
           return fresh;
-        }
+        },
+        true
       );
       await requireReceiptSnapshot(ctx, state);
       requireMutationDeadline(captured, retainedPlan);
@@ -3499,7 +4092,9 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
         refuse("E_LEGACY_ADOPTION_CHANGED");
       }
       await recheckDirectories(directories);
-      await gitCheckout.assertFresh();
+      // That batch holds the checkout's folders, so the checkout does not
+      // recheck a `.git` directory a second time directly after it.
+      await gitCheckout.assertFresh({ directoriesRechecked: true });
       const currentIgnore = await readPrivate(ignorePath, 2);
       if (
         !sameFile(ignore.info, currentIgnore.info) ||
@@ -3598,41 +4193,61 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
               await previous.lease.close();
               sourceBind.current = undefined;
             }
-            const generated = await prepare(ctx, binary);
-            const loaded = await readInputs(ctx, generated, true);
-            await save(
+            const { generation: generated, settle } = await prepare(
               ctx,
-              {
-                adoption_receipt_version: preparedReceiptVersion(
-                  loaded.manifest.adoption_generation_version,
-                  prior,
-                  checkout
-                ),
-                kind: KIND,
-                checkout,
-                prepared: generated,
-                publication: null,
-                pendingOperation: null,
-                ...(loaded.manifest.adoption_generation_version === 14
-                  ? { routingOperation: null, routingHandoff: "held" as const }
-                  : {}),
-              },
-              prior,
-              loaded.manifest.adoption_generation_version === 8
-                ? {
-                    beforeCommit: async () => {
-                      await readInputs(ctx, generated, true);
-                    },
-                  }
-                : undefined
+              binary
             );
-            return claim(
-              generated,
-              known,
-              loaded.manifest.binding,
-              "prepared",
-              loaded.manifest.adoption_generation_version
-            );
+            // Until the receipt names the new generation, nothing else names
+            // its route claim. A refusal of the read or of the save before
+            // its commit rolls the claim back; a refusal after the commit
+            // keeps it, because the receipt then names it (HACK-2987).
+            let saved = false;
+            try {
+              const loaded = await readInputs(ctx, generated, true);
+              await save(
+                ctx,
+                {
+                  adoption_receipt_version: preparedReceiptVersion(
+                    loaded.manifest.adoption_generation_version,
+                    prior,
+                    checkout
+                  ),
+                  kind: KIND,
+                  checkout,
+                  prepared: generated,
+                  publication: null,
+                  pendingOperation: null,
+                  ...(loaded.manifest.adoption_generation_version === 14
+                    ? {
+                        routingOperation: null,
+                        routingHandoff: "held" as const,
+                      }
+                    : {}),
+                },
+                prior,
+                {
+                  ...(loaded.manifest.adoption_generation_version === 8
+                    ? {
+                        beforeCommit: async () => {
+                          await readInputs(ctx, generated, true);
+                        },
+                      }
+                    : {}),
+                  committed: () => {
+                    saved = true;
+                  },
+                }
+              );
+              return claim(
+                generated,
+                known,
+                loaded.manifest.binding,
+                "prepared",
+                loaded.manifest.adoption_generation_version
+              );
+            } finally {
+              await settle(saved);
+            }
           });
         } catch (error: unknown) {
           translate(error, signal, deadline);
@@ -3671,13 +4286,15 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
           if (state.publication?.phase !== "active") {
             return null;
           }
-          const loaded = await readInputs(
+          const loaded = await loadSavedActive(
             ctx,
-            state.publication.generation,
-            false,
-            "saved"
+            state.publication.generation
           );
-          await requireActiveCandidate(ctx, state.publication, loaded.inputs);
+          // Lock-free read: identical bytes in a new inode are accepted here
+          // and re-pinned by the next locked operation (HACK-2905).
+          await requireActiveCandidate(ctx, state.publication, loaded.inputs, {
+            drift: true,
+          });
           return claim(
             state.publication.generation,
             known,
@@ -3721,7 +4338,7 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
               native: null,
             };
             const pending = await save(ctx, { ...state, publication }, state);
-            await completePublication(ctx, pending, binary);
+            await completePublication(ctx, pending, binary, loaded);
           });
         } catch (error: unknown) {
           translate(error, signal, deadline);
@@ -3729,9 +4346,13 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
       },
       async rollback() {
         try {
-          await lock.withLock(async () => {
-            const state = await publicationState(ctx);
-            requireNoPendingOperation(state);
+          return await lock.withLock(async () => {
+            const prior = await publicationState(ctx);
+            requireNoPendingOperation(prior);
+            if (prior.publication?.phase !== "active") {
+              refuse();
+            }
+            const state = await repinActiveCandidate(ctx, prior);
             if (state.publication?.phase !== "active") {
               refuse();
             }
@@ -3742,14 +4363,19 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
               "saved",
               "released"
             );
-            await requireActiveCandidate(ctx, state.publication, loaded.inputs);
+            await requireActiveCandidate(
+              ctx,
+              state.publication,
+              loaded.inputs,
+              { edited: true }
+            );
             await requireStopped(ctx, loaded.inputs.binding);
             const next: Receipt = {
               ...state,
               publication: { ...state.publication, phase: "rolling-back" },
             };
             const pending = await save(ctx, next, state);
-            await completeRollback(ctx, pending);
+            return { archivedEdit: await completeRollback(ctx, pending) };
           });
         } catch (error: unknown) {
           translate(error, signal, deadline);
@@ -3791,7 +4417,7 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
           if (action !== "complete" && action !== "rollback") {
             refuse();
           }
-          await lock.withLock(async () => {
+          return await lock.withLock(async () => {
             let state = await publicationState(ctx);
             if (!(state.publication && pending(state))) {
               refuse();
@@ -3807,10 +4433,11 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
               state = await save(ctx, next, state);
             }
             if (action === "rollback") {
-              await completeRollback(ctx, state);
-            } else {
-              await completePublication(ctx, state, binary);
+              state = await repinActiveCandidate(ctx, state);
+              return { archivedEdit: await completeRollback(ctx, state) };
             }
+            await completePublication(ctx, state, binary);
+            return { archivedEdit: null };
           });
         } catch (error: unknown) {
           translate(error, signal, deadline);
@@ -3827,9 +4454,10 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
             ) {
               refuse();
             }
-            const publication = await publicationState(ctx);
-            requireStablePublication(publication);
-            requireNoPendingOperation(publication);
+            const observed = await publicationState(ctx);
+            requireStablePublication(observed);
+            requireNoPendingOperation(observed);
+            const publication = await repinActiveCandidate(ctx, observed);
             const current = await selected(),
               selectedAnchor = known.get(captured.generation);
             if (

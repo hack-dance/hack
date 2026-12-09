@@ -217,6 +217,52 @@ test("native next steps name only commands the native backend accepts", () => {
   });
 });
 
+test("compose next steps name the launcher the user ran", () => {
+  // A candidate run passes its launcher; the stable default stays `hack`.
+  const candidate = (args: readonly string[]) =>
+    ["~/.hack-next/bin/hack-next", ...args].join(" ");
+  expect(
+    initNextSteps({
+      backend: "compose",
+      devHost: "synthetic.hack.local",
+      command: candidate,
+    })
+  ).toEqual({
+    commands: [
+      "~/.hack-next/bin/hack-next up",
+      "~/.hack-next/bin/hack-next open",
+    ],
+    autoCommand:
+      "~/.hack-next/bin/hack-next up --detach && ~/.hack-next/bin/hack-next open",
+    routing:
+      "Check DNS/TLS for synthetic.hack.local; ~/.hack-next/bin/hack-next global install configures managed global domains (needs sudo).",
+  });
+});
+
+test("native next steps name the launcher the user ran", () => {
+  const candidate = (args: readonly string[]) =>
+    ["~/.hack-next/bin/hack-next", ...args].join(" ");
+  const native = initNextSteps({
+    backend: "native",
+    devHost: "synthetic.hack.local",
+    command: candidate,
+  });
+  expect(native.commands).toEqual([
+    "HACK_NATIVE_SHARED_SOURCE=1 ~/.hack-next/bin/hack-next up   (foreground; keep it running)",
+    "~/.hack-next/bin/hack-next open   (from another terminal)",
+  ]);
+  expect(native.autoCommand).toBe(
+    "HACK_NATIVE_SHARED_SOURCE=1 ~/.hack-next/bin/hack-next up (foreground; keep it running), then ~/.hack-next/bin/hack-next open from another terminal"
+  );
+  expect(native.routing).toContain(
+    "check one with ~/.hack-next/bin/hack-next doctor --browser-url https://synthetic.hack.local."
+  );
+  const text = [...native.commands, native.autoCommand, native.routing].join(
+    "\n"
+  );
+  expect(text).not.toMatch(/(^|[\s=,])hack (up|open|doctor)/);
+});
+
 async function runInitAuto(opts: {
   readonly root: string;
   readonly repo: string;
@@ -234,6 +280,7 @@ async function runInitAuto(opts: {
       join(REPO_ROOT, "index.ts"),
       "init",
       "--auto",
+      "--compose",
       ...(opts.discovery ? [] : ["--no-discovery"]),
       "--name",
       opts.name ?? "synthetic",
@@ -262,7 +309,7 @@ async function runInitAuto(opts: {
   return { exitCode, output: `${stdout}\n${stderr}` };
 }
 
-test("hack init --auto on the native backend writes a native-startable scaffold and native next steps", async () => {
+test("hack init --auto --compose on the native backend writes a native-startable scaffold and native next steps", async () => {
   const root = await createTempDir();
   const repo = join(root, "repo");
   await mkdir(repo, { recursive: true });
@@ -295,7 +342,7 @@ test("hack init --auto on the native backend writes a native-startable scaffold 
   );
 }, 30_000);
 
-test("hack init --auto on the Compose backend keeps the Compose scaffold and next steps", async () => {
+test("hack init --auto --compose on the Compose backend keeps the Compose scaffold and next steps", async () => {
   const root = await createTempDir();
   const repo = join(root, "repo");
   await mkdir(repo, { recursive: true });
@@ -315,7 +362,7 @@ test("hack init --auto on the Compose backend keeps the Compose scaffold and nex
   expect(findComposeBackendFeatures(parseCompose(yaml))).toEqual([]);
 }, 30_000);
 
-test("hack init --auto refuses an existing .hack/ with a coded line, no stack and non-interactive next steps (HACK-2069)", async () => {
+test("hack init --auto --compose refuses an existing .hack/ with a coded line, no stack and non-interactive next steps (HACK-2069)", async () => {
   for (const backend of [undefined, "native"] as const) {
     const root = await createTempDir();
     const repo = join(root, "repo");
@@ -335,7 +382,7 @@ test("hack init --auto refuses an existing .hack/ with a coded line, no stack an
       `Next: ${initNextSteps({ backend: backend ?? "compose", devHost: "x" }).autoCommand}.`
     );
     expect(again.output).toContain(
-      "hack init --auto --with <claude|codex|both>"
+      "hack init --auto --compose --with <claude|codex>"
     );
     // The old advice needed an interactive run; a refusal needs no stack.
     expect(again.output).not.toContain("Run without --auto");
@@ -344,7 +391,7 @@ test("hack init --auto refuses an existing .hack/ with a coded line, no stack an
   }
 }, 60_000);
 
-test("hack init --auto says when it wrote a placeholder, and stays quiet when it found a service", async () => {
+test("hack init --auto --compose says when it wrote a placeholder, and stays quiet when it found a service", async () => {
   // Found while dogfooding: a repository with nothing discovery recognises
   // got a Bun "dev" placeholder, "Initialized" and "Next: hack up", and the
   // first up failed with the missing script.
@@ -397,4 +444,4 @@ test("hack init --auto says when it wrote a placeholder, and stays quiet when it
   expect(skipped.exitCode).toBe(0);
   expect(skipped.output).not.toContain("placeholder");
   expect(skipped.output).toContain("Next: hack up --detach && hack open");
-});
+}, 30_000);

@@ -15,7 +15,7 @@ plugin below, which the client's own plugin manager installs and updates.
 
 ## The `hack` plugin
 
-The `hack` plugin ships eight skills and nothing else: no hooks, no rules, no MCP
+The `hack` plugin ships ten skills and nothing else: no hooks, no rules, no MCP
 server.
 
 | Skill | Purpose |
@@ -24,8 +24,10 @@ server.
 | hack-branches | Parallel branch instances and aliases |
 | hack-env | Env layers and value-safe configuration changes |
 | hack-diagnose | Read-first diagnosis and the error-code reference |
+| hack-config | Project config files in either format: validate, read, set and preview |
+| hack-native | The native engine preview: select, set up, preflight and recover |
 | hack-init | Project onboarding through the CLI's onboarding prompt |
-| hack-install | Installation and executable or channel selection |
+| hack-install | Installation, update, the v4 upgrade and channel selection |
 | hack-remote | Prepare a project on another host or in a cloud environment |
 | hack-feedback | Report a Hack problem with redacted evidence |
 
@@ -61,7 +63,8 @@ references describe the tool surface and its finite log cutoffs.
 
 ## Project onboarding
 
-`hack agent onboard` prints an onboarding prompt for an existing project, and
-`hack init --with claude|codex` hands a new project's setup to an agent. Both
-describe the work to do; neither installs skills or edits client configuration.
-See [Explicit agent setup](guides/agent-first-setup.md).
+`hack agent onboard` prints an onboarding prompt for an existing Compose
+project, and `hack init --compose --with claude|codex` hands a new
+Compose-format project's setup to an agent. Both describe the work to do;
+neither installs skills or edits client configuration. See
+[Explicit agent setup](guides/agent-first-setup.md).

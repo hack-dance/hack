@@ -229,11 +229,11 @@ open, test and read logs from without touching anyone else's.
   prompts. See [machine-readable output](docs/reference/machine-readable-output.md).
 - Hack does not write `AGENTS.md` or `CLAUDE.md` sections, Cursor rules or global
   skill copies on its own. Everything below is optional.
-- The `hack` plugin gives Codex, Claude Code and Cursor eight Hack skills through
+- The `hack` plugin gives Codex, Claude Code and Cursor ten Hack skills through
   the client's own plugin manager. The separate `hack-mcp` plugin is for clients
   without shell access.
-- `hack init --with claude|codex` and `hack agent onboard` hand project setup to an
-  agent.
+- `hack init --compose --with claude|codex` and `hack agent onboard` hand
+  Compose-format project setup to an agent.
 
 ```bash
 codex plugin marketplace add hack-dance/hack && codex plugin add hack@hack-dance
@@ -273,10 +273,13 @@ CLI or a language runtime; Docker and Compose do not supply those. It gets the
 project's key as the environment variable `HACK_ENV_SECRET_KEY`, from its own
 secret settings. Hack adds no isolation there: it runs inside whatever machine
 you give it. [Another machine or a cloud agent sandbox](https://hack.foo/docs/v5/guides/cloud-environments)
-lists where this has been run and where it has not. For settings and host
-commands without containers, see
-[managed environments](docs/guides/codex-managed-environments.md); a slim
-image, `hackdance/hack:slim`, is built for that.
+lists where this has been run and where it has not. v5 publishes a plain
+Hack + Docker CLI + Compose v2 image (`ghcr.io/hack-dance/hack:next` /
+`hackdance/hack:next`, moving to `:latest` at v5.0.0), a Dev Container Feature
+(`ghcr.io/hack-dance/hack/features/hack:1`), and a slim image for settings and
+host commands without Docker (`ghcr.io/hack-dance/hack:next-slim` /
+`hackdance/hack:next-slim`, `:slim` at v5.0.0; see
+[managed environments](docs/guides/codex-managed-environments.md)).
 
 ## What Hack is not
 
@@ -305,6 +308,22 @@ Start with [Install](https://hack.foo/docs/v5/install) and
 ## Contributing
 
 See [AGENTS.md](AGENTS.md) for how to build, test and propose changes.
+
+To run hackd from this checkout, use the pinned Bun and a private Hack home:
+
+```sh
+export HACK_HOME="$(mktemp -d)/hack-home"
+export HACK_SYSTEMD_DISABLE=1 HACK_LAUNCHD_DISABLE=1
+bun index.ts daemon start
+bun index.ts daemon status
+bun index.ts daemon stop
+```
+
+Detached start uses the same Bun runtime and entry script, even when another
+`hack` is on `PATH`. A compiled `./dist/hack` starts its own executable. Use the
+same CLI and `HACK_HOME` to stop it before rebuilding or removing the checkout.
+`bun index.ts daemon start --foreground` keeps it attached for debugging.
+The service-disable flags keep this development run separate from login services.
 
 Contributor notes for the native runtime, including how a new version of the
 VM software it pins is qualified, are in the

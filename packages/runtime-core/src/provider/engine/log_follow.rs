@@ -151,35 +151,7 @@ fn read_timestamp(input: &mut impl Read, remaining: &mut usize) -> Result<String
     }
     Err(failure())
 }
-pub(in crate::provider) fn valid_timestamp(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let date = if let Some(date) = text.strip_suffix('Z') {
-        date.as_bytes()
-    } else if bytes.len() >= 25 {
-        let offset = &bytes[bytes.len() - 6..];
-        if !matches!(offset[0], b'+' | b'-')
-            || offset[3] != b':'
-            || ![offset[1], offset[2], offset[4], offset[5]]
-                .iter()
-                .all(u8::is_ascii_digit)
-        {
-            return false;
-        }
-        &bytes[..bytes.len() - 6]
-    } else {
-        return false;
-    };
-    if !(date.len() == 19 || (21..=29).contains(&date.len())) {
-        return false;
-    }
-    date.iter().enumerate().all(|(i, ch)| match i {
-        4 | 7 => *ch == b'-',
-        10 => *ch == b'T',
-        13 | 16 => *ch == b':',
-        19 => *ch == b'.',
-        _ => ch.is_ascii_digit(),
-    })
-}
+pub(in crate::provider) use super::valid_timestamp;
 #[derive(Clone)]
 pub(in crate::provider) struct LogOptions {
     pub tail: u16,
@@ -467,7 +439,7 @@ mod tests {
     fn without_follow_the_existing_output_is_the_whole_read() {
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
-        let tmp = std::env::temp_dir().canonicalize().unwrap();
+        let tmp = crate::socket_test_parent();
         for follow in [false, true] {
             let root = crate::test_root::private_test_root(&tmp, "hack-log-no-follow");
             let socket = root.join("engine.sock");

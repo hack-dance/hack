@@ -431,11 +431,7 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let base = if cfg!(target_os = "macos") {
-                PathBuf::from("/private/tmp")
-            } else {
-                std::env::temp_dir()
-            };
+            let base = crate::socket_test_parent();
             let path = base.join(format!(
                 "hkd-dr-{}-{}-{}",
                 std::process::id(),
@@ -465,6 +461,9 @@ mod tests {
                 owner: "0123456789abcdef0123456789abcdef".into(),
                 boot: "boot-1".into(),
                 process: ProcessIdentity {
+                    linux_boot_id: None,
+                    linux_pid_ns_ino: None,
+                    linux_pidfs_ino: None,
                     pid: 42,
                     start_micros: 1,
                     uid: unsafe { libc::geteuid() },
@@ -603,6 +602,9 @@ mod tests {
             owner.storage =
                 Some(crate::provider::identity::disk(&data.join("storage.raw")).unwrap());
             owner.process = Some(ProcessIdentity {
+                linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: i32::MAX,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },

@@ -38,6 +38,7 @@ import {
 import { tryNativeAuthoredCommand } from "../src/lib/native-authored-command.ts";
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
 import { captureCompletedJobFixtureCommand } from "./e2e/scenarios/native-compose-adoption-job-worktrees.ts";
+import { unsupportedEverywhere } from "./helpers/native-authored-platform.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const roots: string[] = [];
@@ -361,7 +362,15 @@ test.each([
           throw new Error("must not run");
         },
       })
-    ).rejects.toMatchObject({ code: "E_NATIVE_PROJECT_UNSUPPORTED" });
+    ).rejects.toMatchObject({
+      // HACK-2950: refused by macOS's form checks too, not only the platform gate.
+      code: unsupportedEverywhere({
+        operation: "logs",
+        service: "web",
+        follow: false,
+        ...options,
+      }),
+    });
     expect(calls).toBe(0);
   });
 });

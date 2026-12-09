@@ -94,6 +94,12 @@ checkout.
 - A census that did not observe the calling process (for example `ps` failed) fails
   closed with `census-unavailable`. An empty census never reads as "every claimed
   process is gone".
+- Each census, including the one that re-checks births before a signal, may run
+  for up to `SHARED_HOST_CENSUS_TIMEOUT_MS` (10 s) before `ps` is killed and the
+  census counts as failed. `ps` usually answers in well under 100 ms, but a loaded
+  host gives it little CPU: at a load average of 250-290 on an 18-core Mac, some
+  censuses took longer than 2 s. The guard is a hang limit, not a latency target,
+  so one census can overrun a start deadline or a stop wait by up to that much.
 
 ## Start (`ensureSharedHostHelper`)
 
@@ -195,9 +201,8 @@ during the wait proves nothing either way. Polling continues until the deadline.
 
 Everything that checks whether a claimed process is running uses one predicate,
 `isSharedHostProcessRunning`: the exact PID and birth, not a zombie. The test
-fixtures use the same predicate. A zombie-blind check could see a helper that
-release had correctly reported `stopped` as still alive. That explains the
-Linux-only fixture failure tracked as HACK-1336.
+fixtures use the same predicate, preventing a zombie-blind check from treating a
+helper that release reported as `stopped` as still alive on Linux.
 
 Hack never kills by port number, process name or pattern (`pkill`, `lsof -t | xargs
 kill`). It only signals processes in the captured tree of a birth-verified claim.
@@ -255,7 +260,7 @@ pass is a receipt only once that hosted job has run it.
 | child exits during start | `child-exited`; the claim is removed. |
 | cancel before the gate | Abort after the claim: `cancelled`, the gate never opens, the gate exits, no claim, nothing served. |
 | cancel during retry | Abort after three retries: `cancelled`, the owned placeholder is stopped, the claim is removed, and a bystander survives. |
-| cancel during backoff | With a 5 s backoff, an abort returns within 2.5 s. |
+| cancel during backoff | With a 60 s backoff, an abort returns within 15 s (stopping the owned child included). |
 | placeholder is not readiness | A live non-listening child hits `deadline` within its bound and is stopped. |
 | deadline spent in the lock wait | `deadline`, not `foreign-listener`; a healthy matching helper is not adopted and survives. |
 | probe cut by the deadline | A silent listener gives `deadline` when the deadline shortened the probe, and `foreign-listener` after a full-length probe. |
@@ -264,6 +269,7 @@ pass is a receipt only once that hosted job has run it.
 | lost parent after ready | The helper stays claimed; another client reuses it; the release by both holders stops it. |
 | owned descendants | Release stops the helper and its grandchild; a bystander survives. |
 | SIGTERM ignored | Release escalates to SIGKILL after the grace period: `stopped`. |
+| slow census | The first `ps` of a release takes 2.5 s (longer than the 2 s process-tree default): release still returns `stopped`, not `census-unavailable`. |
 | SIGTERM ignored briefly | A helper that keeps running for 600 ms after TERM, with a 10 s grace: release returns `stopped` only after the helper exits through its own TERM path. No KILL is sent, and the helper is no longer running when release returns. |
 | exit observed by census | Simulated census: the helper keeps running for three polls after TERM and then shows as a zombie. Release waits for the fourth poll, sends no KILL, and reports `stopped`. |
 | running PID with a new birth | Simulated census: after TERM the PID keeps running with another birth time (`lstart` drift). Release passes the member to the KILL step, waits the whole `SHARED_HOST_KILL_CONFIRM_MS`, then reports `stop-unconfirmed` and keeps the claim. The simulated signal boundary records the KILL request. In production the KILL step re-checks each birth time, so no signal reaches that PID. |
@@ -314,7 +320,7 @@ fail when that check is removed.
 
 - Public tunnel readiness against the intended external application route, with
   the trust that route needs. That probe is host- and provider-bound and belongs to
-  the consumer (WU18-P06).
+  the consumer.
 - Branch-specific URL derivation. Callers derive the expected upstream per branch;
   the helper endpoint this library returns is always `http://127.0.0.1:<port>`.
 - PID reuse within one `lstart` second. Birth times have one-second resolution, the
@@ -332,8 +338,8 @@ fail when that check is removed.
   The code does not guarantee that: a stalled tmux server can still apply it, so a
   late kill or window command can reach a newer session of the same instance
   (recovered by `hack down` and `hack up`, not prevented). The README lists each
-  case. A session-ID mutation fence for tmux would close it; it is tracked in
-  HACK-1849 and is not in this slice.
+  case. A session-ID mutation fence for tmux would close this gap, and is not yet
+  implemented.
 - zellij lifecycle sessions. zellij is removed in v5; lifecycle sessions require
   tmux, which creates the session with its ownership token in one step.
 - The daemon. It has no lifecycle surface today; shared helpers are started and

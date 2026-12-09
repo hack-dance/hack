@@ -99,4 +99,21 @@ stdout for stream lines only: the same envelope, as one line, goes to stderr.
 ## Native exceptions
 
 Native `hack logs --json --no-follow` still prints one snapshot object, not
-this stream. Native-authored projects refuse `--json` logs.
+this stream. For a native-format project on the native engine, see
+[authored native commands](native-authored-commands.md).
+
+## Native-format projects on the Compose backend
+
+A native-format project (`.hack/hack.config.json` with `schema_version`) on the
+Compose backend writes this same stream, with the same records as a
+Compose-format project, from the same writer. `backend` is `compose`, and
+`project` is the generated Compose project name, the `composeProject` that
+`hack ps --json` reports. The service argument, `--follow`, `--no-follow` and
+`--tail` work as for plain logs. `--since`, `--until`, `--services`,
+`--max-line-bytes`, `--query`, `--loki`, `--profile` and `--pretty` are refused
+with the envelope above before anything is read.
+
+Ctrl-C or SIGTERM ends a follow without an `end` line, so the stream reads as
+interrupted, and the exit status is 130 or 143. Every line written is one whole
+record; text the stream held without a newline comes out as one entry with
+`partial: true`.

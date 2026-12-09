@@ -30,6 +30,7 @@ import {
   parseNativeHttpsSelection,
 } from "./native-project-start.ts";
 import { resolveNativeHome } from "./native-runtime-client.ts";
+import { nativeVmmBackendEnvironment } from "./native-vmm-backend.ts";
 
 /**
  * Native image-project settings from three places, resolved once per command.
@@ -689,6 +690,106 @@ async function nativeHttpsSetting(
   };
 }
 
+/**
+ * The native HTTPS frontend this machine selected for a project: the
+ * environment, then the machine settings file, then the setup Caddy. The same
+ * order `up` uses for a Compose-format project, without the startup-only
+ * settings. Undefined when none is selected.
+ */
+export async function resolveNativeHttpsSelection(opts: {
+  readonly env: Environment;
+  readonly projectName: string;
+  readonly projectRoot: string;
+}): Promise<NativeHttpsSelection | undefined> {
+  const machine = await readMachineSettings({
+    ...opts,
+    uid: typeof process.getuid === "function" ? process.getuid() : undefined,
+  });
+  if (machine && !(isRecord(machine.value) && machine.value.version === 1)) {
+    throw machineRefused("require version 1");
+  }
+  const https =
+    machine && isRecord(machine.value) ? machine.value.https : undefined;
+  const selected = await nativeHttpsSetting(
+    opts.env,
+    https === undefined ? undefined : machineHttps(https)
+  );
+  return selected.value;
+}
+
+/**
+ * The machine's choices for a native VM that a native-format start creates
+ * (HACK-3007): whether this project's tree may be shared with the VM, the
+ * approved outbound hosts, and the prepared-base store. Each is the
+ * environment's value, else the machine settings file's, as `up` resolves them
+ * for a Compose-format project, from the same file. Only these fields are
+ * read. The caller needs the project's name: the file is kept under it, and
+ * a caller that cannot read the name must not create a VM from the
+ * environment alone (the file may approve named outbound hosts only).
+ */
+export async function resolveNativePoolStartSettings(opts: {
+  readonly env: Environment;
+  readonly projectName: string;
+  readonly projectRoot: string;
+  /** Defaults to the current process user; tests inject it. */
+  readonly uid?: number;
+}): Promise<{
+  readonly sharedSource: boolean;
+  readonly allowedHosts: readonly string[];
+  readonly preparedBase?: NativePreparedBase;
+}> {
+  const env = opts.env;
+  const machine = await readMachineSettings({
+    env,
+    projectName: opts.projectName,
+    projectRoot: opts.projectRoot,
+    uid:
+      opts.uid ??
+      (typeof process.getuid === "function" ? process.getuid() : undefined),
+  });
+  if (machine && !(isRecord(machine.value) && machine.value.version === 1)) {
+    throw machineRefused("require version 1");
+  }
+  const file = machine && isRecord(machine.value) ? machine.value : {};
+  if (
+    file.sharedSource !== undefined &&
+    typeof file.sharedSource !== "boolean"
+  ) {
+    throw fieldRefused("sharedSource");
+  }
+  const sharedSource = pick({
+    envSet: set(env, "HACK_NATIVE_SHARED_SOURCE"),
+    fromEnv: () => env.HACK_NATIVE_SHARED_SOURCE === "1",
+    machineSet: file.sharedSource !== undefined,
+    machine: file.sharedSource === true,
+  });
+  const allowHosts = pick({
+    envSet: set(env, "HACK_NATIVE_ALLOW_HOSTS"),
+    fromEnv: () => parseNativeAllowedHosts(env.HACK_NATIVE_ALLOW_HOSTS),
+    machineSet: file.allowHosts !== undefined,
+    machine:
+      file.allowHosts === undefined ? [] : machineAllowedHosts(file.allowHosts),
+  });
+  const preparedBase = pick({
+    envSet:
+      set(env, "HACK_NATIVE_PREPARED_BASE") ||
+      set(env, "HACK_NATIVE_PREPARED_BASE_STORE"),
+    fromEnv: () => parseNativePreparedBase(env),
+    machineSet: file.preparedBase !== undefined,
+    machine:
+      file.preparedBase === undefined
+        ? undefined
+        : machinePreparedBase(file.preparedBase),
+  });
+  return {
+    sharedSource: sharedSource.value,
+    allowedHosts: allowHosts.value,
+    ...(preparedBase.value === undefined
+      ? {}
+      : { preparedBase: preparedBase.value }),
+  };
+}
+
 /** Resolve the HTTPS display port without consulting startup-only settings. */
 export async function resolveNativeStatusHttpsPort(opts: {
   readonly env: Environment;
@@ -731,6 +832,7 @@ export async function resolveNativeHostSettings(opts: {
   // admission reuse bound travels and is checked the same way.
   nativeHotReloadEnvironment(["runtime", "up"], env);
   nativeAdmissionReuseEnvironment(["runtime", "up"], env);
+  nativeVmmBackendEnvironment(["runtime", "up"], env);
   const machine = await readMachineSettings({
     env,
     projectName: opts.projectName,

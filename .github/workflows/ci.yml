@@ -67,7 +67,9 @@ jobs:
       ci_evidence: ${{ steps.scope.outputs.ci_evidence }}
       docker_suite: ${{ steps.scope.outputs.docker_suite }}
       resource_e2e: ${{ steps.scope.outputs.resource_e2e }}
-      guest_hosts: ${{ steps.scope.outputs.defer_macos == 'true' && '[{"os":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest"},{"os":"macos-latest"}]' }}
+      # Guest crate changes keep the macOS guest-protocol leg even when the PR defers macOS.
+      guest_hosts: ${{ (steps.scope.outputs.defer_macos == 'true' && steps.scope.outputs.guest_macos != 'true') && '[{"os":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest"},{"os":"macos-latest"}]' }}
+      guest_macos: ${{ steps.scope.outputs.guest_macos }}
       defer_macos: ${{ steps.scope.outputs.defer_macos }}
       build_smoke: ${{ steps.scope.outputs.build_smoke }}
     steps:
@@ -104,6 +106,7 @@ jobs:
           linux_rust=false
           relocated_cli=false
           resource_e2e=false
+          guest_crates=false
           base=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             parents=$(git rev-list --parents -n 1 HEAD) || parents=""
@@ -145,12 +148,17 @@ jobs:
                     relocated_cli=true ;;
                 esac
                 case "$path" in
-                  packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md) ;;
-                  packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|tests/models/tla/guest-execution/*)
+                  packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md|packages/hack-vmm/*.md|packages/hack-image-store/*.md) ;;
+                  packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|packages/hack-vmm/*|packages/hack-image-store/*|tests/models/tla/guest-execution/*)
                     linux_rust=true ;;
                 esac
                 case "$path" in
-                  scripts/*|.github/*|tests/preload.ts|tests/helpers/*|src/lib/guards.ts|src/lib/cli-result.ts|\
+                  packages/hack-vmm/*.md|packages/hack-image-store/*.md|packages/hack-vm-protocol/*.md) ;;
+                  packages/hack-vmm/*|packages/hack-image-store/*|packages/hack-vm-protocol/*)
+                    guest_crates=true ;;
+                esac
+                case "$path" in
+                  scripts/*|.github/*|docker/*|devcontainer/*|tests/preload.ts|tests/helpers/*|src/lib/guards.ts|src/lib/cli-result.ts|\
                   package.json|*/package.json|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|\
                   rust-toolchain|*/rust-toolchain|rust-toolchain.toml|*/rust-toolchain.toml|\
                   bunfig.toml|*/bunfig.toml|tsconfig*.json|*/tsconfig*.json|mise.toml)
@@ -184,14 +192,16 @@ jobs:
             shards='[1,2,3,4,5,6,7,8]'
             draft=false
             defer_macos=false
+            guest_macos=true
             # Qualify the exact queue tree with the full Linux tiers.
             if [ "$EVENT_NAME" = "merge_group" ]; then
               compiler='[{"os":"ubuntu-latest","platform":"linux","arch":"x64"},{"os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64"}]'
-              shards='[4,5,6,7,8]'
+              shards='[5,6,7,8]'
               defer_macos=true
+              guest_macos=false
             fi
             if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
-              draft=true; compiler='[]'; native=false; shards='[4,5,6,7,8]'
+              draft=true; compiler='[]'; native=false; shards='[5,6,7,8]'
             fi
             cat >> "$GITHUB_OUTPUT" <<EOF
           scope=full
@@ -210,6 +220,7 @@ jobs:
           ci_evidence=$evidence
           docker_suite=true
           defer_macos=$defer_macos
+          guest_macos=$guest_macos
           build_smoke=true
           EOF
             echo 'Full selection: main, explicit dispatch, protected input, unavailable diff, or policy bootstrap. Intel runs for main and explicit dispatch.' >> "$GITHUB_STEP_SUMMARY"
@@ -243,7 +254,7 @@ jobs:
               elif [ "$PR_DRAFT" != "true" ] && [ "$relocated_cli" = "true" ]; then
                 compiler='[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]'
               fi
-              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=[4,5,6,7,8]\ndefer_macos=true\n' "$compiler" "$native" >> "$GITHUB_OUTPUT"
+              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=[5,6,7,8]\ndefer_macos=true\n' "$compiler" "$native" >> "$GITHUB_OUTPUT"
             else
               echo 'defer_macos=false' >> "$GITHUB_OUTPUT"
               if [ "$linux_rust" = "true" ] && [ "$full" != "true" ]; then
@@ -256,11 +267,15 @@ jobs:
                 printf 'compiler_hosts=%s\n' "$compiler" >> "$GITHUB_OUTPUT"
               fi
             fi
+            # Guest crate changes keep macOS guest-protocol on ready PRs, labeled or not.
+            guest_macos=$mac
+            if [ "$PR_DRAFT" != "true" ] && [ "$guest_crates" = "true" ]; then guest_macos=true; fi
+            printf 'guest_macos=%s\n' "$guest_macos" >> "$GITHUB_OUTPUT"
             if [ "$e2e" != "true" ]; then echo 'docker_suite=false' >> "$GITHUB_OUTPUT"; fi
             printf 'build_smoke=%s\n' "$builds" >> "$GITHUB_OUTPUT"
-            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full; changes to hack-vmm, hack-image-store or hack-vm-protocol keep the macOS guest-protocol leg regardless. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
           elif [ "$EVENT_NAME" != "merge_group" ]; then
-            printf 'defer_macos=false\nbuild_smoke=true\n' >> "$GITHUB_OUTPUT"
+            printf 'defer_macos=false\nguest_macos=true\nbuild_smoke=true\n' >> "$GITHUB_OUTPUT"
           fi
 
   config-compiler:
@@ -383,9 +398,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.build_smoke == 'true' }}
     runs-on: ubuntu-latest
-    # About 3x the p95 (298s) of the last 10 completed runs (HACK-2309); the
-    # old 5-minute limit cancelled full release runs at their normal length.
-    timeout-minutes: 15
+    # The model checks grew to about 14 minutes with the Stack B models
+    # (Dec 8 2026), so 15 minutes cancelled full runs whose steps all passed.
+    # 30 minutes leaves about 2x headroom (HACK-2309).
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -418,7 +434,7 @@ jobs:
             fi
             sleep "$((attempt * 5))"
           done
-          mise x actionlint@1.7.12 -- actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-prepare.yml .github/workflows/prerelease.yml .github/workflows/bun-crash-experiment.yml .github/workflows/provider-archive.yml
+          mise x actionlint@1.7.12 -- actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-prepare.yml .github/workflows/prerelease.yml .github/workflows/publish-runtime-images.yml .github/workflows/publish-devcontainer-feature.yml .github/workflows/release-node-runtime-image.yml .github/workflows/bun-crash-experiment.yml .github/workflows/provider-archive.yml
       - name: Fetch pinned model checker
         run: curl --fail --location --retry 2 --max-time 60 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$RUNNER_TEMP/tla2tools.jar"
       - name: Check evidence validation and models
@@ -731,29 +747,44 @@ jobs:
           bun-version: "1.4.4"
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Build full runtime image
+      - name: Build v5 runtime image
         run: |
           bun run scripts/build-node-runtime-image.ts \
-            --variant node-runtime \
+            --variant runtime \
             --platform linux/amd64 \
-            --tag hack-runtime-ci:full
-      - name: Smoke full runtime image
+            --tag hack-runtime-ci:runtime
+      - name: Smoke v5 runtime image
         run: |
-          docker run --rm --entrypoint hack hack-runtime-ci:full --help >/tmp/hack-full-help.txt
-          grep -q "hack" /tmp/hack-full-help.txt
+          bun run scripts/runtime-image-smoke.ts \
+            --variant runtime \
+            --image hack-runtime-ci:runtime
       - name: Build slim runtime image
         run: |
           bun run scripts/build-node-runtime-image.ts \
             --variant slim \
             --platform linux/amd64 \
             --tag hack-runtime-ci:slim
-      - name: Smoke slim runtime image defaults
+      - name: Smoke slim runtime image
         run: |
-          docker run --rm --entrypoint sh hack-runtime-ci:slim -lc 'command -v bun >/dev/null && command -v hack >/dev/null && test -x /usr/local/bin/hack-lifecycle-supervisor && test "${HACK_EXECUTION_MODE}" = "codex" && test "${HACK_DAEMON_DISABLE_DOCKER_EVENTS}" = "1" && hack --help >/tmp/hack-help.txt && grep -q "Usage:" /tmp/hack-help.txt'
+          bun run scripts/runtime-image-smoke.ts \
+            --variant slim \
+            --image hack-runtime-ci:slim
       - name: Smoke slim runtime mounted-project env flow
         run: bash scripts/portable-container-smoke.sh hack-runtime-ci:slim linux/amd64
+      - name: Test Dev Container Feature
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          npx --yes @devcontainers/cli@0.92.0 features test \
+            --features hack \
+            --base-image mcr.microsoft.com/devcontainers/base:ubuntu-24.04 \
+            devcontainer
 
   compose-upgrade-trial:
     if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.compose_upgrade_trial) }}
@@ -883,6 +914,10 @@ jobs:
       - name: Verify Docker context endpoint selection against the real Docker CLI
         if: matrix.shard == 4
         run: HACK_TEST_DOCKER_CLI=1 bun test tests/docker-context.test.ts
+      # Real Docker CLI and the planned Engine API reads against one fake Unix engine (no real engine).
+      - name: Verify planned engine reads against the real Docker CLI
+        if: matrix.shard == 4
+        run: HACK_TEST_DOCKER_CLI=1 bun test tests/native-compose-engine-reads-cli.test.ts
       # Real Compose parse of every recipe and config example (no engine; dead DOCKER_HOST).
       - name: Verify recipe and config examples with docker compose config
         if: matrix.shard == 4
@@ -997,14 +1032,15 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.changes.outputs.test_shards) }}
-    # `pooled` (pushes and pull requests, HACK-2028): shards 1-3 run the
-    # selected platform-sensitive files on macOS and shards 4-8 the rest on Linux
+    # `pooled` (pushes and pull requests, HACK-2028): shards 1-4 run the
+    # selected platform-sensitive files on macOS and shards 5-8 the rest on Linux
     # (POOLED_MACOS_SHARDS in scripts/test-shard-plan.ts; the runner refuses a
     # shard on the wrong host). Light PRs defer the macOS pool and report its
     # selected paths; labels opt into tiers. Integration job names stay unchanged.
-    runs-on: ${{ (needs.changes.outputs.draft == 'true' || (needs.changes.outputs.test_layout == 'pooled' && matrix.shard > 3)) && 'ubuntu-latest' || 'macos-15' }}
-    # Eight shards keep the slower GitHub-hosted macOS jobs below the existing
-    # 30 min file-runner deadline; the 40 min job limit bounds a hung runner.
+    runs-on: ${{ (needs.changes.outputs.draft == 'true' || (needs.changes.outputs.test_layout == 'pooled' && matrix.shard > 4)) && 'ubuntu-latest' || 'macos-15' }}
+    # Four macOS shards plan about 16 min each, so a slow GitHub-hosted macOS
+    # runner stays below the 30 min file-runner deadline (HACK-3033); the 40 min
+    # job limit bounds a hung runner.
     timeout-minutes: 40
     steps:
       - name: Checkout
@@ -1179,6 +1215,18 @@ jobs:
             cargo build --locked --release --target aarch64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl
           cargo test --locked --target x86_64-unknown-linux-musl
+
+      - name: Test hack-vmm crate
+        run: |
+          cargo fmt --check --manifest-path packages/hack-vmm/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/hack-vmm/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path packages/hack-vmm/Cargo.toml
+
+      - name: Test hack-image-store crate
+        run: |
+          cargo fmt --check --manifest-path packages/hack-image-store/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path packages/hack-image-store/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path packages/hack-image-store/Cargo.toml
 
   test:
     # The required `test` check (repository ruleset) for `next` and `main`. It

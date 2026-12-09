@@ -18,6 +18,8 @@ pub(super) use exec::{OWNER_COMMAND_NOT_STARTED, owner_pre_effect_code};
 #[cfg(any(target_os = "macos", test))]
 mod run;
 #[cfg(target_os = "macos")]
+pub(super) use run::OWNER_RUN_ENVIRONMENT_UNSUPPORTED;
+#[cfg(target_os = "macos")]
 pub(super) use run::RunSelection;
 #[cfg(target_os = "macos")]
 pub(super) use run::ServiceRun;
@@ -43,9 +45,93 @@ impl Dropped {
 /// Exit code, bounded stdout/stderr and dropped bytes of one service exec.
 #[cfg(any(target_os = "macos", test))]
 type ExecCompletion = (i32, Vec<u8>, Vec<u8>, Dropped);
+/// A finite exec's wrapped command and the fresh values its launcher reads from
+/// that exec's stdin (HACK-2944). Values never enter argv.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "environment-launcher"), allow(dead_code))]
+pub(super) struct PrivateCommand<'a> {
+    pub argv: &'a [String],
+    pub workdir: Option<&'a str>,
+    pub values: &'a BTreeMap<String, String>,
+    pub values_deadline: Instant,
+}
 /// Engine identity, exit code, bounded stdout/stderr and dropped bytes of one reaped one-off.
 #[cfg(any(target_os = "macos", test))]
 type OneOffCompletion = (String, i32, Vec<u8>, Vec<u8>, Dropped);
+/// A one-off's fresh values, which its launcher reads from the one-off's own
+/// attached stdin within their delivery deadline (HACK-2948). The values never
+/// enter its create config.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "environment-launcher"), allow(dead_code))]
+pub(super) struct PrivateValues<'a> {
+    pub values: &'a BTreeMap<String, String>,
+    pub deadline: Instant,
+}
+
+/// The process a private-delivery member's launcher wraps (HACK-2948): its
+/// explicit entrypoint and command, as `image_process::apply_private` made them
+/// before `launcher::attach` merged both into one entrypoint. The owner that
+/// started the run keeps them in memory for its one-offs; nothing stores them,
+/// and a one-off requires the live member to match them exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WrappedProcess {
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
+}
+/// [`WrappedProcess`] by service, for the services started with private delivery.
+pub(super) type WrappedProcesses = BTreeMap<String, WrappedProcess>;
+impl WrappedProcess {
+    fn of(config: &Value) -> Result<Self, CandidateError> {
+        let strings = |value: &Value| -> Result<Vec<String>, CandidateError> {
+            match value {
+                Value::Null => Ok(Vec::new()),
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned).ok_or_else(refused))
+                    .collect(),
+                _ => Err(refused()),
+            }
+        };
+        Ok(Self {
+            entrypoint: strings(&config["Entrypoint"])?,
+            cmd: strings(&config["Cmd"])?,
+        })
+    }
+    /// The process of each private service's materialized create config, after
+    /// `image_process::apply_private` and before `launcher::attach`.
+    fn of_private(
+        private: &BTreeSet<String>,
+        configs: &BTreeMap<String, Value>,
+    ) -> Result<WrappedProcesses, CandidateError> {
+        private
+            .iter()
+            .map(|name| {
+                Ok((
+                    name.clone(),
+                    Self::of(configs.get(name).ok_or_else(refused)?)?,
+                ))
+            })
+            .collect()
+    }
+    /// Whether the inspected member runs exactly this process behind the
+    /// launcher's start entry, as `launcher::attach` writes it.
+    #[cfg(any(target_os = "macos", test))]
+    fn wraps(&self, observed: &Value) -> bool {
+        let expected: Vec<Value> = run::LAUNCHER_TARGETS
+            .iter()
+            .map(|s| Value::from(*s))
+            .chain(
+                self.entrypoint
+                    .iter()
+                    .chain(&self.cmd)
+                    .map(|s| Value::from(s.as_str())),
+            )
+            .collect();
+        let cmd = &observed["Config"]["Cmd"];
+        observed["Config"]["Entrypoint"].as_array() == Some(&expected)
+            && (cmd.is_null() || cmd.as_array().is_some_and(Vec::is_empty))
+    }
+}
 
 /// Status has no mutation, guest-program or storage-witness capability.
 trait ReadBackend {
@@ -68,6 +154,18 @@ trait Backend {
     ) -> Result<ExecCompletion, CandidateError> {
         Err(refused())
     }
+    /// [`Backend::exec`] of an already wrapped command whose values go only to
+    /// that exec's own stdin, within their delivery deadline.
+    #[cfg(any(target_os = "macos", test))]
+    fn exec_private(
+        &self,
+        _id: &str,
+        _command: &PrivateCommand<'_>,
+        _deadline: Instant,
+        _fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        Err(refused())
+    }
     /// Create, start, await, read and remove one named one-off container; the
     /// result carries its engine identity, exit code and bounded binary streams.
     #[cfg(any(target_os = "macos", test))]
@@ -75,6 +173,19 @@ trait Backend {
         &self,
         _name: &str,
         _config: &Value,
+        _deadline: Instant,
+        _fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        Err(refused())
+    }
+    /// [`Backend::one_off`] of a stdin-launcher config whose values go only to
+    /// that one-off's own attached stdin, within their delivery deadline.
+    #[cfg(any(target_os = "macos", test))]
+    fn one_off_private(
+        &self,
+        _name: &str,
+        _config: &Value,
+        _values: &PrivateValues<'_>,
         _deadline: Instant,
         _fresh: &dyn Fn() -> Result<(), CandidateError>,
     ) -> Result<OneOffCompletion, CandidateError> {
@@ -162,6 +273,23 @@ impl<B: Backend> Backend for GuardedBackend<'_, B> {
         result
     }
     #[cfg(any(target_os = "macos", test))]
+    fn exec_private(
+        &self,
+        id: &str,
+        command: &PrivateCommand<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        let check = || {
+            check_startup(self.guard)?;
+            fresh()
+        };
+        check()?;
+        let result = self.backend.exec_private(id, command, deadline, &check);
+        check()?;
+        result
+    }
+    #[cfg(any(target_os = "macos", test))]
     fn one_off(
         &self,
         name: &str,
@@ -175,6 +303,26 @@ impl<B: Backend> Backend for GuardedBackend<'_, B> {
         };
         check()?;
         let result = self.backend.one_off(name, config, deadline, &check);
+        check()?;
+        result
+    }
+    #[cfg(any(target_os = "macos", test))]
+    fn one_off_private(
+        &self,
+        name: &str,
+        config: &Value,
+        values: &PrivateValues<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        let check = || {
+            check_startup(self.guard)?;
+            fresh()
+        };
+        check()?;
+        let result = self
+            .backend
+            .one_off_private(name, config, values, deadline, &check);
         check()?;
         result
     }
@@ -290,6 +438,35 @@ impl Backend for OwnedBackend<'_> {
                 (v.exit_code, v.stdout, v.stderr, dropped)
             })
     }
+    #[cfg(all(target_os = "macos", feature = "environment-launcher"))]
+    fn exec_private(
+        &self,
+        id: &str,
+        command: &PrivateCommand<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        // The selection is checked before each step until the values are released
+        // and, by the guarded caller, after the response.
+        self.engine
+            .service_exec_private(
+                id,
+                command.argv,
+                command.workdir,
+                deadline,
+                command.values_deadline,
+                command.values,
+                fresh,
+            )
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.exit_code, v.stdout, v.stderr, dropped)
+            })
+    }
     #[cfg(any(target_os = "macos", test))]
     fn one_off(
         &self,
@@ -300,6 +477,35 @@ impl Backend for OwnedBackend<'_> {
     ) -> Result<OneOffCompletion, CandidateError> {
         self.engine
             .service_one_off_until(name, config, deadline, fresh)
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.container, v.exit_code, v.stdout, v.stderr, dropped)
+            })
+    }
+    #[cfg(all(target_os = "macos", feature = "environment-launcher"))]
+    fn one_off_private(
+        &self,
+        name: &str,
+        config: &Value,
+        values: &PrivateValues<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        // The selection is checked before each step until the values are released
+        // and, by the guarded caller, after the response.
+        self.engine
+            .service_one_off_private_until(
+                name,
+                config,
+                deadline,
+                values.deadline,
+                values.values,
+                fresh,
+            )
             .map(|v| {
                 let dropped = Dropped {
                     stdout: v.stdout_dropped,
@@ -1045,10 +1251,11 @@ pub fn run_with_storage_tool(
             Some(&|| guard.verify()),
             None,
             storage_tool,
+            None,
         )
     }
     #[cfg(not(target_os = "macos"))]
-    run_guarded(candidate, prepared, None, None, storage_tool)
+    run_guarded(candidate, prepared, None, None, storage_tool, None)
 }
 
 fn check_startup(
@@ -1059,12 +1266,15 @@ fn check_startup(
 
 // The foreground owner retains this guard throughout startup. It fences the exact
 // publication and cancellation, without interrupting or replaying in-flight effects.
+// `wrapped`, when given, receives the process each private-delivery service's
+// launcher wraps, for the owner's later one-offs (HACK-2948); it is never stored.
 pub(super) fn run_guarded(
     candidate: &Candidate,
     prepared: selection::Prepared,
     startup_guard: Option<&dyn Fn() -> Result<(), CandidateError>>,
     admitted: Option<&Cell<bool>>,
     storage_tool: Option<&StorageTool>,
+    wrapped: Option<&std::cell::RefCell<WrappedProcesses>>,
 ) -> Result<Receipt, CandidateError> {
     check_startup(startup_guard)?;
     let (selected, input) = prepared.into_parts(candidate)?;
@@ -1179,6 +1389,10 @@ pub(super) fn run_guarded(
     for name in &private {
         launcher::validate(&config.configs[name])
             .map_err(super::super::process_refusals::Refused::into_error)?;
+    }
+    if let Some(wrapped) = wrapped {
+        // The explicit process `launcher::attach` will merge into one entrypoint.
+        *wrapped.borrow_mut() = WrappedProcess::of_private(&private, &config.configs)?;
     }
     check_startup(startup_guard)?;
     selected.assert_fresh(candidate)?;
@@ -1412,6 +1626,58 @@ pub fn inspect(candidate: &Candidate, run: &str) -> Result<Snapshot, CandidateEr
         leases: BTreeMap::new(),
     };
     snapshot(&backend, receipt)
+}
+/// Whether a native journal, live or archived, is kept under this run id.
+#[cfg(target_os = "macos")]
+pub(in crate::provider::graph) fn recorded(
+    candidate: &Candidate,
+    run: &str,
+) -> Result<bool, CandidateError> {
+    Ok(super::archive::inspection_directory(candidate, run)?.is_some())
+}
+
+/// The proof a prior-boot shared HTTPS archive needs from a native-format run
+/// (HACK-2908): its journal is `removed`, written by this pool owner on the
+/// boot that ended (`old_boot`, not the connected one), for exactly this
+/// namespace and review; its owner is unpublished; no write is staged; and
+/// every network and container it named is absent in the connected boot. The
+/// caller holds the provider lease through `engine`.
+#[cfg(target_os = "macos")]
+pub(in crate::provider::graph) fn verify_removed_ended_boot(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+    owner: &str,
+    namespace: &str,
+    plan: &str,
+    old_boot: &str,
+) -> Result<(), CandidateError> {
+    super::foreground::require_unpublished(candidate, run)?;
+    let current = engine.guest().boot_id();
+    let (receipt, root) =
+        super::archive::load_inspection(candidate, run, engine.guest().incarnation(), current)?;
+    let scope = receipt.review.scope();
+    let staged = !fs::symlink_metadata(root.join("state.pending"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if receipt.phase != Phase::Removed
+        || receipt.owner != owner
+        || old_boot.is_empty()
+        || receipt.boot != old_boot
+        || old_boot == current
+        || scope.run != run
+        || scope.namespace != namespace
+        || receipt.review.review_id() != plan
+        || staged
+    {
+        return Err(refused());
+    }
+    if service_observations(engine, &receipt)?
+        .values()
+        .any(Option::is_some)
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
@@ -1681,6 +1947,28 @@ fn cleanup_inner(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = inventory;
+    // HACK-2908: a routed run retires its host publication, then its guest
+    // relay and bridge slot, before any of its containers stop, in the order
+    // the Compose-format graph uses. Under this same provider lease, for the
+    // run's own owner and for the dead-owner recovery alike. Only the slot
+    // that names this run's routed service and its recorded container is
+    // released; a routed service that never got a container holds none.
+    if let Some((service, container)) = receipt.resources.values().find_map(|resource| {
+        resource
+            .routing
+            .as_ref()
+            .and(resource.id.as_deref())
+            .map(|id| (resource.key.as_str(), id))
+    }) {
+        super::super::bridges::release_native_route(
+            candidate,
+            &backend.engine,
+            run,
+            service,
+            container,
+        )?;
+        check_startup(guard)?;
+    }
     cleanup_using_guarded(&backend, &mut receipt, &root, guard)?;
     check_startup(guard)?;
     if !environment_retired {
@@ -1963,14 +2251,16 @@ fn verify_native_images(
         .values()
         .filter(|resource| resource.kind == Kind::Container)
     {
-        let image = engine.request(
-            Method::GET,
-            &format!(
-                "/v1.53/images/{}/json",
-                resource.image.as_deref().ok_or_else(refused)?
-            ),
-            None,
-        )?;
+        let image = engine
+            .request(
+                Method::GET,
+                &format!(
+                    "/v1.53/images/{}/json",
+                    resource.image.as_deref().ok_or_else(refused)?
+                ),
+                None,
+            )
+            .map_err(|failure| crate::provider::graph::image_not_loaded(&resource.key, failure))?;
         let config = configs.get_mut(&resource.key).ok_or_else(refused)?;
         if image["Id"].as_str() != resource.image.as_deref()
             || !crate::provider::graph::admitted_architecture(engine, resource, &image)

@@ -231,10 +231,28 @@ export async function prepareNativeProjectSelection(
     inheritLocal: worktree.inherit_local,
     signal: opts.signal,
   });
+  // An explicit branch instance (`--branch`) skips the routing probe below,
+  // so a plan that routes fetches the machine's routing domain here: its
+  // hosts are `<branch>.<project>.<domain>` under the same domain the base
+  // instance uses (HACK-3048, as HACK-2873 asks of Compose), read as the
+  // probe below reads it. A plan without routes or `open` keeps its unrouted
+  // resolution unchanged.
+  const branchDomain =
+    opts.compilerBranch !== undefined &&
+    (Object.hasOwn(compiled.plan, "routes") ||
+      Object.hasOwn(compiled.plan, "open"))
+      ? await acquireNativeGlobalDomain({ signal: opts.signal })
+      : undefined;
   let routingInputs: {
     readonly globalDomain?: string;
     readonly branch?: string;
-  } = opts.compilerBranch === undefined ? {} : { branch: opts.compilerBranch };
+  } =
+    opts.compilerBranch === undefined
+      ? {}
+      : {
+          branch: opts.compilerBranch,
+          ...(branchDomain === undefined ? {} : { globalDomain: branchDomain }),
+        };
   const resolveInputs = {
     input: project.input,
     ...locals,

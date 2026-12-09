@@ -36,7 +36,7 @@ mod service_exec;
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(in crate::provider) use service_exec::Capture;
 mod stop;
-pub(in crate::provider) use stop::StopBatchFailure;
+pub(in crate::provider) use stop::{StopBatchFailure, StopTiming};
 #[cfg(test)]
 pub(in crate::provider) use stop::StopFailure;
 #[cfg(all(

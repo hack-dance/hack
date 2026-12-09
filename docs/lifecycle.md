@@ -49,6 +49,17 @@ that may still run and `error.detail.unremoved` names owned services whose conta
 are created, exited or dead. Down also fails if a container of another checkout with the same
 Compose project still runs (`error.detail.foreign`, never stopped from here), or if
 the containers could not be listed (`error.detail.unknown`).
+When any service does not exit on `SIGTERM` and waits out its stop grace period
+before `SIGKILL`, `hack down` reports a `kill timeout` warning naming each such
+service and its wait time (and `hack down --json` includes
+`killTimeouts: [{ service, waitMs }]`, omitted when empty). To avoid waiting out
+the 10-second default grace period on every `hack down`, either fix the
+service's signal handling—handle `SIGTERM`, use the `exec` command form instead
+of a shell wrapper that traps or ignores signals, or enable `init: true` so PID 1
+forwards `SIGTERM`—or set a shorter grace period (`stop_grace_period` per
+service in Compose, `shutdown.grace` in native project files,
+`compose.downTimeoutSeconds` in `.hack/hack.config.json`, or
+`hack down --timeout <seconds>`).
 Commands that finish their TERM handler sooner do not wait out the grace period.
 A second Ctrl-C skips the remaining command grace and requests the single SIGKILL;
 identity/ownership checks and post-KILL confirmation still run. An in-flight

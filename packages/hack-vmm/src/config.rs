@@ -489,6 +489,12 @@ impl VmConfig {
         }
 
         if let Some(policy) = &self.egress_policy {
+            if policy.cidrs.is_empty() && policy.egress_hosts.is_empty() {
+                return Err(VmmError::invalid_input(
+                    "egress_policy",
+                    "egress_policy requires at least one CIDR or egress_host",
+                ));
+            }
             for cidr in &policy.cidrs {
                 validate_non_empty_str("egress_policy.cidrs", cidr)?;
             }
@@ -968,14 +974,13 @@ impl VmmLauncher {
             api.krun_add_virtiofs(guard.ctx_id(), &share.tag, share_str)?;
         }
 
-        if (!cfg.vsock_bridges.is_empty() || cfg.tsi_features != 0) && api.supports_add_vsock() {
+        if cfg.tsi_features != 0 {
             api.add_vsock(guard.ctx_id(), cfg.tsi_features)?;
+        } else if !cfg.vsock_bridges.is_empty() && api.supports_add_vsock() {
+            api.add_vsock(guard.ctx_id(), 0)?;
         }
 
-        if let Some(policy) = &cfg.egress_policy
-            && (!policy.cidrs.is_empty() || !policy.egress_hosts.is_empty())
-            && api.supports_egress_policy()
-        {
+        if let Some(policy) = &cfg.egress_policy {
             let cidrs = (!policy.cidrs.is_empty()).then_some(policy.cidrs.as_slice());
             let hosts = (!policy.egress_hosts.is_empty()).then_some(policy.egress_hosts.as_slice());
             let resolvers =
@@ -1091,7 +1096,7 @@ pub fn evaluate_boot_readiness(
     };
     let has_non_raw_disk = cfg.disks.iter().any(|disk| disk.format != DiskFormat::Raw);
 
-    let feature_specs: [(&str, &str, bool); 7] = [
+    let feature_specs: [(&str, &str, bool); 9] = [
         ("live_resize", "krun_set_live_resize", cfg.live_resize),
         (
             "control_socket",
@@ -1111,6 +1116,12 @@ pub fn evaluate_boot_readiness(
             cfg.disable_implicit_init,
         ),
         ("non_raw_disk_format", "krun_add_disk2", has_non_raw_disk),
+        ("tsi_networking", "krun_add_vsock", cfg.tsi_features != 0),
+        (
+            "egress_policy",
+            "krun_set_egress_policy",
+            cfg.egress_policy.is_some(),
+        ),
     ];
 
     let features: Vec<BootFeatureCheck> = feature_specs
@@ -1587,5 +1598,105 @@ mod tests {
         assert!(root_check.enabled);
         assert!(root_check.available);
         assert!(root_check.satisfied);
+    }
+
+    #[test]
+    fn egress_policy_and_tsi_networking_fail_closed_when_symbols_missing() {
+        use crate::krun::{AbiSymbolStatus, OPTIONAL_SYMBOLS, REQUIRED_SYMBOLS};
+
+        // 1. Empty egress_policy is rejected during validation.
+        let empty_policy_cfg = VmConfig {
+            tsi_features: KRUN_TSI_HIJACK_INET,
+            egress_policy: Some(EgressPolicySpec {
+                cidrs: Vec::new(),
+                egress_hosts: Vec::new(),
+                dns_resolvers: Vec::new(),
+            }),
+            ..VmConfig::default()
+        };
+        assert!(matches!(
+            empty_policy_cfg.validate(),
+            Err(VmmError::InvalidInput {
+                field: "egress_policy",
+                ..
+            })
+        ));
+
+        // 2. Non-empty egress_policy fails closed during configure_context when krun_set_egress_policy is absent.
+        let policy_cfg = VmConfig {
+            tsi_features: KRUN_TSI_HIJACK_INET,
+            egress_policy: Some(EgressPolicySpec {
+                cidrs: vec!["100.96.0.1/32".to_owned()],
+                egress_hosts: Vec::new(),
+                dns_resolvers: Vec::new(),
+            }),
+            ..VmConfig::default()
+        };
+        let api_no_egress = MockKrunApi::new();
+        api_no_egress.disable_optional_symbol("krun_set_egress_policy");
+        let err = VmmLauncher::new()
+            .configure(&api_no_egress, &policy_cfg)
+            .expect_err(
+                "must refuse booting with egress_policy when krun_set_egress_policy is missing",
+            );
+        assert!(
+            err.to_string().contains("krun_set_egress_policy"),
+            "unexpected error: {err}"
+        );
+        assert!(api_no_egress.live_contexts().is_empty());
+
+        // 3. Non-zero tsi_features fails closed when krun_add_vsock is absent.
+        let net_cfg = VmConfig {
+            tsi_features: KRUN_TSI_HIJACK_INET,
+            ..VmConfig::default()
+        };
+        let api_no_vsock = MockKrunApi::new();
+        api_no_vsock.disable_optional_symbol("krun_add_vsock");
+        let err = VmmLauncher::new()
+            .configure(&api_no_vsock, &net_cfg)
+            .expect_err("must refuse booting with tsi_features when krun_add_vsock is missing");
+        assert!(
+            err.to_string().contains("krun_add_vsock"),
+            "unexpected error: {err}"
+        );
+        assert!(api_no_vsock.live_contexts().is_empty());
+
+        // 4. Dry-run boot readiness reports ready=false when egress_policy symbol is missing.
+        let mut symbols: Vec<AbiSymbolStatus> = REQUIRED_SYMBOLS
+            .iter()
+            .map(|&name| AbiSymbolStatus {
+                name: name.to_owned(),
+                required: true,
+                present: true,
+            })
+            .collect();
+        for &name in OPTIONAL_SYMBOLS {
+            symbols.push(AbiSymbolStatus {
+                name: name.to_owned(),
+                required: false,
+                present: name != "krun_set_egress_policy",
+            });
+        }
+        let inspection = AbiInspection {
+            library_path: "/opt/hack/libkrun.dylib".to_owned(),
+            required_present: REQUIRED_SYMBOLS.len(),
+            required_total: REQUIRED_SYMBOLS.len(),
+            optional_present: OPTIONAL_SYMBOLS.len() - 1,
+            optional_total: OPTIONAL_SYMBOLS.len(),
+            all_required_present: true,
+            symbols,
+        };
+        let report =
+            evaluate_boot_readiness(&policy_cfg, &inspection, Path::new("/tmp/vm.json"), true)
+                .expect("readiness evaluation succeeds");
+        assert!(!report.ready);
+        let egress_check = report
+            .features
+            .iter()
+            .find(|f| f.feature == "egress_policy")
+            .expect("egress_policy feature check present");
+        assert!(egress_check.enabled);
+        assert!(!egress_check.available);
+        assert!(!egress_check.satisfied);
     }
 }

@@ -42,7 +42,7 @@ use crate::{
 };
 use hack_vm_protocol::{
     CAP_BOOTSTRAP, CAP_CONTAINER, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
-    client::{ContainerExecSpec, ContainerStartSpec, Session},
+    client::{ContainerExecSpec, ContainerStartSpec, GuestClient, Session},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1020,6 +1020,15 @@ pub fn wait_for_http_health(
     path: &str,
     timeout: Duration,
 ) -> Result<u16, VmmError> {
+    wait_for_http_health_while(host_port, path, timeout, || Ok(()))
+}
+
+fn wait_for_http_health_while(
+    host_port: u16,
+    path: &str,
+    timeout: Duration,
+    mut on_poll: impl FnMut() -> Result<(), VmmError>,
+) -> Result<u16, VmmError> {
     validate_health_http_path(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], host_port));
     let deadline = Instant::now() + timeout;
@@ -1038,6 +1047,7 @@ pub fn wait_for_http_health(
             ));
         };
 
+        on_poll()?;
         let attempt_timeout = remaining.min(Duration::from_millis(500));
         match TcpStream::connect_timeout(&addr, attempt_timeout) {
             Ok(mut stream) => {
@@ -1081,7 +1091,7 @@ fn parse_http_status_code(response: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
-/// Summary of guest-side stack initialization before host port-proxy binding.
+/// Summary of stack initialization after service readiness checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackSessionBootstrap {
     pub shares_mounted: usize,
@@ -1091,11 +1101,14 @@ pub struct StackSessionBootstrap {
 }
 
 /// Mount VirtioFS shares, start all services in deterministic topological order via
-/// `ContainerStart`, and enable guest `AF_VSOCK` -> loopback TCP forwards over `session`.
+/// `ContainerStart`, enable guest `AF_VSOCK` -> loopback TCP forwards, and wait for
+/// each configured HTTP probe before starting the next service. Host port-proxy
+/// bindings must already be ready; services without a probe require only startup.
 pub fn bootstrap_stack_session(
     session: &mut Session<'_>,
     manifest: &StackManifest,
-    forwards: &[ResolvedForward],
+    forwards: &[BoundForward],
+    timeout: Duration,
 ) -> Result<StackSessionBootstrap, VmmError> {
     if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
@@ -1147,14 +1160,14 @@ pub fn bootstrap_stack_session(
                 source,
             })?;
         service_order.push(svc.id.clone());
-        started_services.push(StackServiceState {
+        let mut service_state = StackServiceState {
             id: started.id,
             pid: started.pid,
             erofs_mount_us: started.erofs_mount_us,
             overlay_mount_us: started.overlay_mount_us,
             start_us: started.start_us,
             health_checked: false,
-        });
+        };
 
         // Start any TCP forwards declared for this service immediately after it starts.
         for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
@@ -1174,6 +1187,38 @@ pub fn bootstrap_stack_session(
                 ));
             }
         }
+
+        if let Some(health_path) = &svc.health_http_path {
+            let bound = forwards
+                .iter()
+                .find(|f| f.service_id == svc.id)
+                .ok_or_else(|| {
+                    VmmError::invalid_input(
+                        "services.health_http_path",
+                        format!(
+                            "service '{}' has no bound host port for its health probe",
+                            svc.id
+                        ),
+                    )
+                })?;
+            // The agent closes idle control connections after ten seconds. Keep
+            // this session usable when a service's readiness takes longer.
+            let mut last_keepalive = Instant::now();
+            wait_for_http_health_while(bound.host_port, health_path, timeout, || {
+                if last_keepalive.elapsed() >= Duration::from_secs(1) {
+                    session
+                        .execute(&hack_vm_protocol::Request::Facts {})
+                        .map_err(|source| VmmError::Protocol {
+                            context: "keeping stack bootstrap session alive",
+                            source,
+                        })?;
+                    last_keepalive = Instant::now();
+                }
+                Ok(())
+            })?;
+            service_state.health_checked = true;
+        }
+        started_services.push(service_state);
     }
 
     let memory = query_memory_stats(session);
@@ -1378,14 +1423,6 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     let mut proxy_guard_opt: Option<DetachedStartupGuard> = None;
 
     let startup = (|| -> Result<StackUpReport, VmmError> {
-        let (facts, mut boot) = with_ready_agent_session(
-            &agent_sock,
-            &mut worker_guard,
-            options.timeout,
-            "stack_up",
-            |session, _facts| bootstrap_stack_session(session, &manifest, &forwards),
-        )?;
-
         let (proxy_pid, proxy_start_token, bound_forwards) = if forwards.is_empty() {
             (None, None, Vec::new())
         } else {
@@ -1430,16 +1467,15 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             (Some(ppid), Some(ptok), ready.bindings)
         };
 
-        // Run optional HTTP health probes against bound host TCP ports.
-        for svc_state in &mut boot.services {
-            if let Some(svc_spec) = manifest.services.iter().find(|s| s.id == svc_state.id)
-                && let Some(ref health_path) = svc_spec.health_http_path
-                && let Some(bound) = bound_forwards.iter().find(|b| b.service_id == svc_state.id)
-            {
-                let _ = wait_for_http_health(bound.host_port, health_path, options.timeout)?;
-                svc_state.health_checked = true;
-            }
-        }
+        let (facts, boot) = with_ready_agent_session(
+            &agent_sock,
+            &mut worker_guard,
+            options.timeout,
+            "stack_up",
+            |session, _facts| {
+                bootstrap_stack_session(session, &manifest, &bound_forwards, options.timeout)
+            },
+        )?;
 
         let started_unix_ms = now_unix_ms();
         let state = StackState {
@@ -2157,6 +2193,8 @@ mod tests {
         stopped_order: Mutex<Vec<String>>,
         frozen: Mutex<BTreeMap<String, bool>>,
         next_pid: AtomicU64,
+        dependency_port: Option<u16>,
+        dependent_initialized: AtomicBool,
     }
 
     impl ContainerOps for MockContainers {
@@ -2167,6 +2205,19 @@ mod tests {
             &self,
             input: &ContainerStartInput,
         ) -> io::Result<ContainerStartOutcome> {
+            if input.id == "api"
+                && let Some(port) = self.dependency_port
+            {
+                let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                stream.write_all(b"GET /healthz HTTP/1.0\r\n\r\n")?;
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response)?;
+                self.dependent_initialized.store(
+                    parse_http_status_code(&response) == Some(200),
+                    Ordering::SeqCst,
+                );
+            }
             self.started_order.lock().unwrap().push(input.id.clone());
             self.frozen.lock().unwrap().insert(input.id.clone(), false);
             let pid = (self.next_pid.fetch_add(1, Ordering::Relaxed) as u32) + 100;
@@ -2228,10 +2279,72 @@ mod tests {
     }
 
     #[test]
-    fn mock_agent_stack_bootstrap_ps_exec_freeze_thaw_down_roundtrip() {
+    fn mock_agent_stack_waits_for_dependency_health_before_dependent_initialization() {
+        check_dependency_initialization(true);
+    }
+
+    #[test]
+    fn mock_agent_stack_does_not_start_dependent_after_dependency_health_timeout() {
+        check_dependency_initialization(false);
+    }
+
+    fn check_dependency_initialization(becomes_healthy: bool) {
         let state_dir = short_temp_dir("hvm-se2e");
-        let manifest = sample_manifest();
-        let forwards = manifest.resolve_forwards(&state_dir).unwrap();
+        let mut manifest = sample_manifest();
+        manifest.services[0].health_http_path = None;
+        manifest.services[1].health_http_path = Some("/healthz".to_owned());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dependency_port = listener.local_addr().unwrap().port();
+        let health_stop = Arc::new(AtomicBool::new(false));
+        let health_stop_ref = Arc::clone(&health_stop);
+        let requests = Arc::new(AtomicU64::new(0));
+        let requests_ref = Arc::clone(&requests);
+        let health_thread = thread::spawn(move || {
+            let started = Instant::now();
+            while !health_stop_ref.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        let mut request = [0; 256];
+                        let received = stream.read(&mut request).unwrap();
+                        assert!(received > 0);
+                        let attempt = requests_ref.fetch_add(1, Ordering::SeqCst);
+                        let status = if !becomes_healthy
+                            || attempt < 2
+                            || started.elapsed() < Duration::from_secs(11)
+                        {
+                            "503 Unavailable"
+                        } else {
+                            "200 OK"
+                        };
+                        write!(stream, "HTTP/1.0 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("health listener: {err}"),
+                }
+            }
+        });
+        let forwards: Vec<BoundForward> = manifest
+            .resolve_forwards(&state_dir)
+            .unwrap()
+            .into_iter()
+            .map(|f| BoundForward {
+                host_port: if f.service_id == "db" {
+                    dependency_port
+                } else {
+                    18080
+                },
+                service_id: f.service_id,
+                guest_port: f.guest_port,
+                vsock_port: f.vsock_port,
+                host_socket_path: f.host_socket_path,
+            })
+            .collect();
         let agent_sock = state_dir.join("agent.sock");
 
         // Stack ps before launch reports stopped cleanly.
@@ -2242,7 +2355,10 @@ mod tests {
         let listener = UnixListener::bind(&agent_sock).unwrap();
         let mock_boot = Arc::new(MockBootstrap::default());
         let mock_boot_ref = Arc::clone(&mock_boot);
-        let mock_ctr = Arc::new(MockContainers::default());
+        let mock_ctr = Arc::new(MockContainers {
+            dependency_port: Some(dependency_port),
+            ..MockContainers::default()
+        });
         let mock_ctr_ref = Arc::clone(&mock_ctr);
         let mock_pf = Arc::new(MockPortForwards::default());
         let mock_pf_ref = Arc::clone(&mock_pf);
@@ -2266,9 +2382,30 @@ mod tests {
         // 1. Bootstrap stack session: mounts share, starts `db` BEFORE `api`, starts forwards.
         let stream = UnixStream::connect(&agent_sock).unwrap();
         let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
-        let boot = bootstrap_stack_session(&mut session, &manifest, &forwards)
-            .expect("bootstrap_stack_session succeeds");
+        let timeout = Duration::from_secs(if becomes_healthy { 15 } else { 1 });
+        let boot = bootstrap_stack_session(&mut session, &manifest, &forwards, timeout);
+        health_stop.store(true, Ordering::SeqCst);
+        health_thread.join().unwrap();
+        let dependent_initialized = mock_ctr.dependent_initialized.load(Ordering::SeqCst);
+        if !becomes_healthy || !dependent_initialized {
+            session.shutdown(true).unwrap();
+            drop(stream);
+            agent_thread.join().unwrap().expect("agent exited cleanly");
+            fs::remove_dir_all(&state_dir).unwrap();
+            assert!(
+                !becomes_healthy,
+                "dependent without a health probe must connect successfully during initialization"
+            );
+            assert!(boot.unwrap_err().to_string().contains("stack_health_probe"));
+            assert_eq!(*mock_ctr.started_order.lock().unwrap(), vec!["db"]);
+            assert_eq!(*mock_pf.started.lock().unwrap(), vec![(6010, 5432)]);
+            return;
+        }
+        let boot = boot.expect("bootstrap_stack_session succeeds");
         drop(stream);
+        assert!(requests.load(Ordering::SeqCst) >= 4);
+        assert!(boot.services[0].health_checked);
+        assert!(!boot.services[1].health_checked);
 
         assert_eq!(boot.shares_mounted, 1);
         assert_eq!(boot.service_order, vec!["db", "api"]);
@@ -2304,20 +2441,7 @@ mod tests {
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
             service_order: boot.service_order,
             services: boot.services,
-            forwards: forwards
-                .iter()
-                .map(|f| BoundForward {
-                    service_id: f.service_id.clone(),
-                    host_port: if f.requested_host_port == 0 {
-                        18080
-                    } else {
-                        f.requested_host_port
-                    },
-                    guest_port: f.guest_port,
-                    vsock_port: f.vsock_port,
-                    host_socket_path: f.host_socket_path.clone(),
-                })
-                .collect(),
+            forwards: forwards.clone(),
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
 

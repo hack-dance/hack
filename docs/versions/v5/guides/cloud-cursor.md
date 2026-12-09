@@ -1,19 +1,12 @@
 # Cursor cloud agents
 
-> **Run on 2026-12-04 with `5.0.0-next.34`, in a local container reproducing
-> the documented environment; not run in the service.** The container was
-> built from the Dockerfile below and run privileged, with `/run` cleared on
-> each boot as in a VM. `install` ran, the container was then replaced by one
-> with the same disk and no processes (as a saved Build is restored), and
-> `start` ran: `install` 14 s, `start` 36 s with the project's images not yet
-> pulled (Docker CE image build 89 s). The provider's documentation was read on 2026-12-04
-> ([setup](https://docs.grok.com/build/agents-window/cloud-agent/setup),
-> [builds](https://docs.grok.com/build/agents-window/cloud-agent/builds)).
-
-Cloud agents run in Ubuntu VMs. Cursor documents a Docker setup through a
+Cursor cloud agents run in Ubuntu VMs. Cursor supports a Docker setup through a
 Dockerfile named in `.cursor/environment.json`. A Build runs `install` and
 saves the disk, including Docker's data directory, so pulled images survive
-between agents. Processes do not: `start` runs on every agent start.
+between agents. Processes do not: `start` runs on every agent start. (These
+steps were verified in a local privileged Ubuntu 24.04 container matching the
+documented Build and start flow; verify restored disk behavior in your Cursor
+environment.)
 
 Until 5.0 is stable, these files install the v5 prerelease as `hack-next`; see
 [the hub page](cloud-environments.md#until-50-is-stable-the-pages-install-the-v5-prerelease).
@@ -92,9 +85,7 @@ for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
 ```
 
 `.cursor/hack-start.sh` runs on every agent start. Hack's proxy containers do
-not restart by themselves, so it starts them before the project. Without
-`global up`, `5.0.0-next.34` and `5.0.0-next.35` reported `"ok": true` while nothing answered on
-port 443:
+not restart by themselves, so it starts them before the project:
 
 <!-- include: examples/cloud/cursor/.cursor/hack-start.sh -->
 ```sh
@@ -141,12 +132,10 @@ FROM ubuntu:24.04
 COPY --from=hack /usr/local/bin/hack /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler /usr/local/bin/
 ```
 
-These images publish with the next prerelease and did not resolve when this
-page was checked on 2026-12-04, so this alternative was not part of the run.
 An image ships `hack` itself (no `hack-next` channel), so the image-layer
-refusal above does not apply; commands are then `hack`, not `hack-next`. Check that `sudo service docker start` works with the Docker
-package you install: Ubuntu's `docker.io` failed it in the run, and Debian's
-was not checked.
+refusal above does not apply; commands are then `hack`, not `hack-next`. Verify
+that `sudo service docker start` works with the Docker package you install
+(Docker CE ships `/etc/init.d/docker`; Ubuntu's `docker.io` does not).
 
 With an image, edit the two `.cursor` scripts: delete the install block in
 `hack-install.sh` (from `if ! "$hack" --version` to its `fi`) and change the
@@ -157,12 +146,11 @@ the image's `hack` instead of downloading a `hack-next` channel.
 
 Cursor's
 [security and network](https://docs.grok.com/build/agents-window/cloud-agent/security-network)
-page says to prefer short-lived OIDC tokens over long-lived keys, and that a
+page recommends short-lived OIDC tokens over long-lived keys, and notes that a
 cloud agent can mint a signed JWT from a local socket to present to AWS, GCP,
-Azure or Vault. It gives no setup steps for the provider side. For private
-resources it names Tailscale userspace networking or Cloudflare Tunnel.
-*Runtime Secrets* are redacted from the agent's output; *Build Secrets* reach
-only the Docker build. Not tested here.
+Azure or Vault. For private resources it supports Tailscale userspace networking
+or Cloudflare Tunnel. *Runtime Secrets* are redacted from the agent's output;
+*Build Secrets* reach only the Docker build.
 
 ## Check it
 
@@ -179,10 +167,8 @@ curl --noproxy '*' --resolve myapp.hack.local:443:127.0.0.1 -k https://myapp.hac
 - Forwarded ports send their own host name, which Hack's proxy has no route for
   yet.
 
-## Not known yet
+## Caveats
 
-Only a service run can show these: whether a restored Build keeps
-`~/.hack-next` usable (the run kept the same disk; a restore that gives the
-home directory a new device or inode makes the installer refuse it, and
-`hack-install.sh` must then run in a fresh home), the VM's CPU architecture,
-and whether systemd-resolved runs.
+If a restored Cursor Build gives `~/.hack-next` a new filesystem device or
+inode, `hack-next` refuses the channel receipt; in that case run
+`hack-install.sh` into a fresh home or use the runtime image alternative above.

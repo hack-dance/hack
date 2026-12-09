@@ -70,7 +70,11 @@ const MAX_STAMP_CACHE_ENTRIES: usize = 8192;
 const MAX_OVERFLOW_PATHS_PER_SHARE: usize = 128;
 
 /// Directory or file path segments ignored under watched shares to avoid flooding
-/// watchers with build outputs, caches, and package trees.
+/// watchers with VCS metadata, framework caches, and package dependency trees.
+///
+/// Intentionally does **not** ignore `dist`, `build`, or `target` so source directories
+/// (e.g. `src/build/config.ts`) and host-built outputs watched by guest dev servers
+/// (e.g. `apps/web/dist`) continue hot-reloading.
 const IGNORED_PATH_SEGMENTS: &[&str] = &[
     ".git",
     "node_modules",
@@ -81,9 +85,6 @@ const IGNORED_PATH_SEGMENTS: &[&str] = &[
     ".svelte-kit",
     ".parcel-cache",
     ".cache",
-    "dist",
-    "build",
-    "target",
     ".bun",
     ".DS_Store",
 ];
@@ -819,15 +820,28 @@ mod tests {
         let atomic_tmp2 = map_event_path(&canonical.join("src/foo.ts.tmp"), &shares).unwrap();
         assert_eq!(atomic_tmp2.rel_path, "src/foo.ts.tmp");
 
-        // Regular source files with similar names (`build.rs`, `target.ts`, `dist.ts`) are kept.
-        assert!(map_event_path(&canonical.join("src/build.rs"), &shares).is_some());
-        assert!(map_event_path(&canonical.join("src/target.ts"), &shares).is_some());
-        assert!(map_event_path(&canonical.join("src/dist.ts"), &shares).is_some());
+        // Regular source files and directories named `build`, `dist`, or `target`
+        // (both nested and top-level) MUST map so source folders like `src/build/config.ts`
+        // and host-built outputs like `apps/web/dist` keep hot-reloading.
+        for kept in [
+            "src/build.rs",
+            "src/target.ts",
+            "src/dist.ts",
+            "src/build/config.ts",
+            "apps/web/dist/index.js",
+            "dist/bundle.js",
+            "build/output.js",
+            "target/debug/hack-vmm",
+        ] {
+            let ev = map_event_path(&canonical.join(kept), &shares)
+                .unwrap_or_else(|| panic!("expected '{kept}' to map for hot reload"));
+            assert_eq!(ev.rel_path, kept);
+        }
 
         let root_ev = map_event_path(&canonical, &shares).unwrap();
         assert_eq!(root_ev.rel_path, ".");
 
-        // Ignored build/cache/dependency/editor-swap paths.
+        // Ignored VCS/dependency/framework-cache/editor-swap paths.
         for ignored in [
             ".git/index",
             "web/node_modules/react/index.js",
@@ -838,10 +852,6 @@ mod tests {
             ".svelte-kit/output/client/app.js",
             ".parcel-cache/abc",
             ".cache/babel/entry.json",
-            "dist/bundle.js",
-            "web/dist/foo.ts.tmp",
-            "build/output.js",
-            "target/debug/hack-vmm",
             ".bun/install/cache/pkg.tgz",
             "src/.DS_Store",
             "src/.token.ts.swp",

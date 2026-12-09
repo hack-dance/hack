@@ -152,16 +152,13 @@ Details and the exact checks:
   installed copy lives on the virtual machine's disk) to bring hot reload back,
   or set `HACK_NATIVE_HOT_RELOAD=on` to force it on and accept a slower start
   that may fail; `off` turns it off for any size.
-- **Hot reload skips build output and caches.** Edits on the Mac to any path
+- **Hot reload skips build caches and dependencies.** Edits on the Mac to any path
   with one of these folder names in it do not send change notifications into
   the virtual machine: `.git`, `node_modules`, `.next`, `.turbo`, `.vite`,
-  `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.cache`, `dist`, `build`, `target`
-  and `.bun`. Editor swap files and `.DS_Store` are skipped too. The files still
-  reach services after a short delay, but a file watcher inside a
-  service does not see the change. This matters when a compiler on the Mac
-  writes output that a service inside watches. Run that compiler inside the
-  service instead, or restart the service after a build. A source folder named
-  `build`, `dist` or `target` is affected the same way.
+  `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.cache` and `.bun`. Editor swap
+  files and `.DS_Store` are skipped too. The files still reach services after a
+  short delay, but a file watcher inside a service does not see the change.
+  Source and output folders named `build`, `dist` and `target` are not skipped.
 - **The wait before the virtual machine starts.** Before native starts the
   virtual machine it checks the Mac's resources twice, at least one second
   apart. When a check that passed is on record from the last 60 seconds (a

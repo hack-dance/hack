@@ -1,0 +1,232 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createRuntimeCache } from "../src/daemon/runtime-cache.ts";
+import {
+  isTempRootedProjectPath,
+  pruneMissingTempRootProjects,
+  readProjectsRegistry,
+} from "../src/lib/projects-registry.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "..");
+const CLI_ENTRYPOINT = resolve(REPO_ROOT, "src/index.ts");
+const tempDirs: string[] = [];
+const originalHackHome = process.env.HACK_HOME;
+const originalGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
+
+afterEach(async () => {
+  if (originalHackHome === undefined) {
+    Reflect.deleteProperty(process.env, "HACK_HOME");
+  } else {
+    process.env.HACK_HOME = originalHackHome;
+  }
+  if (originalGlobalConfigPath === undefined) {
+    Reflect.deleteProperty(process.env, "HACK_GLOBAL_CONFIG_PATH");
+  } else {
+    process.env.HACK_GLOBAL_CONFIG_PATH = originalGlobalConfigPath;
+  }
+  for (const dir of tempDirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+test("isTempRootedProjectPath matches paths inside temp roots only (HACK-3245)", () => {
+  expect(isTempRootedProjectPath("/tmp/hack-e2e-123")).toBe(true);
+  expect(isTempRootedProjectPath("/private/tmp/hack-e2e-123")).toBe(true);
+  expect(isTempRootedProjectPath("/var/tmp/fixture-app")).toBe(true);
+  expect(isTempRootedProjectPath("/private/var/tmp/fixture-app")).toBe(true);
+  expect(isTempRootedProjectPath("/var/folders/aa/bb/T/fixture-app")).toBe(
+    true
+  );
+  expect(
+    isTempRootedProjectPath("/private/var/folders/aa/bb/T/fixture-app")
+  ).toBe(true);
+  expect(isTempRootedProjectPath(join(tmpdir(), "fixture-app"))).toBe(true);
+
+  // Root directories themselves, prefix lookalikes, and normal user paths are false.
+  expect(isTempRootedProjectPath("/tmp")).toBe(false);
+  expect(isTempRootedProjectPath("/tmp-real/app")).toBe(false);
+  expect(isTempRootedProjectPath("/var/tmp-real/app")).toBe(false);
+  expect(isTempRootedProjectPath("/Users/example/dev/my-app")).toBe(false);
+  expect(isTempRootedProjectPath("/home/example/workspace/my-app")).toBe(false);
+});
+
+test("pruneMissingTempRootProjects drops vanished temp fixtures while keeping live temp and non-temp entries (HACK-3245)", async () => {
+  const hackHome = await makeTempDir("hack-home-temp-prune-");
+  const liveTempRoot = await makeTempDir("hack-live-temp-proj-");
+  const goneTempRoot = await makeTempDir("hack-gone-temp-proj-");
+  await rm(goneTempRoot, { recursive: true, force: true });
+
+  process.env.HACK_HOME = hackHome;
+  process.env.HACK_GLOBAL_CONFIG_PATH = join(hackHome, "hack.config.json");
+
+  const registryPath = join(hackHome, "projects.json");
+  await writeFile(
+    registryPath,
+    `${JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          {
+            id: "gone-temp-id",
+            name: "gone-temp",
+            repoRoot: goneTempRoot,
+            projectDirName: ".hack",
+            projectDir: join(goneTempRoot, ".hack"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          {
+            id: "live-temp-id",
+            name: "live-temp",
+            repoRoot: liveTempRoot,
+            projectDirName: ".hack",
+            projectDir: join(liveTempRoot, ".hack"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          {
+            id: "missing-user-id",
+            name: "missing-user-checkout",
+            repoRoot: "/nonexistent-user-workspace/example-app",
+            projectDirName: ".hack",
+            projectDir: "/nonexistent-user-workspace/example-app/.hack",
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+      null,
+      2
+    )}\n`,
+    { mode: 0o600 }
+  );
+
+  const result = await pruneMissingTempRootProjects();
+  expect(result.removed.map((project) => project.id)).toEqual(["gone-temp-id"]);
+  expect(result.registry.projects.map((project) => project.id)).toEqual([
+    "live-temp-id",
+    "missing-user-id",
+  ]);
+
+  const reread = await readProjectsRegistry();
+  expect(reread.projects.map((project) => project.id)).toEqual([
+    "live-temp-id",
+    "missing-user-id",
+  ]);
+});
+
+test("hack projects --json drops a deleted temp fixture with no prompt (HACK-3245)", async () => {
+  const hackHome = await makeTempDir("hack-cli-temp-prune-home-");
+  const liveTempRoot = await makeTempDir("hack-cli-live-temp-");
+  const goneTempRoot = await makeTempDir("hack-cli-gone-temp-");
+  await mkdir(join(liveTempRoot, ".hack"), { recursive: true });
+  await writeFile(
+    join(liveTempRoot, ".hack", "hack.config.json"),
+    `${JSON.stringify({ name: "live-temp-proj" }, null, 2)}\n`
+  );
+  await writeFile(
+    join(liveTempRoot, ".hack", "docker-compose.yml"),
+    "services:\n  api:\n    image: alpine:latest\n"
+  );
+  await rm(goneTempRoot, { recursive: true, force: true });
+
+  const registryPath = join(hackHome, "projects.json");
+  await writeFile(
+    registryPath,
+    `${JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          {
+            id: "gone-fixture-id",
+            name: "gone-fixture",
+            repoRoot: goneTempRoot,
+            projectDirName: ".hack",
+            projectDir: join(goneTempRoot, ".hack"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          {
+            id: "live-fixture-id",
+            name: "live-temp-proj",
+            repoRoot: liveTempRoot,
+            projectDirName: ".hack",
+            projectDir: join(liveTempRoot, ".hack"),
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+      null,
+      2
+    )}\n`,
+    { mode: 0o600 }
+  );
+
+  const proc = Bun.spawn(
+    [process.execPath, CLI_ENTRYPOINT, "projects", "--json", "--no-daemon"],
+    {
+      cwd: hackHome,
+      env: {
+        ...process.env,
+        HACK_HOME: hackHome,
+        HACK_GLOBAL_CONFIG_PATH: join(hackHome, "hack.config.json"),
+        DOCKER_HOST: `unix://${join(hackHome, "no-docker.sock")}`,
+        NO_COLOR: "1",
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  const [exitCode, stdout] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+
+  expect(exitCode).toBe(0);
+  const parsed = JSON.parse(stdout) as {
+    readonly projects: readonly { readonly name: string }[];
+  };
+  const names = parsed.projects.map((project) => project.name);
+  expect(names).not.toContain("gone-fixture");
+  expect(names).toContain("live-temp-proj");
+
+  const persisted = JSON.parse(await readFile(registryPath, "utf8")) as {
+    readonly projects: readonly { readonly id: string }[];
+  };
+  expect(persisted.projects.map((project) => project.id)).toEqual([
+    "live-fixture-id",
+  ]);
+}, 20_000);
+
+test("daemon runtime cache prunes missing temp-rooted projects on startup and listing (HACK-3245)", async () => {
+  let pruneCalls = 0;
+  const cache = createRuntimeCache({
+    deps: {
+      pruneMissingTempRootProjects: async () => {
+        pruneCalls += 1;
+        return {
+          registry: { version: 1, projects: [] },
+          removed: [],
+        };
+      },
+      readAutostartServiceReady: async () => false,
+    },
+  });
+
+  await cache.refresh({ reason: "startup" });
+  expect(pruneCalls).toBe(1);
+
+  await cache.getProjectsPayload({
+    filter: null,
+    includeGlobal: false,
+    includeUnregistered: false,
+    includeMeta: false,
+  });
+  expect(pruneCalls).toBe(2);
+}, 15_000);

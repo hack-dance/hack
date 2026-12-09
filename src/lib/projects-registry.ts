@@ -1,8 +1,9 @@
 import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { type FileHandle, open, realpath } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, resolve, sep } from "node:path";
 import { GLOBAL_PROJECTS_REGISTRY_FILENAME } from "../constants.ts";
 import { assertAutostartFileAclsTrusted } from "./autostart-path-acl.ts";
 import { releasesAutostartClaim } from "./autostart-refusal.ts";
@@ -1646,6 +1647,139 @@ export async function findDeadProjectRegistrations(opts: {
   return opts.projects
     .filter((_, index) => checks[index])
     .map((project) => ({ project, reason: "missing repo root" as const }));
+}
+
+function normalizeTempRootPath(path: string): string {
+  const resolved = resolve(path);
+  return resolved.length > 1 && resolved.endsWith(sep)
+    ? resolved.slice(0, -1)
+    : resolved;
+}
+
+function resolveTempRoots(extraRoots?: readonly string[]): readonly string[] {
+  const roots = new Set<string>([
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+  ]);
+  const sysTmp = tmpdir();
+  if (sysTmp.length > 0) {
+    roots.add(normalizeTempRootPath(sysTmp));
+    try {
+      roots.add(normalizeTempRootPath(realpathSync(sysTmp)));
+    } catch {
+      // Ignore if os.tmpdir() cannot be resolved.
+    }
+  }
+  for (const extra of extraRoots ?? []) {
+    if (extra.length > 0) {
+      roots.add(normalizeTempRootPath(extra));
+    }
+  }
+  return [...roots];
+}
+
+/**
+ * True when `projectPath` lies strictly inside an OS temporary root (`/tmp`,
+ * `/private/tmp`, `/var/tmp`, `/private/var/tmp`, macOS `/var/folders`, or
+ * `os.tmpdir()`). Used to drop vanished temp-fixture registrations without
+ * touching real checkouts under home or workspace directories (HACK-3245).
+ */
+export function isTempRootedProjectPath(
+  projectPath: string,
+  opts?: { readonly extraTempRoots?: readonly string[] }
+): boolean {
+  const normalized = normalizeTempRootPath(projectPath);
+  for (const root of resolveTempRoots(opts?.extraTempRoots)) {
+    if (normalized.startsWith(`${root}${sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Automatically drops registry entries rooted under an OS temp directory whose
+ * `repoRoot` is confirmed missing on disk (`ENOENT`/`ENOTDIR`). Checkouts
+ * outside temp roots are never removed here.
+ *
+ * Fast path: if no entry is temp-rooted (or every temp-rooted entry still
+ * exists), returns the observed registry without acquiring the lock or
+ * writing. Best effort on mutation failure (for example a read-only registry
+ * or lock contention): returns the observed registry so listing and daemon
+ * startup still succeed.
+ */
+export async function pruneMissingTempRootProjects(opts?: {
+  readonly signal?: AbortSignal;
+  readonly extraTempRoots?: readonly string[];
+}): Promise<{
+  readonly registry: ProjectsRegistry;
+  readonly removed: readonly RegisteredProject[];
+}> {
+  const observed = await readProjectsRegistry();
+  const tempProjects = observed.projects.filter((project) =>
+    isTempRootedProjectPath(project.repoRoot, {
+      extraTempRoots: opts?.extraTempRoots,
+    })
+  );
+  if (tempProjects.length === 0) {
+    return { registry: observed, removed: [] };
+  }
+  const deadObserved = await findDeadProjectRegistrations({
+    projects: tempProjects,
+  });
+  if (deadObserved.length === 0) {
+    return { registry: observed, removed: [] };
+  }
+
+  try {
+    return await withRegistryLock(
+      async () => {
+        const current = await readProjectsRegistryForMutation();
+        const missingFlags = await Promise.all(
+          current.projects.map(async (project) =>
+            isTempRootedProjectPath(project.repoRoot, {
+              extraTempRoots: opts?.extraTempRoots,
+            })
+              ? await pathIsMissing(project.repoRoot)
+              : false
+          )
+        );
+        const removed: RegisteredProject[] = [];
+        const kept: RegisteredProject[] = [];
+        for (let index = 0; index < current.projects.length; index++) {
+          const project = current.projects[index];
+          if (!project) {
+            continue;
+          }
+          if (missingFlags[index]) {
+            removed.push(project);
+          } else {
+            kept.push(project);
+          }
+        }
+        if (removed.length === 0) {
+          return { registry: current, removed: [] };
+        }
+        const nextRegistry: ProjectsRegistry = {
+          ...current,
+          projects: kept,
+        };
+        await writeRegistryAtomic(
+          getRegistryPath(),
+          nextRegistry,
+          opts?.signal
+        );
+        return { registry: nextRegistry, removed };
+      },
+      { signal: opts?.signal }
+    );
+  } catch {
+    return { registry: observed, removed: [] };
+  }
 }
 
 function parseRegistry(value: unknown): ProjectsRegistry | null {

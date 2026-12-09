@@ -220,6 +220,40 @@ for (const [kind, render] of [
   });
 }
 
+/**
+ * Writes a stand-in executable for upgrade-while-running tests.
+ *
+ * On Linux, copies system `bash` so the running ELF image triggers `ETXTBSY`
+ * ("Text file busy") if an installer rewrites the path in place instead of
+ * staging and renaming. On macOS, copying an Apple-signed system binary to a
+ * `hack*` path fails code-signature validation with SIGKILL and leaves crash
+ * reports in `~/Library/Logs/DiagnosticReports` (HACK-3245), so non-Linux
+ * platforms use a `#!/bin/sh` stand-in script instead.
+ */
+async function writeRunningStandIn(path: string): Promise<void> {
+  if (process.platform === "linux") {
+    // bash keeps working under another file name. A system `sleep` may be a
+    // multi-call binary that picks its applet from argv[0] and exits at once.
+    const shell = Bun.which("bash", { PATH: "/usr/bin:/bin" });
+    if (shell === null) {
+      throw new Error("Bundled installer test needs a system bash binary");
+    }
+    await copyFile(shell, path);
+  } else {
+    await Bun.write(path, "#!/bin/sh\nexec sleep 60\n");
+  }
+  await chmod(path, 0o755);
+}
+
+function runningStandInArgv(opts: {
+  readonly path: string;
+  readonly label: string;
+}): string[] {
+  return process.platform === "linux"
+    ? [opts.path, "-c", "while :; do sleep 1; done", opts.label]
+    : [opts.path];
+}
+
 // HACK-1976: an upgrade runs while the previous `hack` is still executing as
 // hackd. Writing over a running executable fails with "Text file busy" on
 // Linux, after the compiler was already replaced, leaving a mixed install.
@@ -232,12 +266,6 @@ for (const [kind, render, running] of [
 ] as const) {
   test(`bundled ${kind} installer replaces running ${running}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "hack-bundled-installer-"));
-    // bash keeps working under another file name. A system `sleep` may be a
-    // multi-call binary that picks its applet from argv[0] and exits at once.
-    const shell = Bun.which("bash", { PATH: "/usr/bin:/bin" });
-    if (shell === null) {
-      throw new Error("Bundled installer test needs a system bash binary");
-    }
     let daemon: ReturnType<typeof Bun.spawn> | null = null;
     try {
       const bundle = join(root, "bundle");
@@ -247,14 +275,12 @@ for (const [kind, render, running] of [
       await Promise.all(
         [bundle, bin, home].map((path) => mkdir(path, { recursive: true }))
       );
-      // The previous install: a real executable, running from the install path.
+      // The previous install: a running stand-in at the install path.
       const previous = join(bin, running);
-      await copyFile(shell, previous);
-      await chmod(previous, 0o755);
+      await writeRunningStandIn(previous);
       const before = await stat(previous);
-      // A loop keeps this bash image running instead of exec-ing its last command.
       daemon = Bun.spawn(
-        [previous, "-c", "while :; do sleep 1; done", "previous-hack"],
+        runningStandInArgv({ path: previous, label: "previous-hack" }),
         {
           env: { PATH: "/usr/bin:/bin" },
           stdin: "ignore",
@@ -354,10 +380,6 @@ for (const [kind, render] of [
 ] as const) {
   test(`bundled ${kind} installer reinstalls the native assets`, async () => {
     const root = await mkdtemp(join(tmpdir(), "hack-native-reinstall-"));
-    const shell = Bun.which("bash", { PATH: "/usr/bin:/bin" });
-    if (shell === null) {
-      throw new Error("Bundled installer test needs a system bash binary");
-    }
     let runtime: ReturnType<typeof Bun.spawn> | null = null;
     try {
       const bundle = join(root, "bundle");
@@ -392,9 +414,8 @@ for (const [kind, render] of [
           await chmod(path, mode);
         }
       };
-      // The runtime is a real executable so the first install can keep running.
-      await copyFile(shell, join(native, "hack-native"));
-      await chmod(join(native, "hack-native"), 0o755);
+      // Stand-in runtime executable so the first install can stay running.
+      await writeRunningStandIn(join(native, "hack-native"));
       await writeNative("one");
       const installer = join(bundle, "install.sh");
       await Bun.write(installer, render({ nativeBundle: true }));
@@ -424,7 +445,7 @@ for (const [kind, render] of [
       const runningPath = join(installed, "hack-native");
       const before = await stat(runningPath);
       runtime = Bun.spawn(
-        [runningPath, "-c", "while :; do sleep 1; done", "previous-native"],
+        runningStandInArgv({ path: runningPath, label: "previous-native" }),
         {
           env: { PATH: "/usr/bin:/bin" },
           stdin: "ignore",

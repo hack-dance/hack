@@ -331,10 +331,6 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
         ),
         (
             "ProveTrees",
-            "artifact::verify_witnessed(candidate, &artifact::SMOLVM)?",
-        ),
-        (
-            "ProveTrees",
             "artifact::verify_witnessed(candidate, &artifact::ENGINE)?",
         ),
         (

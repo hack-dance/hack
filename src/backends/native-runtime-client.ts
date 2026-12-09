@@ -3574,7 +3574,7 @@ function isOwnedDirectory(path: string, euid: number | undefined): boolean {
 function hasInitializedNativePool(runDir: string): boolean {
   // Preserve `setup_only` homes (`run/` contains only `vmm/` before pool
   // initialization): only auto-start once the pool has been initialized
-  // (`run/vmm/owner.json`) or `run/service` already exists.
+  // (`run/smolvm/owner.json`) or `run/service` already exists.
   try {
     if (lstatSync(join(runDir, "vmm", "owner.json")).isFile()) {
       return true;

@@ -652,19 +652,6 @@ mod tests {
         verify_with(&fixture.0, Stage::BeforeUse, &pinned, MAX_ALLOCATED_READ).unwrap();
     }
 
-    #[test]
-    fn pinned_templates_track_the_smolvm_archive_pin() {
-        // The archive `PINNED` was derived from. A stale pin would refuse every create; fail
-        // here instead, where the fix is named. Hack's build of the same release keeps the
-        // upstream templates byte for byte (`scripts/build-provider-archive.ts` refuses any
-        // other changed file).
-        assert_eq!(
-            "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e",
-            super::super::artifact::UPSTREAM_ARCHIVE_SHA256,
-            "SmolVM upstream release changed: re-derive disk_template::PINNED"
-        );
-    }
-
     /// Manual: point `HACK_LOCAL_EXPANDED_TEMPLATE_DIR` at a `.smolvm` directory in which
     /// the pinned SmolVM expanded the pinned archive's templates.
     #[test]

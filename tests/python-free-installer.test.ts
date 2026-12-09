@@ -219,7 +219,7 @@ case "$4" in
   status|down) printf '%s\\n' '{"phase":"uninitialized","process_alive":false}' ;;
   setup)
     if [ "$7" != --quiescence ]; then exit 91; fi
-    if [ -f "$2/.hack-local/run/vmm/owner.json" ]; then ready=false; else ready=true; fi
+    if [ -f "$2/.hack-local/run/smolvm/owner.json" ]; then ready=false; else ready=true; fi
     printf '{"protocol_version":1,"setup_only":%s}\\n' "$ready"
     ;;
   *) exit 92 ;;
@@ -246,8 +246,8 @@ esac
     expect(readFileSync(calls, "utf8")).toContain(
       "runtime setup inspect --json --quiescence"
     );
-    mkdirSync(join(state, "run/vmm"), { recursive: true, mode: 0o700 });
-    writeFileSync(join(state, "run/vmm/owner.json"), "unknown", {
+    mkdirSync(join(state, "run/smolvm"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(state, "run/smolvm/owner.json"), "unknown", {
       mode: 0o600,
     });
     expect(() => f.channel.requireQuiescent("5.0.0-next.1")).toThrow(

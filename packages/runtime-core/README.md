@@ -990,7 +990,7 @@ see [`provider-patches/README.md`](provider-patches/README.md).
 
 ## Provider owner receipt compatibility
 
-The provider owner receipt is `<state root>/run/vmm/owner.json`, the `Owner`
+The provider owner receipt is `<state root>/run/smolvm/owner.json`, the `Owner`
 struct in [`src/provider/state.rs`](src/provider/state.rs). This section describes
 what the code does today. There is no migration step, schema negotiation or
 compatibility window beyond what follows.
@@ -2058,7 +2058,7 @@ sleep is most of the time before the VM boots.
 
 A home therefore keeps a record of one earlier host sample that passed every Development
 predicate on its own (`provider::admission::opening`). The record is the file
-`run/vmm/admission-opening.json` under the home, beside the owner record. It holds
+`run/smolvm/admission-opening.json` under the home, beside the owner record. It holds
 three fields and nothing else: the OS boot session (`kern.bootsessionuuid` on macOS, the
 kernel's `boot_id` on Linux), a time on a clock that keeps counting while the machine
 sleeps (`CLOCK_MONOTONIC` on macOS, `CLOCK_BOOTTIME` on Linux), and the sample's swapout
@@ -2163,7 +2163,7 @@ be sampled on the fresh-pool budget and could be refused on a busy host; it is n
 like any running pool.
 
 Provider trees are proven by content once per boot. A successful boot records a witness
-(`run/vmm/provider-trees.json`) bound to its provider process: for the `hack-vmm` provider tree, the
+(`run/smolvm/provider-trees.json`) bound to its provider process: for the `hack-vmm` provider tree, the
 engine tree and the guest rootfs copy, a metadata digest taken around the content proof and
 the content digest it was proven against. Later commands of that running pool, including
 retained preflight, accept a tree whose metadata digest and content anchor are unchanged

@@ -753,7 +753,7 @@ fn existing_install_observation_never_writes_or_acquires_inputs() {
         "setup_existing_invalid"
     );
     assert!(!candidate.state_root.join("run").exists());
-    let _lock = state::Lock::acquire(&candidate.state_root.join("run/vmm")).unwrap();
+    let _lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap();
     drop(_lock);
     assert!(observe_existing(&candidate, &fixture_verify, None).unwrap());
     assert!(!download_directory(&candidate).exists());
@@ -792,16 +792,10 @@ fn body_without_content_length_retains_a_short_prefix_for_resume() {
 fn json_accounts_for_download_resume_cache_and_complete_reuse() {
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
-    let (pin, server) = server(vec![
-        (
-            "get /provider.tgz",
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        ),
-        (
-            "range: bytes=2-",
-            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/5\r\nContent-Length: 3\r\n\r\nllo",
-        ),
-    ]);
+    let (pin, server) = server(vec![(
+        "range: bytes=2-",
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/5\r\nContent-Length: 3\r\n\r\nllo",
+    )]);
     let files = fixture_pins(&pin);
     let downloads = download_directory(&candidate);
     state::private_directory(&downloads).unwrap();
@@ -821,7 +815,6 @@ fn json_accounts_for_download_resume_cache_and_complete_reuse() {
     assert_eq!(
         result["files"],
         serde_json::json!([
-            {"name":"provider.tgz", "outcome":"downloaded", "size_bytes":5, "downloaded_bytes":5, "reused_bytes":0},
             {"name":"engine.tgz", "outcome":"resumed", "size_bytes":5, "downloaded_bytes":3, "reused_bytes":2},
             {"name":"guest.apk", "outcome":"reused", "size_bytes":5, "downloaded_bytes":0, "reused_bytes":5}
         ])
@@ -1299,7 +1292,6 @@ fn setup_with_downloads_installs_the_builder_and_a_build_time_verify_passes() {
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
     let (pin, server) = server(vec![
-        ("get /provider.tgz", SERVED),
         ("get /engine.tgz", SERVED),
         ("get /guest.apk", SERVED),
         ("get /builder.bin", SERVED),
@@ -1330,7 +1322,6 @@ fn setup_with_downloads_installs_the_builder_and_a_build_time_verify_passes() {
     assert_eq!(
         result["files"],
         serde_json::json!([
-            downloaded("provider.tgz"),
             downloaded("engine.tgz"),
             downloaded("guest.apk"),
             downloaded("builder.bin")
@@ -1373,7 +1364,6 @@ fn a_changed_builder_is_reported_and_left_alone_and_replacing_it_by_hand_works()
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
     let (pin, server) = server(vec![
-        ("get /provider.tgz", SERVED),
         ("get /engine.tgz", SERVED),
         ("get /guest.apk", SERVED),
         ("get /builder.bin", SERVED),
@@ -1490,7 +1480,7 @@ fn a_complete_home_gains_only_the_builder_and_only_with_consent() {
     // directories, its record and its retained archive, and no image builder.
     let tree = artifact::tree_fixture::prepare(&candidate, &root.0);
     let verify = |candidate: &Candidate| artifact::verify_tree(candidate, &tree).map(drop);
-    drop(state::Lock::acquire(&candidate.state_root.join("run/vmm")).unwrap());
+    drop(state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap());
     assert!(observe_existing(&candidate, &verify, None).unwrap());
     let providers = candidate.state_root.join("providers");
     let before = snapshot(&providers);

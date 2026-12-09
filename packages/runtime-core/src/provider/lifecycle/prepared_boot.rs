@@ -69,7 +69,8 @@ fn profile_for(pins: &Pins) -> Result<Profile, CandidateError> {
 }
 
 fn current_pins(candidate: &Candidate, profile: Profile) -> Result<Pins, CandidateError> {
-    let rootfs = artifact::rootfs_digest(&artifact::root(candidate).join("agent-rootfs"), None)?;
+    let rootfs =
+        artifact::rootfs_digest(&artifact::vmm_root(candidate).join("agent-rootfs"), None)?;
     Ok(Pins::current(profile, &rootfs))
 }
 
@@ -511,7 +512,7 @@ fn inspect(
     if !admission.admitted {
         return Err(super::super::admission::rejected(&admission));
     }
-    artifact::verify(verifier)?;
+    artifact::verify_vmm(verifier)?;
     let mut owner = Owner::create_with_project_share(
         verifier,
         profile,

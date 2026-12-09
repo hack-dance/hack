@@ -7,7 +7,7 @@
  * boot), and the previous-boot archive refuses while it runs. So the owner retires
  * itself, keeping its configuration and lease records as evidence for that archive.
  *
- * Ended means proven from the pool record (`run/vmm/owner.json`) alone, without
+ * Ended means proven from the pool record (`run/smolvm/owner.json`) alone, without
  * calling the runtime:
  * - another pool owns this home (a different owner token), or
  * - the pool has booted again (a different, non-empty guest boot id), or
@@ -67,10 +67,10 @@ export function nativeHttpsPoolBootEnded(
   );
 }
 
-/** The home's parsed pool record (`run/vmm/owner.json`); a read failure rejects. */
+/** The home's parsed pool record (`run/smolvm/owner.json`); a read failure rejects. */
 export async function readNativePoolRecord(home: string): Promise<unknown> {
   const { bytes } = await nativeHttpsReadFile(
-    join(home, ".hack-local/run/vmm/owner.json"),
+    join(home, ".hack-local/run/smolvm/owner.json"),
     1_048_576
   );
   return JSON.parse(bytes.toString("utf8"));

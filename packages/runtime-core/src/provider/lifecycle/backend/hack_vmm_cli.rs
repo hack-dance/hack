@@ -6,7 +6,7 @@
 
 use super::{FreshCreate, MachineSpec, StartPermit, VmBackend, root as pool_root};
 use crate::provider::vm_backend::{HackVmmBackend, VmBackendKind};
-use crate::provider::{NetworkIntent, artifact, identity, process, state, state::Owner};
+use crate::provider::{NetworkIntent, identity, process, state, state::Owner};
 use crate::{Candidate, CandidateError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -219,26 +219,57 @@ fn prepare_machine_disks(candidate: &Candidate, owner: &Owner) -> Result<(), Can
     ];
 
     for (compressed_name, expanded_name, raw_path, target_gib) in targets {
+        let target_bytes = u64::from(target_gib) * 1024 * 1024 * 1024;
         let expanded_path = templates_dir.join(expanded_name);
         if !expanded_path.try_exists().map_err(state::io)? {
             let compressed_path = templates_dir.join(compressed_name);
-            if !compressed_path.try_exists().map_err(state::io)? {
-                return Err(CandidateError::new(
-                    "disk_template_missing",
-                    format!(
-                        "Compressed disk template {compressed_name} is missing; cannot prepare VM disks."
-                    ),
-                ));
+            if compressed_path.try_exists().map_err(state::io)? {
+                expand_zst_sparse_atomic(&compressed_path, &expanded_path)?;
             }
-            expand_zst_sparse_atomic(&compressed_path, &expanded_path)?;
         }
 
         if !raw_path.try_exists().map_err(state::io)? {
-            let target_bytes = u64::from(target_gib) * 1024 * 1024 * 1024;
-            materialize_disk_from_template(&expanded_path, raw_path, target_bytes)?;
+            if expanded_path.try_exists().map_err(state::io)? {
+                materialize_disk_from_template(&expanded_path, raw_path, target_bytes)?;
+            } else {
+                create_sparse_raw_disk(raw_path, target_bytes)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Create a fresh sparse `0o600` raw disk image of `target_bytes`; `hack-vm-agent` formats
+/// fresh blank disks with `mkfs.ext4` during guest bootstrap.
+fn create_sparse_raw_disk(destination: &Path, target_bytes: u64) -> Result<(), CandidateError> {
+    let parent = destination.parent().ok_or_else(|| {
+        CandidateError::new("provider_state", "Disk path has no parent directory.")
+    })?;
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("disk.raw");
+    let temp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&temp);
+
+    let result = (|| -> Result<(), CandidateError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(state::io)?;
+        file.set_len(target_bytes).map_err(state::io)?;
+        file.sync_all().map_err(state::io)?;
+        drop(file);
+        fs::rename(&temp, destination).map_err(state::io)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Atomically decompress a `.zst` ext4 template into a sparse `0o600` file, skipping all-zero

@@ -272,24 +272,22 @@ fn classify_candidate(candidate: &Candidate) -> Result<InstallationState, Candid
     if artifact::upgrade_pending(candidate, &artifact::ENGINE)? {
         return Ok(InstallationState::UpgradeAvailable);
     }
-    for pin in [&artifact::ENGINE] {
-        installed_metadata(&providers.join(pin.record_name()))?;
-        let record = artifact::verify_record(candidate, pin)?;
-        if record.tree_sha256.len() != 64
-            || !record.tree_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(CandidateError::new(
-                "artifact_invalid",
-                "Invalid prepared tree record.",
-            ));
-        }
-        let tree = artifact::tree_root(candidate, pin);
-        if !installed_metadata(&tree)?.is_dir() {
-            return Err(CandidateError::new(
-                "artifact_invalid",
-                "Prepared tree is absent.",
-            ));
-        }
+    let pin = &artifact::ENGINE;
+    installed_metadata(&providers.join(pin.record_name()))?;
+    let record = artifact::verify_record(candidate, pin)?;
+    if record.tree_sha256.len() != 64 || !record.tree_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CandidateError::new(
+            "artifact_invalid",
+            "Invalid prepared tree record.",
+        ));
+    }
+    let tree = artifact::tree_root(candidate, pin);
+    if !installed_metadata(&tree)?.is_dir() {
+        return Err(CandidateError::new(
+            "artifact_invalid",
+            "Prepared tree is absent.",
+        ));
     }
     let packages = providers.join("network-tools");
     installed_metadata(&packages)?;
@@ -333,8 +331,8 @@ fn setup_only(candidate: &Candidate) -> Result<bool, CandidateError> {
     let root = &candidate.state_root;
     if !subset(&candidate.checkout, &[".hack-local"])?
         || !subset(root, &["providers", "setup", "run"])?
-        || !subset(&root.join("run"), &["vmm"])?
-        || !subset(&root.join("run/vmm"), &["operation.lock"])?
+        || !subset(&root.join("run"), &["smolvm"])?
+        || !subset(&root.join("run/smolvm"), &["operation.lock"])?
     {
         return Ok(false);
     }
@@ -351,7 +349,7 @@ fn setup_only(candidate: &Candidate) -> Result<bool, CandidateError> {
             state::check_private_directory(&path)?;
         }
     }
-    let lock = root.join("run/vmm/operation.lock");
+    let lock = root.join("run/smolvm/operation.lock");
     match fs::symlink_metadata(lock) {
         Ok(info) => {
             // SAFETY: geteuid has no preconditions.
@@ -368,7 +366,7 @@ fn setup_only(candidate: &Candidate) -> Result<bool, CandidateError> {
 fn quiescent_setup_only(candidate: &Candidate) -> Result<bool, CandidateError> {
     let directories = [
         candidate.state_root.join("setup"),
-        candidate.state_root.join("run/vmm"),
+        candidate.state_root.join("run/smolvm"),
     ];
     let mut leases = Vec::new();
     for directory in &directories {
@@ -505,7 +503,7 @@ pub(super) mod tests {
             InstallationState::PartialResumable
         );
         prepared_records(&candidate);
-        let _lease = state::Lock::acquire(&candidate.state_root.join("run/vmm")).unwrap();
+        let _lease = state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap();
         assert_eq!(
             inspect(&absent, true).unwrap().state,
             InstallationState::Ready
@@ -519,7 +517,7 @@ pub(super) mod tests {
         assert!(inspect_home_quiescence(&absent).unwrap().setup_only);
         assert!(!inspect(&absent, true).unwrap().setup_only);
         fs::write(
-            candidate.state_root.join("run/vmm/owner.json"),
+            candidate.state_root.join("run/smolvm/owner.json"),
             b"unexpected",
         )
         .unwrap();
@@ -573,9 +571,9 @@ pub(super) mod tests {
         fs::write(setup.join("unexpected"), b"unknown").unwrap();
         assert!(!inspect_home_quiescence(&fixture.0).unwrap().setup_only);
         fs::remove_file(setup.join("unexpected")).unwrap();
-        state::private_directory(&candidate.state_root.join("run/vmm")).unwrap();
+        state::private_directory(&candidate.state_root.join("run/smolvm")).unwrap();
         assert!(!inspect_home_quiescence(&fixture.0).unwrap().setup_only);
-        let lease = state::Lock::acquire(&candidate.state_root.join("run/vmm")).unwrap();
+        let lease = state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap();
         drop(lease);
         assert!(inspect_home_quiescence(&fixture.0).unwrap().setup_only);
         fs::create_dir(fixture.0.join("prepared-bases")).unwrap();

@@ -291,7 +291,7 @@ fn observe_existing(
         })
     });
     // Existing-only admission never creates directories or a lock before consent.
-    let _lock = state::Lock::acquire_existing(&candidate.state_root.join("run/vmm")).map_err(|e| {
+    let _lock = state::Lock::acquire_existing(&candidate.state_root.join("run/smolvm")).map_err(|e| {
         if e.code == "provider_busy" { e } else { CandidateError::new("setup_existing_invalid", "Existing provider lock is missing or unsafe; files were preserved. Finish manual preparation or use a fresh native home.") }
     })?;
     let ready = reuse(candidate, &target, verify)?;
@@ -510,7 +510,7 @@ fn install(
     let _setup_lock = state::Lock::acquire(&setup)?;
     let target = candidate.state_root.join("providers");
     {
-        let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/vmm"))?;
+        let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
         if reuse(candidate, &target, &verify)? {
             if inputs.is_none() {
                 retire_downloads(candidate, files);
@@ -546,7 +546,7 @@ fn install(
     };
     // All inputs have passed their hash before any prepare/extraction reads one.
     // Recheck after downloading, then serialize publication with manual preparation.
-    let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/vmm"))?;
+    let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
     if reuse(candidate, &target, &verify)? {
         // A manual prepare may have finished while inputs were acquired. Keep
         // the actual transfer accounting even though publication is now a no-op.

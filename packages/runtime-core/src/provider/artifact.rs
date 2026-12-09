@@ -105,6 +105,18 @@ pub fn rootfs_digest(root: &Path, marker: Option<&str>) -> Result<String, Candid
     Ok(format!("{:x}", crate::Hex(hash.finalize())))
 }
 
+pub const VMM_PROVIDER_VERSION: &str = "0.1.0";
+
+/// Directory holding the prepared `hack-vmm` provider tree (`lib/`, `bin/`, `agent-rootfs/`).
+pub fn vmm_root(candidate: &Candidate) -> PathBuf {
+    candidate.state_root.join("providers/hack-vmm")
+}
+
+/// Verify the `hack-vmm` backend is resolved and passes preflight.
+pub fn verify_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
+    verify_for_stop(candidate)
+}
+
 /// Verify the `hack-vmm` backend before stopping a provider that is already running.
 pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, CandidateError> {
     use super::vm_backend::VmBackend as _;
@@ -113,9 +125,9 @@ pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, Candida
     if !report.ready {
         return Err(CandidateError::new(
             "hack_vmm_preflight_failed",
-            report.detail.unwrap_or_else(|| {
-                "hack-vmm preflight reported backend is not ready.".to_owned()
-            }),
+            report
+                .detail
+                .unwrap_or_else(|| "hack-vmm preflight reported backend is not ready.".to_owned()),
         ));
     }
     Ok(Artifact {
@@ -196,6 +208,15 @@ pub(super) fn verify_witnessed(
 /// by the recorded release and are qualified only with it. Nothing is changed or removed;
 /// the home stays usable by a build that pins the recorded release.
 fn pin_changed(pin: &TreePin, recorded: &Artifact) -> CandidateError {
+    if pin.upgrades(recorded) {
+        return CandidateError::new(
+            "provider_pin_changed",
+            format!(
+                "This candidate home was prepared with {} {}; this executor pins {} {}, a rebuild of the same release that native setup applies in place. With the runtime stopped (runtime down --json), run runtime setup --accept-downloads (hack native setup); it keeps this home's volumes and project state.",
+                pin.label, recorded.version, pin.label, pin.version
+            ),
+        );
+    }
     CandidateError::new(
         "provider_pin_changed",
         format!(
@@ -233,7 +254,7 @@ pub fn prepare_engine(candidate: &Candidate, archive: &Path) -> Result<Artifact,
             "Docker engine archive does not match the pinned SHA-256.",
         ));
     }
-    let _lock = state::Lock::acquire(&candidate.state_root.join("run/vmm"))?;
+    let _lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
     let providers = candidate.state_root.join("providers");
     state::private_directory(&providers)?;
     refuse_other_pin(&providers, &ENGINE)?;
@@ -910,7 +931,7 @@ pub(super) fn prepare_binary(
             "file does not match the pinned SHA-256.",
         ));
     }
-    let _lock = state::Lock::acquire(&candidate.state_root.join("run/vmm"))?;
+    let _lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
     let providers = candidate.state_root.join("providers");
     state::private_directory(&providers)?;
     discard_interrupted_record(&providers.join(pin.record))?;
@@ -1297,7 +1318,7 @@ mod tests {
         candidate.state_root.join("providers")
     }
     fn lease(candidate: &Candidate) -> state::Lock {
-        state::Lock::acquire(&candidate.state_root.join("run/vmm")).unwrap()
+        state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap()
     }
     fn repair_staging(candidate: &Candidate) -> Vec<String> {
         fs::read_dir(providers(candidate))
@@ -1536,7 +1557,7 @@ mod tests {
         });
         let prepared = providers(&candidate).join(pin.directory);
         // Untouched outside the provider tree: runtime state lives under run/.
-        let run_state = candidate.state_root.join("run/vmm/pool.json");
+        let run_state = candidate.state_root.join("run/smolvm/pool.json");
         state::private_directory(run_state.parent().unwrap()).unwrap();
         fs::write(&run_state, b"pool state").unwrap();
 

@@ -168,9 +168,8 @@ pub use source_transfer::{
 };
 pub mod vm_backend;
 pub use vm_backend::{
-    HackVmmBackend, SelectedVmBackend, VmBackend, VmBackendIdentity, VmBackendKind,
-    VmCommandSpec, VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport,
-    VmStopRequest,
+    HackVmmBackend, SelectedVmBackend, VmBackend, VmBackendIdentity, VmBackendKind, VmCommandSpec,
+    VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport, VmStopRequest,
 };
 
 use crate::{Candidate, CandidateError};

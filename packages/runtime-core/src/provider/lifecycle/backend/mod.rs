@@ -7,8 +7,9 @@ use crate::{Candidate, CandidateError};
 use std::path::PathBuf;
 
 /// Directory holding the pool's runtime owner, locks, sockets, and `hack-vmm` state.
+/// Kept at `run/smolvm` on disk so existing homes upgraded from `next.36` stay readable.
 pub(in crate::provider::lifecycle) fn root(candidate: &Candidate) -> PathBuf {
-    candidate.state_root.join("run/vmm")
+    candidate.state_root.join("run/smolvm")
 }
 
 /// Creation inputs shared by ordinary pools and disposable prepared-base verifiers.

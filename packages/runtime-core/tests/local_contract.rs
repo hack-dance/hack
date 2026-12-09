@@ -90,6 +90,64 @@ fn image_admission_normalizes_shorthand_without_candidate_state_or_network() {
     }
 }
 
+#[test]
+fn image_admission_batch_normalizes_and_enforces_bounds() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let fixture = Fixture::new();
+    let invoke_batch = |stdin_bytes: &[u8], flags: &[&str]| -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hack-runtime-candidate"))
+            .arg("--candidate-root")
+            .arg(checkout())
+            .args(["runtime", "admit-images", "--json"])
+            .args(flags)
+            .current_dir(&fixture.0)
+            .env_clear()
+            .env("HOME", fixture.directory("fake-home"))
+            .env("DOCKER_HOST", "unix:///must-not-be-contacted/docker.sock")
+            .env("HACK_HOME", "/must-not-be-used")
+            .env("HACK_DAEMON_URL", "http://127.0.0.1:1")
+            .env("PATH", fixture.directory("empty-path"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let output = invoke_batch(br#"["alpine:3.21","ghcr.io/private-canary/app:1"]"#, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let admitted: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = admitted.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["reference"], "docker.io/library/alpine:3.21");
+    assert_eq!(items[0]["kind"], "docker_hub");
+    assert_eq!(items[1]["kind"], "registry");
+
+    let refused = invoke_batch(br#"["alpine:3.21","localhost:5000/private-canary:1"]"#, &[]);
+    assert_eq!(refused.status.code(), Some(2));
+    let failure: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(failure["code"], "registry_image");
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("anary"));
+
+    let allowed = invoke_batch(
+        br#"["localhost:5000/private-canary:1"]"#,
+        &["--allow-local-registry", "http://localhost:5000"],
+    );
+    assert_eq!(allowed.status.code(), Some(0));
+    let items: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(items[0]["kind"], "registry");
+
+    let too_many: Vec<String> = (0..65).map(|i| format!("alpine:{i}")).collect();
+    let over = invoke_batch(&serde_json::to_vec(&too_many).unwrap(), &[]);
+    assert_eq!(over.status.code(), Some(2));
+    let failure: Value = serde_json::from_slice(&over.stderr).unwrap();
+    assert_eq!(failure["code"], "invalid_arguments");
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {

@@ -28,6 +28,7 @@ import {
   type NativeStartupRun,
   nativeProjectStartupPending,
 } from "./native-project-run.ts";
+import { isSleepingReceiptPhase } from "./native-project-sleep.ts";
 import {
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
@@ -495,9 +496,15 @@ export async function nativeProjectPs(
   let status: "observed" | "owner_unconfirmed" | "runtime_degraded" =
     "observed";
   let ports = snapshot.ports;
-  // Only a ready run is cross-checked with its owner. A warming run
-  // (`started-observed`) is never asked: its owner is still in its start loop.
-  if (snapshot.foreground && snapshot.phase === "ready-observed") {
+  // Cross-check both ready and sleeping runs with their foreground owner so
+  // `ps` and detached `up` never trust a stale sleeping receipt after owner
+  // loss or a peer VM reboot. A warming run (`started-observed`) is never
+  // asked: its owner is still in its start loop.
+  if (
+    snapshot.foreground &&
+    (snapshot.phase === "ready-observed" ||
+      isSleepingReceiptPhase(snapshot.phase))
+  ) {
     try {
       const owner = await (opts.invoke ?? invokeNativeRuntime)({
         runtime: opts.runtime,

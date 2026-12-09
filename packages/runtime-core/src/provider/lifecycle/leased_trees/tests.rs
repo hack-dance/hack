@@ -214,6 +214,9 @@ fn the_recorded_witness_names_what_was_verified_under_the_lease() {
     let lease = startup_lease(&root(&home.candidate), Duration::from_secs(2)).unwrap();
     recheck(&home.candidate, &lease, &mut proven).unwrap();
     let process = identity::ProcessIdentity {
+        linux_boot_id: None,
+        linux_pid_ns_ino: None,
+        linux_pidfs_ino: None,
         pid: 4242,
         start_micros: 1_700_000_000_000_000,
         uid: unsafe { libc::geteuid() },

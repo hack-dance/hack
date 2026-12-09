@@ -31,8 +31,8 @@
 //! by the final leased recheck ([`BootAdmission::release`]). Disposable prepared-base
 //! verification has its own admitted, locked work root and uses [`verifier_permits`].
 use super::{
-    Owner, admission, binary, disk_handles, io, lock_absent_disks_within, root, sockets_absent,
-    verify_disk_allocation, verify_disks, verify_live,
+    Owner, admission, disk_handles, io, lock_absent_disks_within, provider_binary_for_owner, root,
+    sockets_absent, verify_disk_allocation, verify_disks, verify_live,
 };
 use crate::provider::{Profile, config_audit, identity, state};
 use crate::{Candidate, CandidateError};
@@ -224,7 +224,9 @@ pub(super) fn stopped(candidate: &Candidate, owner: &Owner) -> Result<(), Stoppe
     if !quiesced {
         return Err(StoppedRefusal::Dirty);
     }
-    if process.executable != binary(candidate) || process.uid != unsafe { libc::geteuid() } {
+    if process.executable != provider_binary_for_owner(candidate, owner)
+        || process.uid != unsafe { libc::geteuid() }
+    {
         return Err(StoppedRefusal::Foreign);
     }
     // A live or unobservable recorded PID (including reuse) is never proven absent.

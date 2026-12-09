@@ -2,9 +2,17 @@
 
 Launch the static Linux binary with the path of a new Unix stream socket in a
 private directory. The guest supervisor owns that directory and removes a stale
-socket after confirming the previous process exited. Each connection negotiates version 1 and can submit successive command channels. A later connection can inspect the
-same execution. Commands inherit only their explicitly supplied environment.
-Use absolute executable paths when selecting guest programs.
+socket after confirming the previous process exited. Each connection negotiates
+version 1 or 2 (advertising all six v2 control-plane capabilities:
+`CAP_BOOTSTRAP | CAP_DAEMON | CAP_SOCKETS | CAP_MEMORY | CAP_POWER | CAP_FS_NOTIFY`
+for virtiofs mounts, MTU & `/etc/resolv.conf`, Rosetta `binfmt_misc`, owner
+verification, shell-free `dockerd`/`containerd`/`buildkitd` supervision, atomic
+non-world-writable Unix ↔ vsock socket bridging, zero-fork `/proc/meminfo` &
+PSI telemetry, cache reclaim, `CLOCK_REALTIME` sync, targeted dentry
+revalidation, and clean shutdown) and can submit successive command channels. A
+later connection can inspect the same execution. Commands inherit only their
+explicitly supplied environment. Use absolute executable paths when selecting
+guest programs.
 
 The supervisor reserves the ID before spawning outside the registry lock. Each command leads its own
 process group. The supervisor observes terminal status with waitid(WNOWAIT)

@@ -285,7 +285,7 @@ hack project task <subcommand> [options]
 
 ## `hack init`
 
-Initialize a repo (generate .hack/ with compose + config)
+Initialize a repo (generate native-format .hack/hack.config.json)
 
 ### Usage
 
@@ -298,15 +298,16 @@ hack init [options]
 | Option | Description |
 | --- | --- |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
-| `--manual` | Skip discovery and define services manually (or generate a minimal compose in --auto) |
+| `--manual` | Skip discovery and define services manually (or generate a minimal scaffold in --auto) |
 | `--auto` | Run non-interactive init with sensible defaults |
 | `--name <slug>` | Project slug (default: repo name) |
 | `--dev-host <host>` | DEV_HOST override (new projects use global default_domain, or hack.local) |
 | `--oauth` | Enable OAuth-safe alias host |
 | `--oauth-tld <tld>` | OAuth alias TLD override (default: gy) |
-| `--no-discovery` | Skip discovery and generate a minimal compose |
-| `--native` | Write the native-format project file (.hack/hack.config.json with schema_version) and no Compose file; not with --with |
-| `--with <claude|codex>` | After init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
+| `--no-discovery` | Skip discovery and generate a minimal scaffold |
+| `--compose` | Legacy: write the Compose-format layout (.hack/docker-compose.yml plus settings-only .hack/hack.config.json) |
+| `--native` | Compatibility alias (default): write the native-format project file (.hack/hack.config.json with schema_version) |
+| `--with <claude|codex>` | With --compose: after init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |

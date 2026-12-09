@@ -7,9 +7,13 @@
 //! cannot complete an import. Memory use is bounded by small metadata members, not by
 //! archive size.
 //!
-//! A cached archive is read twice on a load: the validating pass and the upload. An
-//! explicit archive is also hashed once before the provider lease, and a cached archive
-//! is hashed on its own only when a reused load receipt makes validation unnecessary.
+//! A cached archive is read twice on a cold load from disk: the validating pass and the
+//! upload. When an archive was just streamed and validated in-process during registry
+//! acquisition, `import` skips the duplicate validation pass and relies on `HeldTail`
+//! (or a whole-archive digest check when already loaded) to verify every on-disk byte.
+//! An explicit archive is also hashed once before the provider lease, and a cached
+//! archive is hashed on its own only when a reused load receipt makes validation
+//! unnecessary.
 use super::{
     engine::{Engine, Observer},
     go_json::{GoJson, Unreadable},
@@ -54,6 +58,15 @@ const VERIFY_BLOCK: usize = 1024 * 1024;
 fn error(message: impl Into<crate::ErrorMessage>) -> CandidateError {
     CandidateError::new("image_archive", message)
 }
+pub(super) fn expanded_limit_error() -> CandidateError {
+    error("Image expansion exceeds its configured budget.")
+}
+pub(super) fn diff_id_mismatch_error() -> CandidateError {
+    error("Expanded image layer identity is incorrect.")
+}
+pub(super) fn metadata_error() -> CandidateError {
+    error("Image archive metadata member is missing or too large.")
+}
 fn hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -94,10 +107,9 @@ fn verify_digest(
     Ok(total)
 }
 
-/// Hashes and counts every byte read through it, refusing more than `limit`, and records
-/// one SHA-256 per [`VERIFY_BLOCK`] bytes.
-struct Hashing<R> {
-    inner: R,
+/// Incrementally hashes archive bytes into both a whole-archive SHA-256 and one
+/// SHA-256 per [`VERIFY_BLOCK`] bytes, refusing more than `limit`.
+pub(super) struct BlockHasher {
     digest: Sha256,
     total: u64,
     limit: u64,
@@ -105,10 +117,10 @@ struct Hashing<R> {
     block_len: usize,
     blocks: Vec<[u8; 32]>,
 }
-impl<R> Hashing<R> {
-    fn new(inner: R, limit: u64) -> Self {
+
+impl BlockHasher {
+    pub(super) fn new(limit: u64) -> Self {
         Self {
-            inner,
             digest: Sha256::new(),
             total: 0,
             limit,
@@ -118,27 +130,13 @@ impl<R> Hashing<R> {
         }
     }
 
-    /// The digests of every complete block and the final partial block.
-    fn finish(mut self) -> (String, u64, Vec<[u8; 32]>) {
-        if self.block_len > 0 {
-            self.blocks.push(self.block.finalize().into());
-        }
-        (
-            format!("{:x}", crate::Hex(self.digest.finalize())),
-            self.total,
-            self.blocks,
-        )
-    }
-}
-impl<R: Read> Read for Hashing<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buffer)?;
-        self.total += n as u64;
+    pub(super) fn update(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        self.total = self.total.saturating_add(bytes.len() as u64);
         if self.total > self.limit {
-            return Err(std::io::Error::other("archive limit"));
+            return Err(());
         }
-        self.digest.update(&buffer[..n]);
-        let mut rest = &buffer[..n];
+        self.digest.update(bytes);
+        let mut rest = bytes;
         while !rest.is_empty() {
             let take = rest.len().min(VERIFY_BLOCK - self.block_len);
             self.block.update(&rest[..take]);
@@ -150,14 +148,117 @@ impl<R: Read> Read for Hashing<R> {
                 self.block_len = 0;
             }
         }
+        Ok(())
+    }
+
+    /// The whole-archive digest, total length, and digests of every complete block and
+    /// the final partial block.
+    pub(super) fn finish(mut self) -> (String, u64, Vec<[u8; 32]>) {
+        if self.block_len > 0 {
+            self.blocks.push(self.block.finalize().into());
+        }
+        (
+            format!("{:x}", crate::Hex(self.digest.finalize())),
+            self.total,
+            self.blocks,
+        )
+    }
+}
+
+/// Hashes and counts every byte read through it, refusing more than `limit`, and records
+/// one SHA-256 per [`VERIFY_BLOCK`] bytes.
+struct Hashing<R> {
+    inner: R,
+    hasher: BlockHasher,
+}
+impl<R> Hashing<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            hasher: BlockHasher::new(limit),
+        }
+    }
+
+    /// The digests of every complete block and the final partial block.
+    fn finish(self) -> (String, u64, Vec<[u8; 32]>) {
+        self.hasher.finish()
+    }
+}
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        self.hasher
+            .update(&buffer[..n])
+            .map_err(|()| std::io::Error::other("archive limit"))?;
         Ok(n)
     }
 }
 
-/// A validated archive: its length and the SHA-256 of each [`VERIFY_BLOCK`] of it.
+/// A validated archive: its length, per-[`VERIFY_BLOCK`] SHA-256 digests, and the exact
+/// identity and policy bounds it was validated under.
+#[derive(Clone, Debug)]
 pub(super) struct Validated {
     pub(super) length: u64,
+    archive_sha256: String,
+    image_id: String,
+    platform: ImagePlatform,
+    archive_limit: u64,
+    expanded_limit: u64,
     blocks: Vec<[u8; 32]>,
+}
+
+impl Validated {
+    pub(super) fn from_streamed(
+        length: u64,
+        archive_sha256: String,
+        image_id: String,
+        platform: ImagePlatform,
+        archive_limit: u64,
+        expanded_limit: u64,
+        blocks: Vec<[u8; 32]>,
+    ) -> Result<Self, CandidateError> {
+        if !image_id.strip_prefix("sha256:").is_some_and(hex)
+            || !hex(&archive_sha256)
+            || length == 0
+            || length > archive_limit
+            || blocks.is_empty()
+        {
+            return Err(error("Invalid image identity or archive size."));
+        }
+        Ok(Self {
+            length,
+            archive_sha256,
+            image_id,
+            platform,
+            archive_limit,
+            expanded_limit,
+            blocks,
+        })
+    }
+
+    pub(super) fn matches(
+        &self,
+        expected_sha: &str,
+        image: &str,
+        platform: ImagePlatform,
+        archive_limit: u64,
+        expanded_limit: u64,
+        file_length: u64,
+    ) -> bool {
+        self.length == file_length
+            && self.length <= archive_limit
+            && !self.blocks.is_empty()
+            && self.archive_sha256 == expected_sha
+            && self.image_id == image
+            && self.platform == platform
+            && self.archive_limit <= archive_limit
+            && self.expanded_limit <= expanded_limit
+    }
+
+    #[cfg(test)]
+    pub(super) fn blocks_for_test(&self) -> &[[u8; 32]] {
+        &self.blocks
+    }
 }
 
 /// The upload side of an import. Every byte it releases was validated: a block is read
@@ -259,7 +360,7 @@ struct Manifest {
 /// Feed the decoded content of one member to `sink`, detecting compression from its
 /// first bytes as the engine's loader does: gzip, zstd (including multiple and skippable
 /// frames) or an uncompressed tar. Returns true when the member was not compressed.
-fn decode_member(
+pub(super) fn decode_member(
     mut member: impl Read,
     mut sink: impl FnMut(&[u8]) -> Result<(), CandidateError>,
 ) -> Result<bool, CandidateError> {
@@ -283,6 +384,10 @@ fn decode_member(
         let magic = u32::from_le_bytes(*magic);
         magic == 0xFD2F_B528 || (0x184D_2A50..=0x184D_2A5F).contains(&magic)
     });
+    #[cfg(test)]
+    if gzip || zstd {
+        tests::count_layer_decode();
+    }
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut pump = |mut reader: Box<dyn Read + '_>| -> Result<(), CandidateError> {
         loop {
@@ -327,6 +432,62 @@ fn decode_member(
             Err(_) => return Err(error("Cannot decode the image layer.")),
         }
     }
+}
+
+/// Validate the image configuration JSON as the engine reads it and return the expected
+/// decoded `diff_ids` in layer order.
+pub(super) fn validate_config_and_diff_ids(
+    config_bytes: &[u8],
+    image: &str,
+    platform: ImagePlatform,
+    layer_count: usize,
+) -> Result<Vec<String>, CandidateError> {
+    if config_bytes.len() as u64 > MAX_METADATA_MEMBER {
+        return Err(metadata_error());
+    }
+    if format!("sha256:{}", hash(config_bytes)) != image {
+        return Err(error(
+            "Image configuration does not match the expected content ID.",
+        ));
+    }
+    // Read as the engine reads it: keys match case-insensitively and a field named more
+    // than once refuses (see `go_json`), so these checks see what the load will use.
+    let config = GoJson::parse(config_bytes).map_err(|_| error("Invalid image configuration."))?;
+    let unreadable = |reason: Unreadable| match reason {
+        Unreadable::Ambiguous => error("Image configuration names one field more than once."),
+        Unreadable::NonAsciiKey => error("Image configuration member names must be ASCII."),
+    };
+    let field = |document: &GoJson, name: &str| -> Result<Value, CandidateError> {
+        document
+            .field(name)
+            .map_err(unreadable)
+            .map(|value| value.map_or(Value::Null, GoJson::to_value))
+    };
+    if field(&config, "architecture")? != platform.architecture()
+        || field(&config, "os")? != "linux"
+    {
+        return Err(error(
+            "Image architecture is incompatible with this provider.",
+        ));
+    }
+    let rootfs = config
+        .field("rootfs")
+        .map_err(unreadable)?
+        .cloned()
+        .unwrap_or(GoJson::Null);
+    let diffs = field(&rootfs, "diff_ids")?;
+    let diffs = diffs
+        .as_array()
+        .filter(|v| v.len() == layer_count)
+        .ok_or_else(|| error("Image layer identities are missing."))?;
+    diffs
+        .iter()
+        .map(|diff| {
+            diff.as_str()
+                .map(str::to_owned)
+                .ok_or_else(diff_id_mismatch_error)
+        })
+        .collect()
 }
 
 /// One validated member: the SHA-256 of its decoded content and, for small raw JSON
@@ -417,7 +578,7 @@ fn validated(
             let uncompressed = decode_member(entry, |bytes| {
                 expanded += bytes.len() as u64;
                 if expanded > expanded_limit {
-                    return Err(error("Image expansion exceeds its configured budget."));
+                    return Err(expanded_limit_error());
                 }
                 digest.update(bytes);
                 if raw_json.is_none() {
@@ -465,7 +626,7 @@ fn validated(
             .get(name)
             .and_then(|m| m.retained.as_deref())
             .filter(|bytes| bytes.len() <= limit)
-            .ok_or_else(|| error("Image archive metadata member is missing or too large."))
+            .ok_or_else(metadata_error)
     };
     let manifest: Vec<Manifest> = serde_json::from_slice(metadata("manifest.json", 64 * 1024)?)
         .map_err(|_| error("Invalid image manifest."))?;
@@ -494,47 +655,21 @@ fn validated(
         return Err(error("Image manifest membership is inconsistent."));
     }
     let config_bytes = metadata(&manifest.config, MAX_METADATA_MEMBER as usize)?;
-    if format!("sha256:{}", hash(config_bytes)) != image {
-        return Err(error(
-            "Image configuration does not match the expected content ID.",
-        ));
-    }
-    // Read as the engine reads it: keys match case-insensitively and a field named more
-    // than once refuses (see `go_json`), so these checks see what the load will use.
-    let config = GoJson::parse(config_bytes).map_err(|_| error("Invalid image configuration."))?;
-    let unreadable = |reason: Unreadable| match reason {
-        Unreadable::Ambiguous => error("Image configuration names one field more than once."),
-        Unreadable::NonAsciiKey => error("Image configuration member names must be ASCII."),
-    };
-    let field = |document: &GoJson, name: &str| -> Result<Value, CandidateError> {
-        document
-            .field(name)
-            .map_err(unreadable)
-            .map(|value| value.map_or(Value::Null, GoJson::to_value))
-    };
-    if field(&config, "architecture")? != platform.architecture()
-        || field(&config, "os")? != "linux"
-    {
-        return Err(error(
-            "Image architecture is incompatible with this provider.",
-        ));
-    }
-    let rootfs = config
-        .field("rootfs")
-        .map_err(unreadable)?
-        .cloned()
-        .unwrap_or(GoJson::Null);
-    let diffs = field(&rootfs, "diff_ids")?;
-    let diffs = diffs
-        .as_array()
-        .filter(|v| v.len() == manifest.layers.len())
-        .ok_or_else(|| error("Image layer identities are missing."))?;
-    for (layer, diff) in manifest.layers.iter().zip(diffs) {
-        if members.get(layer).map(|m| m.decoded.as_str()) != diff.as_str() {
-            return Err(error("Expanded image layer identity is incorrect."));
+    let diffs = validate_config_and_diff_ids(config_bytes, image, platform, manifest.layers.len())?;
+    for (layer, diff) in manifest.layers.iter().zip(&diffs) {
+        if members.get(layer).map(|m| m.decoded.as_str()) != Some(diff.as_str()) {
+            return Err(diff_id_mismatch_error());
         }
     }
-    Ok(Validated { length, blocks })
+    Validated::from_streamed(
+        length,
+        actual,
+        image.to_owned(),
+        platform,
+        archive_limit,
+        expanded_limit,
+        blocks,
+    )
 }
 
 /// Validate a Linux ARM64 archive file the caller just wrote, under the policy's budgets.
@@ -546,6 +681,7 @@ pub(super) fn validate_file(
     policy: &ImagePolicy,
 ) -> Result<u64, CandidateError> {
     validate_file_for(path, expected_sha, image, policy, ImagePlatform::LinuxArm64)
+        .map(|v| v.length)
 }
 
 /// Validate an archive file the caller just wrote, whose configuration targets exactly
@@ -556,7 +692,7 @@ pub(super) fn validate_file_for(
     image: &str,
     policy: &ImagePolicy,
     platform: ImagePlatform,
-) -> Result<u64, CandidateError> {
+) -> Result<Validated, CandidateError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -570,7 +706,6 @@ pub(super) fn validate_file_for(
         policy.expanded_limit,
         platform,
     )
-    .map(|v| v.length)
 }
 
 /// The bound for one engine load request of `bytes`.
@@ -739,6 +874,11 @@ pub(super) struct CachedArchive<'a> {
     pub recorded_config: Option<&'a str>,
     pub require_present: bool,
     pub platform: ImagePlatform,
+    /// Validated block digests and policy bounds from an in-process acquisition of this
+    /// exact archive. When present and matching the opened file and policy, `import`
+    /// skips the duplicate full validation pass and relies on `HeldTail` (or a digest
+    /// check if the image is already loaded) to verify every on-disk byte.
+    pub prevalidated: Option<Validated>,
 }
 
 pub(super) fn load_cached(
@@ -825,8 +965,9 @@ fn load_cached_with(
     }
     // Image is absent, or a legacy receipt has no verified source pin. The archive is
     // opened but not read here: `import` hashes and validates every byte in one
-    // streaming pass before any upload or load receipt, and checks the digest before
-    // any success that skips that pass.
+    // streaming pass before any upload or load receipt (or uses matching in-process
+    // prevalidation with `HeldTail` verifying every uploaded block), and checks the
+    // digest before any success that skips that pass.
     load(open_archive(archive.path, policy)?)
 }
 
@@ -891,6 +1032,56 @@ fn open_verified(
     Ok(archive)
 }
 
+/// Reopen a private, caller-owned archive file and verify its type, ownership, mode,
+/// single link count, optional `(dev, ino)` identity, exact byte length, and on-disk
+/// SHA-256 without repeating compressed layer decompression.
+pub(super) fn verify_owned_file_digest(
+    path: &Path,
+    expected_sha: &str,
+    expected_len: u64,
+    expected_id: Option<(u64, u64)>,
+    policy: &ImagePolicy,
+) -> Result<File, CandidateError> {
+    if !hex(expected_sha) || expected_len == 0 || expected_len > policy.archive_limit {
+        return Err(error("Invalid image identity or archive size."));
+    }
+    let mut archive = open_archive(path, policy)?;
+    let meta = archive
+        .file
+        .metadata()
+        .map_err(|_| error("Cannot inspect the image archive."))?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != euid
+        || meta.mode() & 0o077 != 0
+        || meta.len() != expected_len
+        || expected_id.is_some_and(|id| (meta.dev(), meta.ino()) != id)
+    {
+        return Err(error(
+            "The assembled image archive changed before publication.",
+        ));
+    }
+    check_digest(&mut archive, expected_sha, policy)?;
+    let after = archive
+        .file
+        .metadata()
+        .map_err(|_| error("Cannot inspect the image archive."))?;
+    if !after.is_file()
+        || after.nlink() != 1
+        || after.uid() != euid
+        || after.mode() & 0o077 != 0
+        || after.len() != expected_len
+        || (after.dev(), after.ino()) != (meta.dev(), meta.ino())
+    {
+        return Err(error(
+            "The assembled image archive changed during verification.",
+        ));
+    }
+    Ok(archive.file)
+}
+
 fn load_waiting(
     candidate: &Candidate,
     path: &Path,
@@ -914,6 +1105,7 @@ fn load_waiting(
         recorded_config: None,
         require_present: false,
         platform,
+        prevalidated: None,
     };
     import(candidate, &archive, None, policy, file, &engine)
 }
@@ -982,6 +1174,36 @@ fn read_receipt(
     Ok(Some(old))
 }
 
+fn upload_verified(
+    file: &mut File,
+    validated: &Validated,
+    expected_sha: &str,
+    policy: &ImagePolicy,
+    (path, receipt): (&Path, &ImageReceipt),
+    engine: &impl ImportTarget,
+    present: impl Fn() -> Result<bool, CandidateError>,
+) -> Result<(), CandidateError> {
+    file.rewind()
+        .map_err(|_| error("Cannot rewind the image archive."))?;
+    let upload = file
+        .try_clone()
+        .map_err(|_| error("Cannot read the image archive."))?;
+    let length = validated.length;
+    let timeout = load_timeout(length);
+    let timeout = policy.image_wait(timeout)?.min(timeout);
+    state::write(path, receipt)?;
+    let result = engine.load_archive(
+        reqwest::blocking::Body::sized(HeldTail::new(upload, validated, expected_sha), length),
+        timeout,
+    );
+    // A lost response is reconciled only by independent content-ID readback.
+    if !present()? {
+        result?;
+        return Err(error("The expected image is absent after load."));
+    }
+    Ok(())
+}
+
 fn import(
     candidate: &Candidate,
     archive: &CachedArchive<'_>,
@@ -1031,6 +1253,40 @@ fn import(
             ));
         }
     }
+    // When this exact archive was just validated in-process under equal or tighter
+    // budgets and matches the opened file length, skip the duplicate full-archive
+    // decompression pass. `HeldTail` still verifies every 1 MiB block digest and the
+    // whole-archive SHA-256 while streaming, and an already-loaded image verifies the
+    // on-disk file digest before writing any receipt.
+    if let Some(prevalidated) = archive.prevalidated.as_ref().filter(|v| {
+        v.matches(
+            expected_sha,
+            image,
+            platform,
+            policy.archive_limit,
+            policy.expanded_limit,
+            opened.length,
+        )
+    }) {
+        if present()? {
+            if !opened.hashed {
+                check_digest(&mut opened, expected_sha, policy)?;
+            }
+        } else {
+            upload_verified(
+                &mut opened.file,
+                prevalidated,
+                expected_sha,
+                policy,
+                (&path, &receipt),
+                engine,
+                present,
+            )?;
+        }
+        receipt.phase = "content-id-verified".into();
+        state::write(&path, &receipt)?;
+        return Ok(receipt);
+    }
     // Validate exactly the bytes that hash to the expected value, then stream the same file;
     // the upload releases only re-read blocks that match the validated ones, and its final
     // block only once the re-read stream hashes identically. This pass is the digest check
@@ -1052,28 +1308,19 @@ fn import(
             platform,
         )
     })?;
-    let length = validated.length;
-    if length != file_length {
+    if validated.length != file_length {
         return Err(error("Image archive size changed during verification."));
     }
     if !present()? {
-        file.rewind()
-            .map_err(|_| error("Cannot rewind the image archive."))?;
-        let upload = file
-            .try_clone()
-            .map_err(|_| error("Cannot read the image archive."))?;
-        let timeout = load_timeout(length);
-        let timeout = policy.image_wait(timeout)?.min(timeout);
-        state::write(&path, &receipt)?;
-        let result = engine.load_archive(
-            reqwest::blocking::Body::sized(HeldTail::new(upload, &validated, expected_sha), length),
-            timeout,
-        );
-        // A lost response is reconciled only by independent content-ID readback.
-        if !present()? {
-            result?;
-            return Err(error("The expected image is absent after load."));
-        }
+        upload_verified(
+            &mut file,
+            &validated,
+            expected_sha,
+            policy,
+            (&path, &receipt),
+            engine,
+            present,
+        )?;
     }
     receipt.phase = "content-id-verified".into();
     state::write(&path, &receipt)?;
@@ -1088,10 +1335,24 @@ pub(super) mod tests {
     thread_local! {
         /// Full archive reads that hash content: digest checks and validation passes.
         static ARCHIVE_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// Compressed layer (gzip/zstd) decompressions performed on this thread.
+        static LAYER_DECODES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) fn count_archive_pass() {
         ARCHIVE_PASSES.with(|passes| passes.set(passes.get() + 1));
+    }
+
+    pub(super) fn count_layer_decode() {
+        LAYER_DECODES.with(|decodes| decodes.set(decodes.get() + 1));
+    }
+
+    pub(in crate::provider) fn take_layer_decodes() -> u32 {
+        LAYER_DECODES.with(|decodes| decodes.replace(0))
+    }
+
+    pub(in crate::provider) fn add_layer_decodes(count: u32) {
+        LAYER_DECODES.with(|decodes| decodes.set(decodes.get() + count));
     }
 
     /// Run `operation` and count the full archive hashing passes it makes on this thread.
@@ -1099,6 +1360,21 @@ pub(super) mod tests {
         ARCHIVE_PASSES.with(|passes| passes.set(0));
         let result = operation();
         (result, ARCHIVE_PASSES.with(std::cell::Cell::get))
+    }
+
+    /// Run `operation` and return its result, full archive passes, and compressed layer
+    /// decompressions performed.
+    pub(in crate::provider) fn archive_passes_and_decodes<T>(
+        operation: impl FnOnce() -> T,
+    ) -> (T, u32, u32) {
+        ARCHIVE_PASSES.with(|passes| passes.set(0));
+        LAYER_DECODES.with(|decodes| decodes.set(0));
+        let result = operation();
+        (
+            result,
+            ARCHIVE_PASSES.with(std::cell::Cell::get),
+            LAYER_DECODES.with(std::cell::Cell::get),
+        )
     }
 
     #[derive(Clone, Copy)]
@@ -1191,7 +1467,11 @@ pub(super) mod tests {
         (archive.into_inner().unwrap(), image)
     }
 
-    fn fixture(architecture: &str, extra: bool, incorrect_diff: bool) -> (Vec<u8>, String) {
+    pub(in crate::provider) fn fixture(
+        architecture: &str,
+        extra: bool,
+        incorrect_diff: bool,
+    ) -> (Vec<u8>, String) {
         archive(
             Layer::Gzip,
             &[b'x'; 2048],
@@ -1271,8 +1551,16 @@ pub(super) mod tests {
     fn recorded(bytes: &[u8]) -> Validated {
         let mut hashing = Hashing::new(Cursor::new(bytes), u64::MAX);
         std::io::copy(&mut hashing, &mut std::io::sink()).unwrap();
-        let (_, length, blocks) = hashing.finish();
-        Validated { length, blocks }
+        let (archive_sha256, length, blocks) = hashing.finish();
+        Validated {
+            length,
+            archive_sha256,
+            image_id: format!("sha256:{}", "a".repeat(64)),
+            platform: ImagePlatform::LinuxArm64,
+            archive_limit: u64::MAX,
+            expanded_limit: u64::MAX,
+            blocks,
+        }
     }
 
     /// Everything a consumer receives from `reader` before it fails.
@@ -1641,6 +1929,9 @@ pub(super) mod tests {
             owner.phase = "running".into();
             owner.guest_boot_id = Some("11111111-1111-1111-1111-111111111111".into());
             owner.process = Some(super::super::identity::ProcessIdentity {
+                linux_boot_id: None,
+                linux_pid_ns_ino: None,
+                linux_pidfs_ino: None,
                 pid: 2_000_000,
                 start_micros: 1,
                 uid: unsafe { libc::geteuid() },
@@ -1761,6 +2052,7 @@ pub(super) mod tests {
                 recorded_config: None,
                 require_present: false,
                 platform: ImagePlatform::LinuxArm64,
+                prevalidated: None,
             }
         }
 
@@ -1877,6 +2169,7 @@ pub(super) mod tests {
             platform: ImagePlatform::LinuxArm64,
             recorded_config: Some(image),
             require_present: false,
+            prevalidated: None,
         };
         load_cached_with(
             candidate,
@@ -2154,5 +2447,239 @@ pub(super) mod tests {
         );
         assert!(!candidate.state_root.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    struct StreamingGuest {
+        present: std::cell::Cell<bool>,
+        uploads: std::cell::Cell<usize>,
+        uploaded_bytes: std::cell::RefCell<Vec<u8>>,
+    }
+
+    impl StreamingGuest {
+        fn new(present: bool) -> Self {
+            Self {
+                present: std::cell::Cell::new(present),
+                uploads: std::cell::Cell::new(0),
+                uploaded_bytes: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ImportTarget for StreamingGuest {
+        fn identity(&self) -> ImageGuest<'_> {
+            test_guest()
+        }
+
+        fn image(&self, id: &str) -> Result<Value, CandidateError> {
+            if self.present.get() {
+                Ok(serde_json::json!({"Id":id,"Architecture":"arm64","Os":"linux"}))
+            } else {
+                no_image()
+            }
+        }
+
+        fn load_archive(
+            &self,
+            body: reqwest::blocking::Body,
+            timeout: Duration,
+        ) -> Result<(), CandidateError> {
+            use std::io::{BufRead as _, Write as _};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+            self.uploads.set(self.uploads.get() + 1);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let done = Arc::new(AtomicBool::new(false));
+            let server_done = done.clone();
+            let server = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return (Vec::new(), false);
+                };
+                if server_done.load(Ordering::SeqCst) {
+                    return (Vec::new(), false);
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut expected_len = 0_usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return (Vec::new(), false);
+                    }
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trimmed.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        expected_len = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut received = Vec::with_capacity(expected_len);
+                let ok = reader
+                    .take(expected_len as u64)
+                    .read_to_end(&mut received)
+                    .is_ok()
+                    && received.len() == expected_len;
+                if ok {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                (received, ok)
+            });
+            let sent = {
+                let client = reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .timeout(timeout)
+                    .build()
+                    .unwrap();
+                client
+                    .post(format!("http://127.0.0.1:{port}/images/load"))
+                    .header("Connection", "close")
+                    .body(body)
+                    .send()
+                    .and_then(reqwest::blocking::Response::error_for_status)
+            };
+            done.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+            let (bytes, complete) = server.join().unwrap();
+            if sent.is_err() || !complete {
+                return Err(error("Upload stream aborted due to changed archive."));
+            }
+            *self.uploaded_bytes.borrow_mut() = bytes;
+            self.present.set(true);
+            Ok(())
+        }
+    }
+
+    pub(in crate::provider) fn import_prevalidated_for_test(
+        candidate: &Candidate,
+        archive: &CachedArchive<'_>,
+        policy: &ImagePolicy,
+        present_initially: bool,
+    ) -> (Result<ImageReceipt, CandidateError>, u32, u32, usize) {
+        let guest = StreamingGuest::new(present_initially);
+        let (result, passes, decodes) = archive_passes_and_decodes(|| {
+            load_cached_with(
+                candidate,
+                archive,
+                policy,
+                &test_guest(),
+                || guest.image(archive.image),
+                || Ok(archive.image.to_owned()),
+                |opened| {
+                    import(
+                        candidate,
+                        archive,
+                        Some(archive.pin),
+                        policy,
+                        opened,
+                        &guest,
+                    )
+                },
+            )
+        });
+        (result, passes, decodes, guest.uploads.get())
+    }
+
+    #[test]
+    fn prevalidated_cached_import_skips_validation_pass_and_still_catches_tampering() {
+        let policy = ImagePolicy::default();
+
+        // Happy path: matching prevalidated metadata skips the full-archive validation
+        // and decompression pass while HeldTail streams and verifies every byte.
+        let fixture = CacheFixture::new(false);
+        let prevalidated = validate_file_for(
+            &fixture.path,
+            &fixture.sha,
+            &fixture.image,
+            &policy,
+            ImagePlatform::LinuxArm64,
+        )
+        .unwrap();
+        let mut archive = fixture.archive();
+        archive.prevalidated = Some(prevalidated.clone());
+        let (loaded, passes, decodes, uploads) =
+            import_prevalidated_for_test(&fixture.candidate, &archive, &policy, false);
+        assert_eq!(loaded.unwrap().phase, "content-id-verified");
+        assert_eq!(passes, 0);
+        assert_eq!(decodes, 0);
+        assert_eq!(uploads, 1);
+
+        // Tampering on disk between prevalidation and upload is caught by HeldTail
+        // before the guest accepts the archive or any completed receipt is written.
+        let tampered = CacheFixture::new(false);
+        let prevalidated = validate_file_for(
+            &tampered.path,
+            &tampered.sha,
+            &tampered.image,
+            &policy,
+            ImagePlatform::LinuxArm64,
+        )
+        .unwrap();
+        change_last_byte(&tampered);
+        let mut archive = tampered.archive();
+        archive.prevalidated = Some(prevalidated);
+        let (refused, passes, decodes, uploads) =
+            import_prevalidated_for_test(&tampered.candidate, &archive, &policy, false);
+        assert_eq!(refused.err().unwrap().code, "image_archive");
+        assert_eq!(passes, 0);
+        assert_eq!(decodes, 0);
+        assert_eq!(uploads, 1);
+        let stored: ImageReceipt =
+            state::read(&receipt_path(&tampered.candidate, &tampered.sha)).unwrap();
+        assert_eq!(stored.phase, "loading");
+
+        // When the image is already present in the guest, a tampered archive on disk is
+        // still caught by check_digest before writing a completed receipt.
+        let tampered_present = CacheFixture::new(false);
+        let prevalidated = validate_file_for(
+            &tampered_present.path,
+            &tampered_present.sha,
+            &tampered_present.image,
+            &policy,
+            ImagePlatform::LinuxArm64,
+        )
+        .unwrap();
+        change_last_byte(&tampered_present);
+        let mut archive = tampered_present.archive();
+        archive.prevalidated = Some(prevalidated);
+        let (refused, passes, decodes, uploads) =
+            import_prevalidated_for_test(&tampered_present.candidate, &archive, &policy, true);
+        let refused = refused.err().unwrap();
+        assert_eq!(refused.code, "image_archive");
+        assert_eq!(refused.message, "Image archive digest mismatch.");
+        assert_eq!(passes, 1);
+        assert_eq!(decodes, 0);
+        assert_eq!(uploads, 0);
+        assert!(!receipt_path(&tampered_present.candidate, &tampered_present.sha).exists());
+
+        // Tighter expanded_limit invalidates prevalidation and falls back to full validation
+        // which refuses the archive.
+        let tight = CacheFixture::new(false);
+        let prevalidated = validate_file_for(
+            &tight.path,
+            &tight.sha,
+            &tight.image,
+            &policy,
+            ImagePlatform::LinuxArm64,
+        )
+        .unwrap();
+        let tight_policy = ImagePolicy {
+            expanded_limit: 1,
+            ..policy
+        };
+        let mut archive = tight.archive();
+        archive.prevalidated = Some(prevalidated);
+        let (refused, passes, _decodes, uploads) =
+            import_prevalidated_for_test(&tight.candidate, &archive, &tight_policy, false);
+        assert_eq!(refused.err().unwrap().code, "image_archive");
+        assert_eq!(passes, 1);
+        assert_eq!(uploads, 0);
     }
 }

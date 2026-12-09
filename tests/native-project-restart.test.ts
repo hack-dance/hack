@@ -2116,7 +2116,7 @@ test("active legacy restart preserves adapted labels and rechecks authenticated 
       }
       expect(calls.at(-1)).toBe("run-selection");
       expect(calls.filter((action) => action === "run-selection")).toHaveLength(
-        drift ? 4 : 5
+        4
       );
       expect(calls).not.toContain("restore-selection");
       expect(calls).not.toContain("run-service");

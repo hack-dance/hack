@@ -112,6 +112,40 @@ pub fn vmm_root(candidate: &Candidate) -> PathBuf {
     candidate.state_root.join("providers/hack-vmm")
 }
 
+/// Resolve the guest `agent-rootfs` directory from the prepared `hack-vmm` provider tree
+/// or staged beside the resolved `hack-vmm` binary. Refuses symlinks or non-directories.
+pub fn resolve_agent_rootfs(candidate: &Candidate) -> Result<PathBuf, CandidateError> {
+    let mut candidates = vec![vmm_root(candidate).join("agent-rootfs")];
+    if let Ok(backend) = super::vm_backend::HackVmmBackend::resolve(candidate)
+        && let Some(bin_dir) = backend.binary().parent()
+    {
+        candidates.push(bin_dir.join("agent-rootfs"));
+        if let Some(parent) = bin_dir.parent() {
+            candidates.push(parent.join("agent-rootfs"));
+        }
+    }
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => return Ok(path),
+            Ok(_) => {
+                return Err(CandidateError::new(
+                    "artifact_invalid",
+                    format!(
+                        "Guest agent-rootfs at {} must be a regular non-symlink directory.",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(CandidateError::new(
+        "hack_vmm_agent_rootfs_missing",
+        "Guest agent-rootfs was not found in providers/hack-vmm/agent-rootfs or beside hack-vmm; refusing incomplete setup or boot.",
+    ))
+}
+
 /// Verify the `hack-vmm` backend is resolved and passes preflight.
 pub fn verify_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
     verify_for_stop(candidate)
@@ -2311,6 +2345,41 @@ mod tests {
         fs::remove_file(&marker).unwrap();
         std::os::unix::fs::symlink("/must-not-follow", &marker).unwrap();
         assert!(rootfs_digest(&root, Some(".vmm-ready.owned")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn resolve_agent_rootfs_finds_prepared_or_sibling_and_refuses_symlinks_or_missing() {
+        let root = fixture();
+        let mut candidate = Candidate::discover(&root).unwrap();
+        let bundle = root.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        candidate.executable = bundle.join("hack-runtime");
+        fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Missing everywhere -> fails closed with hack_vmm_agent_rootfs_missing.
+        let missing = resolve_agent_rootfs(&candidate).unwrap_err();
+        assert_eq!(missing.code, "hack_vmm_agent_rootfs_missing");
+
+        // Sibling beside resolved hack-vmm binary is accepted.
+        let vmm = bundle.join("hack-vmm");
+        fs::write(&vmm, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&vmm, fs::Permissions::from_mode(0o700)).unwrap();
+        let sibling_rootfs = bundle.join("agent-rootfs");
+        fs::create_dir_all(&sibling_rootfs).unwrap();
+        assert_eq!(resolve_agent_rootfs(&candidate).unwrap(), sibling_rootfs);
+
+        // Prepared providers/hack-vmm/agent-rootfs takes precedence over sibling.
+        let prepared_rootfs = vmm_root(&candidate).join("agent-rootfs");
+        fs::create_dir_all(&prepared_rootfs).unwrap();
+        assert_eq!(resolve_agent_rootfs(&candidate).unwrap(), prepared_rootfs);
+
+        // Symlink at providers/hack-vmm/agent-rootfs is refused with artifact_invalid.
+        fs::remove_dir_all(&prepared_rootfs).unwrap();
+        std::os::unix::fs::symlink(&sibling_rootfs, &prepared_rootfs).unwrap();
+        let symlink_err = resolve_agent_rootfs(&candidate).unwrap_err();
+        assert_eq!(symlink_err.code, "artifact_invalid");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -3571,12 +3571,12 @@ function isOwnedDirectory(path: string, euid: number | undefined): boolean {
   }
 }
 
-function hasInitializedNativePool(runDir: string): boolean {
-  // Preserve `setup_only` homes (`run/` contains only `vmm/` before pool
+export function hasInitializedNativePool(runDir: string): boolean {
+  // Preserve `setup_only` homes (`run/` contains only `smolvm/` before pool
   // initialization): only auto-start once the pool has been initialized
   // (`run/smolvm/owner.json`) or `run/service` already exists.
   try {
-    if (lstatSync(join(runDir, "vmm", "owner.json")).isFile()) {
+    if (lstatSync(join(runDir, "smolvm", "owner.json")).isFile()) {
       return true;
     }
   } catch {

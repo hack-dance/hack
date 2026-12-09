@@ -69,8 +69,8 @@ fn profile_for(pins: &Pins) -> Result<Profile, CandidateError> {
 }
 
 fn current_pins(candidate: &Candidate, profile: Profile) -> Result<Pins, CandidateError> {
-    let rootfs =
-        artifact::rootfs_digest(&artifact::vmm_root(candidate).join("agent-rootfs"), None)?;
+    let agent_rootfs = artifact::resolve_agent_rootfs(candidate)?;
+    let rootfs = artifact::rootfs_digest(&agent_rootfs, None)?;
     Ok(Pins::current(profile, &rootfs))
 }
 

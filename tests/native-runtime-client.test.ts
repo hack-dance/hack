@@ -1,9 +1,17 @@
 import { afterEach, test as bunTest, expect, spyOn } from "bun:test";
-import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   closeNativeServicePool,
+  hasInitializedNativePool,
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
   NATIVE_BUILD_RETENTION_TIMEOUT_MS,
@@ -5222,5 +5230,33 @@ bunTest(
       closeNativeServicePool(home);
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  }
+);
+
+bunTest(
+  "hasInitializedNativePool detects run/smolvm/owner.json and run/service while ignoring setup_only run/smolvm",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hack-native-pool-init-"));
+    roots.push(root);
+    const runDir = join(root, "run");
+    await mkdir(join(runDir, "smolvm"), { recursive: true, mode: 0o700 });
+    expect(hasInitializedNativePool(runDir)).toBe(false);
+
+    // Stale run/vmm/owner.json does not match the runtime-core state directory.
+    await mkdir(join(runDir, "vmm"), { recursive: true, mode: 0o700 });
+    await writeFile(join(runDir, "vmm", "owner.json"), "{}\n", { mode: 0o600 });
+    expect(hasInitializedNativePool(runDir)).toBe(false);
+
+    // Real runtime-core pool receipt at run/smolvm/owner.json enables auto-start.
+    await writeFile(join(runDir, "smolvm", "owner.json"), "{}\n", {
+      mode: 0o600,
+    });
+    expect(hasInitializedNativePool(runDir)).toBe(true);
+
+    // Removing owner.json falls back to checking run/service directory.
+    await rm(join(runDir, "smolvm", "owner.json"));
+    expect(hasInitializedNativePool(runDir)).toBe(false);
+    await mkdir(join(runDir, "service"), { mode: 0o700 });
+    expect(hasInitializedNativePool(runDir)).toBe(true);
   }
 );

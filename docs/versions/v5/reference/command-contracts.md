@@ -61,7 +61,7 @@ Thrown usage errors with an explicit `--json` token become E_USAGE; other thrown
 
 | Command | Output contract | Exit / open shape |
 | --- | --- | --- |
-| up/down/restart, retained Compose owner | shared envelope; data action (up/down/restart), project:string, branch:string/null, composeProject:string, services.{started,completed,stopped,failed}:sorted string arrays, durationMs:number; optional killTimeouts:{service:string,waitMs:number}[] on down (services that waited out the stop grace period before SIGKILL; omitted when empty), cacheVolumesRemoved:string[] and cacheVolumesKept:{name:string,reason:string}[] | JSON up implies detach. Structured startup/lifecycle failures use error envelope. |
+| up/down/restart, retained Compose owner | shared envelope; data action (up/down/restart), project:string, branch:string/null, composeProject:string, services.{started,completed,stopped,failed}:sorted string arrays, durationMs:number; optional killTimeouts:{service:string,waitMs:number}[] on down/stop (services that waited out the stop grace period before SIGKILL; omitted when empty), cacheVolumesRemoved:string[] and cacheVolumesKept:{name:string,reason:string}[] | JSON up implies detach. Structured startup/lifecycle failures use error envelope. |
 | ps, Compose | bare {project,branch,composeProject,items}; branch nullable; items parsed engine records | daemon-assisted JSON may be forwarded; engine rows are open. Compose failure can return child nonzero with stderr and no success object. |
 | open | bare {url:string} | JSON reports URL; does not launch browser |
 | projects/status | bare listing below | runtime_ok false is report data, not necessarily command failure |

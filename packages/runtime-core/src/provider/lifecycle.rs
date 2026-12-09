@@ -6,8 +6,7 @@ use backend::hack_vmm_cli::{active_provider_binary_path, active_provider_binary_
 pub(super) use backend::hack_vmm_cli::{
     pool_backend_kind, provider_binary_for_owner, smolvm_database_path,
 };
-use backend::smolvm_cli::root;
-use backend::{MachineSpec, VmBackend};
+use backend::{MachineSpec, VmBackend, root};
 mod admission_pool;
 mod backend;
 mod disk_handles;
@@ -276,9 +275,6 @@ pub(super) fn verify_live(candidate: &Candidate, owner: &Owner) -> Result<(), Ca
         )
     })?;
     let expected_binary = provider_binary_for_owner(candidate, owner);
-    if recorded.executable != expected_binary {
-        artifact::check_process_pin(candidate, &recorded.executable)?;
-    }
     if recorded_process(candidate, owner)? != *recorded {
         return Err(CandidateError::new(
             "process_identity_mismatch",
@@ -2031,10 +2027,6 @@ fn start_pool_observed(
                         ));
                     }
                 }
-                super::vm_backend::VmBackendKind::SmolVm => {
-                    let smolvm = artifact::verify_witnessed(candidate, &artifact::SMOLVM)?;
-                    trees.insert(super::tree_witness::SMOLVM.to_owned(), smolvm);
-                }
             }
             let engine = artifact::verify_witnessed(candidate, &artifact::ENGINE)?;
             trees.insert(super::tree_witness::ENGINE.to_owned(), engine);
@@ -2662,25 +2654,14 @@ fn adopt_boot(
     super::prepared_start::after_adoption(candidate, owner, lock);
     agent::ping(&socket(candidate, owner, "agent.sock")?)?;
     phase(candidate, owner, "provisioning")?;
-    let (agent_digest, guest_agent_path) = if pool_backend_kind(candidate, owner)?
-        == super::vm_backend::VmBackendKind::HackVmm
-    {
-        let vmm_bin = provider_binary_for_owner(candidate, owner);
-        let agent_bin = resolve_agent_binary(candidate, &vmm_bin).ok_or_else(|| {
-                CandidateError::new(
-                    "hack_vmm_agent_missing",
-                    "hack-vm-agent binary was not found beside hack-vmm or in providers/hack-vmm/bin/hack-vm-agent.",
-                )
-            })?;
-        (artifact::digest(&agent_bin)?, "/init")
-    } else {
-        (
-            artifact::digest(
-                &artifact::root(candidate).join("agent-rootfs/usr/local/bin/smolvm-agent"),
-            )?,
-            "/usr/local/bin/smolvm-agent",
+    let vmm_bin = provider_binary_for_owner(candidate, owner);
+    let agent_bin = resolve_agent_binary(candidate, &vmm_bin).ok_or_else(|| {
+        CandidateError::new(
+            "hack_vmm_agent_missing",
+            "hack-vm-agent binary was not found beside hack-vmm or in providers/hack-vmm/bin/hack-vm-agent.",
         )
-    };
+    })?;
+    let (agent_digest, guest_agent_path) = (artifact::digest(&agent_bin)?, "/init");
     let boot = guest(
         candidate,
         owner,
@@ -2955,8 +2936,11 @@ fn prepare_rootfs(
     let templates = root(candidate).join("home/.smolvm");
     state::private_directory(&templates)?;
     for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
+        let source = artifact::vmm_root(candidate).join(name);
+        if !source.try_exists().map_err(io)? {
+            continue;
+        }
         let target = templates.join(name);
-        let source = artifact::root(candidate).join(name);
         if !target.try_exists().map_err(io)? {
             let mut input = File::open(&source).map_err(io)?;
             let mut output = OpenOptions::new()
@@ -2993,12 +2977,12 @@ fn prepare_rootfs(
         process::run(
             process::clean_command(Path::new("/bin/cp"))
                 .args(["-RPp"])
-                .arg(artifact::root(candidate).join("agent-rootfs"))
+                .arg(artifact::vmm_root(candidate).join("agent-rootfs"))
                 .arg(&destination),
             Duration::from_secs(60),
         )?;
         let source_hash =
-            artifact::rootfs_digest(&artifact::root(candidate).join("agent-rootfs"), None)?;
+            artifact::rootfs_digest(&artifact::vmm_root(candidate).join("agent-rootfs"), None)?;
         if artifact::rootfs_digest(&destination, None)? != source_hash {
             return Err(CandidateError::new(
                 "artifact_digest_mismatch",
@@ -3018,12 +3002,11 @@ fn prepare_rootfs(
 
 /// The provider's per-machine readiness marker in the shared guest rootfs, which every
 /// rootfs proof excludes.
-/// Whether the witnessed trees (the SmolVM tree, the engine tree and the pool's rootfs copy)
+/// Whether the witnessed trees (the engine tree and the pool's rootfs copy)
 /// are all on a filesystem qualified for the metadata check. A witness is accepted only when
 /// they are; otherwise every start proves them by content.
 pub(super) fn witness_qualified(candidate: &Candidate) -> bool {
     super::tree_witness::qualified(&[
-        &artifact::tree_root(candidate, &artifact::SMOLVM),
         &artifact::tree_root(candidate, &artifact::ENGINE),
         &root(candidate).join("rootfs"),
     ])
@@ -3077,12 +3060,16 @@ pub(super) fn verify_retained_rootfs(
     let templates = root(candidate).join("home/.smolvm");
     state::check_private_directory(&templates)?;
     for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
+        let source = artifact::vmm_root(candidate).join(name);
+        if !source.try_exists().map_err(io)? {
+            continue;
+        }
         let path = templates.join(name);
         let metadata = fs::symlink_metadata(&path).map_err(io)?;
         if !metadata.is_file()
             || metadata.nlink() != 1
             || metadata.uid() != unsafe { libc::geteuid() }
-            || artifact::digest(&path)? != artifact::digest(&artifact::root(candidate).join(name))?
+            || artifact::digest(&path)? != artifact::digest(&source)?
         {
             return Err(CandidateError::new(
                 "artifact_digest_mismatch",
@@ -3098,10 +3085,7 @@ pub(super) fn verify_retained_rootfs(
     // content. Read-only: nothing is recorded here.
     if owner.phase == "running"
         && let Some(process) = &owner.process
-        && super::tree_witness::qualified(&[
-            &artifact::tree_root(candidate, &artifact::SMOLVM),
-            &artifact::tree_root(candidate, &artifact::ENGINE),
-        ])
+        && super::tree_witness::qualified(&[&artifact::tree_root(candidate, &artifact::ENGINE)])
         && let Some(metadata) = super::tree_witness::qualified_digest(&destination, Some(&marker))?
         && super::tree_witness::matches(
             candidate,
@@ -3578,7 +3562,7 @@ pub struct ProviderRepair {
 /// `artifact::repair_tree`. Runtime state, disks and volumes are untouched. Until a
 /// repair succeeds, every start keeps refusing the changed tree.
 pub fn repair_provider_trees(candidate: &Candidate) -> Result<ProviderRepair, CandidateError> {
-    repair_trees(candidate, &[artifact::SMOLVM, artifact::ENGINE])
+    repair_trees(candidate, &[artifact::ENGINE])
 }
 
 fn repair_trees(
@@ -3627,7 +3611,7 @@ pub struct ProviderUpgrade {
     pub runtime: RuntimeStatus,
 }
 
-/// Upgrade a home prepared with a predecessor of this executor's SmolVM pin (see
+/// Upgrade a home prepared with a predecessor of this executor's engine pin (see
 /// `artifact::Predecessor`) from the pinned `archive`, in place.
 ///
 /// A pool that still runs the previous build is stopped first when nothing uses it
@@ -3665,7 +3649,7 @@ pub fn upgrade_provider_tree(
         ));
     }
     lock.verify_path(&root(candidate))?;
-    let tree = artifact::upgrade_tree(candidate, &artifact::SMOLVM, archive, &lock)?;
+    let tree = artifact::upgrade_tree(candidate, &artifact::ENGINE, archive, &lock)?;
     Ok(ProviderUpgrade {
         tree,
         stopped_idle_pool,

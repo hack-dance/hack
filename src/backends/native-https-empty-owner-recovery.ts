@@ -327,7 +327,7 @@ const productionInspection: EmptyNativeHttpsOwnerInspection = {
     for (const dir of [
       join(runtime.home, ".hack-local"),
       join(runtime.home, ".hack-local", "run"),
-      join(runtime.home, ".hack-local", "run", "smolvm"),
+      join(runtime.home, ".hack-local", "run", "vmm"),
     ]) {
       await nativeHttpsPrivateDirectory(dir);
     }

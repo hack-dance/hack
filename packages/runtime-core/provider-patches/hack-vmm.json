@@ -14,12 +14,12 @@
     "checksums": "checksums.txt"
   },
   "forbidden_entries": [
-    "smolvm",
-    "smolvm-bin",
-    "smolvm-agent",
-    "bin/smolvm",
-    "bin/smolvm-bin",
-    "bin/smolvm-agent"
+    "legacy-vm",
+    "legacy-vm-bin",
+    "legacy-vm-agent",
+    "bin/legacy-vm",
+    "bin/legacy-vm-bin",
+    "bin/legacy-vm-agent"
   ],
   "libkrun": {
     "repository": "https://github.com/smol-machines/libkrun.git",

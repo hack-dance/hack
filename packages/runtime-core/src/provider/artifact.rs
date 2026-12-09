@@ -12,28 +12,6 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// SHA-256 of Hack's SmolVM provider archive: the official [`UPSTREAM_VERSION`] archive with
-/// `lib/libkrun.dylib` rebuilt from the libkrun commit that release ships plus the patches in
-/// `provider-patches/` (HACK-2766), and `checksums.txt` updated for it. Every other file,
-/// `smolvm-bin` included, is the upstream file. `scripts/build-provider-archive.ts` produces
-/// it reproducibly; the `provider-archive` workflow publishes it.
-pub const ARCHIVE_SHA256: &str = "c1059a1c82c4313d831c129efe4f97f244b73f65e9297a3964e05d3f85ed7542";
-/// Hack's build of the provider: the upstream release plus a `-hack.N` build suffix.
-pub const VERSION: &str = "1.35.4-hack.1";
-// Bridge freshness relies on the pinned launcher's unlink-before-guest-ready
-// ordering for expose paths (src/agent/launcher.rs:2070-2086 at v1.35.4).
-// A pin upgrade must re-check that contract as well as the archive digest.
-/// The upstream SmolVM release Hack's build is made from. Every launcher, agent, guest and
-/// on-disk contract the runtime relies on is this release's: the build changes only the
-/// host's libkrun library.
-pub const UPSTREAM_VERSION: &str = "1.35.4";
-/// SHA-256 of the official upstream archive (the value upstream publishes in the release's
-/// `checksums.sha256`). Its guest inputs (agent rootfs and disk templates) are byte-for-byte
-/// those of [`ARCHIVE_SHA256`].
-pub const UPSTREAM_ARCHIVE_SHA256: &str =
-    "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e";
-const DIRECTORY: &str = "smolvm-1.35.4-darwin-arm64";
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
@@ -60,10 +38,6 @@ pub fn digest(path: &Path) -> Result<String, CandidateError> {
         hash.update(&buffer[..n]);
     }
     Ok(format!("{:x}", crate::Hex(hash.finalize())))
-}
-
-pub fn root(candidate: &Candidate) -> PathBuf {
-    candidate.state_root.join("providers").join(DIRECTORY)
 }
 
 fn tree_digest(root: &Path) -> Result<String, CandidateError> {
@@ -131,147 +105,36 @@ pub fn rootfs_digest(root: &Path, marker: Option<&str>) -> Result<String, Candid
     Ok(format!("{:x}", crate::Hex(hash.finalize())))
 }
 
-pub fn prepare(candidate: &Candidate, archive: &Path) -> Result<Artifact, CandidateError> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(CandidateError::new(
-            "unsupported_host",
-            "This pinned artifact requires Apple Silicon macOS.",
-        ));
-    }
-    // No state is created for a wrong artifact.
-    if digest(archive)? != ARCHIVE_SHA256 {
-        return Err(CandidateError::new(
-            "artifact_digest_mismatch",
-            "SmolVM archive does not match the pinned SHA-256.",
-        ));
-    }
-    let _lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
-    let providers = candidate.state_root.join("providers");
-    state::private_directory(&providers)?;
-    refuse_other_pin(&providers, &SMOLVM)?;
-    if root(candidate).try_exists().map_err(io)? {
-        return verify(candidate);
-    }
-    let staging = providers.join("smolvm-installing");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&staging)
-        .map_err(io)?;
-    // Copy to exclusively owned staging and rehash to close source replacement between check/extract.
-    let owned_archive = staging.join("release.tar.gz");
-    copy_retained_archive(archive, &owned_archive)?;
-    if digest(&owned_archive)? != ARCHIVE_SHA256 {
-        return Err(CandidateError::new(
-            "artifact_digest_mismatch",
-            "Archive changed during preparation; staging retained.",
-        ));
-    }
-    // The exact pinned archive is trusted packaging; no unverified tar input is extracted.
-    run(
-        clean_command(Path::new("/usr/bin/tar"))
-            .arg("-xzf")
-            .arg(&owned_archive)
-            .arg("-C")
-            .arg(&staging),
-        Duration::from_secs(60),
-    )?;
-    let extracted = staging.join(DIRECTORY);
-    run(
-        clean_command(Path::new("/usr/bin/codesign"))
-            .args(["--verify", "--strict"])
-            .arg(extracted.join("smolvm-bin")),
-        Duration::from_secs(10),
-    )?;
-    let artifact = Artifact {
-        version: VERSION.into(),
-        archive_sha256: ARCHIVE_SHA256.into(),
-        tree_sha256: tree_digest(&extracted)?,
-    };
-    fs::rename(extracted, root(candidate)).map_err(io)?;
-    state::write(&providers.join("smolvm.json"), &artifact)?;
-    // Retain the pinned archive as provenance and interrupted-install evidence. No recursive cleanup.
-    Ok(artifact)
+pub const VMM_PROVIDER_VERSION: &str = "0.1.0";
+
+/// Directory holding the prepared `hack-vmm` provider tree (`lib/`, `bin/`, `agent-rootfs/`).
+pub fn vmm_root(candidate: &Candidate) -> PathBuf {
+    candidate.state_root.join("providers/hack-vmm")
 }
 
-pub fn verify(candidate: &Candidate) -> Result<Artifact, CandidateError> {
-    verify_tree(candidate, &SMOLVM)
+/// Verify the `hack-vmm` backend is resolved and passes preflight.
+pub fn verify_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
+    verify_for_stop(candidate)
 }
 
-/// Returns true when the home's providers directory contains a prepared SmolVM record.
-pub(super) fn smolvm_record_exists(candidate: &Candidate) -> Result<bool, CandidateError> {
-    candidate
-        .state_root
-        .join("providers")
-        .join(SMOLVM.record)
-        .try_exists()
-        .map_err(io)
-}
-
-/// [`verify`] before stopping a provider that is already running. A home that still records
-/// a [`Predecessor`] runs the predecessor's tree until it is upgraded, so that tree is
-/// verified against its own record and this executor can stop it; everything that starts a
-/// provider still requires this executor's pin.
+/// Verify the `hack-vmm` backend before stopping a provider that is already running.
 pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, CandidateError> {
-    let providers = candidate.state_root.join("providers");
-    if super::vm_backend::VmBackendKind::from_environment()?
-        == super::vm_backend::VmBackendKind::HackVmm
-        && !smolvm_record_exists(candidate)?
-    {
-        use super::vm_backend::VmBackend as _;
-        let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
-        let report = backend.preflight()?;
-        if !report.ready {
-            return Err(CandidateError::new(
-                "hack_vmm_preflight_failed",
-                report.detail.unwrap_or_else(|| {
-                    "hack-vmm preflight reported backend is not ready.".to_owned()
-                }),
-            ));
-        }
-        return Ok(Artifact {
-            version: "hack-vmm".to_owned(),
-            archive_sha256: String::new(),
-            tree_sha256: String::new(),
-        });
-    }
-    let prepared = providers.join(SMOLVM.directory);
-    reject_aliased_state(&prepared)?;
-    let artifact: Artifact = state::read(&providers.join(SMOLVM.record))?;
-    if !SMOLVM.upgrades(&artifact) {
-        return verify(candidate);
-    }
-    if artifact.tree_sha256 != tree_digest(&prepared)? {
+    use super::vm_backend::VmBackend as _;
+    let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
+    let report = backend.preflight()?;
+    if !report.ready {
         return Err(CandidateError::new(
-            "artifact_digest_mismatch",
-            SMOLVM.changed,
+            "hack_vmm_preflight_failed",
+            report
+                .detail
+                .unwrap_or_else(|| "hack-vmm preflight reported backend is not ready.".to_owned()),
         ));
     }
-    Ok(artifact)
-}
-
-/// Diagnostic only. A different executable path is a pin mismatch only when
-/// the home's prepared record also selects that exact versioned executable.
-/// This never admits an old binary or replaces native process identity checks.
-pub(super) fn check_process_pin(
-    candidate: &Candidate,
-    executable: &Path,
-) -> Result<(), CandidateError> {
-    let providers = candidate.state_root.join("providers");
-    let path = providers.join(SMOLVM.record);
-    if !path.try_exists().map_err(io)? {
-        return Ok(());
-    }
-    reject_aliased_state(&providers)?;
-    let recorded: Artifact = state::read(&path)?;
-    let previous = providers
-        .join(format!("smolvm-{}-darwin-arm64", recorded.version))
-        .join("smolvm-bin");
-    if executable == previous
-        && (recorded.version != VERSION || recorded.archive_sha256 != ARCHIVE_SHA256)
-    {
-        return Err(pin_changed(&SMOLVM, &recorded));
-    }
-    Ok(())
+    Ok(Artifact {
+        version: "hack-vmm".to_owned(),
+        archive_sha256: String::new(),
+        tree_sha256: String::new(),
+    })
 }
 
 /// Verify a prepared tree against its record before anything executes from it.
@@ -357,7 +220,7 @@ fn pin_changed(pin: &TreePin, recorded: &Artifact) -> CandidateError {
     CandidateError::new(
         "provider_pin_changed",
         format!(
-            "This candidate home was prepared with {} {}; this executor pins {} {}. A provider pin change needs a fresh candidate home: prepare one with the pinned archive (runtime prepare). This home, its volumes and its prepared tree are unchanged. Use the native executor from the release that pins {} and started this pool to run runtime down --json on this home. Preserve this home for its retained data, then prepare a fresh home. There is no in-place provider upgrade.",
+            "This candidate home was prepared with {} {}; this executor pins {} {}. A provider pin change needs a fresh candidate home: prepare one with the pinned archive. This home, its volumes and its prepared tree are unchanged. Use the native executor from the release that pins {} and started this pool to run runtime down --json on this home. Preserve this home for its retained data, then prepare a fresh home. There is no in-place provider upgrade.",
             pin.label, recorded.version, pin.label, pin.version, recorded.version
         ),
     )
@@ -480,29 +343,10 @@ impl TreePin {
     }
 }
 
-/// The guest inputs of a SmolVM tree that a home derives state from: the agent root
-/// filesystem it copies into each pool and the disk templates SmolVM expands. An in-place
+/// The guest inputs of a provider tree that a home derives state from: the agent root
+/// filesystem it copies into each pool and the disk templates expanded from it. An in-place
 /// upgrade must leave all of them unchanged.
 const GUEST_TEMPLATES: [&str; 2] = ["storage-template.ext4.zst", "overlay-template.ext4.zst"];
-
-pub(super) const SMOLVM: TreePin = TreePin {
-    label: "SmolVM",
-    version: VERSION,
-    archive_sha256: ARCHIVE_SHA256,
-    directory: DIRECTORY,
-    extracted: DIRECTORY,
-    record: "smolvm.json",
-    staging: "smolvm-installing",
-    archive: "release.tar.gz",
-    signed: Some("smolvm-bin"),
-    changed: "Prepared SmolVM tree changed; refusing execution. With the runtime stopped, run runtime repair-provider-tree to re-prepare it from the verified retained archive; runtime state and volumes are kept.",
-    // The official 1.35.4 archive. Hack's 1.35.4-hack.1 differs from it only in the host's
-    // lib/libkrun.dylib (and its checksums.txt line), so a home prepared with it upgrades.
-    upgrades_from: &[Predecessor {
-        version: UPSTREAM_VERSION,
-        archive_sha256: UPSTREAM_ARCHIVE_SHA256,
-    }],
-};
 
 pub(super) const ENGINE: TreePin = TreePin {
     label: "Docker engine",
@@ -1373,8 +1217,8 @@ pub(super) mod tree_fixture {
         fs::create_dir_all(tree.join("lib")).unwrap();
         fs::write(tree.join("README.txt"), b"fixture provider").unwrap();
         fs::write(tree.join("lib/libfixture.dylib"), b"fixture library").unwrap();
-        fs::write(tree.join("smolvm-bin"), b"#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(tree.join("smolvm-bin"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(tree.join("provider-bin"), b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(tree.join("provider-bin"), fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("/sbin/init", tree.join("agent-rootfs/init")).unwrap();
     }
 
@@ -1436,22 +1280,6 @@ pub(super) mod tree_fixture {
         pin
     }
 
-    /// A SmolVM tree and record under the real pins, without an archive: enough for
-    /// `verify` to pass until the tree changes. Only the macOS lifecycle tests use it.
-    #[cfg(target_os = "macos")]
-    pub(in crate::provider) fn prepared_smolvm(candidate: &Candidate) {
-        let providers = candidate.state_root.join("providers");
-        state::private_directory(&providers).unwrap();
-        populate(&root(candidate));
-        let artifact = Artifact {
-            version: VERSION.into(),
-            archive_sha256: ARCHIVE_SHA256.into(),
-            tree_sha256: tree_digest(&root(candidate)).unwrap(),
-        };
-        state::write(&providers.join(SMOLVM.record), &artifact).unwrap();
-        verify(candidate).unwrap();
-    }
-
     /// Remove every empty directory below `path`, deepest first, as a cleanup tool does.
     pub(in crate::provider) fn prune_empty_directories(path: &Path) -> usize {
         let mut removed = 0;
@@ -1488,54 +1316,6 @@ mod tests {
     }
     fn providers(candidate: &Candidate) -> PathBuf {
         candidate.state_root.join("providers")
-    }
-    #[test]
-    fn old_provider_path_is_a_pin_refusal_only_with_the_matching_prepared_record() {
-        let root = fixture();
-        let candidate = Candidate::discover(&root).unwrap();
-        state::private_directory(&providers(&candidate)).unwrap();
-        let path = providers(&candidate).join(SMOLVM.record);
-        let old = Artifact {
-            version: "1.14.3".into(),
-            archive_sha256: "0".repeat(64),
-            tree_sha256: "1".repeat(64),
-        };
-        state::write(&path, &old).unwrap();
-        let executable = providers(&candidate).join("smolvm-1.14.3-darwin-arm64/smolvm-bin");
-        let owner: state::Owner = serde_json::from_value(serde_json::json!({
-            "version":1,"checkout":candidate.checkout,"token":"a".repeat(32),
-            "machine":"fixture","short_home":root.join("short"),"created":true,"phase":"running",
-            "process":{"pid":2147483647,"start_micros":123,"uid":unsafe {libc::geteuid()},"executable":executable},
-            "storage":null,"overlay":null,"guest_boot_id":null,"previous_guest_boot_id":null,
-            "daemon_pid":null,"daemon_start":null,"rootfs_digest":null
-        })).unwrap();
-        let bytes = fs::read(&path).unwrap();
-        // Diagnose the retained provider path before interpreting PID-file bytes
-        // against the new pin. No process is observed, signalled or adopted.
-        let error = super::super::lifecycle::verify_live(&candidate, &owner).unwrap_err();
-        assert_eq!(error.code, "provider_pin_changed");
-        for text in ["1.14.3", VERSION, "runtime down --json", "retained data"] {
-            assert!(error.message.contains(text));
-        }
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        check_process_pin(&candidate, Path::new("/unrelated/provider")).unwrap();
-        state::write(
-            &path,
-            &Artifact {
-                version: VERSION.into(),
-                archive_sha256: ARCHIVE_SHA256.into(),
-                tree_sha256: "1".repeat(64),
-            },
-        )
-        .unwrap();
-        check_process_pin(&candidate, &executable).unwrap();
-        assert_ne!(
-            super::super::lifecycle::verify_live(&candidate, &owner)
-                .unwrap_err()
-                .code,
-            "provider_pin_changed"
-        );
-        fs::remove_dir_all(root).unwrap();
     }
     fn lease(candidate: &Candidate) -> state::Lock {
         state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap()
@@ -1984,49 +1764,6 @@ mod tests {
     fn published_pin_manifest_matches_the_executor() {
         let pins: serde_json::Value =
             serde_json::from_str(include_str!("../../provider-pins.json")).unwrap();
-        assert_eq!(pins["smolvm"]["version"], VERSION);
-        assert_eq!(pins["smolvm"]["archive_sha256"], ARCHIVE_SHA256);
-        assert_eq!(pins["smolvm"]["platform"], "darwin-arm64");
-        assert_eq!(pins["smolvm"]["directory"], DIRECTORY);
-        // Hack's build is a GitHub release asset of this repository under a tag namespace
-        // no update feed reads (see provider-patches/README.md).
-        assert_eq!(
-            pins["smolvm"]["url"],
-            format!(
-                "https://github.com/hack-dance/hack/releases/download/provider-smolvm-{VERSION}/smolvm-{VERSION}-darwin-arm64.tar.gz"
-            )
-        );
-        assert_eq!(
-            VERSION,
-            format!("{UPSTREAM_VERSION}-hack.1"),
-            "Hack's build carries a -hack.N suffix on the upstream release"
-        );
-        let upstream = &pins["smolvm"]["upstream"];
-        assert_eq!(upstream["version"], UPSTREAM_VERSION);
-        assert_eq!(upstream["archive_sha256"], UPSTREAM_ARCHIVE_SHA256);
-        assert_eq!(
-            upstream["url"],
-            format!(
-                "https://github.com/smol-machines/smolvm/releases/download/v{UPSTREAM_VERSION}/{DIRECTORY}.tar.gz"
-            )
-        );
-        assert_eq!(DIRECTORY, format!("smolvm-{UPSTREAM_VERSION}-darwin-arm64"));
-        assert_eq!(SMOLVM.directory, DIRECTORY);
-        // The official archive is the one predecessor this build upgrades in place.
-        assert_eq!(SMOLVM.upgrades_from.len(), 1);
-        assert_eq!(SMOLVM.upgrades_from[0].version, UPSTREAM_VERSION);
-        assert_eq!(
-            SMOLVM.upgrades_from[0].archive_sha256,
-            UPSTREAM_ARCHIVE_SHA256
-        );
-        let recipe: serde_json::Value =
-            serde_json::from_str(include_str!("../../provider-patches/smolvm.json")).unwrap();
-        assert_eq!(recipe["version"], VERSION);
-        assert_eq!(recipe["directory"], DIRECTORY);
-        assert_eq!(
-            pins["smolvm"]["agent_protocol_version"],
-            super::super::agent::PROTOCOL_VERSION
-        );
         assert_eq!(pins["docker"]["version"], ENGINE_VERSION);
         assert_eq!(pins["docker"]["archive_sha256"], ENGINE_SHA256);
         const PLATFORM: &str = "darwin-arm64";
@@ -2560,20 +2297,20 @@ mod tests {
         let root = fixture();
         fs::write(root.join("agent"), b"trusted").unwrap();
         let baseline = rootfs_digest(&root, None).unwrap();
-        let marker = root.join(".smolvm-ready.owned");
+        let marker = root.join(".vmm-ready.owned");
         fs::write(&marker, b"ready").unwrap();
         assert_eq!(
-            rootfs_digest(&root, Some(".smolvm-ready.owned")).unwrap(),
+            rootfs_digest(&root, Some(".vmm-ready.owned")).unwrap(),
             baseline
         );
         fs::write(root.join("agent"), b"changed").unwrap();
         assert_ne!(
-            rootfs_digest(&root, Some(".smolvm-ready.owned")).unwrap(),
+            rootfs_digest(&root, Some(".vmm-ready.owned")).unwrap(),
             baseline
         );
         fs::remove_file(&marker).unwrap();
         std::os::unix::fs::symlink("/must-not-follow", &marker).unwrap();
-        assert!(rootfs_digest(&root, Some(".smolvm-ready.owned")).is_err());
+        assert!(rootfs_digest(&root, Some(".vmm-ready.owned")).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

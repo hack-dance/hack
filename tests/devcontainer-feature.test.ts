@@ -165,7 +165,7 @@ describe("Dev Container Feature metadata and install script", () => {
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<feed xmlns="http://www.w3.org/2005/Atom">',
       '  <link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases"/>',
-      '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/provider-smolvm-1.35.4-hack.1"/></entry>',
+      '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/provider-hack-vmm-0.1.0"/></entry>',
       '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/v5.0.0-next.36"/></entry>',
       '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/v5.0.2"/></entry>',
       '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/v4.3.1"/></entry>',

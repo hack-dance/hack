@@ -269,27 +269,25 @@ fn classify_candidate(candidate: &Candidate) -> Result<InstallationState, Candid
         return Ok(InstallationState::PartialResumable);
     }
     state::check_private_directory(&providers)?;
-    if artifact::upgrade_pending(candidate, &artifact::SMOLVM)? {
+    if artifact::upgrade_pending(candidate, &artifact::ENGINE)? {
         return Ok(InstallationState::UpgradeAvailable);
     }
-    for pin in [&artifact::SMOLVM, &artifact::ENGINE] {
-        installed_metadata(&providers.join(pin.record_name()))?;
-        let record = artifact::verify_record(candidate, pin)?;
-        if record.tree_sha256.len() != 64
-            || !record.tree_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(CandidateError::new(
-                "artifact_invalid",
-                "Invalid prepared tree record.",
-            ));
-        }
-        let tree = artifact::tree_root(candidate, pin);
-        if !installed_metadata(&tree)?.is_dir() {
-            return Err(CandidateError::new(
-                "artifact_invalid",
-                "Prepared tree is absent.",
-            ));
-        }
+    let pin = &artifact::ENGINE;
+    installed_metadata(&providers.join(pin.record_name()))?;
+    let record = artifact::verify_record(candidate, pin)?;
+    if record.tree_sha256.len() != 64 || !record.tree_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CandidateError::new(
+            "artifact_invalid",
+            "Invalid prepared tree record.",
+        ));
+    }
+    let tree = artifact::tree_root(candidate, pin);
+    if !installed_metadata(&tree)?.is_dir() {
+        return Err(CandidateError::new(
+            "artifact_invalid",
+            "Prepared tree is absent.",
+        ));
     }
     let packages = providers.join("network-tools");
     installed_metadata(&packages)?;
@@ -418,15 +416,9 @@ pub(super) mod tests {
         let providers = candidate.state_root.join("providers");
         state::private_directory(&providers).unwrap();
         let pins = pins().unwrap();
-        for (tree, source) in [(&artifact::SMOLVM, &pins[0]), (&artifact::ENGINE, &pins[1])] {
-            state::private_directory(&artifact::tree_root(candidate, tree)).unwrap();
-            let version = if tree.record_name() == "smolvm.json" {
-                artifact::VERSION
-            } else {
-                artifact::ENGINE_VERSION
-            };
-            state::write(&providers.join(tree.record_name()), &serde_json::json!({"version": version, "archive_sha256": source.archive_sha256, "tree_sha256": "a".repeat(64)})).unwrap();
-        }
+        let (tree, source) = (&artifact::ENGINE, &pins[0]);
+        state::private_directory(&artifact::tree_root(candidate, tree)).unwrap();
+        state::write(&providers.join(tree.record_name()), &serde_json::json!({"version": artifact::ENGINE_VERSION, "archive_sha256": source.archive_sha256, "tree_sha256": "a".repeat(64)})).unwrap();
         let directory = providers.join("network-tools");
         state::private_directory(&directory).unwrap();
         for (name, _) in network_tools::PACKAGES {
@@ -445,8 +437,8 @@ pub(super) mod tests {
             assert_eq!(inspection.state, InstallationState::Ready);
             assert_eq!(inspection.installation_state, InstallationState::Ready);
             assert_eq!(inspection.code, "native_setup_ready");
-            assert_eq!(inspection.pins.len(), 8);
-            assert_eq!(inspection.pins[7].name().unwrap(), builder_file);
+            assert_eq!(inspection.pins.len(), 7);
+            assert_eq!(inspection.pins[6].name().unwrap(), builder_file);
             assert_eq!(
                 serde_json::to_value(&inspection).unwrap()["builder"],
                 serde_json::json!({
@@ -541,7 +533,7 @@ pub(super) mod tests {
         let fixture = Fixture::new();
         let candidate = Candidate::discover_installed(&fixture.0).unwrap();
         prepared_records(&candidate);
-        let record = candidate.state_root.join("providers/smolvm.json");
+        let record = candidate.state_root.join("providers/docker.json");
         fs::remove_file(&record).unwrap();
         state::write(&record, &serde_json::json!({"version":"old", "archive_sha256":"b".repeat(64), "tree_sha256":"a".repeat(64)})).unwrap();
         assert_eq!(
@@ -566,59 +558,6 @@ pub(super) mod tests {
             InstallationState::UnsafeHome
         );
         assert_eq!(fs::metadata(&fixture.0).unwrap().mode() & 0o777, 0o755);
-    }
-
-    #[test]
-    fn a_home_on_the_upstream_build_of_this_release_reports_an_upgrade_not_a_mismatch() {
-        let fixture = Fixture::new();
-        let candidate = Candidate::discover_installed(&fixture.0).unwrap();
-        prepared_records(&candidate);
-        let record = candidate.state_root.join("providers/smolvm.json");
-        let current: serde_json::Value = state::read(&record).unwrap();
-        fs::remove_file(&record).unwrap();
-        state::write(
-            &record,
-            &serde_json::json!({
-                "version": artifact::UPSTREAM_VERSION,
-                "archive_sha256": artifact::UPSTREAM_ARCHIVE_SHA256,
-                "tree_sha256": "a".repeat(64),
-            }),
-        )
-        .unwrap();
-        let inspection = inspect(&fixture.0, true).unwrap();
-        assert_eq!(inspection.state, InstallationState::UpgradeAvailable);
-        assert_eq!(inspection.code, "E_NATIVE_SETUP_REQUIRED");
-        assert_eq!(
-            serde_json::to_value(&inspection).unwrap()["state"],
-            "upgrade_available"
-        );
-        // Setup does not reuse such a home; `run` upgrades it after consent.
-        assert!(
-            super::super::reuse_existing(&candidate, super::super::BuilderSource::Absent, false)
-                .unwrap()
-                .is_none()
-        );
-        // The same version with another archive is not this build's predecessor.
-        fs::remove_file(&record).unwrap();
-        state::write(
-            &record,
-            &serde_json::json!({
-                "version": artifact::UPSTREAM_VERSION,
-                "archive_sha256": "b".repeat(64),
-                "tree_sha256": "a".repeat(64),
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            inspect(&fixture.0, true).unwrap().state,
-            InstallationState::PinMismatch
-        );
-        fs::remove_file(&record).unwrap();
-        state::write(&record, &current).unwrap();
-        assert_eq!(
-            inspect(&fixture.0, true).unwrap().state,
-            InstallationState::Ready
-        );
     }
 
     #[test]

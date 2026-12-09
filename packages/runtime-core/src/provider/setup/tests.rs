@@ -250,8 +250,8 @@ fn consent_refuses_without_effects_and_calls_confirmation_once() {
 #[test]
 fn compiled_pins_match_manual_preparation_and_use_https() {
     let pins = pins().unwrap();
-    assert_eq!(pins.len(), 8);
-    assert_eq!(pins[6].name().unwrap(), "caddy_2.11.9_mac_arm64.tar.gz");
+    assert_eq!(pins.len(), 7);
+    assert_eq!(pins[5].name().unwrap(), "caddy_2.11.9_mac_arm64.tar.gz");
     for pin in &pins {
         assert!(pin.url.starts_with("https://"));
     }
@@ -266,7 +266,7 @@ fn compiled_pins_match_manual_preparation_and_use_https() {
     assert_eq!(builder.size_bytes, 62_685_504);
     assert_eq!(builder_pin().unwrap().url, builder.url);
     let (provider_set, apart) = pin_set().unwrap();
-    assert_eq!(provider_set.len(), 6);
+    assert_eq!(provider_set.len(), 5);
     assert_eq!(apart.url, builder.url);
     assert!(provider_set.iter().all(|pin| pin.url != builder.url));
 }
@@ -334,7 +334,6 @@ fn unsafe_partial_and_offline_digest_are_not_trusted() {
 }
 
 fn fixture_prepare(staged: &Candidate, inputs: OfflineInputs<'_>) -> Result<(), CandidateError> {
-    assert_eq!(fs::read(inputs.archive).unwrap(), b"hello");
     assert_eq!(fs::read(inputs.engine_archive).unwrap(), b"hello");
     assert_eq!(
         fs::read(inputs.network_tools.join("guest.apk")).unwrap(),
@@ -355,7 +354,7 @@ fn fixture_verify(candidate: &Candidate) -> Result<(), CandidateError> {
     }
 }
 fn fixture_pins(pin: &FilePin) -> Vec<FilePin> {
-    ["provider.tgz", "engine.tgz", "guest.apk"]
+    ["engine.tgz", "guest.apk"]
         .into_iter()
         .map(|name| FilePin {
             url: pin.url.replace("archive.tgz", name),
@@ -369,10 +368,6 @@ fn full_setup_orchestration_downloads_once_and_reuses_without_prepare() {
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
     let (pin, server) = server(vec![
-        (
-            "get /provider.tgz",
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        ),
         (
             "get /engine.tgz",
             "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
@@ -391,9 +386,7 @@ fn full_setup_orchestration_downloads_once_and_reuses_without_prepare() {
     );
     server.join().unwrap();
     let downloads = download_directory(&candidate);
-    for name in ["provider.tgz", "engine.tgz"] {
-        assert!(!downloads.join(name).exists());
-    }
+    assert!(!downloads.join("engine.tgz").exists());
     assert_eq!(fs::read(downloads.join("guest.apk")).unwrap(), b"hello");
     assert_eq!(
         install(
@@ -412,7 +405,6 @@ fn full_setup_orchestration_downloads_once_and_reuses_without_prepare() {
         install(
             &candidate,
             Some(OfflineInputs {
-                archive: Path::new("/unavailable"),
                 engine_archive: Path::new("/unavailable"),
                 network_tools: Path::new("/unavailable"),
                 builder: None,
@@ -431,29 +423,19 @@ fn full_setup_orchestration_downloads_once_and_reuses_without_prepare() {
 fn offline_inputs_and_unproven_or_aliased_cache_entries_are_preserved() {
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
-    let (pin, server) = server(vec![
-        (
-            "get /provider.tgz",
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        ),
-        (
-            "get /engine.tgz",
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        ),
-    ]);
+    let (pin, server) = server(vec![(
+        "get /engine.tgz",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+    )]);
     let files = fixture_pins(&pin);
     let downloads = download_directory(&candidate);
     state::private_directory(&downloads).unwrap();
     let client = client();
-    for pin in &files[..2] {
-        download::acquire_provider_archive(&client, &downloads, pin).unwrap();
-    }
+    download::acquire_provider_archive(&client, &downloads, &files[0]).unwrap();
     server.join().unwrap();
-    let archive = downloads.join("provider.tgz");
     let engine = downloads.join("engine.tgz");
     fs::write(downloads.join("guest.apk"), b"hello").unwrap();
     let inputs = OfflineInputs {
-        archive: &archive,
         engine_archive: &engine,
         network_tools: &downloads,
         builder: None,
@@ -474,11 +456,8 @@ fn offline_inputs_and_unproven_or_aliased_cache_entries_are_preserved() {
         fixture_verify,
     )
     .unwrap();
-    assert_eq!(fs::read(&archive).unwrap(), b"hello");
     assert_eq!(fs::read(&engine).unwrap(), b"hello");
 
-    fs::rename(&archive, root.0.join("original")).unwrap();
-    std::os::unix::fs::symlink(root.0.join("original"), &archive).unwrap();
     fs::rename(&engine, root.0.join("old-engine")).unwrap();
     fs::OpenOptions::new()
         .write(true)
@@ -489,9 +468,7 @@ fn offline_inputs_and_unproven_or_aliased_cache_entries_are_preserved() {
         .write_all(b"hello")
         .unwrap();
     assert!(download::remove_provider_archive(&downloads, &files[0]).is_err());
-    assert!(download::remove_provider_archive(&downloads, &files[1]).is_err());
     install(&candidate, None, &files, fixture_prepare, fixture_verify).unwrap();
-    assert!(archive.symlink_metadata().unwrap().is_symlink());
     assert_eq!(fs::read(&engine).unwrap(), b"hello");
 }
 
@@ -504,10 +481,6 @@ fn local_server_setup_transitions_the_shared_installation_gate() {
         InstallationState::NotSetUp
     );
     let (pin, server) = server(vec![
-        (
-            "get /provider.tgz",
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        ),
         (
             "get /engine.tgz",
             "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
@@ -535,7 +508,7 @@ fn local_server_setup_transitions_the_shared_installation_gate() {
     assert!(inspect_home_quiescence(&root.0).unwrap().setup_only);
     // The fixture's prepared bytes deliberately are not production artifacts.
     // Readiness guides first use; startup still performs the full content check.
-    assert!(artifact::verify(&candidate).is_err());
+    assert!(artifact::verify_engine(&candidate).is_err());
 }
 
 #[test]
@@ -544,7 +517,7 @@ fn offline_setup_and_partial_manual_install_preservation() {
     let candidate = Candidate::discover(&root.0).unwrap();
     let source = root.0.join("inputs");
     state::private_directory(&source).unwrap();
-    for name in ["provider.tgz", "engine.tgz", "guest.apk"] {
+    for name in ["engine.tgz", "guest.apk"] {
         fs::write(source.join(name), b"hello").unwrap();
     }
     let pin = FilePin {
@@ -555,15 +528,12 @@ fn offline_setup_and_partial_manual_install_preservation() {
         redirect_hosts: vec![],
     };
     let files = fixture_pins(&pin);
-    // Offline provider archive paths have the same symlink/hardlink contract as manual prepare.
-    let linked = root.0.join("linked.tgz");
-    std::os::unix::fs::symlink(source.join("provider.tgz"), &linked).unwrap();
+    // Offline archive paths have the same hardlink contract as manual prepare.
     let engine = root.0.join("engine-hardlink.tgz");
     fs::hard_link(source.join("engine.tgz"), &engine).unwrap();
     let result = install(
         &candidate,
         Some(OfflineInputs {
-            archive: &linked,
             engine_archive: &engine,
             network_tools: &source,
             builder: None,
@@ -822,16 +792,10 @@ fn body_without_content_length_retains_a_short_prefix_for_resume() {
 fn json_accounts_for_download_resume_cache_and_complete_reuse() {
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
-    let (pin, server) = server(vec![
-        (
-            "get /provider.tgz",
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-        ),
-        (
-            "range: bytes=2-",
-            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/5\r\nContent-Length: 3\r\n\r\nllo",
-        ),
-    ]);
+    let (pin, server) = server(vec![(
+        "range: bytes=2-",
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/5\r\nContent-Length: 3\r\n\r\nllo",
+    )]);
     let files = fixture_pins(&pin);
     let downloads = download_directory(&candidate);
     state::private_directory(&downloads).unwrap();
@@ -851,7 +815,6 @@ fn json_accounts_for_download_resume_cache_and_complete_reuse() {
     assert_eq!(
         result["files"],
         serde_json::json!([
-            {"name":"provider.tgz", "outcome":"downloaded", "size_bytes":5, "downloaded_bytes":5, "reused_bytes":0},
             {"name":"engine.tgz", "outcome":"resumed", "size_bytes":5, "downloaded_bytes":3, "reused_bytes":2},
             {"name":"guest.apk", "outcome":"reused", "size_bytes":5, "downloaded_bytes":0, "reused_bytes":5}
         ])
@@ -953,10 +916,6 @@ fn killed_preparation_and_publication_rerun_without_network_or_partial_install()
         let candidate = Candidate::discover(&root.0).unwrap();
         let (pin, server) = server(vec![
             (
-                "get /provider.tgz",
-                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
-            ),
-            (
                 "get /engine.tgz",
                 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
             ),
@@ -999,10 +958,9 @@ fn killed_preparation_and_publication_rerun_without_network_or_partial_install()
         assert_eq!(target.exists(), published);
         let downloads = download_directory(&candidate);
         assert_eq!(
-            downloads.join("provider.tgz").exists(),
+            downloads.join("engine.tgz").exists(),
             phase != "between_unlinks"
         );
-        assert!(downloads.join("engine.tgz").is_file());
         let pins = fixture_pins(&pin);
         if phase == "between_unlinks" {
             assert!(observe_existing(&candidate, &fixture_verify, Some(&pins)).unwrap());
@@ -1013,7 +971,7 @@ fn killed_preparation_and_publication_rerun_without_network_or_partial_install()
             result.status,
             if published { "reused" } else { "installed" }
         );
-        assert_eq!(result.files.len(), if published { 0 } else { 3 });
+        assert_eq!(result.files.len(), if published { 0 } else { 2 });
         assert!(
             result
                 .files
@@ -1022,7 +980,6 @@ fn killed_preparation_and_publication_rerun_without_network_or_partial_install()
         );
         fixture_verify(&candidate).unwrap();
         assert!(!target.join("incomplete").exists());
-        assert!(!downloads.join("provider.tgz").exists());
         assert!(!downloads.join("engine.tgz").exists());
     }
 }
@@ -1335,7 +1292,6 @@ fn setup_with_downloads_installs_the_builder_and_a_build_time_verify_passes() {
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
     let (pin, server) = server(vec![
-        ("get /provider.tgz", SERVED),
         ("get /engine.tgz", SERVED),
         ("get /guest.apk", SERVED),
         ("get /builder.bin", SERVED),
@@ -1366,7 +1322,6 @@ fn setup_with_downloads_installs_the_builder_and_a_build_time_verify_passes() {
     assert_eq!(
         result["files"],
         serde_json::json!([
-            downloaded("provider.tgz"),
             downloaded("engine.tgz"),
             downloaded("guest.apk"),
             downloaded("builder.bin")
@@ -1409,7 +1364,6 @@ fn a_changed_builder_is_reported_and_left_alone_and_replacing_it_by_hand_works()
     let root = Fixture::new();
     let candidate = Candidate::discover(&root.0).unwrap();
     let (pin, server) = server(vec![
-        ("get /provider.tgz", SERVED),
         ("get /engine.tgz", SERVED),
         ("get /guest.apk", SERVED),
         ("get /builder.bin", SERVED),
@@ -1620,7 +1574,7 @@ fn offline_setup_prepares_the_builder_only_from_its_own_input() {
     let candidate = Candidate::discover(&root.0).unwrap();
     let source = root.0.join("inputs");
     state::private_directory(&source).unwrap();
-    for name in ["provider.tgz", "engine.tgz", "guest.apk", "builder-file"] {
+    for name in ["engine.tgz", "guest.apk", "builder-file"] {
         fs::write(source.join(name), b"hello").unwrap();
     }
     fs::write(source.join("other-file"), b"wrong").unwrap();
@@ -1644,12 +1598,10 @@ fn offline_setup_prepares_the_builder_only_from_its_own_input() {
         )
     };
 
-    // Without the builder input offline setup works as before: three offline files, a
+    // Without the builder input offline setup works as before: two offline files, a
     // published provider set, no builder and no download directory.
-    let provider = source.join("provider.tgz");
     let engine = source.join("engine.tgz");
     let without = OfflineInputs {
-        archive: &provider,
         engine_archive: &engine,
         network_tools: &source,
         builder: None,
@@ -1666,7 +1618,7 @@ fn offline_setup_prepares_the_builder_only_from_its_own_input() {
     .with_probe(serde_json::json!({"supported": true}));
     assert_eq!(result["status"], "installed");
     assert_eq!(result["builder"], "not_prepared");
-    assert_eq!(result["files"].as_array().unwrap().len(), 3);
+    assert_eq!(result["files"].as_array().unwrap().len(), 2);
     assert_eq!(
         build_time_verify(&candidate).unwrap_err().code,
         "builder_not_prepared"

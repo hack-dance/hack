@@ -194,7 +194,6 @@ fn metadata_cache_hits() -> usize {
 }
 
 /// Names of the witnessed trees.
-pub(super) const SMOLVM: &str = "smolvm";
 pub(super) const ENGINE: &str = "engine";
 pub(super) const ROOTFS: &str = "rootfs";
 
@@ -887,55 +886,55 @@ mod tests {
         let (_home, candidate, lease) = home("witness");
         let booted = process(41);
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
         record(
             &candidate,
             &lease,
             &booted,
-            BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]),
+            BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]),
         )
         .unwrap();
-        assert!(matches(&candidate, &booted, SMOLVM, &a, &c));
+        assert!(matches(&candidate, &booted, ENGINE, &a, &c));
         // Other metadata, another content anchor, another tree or another process: no match.
-        assert!(!matches(&candidate, &booted, SMOLVM, &b, &c));
-        assert!(!matches(&candidate, &booted, SMOLVM, &a, &b));
-        assert!(!matches(&candidate, &booted, ENGINE, &a, &c));
-        assert!(!matches(&candidate, &process(42), SMOLVM, &a, &c));
+        assert!(!matches(&candidate, &booted, ENGINE, &b, &c));
+        assert!(!matches(&candidate, &booted, ENGINE, &a, &b));
+        assert!(!matches(&candidate, &booted, ROOTFS, &a, &c));
+        assert!(!matches(&candidate, &process(42), ENGINE, &a, &c));
         let mut restarted = booted.clone();
         restarted.start_micros += 1;
-        assert!(!matches(&candidate, &restarted, SMOLVM, &a, &c));
+        assert!(!matches(&candidate, &restarted, ENGINE, &a, &c));
         // A rewrite replaces the witness; a damaged one is no witness.
         record(
             &candidate,
             &lease,
             &booted,
-            BTreeMap::from([(SMOLVM.to_owned(), proven('b', 'c'))]),
+            BTreeMap::from([(ENGINE.to_owned(), proven('b', 'c'))]),
         )
         .unwrap();
-        assert!(matches(&candidate, &booted, SMOLVM, &b, &c));
+        assert!(matches(&candidate, &booted, ENGINE, &b, &c));
         fs::remove_file(path(&candidate)).unwrap();
         fs::write(path(&candidate), b"{").unwrap();
         fs::set_permissions(path(&candidate), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
     }
 
     #[test]
     fn only_a_successful_boot_with_a_recorded_provider_records_a_witness() {
         let (_home, candidate, lease) = home("boot");
-        let trees = || BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]);
+        let trees = || BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]);
         let booted = process(41);
         record_boot(&candidate, &lease, false, Some(&booted), trees());
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
         record_boot(&candidate, &lease, true, None, trees());
         assert!(!path(&candidate).exists());
         record_boot(&candidate, &lease, true, Some(&booted), trees());
         assert_eq!(
-            witnessed(&candidate, &booted, SMOLVM),
+            witnessed(&candidate, &booted, ENGINE),
             Some(proven('a', 'c'))
         );
         // A later failed boot leaves the earlier witness, which names another process.
         record_boot(&candidate, &lease, false, Some(&process(43)), trees());
-        assert!(witnessed(&candidate, &process(43), SMOLVM).is_none());
+        assert!(witnessed(&candidate, &process(43), ENGINE).is_none());
     }
 
     #[test]
@@ -944,13 +943,13 @@ mod tests {
         candidate.executable = home.0.join("runtime");
         fs::write(&candidate.executable, b"old image").unwrap();
         let booted = process(41);
-        let trees = || BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]);
+        let trees = || BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]);
         record(&candidate, &lease, &booted, trees()).unwrap();
         let before: Witness = state::read(&path(&candidate)).unwrap();
         fs::write(home.0.join("replacement"), b"new image").unwrap();
         fs::rename(home.0.join("replacement"), &candidate.executable).unwrap();
         assert_eq!(
-            witnessed(&candidate, &booted, SMOLVM),
+            witnessed(&candidate, &booted, ENGINE),
             Some(proven('a', 'c'))
         );
         record(&candidate, &lease, &booted, trees()).unwrap();
@@ -961,7 +960,7 @@ mod tests {
         other.build.push_str("-another-build");
         fs::remove_file(path(&candidate)).unwrap();
         state::write(&path(&candidate), &other).unwrap();
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
     }
 
     #[test]

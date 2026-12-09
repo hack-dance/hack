@@ -134,6 +134,7 @@ type Terminal = {
   readonly exit_code: number;
   readonly oom_killed: boolean;
   readonly stop_requested: boolean;
+  readonly kill_timeout_ms?: number;
 };
 type NativeSourceAnchor = {
   readonly device: number;
@@ -1004,7 +1005,11 @@ function parseTerminal(
       if (
         !bound ||
         bound.kind !== "container" ||
-        !fields(item, ["id", "exit_code", "oom_killed", "stop_requested"]) ||
+        !fields(
+          item,
+          ["id", "exit_code", "oom_killed", "stop_requested"],
+          ["kill_timeout_ms"]
+        ) ||
         !hash(item.id) ||
         item.id !== bound.id ||
         typeof item.exit_code !== "number" ||
@@ -1012,7 +1017,8 @@ function parseTerminal(
         item.exit_code < 0 ||
         item.exit_code > 255 ||
         typeof item.oom_killed !== "boolean" ||
-        typeof item.stop_requested !== "boolean"
+        typeof item.stop_requested !== "boolean" ||
+        (item.kill_timeout_ms !== undefined && !unsigned(item.kill_timeout_ms))
       ) {
         return refused();
       }
@@ -1023,6 +1029,9 @@ function parseTerminal(
           exit_code: item.exit_code,
           oom_killed: item.oom_killed,
           stop_requested: item.stop_requested,
+          ...(item.kill_timeout_ms !== undefined
+            ? { kill_timeout_ms: item.kill_timeout_ms }
+            : {}),
         },
       ];
     })

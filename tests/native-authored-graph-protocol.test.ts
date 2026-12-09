@@ -1106,6 +1106,42 @@ test("required native resources and terminal members must be exact own keys", ()
   ).toThrow("invalid");
 });
 
+test("native receipt terminal accepts optional kill_timeout_ms and rejects invalid values", () => {
+  const bound = receipt();
+  const baseTerminal = {
+    id: bound.resources["container:a.peer"].id,
+    exit_code: 137,
+    oom_killed: false,
+    stop_requested: true,
+  };
+  const parsed = parseNativeAuthoredReceipt({
+    ...bound,
+    terminal: {
+      "container:a.peer": { ...baseTerminal, kill_timeout_ms: 10_042 },
+    },
+  });
+  expect(parsed.terminal?.["container:a.peer"]?.kill_timeout_ms).toBe(10_042);
+
+  const zero = parseNativeAuthoredReceipt({
+    ...bound,
+    terminal: {
+      "container:a.peer": { ...baseTerminal, kill_timeout_ms: 0 },
+    },
+  });
+  expect(zero.terminal?.["container:a.peer"]?.kill_timeout_ms).toBe(0);
+
+  for (const bad of [-1, 1.5, "10042", null, Number.NaN]) {
+    expect(() =>
+      parseNativeAuthoredReceipt({
+        ...bound,
+        terminal: {
+          "container:a.peer": { ...baseTerminal, kill_timeout_ms: bad },
+        },
+      })
+    ).toThrow("invalid");
+  }
+});
+
 test("prototype resource membership cannot admit a foreign terminal", () => {
   const bound = receipt();
   const key = "container:foreign-prototype-test";

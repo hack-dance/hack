@@ -750,7 +750,7 @@ pub(super) fn detect_kill_timeout_ms(
     timing: Option<StopTiming>,
 ) -> Option<u64> {
     let timing = timing?;
-    if !timing.stopped_by_request || exit_code != 137 || oom_killed {
+    if grace_seconds == 0 || !timing.stopped_by_request || exit_code != 137 || oom_killed {
         return None;
     }
     let grace_ms = u64::from(grace_seconds).saturating_mul(1000);
@@ -1028,7 +1028,7 @@ mod tests {
                     wait_ms: 15,
                 }),
             ),
-            Some(15)
+            None
         );
     }
 

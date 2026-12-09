@@ -46,10 +46,10 @@ export function writeLifecycleKillTimeouts(
   out.stepRows([])({
     status: "warn",
     name: "kill timeout",
-    result: `${summary} did not exit on SIGTERM`,
+    result: `${summary} did not exit on its stop signal`,
   });
   out.line(
-    "Handle SIGTERM (or use init: true / exec form) or set a shorter stop_grace_period / shutdown.grace.",
+    "Handle SIGTERM / stop_signal (or use init: true / exec form) or set a shorter stop_grace_period / shutdown.grace.",
     "dim"
   );
 }

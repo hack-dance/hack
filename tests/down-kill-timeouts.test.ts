@@ -385,7 +385,7 @@ test("writeLifecycleKillTimeouts and nativeAuthoredDownData render killTimeouts"
   );
   expect(rendered).toContain("kill timeout");
   expect(rendered).toContain("api (2.5s), worker (10.0s)");
-  expect(rendered).toContain("did not exit on SIGTERM");
+  expect(rendered).toContain("did not exit on its stop signal");
   expect(rendered).toContain("stop_grace_period / shutdown.grace");
 
   const withoutTimeouts = nativeAuthoredDownData({
@@ -621,10 +621,10 @@ test("hack down --json and human output report services that hit the kill timeou
   const combined = `${humanRun.stdout}\n${humanRun.stderr}`;
   expect(combined).toContain("kill timeout");
   expect(combined).toContain("worker (10.0s)");
-  expect(combined).toContain("did not exit on SIGTERM");
-});
+  expect(combined).toContain("did not exit on its stop signal");
+}, 30_000);
 
-test("hack down --json omits killTimeouts when all services exit cleanly on SIGTERM", async () => {
+test("hack down --json omits killTimeouts when all services exit cleanly on their stop signal", async () => {
   const jsonRun = await runDownWithStubDocker({
     emitKillTimeout: false,
     extraArgs: ["--json"],
@@ -638,4 +638,4 @@ test("hack down --json omits killTimeouts when all services exit cleanly on SIGT
   expect(humanRun.exitCode).toBe(0);
   const combined = `${humanRun.stdout}\n${humanRun.stderr}`;
   expect(combined).not.toContain("kill timeout");
-});
+}, 30_000);

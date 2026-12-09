@@ -116,7 +116,9 @@ function parseDockerEventLine(rawLine: string): ParsedDockerEvent | null {
  * Correlate `docker events --format '{{json .}}'` lines for a Compose project
  * stop window. A container reached the kill timeout when Docker sent a
  * non-SIGKILL stop signal (such as SIGTERM/15) and later sent SIGKILL (9)
- * before the container died or restarted.
+ * before the container died or restarted. (An external `docker kill -s 9`
+ * arriving during the grace window is indistinguishable in the event stream
+ * and also counts as a forced kill.)
  */
 export function parseDockerStopKillTimeouts(opts: {
   readonly stdout: string;
@@ -289,7 +291,10 @@ async function readBoundedJsonNoFollow(
   path: string,
   maxBytes: number
 ): Promise<unknown | null> {
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const flags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   try {
     handle = await open(path, flags);

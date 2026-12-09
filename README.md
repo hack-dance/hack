@@ -309,6 +309,22 @@ Start with [Install](https://hack.foo/docs/v5/install) and
 
 See [AGENTS.md](AGENTS.md) for how to build, test and propose changes.
 
+To run hackd from this checkout, use the pinned Bun and a private Hack home:
+
+```sh
+export HACK_HOME="$(mktemp -d)/hack-home"
+export HACK_SYSTEMD_DISABLE=1 HACK_LAUNCHD_DISABLE=1
+bun index.ts daemon start
+bun index.ts daemon status
+bun index.ts daemon stop
+```
+
+Detached start uses the same Bun runtime and entry script, even when another
+`hack` is on `PATH`. A compiled `./dist/hack` starts its own executable. Use the
+same CLI and `HACK_HOME` to stop it before rebuilding or removing the checkout.
+`bun index.ts daemon start --foreground` keeps it attached for debugging.
+The service-disable flags keep this development run separate from login services.
+
 Contributor notes for the native runtime, including how a new version of the
 VM software it pins is qualified, are in the
 [runtime core README](packages/runtime-core/README.md#how-a-provider-pin-bump-is-qualified).

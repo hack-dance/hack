@@ -772,7 +772,7 @@ sentinel client config (`~/.claude/settings.json`, `~/.claude.json`,
 `hack-cli` copies). It also commits customized `AGENTS.md`, `CLAUDE.md`,
 `.cursor/rules/hack.mdc`, `.codex/skills/hack-cli/SKILL.md`,
 `.claude/settings.local.json` and `.mcp.json` into two fixtures. It then runs
-`init --auto`, `init --auto --with codex`, `agent prime`,
+`init --auto`, `init --auto --compose --with codex`, `agent prime`,
 `agent prime --check`, `agent onboard`, `agent patterns`, `doctor --json`,
 `doctor --fix --no-interactive`, `setup sync --check`, refresh-only
 `setup sync --all-scopes`, the read-only `setup migrate --all-scopes` preview,

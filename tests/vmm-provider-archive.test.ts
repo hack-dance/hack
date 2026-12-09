@@ -10,17 +10,17 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  buildVmmProviderArchive,
+  loadVmmRecipe,
+  verifyVmmProviderArchive,
+} from "../scripts/build-vmm-provider-archive.ts";
+import {
   deterministicGzip,
   gunzip,
   readTar,
   type TarEntry,
   writeTar,
-} from "../scripts/build-provider-archive.ts";
-import {
-  buildVmmProviderArchive,
-  loadVmmRecipe,
-  verifyVmmProviderArchive,
-} from "../scripts/build-vmm-provider-archive.ts";
+} from "../scripts/lib/deterministic-tar.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
@@ -45,7 +45,7 @@ function repackArchive(
 }
 
 describe("standalone hack-vmm provider recipe and deterministic archive builder", () => {
-  test("hack-vmm.json recipe defines standalone provider archive with zero upstream smolvm dependency", () => {
+  test("hack-vmm.json recipe defines standalone provider archive with zero upstream legacy dependency", () => {
     const recipePath = join(patchesDir, "hack-vmm.json");
     const raw = JSON.parse(readFileSync(recipePath, "utf8")) as Record<
       string,
@@ -78,8 +78,8 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       binary: "hack-vm-agent",
       target: "aarch64-unknown-linux-musl",
     });
-    expect(recipe.forbidden_entries).toContain("smolvm-bin");
-    expect(recipe.forbidden_entries).toContain("smolvm-agent");
+    expect(recipe.forbidden_entries).toContain("legacy-vm-bin");
+    expect(recipe.forbidden_entries).toContain("legacy-vm-agent");
   });
 
   test("buildVmmProviderArchive produces byte-identical deterministic archives across two independent runs with zero host paths", () => {
@@ -190,7 +190,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
     }
   });
 
-  test("verifyVmmProviderArchive strictly refuses smolvm-bin, smolvm-agent, smolvm entries, tampered checksums, and inventory drift", () => {
+  test("verifyVmmProviderArchive strictly refuses forbidden legacy entries, tampered checksums, and inventory drift", () => {
     const root = mkdtempSync(join(tmpdir(), "hack-vmm-archive-neg-"));
     try {
       const recipe = loadVmmRecipe();
@@ -206,13 +206,13 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       );
       const mtime = recipe.mtime;
 
-      // 1. Refuse smolvm-bin, smolvm-agent, and smolvm entries.
+      // 1. Refuse forbidden legacy entries.
       for (const forbiddenPath of [
-        `${recipe.directory}/smolvm-bin`,
-        `${recipe.directory}/bin/smolvm-bin`,
-        `${recipe.directory}/bin/smolvm-agent`,
-        `${recipe.directory}/smolvm-agent`,
-        `${recipe.directory}/smolvm`,
+        `${recipe.directory}/legacy-vm-bin`,
+        `${recipe.directory}/bin/legacy-vm-bin`,
+        `${recipe.directory}/bin/legacy-vm-agent`,
+        `${recipe.directory}/legacy-vm-agent`,
+        `${recipe.directory}/legacy-vm`,
       ]) {
         const poisoned = repackArchive(
           [
@@ -230,22 +230,22 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         );
         expect(() =>
           verifyVmmProviderArchive({ archiveBytes: poisoned, recipe })
-        ).toThrow("Forbidden smolvm entry");
+        ).toThrow("Forbidden legacy entry");
       }
 
-      // 2. Refuse symlink pointing at smolvm-bin.
+      // 2. Refuse symlink pointing at a forbidden legacy entry.
       const poisonedSymlink = repackArchive(
         baseEntries.map((entry) =>
           entry.path ===
           `${recipe.directory}/${recipe.contents.libkrunfw_symlink}`
-            ? { ...entry, linkname: "smolvm-bin" }
+            ? { ...entry, linkname: "legacy-vm-bin" }
             : entry
         ),
         mtime
       );
       expect(() =>
         verifyVmmProviderArchive({ archiveBytes: poisonedSymlink, recipe })
-      ).toThrow("Forbidden smolvm symlink target");
+      ).toThrow("Forbidden legacy symlink target");
 
       // 3. Refuse tampered payload bytes (checksum mismatch).
       const tampered = repackArchive(
@@ -315,8 +315,8 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         })
       ).toThrow("exists");
 
-      // 8. Refuse staged input named smolvm-agent.
-      const forbiddenAgent = join(root, "smolvm-agent");
+      // 8. Refuse staged input named legacy-vm-agent.
+      const forbiddenAgent = join(root, "legacy-vm-agent");
       writeFileSync(forbiddenAgent, "forbidden\n");
       expect(() =>
         buildVmmProviderArchive({
@@ -325,7 +325,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
           libkrunfwPath: inputs.libkrunfwPath,
           agentPath: forbiddenAgent,
         })
-      ).toThrow("Refusing forbidden smolvm input");
+      ).toThrow("Refusing forbidden legacy input");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

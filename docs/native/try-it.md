@@ -59,7 +59,7 @@ NATIVE_HOME=${NATIVE_HOME:-"$HOME/.hack-next/versions/$V/native-home"}
 ```
 
 Setup lists each file, its exact compressed byte length, source host, pinned SHA-256 and
-destination, then asks once. It downloads the pinned SmolVM, engine, guest
+destination, then asks once. It verifies the pinned VM provider and downloads the engine, guest
 packages and image builder, verifies every hash before preparation, and ends with the development
 profile probe. It needs no administrator password or keychain access. Rerun after
 an interrupted download to resume or restart safely. A complete matching install
@@ -108,7 +108,7 @@ With all inputs already on disk, setup can run without any network access:
 
 ```sh
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime setup \
-  --archive /absolute/smolvm-archive.tar.gz \
+  --archive /absolute/hack-vmm-provider.tar.gz \
   --engine-archive /absolute/docker-archive.tgz \
   --network-tools-directory /absolute/private/pinned-apks
 ```
@@ -116,7 +116,7 @@ With all inputs already on disk, setup can run without any network access:
 The individual manual commands also keep working:
 
 ```sh
-"$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare --archive /absolute/smolvm-archive.tar.gz
+"$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare --archive /absolute/hack-vmm-provider.tar.gz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-engine --archive /absolute/docker-archive.tgz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-network-tools --directory /absolute/private/pinned-apks
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime probe --profile development --json

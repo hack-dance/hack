@@ -1,13 +1,12 @@
 //! Hack-owned `hack-vmm` machine CLI transport implementing the lifecycle `VmBackend` trait.
 //!
-//! Replaces third-party `smolvm-bin` with Hack's dedicated `hack-vmm` binary carrying
-//! `com.apple.security.hypervisor` (macOS) or `/dev/kvm` (Linux). Admission, leases,
-//! durable intent, identity checks, and crash recovery remain owned by `lifecycle`.
+//! Invokes Hack's dedicated `hack-vmm` binary carrying `com.apple.security.hypervisor`
+//! (macOS) or `/dev/kvm` (Linux). Admission, leases, durable intent, identity checks,
+//! and crash recovery remain owned by `lifecycle`.
 
-use super::smolvm_cli::{SmolvmCli, root as pool_root};
-use super::{FreshCreate, MachineSpec, StartPermit, VmBackend};
+use super::{FreshCreate, MachineSpec, StartPermit, VmBackend, root as pool_root};
 use crate::provider::vm_backend::{HackVmmBackend, VmBackendKind};
-use crate::provider::{NetworkIntent, artifact, process, state::Owner};
+use crate::provider::{NetworkIntent, process, state::Owner};
 use crate::{Candidate, CandidateError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,21 +23,9 @@ pub(in crate::provider::lifecycle) fn vmm_root(candidate: &Candidate) -> PathBuf
 pub(in crate::provider::lifecycle) fn active_provider_binary_path(
     candidate: &Candidate,
 ) -> PathBuf {
-    match VmBackendKind::from_environment() {
-        Ok(VmBackendKind::SmolVm) => super::smolvm_cli::binary(candidate),
-        Ok(VmBackendKind::HackVmm) => HackVmmBackend::resolve(candidate)
-            .map(|b| b.binary().to_path_buf())
-            .unwrap_or_else(|_| {
-                let default_vmm = candidate.state_root.join("providers/hack-vmm/bin/hack-vmm");
-                if default_vmm.exists() {
-                    default_vmm
-                } else {
-                    let legacy = super::smolvm_cli::binary(candidate);
-                    if legacy.exists() { legacy } else { default_vmm }
-                }
-            }),
-        Err(_) => candidate.state_root.join("providers/hack-vmm/bin/hack-vmm"),
-    }
+    HackVmmBackend::resolve(candidate)
+        .map(|b| b.binary().to_path_buf())
+        .unwrap_or_else(|_| candidate.state_root.join("providers/hack-vmm/bin/hack-vmm"))
 }
 
 /// Resolve the static `hack-vm-agent` binary staged alongside `hack-vmm` or in the provider tree.
@@ -64,7 +51,6 @@ pub(in crate::provider::lifecycle) fn resolve_agent_binary(
             .state_root
             .join("providers/hack-vmm/bin/hack-vm-agent"),
     );
-    candidates.push(artifact::root(candidate).join("bin/hack-vm-agent"));
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -208,10 +194,9 @@ impl VmBackend for HackVmmCli<'_> {
     }
 }
 
-/// Dispatches lifecycle VM effects to either `HackVmmCli` or legacy `SmolvmCli`.
+/// Dispatches lifecycle VM effects to `HackVmmCli`.
 pub(in crate::provider::lifecycle) enum SelectedLifecycleBackend<'a> {
     HackVmm(HackVmmCli<'a>),
-    SmolVm(SmolvmCli<'a>),
 }
 
 impl<'a> SelectedLifecycleBackend<'a> {
@@ -221,7 +206,6 @@ impl<'a> SelectedLifecycleBackend<'a> {
     ) -> Result<Self, CandidateError> {
         match VmBackendKind::from_environment()? {
             VmBackendKind::HackVmm => Ok(Self::HackVmm(HackVmmCli::resolve(candidate, owner)?)),
-            VmBackendKind::SmolVm => Ok(Self::SmolVm(SmolvmCli::new(candidate, owner))),
         }
     }
 }
@@ -230,35 +214,30 @@ impl VmBackend for SelectedLifecycleBackend<'_> {
     fn create(&self, spec: &MachineSpec, fresh: FreshCreate) -> Result<(), CandidateError> {
         match self {
             Self::HackVmm(vmm) => vmm.create(spec, fresh),
-            Self::SmolVm(smol) => smol.create(spec, fresh),
         }
     }
 
     fn start(&self, permit: StartPermit) -> Result<(), CandidateError> {
         match self {
             Self::HackVmm(vmm) => vmm.start(permit),
-            Self::SmolVm(smol) => smol.start(permit),
         }
     }
 
     fn stop(&self) -> Result<(), CandidateError> {
         match self {
             Self::HackVmm(vmm) => vmm.stop(),
-            Self::SmolVm(smol) => smol.stop(),
         }
     }
 
     fn delete_forced(&self) -> Result<(), CandidateError> {
         match self {
             Self::HackVmm(vmm) => vmm.delete_forced(),
-            Self::SmolVm(smol) => smol.delete_forced(),
         }
     }
 
     fn enable_translation(&self) -> Result<(), CandidateError> {
         match self {
             Self::HackVmm(vmm) => vmm.enable_translation(),
-            Self::SmolVm(smol) => smol.enable_translation(),
         }
     }
 }

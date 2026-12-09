@@ -109,7 +109,7 @@ Supply all three inputs from the matching pinned release:
 
 ```sh
 hack native setup \
-  --archive /absolute/smolvm.tar.gz \
+  --archive /absolute/hack-vmm-provider.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools
 ```
@@ -119,7 +119,7 @@ To prepare the image builder too, add the pinned `buildx` release file that
 
 ```sh
 hack native setup \
-  --archive /absolute/smolvm.tar.gz \
+  --archive /absolute/hack-vmm-provider.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools \
   --builder /absolute/docker-buildx

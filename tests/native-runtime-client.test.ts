@@ -2241,30 +2241,11 @@ test("the Phase 2 VM backend selector and path overrides cross the subprocess bo
     // Unset uses default hack-vmm with no overrides set.
     expect(await ask(up)).toEqual(none);
 
-    // Explicit `smolvm` forwards only HACK_NATIVE_VMM for runtime lifecycle
-    // commands and drops hack-vmm path overrides.
-    process.env.HACK_NATIVE_VMM = "smolvm";
-    process.env.HACK_VMM_BINARY = "/opt/hack/bin/hack-vmm";
-    process.env.HACK_VMM_LIBKRUN = "/opt/hack/lib/libkrun.dylib";
-    expect(await ask(up)).toEqual({
-      vmm: "smolvm",
-      vmmBinary: null,
-      vmmLibkrun: null,
-    });
-    for (const cmd of lifecycle) {
-      expect(await ask(cmd)).toEqual({
-        vmm: "smolvm",
-        vmmBinary: null,
-        vmmLibkrun: null,
-      });
-    }
-    for (const other of nonLifecycle) {
-      expect(await ask(other)).toEqual(none);
-    }
-
     // Explicit `hack-vmm` forwards selector + binary + libkrun overrides to
     // runtime lifecycle and direct-vmm commands, not project plan.
     process.env.HACK_NATIVE_VMM = "hack-vmm";
+    process.env.HACK_VMM_BINARY = "/opt/hack/bin/hack-vmm";
+    process.env.HACK_VMM_LIBKRUN = "/opt/hack/lib/libkrun.dylib";
     expect(await ask(up)).toEqual({
       vmm: "hack-vmm",
       vmmBinary: "/opt/hack/bin/hack-vmm",
@@ -2289,17 +2270,17 @@ test("the Phase 2 VM backend selector and path overrides cross the subprocess bo
       vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
     });
 
-    // Invalid HACK_NATIVE_VMM values fail closed before spawning any subprocess.
+    // Invalid HACK_NATIVE_VMM values (including removed 'smolvm') fail closed before spawning any subprocess.
     const spawns = async () =>
       (await readFile(join(runtime.home, "vmm-backend-spawns"), "utf8")).length;
     const before = await spawns();
-    const bad = ["bogus", "HACK-VMM", " smolvm", "libkrun"];
+    const bad = ["bogus", "HACK-VMM", "smolvm", " smolvm", "libkrun"];
     for (const value of bad) {
       process.env.HACK_NATIVE_VMM = value;
       await expect(ask(up)).rejects.toMatchObject({
         code: "E_CONFIG_INVALID",
         message:
-          "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.",
+          "HACK_NATIVE_VMM must be 'hack-vmm' (or unset); 'smolvm' has been removed.",
       });
       // Non-lifecycle commands do not read HACK_NATIVE_VMM and are not refused for it.
       expect(await ask(nonLifecycle[0] ?? [])).toEqual(none);
@@ -3787,8 +3768,8 @@ bunTest(
       ).toEqual({ via: "cli" });
       expect(seen.length).toBe(seenBeforeRefresh);
 
-      // 6b. Explicit HACK_NATIVE_VMM bypasses runtime.up_warm so Stage 1 opt-in
-      // cannot silently route to a warm SmolVM service; one-shot CLI receives the env.
+      // 6b. Explicit HACK_NATIVE_VMM bypasses runtime.up_warm so one-shot CLI
+      // receives the explicit VMM env override directly.
       const seenBeforeVmm = seen.length;
       const previousVmm = process.env.HACK_NATIVE_VMM;
       process.env.HACK_NATIVE_VMM = "hack-vmm";

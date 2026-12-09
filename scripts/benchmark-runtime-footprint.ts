@@ -203,7 +203,7 @@ const PHASES = [
 ] as const;
 type Phase = (typeof PHASES)[number];
 
-const PROVIDER_VM = /(^|\/)(smolvm-bin|krun)$/;
+const PROVIDER_VM = /(^|\/)(hack-vmm|krun)$/;
 const PS_ROW = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/;
 const CPU_TIME = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/;
 

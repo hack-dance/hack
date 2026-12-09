@@ -98,7 +98,7 @@ The test task preserves `TMPDIR` and `HACK_SYSTEMD_DISABLE` through Turbo. For
 host checks, choose an owned fixture root with no ancestor `.hack` directory:
 private `HOME` alone does not stop project discovery walking above a fixture.
 
-Use host-native qualification for macOS Hypervisor/SmolVM/libkrun behavior, routing
+Use host-native qualification for macOS Hypervisor/hack-vmm/libkrun behavior, routing
 and trust, idle reclamation, and full-runtime resource measurements. A Linux unit
 suite or container benchmark does not establish those properties. Portable benchmark
 commands can run through `toolchain exec`; record the image, architecture, CPU/memory

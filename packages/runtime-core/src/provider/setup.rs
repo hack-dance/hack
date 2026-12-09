@@ -53,7 +53,6 @@ impl FilePin {
 
 #[derive(Deserialize)]
 struct Pins {
-    smolvm: FilePin,
     docker: FilePin,
     network_tools: Vec<FilePin>,
     buildx: FilePin,
@@ -81,8 +80,7 @@ pub fn builder_pin() -> Result<FilePin, CandidateError> {
 fn pin_set() -> Result<(Vec<FilePin>, FilePin), CandidateError> {
     let pins: Pins = serde_json::from_str(include_str!("../../provider-pins.json"))
         .map_err(|_| CandidateError::new("setup_pin_invalid", "Invalid compiled provider pins."))?;
-    if pins.smolvm.archive_sha256 != artifact::ARCHIVE_SHA256
-        || pins.docker.archive_sha256 != artifact::ENGINE_SHA256
+    if pins.docker.archive_sha256 != artifact::ENGINE_SHA256
         || pins.buildx.archive_sha256 != artifact::BUILDER_SHA256
         || pins.network_tools.len() != network_tools::PACKAGES.len()
     {
@@ -99,7 +97,7 @@ fn pin_set() -> Result<(Vec<FilePin>, FilePin), CandidateError> {
             ));
         }
     }
-    let files: Vec<_> = [pins.smolvm, pins.docker]
+    let files: Vec<_> = [pins.docker]
         .into_iter()
         .chain(pins.network_tools)
         .collect();
@@ -111,7 +109,6 @@ fn pin_set() -> Result<(Vec<FilePin>, FilePin), CandidateError> {
 
 #[derive(Clone, Copy)]
 pub struct OfflineInputs<'a> {
-    pub archive: &'a Path,
     pub engine_archive: &'a Path,
     pub network_tools: &'a Path,
     /// The pinned image builder file. Optional: offline setup without it leaves the
@@ -263,7 +260,6 @@ pub fn consent(
 }
 
 fn verified_install(candidate: &Candidate) -> Result<(), CandidateError> {
-    artifact::verify(candidate)?;
     artifact::verify_engine(candidate)?;
     network_tools::verify(candidate)
 }
@@ -295,7 +291,7 @@ fn observe_existing(
         })
     });
     // Existing-only admission never creates directories or a lock before consent.
-    let _lock = state::Lock::acquire_existing(&candidate.state_root.join("run/smolvm")).map_err(|e| {
+    let _lock = state::Lock::acquire_existing(&candidate.state_root.join("run/vmm")).map_err(|e| {
         if e.code == "provider_busy" { e } else { CandidateError::new("setup_existing_invalid", "Existing provider lock is missing or unsafe; files were preserved. Finish manual preparation or use a fresh native home.") }
     })?;
     let ready = reuse(candidate, &target, verify)?;
@@ -314,9 +310,9 @@ pub fn reuse_existing(
     offline: bool,
 ) -> Result<Option<serde_json::Value>, CandidateError> {
     let (files, _) = pin_set()?;
-    // A home on an earlier build of the same provider release is upgraded, not reused;
+    // A home on an earlier build of the same engine release is upgraded, not reused;
     // `run` applies the upgrade after consent.
-    if artifact::upgrade_pending(candidate, &artifact::SMOLVM)? {
+    if artifact::upgrade_pending(candidate, &artifact::ENGINE)? {
         return Ok(None);
     }
     if !observe_existing(candidate, &verified_install, (!offline).then_some(&files))? {
@@ -351,7 +347,7 @@ pub fn run(
             "Native setup requires Apple Silicon macOS.",
         ));
     }
-    if artifact::upgrade_pending(candidate, &artifact::SMOLVM)? {
+    if artifact::upgrade_pending(candidate, &artifact::ENGINE)? {
         return upgrade(candidate, inputs, builder);
     }
     let installation = install(
@@ -370,11 +366,11 @@ pub fn run(
     )?))
 }
 
-/// Upgrade a home prepared with an earlier build of this executor's SmolVM release in place
-/// (`artifact::Predecessor`). Only the SmolVM archive is read: from the offline inputs, or
+/// Upgrade a home prepared with an earlier build of this executor's engine release in place
+/// (`artifact::Predecessor`). Only the engine archive is read: from the offline inputs, or
 /// downloaded into the private cache after consent. A pool that runs the previous build idle
 /// is stopped first; one in use refuses (`lifecycle::upgrade_provider_tree`). Runtime state,
-/// disks and volumes are kept; the engine and guest packages must still verify under this
+/// disks and volumes are kept; the remaining guest packages must still verify under this
 /// executor's pins. The result's `status` is `upgraded` and `upgrade` reports the tree.
 fn upgrade(
     candidate: &Candidate,
@@ -387,13 +383,11 @@ fn upgrade(
         let _setup_lock = state::Lock::acquire(&candidate.state_root.join("setup"))?;
         let downloads = download_directory(candidate);
         let (archive, result) = if let Some(inputs) = inputs {
-            download::verify_input(inputs.archive, pin)?;
+            download::verify_input(inputs.engine_archive, pin)?;
             (
-                inputs.archive.to_path_buf(),
+                inputs.engine_archive.to_path_buf(),
                 FileResult::new(pin, Outcome::Offline, 0)?,
             )
-        } else if let Some(archive) = bundled_provider_archive(candidate, pin)? {
-            (archive, FileResult::new(pin, Outcome::Offline, 0)?)
         } else {
             state::private_directory(&downloads)?;
             let result = download::acquire_provider_archive(&download::client()?, &downloads, pin)?;
@@ -404,7 +398,7 @@ fn upgrade(
             CandidateError::new(
                 "setup_existing_invalid",
                 format!(
-                    "{}: the SmolVM tree was upgraded, but the rest of .hack-local/providers does not verify under this executor's pins.",
+                    "{}: the provider tree was upgraded, but the rest of .hack-local/providers does not verify under this executor's pins.",
                     error.code
                 ),
             )
@@ -497,7 +491,6 @@ fn ensure_builder(
 }
 
 fn prepare_all(candidate: &Candidate, inputs: OfflineInputs<'_>) -> Result<(), CandidateError> {
-    super::prepare(candidate, inputs.archive)?;
     super::prepare_engine(candidate, inputs.engine_archive)?;
     super::prepare_network_tools(candidate, inputs.network_tools)?;
     Ok(())
@@ -517,7 +510,7 @@ fn install(
     let _setup_lock = state::Lock::acquire(&setup)?;
     let target = candidate.state_root.join("providers");
     {
-        let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
+        let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/vmm"))?;
         if reuse(candidate, &target, &verify)? {
             if inputs.is_none() {
                 retire_downloads(candidate, files);
@@ -527,42 +520,33 @@ fn install(
     }
     let downloads = download_directory(candidate);
     let mut results = Vec::with_capacity(files.len());
-    let (archive, engine, packages) = if let Some(inputs) = inputs {
-        download::verify_input(inputs.archive, &files[0])?;
-        download::verify_input(inputs.engine_archive, &files[1])?;
-        for pin in &files[2..] {
+    let (engine, packages) = if let Some(inputs) = inputs {
+        download::verify_input(inputs.engine_archive, &files[0])?;
+        for pin in &files[1..] {
             download::verify_input(&inputs.network_tools.join(pin.name()?), pin)?;
         }
         for pin in files {
             results.push(FileResult::new(pin, Outcome::Offline, 0)?);
         }
         (
-            inputs.archive.to_path_buf(),
             inputs.engine_archive.to_path_buf(),
             inputs.network_tools.to_path_buf(),
         )
     } else {
         state::private_directory(&downloads)?;
         let client = client()?;
-        let bundled = bundled_provider_archive(candidate, &files[0])?;
         for (index, pin) in files.iter().enumerate() {
-            results.push(if index == 0 && bundled.is_some() {
-                FileResult::new(pin, Outcome::Offline, 0)?
-            } else if index < 2 {
+            results.push(if index == 0 {
                 download::acquire_provider_archive(&client, &downloads, pin)?
             } else {
                 download::acquire(&client, &downloads, pin)?
             });
         }
-        (
-            bundled.unwrap_or(downloads.join(files[0].name()?)),
-            downloads.join(files[1].name()?),
-            downloads.clone(),
-        )
+        (downloads.join(files[0].name()?), downloads.clone())
     };
     // All inputs have passed their hash before any prepare/extraction reads one.
     // Recheck after downloading, then serialize publication with manual preparation.
-    let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
+    let _provider_lock = state::Lock::acquire(&candidate.state_root.join("run/vmm"))?;
     if reuse(candidate, &target, &verify)? {
         // A manual prepare may have finished while inputs were acquired. Keep
         // the actual transfer accounting even though publication is now a no-op.
@@ -575,7 +559,6 @@ fn install(
         prepare(
             staged,
             OfflineInputs {
-                archive: &archive,
                 engine_archive: &engine,
                 network_tools: &packages,
                 builder: None,
@@ -587,30 +570,6 @@ fn install(
         retire_downloads(candidate, files);
     }
     Ok(Installation::new("installed", results))
-}
-
-/// Stable installs put the pinned SmolVM archive beside the native binary.
-/// The installed binary verifies the compiled-in pin before preparation, just
-/// as it does for a manually supplied archive. A missing sibling means this
-/// install uses the regular download path.
-fn bundled_provider_archive(
-    candidate: &Candidate,
-    pin: &FilePin,
-) -> Result<Option<PathBuf>, CandidateError> {
-    if candidate.channel != "installed-candidate" {
-        return Ok(None);
-    }
-    let Some(directory) = candidate.executable.parent() else {
-        return Ok(None);
-    };
-    let archive = directory.join("native-provider.tar.gz");
-    match archive.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(state::io(error)),
-        Ok(_) => {}
-    }
-    download::verify_input(&archive, pin)?;
-    Ok(Some(archive))
 }
 
 /// A retry may have observed publication before the original setup synced it.
@@ -626,7 +585,7 @@ fn retire_downloads(candidate: &Candidate, files: &[FilePin]) {
         eprintln!("Native setup kept provider downloads because it could not sync publication.");
         return;
     }
-    for pin in files.iter().take(2) {
+    for pin in files.iter().take(1) {
         if download::remove_provider_archive(&directory, pin).is_err() {
             eprintln!(
                 "Native setup kept {} because safe archive removal could not be proven.",

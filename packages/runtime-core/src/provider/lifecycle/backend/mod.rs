@@ -1,11 +1,15 @@
 //! VM effects, private to the lifecycle owner that admits and records each attempt.
 pub(super) mod hack_vmm_cli;
-pub(super) mod smolvm_cli;
 
 use super::admission_pool::{FreshCreate, StartPermit};
-use crate::CandidateError;
 use crate::provider::{NetworkIntent, ProjectShareIntent};
+use crate::{Candidate, CandidateError};
 use std::path::PathBuf;
+
+/// Directory holding the pool's runtime owner, locks, sockets, and `hack-vmm` state.
+pub(in crate::provider::lifecycle) fn root(candidate: &Candidate) -> PathBuf {
+    candidate.state_root.join("run/vmm")
+}
 
 /// Creation inputs shared by ordinary pools and disposable prepared-base verifiers.
 /// The backend is bound to one machine identity. A successful create acknowledges its

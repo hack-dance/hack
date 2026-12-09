@@ -327,11 +327,11 @@ const productionInspection: EmptyNativeHttpsOwnerInspection = {
     for (const dir of [
       join(runtime.home, ".hack-local"),
       join(runtime.home, ".hack-local", "run"),
-      join(runtime.home, ".hack-local", "run", "smolvm"),
+      join(runtime.home, ".hack-local", "run", "vmm"),
     ]) {
       await nativeHttpsPrivateDirectory(dir);
     }
-    const ownerPath = join(runtime.home, ".hack-local/run/smolvm/owner.json");
+    const ownerPath = join(runtime.home, ".hack-local/run/vmm/owner.json");
     const { bytes: before, identity: beforeIdentity } =
       await nativeHttpsReadFile(ownerPath, 1_048_576);
     const owner: unknown = JSON.parse(before.toString("utf8"));
@@ -341,7 +341,7 @@ const productionInspection: EmptyNativeHttpsOwnerInspection = {
       owner.guest_boot_id !== expectedBootId ||
       owner.checkout !== runtime.home ||
       (await absent(
-        join(runtime.home, ".hack-local/run/smolvm/owner.pending")
+        join(runtime.home, ".hack-local/run/vmm/owner.pending")
       )) === false
     ) {
       return false;

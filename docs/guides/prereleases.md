@@ -80,14 +80,14 @@ These limits still apply to a packaged candidate:
 
 ### Known issues
 
-- **Large command output through next.29 (HACK-2766).** The provider in those
-  bundles could close a native exec or attach stream while output was still queued.
-  For an affected bundle, write the output in the container and retrieve it with
-  `docker cp`. After next.29, `next` pins SmolVM `1.35.4-hack.1`, a patched
-  build published by Hack that drains the queue before closing. Each managed `hack-next` version gets its own native home. For a manual
-  bundle reusing an older home, setup or start offers the update after download
-  consent. An idle pool can stop for the update. A live project, pending
-  recovery or open session blocks it. See the
+- **Large command output through next.29.** Earlier prereleases could close a
+  native exec or attach stream while output was still queued. For an affected
+  bundle, write the output in the container and retrieve it with `docker cp`.
+  Current releases use Hack's `hack-vmm` engine backed by a patched `libkrun`
+  that drains the queue before closing. Each managed `hack-next` version gets
+  its own native home. For a manual bundle reusing an older home, setup or start
+  offers the update after download consent. An idle pool can stop for the
+  update. A live project, pending recovery or open session blocks it. See the
   [provider patch and measurements](../../packages/runtime-core/provider-patches/README.md).
 - **Large shared checkouts.** When shared folders exceed 100,000 entries in
   total, the default native setup disables file-change notifications. Edits can
@@ -99,7 +99,7 @@ These limits still apply to a packaged candidate:
   returns `bridge_capacity_exhausted` before running hooks or pulling images.
   This check reserves no slots. Graph start or append can still refuse if
   another run takes them first. See [shared pool capacity](../reference/native-compose-commands.md#shared-pool-socket-capacity).
-- **Lost owner during shutdown (HACK-2763).** If the owner dies during a stop
+- **Lost owner during shutdown.** If the owner dies during a stop
   and its provider VM stays alive, the ended-boot recovery cannot retire that
   run. Preserve the state for diagnosis. See [native recovery](native-candidate.md).
 - **Removing directories on shared source.** Bulk removal in the guest can

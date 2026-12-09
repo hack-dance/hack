@@ -29,10 +29,8 @@ The new pre-Ready model exhausts 10,965 states with interfering source/session/p
 replacement and crashes enabled. Six independent guard removals violate Safe.
 Conditional liveness exhausts 395 states with interference/crashes disabled and
 explicit weak-fairness assumptions. This is not an unbounded proof or evidence
-that a real provider eventually completes cleanup. Its positive contract includes
-unpublished local follow-up commit 5c4ae64c; it does not prove protected next already
-implements that follow-up. Full checker-suite and executable integration results
-must be attached to the eventual exact integration revision.
+that a real provider eventually completes cleanup. It does not replace the checker
+suite or the integration tests.
 
 ## Critical-state mapping
 

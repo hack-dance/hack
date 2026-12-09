@@ -28,7 +28,9 @@ import {
   PROJECT_COMPOSE_FILENAME,
   PROJECT_CONFIG_FILENAME,
   PROJECT_ENV_FILENAME,
+  PROJECT_ENV_STATE_FILENAME,
 } from "../src/constants.ts";
+import { GENERATED_ENV_FILE_HEADER } from "../src/lib/env.ts";
 import { removeDotEnvKey, upsertDotEnvValue } from "../src/lib/hack-env.ts";
 import { PRIVATE_ENV_FILE_REFUSAL } from "../src/lib/private-env-file.ts";
 import {
@@ -228,7 +230,9 @@ test("removeDotEnvKey keeps mode 0600 on the rewritten file", async () => {
   });
   expect(result.changed).toBe(true);
   expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
-  expect(await readFile(project.envFile, "utf8")).toBe("KEEP=1\n");
+  expect(await readFile(project.envFile, "utf8")).toBe(
+    `${GENERATED_ENV_FILE_HEADER}KEEP=1\n`
+  );
 });
 
 test("negative control: a symlinked .hack/.env is refused without reading or writing its target", async () => {
@@ -480,7 +484,7 @@ test("a set whose unlocked read races another writer's atomic replace keeps both
   }
   expect(racing.calls()).toBeGreaterThan(1);
   expect(await readFile(project.envFile, "utf8")).toBe(
-    `OTHER=2\nPRESET=1\n${SENTINEL_KEY}=${SENTINEL_VALUE}\n`
+    `${GENERATED_ENV_FILE_HEADER}OTHER=2\nPRESET=1\n${SENTINEL_KEY}=${SENTINEL_VALUE}\n`
   );
   expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
 });
@@ -544,4 +548,79 @@ test("negative control: a symlink swapped in between the read's lstat and open i
   expect(racing.calls()).toBe(1);
   expect(await readFile(project.outsideFile, "utf8")).toBe(OUTSIDE_TEXT);
   expect((await lstat(project.envFile)).isSymbolicLink()).toBe(true);
+});
+
+test("materializeProjectEnv writes .hack/.env with do-not-read header and keeps .env + .env.state.json 0600 on every rewrite under umask 022 (HACK-3259)", async () => {
+  const project = await createProject();
+  const statePath = resolve(project.projectDir, PROJECT_ENV_STATE_FILENAME);
+  const previousUmask = process.umask(0o022);
+  try {
+    await setProjectEnvValue({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      envName: null,
+      key: SENTINEL_KEY,
+      value: SENTINEL_VALUE,
+      scope: "global",
+      secret: false,
+    });
+
+    const first = await materializeProjectEnv({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      envName: null,
+      serviceName: null,
+      serviceNames: ["api"],
+    });
+    expect(first.changed).toBe(true);
+    expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
+    expect((await stat(statePath)).mode & 0o777).toBe(0o600);
+    const firstText = await readFile(project.envFile, "utf8");
+    expect(firstText.startsWith(GENERATED_ENV_FILE_HEADER)).toBe(true);
+    expect(firstText).toContain("do not read; use `hack env explain`");
+
+    // Loosening both files to 0644 is tightened back to 0600 even on an unchanged rewrite.
+    await chmod(project.envFile, 0o644);
+    await chmod(statePath, 0o644);
+    const unchanged = await materializeProjectEnv({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      envName: null,
+      serviceName: null,
+      serviceNames: ["api"],
+    });
+    expect(unchanged.changed).toBe(false);
+    expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
+    expect((await stat(statePath)).mode & 0o777).toBe(0o600);
+
+    // Loosening again before a content-changing rewrite still lands at 0600 with the header.
+    await chmod(project.envFile, 0o644);
+    await chmod(statePath, 0o644);
+    await setProjectEnvValue({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      envName: null,
+      key: "SECOND_KEY",
+      value: "second-value",
+      scope: "global",
+      secret: false,
+    });
+    const second = await materializeProjectEnv({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      envName: null,
+      serviceName: null,
+      serviceNames: ["api"],
+    });
+    expect(second.changed).toBe(true);
+    expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
+    expect((await stat(statePath)).mode & 0o777).toBe(0o600);
+    expect(
+      (await readFile(project.envFile, "utf8")).startsWith(
+        GENERATED_ENV_FILE_HEADER
+      )
+    ).toBe(true);
+  } finally {
+    process.umask(previousUmask);
+  }
 });

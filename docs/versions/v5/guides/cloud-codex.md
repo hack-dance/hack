@@ -36,8 +36,8 @@ From Codex's documentation:
   `api.github.com`, which the `hack-next` installer also calls. Add
   `api.github.com` under additional domains. Without `api.github.com`, the
   install stops with `hack-next: Network unavailable or interrupted;
-  installation unchanged.`; without `github.com`, the first download returns
-  HTTP 403. Docker Hub hosts are not in the preset either. Add your project's
+  installation unchanged.`; a proxy that blocks `github.com` answers the
+  first download with HTTP 403. Docker Hub hosts are not in the preset either. Add your project's
   private registry and any other binary download host as custom domains too.
 - **Install script:** commit
   [`examples/cloud/codex/hack-setup.sh`](https://github.com/hack-dance/hack/blob/next/examples/cloud/codex/hack-setup.sh)

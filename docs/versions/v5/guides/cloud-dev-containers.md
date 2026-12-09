@@ -152,7 +152,7 @@ npx @devcontainers/cli@0.91.0 up --workspace-folder . --secrets-file <secrets-fi
 The output ends with `hack: https://<project host> answers (HTTP <code>)` from
 the health check, then the CLI's `{"outcome":"success",...}`.
 
-In Codespaces: create a codespace on the branch; `postStartCommand` starts the
+In Codespaces: create a codespace on the branch; `postStartCommand` should start the
 project.
 
 ## Check it and work with it

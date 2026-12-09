@@ -190,7 +190,8 @@ could close before the output ended, affecting large `hack exec` and `hack run`
 streams. If a stream is cut after its first 1 MiB, `hack exec` and `hack run`
 write that 1 MiB, preserve the command's exit status, and report on stderr that
 the output is incomplete; if cut within the first 1 MiB, the outcome is
-unconfirmed. On an older unpatched home, redirect large output to a file inside
+unconfirmed. Releases up to `5.0.0-next.28` do not detect the cut and can return
+shortened output as complete. On an older unpatched home, redirect large output to a file inside
 the container and copy it out with `docker cp` (for example,
 `hack exec web -- sh -c 'npm test > /tmp/test.log 2>&1'`).
 

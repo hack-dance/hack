@@ -1,0 +1,44 @@
+{
+  "schema": "hack.vmm-provider-build/v1",
+  "version": "0.1.0",
+  "platform": "darwin-arm64",
+  "directory": "hack-vmm-provider-0.1.0-darwin-arm64",
+  "asset": "hack-vmm-provider-0.1.0-darwin-arm64.tar.gz",
+  "release_tag": "provider-hack-vmm-0.1.0",
+  "mtime": 1700000000,
+  "contents": {
+    "libkrun": "lib/libkrun.dylib",
+    "libkrunfw": "lib/libkrunfw.5.dylib",
+    "libkrunfw_symlink": "lib/libkrunfw.dylib",
+    "agent": "bin/hack-vm-agent",
+    "checksums": "checksums.txt"
+  },
+  "forbidden_entries": [
+    "smolvm",
+    "smolvm-bin",
+    "smolvm-agent",
+    "bin/smolvm",
+    "bin/smolvm-bin",
+    "bin/smolvm-agent"
+  ],
+  "libkrun": {
+    "repository": "https://github.com/smol-machines/libkrun.git",
+    "commit": "477593c9e2cc4aaac3effa228244aaf4ab6f6970",
+    "patches": [
+      "libkrun/0001-vsock-unix-drain-queued-guest-output-before-shutdown.patch"
+    ],
+    "cargo_features": ["blk", "net", "input"],
+    "install_name": "@rpath/libkrun.dylib",
+    "macos_deployment_target": "11.0"
+  },
+  "agent": {
+    "manifest": "packages/hack-vm-agent/Cargo.toml",
+    "binary": "hack-vm-agent",
+    "target": "aarch64-unknown-linux-musl"
+  },
+  "toolchain": {
+    "rust": "1.97.1",
+    "musl_target": "aarch64-unknown-linux-musl",
+    "xcode": "16.4"
+  }
+}

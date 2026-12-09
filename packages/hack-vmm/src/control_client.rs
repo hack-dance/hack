@@ -515,8 +515,13 @@ fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
 }
 
 fn create_nonblocking_unix_socket() -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
+
     // SAFETY: Creates an AF_UNIX stream socket with standard POSIX arguments.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -524,21 +529,24 @@ fn create_nonblocking_unix_socket() -> io::Result<OwnedFd> {
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
     // Mark FD_CLOEXEC so child processes never inherit the control socket.
-    // SAFETY: `owned` is a valid open socket fd.
-    let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
-    if fd_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `owned` is a valid open socket fd.
-    if unsafe {
-        libc::fcntl(
-            owned.as_raw_fd(),
-            libc::F_SETFD,
-            fd_flags | libc::FD_CLOEXEC,
-        )
-    } < 0
+    #[cfg(not(target_os = "linux"))]
     {
-        return Err(io::Error::last_os_error());
+        // SAFETY: `owned` is a valid open socket fd.
+        let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+        if fd_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `owned` is a valid open socket fd.
+        if unsafe {
+            libc::fcntl(
+                owned.as_raw_fd(),
+                libc::F_SETFD,
+                fd_flags | libc::FD_CLOEXEC,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -559,6 +567,7 @@ fn create_nonblocking_unix_socket() -> io::Result<OwnedFd> {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     set_nonblocking(owned.as_raw_fd(), true)?;
     Ok(owned)
 }
@@ -1573,10 +1582,27 @@ mod tests {
         // 2. Bind a raw AF_UNIX listener with backlog = 1 and never call accept().
         let sock_path = dir.socket("full.sock");
         let listener_fd = {
-            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            #[cfg(target_os = "linux")]
+            let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+            #[cfg(not(target_os = "linux"))]
+            let sock_type = libc::SOCK_STREAM;
+            // SAFETY: creates an AF_UNIX stream socket with standard POSIX arguments.
+            let fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
             assert!(fd >= 0, "socket() failed: {}", io::Error::last_os_error());
             // SAFETY: freshly created unique socket fd.
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            #[cfg(not(target_os = "linux"))]
+            {
+                let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+                assert!(flags >= 0, "F_GETFD failed: {}", io::Error::last_os_error());
+                assert!(
+                    unsafe {
+                        libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC)
+                    } >= 0,
+                    "F_SETFD(FD_CLOEXEC) failed: {}",
+                    io::Error::last_os_error()
+                );
+            }
             let (addr, addr_len) = build_unix_sockaddr(&sock_path).expect("sockaddr");
             // SAFETY: valid socket fd and initialized sockaddr_un.
             let bind_rc = unsafe {

@@ -354,6 +354,34 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     }, 15_000);
   }
 
+  test("sign-stable-native.sh signs the stable layout that stages neither VMM binary", async () => {
+    if (!existsSync(PLIST_BUDDY_PATH)) {
+      return;
+    }
+
+    // The stable release does not stage hack-vmm or hack-image-store yet; signing must
+    // still succeed and must not notarize binaries that are not there.
+    const fixture = await createSigningFixture({
+      layout: "stable",
+      withVmm: false,
+      withImageStore: false,
+    });
+    try {
+      const result = runSignScript(fixture);
+      expect(result.stderr.toString()).toBe("");
+      expect(result.exitCode).toBe(0);
+      const codesignLog = await Bun.file(fixture.logFile).text();
+      expect(codesignLog).not.toContain("vmm.entitlements");
+      const shaFile = await Bun.file(
+        join(fixture.release, "notarized-binaries.sha256")
+      ).text();
+      expect(shaFile).not.toContain("assets/native/hack-vmm");
+      expect(shaFile).not.toContain("assets/native/hack-image-store");
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   for (const missingCase of [
     {
       label: "missing assets/native/hack-vmm",

@@ -594,6 +594,7 @@ export async function nativeStartupProjectPs(
       status: "observed",
       run: startup.run,
       phase: snapshot.phase,
+      readiness: "warming",
       items: snapshot.items,
       ports: snapshot.ports.filter((port) => port.state === "observed"),
     };

@@ -129,6 +129,7 @@ test.each([
     expect(result).toMatchObject({
       run: run.run,
       phase,
+      readiness: "warming",
       items: [{ service: "web", state: "running" }],
       ports: [{ service: "web", port: 8080, state: "observed" }],
     });

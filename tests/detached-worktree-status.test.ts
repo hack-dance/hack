@@ -973,3 +973,152 @@ exit 0
     `worker-stack--stopped-sibling-custom|${join(resolvedSiblingRoot, ".hack", "docker-compose.yml")}`
   );
 }, 30_000);
+
+test("HACK-3242: detached-worktree text hack ps displays addresses from each instance's owning checkout", async () => {
+  const fixture = await createDetachedWorktreeFixture({
+    projectName: "sample-app",
+    devHost: "sample-app.hack.local",
+  });
+
+  // Give primary and detached checkouts distinct Caddy labels so the test
+  // verifies both base (primary) and sibling instances read their own checkout.
+  await writeFile(
+    join(fixture.primaryRoot, ".hack", "docker-compose.yml"),
+    [
+      "name: sample-app",
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "    labels:",
+      "      caddy: sample-app.hack.local",
+      "",
+    ].join("\n")
+  );
+  await writeFile(
+    join(fixture.detachedRoot, ".hack", "docker-compose.yml"),
+    [
+      "name: sample-app",
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "    labels:",
+      "      caddy: detached-only.hack.local",
+      "",
+    ].join("\n")
+  );
+
+  // Create a sibling checkout with a different dev_host/Caddy host for `web`
+  // plus a sibling-only `admin` service absent from the detached checkout.
+  const siblingRoot = join(fixture.root, "wt-sibling-hosts");
+  await mkdir(join(siblingRoot, ".hack"), { recursive: true });
+  await writeFile(
+    join(siblingRoot, ".hack", "hack.config.json"),
+    JSON.stringify(
+      {
+        name: "sibling-hosts",
+        dev_host: "sibling-app.hack.local",
+        worktree: { auto_branch: true },
+      },
+      null,
+      2
+    )
+  );
+  await writeFile(
+    join(siblingRoot, ".hack", "docker-compose.yml"),
+    [
+      "name: sibling-hosts",
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "    labels:",
+      "      caddy: sibling-app.hack.local",
+      "  admin:",
+      "    image: example/admin:1",
+      "    labels:",
+      "      caddy: admin.sibling-app.hack.local",
+      "",
+    ].join("\n")
+  );
+  const resolvedSiblingRoot = await realpath(siblingRoot);
+
+  const registryPath = join(fixture.env.HACK_HOME ?? "", "projects.json");
+  const registry = JSON.parse(await Bun.file(registryPath).text()) as {
+    readonly version: number;
+    readonly projects: Array<{
+      readonly worktrees?: Array<{
+        readonly path: string;
+        readonly branch: string | null;
+        readonly lastSeenAt: string;
+      }>;
+      [key: string]: unknown;
+    }>;
+  };
+  registry.projects[0]?.worktrees?.push({
+    path: resolvedSiblingRoot,
+    branch: "feat-hosts",
+    lastSeenAt: "2026-01-01T00:00:00Z",
+  });
+  await writeFile(registryPath, JSON.stringify(registry, null, 2));
+
+  const dockerPath = join(fixture.root, "bin", "docker");
+  await writeFile(
+    dockerPath,
+    `#!/bin/sh
+if [ "$1" = "ps" ]; then
+  printf '%s\\n' '{"ID":"cid-base-web","Names":"sample-app-web-1","Image":"example/web:1","State":"running","Status":"Up 5 minutes","Ports":"0.0.0.0:3000->3000/tcp","Labels":"com.docker.compose.project=sample-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${fixture.primaryRoot}/.hack"}'
+  printf '%s\\n' '{"ID":"cid-sib-web","Names":"sibling-hosts--feat-hosts-web-1","Image":"example/web:1","State":"running","Status":"Up 2 minutes","Ports":"0.0.0.0:3001->3000/tcp","Labels":"com.docker.compose.project=sibling-hosts--feat-hosts,com.docker.compose.service=web,com.docker.compose.project.working_dir=${resolvedSiblingRoot}/.hack"}'
+  printf '%s\\n' '{"ID":"cid-sib-admin","Names":"sibling-hosts--feat-hosts-admin-1","Image":"example/admin:1","State":"running","Status":"Up 2 minutes","Ports":"0.0.0.0:3002->3002/tcp","Labels":"com.docker.compose.project=sibling-hosts--feat-hosts,com.docker.compose.service=admin,com.docker.compose.project.working_dir=${resolvedSiblingRoot}/.hack"}'
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  printf '[]\\n'
+  exit 0
+fi
+if [ "$1" = "compose" ]; then
+  proj=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "-p" ]; then
+      proj="$arg"
+      prev=""
+      continue
+    fi
+    if [ "$arg" = "-p" ]; then
+      prev="-p"
+    else
+      prev=""
+    fi
+  done
+  case " $* " in
+    *" ps "*" --format "*)
+      if [ "$proj" = "sibling-hosts--feat-hosts" ]; then
+        printf '%s\\n' '{"ID":"cid-sib-web","Service":"web","Name":"sibling-hosts--feat-hosts-web-1","State":"running","Health":"healthy","Status":"Up 2 minutes","ExitCode":0,"Ports":"0.0.0.0:3001->3000/tcp","Labels":"com.docker.compose.project=sibling-hosts--feat-hosts,com.docker.compose.project.working_dir=${resolvedSiblingRoot}/.hack"}'
+        printf '%s\\n' '{"ID":"cid-sib-admin","Service":"admin","Name":"sibling-hosts--feat-hosts-admin-1","State":"running","Health":"healthy","Status":"Up 2 minutes","ExitCode":0,"Ports":"0.0.0.0:3002->3002/tcp","Labels":"com.docker.compose.project=sibling-hosts--feat-hosts,com.docker.compose.project.working_dir=${resolvedSiblingRoot}/.hack"}'
+      elif [ "$proj" = "sample-app" ]; then
+        printf '%s\\n' '{"ID":"cid-base-web","Service":"web","Name":"sample-app-web-1","State":"running","Health":"healthy","Status":"Up 5 minutes","ExitCode":0,"Ports":"0.0.0.0:3000->3000/tcp","Labels":"com.docker.compose.project=sample-app,com.docker.compose.project.working_dir=${fixture.primaryRoot}/.hack"}'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+`
+  );
+  await chmod(dockerPath, 0o755);
+
+  const psText = await runCmd({
+    cmd: [process.execPath, CLI, "ps"],
+    cwd: fixture.detachedRoot,
+    env: { ...fixture.env, NO_COLOR: "1" },
+  });
+  expect(psText.code).toBe(0);
+  expect(psText.stdout).toContain("https://sample-app.hack.local");
+  expect(psText.stdout).toContain("https://feat-hosts.sibling-app.hack.local");
+  expect(psText.stdout).toContain(
+    "https://admin.feat-hosts.sibling-app.hack.local"
+  );
+  expect(psText.stdout).not.toContain(
+    "https://feat-hosts.sample-app.hack.local"
+  );
+  expect(psText.stdout).not.toContain("detached-only.hack.local");
+}, 30_000);

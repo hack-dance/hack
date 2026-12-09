@@ -350,6 +350,11 @@ async function discoverComposeInstances(opts: {
   });
 }
 
+export type DetachedWorktreeAddressTarget = {
+  readonly project: ProjectContext;
+  readonly cfg?: ProjectConfig;
+};
+
 /**
  * Read-only `hack ps` in a detached linked worktree on the Compose backend:
  * lists the base instance and every branch instance, marking which one(s)
@@ -363,7 +368,8 @@ export async function runDetachedWorktreeComposePs(opts: {
   readonly wide: boolean;
   readonly json: boolean;
   readonly readAddresses: (
-    branch: string | null
+    branch: string | null,
+    target?: DetachedWorktreeAddressTarget
   ) => Promise<ReadonlyMap<string, readonly string[]>>;
 }): Promise<number> {
   const canonicalRoot = await canonicalPath(opts.project.projectRoot);
@@ -396,7 +402,10 @@ export async function runDetachedWorktreeComposePs(opts: {
     }
   >();
 
-  const instances: DetachedWorktreeComposeInstance[] = [];
+  const rendered: Array<{
+    readonly instance: DetachedWorktreeComposeInstance;
+    readonly checkout: CheckoutComposeInfo;
+  }> = [];
   for (const target of targets) {
     const composeFile = target.checkout.project.composeFile;
     const cwd = dirname(composeFile);
@@ -486,17 +495,21 @@ export async function runDetachedWorktreeComposePs(opts: {
       ? await annotateEmulatedPsItems({ items: entries })
       : entries;
 
-    instances.push({
-      branch: target.branch,
-      composeProject: target.composeProject,
-      currentCheckout,
-      workingDir,
-      items,
-      waiting,
-      ...(remotes.length > 0 ? { remotes } : {}),
+    rendered.push({
+      instance: {
+        branch: target.branch,
+        composeProject: target.composeProject,
+        currentCheckout,
+        workingDir,
+        items,
+        waiting,
+        ...(remotes.length > 0 ? { remotes } : {}),
+      },
+      checkout: target.checkout,
     });
   }
 
+  const instances = rendered.map((entry) => entry.instance);
   const mappedInstances = instances.filter((entry) => entry.currentCheckout);
   const singleMapped =
     mappedInstances.length === 1 ? (mappedInstances[0] ?? null) : null;
@@ -529,7 +542,7 @@ export async function runDetachedWorktreeComposePs(opts: {
     `Detached linked worktree — listing all instances for ${opts.baseProjectName} (pass --branch <name> to target one)`,
     "faint"
   );
-  for (const instance of instances) {
+  for (const { instance, checkout } of rendered) {
     const label =
       instance.branch === null ? "base" : `branch ${instance.branch}`;
     const marker = instance.currentCheckout ? " [this checkout]" : "";
@@ -538,7 +551,10 @@ export async function runDetachedWorktreeComposePs(opts: {
       out.line("  (no containers)", "faint");
       continue;
     }
-    const addresses = await opts.readAddresses(instance.branch);
+    const addresses = await opts.readAddresses(instance.branch, {
+      project: checkout.project,
+      cfg: checkout.cfg,
+    });
     displayComposePs({
       entries: instance.items,
       addresses,
@@ -565,7 +581,8 @@ export async function runDetachedWorktreeNativeStatus(opts: {
   readonly psFn?: typeof nativeProjectPs;
   readonly readRegistry?: typeof readProjectsRegistry;
   readonly readAddresses?: (
-    branch: string | null
+    branch: string | null,
+    target?: DetachedWorktreeAddressTarget
   ) => Promise<ReadonlyMap<string, readonly string[]>>;
   readonly statusMetadata?: Readonly<Record<string, unknown>>;
 }): Promise<number> {
@@ -793,8 +810,18 @@ export async function runDetachedWorktreeNativeStatus(opts: {
       );
       continue;
     }
+    const owningProject =
+      instance.currentCheckout || !instance.checkoutRoot
+        ? opts.project
+        : await findProjectContextAtRoot({
+            projectRoot: instance.checkoutRoot,
+            projectDirName: registration?.projectDirName,
+          }).catch(() => null);
     const addresses = opts.readAddresses
-      ? await opts.readAddresses(instance.branch)
+      ? await opts.readAddresses(
+          instance.branch,
+          owningProject ? { project: owningProject } : undefined
+        )
       : new Map<string, readonly string[]>();
     await displayNativePs(instance.observation, false, {
       addresses,

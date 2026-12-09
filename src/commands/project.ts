@@ -15348,13 +15348,26 @@ async function handlePsSelected({
       autoBranchEnabled: resolveWorktreeAutoBranch(cfg),
     });
     if (resolved.source === "detached-worktree") {
-      const readAddresses = async (branch: string | null) =>
-        await readProjectServiceAddresses({
-          project,
-          cfg,
+      const readAddresses = async (
+        branch: string | null,
+        target?: {
+          readonly project: typeof project;
+          readonly cfg?: typeof cfg;
+        }
+      ) => {
+        const targetProject = target?.project ?? project;
+        const targetCfg =
+          target?.cfg ??
+          (target?.project && target.project.projectDir !== project.projectDir
+            ? await readProjectConfig(target.project).catch(() => cfg)
+            : cfg);
+        return await readProjectServiceAddresses({
+          project: targetProject,
+          cfg: targetCfg,
           branch,
           native: native !== null,
         }).catch(() => new Map<string, readonly string[]>());
+      };
       if (native) {
         if (args.options.profile) {
           throw new CliUsageError(

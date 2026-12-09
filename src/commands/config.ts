@@ -44,6 +44,10 @@ import {
   parseLoggingEnabled,
 } from "../lib/global-logging.ts";
 import { isRecord } from "../lib/guards.ts";
+import {
+  HOST_CA_BUNDLE_CONFIG_KEY,
+  parseHostCaBundleSetting,
+} from "../lib/host-ca-bundle.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import {
   compileNativeConfig,
@@ -520,6 +524,9 @@ function parseConfigSetValue(opts: {
   if (opts.path.join(".") === PROXY_BIND_CONFIG_KEY) {
     return parseGlobalProxyBind({ target: opts.target, value });
   }
+  if (opts.path.join(".") === HOST_CA_BUNDLE_CONFIG_KEY) {
+    return parseGlobalHostCaBundle({ target: opts.target, value });
+  }
   if (opts.path.join(".") === LOGGING_ENABLED_CONFIG_KEY) {
     if (opts.target.scope === "project") {
       throw new CliUsageError(
@@ -549,6 +556,28 @@ function parseConfigSetValue(opts: {
   } catch (error) {
     throw new CliUsageError(
       error instanceof Error ? error.message : "Invalid default_domain"
+    );
+  }
+}
+
+/** Stored as `off`, `auto` or an absolute path; the file is checked at `hack up`. */
+function parseGlobalHostCaBundle(opts: {
+  readonly target: ConfigTarget;
+  readonly value: unknown;
+}): string {
+  if (opts.target.scope === "project") {
+    throw new CliUsageError(
+      `${HOST_CA_BUNDLE_CONFIG_KEY} is global-only. Re-run with --global.`
+    );
+  }
+  try {
+    const setting = parseHostCaBundleSetting(opts.value);
+    return setting.mode === "path" ? setting.path : setting.mode;
+  } catch (error) {
+    throw new CliUsageError(
+      error instanceof Error
+        ? error.message
+        : `Invalid ${HOST_CA_BUNDLE_CONFIG_KEY}`
     );
   }
 }

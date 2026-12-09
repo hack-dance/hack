@@ -108,7 +108,6 @@ With all inputs already on disk, setup can run without any network access:
 
 ```sh
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime setup \
-  --archive /absolute/hack-vmm-provider.tar.gz \
   --engine-archive /absolute/docker-archive.tgz \
   --network-tools-directory /absolute/private/pinned-apks
 ```
@@ -116,7 +115,6 @@ With all inputs already on disk, setup can run without any network access:
 The individual manual commands also keep working:
 
 ```sh
-"$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare --archive /absolute/hack-vmm-provider.tar.gz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-engine --archive /absolute/docker-archive.tgz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-network-tools --directory /absolute/private/pinned-apks
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime probe --profile development --json

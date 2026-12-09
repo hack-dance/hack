@@ -944,7 +944,7 @@ complete bundle to change the candidate.
    Preserve that state; do not rewrite receipts or adopt another home's data.
 
 The provider runs with a short temporary HOME alias, `/private/tmp/hkl-<owner>`, a
-symlink to `<home>/.hack-local/run/vmm/home` that keeps its Unix socket paths
+symlink to `<home>/.hack-local/run/smolvm/home` that keeps its Unix socket paths
 within the macOS length limit. A clean `runtime down` keeps this alias, so no other
 local user can take its name while the pool is stopped. It removes only the provider
 socket files the stop proved closed, through the real data directory.
@@ -1246,7 +1246,7 @@ How a run moves across a pool stop. It is checked as the TLA+ model
 one is recovered too: another project's `hack up` or a `runtime up` by hand booted
 the pool and it stopped again before this project recovered, or the pool stopped
 again between a recovery's `runtime up` and its recovery. Each boot records the boots
-it supersedes in a bounded history (`run/vmm/boot-history.json`, the last 16,
+it supersedes in a bounded history (`run/smolvm/boot-history.json`, the last 16,
 bound to the pool), and recovery selects the one earlier boot the run's receipt
 names, never the current one. A run whose boot has left that history, or whose
 evidence names more than one boot, is refused with its data kept. Two paths stay
@@ -1717,27 +1717,25 @@ verified downloads stay cached.
 
 ![Native setup decisions](../diagrams/native-setup.svg)
 
-For offline setup, supply every input together; this form never constructs a
-network client:
+For offline setup, supply both inputs together (`hack-vmm` binaries ship with the
+Hack bundle); this form never constructs a network client:
 
 ```sh
 ./hack-native --candidate-root /absolute/private/candidate-home runtime setup \
-  --archive /absolute/hack-vmm-provider.tar.gz \
   --engine-archive /absolute/docker-archive.tgz \
   --network-tools-directory /absolute/private/pinned-apks
 ```
 
 Add `--builder /absolute/docker-buildx` (the pinned `buildx` release file) to
 prepare the image builder in the same run. It is optional and accepted only with
-the three inputs above; without it, offline setup works as before and reports
+the inputs above; without it, offline setup works as before and reports
 `builder: "not_prepared"`. On a home whose provider set is already installed, the
-three archive inputs are not read again.
+archive inputs are not read again.
 
 Or obtain the exact archives identified in `provider-pins.json` and run the
-unchanged individual manual commands (also supported by earlier prereleases):
+unchanged individual manual commands:
 
 ```sh
-./hack-native --candidate-root /absolute/private/candidate-home runtime prepare --archive /absolute/hack-vmm-provider.tar.gz
 ./hack-native --candidate-root /absolute/private/candidate-home runtime prepare-engine --archive /absolute/docker-archive.tgz
 ./hack-native --candidate-root /absolute/private/candidate-home runtime prepare-network-tools --directory /absolute/private/pinned-apks
 ./hack-native --candidate-root /absolute/private/candidate-home runtime probe --profile development --json

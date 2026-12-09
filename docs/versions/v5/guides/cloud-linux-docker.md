@@ -144,13 +144,14 @@ terminal; give an agent `--no-follow`.
 
 ## Start a new project here
 
-`hack-next init --auto --no-interactive` writes `.hack/` without questions
-(native-format `.hack/hack.config.json`; pass `--compose` for the legacy
-Compose layout). Review the generated configuration and pin or replace any
-`:latest` base image before relying on it. Add services to
-`.hack/hack.config.json` (or `.hack/docker-compose.yml` with `--compose`) by
-hand. Set values with `hack-next env set`; for a secret, pipe it in so it never
-reaches your shell history:
+`hack-next init --auto --no-interactive` writes `.hack/` without questions.
+The `5.0.0-next.34` release installed above writes services to
+`.hack/docker-compose.yml`. Newer builds that default to native-format projects
+write services to `.hack/hack.config.json`; use `--compose` on those builds for
+the legacy Compose layout. Review the generated configuration and pin or replace
+any `:latest` base image before relying on it. Add services to the generated
+project file by hand. Set values with `hack-next env set`; for a secret, pipe
+it in so it never reaches your shell history:
 
 ```sh
 hack-next env set GREETING "hello" --service web --no-interactive

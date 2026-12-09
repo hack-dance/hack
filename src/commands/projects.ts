@@ -1,4 +1,5 @@
-import { basename, dirname, relative, resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import {
@@ -1121,10 +1122,12 @@ async function outputDaemonProjects({
       : payload.projects;
     const projects =
       opts.status && !opts.summary && Array.isArray(rawProjects)
-        ? await overlayStatusEnvFreshness({
-            rows: rawProjects,
-            cwd: opts.cwd ?? process.cwd(),
-          })
+        ? await profiler.measure("env_freshness_ms", () =>
+            overlayStatusEnvFreshness({
+              rows: rawProjects,
+              cwd: opts.cwd ?? process.cwd(),
+            })
+          )
         : rawProjects;
     writeProfiledProjects({
       payload: {
@@ -1245,9 +1248,56 @@ type ProjectStatusEnvFreshness = {
   readonly branches: ReadonlyMap<string, InstanceEnvFreshness>;
 };
 
-function isPathInsideDir(targetPath: string, rootDir: string): boolean {
-  const rel = relative(resolve(rootDir), resolve(targetPath));
-  return rel === "" || !(rel.startsWith("..") || rel.startsWith("/"));
+const STATUS_ENV_FRESHNESS_CONCURRENCY = 4;
+
+async function canonicalizePath(targetPath: string): Promise<string> {
+  const resolved = resolve(targetPath);
+  return await realpath(resolved).catch(() => resolved);
+}
+
+async function resolveCurrentCheckoutRoot(cwd: string): Promise<string | null> {
+  const ctx = await findProjectContext(cwd).catch(() => null);
+  return ctx ? await canonicalizePath(ctx.projectRoot) : null;
+}
+
+async function resolveStatusApplyCommandPath(opts: {
+  readonly cwdProjectRoot: string | null;
+  readonly checkoutRoot: string;
+}): Promise<string | null> {
+  const canonicalCheckout = await canonicalizePath(opts.checkoutRoot);
+  if (
+    opts.cwdProjectRoot !== null &&
+    opts.cwdProjectRoot === canonicalCheckout
+  ) {
+    return null;
+  }
+  return opts.checkoutRoot;
+}
+
+async function mapWithConcurrency<T, R>(opts: {
+  readonly items: readonly T[];
+  readonly limit: number;
+  readonly worker: (item: T) => Promise<R>;
+}): Promise<R[]> {
+  if (opts.items.length === 0) {
+    return [];
+  }
+  const results = new Array<R>(opts.items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, opts.limit), opts.items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < opts.items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const item = opts.items[index];
+        if (item !== undefined) {
+          results[index] = await opts.worker(item);
+        }
+      }
+    })
+  );
+  return results;
 }
 
 function resolveRuntimeCheckoutPaths(opts: {
@@ -1317,8 +1367,11 @@ async function buildStatusEnvFreshnessByName(opts: {
   readonly cwd: string;
 }): Promise<Map<string, ProjectStatusEnvFreshness>> {
   const out = new Map<string, ProjectStatusEnvFreshness>();
-  await Promise.all(
-    opts.views.map(async (view) => {
+  const cwdProjectRoot = await resolveCurrentCheckoutRoot(opts.cwd);
+  await mapWithConcurrency({
+    items: opts.views,
+    limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
+    worker: async (view) => {
       if (
         view.kind !== "registered" ||
         !view.repoRoot ||
@@ -1328,19 +1381,21 @@ async function buildStatusEnvFreshnessByName(opts: {
       ) {
         return;
       }
-      const baseComposeProject = view.composeProject ?? view.name;
+      const baseComposeProject =
+        view.runtime?.project || view.composeProject || view.name;
       const baseRunning = runningServicesFromRuntimeProject(view.runtime);
       const baseCheckout = resolveRuntimeCheckoutPaths({
         workingDir: view.runtime?.workingDir,
         fallbackRepoRoot: view.repoRoot,
         fallbackProjectDir: view.projectDir,
       });
-      const baseCommandProject = isPathInsideDir(
-        opts.cwd,
-        baseCheckout.projectRoot
-      )
-        ? null
-        : view.name;
+      const baseCommandPath =
+        baseRunning.length > 0
+          ? await resolveStatusApplyCommandPath({
+              cwdProjectRoot,
+              checkoutRoot: baseCheckout.projectRoot,
+            })
+          : null;
       const base =
         baseRunning.length > 0
           ? await inspectComposeInstanceEnvFreshness({
@@ -1349,15 +1404,17 @@ async function buildStatusEnvFreshnessByName(opts: {
               composeProject: baseComposeProject,
               branch: null,
               projectName: view.name,
-              commandProject: baseCommandProject,
+              commandPath: baseCommandPath,
               runningServices: baseRunning,
               allServiceNames: view.definedServices ?? undefined,
             }).catch(() => null)
           : null;
 
       const branches = new Map<string, InstanceEnvFreshness>();
-      await Promise.all(
-        view.branchRuntime.map(async (entry) => {
+      await mapWithConcurrency({
+        items: view.branchRuntime,
+        limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
+        worker: async (entry) => {
           const running = runningServicesFromRuntimeProject(entry.runtime);
           if (running.length === 0) {
             return;
@@ -1367,32 +1424,35 @@ async function buildStatusEnvFreshnessByName(opts: {
             fallbackRepoRoot: view.repoRoot ?? baseCheckout.projectRoot,
             fallbackProjectDir: view.projectDir ?? baseCheckout.projectDir,
           });
-          const commandProject = isPathInsideDir(opts.cwd, checkout.projectRoot)
-            ? null
-            : view.name;
+          const commandPath = await resolveStatusApplyCommandPath({
+            cwdProjectRoot,
+            checkoutRoot: checkout.projectRoot,
+          });
           const composeProject =
-            entry.composeProject ?? `${baseComposeProject}--${entry.branch}`;
+            entry.runtime.project ||
+            entry.composeProject ||
+            `${baseComposeProject}--${entry.branch}`;
           const freshness = await inspectComposeInstanceEnvFreshness({
             projectRoot: checkout.projectRoot,
             projectDir: checkout.projectDir,
             composeProject,
             branch: entry.branch,
             projectName: view.name,
-            commandProject,
+            commandPath,
             runningServices: running,
             allServiceNames: view.definedServices ?? undefined,
           }).catch(() => null);
           if (freshness) {
             branches.set(entry.branch, freshness);
           }
-        })
-      );
+        },
+      });
 
       if (base !== null || branches.size > 0) {
         out.set(view.name, { base, branches });
       }
-    })
-  );
+    },
+  });
   return out;
 }
 
@@ -1400,8 +1460,11 @@ async function overlayStatusEnvFreshness(opts: {
   readonly rows: readonly unknown[];
   readonly cwd: string;
 }): Promise<readonly unknown[]> {
-  return await Promise.all(
-    opts.rows.map(async (row) => {
+  const cwdProjectRoot = await resolveCurrentCheckoutRoot(opts.cwd);
+  return await mapWithConcurrency({
+    items: opts.rows,
+    limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
+    worker: async (row) => {
       if (
         !isRecord(row) ||
         row.kind !== "registered" ||
@@ -1413,10 +1476,15 @@ async function overlayStatusEnvFreshness(opts: {
       ) {
         return row;
       }
+      const runtimeBaseProject =
+        isRecord(row.runtime) && typeof row.runtime.project === "string"
+          ? row.runtime.project
+          : "";
       const baseComposeProject =
-        typeof row.compose_project === "string" && row.compose_project
+        runtimeBaseProject ||
+        (typeof row.compose_project === "string" && row.compose_project
           ? row.compose_project
-          : row.name;
+          : row.name);
       const baseRunning = runningServicesFromSerializedRuntime(row.runtime);
       const baseWorkingDir =
         isRecord(row.runtime) && typeof row.runtime.working_dir === "string"
@@ -1427,12 +1495,13 @@ async function overlayStatusEnvFreshness(opts: {
         fallbackRepoRoot: row.repo_root,
         fallbackProjectDir: row.project_dir,
       });
-      const baseCommandProject = isPathInsideDir(
-        opts.cwd,
-        baseCheckout.projectRoot
-      )
-        ? null
-        : row.name;
+      const baseCommandPath =
+        baseRunning.length > 0
+          ? await resolveStatusApplyCommandPath({
+              cwdProjectRoot,
+              checkoutRoot: baseCheckout.projectRoot,
+            })
+          : null;
       const baseFreshness =
         baseRunning.length > 0
           ? await inspectComposeInstanceEnvFreshness({
@@ -1441,7 +1510,7 @@ async function overlayStatusEnvFreshness(opts: {
               composeProject: baseComposeProject,
               branch: null,
               projectName: row.name,
-              commandProject: baseCommandProject,
+              commandPath: baseCommandPath,
               runningServices: baseRunning,
             }).catch(() => null)
           : null;
@@ -1450,8 +1519,10 @@ async function overlayStatusEnvFreshness(opts: {
         ? row.branch_runtime
         : null;
       const branchRuntime = rawBranches
-        ? await Promise.all(
-            rawBranches.map(async (branchRow) => {
+        ? await mapWithConcurrency({
+            items: rawBranches,
+            limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
+            worker: async (branchRow) => {
               if (
                 !isRecord(branchRow) ||
                 typeof branchRow.branch !== "string"
@@ -1474,24 +1545,28 @@ async function overlayStatusEnvFreshness(opts: {
                 fallbackRepoRoot: row.repo_root as string,
                 fallbackProjectDir: row.project_dir as string,
               });
-              const commandProject = isPathInsideDir(
-                opts.cwd,
-                checkout.projectRoot
-              )
-                ? null
-                : (row.name as string);
+              const commandPath = await resolveStatusApplyCommandPath({
+                cwdProjectRoot,
+                checkoutRoot: checkout.projectRoot,
+              });
+              const runtimeBranchProject =
+                isRecord(branchRow.runtime) &&
+                typeof branchRow.runtime.project === "string"
+                  ? branchRow.runtime.project
+                  : "";
               const composeProject =
-                typeof branchRow.compose_project === "string" &&
+                runtimeBranchProject ||
+                (typeof branchRow.compose_project === "string" &&
                 branchRow.compose_project
                   ? branchRow.compose_project
-                  : `${baseComposeProject}--${branchRow.branch}`;
+                  : `${baseComposeProject}--${branchRow.branch}`);
               const freshness = await inspectComposeInstanceEnvFreshness({
                 projectRoot: checkout.projectRoot,
                 projectDir: checkout.projectDir,
                 composeProject,
                 branch: branchRow.branch,
                 projectName: row.name as string,
-                commandProject,
+                commandPath,
                 runningServices: running,
               }).catch(() => null);
               return freshness
@@ -1500,8 +1575,8 @@ async function overlayStatusEnvFreshness(opts: {
                     env_freshness: serializeStatusEnvFreshness(freshness),
                   }
                 : branchRow;
-            })
-          )
+            },
+          })
         : undefined;
 
       return {
@@ -1513,8 +1588,8 @@ async function overlayStatusEnvFreshness(opts: {
           ? { branch_runtime: branchRuntime }
           : {}),
       };
-    })
-  );
+    },
+  });
 }
 
 function outputProjectsJson(opts: {

@@ -15,13 +15,14 @@ import {
   composeReferenceResolveOptions,
   composeReferenceView,
 } from "./compose-env-references.ts";
-import { resolveHackEnv } from "./hack-env.ts";
+import { readHackEnvContract, resolveHackEnv } from "./hack-env.ts";
 import {
   evaluateNativeServiceEnvFreshness,
   loadNativeEnvFingerprint,
   type NativeEnvFingerprintOwner,
   resolveNativeEnvFingerprintPath,
 } from "./native-env-fingerprint-state.ts";
+import { readProjectDefaultEnvConfig } from "./project.ts";
 import {
   discoverComposeServiceNames,
   probeProjectEnvKey,
@@ -378,6 +379,15 @@ async function resolveCurrentServiceEnvs(opts: {
       return { ok: true, byService };
     }
 
+    const contractRead = await readHackEnvContract({
+      projectDir: opts.projectDir,
+    });
+    if (
+      contractRead.parseError ||
+      contractRead.contract.vars.some((entry) => entry.source === "keychain")
+    ) {
+      return { ok: false, byService: {} };
+    }
     const legacy = await resolveHackEnv({
       projectDir: opts.projectDir,
       projectName: opts.projectName,
@@ -653,7 +663,12 @@ export async function inspectNativeInstanceEnvFreshness(opts: {
   const startedAt = Number.isFinite(startedAtMs)
     ? new Date(startedAtMs).toISOString()
     : null;
-  const envName = entry.selection.overlay ?? null;
+  const envName =
+    entry.selection.overlay !== undefined
+      ? entry.selection.overlay
+      : await readProjectDefaultEnvConfig({
+          projectDir: opts.projectDir,
+        }).catch(() => null);
   return await resolveFreshnessFromState({
     projectRoot: opts.projectRoot,
     projectDir: opts.projectDir,

@@ -3200,6 +3200,7 @@ type NativeProjectStartOptions = {
   readonly onEnvironmentReady?: (selection: {
     readonly run: string;
     readonly fingerprint: ComposeEnvFingerprintRecord;
+    readonly overlay?: string | null;
   }) => Promise<void>;
   readonly signal?: AbortSignal;
   /** A second stop request: cancels a running down hook and forces cleanup. */
@@ -5179,6 +5180,7 @@ async function startNativeProjectAttempt(
                     .onEnvironmentReady?.({
                       run,
                       fingerprint: selectedEnvironment,
+                      overlay: input.effectiveEnvName,
                     })
                     .catch(() => undefined);
                 }

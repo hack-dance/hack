@@ -15,7 +15,12 @@ import {
   buildEnvApplyCommand,
   formatStaleEnvSummary,
   inspectComposeInstanceEnvFreshness,
+  inspectNativeInstanceEnvFreshness,
 } from "../src/lib/env-freshness.ts";
+import {
+  createNativeEnvFingerprintEntry,
+  saveNativeEnvFingerprint,
+} from "../src/lib/native-env-fingerprint-state.ts";
 import { upsertProjectRuntimeStateEntry } from "../src/lib/project-runtime-state.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -658,4 +663,456 @@ describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => 
     );
     expect(freshnessAfter?.status).toBe("ok");
   }, 120_000);
+
+  test("status --json emits --path for owning checkouts across outside cwd and nested linked worktrees", async () => {
+    const root = await makeTempRoot("hack-3260-worktree-path-");
+    const primaryRoot = join(root, "primary");
+    const primaryHackDir = join(primaryRoot, ".hack");
+    const nestedWorktreeRoot = join(primaryRoot, ".worktrees", "wt-1");
+    const nestedWorktreeHackDir = join(nestedWorktreeRoot, ".hack");
+    const outsideDir = join(root, "outside");
+    const binDir = join(root, "bin");
+    const homeDir = join(root, "home");
+
+    await mkdir(primaryHackDir, { recursive: true });
+    await mkdir(nestedWorktreeHackDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await mkdir(join(homeDir, ".hack"), { recursive: true });
+
+    const composeYaml = [
+      "services:",
+      "  web:",
+      "    image: alpine:3.22",
+      "",
+    ].join("\n");
+    const configJson = JSON.stringify(
+      {
+        name: "sample",
+        dev_host: "sample.hack",
+        internal: { dns: false, tls: false },
+      },
+      null,
+      2
+    );
+    await writeFile(join(primaryHackDir, "hack.config.json"), configJson);
+    await writeFile(join(primaryHackDir, "docker-compose.yml"), composeYaml);
+    await writeFile(
+      join(nestedWorktreeHackDir, "hack.config.json"),
+      configJson
+    );
+    await writeFile(
+      join(nestedWorktreeHackDir, "docker-compose.yml"),
+      composeYaml
+    );
+
+    // Record base fingerprint for primary checkout, then mutate primary env.
+    await writeFile(
+      join(primaryHackDir, "hack.env.default.yaml"),
+      [
+        "version: 1",
+        "environment: default",
+        "secretsprovider: project_key",
+        "values:",
+        "  global:",
+        "    MODE: base-v1",
+        "",
+      ].join("\n")
+    );
+    await upsertProjectRuntimeStateEntry({
+      projectDir: primaryHackDir,
+      entry: {
+        composeProject: "sample",
+        envName: null,
+        updatedAt: new Date().toISOString(),
+        launchBranch: null,
+        envProjectName: "sample",
+        envFingerprint: withComposeServiceEnvFingerprints({
+          existing: undefined,
+          services: ["web"],
+          envByService: { web: { MODE: "base-v1" } },
+        }),
+      },
+    });
+    await writeFile(
+      join(primaryHackDir, "hack.env.default.yaml"),
+      [
+        "version: 1",
+        "environment: default",
+        "secretsprovider: project_key",
+        "values:",
+        "  global:",
+        "    MODE: base-v2",
+        "",
+      ].join("\n")
+    );
+
+    // Record branch fingerprint for nested worktree, then mutate worktree env.
+    await writeFile(
+      join(nestedWorktreeHackDir, "hack.env.default.yaml"),
+      [
+        "version: 1",
+        "environment: default",
+        "secretsprovider: project_key",
+        "values:",
+        "  global:",
+        "    MODE: wt-v1",
+        "",
+      ].join("\n")
+    );
+    await upsertProjectRuntimeStateEntry({
+      projectDir: nestedWorktreeHackDir,
+      entry: {
+        composeProject: "sample--wt-1",
+        envName: null,
+        updatedAt: new Date().toISOString(),
+        launchBranch: "wt-1",
+        envProjectName: "sample",
+        envFingerprint: withComposeServiceEnvFingerprints({
+          existing: undefined,
+          services: ["web"],
+          envByService: { web: { MODE: "wt-v1" } },
+        }),
+      },
+    });
+    await writeFile(
+      join(nestedWorktreeHackDir, "hack.env.default.yaml"),
+      [
+        "version: 1",
+        "environment: default",
+        "secretsprovider: project_key",
+        "values:",
+        "  global:",
+        "    MODE: wt-v2",
+        "",
+      ].join("\n")
+    );
+
+    // Register the primary project in the isolated registry.
+    await writeFile(
+      join(homeDir, ".hack", "projects.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          projects: [
+            {
+              id: "proj-sample-wt",
+              name: "sample",
+              repoRoot: primaryRoot,
+              projectDirName: ".hack",
+              projectDir: primaryHackDir,
+              devHost: "sample.hack",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    // Fake docker reporting base running in primaryHackDir and wt-1 in nestedWorktreeHackDir.
+    const dockerStub = join(binDir, "docker");
+    await writeFile(
+      dockerStub,
+      `#!/bin/sh
+if [ "$1" = "info" ]; then
+  if [ "$2" = "--format" ]; then
+    printf '%s\\n' 'stub-daemon-id'
+  else
+    printf '%s\\n' 'Server Version: 27.0.0'
+  fi
+  exit 0
+fi
+if [ "$1" = "ps" ]; then
+  printf '{"ID":"cid-base","Names":"sample-web-1","State":"running","Status":"Up 1m","Ports":"","Image":"alpine:3.22","Labels":"com.docker.compose.project=sample,com.docker.compose.service=web,com.docker.compose.project.working_dir=%s"}\\n' ${JSON.stringify(primaryHackDir)}
+  printf '{"ID":"cid-wt","Names":"sample--wt-1-web-1","State":"running","Status":"Up 1m","Ports":"","Image":"alpine:3.22","Labels":"com.docker.compose.project=sample--wt-1,com.docker.compose.service=web,com.docker.compose.project.working_dir=%s"}\\n' ${JSON.stringify(nestedWorktreeHackDir)}
+  exit 0
+fi
+if [ "$1" = "inspect" ]; then
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --format) shift 2 ;;
+      --format=*) shift ;;
+      cid-base)
+        shift
+        printf '{"Id":"cid-base","Config":{"Labels":{"com.docker.compose.project":"sample","com.docker.compose.service":"web","com.docker.compose.project.working_dir":"%s"},"Image":"alpine:3.22"},"State":{"Status":"running","ExitCode":0,"StartedAt":"2026-01-01T00:00:00Z","Health":null},"Memory":0,"Mounts":[],"Tmpfs":{},"NetworkSettings":{"Networks":{}}}\\n' ${JSON.stringify(primaryHackDir)}
+        ;;
+      cid-wt)
+        shift
+        printf '{"Id":"cid-wt","Config":{"Labels":{"com.docker.compose.project":"sample--wt-1","com.docker.compose.service":"web","com.docker.compose.project.working_dir":"%s"},"Image":"alpine:3.22"},"State":{"Status":"running","ExitCode":0,"StartedAt":"2026-01-01T00:00:00Z","Health":null},"Memory":0,"Mounts":[],"Tmpfs":{},"NetworkSettings":{"Networks":{}}}\\n' ${JSON.stringify(nestedWorktreeHackDir)}
+        ;;
+      *) shift ;;
+    esac
+  done
+  exit 0
+fi
+exit 0
+`
+    );
+    await chmod(dockerStub, 0o755);
+
+    const runStatus = async (cwd: string) => {
+      const proc = Bun.spawn([process.execPath, CLI, "status", "--json"], {
+        cwd,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: privateCliEnv({
+          root,
+          home: homeDir,
+          env: {
+            HACK_HOME: join(homeDir, ".hack"),
+            HACK_RUNTIME_BACKEND: "compose",
+            HACK_DAEMON_AUTOSTART_DISABLE: "1",
+            HACK_NO_INTERACTIVE: "1",
+            NO_COLOR: "1",
+            PATH: `${binDir}:/usr/bin:/bin`,
+          },
+        }),
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(exitCode, stderr).toBe(0);
+      return JSON.parse(stdout) as {
+        readonly projects: readonly {
+          readonly name: string;
+          readonly env_freshness?: {
+            readonly stale: boolean;
+            readonly apply_command: string | null;
+          };
+          readonly branch_runtime?: readonly {
+            readonly branch: string;
+            readonly env_freshness?: {
+              readonly stale: boolean;
+              readonly apply_command: string | null;
+            };
+          }[];
+        }[];
+      };
+    };
+
+    // 1. From outside both checkouts: both commands use --path for their owning checkout, never --project.
+    const fromOutside = await runStatus(outsideDir);
+    const outsideSample = fromOutside.projects.find((p) => p.name === "sample");
+    expect(outsideSample?.env_freshness?.apply_command).toBe(
+      `hack env apply --path ${primaryRoot}`
+    );
+    expect(
+      outsideSample?.branch_runtime?.find((b) => b.branch === "wt-1")
+        ?.env_freshness?.apply_command
+    ).toBe(`hack env apply --path ${nestedWorktreeRoot} --branch wt-1`);
+
+    // 2. From inside the nested linked worktree:
+    //    - primary base instance still gets --path <primaryRoot> (not bare `hack env apply`)
+    //    - worktree's own branch instance omits --path and uses `--branch wt-1`
+    const fromNestedWorktree = await runStatus(nestedWorktreeRoot);
+    const nestedSample = fromNestedWorktree.projects.find(
+      (p) => p.name === "sample"
+    );
+    expect(nestedSample?.env_freshness?.apply_command).toBe(
+      `hack env apply --path ${primaryRoot}`
+    );
+    expect(
+      nestedSample?.branch_runtime?.find((b) => b.branch === "wt-1")
+        ?.env_freshness?.apply_command
+    ).toBe("hack env apply --branch wt-1");
+  }, 60_000);
+});
+
+describe("inspectNativeInstanceEnvFreshness overlays and legacy keychain safety", () => {
+  test("respects recorded native overlay selection and resolves project default overlay when selection omits overlay", async () => {
+    const root = await makeTempRoot("hack-3260-native-overlay-");
+    const hackDir = join(root, ".hack");
+    await mkdir(hackDir, { recursive: true });
+    await writeFile(
+      join(hackDir, "hack.config.json"),
+      JSON.stringify(
+        {
+          name: "sample",
+          dev_host: "sample.hack",
+          env: { defaultOverlay: "staging" },
+        },
+        null,
+        2
+      )
+    );
+    await writeFile(
+      join(hackDir, "docker-compose.yml"),
+      ["services:", "  web:", "    image: alpine:3.22", ""].join("\n")
+    );
+    await writeFile(
+      join(hackDir, "hack.env.default.yaml"),
+      [
+        "version: 1",
+        "environment: default",
+        "secretsprovider: project_key",
+        "values:",
+        "  global:",
+        "    MODE: base",
+        "",
+      ].join("\n")
+    );
+    await writeFile(
+      join(hackDir, "hack.env.staging.yaml"),
+      [
+        "version: 1",
+        "environment: staging",
+        "secretsprovider: project_key",
+        "values:",
+        "  global:",
+        "    MODE: staging-v1",
+        "",
+      ].join("\n")
+    );
+
+    const run = "a".repeat(32);
+    const fingerprint = withComposeServiceEnvFingerprints({
+      existing: undefined,
+      services: ["web"],
+      envByService: { web: { MODE: "staging-v1" } },
+    });
+
+    // Explicit overlay recorded on native image run.
+    await saveNativeEnvFingerprint(
+      { projectDir: hackDir, owner: "image", branch: null },
+      createNativeEnvFingerprintEntry({
+        owner: "image",
+        run,
+        fingerprint,
+        selection: { overlay: "staging" },
+      })
+    );
+    const freshExplicit = await inspectNativeInstanceEnvFreshness({
+      projectRoot: root,
+      projectDir: hackDir,
+      owner: "image",
+      branch: null,
+      run,
+      runningServices: ["web"],
+    });
+    expect(freshExplicit?.stale).toBe(false);
+    expect(freshExplicit?.envName).toBe("staging");
+
+    // Mutate staging overlay -> stale and command includes `--env staging`.
+    await writeFile(
+      join(hackDir, "hack.env.staging.yaml"),
+      [
+        "version: 1",
+        "environment: staging",
+        "secretsprovider: project_key",
+        "values:",
+        "  global:",
+        "    MODE: staging-v2",
+        "",
+      ].join("\n")
+    );
+    const staleExplicit = await inspectNativeInstanceEnvFreshness({
+      projectRoot: root,
+      projectDir: hackDir,
+      owner: "image",
+      branch: null,
+      run,
+      runningServices: ["web"],
+    });
+    expect(staleExplicit).toMatchObject({
+      stale: true,
+      reason: "fingerprint_changed",
+      envName: "staging",
+      applyCommand: "hack env apply --env staging",
+    });
+
+    // Omitted overlay (default selection) resolves `env.defaultOverlay` ("staging").
+    await saveNativeEnvFingerprint(
+      { projectDir: hackDir, owner: "authored", branch: null },
+      createNativeEnvFingerprintEntry({
+        owner: "authored",
+        run,
+        fingerprint,
+        selection: {},
+      })
+    );
+    const staleDefault = await inspectNativeInstanceEnvFreshness({
+      projectRoot: root,
+      projectDir: hackDir,
+      owner: "authored",
+      branch: null,
+      run,
+      runningServices: ["web"],
+    });
+    expect(staleDefault).toMatchObject({
+      stale: true,
+      reason: "fingerprint_changed",
+      envName: "staging",
+      applyCommand: "hack env apply --env staging",
+    });
+  });
+
+  test("skips legacy Keychain resolution and falls back to env file mtime when hack.env.json declares keychain vars", async () => {
+    const root = await makeTempRoot("hack-3260-legacy-keychain-");
+    const hackDir = join(root, ".hack");
+    await mkdir(hackDir, { recursive: true });
+    await writeFile(
+      join(hackDir, "docker-compose.yml"),
+      ["services:", "  web:", "    image: alpine:3.22", ""].join("\n")
+    );
+    await writeFile(
+      join(hackDir, "hack.env.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          vars: [
+            {
+              key: "SYNTHETIC_SECRET",
+              required: true,
+              source: "keychain",
+              services: ["web"],
+            },
+          ],
+        },
+        null,
+        2
+      )
+    );
+    const envPath = join(hackDir, ".env");
+    await writeFile(envPath, "PLAIN_FLAG=one\n");
+
+    await upsertProjectRuntimeStateEntry({
+      projectDir: hackDir,
+      entry: {
+        composeProject: "sample",
+        envName: null,
+        updatedAt: new Date().toISOString(),
+        launchBranch: null,
+        envProjectName: "sample",
+        envFingerprint: withComposeServiceEnvFingerprints({
+          existing: undefined,
+          services: ["web"],
+          envByService: { web: { PLAIN_FLAG: "one" } },
+        }),
+      },
+    });
+
+    const future = new Date(Date.now() + 60_000);
+    await utimes(envPath, future, future);
+
+    const freshness = await inspectComposeInstanceEnvFreshness({
+      projectRoot: root,
+      projectDir: hackDir,
+      composeProject: "sample",
+      branch: null,
+      runningServices: ["web"],
+    });
+    expect(freshness).toMatchObject({
+      stale: true,
+      reason: "sources_modified",
+      modifiedSources: [".hack/.env"],
+      applyCommand: "hack env apply",
+    });
+  });
 });

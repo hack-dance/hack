@@ -8188,9 +8188,14 @@ async function handleNativeUp({
       aliasHost: resolveBranchAliasHost({ devHost, cfg }),
       projectName,
     },
-    onEnvironmentReady: async ({ run, fingerprint }) =>
+    onEnvironmentReady: async ({ run, fingerprint, overlay }) =>
       await envFingerprints.record(
-        createNativeEnvFingerprintEntry({ owner: "image", run, fingerprint })
+        createNativeEnvFingerprintEntry({
+          owner: "image",
+          run,
+          fingerprint,
+          selection: overlay === undefined ? {} : { overlay },
+        })
       ),
     onReady: (services, addresses) => {
       const resultTiming = beginUpTiming("cli.result.prepare");

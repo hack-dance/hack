@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, rename, unlink } from "node:fs/promises";
+import {
+  mkdir,
+  readdir,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { z } from "zod";
 import { resolveGlobalHackDir } from "./config-paths.ts";
@@ -29,7 +36,14 @@ const recordSchema = z.object({
   timeoutMs: z.number().positive().nullable(),
   startedAt: z.string().datetime(),
   finishedAt: z.string().datetime().nullable(),
-  status: z.enum(["running", "exited", "cancelled", "timed_out"]),
+  interruptedAt: z.string().datetime().nullable().optional(),
+  status: z.enum([
+    "running",
+    "exited",
+    "cancelled",
+    "timed_out",
+    "interrupted",
+  ]),
   exitCode: z.number().int().nullable(),
   cpuTimeMs: z.number().nonnegative().nullable(),
   maxRssBytes: z.number().nonnegative().nullable(),
@@ -46,7 +60,13 @@ export type ObservedProcess = ProcessSnapshotRow & {
 const PROCESS_DURATION = /^(?:\d+-)?\d+(?::\d+){1,2}(?:\.\d+)?$/;
 const PROCESS_ROW = /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(.+)$/;
 const RECORD_NAME = /^[\da-f-]{36}\.json$/;
-const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const RECONCILE_STAMP_NAME = ".reconcile-stamp";
+export const HOST_COMMAND_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const RETENTION_MS = HOST_COMMAND_RETENTION_MS;
+// Assumes short-lived one-shot wrapper invocations whose own start time is
+// close to the child's `startedAt` timestamp.
+const START_TIME_TOLERANCE_MS = 60_000;
+const ON_EXIT_RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
 
 /** ps uses [[days-]hours:]minutes:seconds, with optional fractional seconds. */
 export function parseProcessDuration(value: string): number | null {
@@ -197,7 +217,9 @@ export async function runObservedHostCommand(opts: {
           cpuTimeMs: event.cpuTimeMs,
           maxRssBytes: event.maxRssBytes,
         });
-        await expireHostCommandRecords();
+        await expireHostCommandRecords({
+          minReconcileIntervalMs: ON_EXIT_RECONCILE_INTERVAL_MS,
+        });
       } catch {
         reportFailure();
       }
@@ -213,7 +235,123 @@ export function parseHostCommandRecord(
   return parsed.success ? parsed.data : null;
 }
 
-export async function readHostCommandRecords(): Promise<HostCommandRecord[]> {
+async function readStoredHostCommandRecord(
+  id: string
+): Promise<HostCommandRecord | null> {
+  try {
+    return parseHostCommandRecord(
+      await Bun.file(resolve(recordRoot(), `${id}.json`)).json()
+    );
+  } catch {
+    return null;
+  }
+}
+
+function isProcessConfirmedGone(opts: {
+  readonly identity: ProcessIdentity;
+  readonly snapshot: readonly ObservedProcess[];
+  readonly startedAtMs: number;
+  readonly now: number;
+}): boolean {
+  const row = opts.snapshot.find((item) => item.pid === opts.identity.pid);
+  if (!row) {
+    return true;
+  }
+  // Without a recorded birth time, only treat the process as gone when its PID
+  // is completely absent from the snapshot.
+  if (opts.identity.birth === null) {
+    return false;
+  }
+  if (row.birth === opts.identity.birth) {
+    return false;
+  }
+  // `ps -o lstart=` formats birth in the caller's TZ. If the PID is still
+  // present and its elapsed time places its start within tolerance of the
+  // receipt's UTC `startedAt`, treat it as a possible TZ mismatch rather than
+  // confirming the process is gone.
+  if (
+    Number.isFinite(opts.startedAtMs) &&
+    Math.abs(opts.now - row.elapsedMs - opts.startedAtMs) <=
+      START_TIME_TOLERANCE_MS
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Transitions stale `running` receipts to `interrupted` on disk once both
+ * wrapper and child identities are confirmed absent from a process snapshot.
+ * Re-reads each candidate from disk before writing so a concurrent clean exit
+ * is never overwritten.
+ */
+export async function reconcileHostCommandRecords(opts: {
+  readonly records: readonly HostCommandRecord[];
+  readonly snapshot: readonly ObservedProcess[] | null;
+  readonly now?: number;
+}): Promise<HostCommandRecord[]> {
+  if (opts.snapshot === null) {
+    return [...opts.records];
+  }
+  const now = opts.now ?? Date.now();
+  const reconciled: HostCommandRecord[] = [];
+  for (const record of opts.records) {
+    if (record.status !== "running") {
+      reconciled.push(record);
+      continue;
+    }
+    const startedAtMs = Date.parse(record.startedAt);
+    const gone =
+      isProcessConfirmedGone({
+        identity: record.wrapper,
+        snapshot: opts.snapshot,
+        startedAtMs,
+        now,
+      }) &&
+      isProcessConfirmedGone({
+        identity: record.child,
+        snapshot: opts.snapshot,
+        startedAtMs,
+        now,
+      });
+    if (!gone) {
+      reconciled.push(record);
+      continue;
+    }
+    const fresh = await readStoredHostCommandRecord(record.id);
+    if (!fresh) {
+      // Concurrently expired/removed since initial scan; do not resurrect.
+      continue;
+    }
+    if (fresh.status !== "running") {
+      reconciled.push(fresh);
+      continue;
+    }
+    const interrupted: HostCommandRecord = {
+      ...fresh,
+      status: "interrupted",
+      interruptedAt: new Date(now).toISOString(),
+    };
+    await saveRecord(interrupted).catch(() => undefined);
+    reconciled.push(interrupted);
+  }
+  return reconciled;
+}
+
+/**
+ * Reads stored host-command receipts sorted newest-first.
+ *
+ * By default (`reconcile !== false`), when any stored receipt has
+ * `status: "running"`, this also reads live processes (unless `snapshot` is
+ * supplied) and persists `status: "interrupted"` with `interruptedAt` for
+ * receipts whose wrapper and child are confirmed gone. Pass `reconcile: false`
+ * for a pure disk read (for example, before taking a shared process snapshot).
+ */
+export async function readHostCommandRecords(opts?: {
+  readonly snapshot?: readonly ObservedProcess[] | null;
+  readonly reconcile?: boolean;
+  readonly now?: number;
+}): Promise<HostCommandRecord[]> {
   const root = recordRoot();
   const files = await readdir(root).catch(() => []);
   const records: HostCommandRecord[] = [];
@@ -229,16 +367,98 @@ export async function readHostCommandRecords(): Promise<HostCommandRecord[]> {
       /* A partial/unreadable record is not evidence of a running process. */
     }
   }
-  return records.sort((left, right) =>
+  const sorted = records.sort((left, right) =>
     right.startedAt.localeCompare(left.startedAt)
   );
+  if (opts?.reconcile === false) {
+    return sorted;
+  }
+  if (!sorted.some((record) => record.status === "running")) {
+    return sorted;
+  }
+  const snapshot =
+    opts?.snapshot !== undefined
+      ? opts.snapshot
+      : await readObservedProcesses();
+  return await reconcileHostCommandRecords({
+    records: sorted,
+    snapshot,
+    now: opts?.now,
+  });
 }
 
-/** Only expires our completed diagnostics. Active and interrupted records are preserved. */
-export async function expireHostCommandRecords(): Promise<void> {
-  const cutoff = Date.now() - RETENTION_MS;
-  for (const record of await readHostCommandRecords()) {
-    if (record.finishedAt && Date.parse(record.finishedAt) < cutoff) {
+async function shouldSkipThrottledReconcile(opts: {
+  readonly now: number;
+  readonly minIntervalMs: number;
+}): Promise<boolean> {
+  const stampPath = resolve(recordRoot(), RECONCILE_STAMP_NAME);
+  const info = await stat(stampPath).catch(() => null);
+  return info !== null && opts.now - info.mtimeMs < opts.minIntervalMs;
+}
+
+async function touchReconcileStamp(): Promise<void> {
+  const root = recordRoot();
+  await mkdir(root, { recursive: true, mode: 0o700 }).catch(() => undefined);
+  await writeFile(resolve(root, RECONCILE_STAMP_NAME), "", {
+    mode: 0o600,
+  }).catch(() => undefined);
+}
+
+/**
+ * Reconciles stale running receipts whose processes are gone and expires
+ * finished or interrupted diagnostics older than the retention window.
+ * Live running and orphaned receipts are preserved.
+ *
+ * When `minReconcileIntervalMs` is set (used on the hot `onExit` path) and no
+ * explicit `snapshot` is supplied, the `ps` reconciliation scan runs at most
+ * once per interval while already-terminal receipts still expire immediately.
+ */
+export async function expireHostCommandRecords(opts?: {
+  readonly now?: number;
+  readonly snapshot?: readonly ObservedProcess[] | null;
+  readonly minReconcileIntervalMs?: number;
+}): Promise<void> {
+  const now = opts?.now ?? Date.now();
+  const cutoff = now - RETENTION_MS;
+  const rawRecords = await readHostCommandRecords({ reconcile: false });
+  const hasRunning = rawRecords.some((record) => record.status === "running");
+
+  let records = rawRecords;
+  if (hasRunning) {
+    if (opts?.snapshot !== undefined) {
+      records = await reconcileHostCommandRecords({
+        records: rawRecords,
+        snapshot: opts.snapshot,
+        now,
+      });
+    } else {
+      const throttled =
+        opts?.minReconcileIntervalMs !== undefined &&
+        (await shouldSkipThrottledReconcile({
+          now,
+          minIntervalMs: opts.minReconcileIntervalMs,
+        }));
+      if (!throttled) {
+        const snapshot = await readObservedProcesses();
+        records = await reconcileHostCommandRecords({
+          records: rawRecords,
+          snapshot,
+          now,
+        });
+        if (opts?.minReconcileIntervalMs !== undefined) {
+          await touchReconcileStamp();
+        }
+      }
+    }
+  }
+
+  for (const record of records) {
+    if (record.status === "running") {
+      continue;
+    }
+    const retentionAnchor =
+      record.finishedAt ?? record.interruptedAt ?? record.startedAt;
+    if (Date.parse(retentionAnchor) < cutoff) {
       await unlink(resolve(recordRoot(), `${record.id}.json`)).catch(
         () => undefined
       );
@@ -281,12 +501,14 @@ export function observeHostCommand(
           .filter((row) => row.processGroupId === record.processGroupId)
           .map((row) => row.pid)
       : [];
+  const endTimestamp = record.finishedAt ?? record.interruptedAt ?? null;
   return {
     ...record,
+    interruptedAt: record.interruptedAt ?? null,
     status,
     elapsedMs: Math.max(
       0,
-      (record.finishedAt ? Date.parse(record.finishedAt) : Date.now()) -
+      (endTimestamp ? Date.parse(endTimestamp) : Date.now()) -
         Date.parse(record.startedAt)
     ),
     observedPids: members.map((row) => row.pid),

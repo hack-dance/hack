@@ -142,7 +142,7 @@ fn an_abandoned_root_whose_provider_still_runs_is_kept_until_it_exits() {
     let work = Work::create(&fixture.candidate, &fixture.store).unwrap();
     let name = Fixture::root_name(&work);
     // Run an owned executable at the work root's exact provider path.
-    let provider = binary(&work.candidate);
+    let provider = active_provider_binary_path(&work.candidate);
     fs::create_dir_all(provider.parent().unwrap()).unwrap();
     crate::provider::test_executable::sleeping_executable(&provider);
     let mut running = std::process::Command::new(&provider)

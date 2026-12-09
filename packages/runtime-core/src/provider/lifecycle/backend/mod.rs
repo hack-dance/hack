@@ -1,4 +1,5 @@
 //! VM effects, private to the lifecycle owner that admits and records each attempt.
+pub(super) mod hack_vmm_cli;
 pub(super) mod smolvm_cli;
 
 use super::admission_pool::{FreshCreate, StartPermit};

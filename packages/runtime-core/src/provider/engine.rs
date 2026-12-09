@@ -347,53 +347,81 @@ impl Transport {
         }
         require_owned_network(&method, path, body).map_err(|error| (error, true))?;
         let requires_admission = ![Method::GET, Method::HEAD, Method::DELETE].contains(&method);
-        let mut request = self
-            .client
-            .request(method, format!("http://hack-local{path}"));
-        if let Some(body) = body {
-            let encoded = serde_json::to_vec(body)
-                .map_err(|_| (failure("Cannot encode engine request."), true))?;
-            if encoded.len() as u64 > MAX_BODY {
-                return Err((failure("Engine request exceeds 4 MiB."), true));
+        let encoded = match body {
+            Some(body) => {
+                let encoded = serde_json::to_vec(body)
+                    .map_err(|_| (failure("Cannot encode engine request."), true))?;
+                if encoded.len() as u64 > MAX_BODY {
+                    return Err((failure("Engine request exceeds 4 MiB."), true));
+                }
+                Some(encoded)
             }
-            request = request
-                .header("Content-Type", "application/json")
-                .body(encoded);
-        }
-        // This runs after guest/admission verification and encoding, immediately
-        // before dispatch. A connection wait cannot extend the original budget.
-        // Cleanup observations and deletion remain possible after expiry; owned
-        // stop has its separate cleanup-only batch transport and deadline.
-        let timeout = request_timeout(
-            self.timeout,
-            requires_admission
-                .then_some(self.admission_deadline)
-                .flatten(),
-            match (deadline, self.observation_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            },
-        )
-        .map_err(|error| (error, true))?;
-        request = request.timeout(timeout);
-        let response = match request.send() {
-            Ok(response) => response,
-            Err(err) => {
-                evict_engine_cache(self.cache_key.as_ref());
-                if err.is_connect() {
+            None => None,
+        };
+        // On macOS, a burst of concurrent AF_UNIX `connect(2)` calls against libkrun's
+        // host vsock listener can transiently return `ECONNREFUSED` (errno 61) when the
+        // listener backlog saturates. `err.is_connect()` proves the handshake failed
+        // before any HTTP bytes were transmitted, so bounded pre-send backoff never
+        // replays a request and strictly respects the caller's original deadlines.
+        const CONNECT_BACKOFFS: [Duration; 4] = [
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            Duration::from_millis(35),
+            Duration::from_millis(75),
+        ];
+        let mut attempt = 0usize;
+        let response = loop {
+            // This runs after guest/admission verification and encoding, immediately
+            // before dispatch. A connection wait cannot extend the original budget.
+            // Cleanup observations and deletion remain possible after expiry; owned
+            // stop has its separate cleanup-only batch transport and deadline.
+            let timeout = request_timeout(
+                self.timeout,
+                requires_admission
+                    .then_some(self.admission_deadline)
+                    .flatten(),
+                match (deadline, self.observation_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
+            )
+            .map_err(|error| (error, true))?;
+            let mut request = self
+                .client
+                .request(method.clone(), format!("http://hack-local{path}"))
+                .timeout(timeout);
+            if let Some(encoded) = &encoded {
+                request = request
+                    .header("Content-Type", "application/json")
+                    .body(encoded.clone());
+            }
+            match request.send() {
+                Ok(response) => break response,
+                Err(err) => {
+                    if let Some(&backoff) = CONNECT_BACKOFFS.get(attempt)
+                        && is_transient_connect_refusal(&err)
+                        && timeout > backoff
+                    {
+                        attempt += 1;
+                        std::thread::sleep(backoff);
+                        continue;
+                    }
+                    evict_engine_cache(self.cache_key.as_ref());
+                    if err.is_connect() {
+                        return Err((
+                            failure(
+                                "Engine connection failed before request dispatch; no request was sent.",
+                            ),
+                            true,
+                        ));
+                    }
                     return Err((
                         failure(
-                            "Engine connection failed before request dispatch; no request was sent.",
+                            "Engine request failed or timed out; its effect may be uncertain. No request was replayed.",
                         ),
-                        true,
+                        false,
                     ));
                 }
-                return Err((
-                    failure(
-                        "Engine request failed or timed out; its effect may be uncertain. No request was replayed.",
-                    ),
-                    false,
-                ));
             }
         };
         let bytes = response_bytes(response);
@@ -404,6 +432,25 @@ impl Transport {
         }
         bytes.map_err(|error| (error, false))
     }
+}
+
+fn is_transient_connect_refusal(err: &reqwest::Error) -> bool {
+    if !err.is_connect() {
+        return false;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
+            )
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
 
 enum SettledTransportResult {
@@ -2116,6 +2163,58 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn transient_connect_refusal_retries_pre_send_and_bounds_dead_socket() {
+        let suffix = format!("{}-{}", std::process::id(), crate::node::now());
+        let dead_path = std::env::temp_dir().join(format!("hc-dead-{suffix}.sock"));
+        let _ = std::fs::remove_file(&dead_path);
+        drop(UnixListener::bind(&dead_path).unwrap());
+
+        let dead_transport = Transport::new(&dead_path, Duration::from_secs(2)).unwrap();
+        let (err, pre_send) = dead_transport
+            .request_bytes_until_classified(Method::GET, "/_ping", None, None)
+            .expect_err("permanently refused socket must fail after bounded retries");
+        assert!(pre_send, "connect refusal must remain classified pre-send");
+        assert_eq!(err.code, "engine_protocol");
+        assert!(err.message.contains("no request was sent"));
+        let _ = std::fs::remove_file(&dead_path);
+
+        let transient_path = std::env::temp_dir().join(format!("hc-retry-{suffix}.sock"));
+        let replacement_path = std::env::temp_dir().join(format!("hc-retry-rep-{suffix}.sock"));
+        let _ = std::fs::remove_file(&transient_path);
+        let _ = std::fs::remove_file(&replacement_path);
+        // Bind and drop so connect(2) returns ECONNREFUSED until the atomic rename swaps in
+        // a live listener with no ENOENT window.
+        drop(UnixListener::bind(&transient_path).unwrap());
+
+        let transient_for_thread = transient_path.clone();
+        let replacement_for_thread = replacement_path.clone();
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&replacement_for_thread).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::rename(&replacement_for_thread, &transient_for_thread).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf);
+            let body = "OK";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes());
+        });
+
+        let transport = Transport::new(&transient_path, Duration::from_secs(2)).unwrap();
+        let bytes = transport
+            .request_bytes_until(Method::GET, "/_ping", None, None)
+            .expect("transient ECONNREFUSED must recover within pre-send backoff");
+        assert_eq!(bytes, b"OK");
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&transient_path);
+        let _ = std::fs::remove_file(&replacement_path);
     }
 }
 

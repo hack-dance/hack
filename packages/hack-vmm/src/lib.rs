@@ -34,6 +34,7 @@ use std::{fmt, path::PathBuf};
 
 pub mod config;
 pub mod control_client;
+pub mod fs_watch;
 pub mod initramfs;
 pub mod krun;
 pub mod live_boot;

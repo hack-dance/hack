@@ -859,6 +859,60 @@ fn status_reports_unknown_when_the_self_test_does_not_answer_in_time() {
     }
 }
 
+#[test]
+fn status_caches_definitive_method_but_never_caches_timeouts() {
+    use std::sync::atomic::AtomicUsize;
+
+    let cache = std::sync::OnceLock::new();
+    let flag = own_flag();
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // A transient timeout reports unknown and must NOT populate the cache.
+    let (release, released) = mpsc::channel::<()>();
+    let calls_stalled = Arc::clone(&calls);
+    let stalled = move || {
+        calls_stalled.fetch_add(1, Ordering::SeqCst);
+        let _ = released.recv();
+        Method::InProcess
+    };
+    let timed_out = cached_answer_within(&cache, stalled, Duration::from_millis(10), flag);
+    assert_eq!(timed_out.method, MethodName::Unknown);
+    assert!(cache.get().is_none());
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now();
+    while flag.load(Ordering::SeqCst) {
+        assert!(deadline.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // The first definitive answer populates the cache; subsequent calls never re-run the test.
+    let calls_ok = Arc::clone(&calls);
+    let first = cached_answer_within(
+        &cache,
+        move || {
+            calls_ok.fetch_add(1, Ordering::SeqCst);
+            Method::InProcess
+        },
+        LOADED_HOST_SCAN_WAIT,
+        flag,
+    );
+    assert_eq!(first, Method::InProcess.into());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let calls_cached = Arc::clone(&calls);
+    let second = cached_answer_within(
+        &cache,
+        move || {
+            calls_cached.fetch_add(1, Ordering::SeqCst);
+            Method::Lsof(Fallback::SelfTestFailed)
+        },
+        Duration::from_millis(1),
+        flag,
+    );
+    assert_eq!(second, Method::InProcess.into());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 /// A host scan that must be left to `lsof` is: the `lsof` child answers, and what it
 /// lists is the result.
 #[test]

@@ -78,6 +78,41 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
+/// A store opened through a symlinked root (macOS `/var` -> `/private/var` temp dirs) must
+/// canonicalize its root so every blob path it returns is canonical.
+#[cfg(unix)]
+#[test]
+fn open_canonicalizes_symlinked_root_so_blob_paths_are_canonical() {
+    let real = temp_store_dir("symlinked-root-real");
+    let alias = real.with_file_name(format!(
+        "{}-alias",
+        real.file_name().unwrap().to_string_lossy()
+    ));
+    let _ = fs::remove_file(&alias);
+    std::os::unix::fs::symlink(&real, &alias).expect("create symlinked store root");
+
+    let store = ErofsLayerStore::open(&alias).expect("open store through symlinked root");
+    let canonical_root = fs::canonicalize(&real).unwrap();
+    assert_eq!(store.root(), canonical_root.as_path());
+
+    let tar = build_layer_tar(&[("etc/canonical.txt", b"canonical\n")]);
+    let diff_id = sha256_digest(&tar);
+    let mut req = IngestLayerRequest::new("img:ghcr.io/hack/canonical@sha256:root");
+    req.expected_diff_id = Some(diff_id.clone());
+    let res = store
+        .ingest_layer_stream(&tar[..], &req)
+        .expect("ingest layer through symlinked root");
+
+    assert!(res.blob_path.starts_with(&canonical_root));
+    assert_eq!(res.blob_path, fs::canonicalize(&res.blob_path).unwrap());
+    let (_, looked_up) = store.get_layer(&diff_id).unwrap().expect("layer indexed");
+    assert_eq!(looked_up, res.blob_path);
+    assert_eq!(store.blob_path(&diff_id).unwrap(), res.blob_path);
+
+    let _ = fs::remove_file(&alias);
+    let _ = fs::remove_dir_all(&real);
+}
+
 #[test]
 fn end_to_end_oci_gzip_zstd_to_erofs_to_container_runtime_and_gc() {
     let root = temp_store_dir("e2e-flow");

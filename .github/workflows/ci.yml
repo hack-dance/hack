@@ -67,7 +67,9 @@ jobs:
       ci_evidence: ${{ steps.scope.outputs.ci_evidence }}
       docker_suite: ${{ steps.scope.outputs.docker_suite }}
       resource_e2e: ${{ steps.scope.outputs.resource_e2e }}
-      guest_hosts: ${{ steps.scope.outputs.defer_macos == 'true' && '[{"os":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest"},{"os":"macos-latest"}]' }}
+      # Guest crate changes keep the macOS guest-protocol leg even when the PR defers macOS.
+      guest_hosts: ${{ (steps.scope.outputs.defer_macos == 'true' && steps.scope.outputs.guest_macos != 'true') && '[{"os":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest"},{"os":"macos-latest"}]' }}
+      guest_macos: ${{ steps.scope.outputs.guest_macos }}
       defer_macos: ${{ steps.scope.outputs.defer_macos }}
       build_smoke: ${{ steps.scope.outputs.build_smoke }}
     steps:
@@ -104,6 +106,7 @@ jobs:
           linux_rust=false
           relocated_cli=false
           resource_e2e=false
+          guest_crates=false
           base=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             parents=$(git rev-list --parents -n 1 HEAD) || parents=""
@@ -150,6 +153,11 @@ jobs:
                     linux_rust=true ;;
                 esac
                 case "$path" in
+                  packages/hack-vmm/*.md|packages/hack-image-store/*.md|packages/hack-vm-protocol/*.md) ;;
+                  packages/hack-vmm/*|packages/hack-image-store/*|packages/hack-vm-protocol/*)
+                    guest_crates=true ;;
+                esac
+                case "$path" in
                   scripts/*|.github/*|docker/*|devcontainer/*|tests/preload.ts|tests/helpers/*|src/lib/guards.ts|src/lib/cli-result.ts|\
                   package.json|*/package.json|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|\
                   rust-toolchain|*/rust-toolchain|rust-toolchain.toml|*/rust-toolchain.toml|\
@@ -184,11 +192,13 @@ jobs:
             shards='[1,2,3,4,5,6,7,8]'
             draft=false
             defer_macos=false
+            guest_macos=true
             # Qualify the exact queue tree with the full Linux tiers.
             if [ "$EVENT_NAME" = "merge_group" ]; then
               compiler='[{"os":"ubuntu-latest","platform":"linux","arch":"x64"},{"os":"ubuntu-24.04-arm","platform":"linux","arch":"arm64"}]'
               shards='[5,6,7,8]'
               defer_macos=true
+              guest_macos=false
             fi
             if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
               draft=true; compiler='[]'; native=false; shards='[5,6,7,8]'
@@ -210,6 +220,7 @@ jobs:
           ci_evidence=$evidence
           docker_suite=true
           defer_macos=$defer_macos
+          guest_macos=$guest_macos
           build_smoke=true
           EOF
             echo 'Full selection: main, explicit dispatch, protected input, unavailable diff, or policy bootstrap. Intel runs for main and explicit dispatch.' >> "$GITHUB_STEP_SUMMARY"
@@ -256,11 +267,15 @@ jobs:
                 printf 'compiler_hosts=%s\n' "$compiler" >> "$GITHUB_OUTPUT"
               fi
             fi
+            # Guest crate changes keep macOS guest-protocol on ready PRs, labeled or not.
+            guest_macos=$mac
+            if [ "$PR_DRAFT" != "true" ] && [ "$guest_crates" = "true" ]; then guest_macos=true; fi
+            printf 'guest_macos=%s\n' "$guest_macos" >> "$GITHUB_OUTPUT"
             if [ "$e2e" != "true" ]; then echo 'docker_suite=false' >> "$GITHUB_OUTPUT"; fi
             printf 'build_smoke=%s\n' "$builds" >> "$GITHUB_OUTPUT"
-            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full; changes to hack-vmm, hack-image-store or hack-vm-protocol keep the macOS guest-protocol leg regardless. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
           elif [ "$EVENT_NAME" != "merge_group" ]; then
-            printf 'defer_macos=false\nbuild_smoke=true\n' >> "$GITHUB_OUTPUT"
+            printf 'defer_macos=false\nguest_macos=true\nbuild_smoke=true\n' >> "$GITHUB_OUTPUT"
           fi
 
   config-compiler:
@@ -383,9 +398,10 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.build_smoke == 'true' }}
     runs-on: ubuntu-latest
-    # About 3x the p95 (298s) of the last 10 completed runs (HACK-2309); the
-    # old 5-minute limit cancelled full release runs at their normal length.
-    timeout-minutes: 15
+    # The model checks grew to about 14 minutes with the Stack B models
+    # (Dec 8 2026), so 15 minutes cancelled full runs whose steps all passed.
+    # 30 minutes leaves about 2x headroom (HACK-2309).
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:

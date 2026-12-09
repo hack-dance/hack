@@ -23,7 +23,7 @@ whose base is not `main`, including missing diffs or unavailable base policy.
 One exception keeps a macOS leg without a label: a ready PR that changes a
 non-Markdown file under `packages/hack-vmm/`, `packages/hack-image-store/` or
 `packages/hack-vm-protocol/` runs the guest-protocol job on both Ubuntu and
-macOS (the `guest_macos` output; HACK-3131). Only that job widens; the macOS
+macOS (the `guest_macos` output). Only that job widens; the macOS
 unit pool, native compiler hosts and Candidate core stay deferred, and drafts
 stay light. The required `test` fan-in is unchanged.
 Ready PRs targeting `main` retain the full tier, including the Intel compiler.

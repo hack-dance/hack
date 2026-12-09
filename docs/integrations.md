@@ -161,8 +161,8 @@ keep an existing `hack mcp install` entry, if you used it.
 
 ## Onboarding a project
 
-`hack agent onboard` prints an onboarding prompt for an existing repository, and
-`hack init --with claude|codex` hands a new project's setup to the selected agent.
+`hack agent onboard` prints an onboarding prompt for an existing Compose repository, and
+`hack init --compose --with claude|codex` hands a new Compose-format project's setup to the selected agent.
 Both describe the work to do; neither installs skills or edits client
 configuration. The plugin's `hack-init` skill asks the CLI for the same prompt. See
 [Agent-first setup](guides/agent-first-setup.md).

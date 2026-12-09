@@ -431,6 +431,38 @@ pub(super) fn secure_provider_sockets(
     Ok(())
 }
 
+/// The lease-free form of [`secure_provider_sockets`]: verifies the provider's own sockets
+/// without repairing modes. Refuses when any present required provider socket is not a private
+/// owned single-link socket, or when any present optional provider socket is an owned
+/// single-link socket whose mode still needs repair.
+pub(super) fn observe_provider_sockets(directory: &std::path::Path) -> Result<(), CandidateError> {
+    let directory = private_directory(directory)?;
+    for name in PROVIDER_SOCKETS {
+        let entry_name = std::ffi::CString::new(name).expect("fixed socket name");
+        if let Some(stat) = entry(&directory, &entry_name)? {
+            if !observe_socket(stat)? {
+                return Err(socket_identity());
+            }
+        }
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    for name in OTHER_PROVIDER_SOCKETS {
+        let entry_name = std::ffi::CString::new(name).expect("fixed socket name");
+        let Some(stat) = entry(&directory, &entry_name)? else {
+            continue;
+        };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || stat.st_uid != uid || stat.st_nlink != 1
+        {
+            continue;
+        }
+        if !observe_socket(stat)? {
+            return Err(socket_identity());
+        }
+    }
+    Ok(())
+}
+
 /// Fresh-boot wait for the whole socket set: a fixed base plus one second per slot.
 /// Each slot is bound by its own SmolVM expose thread after guest-ready, so a larger
 /// pool needs longer on a slow first boot (HACK-2341: 10 slots missed a flat 10 s).

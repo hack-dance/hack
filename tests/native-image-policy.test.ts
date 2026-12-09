@@ -3,7 +3,7 @@ import { nativeImagePolicyArgs } from "../src/backends/native-image-policy.ts";
 import { admitNativeProjectImages } from "../src/backends/native-project-image-admission.ts";
 import type { invokeNativeRuntime } from "../src/backends/native-runtime-client.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
-import { HackCliError } from "../src/lib/cli-result.ts";
+import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
 
 const runtime = { binary: "/fixture/hack-native", home: "/fixture/home" };
 
@@ -61,46 +61,74 @@ test("invalid image policy settings refuse with a value-free configuration error
   }
 });
 
-test("admission accepts any admitted registry kind and forwards the policy flags", async () => {
-  const requests: string[][] = [];
+test("admission batches multiple references in one call and forwards policy flags", async () => {
+  const requests: { args: string[]; input?: string }[] = [];
   const invoke = (async (request) => {
-    requests.push([...request.args]);
-    const reference = String(request.args[3]);
-    return {
+    requests.push({
+      args: [...request.args],
+      input: request.privateInput
+        ? new TextDecoder().decode(request.privateInput)
+        : undefined,
+    });
+    const references = JSON.parse(
+      new TextDecoder().decode(request.privateInput)
+    ) as string[];
+    return references.map((reference) => ({
       reference,
       kind: reference.startsWith("ghcr.io/") ? "registry" : "docker_hub",
-    };
+    }));
   }) as typeof invokeNativeRuntime;
-  await admitNativeProjectImages({
+  const admitted = await admitNativeProjectImages({
     runtime,
     projectRoot: "/fixture/project",
     specs: {
       web: { image: "ghcr.io/org/app:1" },
       worker: { image: "alpine:3.21" },
+      duplicate: { image: "alpine:3.21" },
       pinned: { image: `sha256:${"e".repeat(64)}` },
     },
     invoke,
     env: { HACK_NATIVE_LOCAL_REGISTRIES: "http://localhost:5000" },
   });
   expect(requests).toEqual([
-    [
-      "runtime",
-      "admit-image",
-      "--reference",
-      "ghcr.io/org/app:1",
-      "--json",
-      "--allow-local-registry",
-      "http://localhost:5000",
-    ],
-    [
-      "runtime",
-      "admit-image",
-      "--reference",
-      "alpine:3.21",
-      "--json",
-      "--allow-local-registry",
-      "http://localhost:5000",
-    ],
+    {
+      args: [
+        "runtime",
+        "admit-images",
+        "--json",
+        "--allow-local-registry",
+        "http://localhost:5000",
+      ],
+      input: JSON.stringify(["ghcr.io/org/app:1", "alpine:3.21"]),
+    },
+  ]);
+  expect([...admitted.entries()]).toEqual([
+    ["ghcr.io/org/app:1", "ghcr.io/org/app:1"],
+    ["alpine:3.21", "alpine:3.21"],
+  ]);
+});
+
+test("single unique image reference uses runtime admit-image for backward compatibility", async () => {
+  const requests: string[][] = [];
+  const invoke = (async (request) => {
+    requests.push([...request.args]);
+    return { reference: "docker.io/library/alpine:3.21", kind: "docker_hub" };
+  }) as typeof invokeNativeRuntime;
+  const admitted = await admitNativeProjectImages({
+    runtime,
+    projectRoot: "/fixture/project",
+    specs: {
+      web: { image: "alpine:3.21" },
+      worker: { image: "alpine:3.21" },
+    },
+    invoke,
+    env: {},
+  });
+  expect(requests).toEqual([
+    ["runtime", "admit-image", "--reference", "alpine:3.21", "--json"],
+  ]);
+  expect([...admitted.entries()]).toEqual([
+    ["alpine:3.21", "docker.io/library/alpine:3.21"],
   ]);
 });
 
@@ -138,16 +166,21 @@ test("a zero-second tag lifetime explicitly refreshes on ordinary starts", () =>
   ).toThrow(HackCliError);
 });
 
-test("image admission runs unique references concurrently and preserves first-reference error order", async () => {
-  let active = 0;
-  let maxActive = 0;
-  const invoke = (async (request: { readonly args: readonly string[] }) => {
-    const reference = request.args[3] ?? "";
-    active += 1;
-    maxActive = Math.max(maxActive, active);
-    await Bun.sleep(reference === "postgres:17-alpine" ? 25 : 5);
-    active -= 1;
-    return { reference: `canonical/${reference}`, kind: "docker_hub" };
+test("batch admission collapses unique references into one request and rejects malformed replies", async () => {
+  let calls = 0;
+  const invoke = (async (request: {
+    readonly args: readonly string[];
+    readonly privateInput?: Uint8Array;
+  }) => {
+    calls += 1;
+    expect(request.args).toEqual(["runtime", "admit-images", "--json"]);
+    const references = JSON.parse(
+      new TextDecoder().decode(request.privateInput)
+    ) as string[];
+    return references.map((reference) => ({
+      reference: `canonical/${reference}`,
+      kind: "docker_hub",
+    }));
   }) as typeof invokeNativeRuntime;
   const admitted = await admitNativeProjectImages({
     runtime,
@@ -160,30 +193,24 @@ test("image admission runs unique references concurrently and preserves first-re
     invoke,
     env: {},
   });
-  expect(maxActive).toBe(3);
+  expect(calls).toBe(1);
   expect([...admitted.entries()]).toEqual([
     ["postgres:17-alpine", "canonical/postgres:17-alpine"],
     ["redis:8-alpine", "canonical/redis:8-alpine"],
     ["oven/bun:1.4.4-alpine", "canonical/oven/bun:1.4.4-alpine"],
   ]);
 
-  const firstErr = new Error("first-reference-error");
-  const secondErr = new Error("second-reference-error");
-  const failing = (async (request: { readonly args: readonly string[] }) => {
-    const reference = request.args[3] ?? "";
-    if (reference === "a:1") {
-      await Bun.sleep(20);
-      throw firstErr;
-    }
-    throw secondErr;
-  }) as typeof invokeNativeRuntime;
+  // Mismatched batch response length is rejected closed.
+  const truncated = (async () => [
+    { reference: "canonical/a:1", kind: "docker_hub" },
+  ]) as typeof invokeNativeRuntime;
   await expect(
     admitNativeProjectImages({
       runtime,
       projectRoot: "/fixture/project",
       specs: { first: { image: "a:1" }, second: { image: "b:2" } },
-      invoke: failing,
+      invoke: truncated,
       env: {},
     })
-  ).rejects.toBe(firstErr);
+  ).rejects.toThrow(ClosedCliError);
 });

@@ -150,7 +150,21 @@ pub(super) fn resume(
     verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
 ) -> Result<RuntimeStatus, CandidateError> {
     let lock = startup_lease(&root(candidate), START_LEASE_WAIT)?;
-    resume_leased(candidate, running, request, &lock, verify_retained)
+    resume_leased_inner(candidate, running, request, &lock, verify_retained, true)
+}
+
+/// Strictly read-only variant of [`resume`] for resident-service `runtime.up_warm`
+/// probes: never repairs sockets, never restores released aliases, and never writes
+/// tree witnesses. If any repair or durable write would be required, it refuses so
+/// the caller falls back to full one-shot `runtime up`.
+pub(super) fn resume_read_only(
+    candidate: &Candidate,
+    running: Running,
+    request: &StartRequest<'_>,
+    verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
+) -> Result<RuntimeStatus, CandidateError> {
+    let lock = state::Lock::acquire_existing_waiting(&root(candidate), START_LEASE_WAIT)?;
+    resume_leased_inner(candidate, running, request, &lock, verify_retained, false)
 }
 
 /// [`resume`] under a startup lease the caller already holds: a boot that waited for the
@@ -163,7 +177,20 @@ pub(super) fn resume_leased(
     lock: &state::Lock,
     verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
 ) -> Result<RuntimeStatus, CandidateError> {
-    restore_released_short_home(candidate)?;
+    resume_leased_inner(candidate, running, request, lock, verify_retained, true)
+}
+
+fn resume_leased_inner(
+    candidate: &Candidate,
+    running: Running,
+    request: &StartRequest<'_>,
+    lock: &state::Lock,
+    verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
+    allow_writes: bool,
+) -> Result<RuntimeStatus, CandidateError> {
+    if allow_writes {
+        restore_released_short_home(candidate)?;
+    }
     verify_retained(lock)?;
     super::super::network_update::require_complete(candidate)?;
     super::super::share_update::require_complete(candidate)?;
@@ -176,19 +203,25 @@ pub(super) fn resume_leased(
     verify_running(candidate, &owner)?;
     request.check_bridge_registry(candidate, &owner)?;
     super::super::dependency_socket::verify(candidate, &owner)?;
-    verify_trees(candidate, &owner, lock)?;
+    verify_trees(candidate, &owner, lock, allow_writes)?;
     super::super::network_tools::verify(candidate)?;
     verify_retained(lock)?;
-    audit_boot(candidate, &owner)?;
+    if allow_writes {
+        audit_boot(candidate, &owner)?;
+    } else {
+        audit_with(candidate, &owner, Repair::Observe, &mut Vec::new())?;
+    }
+    memory_return::require_settled_for_admission(&root(candidate), &owner, allow_writes)?;
     status(candidate)
 }
 
 /// Provider trees of a running pool: the cheap witness check, or a content proof that then
-/// refreshes the witness for this provider process under the lease.
+/// refreshes the witness for this provider process under the lease (when `allow_writes` is true).
 fn verify_trees(
     candidate: &Candidate,
     owner: &Owner,
     lease: &state::Lock,
+    allow_writes: bool,
 ) -> Result<(), CandidateError> {
     let process = owner.process.as_ref().ok_or_else(changed)?;
     let pins = [
@@ -269,7 +302,7 @@ fn verify_trees(
             content: anchor,
         },
     );
-    if reproven && qualified && super::witness_qualified(candidate) {
+    if allow_writes && reproven && qualified && super::witness_qualified(candidate) {
         // Best effort, as at boot: without a witness the next command proves by content.
         let _ = tree_witness::record(candidate, lease, process, proven);
     }

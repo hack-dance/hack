@@ -8,6 +8,7 @@ import {
   ensureDir,
   pathExists,
   readTextFile,
+  writeTextFileAtomicIfChanged,
   writeTextFileIfChanged,
 } from "./fs.ts";
 import { isRecord } from "./guards.ts";
@@ -494,7 +495,12 @@ export async function resolveDependencyCacheOverride(opts: {
     internalDir,
     "compose.dependencies.override.yml"
   );
-  await writeTextFileIfChanged(overridePath, YAML.stringify(override), 0o600);
+  await writeTextFileAtomicIfChanged(overridePath, YAML.stringify(override), {
+    createMode: 0o600,
+    tightenExisting: true,
+    noFollowTarget: true,
+    staging: "sibling",
+  });
   return {
     overridePath,
     fingerprint,

@@ -389,3 +389,9 @@ test("guidance describes both engines and both project formats without stale nam
   expect(formats).toContain("default for `hack init`");
   expect(formats).toContain("`hack init --compose`");
 });
+
+test("every agent surface instructs agents not to read generated env/override files and to use hack env explain (HACK-3259)", () => {
+  for (const rendered of Object.values(RENDERED_SURFACES)) {
+    expect(rendered).toContain("do not read them; use `hack env explain`");
+  }
+});

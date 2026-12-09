@@ -63,6 +63,9 @@ import {
 type Holds =
   | "machine-local env values"
   | "plaintext env values"
+  | "generated env state"
+  | "generated Compose env override"
+  | "generated Compose override"
   | "the project env key"
   | "an encrypted secret store"
   | "an encrypted store key";
@@ -262,6 +265,11 @@ function rawShown(
   return isOutside(rel) ? path : rel;
 }
 
+const GENERATED_ENV_STATE_FILE = ".env.state.json";
+const GENERATED_COMPOSE_ENV_OVERRIDE =
+  /^(?:(?:compose\.env|foreground-env\.[0-9a-f]{64})\.override|compose\.remote\.override\.[^/]+)\.yml$/;
+const GENERATED_COMPOSE_OVERRIDE = /^compose(?:\.[^/]+)?\.override\.yml$/;
+
 /** What a file in `.hack` holds, or null when it holds no env values. */
 function holdsForProjectFile(name: string): Holds | null {
   if (LOCAL_LAYER.test(name)) {
@@ -271,6 +279,42 @@ function holdsForProjectFile(name: string): Holds | null {
     return "plaintext env values";
   }
   return null;
+}
+
+/** What a generated Compose override file in `.hack/.internal` or `.hack/.branch` holds. */
+function holdsForGeneratedComposeOverride(name: string): Holds | null {
+  if (GENERATED_COMPOSE_ENV_OVERRIDE.test(name)) {
+    return "generated Compose env override";
+  }
+  if (GENERATED_COMPOSE_OVERRIDE.test(name)) {
+    return "generated Compose override";
+  }
+  return null;
+}
+
+/** Lists generated override candidates in a real (non-symlink) subdirectory of `.hack`. */
+async function generatedOverrideCandidates(opts: {
+  readonly directory: string;
+}): Promise<Candidate[]> {
+  const stats = await lstat(opts.directory).catch(() => null);
+  if (!(stats?.isDirectory() && !stats.isSymbolicLink())) {
+    return [];
+  }
+  const names = await readdir(opts.directory).catch(() => [] as string[]);
+  return names.flatMap((name): Candidate[] => {
+    const holds = holdsForGeneratedComposeOverride(name);
+    return holds
+      ? [
+          {
+            path: join(opts.directory, name),
+            holds,
+            // Managed gitignore/info-exclude checks handle `.internal/` and `.branch/`;
+            // secrets-hygiene here checks and repairs only file permissions and links.
+            ignore: null,
+          },
+        ]
+      : [];
+  });
 }
 
 async function projectCandidates(opts: {
@@ -284,6 +328,15 @@ async function projectCandidates(opts: {
     ? await readdir(projectDir).catch(() => [] as string[])
     : [];
   const candidates: Candidate[] = names.flatMap((name): Candidate[] => {
+    if (name === GENERATED_ENV_STATE_FILE) {
+      return [
+        {
+          path: join(projectDir, name),
+          holds: "generated env state",
+          ignore: null,
+        },
+      ];
+    }
     const holds = holdsForProjectFile(name);
     return holds
       ? [
@@ -299,6 +352,16 @@ async function projectCandidates(opts: {
         ]
       : [];
   });
+  if (opts.inspectProjectDir) {
+    candidates.push(
+      ...(await generatedOverrideCandidates({
+        directory: join(projectDir, ".internal"),
+      })),
+      ...(await generatedOverrideCandidates({
+        directory: join(projectDir, ".branch"),
+      }))
+    );
+  }
   candidates.push({
     path: join(projectRoot, PROJECT_ENV_KEY_FILENAME),
     holds: "the project env key",

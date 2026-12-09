@@ -2,9 +2,8 @@
 
 > Contributor reference: this page documents the frozen internal benchmark protocol for Hack contributors rather than end-user CLI workflows.
 
-This page freezes revision 1 of the protocol for the v5 matched application benchmark
-(tracked under HACK-1169). It fixes the artifacts, host, workloads,
-capacities, cache classes, run order, sample counts, observer accounting and budgets
+This page freezes revision 1 of the protocol for the v5 matched application benchmark.
+It fixes the artifacts, host, workloads, capacities, cache classes, run order, sample counts, observer accounting and budgets
 **before** any trial runs. It records no results. No performance or resource claim
 follows from this page.
 

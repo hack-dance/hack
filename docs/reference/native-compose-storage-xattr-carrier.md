@@ -235,7 +235,7 @@ both again. It is accepted only when the two lists are identical, so every
 container that could hold the volume was present, and was read, between them.
 
 On an engine where other projects start and remove containers, a list often
-differs although nothing touched this project (HACK-3025). The read then discards
+differs although nothing touched this project. The read then discards
 everything it saw and starts again from the engine identity, up to eight attempts
 in all. The rule that accepts a read is unchanged: each attempt is a complete
 read between two identical lists, and a repeat keeps nothing from a discarded
@@ -260,7 +260,7 @@ attempt is not observed; that was already so for one removed just before the
 read began. The repeat adds at most seven further reads to one observation, and
 all of them count against the same carrier deadline. A refusal after the helper
 intent is written still leaves the project pending, like any other carrier
-refusal (HACK-3018). The model is
+refusal. The model is
 [native-storage-holder-read](../../tests/models/tla/native-storage-holder-read/HolderRead.tla);
 see [the coverage map](v5-model-coverage.md).
 
@@ -488,17 +488,17 @@ Budgets are layered and all finite:
   Earlier fixed caps (15 seconds for reads, target observation and helper
   create/start; 10 seconds for cleanup) refused healthy `docker start -ai`
   helpers on loaded hosted runners as `storage-helper-start`/`probe-timeout`
-  while most of the 90-second budget remained (HACK-1369). A timeout that ends
+  while most of the 90-second budget remained. A timeout that ends
   before the carrier's deadline still reports `probe-timeout`; one that reaches
   it reports `storage-budget`. A hung volume create or helper create/start is
   bounded only by the carrier's remaining budget, so it always reports
   `storage-budget` (for a start, `storage-helper-start`/`storage-budget`), never
-  `probe-timeout`: the remedy is the storage budget the summary names
-  (HACK-1459). A recorded command's 15-second settlement budget
+  `probe-timeout`: the remedy is the storage budget the summary names.
+  A recorded command's 15-second settlement budget
   follows its exit.
 - An unrecorded command (an identity read or a legacy root/seed command) waits
   at most three seconds for its process group to become absent after exit,
-  including while the group probe answers EPERM (HACK-1463). Like
+  including while the group probe answers EPERM. Like
   the handshake and settlement budgets, this deadline is monotonic
   (`performance.now`), so a wall-clock step cannot shorten or extend it.
   Exhaustion refuses as `probe-budget`.

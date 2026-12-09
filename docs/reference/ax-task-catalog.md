@@ -212,7 +212,7 @@ envelope. `data` is `null` when the output does not match this contract.
           { "path": ".hack/toolchain/run.sh", "sha256": "<sha256 of the file>" },
           { "path": "package.json", "pointer": "/scripts/check", "sha256": "<sha256 of the canonical JSON value>" }
         ],
-        "review": "HACK-1157"
+        "review": "Reviewed with the repository check script."
       }
     }
   ]

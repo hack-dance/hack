@@ -144,8 +144,8 @@ operation deadline and cancellation owner. Failure, drift, cancellation or
 unverified final readiness retains the pending journal; only explicit verified
 stop recovery can clear it. A retained operation that reaches its caller deadline
 refuses with its own fixed message ("reached its caller deadline"), not the
-source-or-binding-changed message, which only an observed drift issues
-(HACK-1340). `hack up`, `hack down` and `config adopt --stop` pass the Compose
+source-or-binding-changed message, which only an observed drift issues.
+`hack up`, `hack down` and `config adopt --stop` pass the Compose
 startup budget as that deadline. Every adopted project command (`up --detach`,
 `restart`, `down`, `ps`, `logs`, `exec`) starts one such deadline before it opens the
 store, and each store inspection phase takes the time it has left, capped at 60
@@ -153,7 +153,7 @@ seconds, instead of a fixed 15-second clock. Publication file moves, rollback
 restoration and scoped routing revalidation retain that live remaining budget;
 copying their operation context cannot restore time already spent. When that deadline expires the command
 returns `E_STARTUP_TIMEOUT` with the "reached its caller deadline" message, not
-`E_CONFIG_INVALID` (HACK-1458). An expiry-driven signal abort keeps that timeout
+`E_CONFIG_INVALID`. An expiry-driven signal abort keeps that timeout
 classification even if its timer fires in the last rounded millisecond. A timed-out
 engine inspection also keeps the timeout classification when no aggregate caller
 deadline was supplied. A caller's SIGINT or SIGTERM cancellation returns `E_CANCELLED`
@@ -432,8 +432,8 @@ publication before it can select ancestor Compose inputs or write legacy files.
 An active adopted receipt remains a selection boundary even if its candidate is
 removed; a missing candidate refuses execution.
 
-The published candidate is pinned by its content, not only its inode
-(HACK-2905). A save that leaves the bytes identical, such as an editor's
+The published candidate is pinned by its content, not only its inode.
+A save that leaves the bytes identical, such as an editor's
 rename-over save, is accepted: the next locked operation (`hack up`, `down`,
 `exec`, `--rollback`) re-pins the new device and inode in the receipt, with the
 same atomic journal write, after re-reading both under the mutation lock. The
@@ -589,7 +589,7 @@ literal values (a preparation an earlier version made), `--recover --stop`
 publication and `--recover` switch completion refuse at the `publication-inputs`
 boundary with the closed `literal-env-override` reason, before any original moves.
 The switch stays journaled and the fixed message names
-`hack config adopt --recover --rollback`; rollback stays allowed (HACK-1318).
+`hack config adopt --recover --rollback`; rollback stays allowed.
 A repeated `--recover --stop` after that refusal does not reach the publication
 boundary again: the switch is already journaled, so the retried preparation stop
 refuses it as a pending publication with the generic `E_LEGACY_ADOPTION_BUSY`
@@ -599,12 +599,12 @@ diagnostic; the literal-env message appears only on the first refusal. Plain
 override, so whenever `hack config adopt` refuses as busy over a pending switch
 its message adds the step that state accepts: `--recover --rollback` when the
 bound override holds literal values, otherwise `--recover` to complete or
-`--recover --rollback` to restore (HACK-1414). Once the switch's rollback is
+`--recover --rollback` to restore. Once the switch's rollback is
 journaled (`rolling-back`, an interrupted rollback), plain `--recover` refuses
 whatever the override holds, so the message names only `--recover --rollback`
-to finish restoring the originals (HACK-1427).
+to finish restoring the originals.
 
-#### Rollback releases the generated env override (HACK-1437)
+#### Rollback releases the generated env override
 
 A saved read binds each generated override in `.hack/.internal` by its exact
 bytes and file identity: device, inode, mode, link count, size, owner, mtime
@@ -656,7 +656,7 @@ keeps the journal and recovery evidence for inspection.
 
 `hack doctor` reports the pinned literal override and names the first command the
 pending state accepts, since `hack down` and plain `--rollback` refuse in every
-pending state (HACK-1391, HACK-1414):
+pending state:
 
 - A pending switch: `hack config adopt --recover --rollback`.
 - An interrupted preparation stop (before any switch, so `--recover --rollback`
@@ -758,7 +758,7 @@ Use the same prerequisites and flags as above with
 `--only=native-compose-adoption-managed-worktrees`. Registration and synthetic
 fixture controls do not establish a live pass.
 
-### Hack's internal Compose override from `hack up` (HACK-2967)
+### Hack's internal Compose override from `hack up`
 
 On the Compose backend `hack up` may pass one more Compose file that lives
 outside the project: Hack's internal override,
@@ -780,7 +780,7 @@ Adoption now accepts that one file at that one place:
   the env override. Each of the last three may be absent. Another file, another
   project's stored override, a different order or a file the containers record
   but verification did not expect still refuses.
-- **Local CA mounts (HACK-2982).** Once the local CA has been exported to
+- **Local CA mounts.** Once the local CA has been exported to
   Hack's home (`hack global install` on macOS, `hack global trust` or
   `hack global ca`), the internal override also mounts it read-only into every
   service at `/etc/hack/ca/caddy-local-authority.crt`, and the trust bundle at
@@ -824,8 +824,8 @@ Adoption now accepts that one file at that one place:
   names no deadline of its own, and that clock used to be the 15-second
   default of a single check phase. A routed rollback repeats its ownership
   checks around every routing proof (about 1,500 engine reads for the
-  two-service test fixture then, about 740 since HACK-2981 and about 675
-  since HACK-2986; see "Engine reads in a routed adoption"), so on a real
+  two-service test fixture then, about 740 after the first read reduction and
+  about 675 after the second; see "Engine reads in a routed adoption"), so on a real
   engine it ran out of time with
   nothing changed: `hack config adopt --rollback` failed with the caller
   deadline message or, when the clock ran out inside the routing proof, with
@@ -960,7 +960,7 @@ coordinated Docker lane, select it using the same prerequisites above and
 `--only=native-compose-adoption-routing-worktrees`. Its source and pure controls
 are separate from a completed live TLS/SQL run.
 
-### Engine reads in a routed adoption (HACK-2981)
+### Engine reads in a routed adoption
 
 A routed command repeats its ownership reads around every routing proof, and
 each read is one Docker CLI call. Four changes lower the number of reads. None
@@ -1030,7 +1030,7 @@ refused after 64 seconds. The publication part of `hack config adopt --stop`
 took at most 28 seconds of the same clock with that delay. These are single
 runs on one host. They show the direction, not a bound for another engine.
 
-The order of these proofs has a TLA+ model and state charts since HACK-2986;
+The order of these proofs has a TLA+ model and state charts;
 see the next section. The same test file checks these interleavings on a
 synthetic engine:
 
@@ -1056,9 +1056,9 @@ between the commit and the claim release beyond the existing handoff
 recovery tests, a second Hack process, and an engine slower than the
 measured delay.
 
-### Engine reads in a routed adoption, second pass (HACK-2986)
+### Engine reads in a routed adoption, second pass
 
-HACK-2981 left most of a routed command's time in complete ownership reads
+The first read reduction left most of a routed command's time in complete ownership reads
 that follow each other with nothing but Hack's own private steps between
 them. One rule removes the engine half of those reads:
 
@@ -1091,7 +1091,7 @@ generations (version 14) are affected; every other family reads as before.
    the complete read taken after the originals were restored.
 6. **Preparation.** Its rechecks keep their source, layout and projection
    checks only: the two after the baseline read, the one after the manifest
-   is written and, since HACK-2987, the one after the new claim is read back.
+   is written and, since the second pass, the one after the new claim is read back.
    Three complete reads remain: the baseline, the read before the generation
    folder and the route claim, and the store's read of the new generation
    before the receipt is saved. A dry run takes two complete reads, not four.
@@ -1102,7 +1102,7 @@ One read was a candidate and stays complete:
   `rolling-back` commit lies between rollback's first read and it, but it is
   the read nearest the restore of the original files.
 
-**The new route claim of a refused preparation (HACK-2987).** Preparation
+**The new route claim of a refused preparation.** Preparation
 acquires the new route claim before it writes the generation folder, and no
 receipt names that claim until the store saves the receipt as `prepared`.
 Only the claim attempt that acquired a claim can roll it back.
@@ -1137,7 +1137,7 @@ Docker reads per step of the two-service, one-route test fixture:
 
 `native-compose-adoption-routing-reads.test.ts` pins the "After" column as
 upper bounds; the saved read is pinned at exactly none. Preparation took 264
-until HACK-2987 reduced its last recheck.
+until the second pass reduced its last recheck.
 
 Docker calls and wall time per command of the `config-adopt-routed` Docker
 scenario on one private Linux engine, single runs. Since this change the
@@ -1240,7 +1240,7 @@ build adopts the project and this one runs and rolls it back. Not covered: a
 second Hack process, a process killed between steps (beyond the existing
 recovery tests), and a real engine slower than the measured delay.
 
-### The route claim store's read cost (HACK-2988)
+### The route claim store's read cost
 
 Each read of an adopted routed generation opens the route claim store once
 and checks its claims there. Before this change, opening the store ran mkdir
@@ -1282,7 +1282,7 @@ read, and each open checks every held directory again. The checks of the
 project folder, the folders above it, its `.git` marker and the adoption
 generation folder are a little under half. Neither is changed here.
 
-### Local checks in a read (HACK-2992)
+### Local checks in a read
 
 Between its Docker calls, a read of an adopted routed generation checks the
 project's folders, the saved generation, the receipt and the route claims.

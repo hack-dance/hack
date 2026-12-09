@@ -882,7 +882,7 @@ more changes that contract, not just its cost:
 
 Every command therefore still opens with a full proof.
 
-**Host-side store checks (HACK-1440).** Each proof step also rechecks the private
+**Host-side store checks.** Each proof step also rechecks the private
 store on the host: every held store directory gets an `lstat` identity, owner and mode
 check, plus a canonical-path check. One xattr-witness `up` made about 3,100 such
 rechecks. Two changes cut their file-system calls without dropping a check:

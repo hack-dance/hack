@@ -150,7 +150,7 @@ actual pre-spawn boundary after eleven helper calls rather than fourteen; it
 intercepts the workload there and does not qualify Docker execution or timing.
 Post-effect generation and final receipt proofs remain separate.
 
-## Seeding new storage from existing data (HACK-2905)
+## Seeding new storage from existing data
 
 `hack config adopt --finish` (wired in a later change) moves an adopted
 project's data into new Hack-owned volumes. The native owner side has two

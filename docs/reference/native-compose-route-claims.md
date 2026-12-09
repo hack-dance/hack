@@ -41,8 +41,7 @@ or public logs. `reopen(reference)` validates the saved reference and claims for
 saved operations without gaining live completion authority.
 `assertHeld(reference)` makes the same validation, also proves that every
 claim of the attempt is still active with its original token and inode, and
-returns the same attempt. A caller that needs both reads the journals once
-(HACK-2992).
+returns the same attempt. A caller that needs both reads the journals once.
 Issued attempts, references, anchors and hostname arrays are frozen. Live
 capabilities bind their originally issued reference separately from caller input;
 retargeting an object cannot complete another attempt. Operation options and proof
@@ -113,7 +112,7 @@ held one, at a canonical path, on both sides of the read.
 
 The cost of a read therefore follows the number of journal and claim files,
 plus a fixed number of full checks per operation. It does not grow with the
-number of files times the depth of the Hack home. Before HACK-2988 every file
+number of files times the depth of the Hack home. Previously, every file
 read ran two full checks, and a full check resolved every held directory.
 
 What changed in strength: the owner, mode and identity of the folders *above*
@@ -129,7 +128,7 @@ never syncs. A missing directory is created and synced with its parent at
 once. The directories an instance found existing are synced, each with its
 parent, before that instance's first write of any kind. A directory left by a
 writer that stopped between its mkdir and its sync is therefore durable
-before any record is linked into it. Before HACK-2988 every open ran mkdir on
+before any record is linked into it. Previously, every open ran mkdir on
 all eight directories and synced each with its parent: 16 syncs per open.
 
 Regressions in `tests/native-compose-route-claims.test.ts`:

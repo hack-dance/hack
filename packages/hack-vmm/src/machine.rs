@@ -2487,15 +2487,21 @@ fn stop_machine_locked(
     let was_running = verify_process_alive(state.pid, state.worker_start_token);
     let graceful = if was_running {
         let rpc_timeout = timeout.min(Duration::from_secs(2));
-        let shutdown_sent = if let Ok(stream) = connect_ready_agent(&state.agent_sock, rpc_timeout)
+        // The guest stops jobs and containers and syncs its disks before it replies,
+        // so a late or failed reply still means the guest may be shutting down:
+        // keep the full grace whenever the request was sent, and skip it only when
+        // no power-capable agent session existed.
+        let shutdown_requested = if let Ok(stream) =
+            connect_ready_agent(&state.agent_sock, rpc_timeout)
             && let Ok(mut session) = Session::negotiate(&stream, rpc_timeout)
             && session.has_capability(CAP_POWER)
         {
-            session.shutdown(true).is_ok()
+            let _ = session.shutdown(true);
+            true
         } else {
             false
         };
-        let grace = if shutdown_sent {
+        let grace = if shutdown_requested {
             timeout
         } else {
             Duration::ZERO

@@ -103,6 +103,8 @@ import { displayNativePs } from "./native-ps-display.ts";
 import {
   applyNativeBranchObservation,
   projectViewForBranch,
+  resolveBranchForProjectView,
+  resolveRawRequestedBranchFilter,
   resolveRequestedBranchFilter,
 } from "./projects-branch-filter.ts";
 
@@ -259,6 +261,7 @@ const handleProjects: CommandHandlerFor<typeof spec> = async ({
     throw new CliUsageError("--summary and --timings require --json.");
   }
   const branch = resolveRequestedBranchFilter(args.options.branch);
+  const rawBranch = resolveRawRequestedBranchFilter(args.options.branch);
   if (
     args.options.summary &&
     (args.options.meta || args.options.details || branch !== null)
@@ -280,6 +283,7 @@ const handleProjects: CommandHandlerFor<typeof spec> = async ({
     started,
     cwd: ctx.cwd,
     branch,
+    rawBranch,
     summary: args.options.summary === true,
     timings: args.options.timings === true,
     noDaemon:
@@ -594,6 +598,7 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
   args,
 }): Promise<number> => {
   const branch = resolveRequestedBranchFilter(args.options.branch);
+  const rawBranch = resolveRawRequestedBranchFilter(args.options.branch);
   if (!args.options.json) {
     await display.kv({ entries: [["Engine", activeEngineLabel()]] });
   }
@@ -612,6 +617,7 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
   return await runProjects({
     cwd: ctx.cwd,
     branch,
+    rawBranch,
     noDaemon: branch !== null,
     selector,
     includeGlobal: args.options.includeGlobal === true,
@@ -833,6 +839,7 @@ async function runProjects(opts: {
   readonly selector: ProjectSelector | null;
   readonly cwd?: string;
   readonly branch?: string | null;
+  readonly rawBranch?: string | null;
   readonly status?: boolean;
   readonly includeGlobal: boolean;
   readonly includeUnregistered: boolean;
@@ -850,6 +857,7 @@ async function runProjects(opts: {
   const profiler = opts.profiler ?? createOperationTimings();
   const started = opts.started ?? performance.now();
   const branch = opts.branch ?? null;
+  const rawBranch = opts.rawBranch ?? null;
   const { filter, filterLabel, filterRedacted } = await resolveListingFilter(
     opts.selector
   );
@@ -918,7 +926,12 @@ async function runProjects(opts: {
   const projectedViews = branch
     ? rawViews
         .map((view) =>
-          projectViewForBranch({ view, branch, runtimeOk: runtime.ok })
+          projectViewForBranch({
+            view,
+            branch,
+            rawBranch,
+            runtimeOk: runtime.ok,
+          })
         )
         .filter((projected) => scopedToProject || projected.hasBranch)
         .map((projected) => projected.view)
@@ -941,7 +954,11 @@ async function runProjects(opts: {
             const observation = await runtimeEngineScope.run(selection, () =>
               observeNativeProject({
                 view,
-                branch,
+                branch: resolveBranchForProjectView({
+                  view,
+                  branch,
+                  rawBranch,
+                }),
                 projectRoot: nativeEntry?.identity.checkout?.root,
                 projectDir: nativeEntry?.identity.checkout?.projectDir,
               })

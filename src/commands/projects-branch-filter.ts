@@ -25,6 +25,35 @@ export function resolveRequestedBranchFilter(
   return slug.length > 0 ? slug : "branch";
 }
 
+/**
+ * Return the trimmed raw `--branch` value without slug sanitization.
+ * Authored-native commands and saved run records preserve the exact instance
+ * name (for example `feature/demo`), unlike slugged Compose/native-compose
+ * instances.
+ */
+export function resolveRawRequestedBranchFilter(
+  raw: string | undefined
+): string | null {
+  const trimmed = (raw ?? "").trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Select the instance identifier that matches a given {@link ProjectView}:
+ * native-authored projects keep the exact raw name, while slugged backends
+ * (Compose and native-compose) use the sanitized branch slug.
+ */
+export function resolveBranchForProjectView(opts: {
+  readonly view: ProjectView;
+  readonly branch: string;
+  readonly rawBranch?: string | null;
+}): string {
+  const isAuthoredNative =
+    opts.view.projectFormat === "native" ||
+    opts.view.inputDiagnostic?.code === "E_NATIVE_PROJECT_UNSUPPORTED";
+  return isAuthoredNative ? (opts.rawBranch ?? opts.branch) : opts.branch;
+}
+
 function resolveBranchRuntimeStatus(opts: {
   readonly view: ProjectView;
   readonly runtimeOk: boolean;
@@ -121,20 +150,23 @@ export function applyNativeBranchObservation(opts: {
 export function projectViewForBranch(opts: {
   readonly view: ProjectView;
   readonly branch: string;
+  readonly rawBranch?: string | null;
   readonly runtimeOk: boolean;
 }): {
   readonly view: ProjectView;
   readonly hasBranch: boolean;
 } {
-  const { view, branch, runtimeOk } = opts;
+  const { view, branch, rawBranch, runtimeOk } = opts;
   const matchedRuntime = view.branchRuntime.find(
     (entry) => entry.branch === branch
   );
   const matchedCopy = view.branchCopies?.find(
     (entry) => entry.branch === branch
   );
-  const matchedNative = view.nativeBranchRuntime?.find(
-    (entry) => entry.branch === branch
+  const matchedNative = view.nativeBranchRuntime?.find((entry) =>
+    entry.store === "authored"
+      ? entry.branch === (rawBranch ?? branch)
+      : entry.branch === branch
   );
   const hasBranch =
     matchedRuntime !== undefined ||

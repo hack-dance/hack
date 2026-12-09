@@ -9,6 +9,13 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  projectViewForBranch,
+  resolveBranchForProjectView,
+  resolveRawRequestedBranchFilter,
+  resolveRequestedBranchFilter,
+} from "../src/commands/projects-branch-filter.ts";
+import type { ProjectView } from "../src/lib/project-views.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const CLI = resolve(import.meta.dir, "..", "index.ts");
@@ -651,3 +658,95 @@ test("HACK-3242: detached-worktree hack ps respects COMPOSE_PROJECT_NAME overrid
     },
   ]);
 }, 30_000);
+
+test("HACK-3249: native-authored branch filter preserves raw instance names containing slashes", () => {
+  const branch = resolveRequestedBranchFilter("feature/demo");
+  const rawBranch = resolveRawRequestedBranchFilter("feature/demo");
+  expect(branch).toBe("feature-demo");
+  expect(rawBranch).toBe("feature/demo");
+
+  const authoredView: ProjectView = {
+    projectId: "proj-authored",
+    name: "authored-demo",
+    devHost: "authored-demo.hack.local",
+    repoRoot: "/tmp/authored-demo",
+    projectDir: "/tmp/authored-demo/.hack",
+    projectFormat: "native",
+    definedServices: ["api"],
+    extensionsEnabled: [],
+    features: [],
+    serviceHosts: { api: ["authored-demo.hack.local"] },
+    runtimeConfigured: true,
+    runtimeStatus: "stopped",
+    status: "stopped",
+    ownership: {
+      mode: "local",
+      ownerType: "user",
+      ownerId: null,
+      managedBy: "local",
+    },
+    kind: "registered",
+    sessions: [],
+    lifecycle: null,
+    worktrees: null,
+    runtime: null,
+    branchRuntime: [],
+    nativeBranchRuntime: [
+      {
+        branch: "feature/demo",
+        store: "authored",
+        identity: {
+          name: "feature/demo",
+          nameSource: "recorded",
+          checkout: {
+            kind: "primary",
+            root: "/tmp/authored-demo",
+            projectDir: "/tmp/authored-demo/.hack",
+          },
+          serviceHosts: { api: ["feature-demo.authored-demo.hack.local"] },
+          hostsSource: "config",
+          url: "https://feature-demo.authored-demo.hack.local",
+          urlHost: "dev",
+        },
+      },
+    ],
+    observation: {
+      backend: "native",
+      state: "stopped",
+      state_reason: null,
+      started_at: null,
+      services: [],
+    },
+  };
+
+  expect(
+    resolveBranchForProjectView({
+      view: authoredView,
+      branch: branch ?? "",
+      rawBranch,
+    })
+  ).toBe("feature/demo");
+
+  const projected = projectViewForBranch({
+    view: authoredView,
+    branch: branch ?? "",
+    rawBranch,
+    runtimeOk: true,
+  });
+  expect(projected.hasBranch).toBe(true);
+  expect(projected.view.nativeBranchRuntime).toHaveLength(1);
+  expect(projected.view.nativeBranchRuntime?.[0]?.branch).toBe("feature/demo");
+
+  const composeView: ProjectView = {
+    ...authoredView,
+    projectFormat: undefined,
+    observation: undefined,
+  };
+  expect(
+    resolveBranchForProjectView({
+      view: composeView,
+      branch: branch ?? "",
+      rawBranch,
+    })
+  ).toBe("feature-demo");
+});

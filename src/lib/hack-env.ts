@@ -4,7 +4,7 @@ import {
   PROJECT_ENV_FILENAME,
 } from "../constants.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
-import { parseDotEnv, serializeGeneratedDotEnv } from "./env.ts";
+import { parseDotEnv, serializeDotEnv } from "./env.ts";
 import { withEnvLayerLock } from "./env-layer-lock.ts";
 import { envParseDiagnostic } from "./env-parse-diagnostic.ts";
 import { readOptionalTextFile } from "./fs.ts";
@@ -895,7 +895,7 @@ function serializeDotEnvStable(env: Record<string, string>): string {
       sortedEnv[key] = value;
     }
   }
-  return serializeGeneratedDotEnv(sortedEnv);
+  return serializeDotEnv(sortedEnv);
 }
 
 function buildHackEnvMutationSourceMismatchMessage(input: {

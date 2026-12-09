@@ -356,6 +356,9 @@ int main(int argc, char **argv) {
     memcpy(local.sun_path, argv[1], strlen(argv[1]) + 1);
     if (publish_mode) { upstream = local; if (private_upstream(&current)) return 78; }
     if (close_inherited()) return 70;
+    /* Guest relays outlive their launching shell job; leave the job's process group
+     * before binding so guest-agent job release (kill(-pgid, SIGKILL)) cannot kill them. */
+    if (!publish_mode) (void)setsid();
     if (target_pid && pin_target(target_pid, target_start)) return 78;
     if (pipe(wakeup) || configure(wakeup[0]) || configure(wakeup[1])) return 70;
     struct sigaction action = {0};

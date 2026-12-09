@@ -142,7 +142,7 @@ fn an_abandoned_root_whose_provider_still_runs_is_kept_until_it_exits() {
     let work = Work::create(&fixture.candidate, &fixture.store).unwrap();
     let name = Fixture::root_name(&work);
     // Run an owned executable at the work root's exact provider path.
-    let provider = binary(&work.candidate);
+    let provider = active_provider_binary_path(&work.candidate);
     fs::create_dir_all(provider.parent().unwrap()).unwrap();
     crate::provider::test_executable::sleeping_executable(&provider);
     let mut running = std::process::Command::new(&provider)
@@ -173,7 +173,7 @@ fn a_receipt_without_its_alias_is_removed_only_before_its_machine_was_created() 
         let owner = serde_json::json!({
             "version": 1, "checkout": work.candidate.checkout, "token": token,
             "machine": format!("hack-{}", &token[..12]),
-            "short_home": format!("/private/tmp/hkl-{}", &token[..12]),
+            "short_home": format!("{}/hkl-{}", state::SHORT_HOME_PARENT, &token[..12]),
             "created": created, "phase": "initializing", "process": null, "storage": null,
             "overlay": null, "guest_boot_id": null, "daemon_pid": null, "daemon_start": null,
             "rootfs_digest": null

@@ -193,6 +193,7 @@ import {
 import { requireNativeSetup } from "../backends/native-runtime-setup.ts";
 import type { NativeServiceExit } from "../backends/native-service-exit-monitor.ts";
 import { NativeUnknownServiceError } from "../backends/native-service-selection.ts";
+import { nativeVmmBackendEnvironment } from "../backends/native-vmm-backend.ts";
 import {
   buildComposeArgs,
   composeRuntimeBackend,
@@ -267,7 +268,6 @@ import {
   type InitScaffoldFormat,
   initNativeNextSteps,
   nativeInitConfigIsRouted,
-  nativeInitEngineNotice,
   nativeInitPlaceholderNotice,
   nativeInitUncheckedComposeNotice,
   renderNativeHackFolderReadme,
@@ -773,7 +773,7 @@ const optManual = defineOption({
   type: "boolean",
   long: "--manual",
   description:
-    "Skip discovery and define services manually (or generate a minimal compose in --auto)",
+    "Skip discovery and define services manually (or generate a minimal scaffold in --auto)",
 } as const);
 
 const optAuto = defineOption({
@@ -819,7 +819,15 @@ const optNoDiscovery = defineOption({
   name: "noDiscovery",
   type: "boolean",
   long: "--no-discovery",
-  description: "Skip discovery and generate a minimal compose",
+  description: "Skip discovery and generate a minimal scaffold",
+} as const);
+
+const optInitCompose = defineOption({
+  name: "compose",
+  type: "boolean",
+  long: "--compose",
+  description:
+    "Legacy: write the Compose-format layout (.hack/docker-compose.yml plus settings-only .hack/hack.config.json)",
 } as const);
 
 const optNative = defineOption({
@@ -827,7 +835,7 @@ const optNative = defineOption({
   type: "boolean",
   long: "--native",
   description:
-    "Write the native-format project file (.hack/hack.config.json with schema_version) and no Compose file; not with --with",
+    "Compatibility alias (default): write the native-format project file (.hack/hack.config.json with schema_version)",
 } as const);
 
 const optWith = defineOption({
@@ -836,7 +844,7 @@ const optWith = defineOption({
   long: "--with",
   valueHint: "<claude|codex>",
   description:
-    "After init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive)",
+    "With --compose: after init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive)",
 } as const);
 
 const optTarget = defineOption({
@@ -894,6 +902,7 @@ const initOptions = [
   optOauth,
   optOauthTld,
   optNoDiscovery,
+  optInitCompose,
   optNative,
   optWith,
 ] as const;
@@ -1202,7 +1211,7 @@ type OpenArgs = CommandArgs<typeof openOptions, typeof openPositionals>;
 
 const initSpec = defineCommand({
   name: "init",
-  summary: "Initialize a repo (generate .hack/ with compose + config)",
+  summary: "Initialize a repo (generate native-format .hack/hack.config.json)",
   group: "Project",
   options: initOptions,
   positionals: [],
@@ -5467,6 +5476,7 @@ export async function handleInit({
 }): Promise<number> {
   const withValue = resolveInitWithOption({ withRaw: args.options.with });
   const format = resolveInitScaffoldFormat({
+    compose: args.options.compose === true,
     native: args.options.native === true,
     withValue,
   });
@@ -5884,28 +5894,34 @@ async function handleInitAuto({
 }
 
 /**
- * Which project file `hack init` writes. `--with` hands off to an onboarding
- * prompt that covers the Compose format only, so the two flags do not combine.
+ * Which project file `hack init` writes. Native format is the default (and
+ * `--native` stays a no-op alias); `--compose` selects the legacy Compose
+ * layout. `--with` hands off to an onboarding prompt that covers the Compose
+ * format only, so it requires `--compose`.
  */
 function resolveInitScaffoldFormat(opts: {
+  readonly compose: boolean;
   readonly native: boolean;
   readonly withValue: OnboardingWith | null;
 }): InitScaffoldFormat {
-  if (!opts.native) {
+  if (opts.compose && opts.native) {
+    throw new CliUsageError("--compose and --native cannot be combined.");
+  }
+  if (opts.compose) {
     return "compose";
   }
   if (opts.withValue) {
     throw new CliUsageError(
-      "--native cannot be combined with --with: the onboarding prompt covers the Compose format only."
+      "--with requires --compose: hack init writes the native format by default, and the onboarding prompt covers the Compose format only."
     );
   }
   return "native";
 }
 
 /**
- * The first check of `hack init`. `--native` run again in a native-format
- * project gets its own refusal; every other shape gets the legacy-format guard
- * as before.
+ * The first check of `hack init`. Re-running native `hack init` in a
+ * native-format project gets its own refusal; `--compose` (and every other
+ * shape) gets the legacy-format guard.
  */
 async function assertInitProjectDiscovery(opts: {
   readonly startDir: string;
@@ -5918,7 +5934,7 @@ async function assertInitProjectDiscovery(opts: {
 }
 
 /**
- * `hack init --native` checks before any prompt or write: the target holds no
+ * Native `hack init` checks before any prompt or write: the target holds no
  * project yet, and no existing Compose file uses a field the native format
  * cannot express. A Compose file that could not be read is named, not passed
  * silently.
@@ -5936,7 +5952,7 @@ async function checkNativeInitPreconditions(opts: {
 }
 
 /**
- * Writes and registers the `hack init --native` scaffold, then prints the
+ * Writes and registers the native-format `hack init` scaffold, then prints the
  * result: a note for interactive init, log lines for `--auto`.
  *
  * `config` is checked with the config compiler before anything is written.
@@ -5969,6 +5985,7 @@ async function finishNativeInit(opts: {
     content: renderNativeHackFolderReadme({
       devHost: opts.devHost,
       routed,
+      backend: opts.backend,
       oauthAliasHost: resolveProjectOauthAliasHost({
         devHost: opts.devHost,
         oauth: {
@@ -6014,7 +6031,11 @@ async function finishNativeInit(opts: {
     );
   }
 
-  const next = initNativeNextSteps({ devHost: opts.devHost, routed });
+  const next = initNativeNextSteps({
+    devHost: opts.devHost,
+    routed,
+    backend: opts.backend,
+  });
   const configPath = `${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_CONFIG_FILENAME}`;
   if (opts.report === "note") {
     note(
@@ -6044,15 +6065,12 @@ async function finishNativeInit(opts: {
     });
     logger.info({ message: next.routing });
   }
-  if (opts.backend === "native") {
-    logger.warn({ message: nativeInitEngineNotice() });
-  }
   return 0;
 }
 
 /** What a placeholder scaffold is and what to change, in one sentence. */
 export function initPlaceholderNotice(): string {
-  return `No runnable service was found in this repository, so ${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_COMPOSE_FILENAME} has a placeholder service "app" (a Bun image running "bun run dev"). Set its image and command to how this project starts before hack up; hack init --with claude or --with codex hands that to an agent.`;
+  return `No runnable service was found in this repository, so ${HACK_PROJECT_DIR_PRIMARY}/${PROJECT_COMPOSE_FILENAME} has a placeholder service "app" (a Bun image running "bun run dev"). Set its image and command to how this project starts before hack up; hack init --compose --with claude or --with codex hands that to an agent.`;
 }
 
 async function writeInitScaffoldFile(opts: {
@@ -7264,6 +7282,7 @@ function renderInitServicesFile(opts: {
       devHost: input.devHost,
       oauth: input.oauth,
       services: drafts,
+      backend: input.backend,
     });
   }
   return renderCompose({
@@ -8946,6 +8965,7 @@ async function handleUpUnlocked({
     const alreadyRunning = await answerNativeAlreadyRunning({
       native,
       json: args.options.json === true,
+      wait: args.options.wait === true,
       resolveAuthored: async () => {
         const authored = await selectNativeAuthoredUp({
           cwd: ctx.cwd,
@@ -13960,6 +13980,7 @@ async function handleRestart({
     if (json || (await nativeRestartWasDetached(scope))) {
       nativeHotReloadEnvironment(["runtime", "up"], process.env);
       nativeAdmissionReuseEnvironment(["runtime", "up"], process.env);
+      nativeVmmBackendEnvironment(["runtime", "up"], process.env);
       const foreign = await nativeForeignHomeRefusal(scope);
       if (foreign) {
         throw foreign;

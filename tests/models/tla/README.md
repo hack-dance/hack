@@ -960,6 +960,16 @@ whatever its owner or boot) and changes nothing (`RuntimeDownRefused`). Only
 every `runtime down` did before. The refusal is checked under the provider lease, which
 graph starts take before they write a live receipt, so the check and the stop are one
 step. `NoDownOverLiveRun` says a plain down never stopped the pool under a live run.
+In code, opt-in Compose sleep phases (`sleep-intent`, `sleeping`, `wake-intent`) are
+likewise treated as live runs by plain `runtime down` refusal (`Stop`) and by cross-boot
+dead-owner recovery (`RecoverStopped`): same-boot `graph wake` refuses ended boots so
+ended-boot sleeping receipts route through recovery, and cross-boot cleanup clears
+prior-boot `sleep_pending`/`wake_pending` markers (admitted as monotonic cleanup progress
+by `cleanup_enrollment::matches_cleanup_progress` so interrupted cross-boot recovery can
+retry cleanly) before thawing/removing containers (because the prior boot's Docker engine
+cannot deliver late pause/unpause requests after reboot). Those sleep phases are outside
+the 210-state model and covered by `provider::graph::sleep::tests`,
+`provider::graph::cleanup_enrollment::tests`, and `provider::graph::dead_owner_cleanup::tests`.
 
 What this part of the model does and does not prove:
 
@@ -1112,6 +1122,9 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | `idle-restart` | `positive`, plus another project's `up` that stops the running pool to add its share when the pool is idle (`IdleRestart`, HACK-2535) | passes: `NoDeadEnd`, `Recovers` and `NoRestartOverLiveRun` (a run that became live before the stop is never stopped by it) |
 | `down-no-refusal` | `positive`, but a plain `runtime down` stops the pool under a live run (`DownRefuses = FALSE`, `next` before HACK-2477) | `NoDownOverLiveRun` fails in a `RuntimeDown` state: pool stopped, run ready, `downOverLive = TRUE` |
 | `idle-restart-one-check` | `idle-restart` without the second idle check right before the guest stops (`SecondCheck = FALSE`) | `NoRestartOverLiveRun` fails: a start that took no lease and turned live between the first check and the stop is stopped. In the code every start takes the lease the stop holds, so this shows what the second check guards on its own, not a race the code has |
+| `delayed-reclaim` | `positive`, plus delayed post-down guest memory return with separated dispatch and guest completion (`DelayedReclaim`, `ReclaimRecheck`, `ReclaimFence`, PR #1378) | 471 states; passes: `NoDeadEnd`, `Recovers` and `NoReclaimOverLiveRun` (a delayed reclaim never executes over a live run or a later boot, even if the host worker times out or dies before guest completion) |
+| `delayed-reclaim-no-recheck` | `delayed-reclaim` without the effect-boundary idle and boot recheck (`ReclaimRecheck = FALSE`) | `NoReclaimOverLiveRun` fails: a project that started during the 15 s debounce window has its shared file cache dropped and memory compacted underneath it |
+| `delayed-reclaim-no-fence` | `delayed-reclaim` without the same-boot `dispatched` admission fence (`ReclaimFence = FALSE`) | `NoReclaimOverLiveRun` fails: a worker that times out or exits while kernel-blocked reclaim is in flight lets a new run enter on the same boot before the guest reclaim finishes |
 
 `Recovers` also fails on `next` (TLC exit 13: the behavior stutters in the dead end).
 That is checked by hand, because the runner's controls are invariant violations only.
@@ -1148,6 +1161,7 @@ and absent-publication cleanup after a host reboot.
 | `OwnerRetire` | `native-https-owner-server.ts` pool-boot check (`native-https-pool-boot.ts`), which retires through `failOwner` and keeps the configuration and lease |
 | `TimeWaitEnds`, `Listen`, `ListenerExits`, `PortClaimable` | the shared HTTPS port after the owner's Caddy stops: TIME_WAIT expires on its own, or another process listens and later stops. The archive claims the port through `https_recovery::port_absent`: with `ReuseBind` (HACK-2550) it binds with `SO_REUSEADDR` (never `SO_REUSEPORT`), so TIME_WAIT does not block it, and it binds the wildcard, the loopback and every interface address from `getifaddrs` exactly, so another listener on any of them refuses it; the addresses are listed again after binding and must match. Otherwise it falls back to the strict claim, which waits for TIME_WAIT to end |
 | `RestartCheck`, `RestartStop`, `RestartRefused` | another project's `up` needs a share the running pool lacks (HACK-2535). `share_update::add_project_share_stopping_idle_pool` stops the pool through `lifecycle::stop_idle_pool`, which checks `pool_users::require_idle` under the provider lease and again right before `guest_stop`, and releases the host side (managed hostname authority, publishers) only after that second check; the lease is held from the first check to the stop, and graph starts take it before they write a live receipt. The model is deliberately more permissive: it lets a start turn live between the checks, so `idle-restart-one-check` shows what the second check guards on its own. The share is then added to the stopped pool and that `up` boots it (`RuntimeUp`) |
+| `ReclaimSchedule`, `ReclaimDispatch`, `ReclaimEffectFinish`, `ReclaimAck`, `ReclaimCancel`, `ReclaimClearEnded` | delayed post-down memory return (PR #1378). `OwnedGuest::drop` schedules `memory-return.json` (`phase = "scheduled"`, `lifecycle/memory_return.rs::schedule_if_idle`) under the provider lease when a cleanup connection leaves the pool idle and launches `--internal-memory-return-worker`; read-only/cleanup connections (`enforce_budget == false`, including `hack down`'s final `graph inspect`) preserve the scheduled timer. After the 15 s debounce (extended on re-trigger), `execute_reclaim_if_idle` acquires the host provider lease non-blockingly, re-verifies owner/boot identity and live idleness (`pool_users::require_idle` + `image_build::require_no_active_build`), persists a durable boot-bound `phase = "dispatched"` fence BEFORE sending the guest RPC, and clears that fence ONLY after receiving the affirmative `memory-return-reclaimed-v1` reply (after `sync` + writable kernel knob) or after the VM boot ends (`finish_stopped`, `down_observed` on a stopped pool, or fresh boot). Work-admitting connections (`OwnedGuest::connect`, `running_start::resume_leased_inner`, `start_pool` reattach) call `require_settled_for_admission`, which cancels `scheduled` timers and fails closed (`memory_return_uncertain`) if a same-boot `dispatched` fence remains unsettled |
 | `FinishCompleted` | the same archive after the recovery's boot ended (HACK-2550, z338, z282): `HttpsArchiveGuard` admits the completed intent from any boot, and `host_relay::inspect_cleanup_completed` with `bridges::cleanup::read_completed_recovery` admit its bridge selection by the run's own evidence; everything else is observed in the current boot |
 | `Finalize` | the frontend finalization's `recoverNativeHttpsLease`: release through a live owner of this boot, or `runtime archive-previous-boot-shared-https` (`provider/shared_https_recovery.rs`), whose quiescence proof is `prove_quiescence` plus `await_owner_exit` |
 | `RecoverStopped` (finalization) | `deadOwnerOfLiveRun` in `native-project-down.ts`: a retained stop with no owner and an interrupted frontend lifetime |
@@ -2273,7 +2287,20 @@ exact child reaping plus durable journal publication are atomic assumptions; nat
 No fairness/eventual recovery is claimed.
 Atomic journal steps, identity and exit observations are assumptions here; real
 process tests, legacy journal and opt-in published-port VM fixtures, source
-compilation and Apple Silicon VM qualification remain separate evidence. This
+compilation and Apple Silicon VM qualification remain separate evidence.
+For opt-in sleeping Compose runs (`sleep-intent`, `sleeping`, `wake-intent`,
+`reconciled-cleanup-only`, or unsettled `sleep_pending`/`wake_pending`),
+`HostRelayRuntime::cleanup` runs `sleep::thaw_for_cleanup` under the held provider
+lease before `StopPublisher` (`stop_relay_listener`) and `CleanupGuest`
+(`cleanup-intent`/container removal): when crash-ambiguous `sleep_pending`/`wake_pending`
+entries remain, it commits `reconciled-cleanup-only` before relay cleanup enrollment (so
+an empty pending set in `reconciled-cleanup-only` still enters the thaw gate), defers
+pending-set clearing on non-sleep cleanup phases such as `cleanup-intent` until
+inspection confirms no container is paused, and settles those markers once containers are
+confirmed removed, while `private_child.rs` refuses `docker exec` stop against a paused
+container; those sleep transitions are outside this 168-state model and covered by
+`startup::runtime::sleep_cleanup_tests`, `private_child::tests`,
+`cleanup_enrollment::tests`, `dead_owner_cleanup::tests`, and `sleep::tests`. This
 model abstracts the audited predecessor-boot proof and does not cover provider-loss
 detection, concrete boot identity, host frontend hooks or filesystem power-loss
 durability.
@@ -2743,3 +2770,36 @@ Nothing here ran on a real VM.
 | `Replace` | another Docker client replacing a volume at an owned name; the mutation lock serializes Hack commands only |
 
 Regressions: `tests/native-compose-down-remove-data-command.test.ts` (running, stopped, never started, a branch instance, a similar foreign volume, a container still using a volume, an unconfirmed stop, a partial removal and its retry, a lost removal response, a volume removed before its record was dropped, a receipt save that fails after a removal, a slot left after its record was saved) and `tests/native-compose-option-refusal.test.ts`, on the fake Docker engine. Bounds: two owned volumes and one similar foreign volume. A removal whose outcome is lost (a failed or cancelled `volume rm`, or a crash before the receipt save) is not modelled; the source reads the volume back after a failed removal, and a retry drops the facts of recorded volumes the engine no longer lists before its stop (`forgetAbsentRetainedData`). The retry is not modelled either: it retires every slot the receipt no longer records (`retireUnrecordedSlots`) before removing, so a slot left by an interruption after the save cannot refuse the next seed. Regressions cover all three. **Uncovered:** a container created between the check and `volume rm` (Docker itself refuses to remove a volume in use); fsync ordering; a real Docker engine. Nothing here ran against real Docker.
+
+## Opt-in Compose project sleep, wake and cleanup thaw
+
+`native-project-sleep/ProjectSleep.tla` bounds the opt-in Compose-format
+project sleep/wake protocol (`HACK_NATIVE_SLEEP=1`) and its cleanup thaw gate.
+A sleeping run keeps its foreground graph owner alive, its HTTPS routes
+published, and its containers paused in guest memory. Durable `sleep-intent`
+and `sleep_pending` markers precede `POST /pause`, durable `wake-intent` and
+`wake_pending` markers precede `POST /unpause`, and `sleeping` or
+`ready-observed` is committed only after independent post-effect container
+inspection. Any cleanup (`hack down`, dead-owner recovery, or cross-boot
+recovery) enters `thaw_for_cleanup` whenever the receipt is in a sleep phase,
+`reconciled-cleanup-only`, or holds unsettled pending markers; crash-ambiguous
+pending state locks out future sleep/wake via `reconciled-cleanup-only`, and
+non-sleep cleanup phases such as `cleanup-intent` defer clearing settled
+pending markers until `verify_none_paused` succeeds.
+
+![Project sleep, wake and cleanup thaw state chart](../../../docs/diagrams/native-project-sleep.png)
+[SVG](../../../docs/diagrams/native-project-sleep.svg) ·
+[Source](../../../docs/diagrams/native-project-sleep.mmd)
+
+The positive configuration explores 226 states and checks `TypeOK`,
+`NoStopWhilePaused`, `SleepingImpliesPaused`, `ReadyImpliesNotPaused`,
+`IntentBeforeEffect`, `CleanupOnlyLocksOutSleepWake`, and
+`DeadOwnerBlocksSleepWake`. `negative.cfg` skips `thaw_for_cleanup` before
+stopping and violates `NoStopWhilePaused`; four more negative controls
+(`no-pending-fence`, `early-cleanup-clear`, `no-ambiguous-lockout`,
+`dead-owner-wake`) each break one guard, and three reachability controls
+(`reach-sleep-wake`, `reach-ambiguous-cleanup`, `reach-cross-boot-cleanup`)
+witness a full sleep/wake cycle, same-boot ambiguous cleanup recovery, and
+cross-boot cleanup from `sleeping`.
+[native-project-sleep/COVERAGE.md](native-project-sleep/COVERAGE.md) has the
+source mapping, controls, regressions, bounds, and omissions.

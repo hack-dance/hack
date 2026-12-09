@@ -3,33 +3,67 @@
 set -eu
 umask 077
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-  echo "Usage: scripts/build-native-candidate.sh /absolute/new/bundle-directory [--version=5.MINOR.PATCH-next.N | --runtime-only]" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
+  echo "Usage: scripts/build-native-candidate.sh /absolute/new/bundle-directory [--version=5.MINOR.PATCH-next.N | --runtime-only] [--with-vmm | --without-vmm]" >&2
   exit 64
 fi
+out_arg=$1
+shift
 version=
 metadata=
 runtime_only=false
+with_vmm=true
+vmm_flag=
+if [ "${HACK_CANDIDATE_WITH_VMM:-1}" = 0 ]; then
+  with_vmm=false
+fi
 source_revision=$(git -C "$repo" rev-parse HEAD)
 if [ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]; then
   echo "Candidate storage tool provenance requires a clean source checkout" >&2
   exit 73
 fi
-if [ "$#" -eq 2 ]; then
-  case "$2" in
+for opt in "$@"; do
+  case "$opt" in
     --version=*)
-      version=${2#--version=}
+      if [ -n "$version" ] || [ "$runtime_only" = true ]; then
+        echo "Conflicting build options" >&2
+        exit 64
+      fi
+      version=${opt#--version=}
       metadata=$(HACK_PRERELEASE_VERSION="$version" HACK_PRERELEASE_SOURCE_REVISION="$source_revision" bun "$repo/scripts/prerelease-plan.ts" metadata)
       if [ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]; then
         echo "Versioned prereleases require a clean source checkout" >&2
         exit 73
       fi
       ;;
-    --runtime-only) runtime_only=true ;;
+    --runtime-only)
+      if [ -n "$version" ] || [ "$runtime_only" = true ]; then
+        echo "Conflicting build options" >&2
+        exit 64
+      fi
+      runtime_only=true
+      ;;
+    --with-vmm)
+      if [ -n "$vmm_flag" ]; then
+        echo "Conflicting build options" >&2
+        exit 64
+      fi
+      vmm_flag=with
+      with_vmm=true
+      ;;
+    --without-vmm)
+      if [ -n "$vmm_flag" ]; then
+        echo "Conflicting build options" >&2
+        exit 64
+      fi
+      vmm_flag=without
+      with_vmm=false
+      ;;
     *) echo "Unknown build option" >&2; exit 64 ;;
   esac
-fi
-case "$1" in /*) ;; *) echo "Output must be an absolute new directory" >&2; exit 64 ;; esac
+done
+case "$out_arg" in /*) ;; *) echo "Output must be an absolute new directory" >&2; exit 64 ;; esac
+set -- "$out_arg"
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   echo "Native candidate bundle currently supports Apple Silicon macOS only" >&2
   exit 69
@@ -40,6 +74,11 @@ if [ -e "$1" ] || [ -L "$1" ]; then
 fi
 parent=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P)
 out="$parent/$(basename -- "$1")"
+vmm_root="${out}.vmm"
+if [ "$with_vmm" = true ] && { [ -e "$vmm_root" ] || [ -L "$vmm_root" ]; }; then
+  echo "Refusing to replace an existing VMM sibling output path: $vmm_root" >&2
+  exit 73
+fi
 cd "$repo"
 case "$(rustc --version)" in "rustc 1.97.1 "*) ;; *) echo "Pinned Rust 1.97.1 is required" >&2; exit 69 ;; esac
 if [ "$(zig version)" != 0.15.2 ]; then
@@ -111,6 +150,9 @@ storage_tool=.hack-local/native-storage-tool-target/aarch64-unknown-linux-musl/r
 python3 scripts/verify-native-relay.py "$storage_tool" --storage-witness
 # Exclusive mkdir refuses races; an interrupted bundle is retained for inspection.
 mkdir -m 700 "$out"
+if [ "$with_vmm" = true ]; then
+  mkdir -m 700 "$vmm_root"
+fi
 cp .hack-local/native-candidate-target/release/hack-native "$out/hack-native"
 cp "$guest" "$out/hack-relay-guest"
 cp "$storage_tool" "$out/hack-storage-root-witness"
@@ -126,6 +168,42 @@ python3 scripts/verify-native-relay.py "$out/hack-relay-guest"
 cp packages/runtime-core/provider-pins.json "$out/provider-pins.json"
 /usr/bin/codesign --verify --strict "$out/hack-native"
 bun scripts/check-native-authored-artifact.ts "$out/hack-native"
+if [ "$with_vmm" = true ]; then
+  for path in .hack-local/native-vmm-target .hack-local/native-vmm-target/release .hack-local/native-vmm-target/release/hack-vmm .hack-local/native-image-store-target .hack-local/native-image-store-target/release .hack-local/native-image-store-target/release/hack-image-store .hack-local/native-vm-agent-target .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent; do
+    if [ -L "$path" ]; then
+      echo "Refusing aliased VMM candidate build directories" >&2
+      exit 73
+    fi
+  done
+  cargo build --locked --release --jobs 2 --bin hack-vmm \
+    --manifest-path packages/hack-vmm/Cargo.toml \
+    --target-dir .hack-local/native-vmm-target
+  cargo build --locked --release --jobs 2 --bin hack-image-store \
+    --manifest-path packages/hack-image-store/Cargo.toml \
+    --target-dir .hack-local/native-image-store-target
+  CARGO_INCREMENTAL=0 \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C link-self-contained=no' \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$repo/scripts/zig-aarch64-musl-linker" \
+  cargo build --locked --release --jobs 2 --bin hack-vm-agent \
+    --manifest-path packages/hack-vm-agent/Cargo.toml \
+    --target aarch64-unknown-linux-musl \
+    --target-dir .hack-local/native-vm-agent-target
+  vmm_stage="$vmm_root/assets/native"
+  mkdir -m 700 "$vmm_root/assets"
+  mkdir -m 700 "$vmm_stage"
+  cp .hack-local/native-vmm-target/release/hack-vmm "$vmm_stage/hack-vmm"
+  cp .hack-local/native-image-store-target/release/hack-image-store "$vmm_stage/hack-image-store"
+  cp .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent "$vmm_stage/hack-vm-agent"
+  chmod 755 "$vmm_stage/hack-vmm" "$vmm_stage/hack-image-store" "$vmm_stage/hack-vm-agent"
+  /usr/bin/codesign --force --sign - --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"
+  /usr/bin/codesign --verify --strict "$vmm_stage/hack-vmm"
+  /usr/bin/codesign --force --sign - "$vmm_stage/hack-image-store"
+  /usr/bin/codesign --verify --strict "$vmm_stage/hack-image-store"
+  (
+    cd "$vmm_root"
+    shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent > SHA256SUMS
+  )
+fi
 if [ "$runtime_only" = true ]; then
   exit 0
 fi
@@ -190,5 +268,8 @@ fi
   shasum -a 256 mcp/*/manifest.json mcp/*/hack-mcp-adapter mcp/*/hack-mcp-owner mcp/*/hack-mcp-backend >> SHA256SUMS
 )
 echo "Candidate bundle: $out"
+if [ "$with_vmm" = true ]; then
+  echo "VMM native sibling bundle: $vmm_root"
+fi
 echo "Verify SHA256SUMS before copying. Create a separate mode-0700 candidate home."
 echo "Run: $out/hack-native --candidate-root /absolute/private/candidate-home info --json"

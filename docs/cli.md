@@ -8,8 +8,7 @@ terminal).
 ## Core commands
 
 - `hack autostart add|remove|list|pause|resume` — choose [always-on projects](always-on-projects.md) for this machine; `hack up -d --always` marks and starts one. `down` pauses its next login start; `up` resumes it.
-- `hack init` — generate `.hack/` (compose + config); `--with claude|codex` also hands off to
-  agent-assisted onboarding
+- `hack init` — generate `.hack/hack.config.json` in the native format (`--compose` writes the legacy Compose layout; `--compose --with claude|codex` also hands off to agent-assisted onboarding)
 - `hack up` / `hack down` / `hack restart` — start, stop and restart the project
 - `hack up --branch <name>` — a parallel branch instance with its own hostnames
 - `hack dev` — the repository's [side-by-side development build](dev.md)
@@ -267,7 +266,7 @@ hack up --detach
 hack open
 ```
 
-Agent-assisted alternative for a new repo: `hack init --with claude|codex`. For an existing
+Agent-assisted alternative for a new Compose-format repo: `hack init --compose --with claude|codex`. For an existing
 project without `.hack/`, use `hack agent onboard`. See
 [Agent-first setup](guides/agent-first-setup.md).
 

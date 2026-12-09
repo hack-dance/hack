@@ -95,6 +95,9 @@ hack ps --path /absolute/project
 hack logs api --no-follow --tail 50 --path /absolute/project
 ```
 
+If you explicitly select the legacy provider with `HACK_NATIVE_VMM=smolvm`, keep
+that setting for subsequent commands that inspect or control the same pool.
+
 Replace `api` with a service in your project. Start still checks images, source
 sharing, credentials, ownership and readiness. Preflight does not prove these.
 If writable source sharing asks for consent, review the exact source roots and
@@ -351,6 +354,10 @@ setup` never ran), for a project with no native run state; `hack down` does not
 create the home. It still fails when a stop could not be confirmed or the run's
 ownership changed.
 
+If a native pool stop reports `guest_identity_mismatch`, Hack retains the
+current stop phase and refuses to stop the provider. Check runtime status
+before attempting recovery.
+
 `hack down --json` and `hack down --recover --json` print one result on stdout,
 in the shape a Compose-file project's `down --json` has, with one more field:
 `data.outcome` is `stopped`, `recovered`, `start_retired`, `lease_released` or
@@ -499,6 +506,44 @@ than deleted, and started again from its new path, has processes that name only 
 new path, so this check cannot see it; in that case release again from the moved
 home afterwards.
 
+## Runtime helper, parallel lifecycle and fast sleep/wake
+
+Native commands automatically reuse a short-lived resident `hack-runtime-service`
+helper per native home. It starts on demand during `hack up`, `hack ps`,
+`hack exec`, and `hack down`, keeps warm runtime connections ready between
+commands, and exits automatically after 15 seconds of idle time. Each request
+verifies the helper's build identity, so upgrading or rolling back `hack`
+replaces an older resident helper without manual intervention.
+
+Multi-service Compose-format projects start independent services in parallel
+dependency waves (respecting `depends_on` ordering) and stop containers in
+parallel during `hack down`. After `hack down` stops a project, the native pool
+VM stays warm for the next `hack up` while automatically returning freed guest
+memory to macOS; run `hack runtime down` when you want to stop the pool VM
+itself.
+
+### Opt-in fast project sleep and wake (`HACK_NATIVE_SLEEP=1`)
+
+For Compose-format native projects, set `HACK_NATIVE_SLEEP=1` to pause a
+running project instead of stopping and removing its containers:
+
+```sh
+HACK_NATIVE_SLEEP=1 hack down --path /absolute/project
+HACK_NATIVE_SLEEP=1 hack up --detach --path /absolute/project
+```
+
+- `HACK_NATIVE_SLEEP=1 hack down` pauses the project's containers in place
+  while keeping its foreground graph owner, container memory, and HTTPS routes
+  warm. Down hooks and container teardown do not run during sleep.
+- `HACK_NATIVE_SLEEP=1 hack up` unpauses the sleeping containers and verifies
+  they are running again without recreating them.
+- Plain `hack down` (without `HACK_NATIVE_SLEEP=1`) always thaws any paused
+  containers before stopping and removing the project, releasing container
+  memory and running normal teardown.
+
+While a project is sleeping, its paused containers remain in guest memory until
+you stop it with plain `hack down` or stop the pool VM with `hack runtime down`.
+
 ## Back to Compose
 
 After `hack down` confirms the native project has stopped, switch its setting:
@@ -530,3 +575,7 @@ for elapsed startup time.
 Native `hack down` and `hack ps` accept the same two flags. `--timings` prints
 the command's timeline to stderr, so a `--json` result on stdout is unchanged.
 `--timings-file <file>` saves the joined `hack.timings/1` records as JSONL.
+
+The bundled VM can start with guest scripts larger than 4 KiB. Each script,
+its stdin and the command metadata must fit in a single negotiated frame
+with a 64 KiB ceiling. Oversized requests report `guest_command_too_large`.

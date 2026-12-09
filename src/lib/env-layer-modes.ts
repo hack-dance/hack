@@ -1,16 +1,26 @@
-import { lstat, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  unlink,
+} from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { resolveGlobalHackDir } from "./config-paths.ts";
 
 /**
  * Read-time report of machine-local env files that other users can read
- * (HACK-2165). Files created by Hack are private (0600) from creation, and a
- * write tightens an existing one; a file that predates that rule, or was
- * made by hand, stays loose until then. Commands that read env layers report
- * it so the user can act before the next write.
+ * (HACK-2165, HACK-3250). Files created by Hack are private (0600) from
+ * creation, and a write tightens an existing one; a file that predates that
+ * rule, or was made by hand, stays loose until then. Commands that read env
+ * layers report it at most once per project per 24 hours, on stderr, so
+ * `--json` output on stdout stays valid and repeated `host exec` calls do not
+ * spam transcripts.
  *
- * Only names and permission bits are inspected; no file is opened. Each
- * path is reported once per process, on stderr, so `--json` output on
- * stdout stays valid.
+ * Only names and permission bits are inspected; no file is opened.
  */
 
 /** A machine-local env layer: `hack.env.local.yaml`, `hack.env.<overlay>.local.yaml`. */
@@ -24,10 +34,14 @@ export const MACHINE_LOCAL_LAYER_NAME = /^hack\.env(\.[^/]+)?\.local\.yaml$/;
 export const PLAINTEXT_DOTENV_NAME =
   /^\.env(\.(?!(?:example|sample|template|dist)$)[A-Za-z0-9_-]+)?$/;
 
+export const LOOSE_ENV_LAYER_WARNING_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
 const LOCAL_LAYER = MACHINE_LOCAL_LAYER_NAME;
 const PLAINTEXT_DOTENV = PLAINTEXT_DOTENV_NAME;
+const THROTTLE_SUBDIR = "env-layer-mode-warnings";
 
-const reported = new Set<string>();
+/** Fallback in-process throttle used only when the stamp file cannot be written. */
+const fallbackReportedAtByProject = new Map<string, number>();
 
 // Control and formatting characters a terminal could act on: C0, DEL, C1,
 // line/paragraph separators and bidirectional overrides.
@@ -49,45 +63,151 @@ export function displayPath(path: string): string {
 /**
  * The warning for one loose file; names the file and its mode, never a
  * value. It offers no copyable shell command: the name may come from a
- * repository, so the remedy is `hack doctor --fix`.
+ * repository, so the remedy is the focused `hack env fix-perms` command.
  */
 export function looseEnvLayerWarning(opts: {
   readonly name: string;
   readonly mode: number;
 }): string {
   const mode = (opts.mode & 0o777).toString(8).padStart(4, "0");
-  return `WARN: .hack/${displayPath(opts.name)} holds machine-local env values and is readable by other users (mode ${mode}). Hack makes it 0600 on its next write; to fix it now, run 'hack doctor --fix'.\n`;
+  return `WARN: .hack/${displayPath(opts.name)} holds machine-local env values and is readable by other users (mode ${mode}). Hack makes it 0600 on its next write; to fix it now, run 'hack env fix-perms'.\n`;
+}
+
+async function resolveThrottleStampPath(opts: {
+  readonly projectDir: string;
+  readonly throttleDir?: string;
+}): Promise<{
+  readonly dir: string;
+  readonly stampPath: string;
+  readonly key: string;
+}> {
+  const canonicalProjectDir = await realpath(opts.projectDir).catch(() =>
+    resolve(opts.projectDir)
+  );
+  const hash = createHash("sha256")
+    .update(canonicalProjectDir)
+    .digest("hex")
+    .slice(0, 32);
+  const dir =
+    opts.throttleDir ??
+    resolve(resolveGlobalHackDir(), "state", THROTTLE_SUBDIR);
+  return {
+    dir,
+    stampPath: join(dir, `${hash}.stamp`),
+    key: `${dir}\0${canonicalProjectDir}`,
+  };
+}
+
+function isWithinThrottleWindow(opts: {
+  readonly now: number;
+  readonly lastWarnedMs: number;
+}): boolean {
+  return (
+    opts.now >= opts.lastWarnedMs &&
+    opts.now - opts.lastWarnedMs < LOOSE_ENV_LAYER_WARNING_INTERVAL_MS
+  );
+}
+
+async function writeThrottleStamp(opts: {
+  readonly dir: string;
+  readonly stampPath: string;
+  readonly now?: number;
+}): Promise<boolean> {
+  try {
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
+    const flags =
+      fsConstants.O_CREAT |
+      fsConstants.O_WRONLY |
+      fsConstants.O_TRUNC |
+      (fsConstants.O_NOFOLLOW ?? 0);
+    const handle = await open(opts.stampPath, flags, 0o600);
+    try {
+      await handle.chmod(0o600);
+      if (opts.now !== undefined) {
+        const epochSeconds = opts.now / 1000;
+        await handle.utimes(epochSeconds, epochSeconds);
+      }
+    } finally {
+      await handle.close();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Clears the 24-hour warning throttle for a project (called after `hack env fix-perms`). */
+export async function clearLooseEnvLayerWarningThrottle(opts: {
+  readonly projectDir: string;
+  readonly throttleDir?: string;
+}): Promise<void> {
+  const { stampPath, key } = await resolveThrottleStampPath(opts);
+  fallbackReportedAtByProject.delete(key);
+  await unlink(stampPath).catch(() => undefined);
 }
 
 /**
- * Warns once per process about each machine-local env layer or plaintext
- * `.hack/.env*` file in `projectDir` that is a regular file of this user's
- * with group or other permission bits. Best effort: an unreadable directory
- * reports nothing.
+ * Warns at most once per project per 24 hours about machine-local env layers or
+ * plaintext `.hack/.env*` files in `projectDir` that are regular files of this
+ * user's with group or other permission bits. Best effort: an unreadable
+ * directory or read-only state directory never throws.
  */
 export async function reportLooseEnvLayerModes(opts: {
   readonly projectDir: string;
   readonly write?: (text: string) => void;
+  readonly now?: number;
+  readonly throttleDir?: string;
 }): Promise<void> {
   const write =
     opts.write ?? ((text: string) => void process.stderr.write(text));
   const names = await readdir(opts.projectDir).catch(() => [] as string[]);
+  const loose: { readonly name: string; readonly mode: number }[] = [];
   for (const name of names.sort()) {
     if (!(LOCAL_LAYER.test(name) || PLAINTEXT_DOTENV.test(name))) {
       continue;
     }
     const path = join(opts.projectDir, name);
-    if (reported.has(path)) {
-      continue;
-    }
     const info = await lstat(path).catch(() => null);
     if (
       info?.isFile() &&
       info.uid === process.getuid?.() &&
       (info.mode & 0o077) !== 0
     ) {
-      reported.add(path);
-      write(looseEnvLayerWarning({ name, mode: info.mode }));
+      loose.push({ name, mode: info.mode });
     }
+  }
+  if (loose.length === 0) {
+    return;
+  }
+
+  const now = opts.now ?? Date.now();
+  const { dir, stampPath, key } = await resolveThrottleStampPath({
+    projectDir: opts.projectDir,
+    throttleDir: opts.throttleDir,
+  });
+  const stampInfo = await lstat(stampPath).catch(() => null);
+  if (
+    stampInfo?.isFile() &&
+    isWithinThrottleWindow({ now, lastWarnedMs: stampInfo.mtimeMs })
+  ) {
+    fallbackReportedAtByProject.delete(key);
+    return;
+  }
+  const fallbackLast = fallbackReportedAtByProject.get(key);
+  if (
+    fallbackLast !== undefined &&
+    isWithinThrottleWindow({ now, lastWarnedMs: fallbackLast })
+  ) {
+    return;
+  }
+
+  for (const item of loose) {
+    write(looseEnvLayerWarning(item));
+  }
+  const persisted = await writeThrottleStamp({ dir, stampPath, now: opts.now });
+  if (persisted) {
+    fallbackReportedAtByProject.delete(key);
+  } else {
+    fallbackReportedAtByProject.set(key, now);
   }
 }

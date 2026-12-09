@@ -1266,13 +1266,25 @@ async function loggingFlow(run: FirstRun): Promise<void> {
 
 async function projectFlow(run: FirstRun, ca: string): Promise<void> {
   await run.step(
-    "3 init --auto --manual",
-    ["init", "--path", run.repo, "--auto", "--manual", "--name", run.project],
+    "3 init --auto --compose --manual",
+    [
+      "init",
+      "--path",
+      run.repo,
+      "--auto",
+      "--compose",
+      "--manual",
+      "--name",
+      run.project,
+    ],
     (r) => ({
       ok: r.exit === 0,
       note: r.exit === 0 ? ".hack/ written" : "",
     }),
-    { display: "hack init --path <fixture> --auto --manual --name lq-<id>" }
+    {
+      display:
+        "hack init --path <fixture> --auto --compose --manual --name lq-<id>",
+    }
   );
   await writeFile(
     join(run.repo, ".hack", "docker-compose.yml"),

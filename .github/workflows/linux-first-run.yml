@@ -70,6 +70,28 @@ jobs:
         run: |
           docker info
           docker compose version
+      - name: Preload first-run images from mirror.gcr.io
+        shell: bash
+        run: |
+          # Seed Compose's local tags before the first-run check to avoid Docker Hub rate limits.
+          for image in \
+            lucaslorentz/caddy-docker-proxy:2.10.0-alpine \
+            coredns/coredns:1.11.1 \
+            python:3.12-alpine \
+            postgres:16-alpine \
+            alpine:3.20; do
+            if [[ "$image" == */* ]]; then
+              if ! grep -Fq "\"    image: $image\"," src/templates.ts; then
+                printf 'Update the first-run mirror tag for %s to match src/templates.ts\n' "$image" >&2
+                exit 1
+              fi
+              mirror_image="mirror.gcr.io/$image"
+            else
+              mirror_image="mirror.gcr.io/library/$image"
+            fi
+            docker pull "$mirror_image"
+            docker tag "$mirror_image" "$image"
+          done
       - name: Run Linux first-run check
         run: |
           bun scripts/linux-first-run-check.ts \

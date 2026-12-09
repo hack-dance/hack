@@ -184,9 +184,9 @@ test("the failure names the real reason: a refused directory, or the exit", () =
 });
 
 /*
- * The same three cases through the real CLI. A `hack` wrapper on PATH stands
- * for the program `daemon start` spawns: it can delay, or fail, only the
- * `daemon start --foreground` it is asked to run. Private HOME, no service
+ * The same three cases through the real CLI. A source entry wrapper can delay
+ * or fail only the `daemon start --foreground` self-invocation, independent of
+ * PATH lookup. Private HOME, no service
  * manager, Docker pointed at a dead socket.
  */
 
@@ -226,26 +226,22 @@ async function createFixture(foreground: string): Promise<Fixture> {
   // short components to fit the platform's Unix socket path limit.
   const root = await mkdtemp(join(await realpath(tmpdir()), "dsw-"));
   const home = root;
-  const bin = join(root, "bin");
   await mkdir(home, { recursive: true });
-  await mkdir(bin, { recursive: true });
   await chmod(home, 0o755);
-  const cli = `${JSON.stringify(process.execPath)} ${JSON.stringify(join(REPO_ROOT, "index.ts"))}`;
   await writeFile(
-    join(bin, "hack"),
-    `#!/bin/sh
-case "$*" in
-  "daemon start --foreground") echo "$$" > ${JSON.stringify(join(root, "wrapper.pid"))}; ${foreground} ;;
-esac
-exec ${cli} "$@"
+    join(root, "entry.ts"),
+    `if (process.argv.slice(2).join(" ") === "daemon start --foreground") {
+  await Bun.write(${JSON.stringify(join(root, "wrapper.pid"))}, String(process.pid));
+  ${foreground}
+}
+await import(${JSON.stringify(join(REPO_ROOT, "index.ts"))});
 `
   );
-  await chmod(join(bin, "hack"), 0o755);
   return {
     root,
     env: {
       HOME: home,
-      PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
       TMPDIR: tmpdir(),
       HACK_NO_INTERACTIVE: "1",
       HACK_DAEMON_AUTOSTART_DISABLE: "1",
@@ -261,14 +257,17 @@ exec ${cli} "$@"
 
 async function run(f: Fixture, args: readonly string[]) {
   const started = performance.now();
-  const child = Bun.spawn(["hack", ...args], {
-    env: f.env,
-    cwd: f.root,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 60_000,
-  });
+  const child = Bun.spawn(
+    [process.execPath, join(f.root, "entry.ts"), ...args],
+    {
+      env: f.env,
+      cwd: f.root,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 60_000,
+    }
+  );
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -285,7 +284,7 @@ test.skipIf(process.platform === "win32")(
   "daemon start reports a hackd that needs longer than the old 2 s budget as started",
   async () => {
     // hackd begins three seconds late: past the old budget, inside the new.
-    fixture = await createFixture("sleep 3");
+    fixture = await createFixture("await Bun.sleep(3000);");
     const start = await run(fixture, ["daemon", "start"]);
     expect(start.output).toContain("hackd started");
     expect(start.output).not.toContain("did not report ready yet");
@@ -310,7 +309,7 @@ test.skipIf(process.platform === "win32")(
 test.skipIf(process.platform === "win32")(
   "an unsafe direct replacement PATH leaves the running daemon and socket in place",
   async () => {
-    fixture = await createFixture(":");
+    fixture = await createFixture("");
     const start = await run(fixture, ["daemon", "start"]);
     expect(start.exitCode, start.output).toBe(0);
     const pidPath = join(fixture.root, ".hack/daemon/hackd.pid");
@@ -337,13 +336,15 @@ test.skipIf(process.platform === "win32")(
 test.skipIf(process.platform === "win32")(
   "daemon start fails fast, with the reason, when the spawned hackd exits",
   async () => {
-    fixture = await createFixture("exit 3");
+    fixture = await createFixture("process.exit(3);");
     const start = await run(fixture, ["daemon", "start"]);
     expect(start.exitCode).toBe(1);
     expect(start.output).toContain(
       "hackd exited before it was ready (exit code 3)"
     );
     expect(start.output).toContain("hack daemon logs --tail 200");
+    expect(start.output).toContain(process.execPath);
+    expect(start.output).toContain(join(fixture.root, "entry.ts"));
     expect(start.output).not.toContain("did not report ready yet");
     // Far short of the budget: nothing waits for a process that is gone.
     expect(start.ms).toBeLessThan(DETACHED_START_BUDGET_MS / 2);

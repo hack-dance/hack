@@ -55,9 +55,9 @@ const FREEZE_COMMANDS: readonly FreezeCommand[] = [
     codes: [[0], [1]],
   },
   {
-    label: "init --auto --with codex",
+    label: "init --auto --compose --with codex",
     fixture: "handoff",
-    args: ["init", "--auto", "--with", "codex"],
+    args: ["init", "--auto", "--compose", "--with", "codex"],
     codes: [[0], [0]],
   },
   {
@@ -74,7 +74,7 @@ const FREEZE_COMMANDS: readonly FreezeCommand[] = [
   },
   {
     label: "agent onboard",
-    fixture: "project",
+    fixture: "handoff",
     args: ["agent", "onboard"],
     codes: [[0], [0]],
   },

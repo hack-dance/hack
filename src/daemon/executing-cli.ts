@@ -62,8 +62,9 @@ export function executingDaemonArgv(
 /**
  * How `hack daemon start` launches a detached hackd (HACK-2263).
  *
- * - `path`: an ordinary (stable) run starts the `hack` this CLI resolves
- *   (`HACK_MCP_COMMAND`, then the first `hack` on PATH), as it always has.
+ * - `self`: an ordinary run starts this CLI's executable, or the same Bun
+ *   runtime and entry script for a source run. PATH and MCP overrides never
+ *   select another install's daemon (HACK-3127).
  * - `candidate`: a candidate run (`HACK_CANDIDATE_ENTRYPOINT` set by
  *   `hack-next` or `hack-v5`) starts its own bundle through that bundle's
  *   `hack-v5` launcher, never a `hack` from PATH: on a machine with the
@@ -79,7 +80,7 @@ export function executingDaemonArgv(
  *   `hack-cli`) starts nothing.
  */
 export type DaemonLaunch =
-  | { readonly kind: "path" }
+  | { readonly kind: "self"; readonly argv: readonly string[] }
   | { readonly kind: "candidate"; readonly argv: readonly string[] }
   | { readonly kind: "refused"; readonly message: string };
 
@@ -97,7 +98,7 @@ export function resolveDaemonLaunch(
 ): DaemonLaunch {
   const env = opts.env ?? process.env;
   if ((env[CANDIDATE_ENTRYPOINT_ENV] ?? "").trim() === "") {
-    return { kind: "path" };
+    return { kind: "self", argv: executingDaemonArgv(opts) };
   }
   const executing = resolveExecutingCliPath({
     main: opts.main,

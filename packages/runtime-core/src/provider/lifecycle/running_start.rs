@@ -224,19 +224,23 @@ fn verify_trees(
     allow_writes: bool,
 ) -> Result<(), CandidateError> {
     let process = owner.process.as_ref().ok_or_else(changed)?;
-    let pins = [
-        (tree_witness::SMOLVM, &artifact::SMOLVM),
-        (tree_witness::ENGINE, &artifact::ENGINE),
-    ];
+    let pool_backend = super::pool_backend_kind(candidate, owner)?;
+    let check_smolvm = pool_backend == super::super::vm_backend::VmBackendKind::SmolVm;
+    let mut pins: Vec<(&str, &artifact::TreePin)> = Vec::with_capacity(2);
+    if check_smolvm {
+        pins.push((tree_witness::SMOLVM, &artifact::SMOLVM));
+    }
+    pins.push((tree_witness::ENGINE, &artifact::ENGINE));
     // Validate paths and pins before walking any provider tree. In particular, an
     // aliased tree must refuse without following it, and old pins keep their diagnostic.
-    let [smolvm_record, engine_record] =
-        pins.map(|(_, pin)| artifact::verify_record(candidate, pin));
-    let anchors = [smolvm_record?.tree_sha256, engine_record?.tree_sha256];
+    let mut anchors = Vec::with_capacity(pins.len());
+    for (_, pin) in &pins {
+        anchors.push(artifact::verify_record(candidate, pin)?.tree_sha256);
+    }
     let rootfs = root(candidate).join("rootfs");
     reject_aliased_state(&rootfs)?;
     let marker = rootfs_marker(owner)?;
-    let smolvm_root = artifact::tree_root(candidate, &artifact::SMOLVM);
+    let smolvm_root = check_smolvm.then(|| artifact::tree_root(candidate, &artifact::SMOLVM));
     let engine_root = artifact::tree_root(candidate, &artifact::ENGINE);
     #[cfg(test)]
     let fake_fs = tree_witness::current_fake_filesystem_type();
@@ -248,7 +252,10 @@ fn verify_trees(
             tree_witness::fake_filesystem_type(fake_fs);
             tree_witness::qualified_digest(&rootfs, Some(&marker))
         });
-        let smolvm_metadata = tree_witness::qualified_digest(&smolvm_root, None);
+        let smolvm_metadata = smolvm_root
+            .as_deref()
+            .map(|root| tree_witness::qualified_digest(root, None))
+            .transpose();
         let engine_metadata = tree_witness::qualified_digest(&engine_root, None);
         let rootfs_metadata = match rootfs_walk.join() {
             Ok(result) => result,
@@ -256,7 +263,11 @@ fn verify_trees(
         };
         (smolvm_metadata, engine_metadata, rootfs_metadata)
     });
-    let metadata = [smolvm_metadata?, engine_metadata?];
+    let mut metadata = Vec::with_capacity(pins.len());
+    if let Some(smolvm_meta) = smolvm_metadata? {
+        metadata.push(smolvm_meta);
+    }
+    metadata.push(engine_metadata?);
     let rootfs_metadata = rootfs_metadata?;
     // Qualification shares each tree's metadata walk. If any tree crosses a filesystem
     // boundary, accept no witness and publish none, while retaining full content proofs.

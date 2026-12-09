@@ -33,11 +33,12 @@ use crate::{
     },
     machine::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
-        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, connect_ready_agent, library_path_env_var,
-        now_unix_ms, process_start_token, read_bounded_json_file, remove_owned_stale_socket,
-        spawn_detached_worker, validate_absolute_guest_path, validate_absolute_host_path,
-        validate_machine_name, validate_unix_socket_path, verify_process_alive,
-        wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
+        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, connect_ready_agent,
+        library_path_env_var, now_unix_ms, process_start_token, read_bounded_json_file,
+        remove_owned_stale_socket, spawn_detached_worker, startup_interrupted,
+        validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
+        validate_unix_socket_path, verify_process_alive, wait_or_terminate_verified_process,
+        with_ready_agent_session, write_atomic_json_file,
     },
 };
 use hack_vm_protocol::{
@@ -1020,13 +1021,14 @@ pub fn wait_for_http_health(
     path: &str,
     timeout: Duration,
 ) -> Result<u16, VmmError> {
-    wait_for_http_health_while(host_port, path, timeout, || Ok(()))
+    wait_for_http_health_while(host_port, path, timeout, None, || Ok(()))
 }
 
 fn wait_for_http_health_while(
     host_port: u16,
     path: &str,
     timeout: Duration,
+    interrupted: Option<&AtomicBool>,
     mut on_poll: impl FnMut() -> Result<(), VmmError>,
 ) -> Result<u16, VmmError> {
     validate_health_http_path(path)?;
@@ -1037,6 +1039,12 @@ fn wait_for_http_health_while(
     let mut last_err = String::from("no response received");
 
     loop {
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_health_probe",
+                "interrupted while waiting for stack HTTP health readiness",
+            ));
+        }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(VmmError::supervisor(
                 "stack_health_probe",
@@ -1092,6 +1100,12 @@ fn wait_for_http_health_while(
                 last_err = err.to_string();
             }
         }
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_health_probe",
+                "interrupted while waiting for stack HTTP health readiness",
+            ));
+        }
         thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
     }
 }
@@ -1129,6 +1143,16 @@ pub fn bootstrap_stack_session(
     forwards: &[BoundForward],
     timeout: Duration,
 ) -> Result<StackSessionBootstrap, VmmError> {
+    bootstrap_stack_session_until(session, manifest, forwards, timeout, None)
+}
+
+fn bootstrap_stack_session_until(
+    session: &mut Session<'_>,
+    manifest: &StackManifest,
+    forwards: &[BoundForward],
+    timeout: Duration,
+    interrupted: Option<&AtomicBool>,
+) -> Result<StackSessionBootstrap, VmmError> {
     if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
             required: CAP_CONTAINER,
@@ -1164,6 +1188,12 @@ pub fn bootstrap_stack_session(
     let mut started_services = Vec::with_capacity(order_indices.len());
 
     for idx in order_indices {
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_up",
+                "interrupted while bootstrapping stack services",
+            ));
+        }
         let svc = &manifest.services[idx];
         let started = session
             .container_start(ContainerStartSpec {
@@ -1223,7 +1253,7 @@ pub fn bootstrap_stack_session(
             // The agent closes idle control connections after ten seconds. Keep
             // this session usable when a service's readiness takes longer.
             let mut last_keepalive = Instant::now();
-            wait_for_http_health_while(bound.host_port, health_path, timeout, || {
+            wait_for_http_health_while(bound.host_port, health_path, timeout, interrupted, || {
                 if last_keepalive.elapsed() >= Duration::from_secs(1) {
                     session
                         .execute(&hack_vm_protocol::Request::Facts {})
@@ -1306,6 +1336,12 @@ fn wait_for_proxy_ready(
 ) -> Result<ProxyReadyReport, VmmError> {
     let deadline = Instant::now() + timeout;
     loop {
+        if startup_interrupted() {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                "interrupted while waiting for stack port-proxy readiness",
+            ));
+        }
         if let Some(status) = guard.try_wait().map_err(|source| VmmError::Io {
             context: "checking detached stack port-proxy status",
             source,
@@ -1334,6 +1370,12 @@ fn wait_for_proxy_ready(
                 ),
             ));
         };
+        if startup_interrupted() {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                "interrupted while waiting for stack port-proxy readiness",
+            ));
+        }
         thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
     }
 }
@@ -1433,6 +1475,14 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         worker_cmd.env(env_key, lib_path_val);
     }
 
+    let interrupt_guard = StartupInterruptGuard::install();
+    if interrupt_guard.is_interrupted() {
+        return Err(VmmError::supervisor(
+            "stack_up",
+            "interrupted before spawning stack worker",
+        ));
+    }
+
     let console_log = options.state_dir.join("console.log");
     let mut worker_guard = spawn_detached_worker(&mut worker_cmd, &console_log)?;
     let worker_pid = worker_guard.pid();
@@ -1442,6 +1492,42 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     let mut proxy_guard_opt: Option<DetachedStartupGuard> = None;
 
     let startup = (|| -> Result<StackUpReport, VmmError> {
+        // Persist recoverable worker ownership immediately after spawning so even an
+        // untrappable crash (e.g. SIGKILL) during startup leaves `stack-state.json`
+        // populated for subsequent `stack ps`/`stack down` cleanup.
+        let provisional_forwards: Vec<BoundForward> = forwards
+            .iter()
+            .map(|f| BoundForward {
+                service_id: f.service_id.clone(),
+                host_port: f.requested_host_port,
+                guest_port: f.guest_port,
+                vsock_port: f.vsock_port,
+                host_socket_path: f.host_socket_path.clone(),
+            })
+            .collect();
+        let mut provisional_state = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid,
+            worker_start_token,
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: String::new(),
+            incarnation_uuid: String::new(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: control_sock.clone(),
+            libkrun_path: options.libkrun_path.clone(),
+            service_order: Vec::new(),
+            services: Vec::new(),
+            forwards: provisional_forwards,
+        };
+        write_atomic_json_file(
+            &options.state_dir.join("stack-state.json"),
+            &provisional_state,
+            0o600,
+        )?;
+
         let (proxy_pid, proxy_start_token, bound_forwards) = if forwards.is_empty() {
             (None, None, Vec::new())
         } else {
@@ -1470,19 +1556,37 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
                 .arg("--ready")
                 .arg(&proxy_ready_path);
             let proxy_log = options.state_dir.join("proxy.log");
-            let mut pguard = spawn_detached_worker(&mut proxy_cmd, &proxy_log)?;
+            let pguard = spawn_detached_worker(&mut proxy_cmd, &proxy_log)?;
+            let ppid = pguard.pid();
+            let ptok_initial = pguard.start_token();
+            proxy_guard_opt = Some(pguard);
+            provisional_state.proxy_pid = Some(ppid);
+            provisional_state.proxy_start_token = Some(ptok_initial);
+            write_atomic_json_file(
+                &options.state_dir.join("stack-state.json"),
+                &provisional_state,
+                0o600,
+            )?;
+
             let ready = wait_for_proxy_ready(
                 &proxy_ready_path,
-                &mut pguard,
+                proxy_guard_opt
+                    .as_mut()
+                    .expect("proxy guard was stored immediately after spawn"),
                 options.timeout.min(Duration::from_secs(10)),
             )?;
-            let ppid = pguard.pid();
             let ptok = if ready.start_token != 0 {
                 ready.start_token
             } else {
-                pguard.start_token()
+                ptok_initial
             };
-            proxy_guard_opt = Some(pguard);
+            provisional_state.proxy_start_token = Some(ptok);
+            provisional_state.forwards = ready.bindings.clone();
+            write_atomic_json_file(
+                &options.state_dir.join("stack-state.json"),
+                &provisional_state,
+                0o600,
+            )?;
             (Some(ppid), Some(ptok), ready.bindings)
         };
 
@@ -1492,9 +1596,22 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             options.timeout,
             "stack_up",
             |session, _facts| {
-                bootstrap_stack_session(session, &manifest, &bound_forwards, options.timeout)
+                bootstrap_stack_session_until(
+                    session,
+                    &manifest,
+                    &bound_forwards,
+                    options.timeout,
+                    Some(interrupt_guard.flag()),
+                )
             },
         )?;
+
+        if interrupt_guard.is_interrupted() {
+            return Err(VmmError::supervisor(
+                "stack_up",
+                "interrupted while completing stack startup",
+            ));
+        }
 
         let started_unix_ms = now_unix_ms();
         let state = StackState {
@@ -1650,7 +1767,7 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
         proxy_running: proxy_alive,
         proxy_pid: proxy_alive.then_some(state.proxy_pid).flatten(),
         agent_ready,
-        boot_uuid: Some(state.boot_uuid),
+        boot_uuid: (!state.boot_uuid.is_empty()).then_some(state.boot_uuid),
         containers,
         forwards: state.forwards,
         memory,
@@ -1843,6 +1960,7 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
 
     let mut containers_stopped = Vec::new();
     let mut forwards_stopped = Vec::new();
+    let mut shutdown_requested = false;
 
     if worker_alive {
         let rpc_timeout = options.timeout.min(Duration::from_secs(5));
@@ -1867,7 +1985,10 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
                 }
             }
             if session.has_capability(CAP_POWER) {
+                // A late or failed reply still means the guest may be syncing its
+                // disks, so the worker keeps the full grace below.
                 let _ = session.shutdown(true);
+                shutdown_requested = true;
             }
         }
     }
@@ -1880,11 +2001,13 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
         let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
     }
     if worker_alive {
-        graceful = wait_or_terminate_verified_process(
-            state.worker_pid,
-            state.worker_start_token,
-            options.timeout,
-        );
+        let grace = if shutdown_requested {
+            options.timeout
+        } else {
+            Duration::ZERO
+        };
+        graceful =
+            wait_or_terminate_verified_process(state.worker_pid, state.worker_start_token, grace);
     }
 
     let fwd_socks: Vec<PathBuf> = state
@@ -2566,6 +2689,103 @@ mod tests {
         .unwrap();
         assert!(down_again.stopped);
         assert!(!down_again.was_running);
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn interrupted_stack_startup_provisional_state_is_recoverable() {
+        let state_dir = short_temp_dir("hvmm-stack-prov");
+        let manifest_path = state_dir.join("stack.json");
+        let manifest = sample_manifest();
+        write_atomic_json_file(&manifest_path, &manifest, 0o600).unwrap();
+
+        let agent_sock = state_dir.join("agent.sock");
+        let fwd_sock = state_dir.join("fwd-6000.sock");
+        drop(UnixListener::bind(&agent_sock).unwrap());
+        drop(UnixListener::bind(&fwd_sock).unwrap());
+
+        let mut worker = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep worker");
+        let worker_pid = worker.id();
+        let worker_tok = process_start_token(worker_pid).unwrap();
+
+        let mut proxy = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep proxy");
+        let proxy_pid = proxy.id();
+        let proxy_tok = process_start_token(proxy_pid).unwrap();
+
+        let provisional = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid,
+            worker_start_token: worker_tok,
+            proxy_pid: Some(proxy_pid),
+            proxy_start_token: Some(proxy_tok),
+            boot_uuid: String::new(),
+            incarnation_uuid: String::new(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            service_order: Vec::new(),
+            services: Vec::new(),
+            forwards: vec![BoundForward {
+                service_id: "api".to_owned(),
+                host_port: 8080,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: fwd_sock.clone(),
+            }],
+        };
+        write_atomic_json_file(&state_dir.join("stack-state.json"), &provisional, 0o600).unwrap();
+
+        // stack_ps reports both worker and proxy live, agent_ready=false, boot_uuid=None.
+        let ps = stack_ps(&state_dir).unwrap();
+        assert!(ps.running);
+        assert_eq!(ps.worker_pid, Some(worker_pid));
+        assert!(ps.proxy_running);
+        assert_eq!(ps.proxy_pid, Some(proxy_pid));
+        assert!(!ps.agent_ready);
+        assert_eq!(ps.boot_uuid, None);
+
+        // stack_up refuses duplicate launch against provisionally-started stack.
+        let up_err = stack_up(&StackUpOptions {
+            manifest_path,
+            state_dir: state_dir.clone(),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("stack_up must refuse provisionally-running stack");
+        assert!(up_err.to_string().contains("stack_running"));
+
+        // stack_down terminates both worker and proxy and cleans state/sockets.
+        let down = stack_down(&StackDownOptions {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("stack_down recovers provisionally-started stack");
+        assert!(down.stopped);
+        assert!(down.was_running);
+        assert_eq!(down.worker_pid, Some(worker_pid));
+        assert_eq!(down.proxy_pid, Some(proxy_pid));
+        let _ = worker.wait();
+        let _ = proxy.wait();
+        assert!(!verify_process_alive(worker_pid, worker_tok));
+        assert!(!verify_process_alive(proxy_pid, proxy_tok));
+        assert!(!state_dir.join("stack-state.json").exists());
+        assert!(!agent_sock.exists());
+        assert!(!fwd_sock.exists());
 
         let _ = fs::remove_dir_all(&state_dir);
     }

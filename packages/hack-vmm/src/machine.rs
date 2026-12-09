@@ -20,11 +20,12 @@
 use crate::{
     VmmError,
     config::{
-        AgentLaunchSpec, DEFAULT_SHARE_UMASK, DiskSpec, MAX_SHARES, MAX_UNIX_SOCKET_PATH_BYTES,
-        MAX_VSOCK_BRIDGES, MIN_MEMORY_MIB, ShareSpec, VmConfig, VsockBridge,
+        AgentLaunchSpec, DEFAULT_SHARE_UMASK, DiskSpec, EgressPolicySpec, MAX_SHARES,
+        MAX_UNIX_SOCKET_PATH_BYTES, MAX_VSOCK_BRIDGES, MIN_MEMORY_MIB, ShareSpec, VmConfig,
+        VsockBridge,
     },
     initramfs::INITRAMFS_OWNER_TOKEN_ENTRY,
-    krun::DiskFormat,
+    krun::{DiskFormat, KRUN_TSI_HIJACK_INET},
     live_boot::{
         DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_POLL_INTERVAL,
         DEFAULT_SHUTDOWN_TIMEOUT, GuestFactsSummary, build_library_search_path, run_vmm_worker,
@@ -42,7 +43,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    net::IpAddr,
+    net::{IpAddr, ToSocketAddrs},
     os::unix::{
         fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
@@ -51,7 +52,10 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -68,6 +72,10 @@ pub const MOUNT_VSOCK_PORT_START: u32 = 5100;
 pub const MOUNT_VSOCK_PORT_END: u32 = 5199;
 /// Default Rosetta x86_64 ELF interpreter path inside the guest.
 pub const DEFAULT_ROSETTA_BINFMT_PATH: &str = "/mnt/rosetta/rosetta";
+/// Host directory containing the macOS Rosetta Linux translation runtime.
+pub const HOST_ROSETTA_DIR: &str = "/Library/Apple/usr/libexec/oah/RosettaLinux";
+/// Trusted upstream DNS resolvers passed to `krun_set_egress_policy` for `approved-hosts`.
+const DEFAULT_EGRESS_DNS_RESOLVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
 /// Machine label key carrying the optional guest owner verification token.
 pub const OWNER_TOKEN_LABEL: &str = "hack-local.owner";
 /// Required Unix permission bits for bridged Unix sockets (`CAP_SOCKETS`).
@@ -387,6 +395,7 @@ pub struct MachineStartOptions {
     pub root: PathBuf,
     pub name: String,
     pub libkrun_path: PathBuf,
+    pub data_dir: Option<PathBuf>,
     pub timeout: Duration,
 }
 
@@ -823,7 +832,7 @@ impl MachineSpec {
 
         let data_dir = self.effective_data_dir(machine_dir);
         let agent_sock = data_dir.join("agent.sock");
-        let control_sock = machine_dir.join("control.sock");
+        let control_sock = data_dir.join("control.sock");
         validate_unix_socket_path("agent_sock", &agent_sock)?;
         validate_unix_socket_path("control_sock", &control_sock)?;
 
@@ -1000,6 +1009,184 @@ impl DirectoryLock {
                 context: "acquiring exclusive directory lifecycle lock",
                 source: err,
             });
+        }
+    }
+
+    /// Acquire a non-blocking exclusive lock on `<dir>/<lock_name>` (`O_NOFOLLOW`, `0o600`).
+    ///
+    /// Used by the VM worker process to hold `vm.lock` for its entire lifetime so host
+    /// lifecycle operations (`down`, `recover`, `host_filesystem`, `network_update`) can
+    /// prove kernel-level mutual exclusion against a running microVM.
+    pub(crate) fn try_acquire(dir: &Path, lock_name: &str) -> Result<Self, VmmError> {
+        let lock_path = dir.join(lock_name);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|source| VmmError::Io {
+                context: "opening directory lifecycle lockfile",
+                source,
+            })?;
+        loop {
+            // SAFETY: `file` is a valid open file descriptor owned by this function.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "acquiring non-blocking exclusive VM lock",
+                source: err,
+            });
+        }
+    }
+}
+
+/// Ensure `<data_dir>/vm.lock` exists with mode `0o600` (`O_NOFOLLOW`) without acquiring the lock.
+fn ensure_vm_lock_file(data_dir: &Path) -> Result<(), VmmError> {
+    let lock_path = data_dir.join("vm.lock");
+    let _file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|source| VmmError::Io {
+            context: "ensuring machine vm.lock file exists",
+            source,
+        })?;
+    Ok(())
+}
+
+/// Acquire the stable parent-level per-machine lifecycle lock at
+/// `<root>/.machine-locks/<name>.lock`.
+///
+/// Storing lifecycle locks outside `<root>/machines/<name>` ensures `delete_machine`
+/// can hold the exclusive lock all the way through `fs::remove_dir_all(&machine_dir)`
+/// without unlinking the lockfile or racing concurrent `start`/`stop`/`update`/`create`
+/// operations on the same machine name.
+fn acquire_machine_lifecycle_lock(root: &Path, name: &str) -> Result<DirectoryLock, VmmError> {
+    let _ = validate_absolute_host_path("root", root)?;
+    validate_machine_name(name)?;
+    let locks_dir = root.join(".machine-locks");
+    fs::create_dir_all(&locks_dir).map_err(|source| VmmError::Io {
+        context: "creating machine lifecycle lock directory",
+        source,
+    })?;
+    fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+        VmmError::Io {
+            context: "setting machine lifecycle lock directory permissions (0700)",
+            source,
+        }
+    })?;
+    DirectoryLock::acquire(&locks_dir, &format!("{name}.lock"))
+}
+
+static STARTUP_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static STARTUP_SIGNAL_STATE: Mutex<Option<StartupSignalState>> = Mutex::new(None);
+
+struct SavedSignalAction {
+    sig: libc::c_int,
+    prev: libc::sigaction,
+}
+
+struct StartupSignalState {
+    refs: usize,
+    saved: Vec<SavedSignalAction>,
+}
+
+extern "C" fn handle_startup_interrupt(_sig: libc::c_int) {
+    STARTUP_INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` if `SIGINT`, `SIGTERM`, or `SIGHUP` arrived during an active startup wait.
+pub(crate) fn startup_interrupted() -> bool {
+    STARTUP_INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// RAII guard that temporarily intercepts `SIGINT`, `SIGTERM`, and `SIGHUP` while waiting
+/// for a freshly spawned detached worker to become ready, so Ctrl-C / `SIGTERM` unwinds
+/// through [`DetachedStartupGuard::drop`] and state cleanup instead of leaving an
+/// unmanaged detached VM behind.
+pub(crate) struct StartupInterruptGuard;
+
+impl StartupInterruptGuard {
+    pub(crate) fn flag(&self) -> &'static AtomicBool {
+        &STARTUP_INTERRUPTED
+    }
+
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.flag().load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn install() -> Self {
+        let mut slot = STARTUP_SIGNAL_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = slot.as_mut() {
+            state.refs += 1;
+            return Self;
+        }
+
+        STARTUP_INTERRUPTED.store(false, Ordering::SeqCst);
+        let mut saved = Vec::new();
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: `libc::sigaction` is a plain C struct; zero-initialization is valid
+            // before populating fields or querying the current handler via `sigaction(2)`.
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: Querying current disposition with null new-action pointer is safe.
+            if unsafe { libc::sigaction(sig, std::ptr::null(), &raw mut current) } != 0 {
+                continue;
+            }
+            if current.sa_sigaction == libc::SIG_IGN {
+                continue;
+            }
+            // SAFETY: Zero-initializing `libc::sigaction` before setting handler/mask/flags.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = handle_startup_interrupt as *const () as libc::sighandler_t;
+            // SAFETY: `action.sa_mask` is a valid `sigset_t` owned by this stack frame.
+            unsafe {
+                let _ = libc::sigemptyset(&raw mut action.sa_mask);
+            }
+            action.sa_flags = 0;
+            // SAFETY: `handle_startup_interrupt` only performs an atomic store (async-signal-safe).
+            let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+            if unsafe { libc::sigaction(sig, &raw const action, &raw mut prev) } == 0 {
+                saved.push(SavedSignalAction { sig, prev });
+            }
+        }
+        *slot = Some(StartupSignalState { refs: 1, saved });
+        Self
+    }
+}
+
+impl Drop for StartupInterruptGuard {
+    fn drop(&mut self) {
+        let mut slot = STARTUP_SIGNAL_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        state.refs = state.refs.saturating_sub(1);
+        if state.refs == 0 {
+            if let Some(removed) = slot.take() {
+                for entry in removed.saved {
+                    // SAFETY: Restores the exact `libc::sigaction` captured during `install`.
+                    unsafe {
+                        let _ =
+                            libc::sigaction(entry.sig, &raw const entry.prev, std::ptr::null_mut());
+                    }
+                }
+            }
+            STARTUP_INTERRUPTED.store(false, Ordering::SeqCst);
         }
     }
 }
@@ -1477,6 +1664,12 @@ where
     let mut attempts: u32 = 0;
 
     loop {
+        if startup_interrupted() {
+            return Err(VmmError::supervisor(
+                context,
+                "interrupted while waiting for guest agent readiness",
+            ));
+        }
         if let Some(status) = guard.try_wait().map_err(|source| VmmError::Io {
             context: "checking detached VMM worker status",
             source,
@@ -1510,6 +1703,12 @@ where
                         | io::ErrorKind::Interrupted
                 ) =>
             {
+                if startup_interrupted() {
+                    return Err(VmmError::supervisor(
+                        context,
+                        "interrupted while waiting for guest agent readiness",
+                    ));
+                }
                 thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
                 continue;
             }
@@ -1532,6 +1731,12 @@ where
                 | ProtoError::Deadline,
             ) => {
                 drop(stream);
+                if startup_interrupted() {
+                    return Err(VmmError::supervisor(
+                        context,
+                        "interrupted while negotiating guest agent session",
+                    ));
+                }
                 thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
                 continue;
             }
@@ -1549,6 +1754,12 @@ where
                 ProtoError::Closed | ProtoError::Refused | ProtoError::Truncated | ProtoError::Io,
             ) => {
                 drop(stream);
+                if startup_interrupted() {
+                    return Err(VmmError::supervisor(
+                        context,
+                        "interrupted while fetching guest Facts",
+                    ));
+                }
                 thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
                 continue;
             }
@@ -1584,8 +1795,20 @@ where
             }
         };
 
+        if startup_interrupted() {
+            return Err(VmmError::supervisor(
+                context,
+                "interrupted before guest bootstrap completed",
+            ));
+        }
         session.set_timeout(timeout.max(Duration::from_secs(5)));
         let result = on_ready(&mut session, &facts)?;
+        if startup_interrupted() {
+            return Err(VmmError::supervisor(
+                context,
+                "interrupted while guest bootstrap completed",
+            ));
+        }
         return Ok((facts, result));
     }
 }
@@ -1635,7 +1858,7 @@ pub fn build_vm_config(
         });
     }
 
-    let shares: Vec<ShareSpec> = spec
+    let mut shares: Vec<ShareSpec> = spec
         .volumes
         .iter()
         .map(|vol| ShareSpec {
@@ -1643,10 +1866,19 @@ pub fn build_vm_config(
             host_path: vol.host_path.clone(),
         })
         .collect();
+    if spec.rosetta
+        && Path::new(HOST_ROSETTA_DIR).is_dir()
+        && !shares.iter().any(|share| share.tag == "rosetta")
+    {
+        shares.push(ShareSpec {
+            tag: "rosetta".to_owned(),
+            host_path: PathBuf::from(HOST_ROSETTA_DIR),
+        });
+    }
 
     let data_dir = spec.effective_data_dir(machine_dir);
     let agent_sock = data_dir.join("agent.sock");
-    let control_sock = machine_dir.join("control.sock");
+    let control_sock = data_dir.join("control.sock");
     let console_log = machine_dir.join("console.log");
 
     let mut vsock_bridges =
@@ -1671,6 +1903,38 @@ pub fn build_vm_config(
         });
     }
 
+    let tsi_features = match spec.net_mode {
+        NetworkMode::Isolated => 0,
+        NetworkMode::Internet | NetworkMode::HostGateway | NetworkMode::ApprovedHosts => {
+            KRUN_TSI_HIJACK_INET
+        }
+    };
+    let egress_policy = match spec.net_mode {
+        NetworkMode::Isolated | NetworkMode::Internet => None,
+        NetworkMode::HostGateway => (!spec.allow_cidrs.is_empty()).then(|| EgressPolicySpec {
+            cidrs: spec.allow_cidrs.clone(),
+            egress_hosts: Vec::new(),
+            dns_resolvers: Vec::new(),
+        }),
+        NetworkMode::ApprovedHosts => {
+            (!spec.allow_cidrs.is_empty() || !spec.allow_hosts.is_empty()).then(|| {
+                let dns_resolvers = if spec.allow_hosts.is_empty() {
+                    Vec::new()
+                } else {
+                    DEFAULT_EGRESS_DNS_RESOLVERS
+                        .iter()
+                        .map(|addr| (*addr).to_owned())
+                        .collect()
+                };
+                EgressPolicySpec {
+                    cidrs: spec.allow_cidrs.clone(),
+                    egress_hosts: spec.allow_hosts.clone(),
+                    dns_resolvers,
+                }
+            })
+        }
+    };
+
     let cfg = VmConfig {
         initial_vcpus: spec.cpus,
         max_vcpus: spec.cpus,
@@ -1681,6 +1945,8 @@ pub fn build_vm_config(
         shares,
         share_umask: DEFAULT_SHARE_UMASK,
         vsock_bridges,
+        tsi_features,
+        egress_policy,
         agent_launch: AgentLaunchSpec {
             exec_path: "/init".to_owned(),
             argv: vec![
@@ -1890,6 +2156,15 @@ pub fn create_machine(req: &MachineCreateRequest) -> Result<MachineSpec, VmmErro
         });
     }
 
+    let allow_cidrs = if req.net_mode == NetworkMode::ApprovedHosts
+        && req.allow_cidrs.is_empty()
+        && !req.allow_hosts.is_empty()
+    {
+        resolve_approved_host_cidrs(&req.allow_hosts)?
+    } else {
+        req.allow_cidrs.clone()
+    };
+
     let spec = MachineSpec {
         schema_version: 1,
         name: req.name.clone(),
@@ -1909,7 +2184,7 @@ pub fn create_machine(req: &MachineCreateRequest) -> Result<MachineSpec, VmmErro
         mounted_sockets,
         net_mode: req.net_mode,
         allow_hosts: req.allow_hosts.clone(),
-        allow_cidrs: req.allow_cidrs.clone(),
+        allow_cidrs,
         created_unix_ms: now_unix_ms(),
     };
     spec.validate(&machine_dir)?;
@@ -1925,6 +2200,7 @@ pub fn create_machine(req: &MachineCreateRequest) -> Result<MachineSpec, VmmErro
             source,
         }
     })?;
+    let _lock = acquire_machine_lifecycle_lock(&req.root, &req.name)?;
 
     // Atomic creation prevents TOCTOU races between two concurrent `machine create` calls.
     match fs::create_dir(&machine_dir) {
@@ -1962,6 +2238,8 @@ pub fn create_machine(req: &MachineCreateRequest) -> Result<MachineSpec, VmmErro
         }
         write_atomic_json_file(&machine_dir.join("machine.json"), &spec, 0o600)?;
         let data_dir = spec.effective_data_dir(&machine_dir);
+        ensure_vm_lock_file(&data_dir)?;
+        write_machine_name_marker(&data_dir, &spec.name)?;
         if data_dir.join("agent.config.json").exists() {
             write_agent_config_file(&data_dir, &spec)?;
         }
@@ -1973,6 +2251,72 @@ pub fn create_machine(req: &MachineCreateRequest) -> Result<MachineSpec, VmmErro
     publish?;
 
     Ok(spec)
+}
+
+fn is_public_egress_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && a != 0
+                && a < 224
+                && !(a == 100 && (64..=127).contains(&b))
+                && !(a == 192 && (b == 0 || (b == 88 && c == 99)))
+                && !(a == 198 && (18..=19).contains(&b))
+                && !v4.is_documentation()
+        }
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xe000) == 0x2000
+                && v6.segments()[0] != 0x2002
+                && !(v6.segments()[0] == 0x2001
+                    && (v6.segments()[1] <= 0x01ff || v6.segments()[1] == 0x0db8))
+        }
+    }
+}
+
+fn resolve_approved_host_cidrs(hosts: &[String]) -> Result<Vec<String>, VmmError> {
+    let mut resolved = BTreeSet::new();
+    for host in hosts {
+        let lookup = host.strip_prefix("*.").unwrap_or(host);
+        if let Ok(addrs) = (lookup, 443u16).to_socket_addrs() {
+            for sock_addr in addrs {
+                let ip = sock_addr.ip();
+                if is_public_egress_ip(ip) {
+                    let cidr = match ip {
+                        IpAddr::V4(v4) => format!("{v4}/32"),
+                        IpAddr::V6(v6) => format!("{v6}/128"),
+                    };
+                    resolved.insert(cidr);
+                    if resolved.len() >= MAX_ALLOW_CIDRS {
+                        break;
+                    }
+                }
+            }
+        }
+        if resolved.len() >= MAX_ALLOW_CIDRS {
+            break;
+        }
+    }
+    if resolved.is_empty() {
+        return Err(VmmError::invalid_input(
+            "allow_hosts",
+            format!(
+                "failed to resolve any public egress IP addresses for allow_hosts {:?}",
+                hosts
+            ),
+        ));
+    }
+    Ok(resolved.into_iter().collect())
+}
+
+fn write_machine_name_marker(data_dir: &Path, name: &str) -> Result<(), VmmError> {
+    let body = format!("{name}\n");
+    write_atomic_bytes_file(&data_dir.join("name"), body.as_bytes(), 0o600)
 }
 
 fn load_machine_spec(machine_dir: &Path) -> Result<MachineSpec, VmmError> {
@@ -2003,6 +2347,7 @@ fn load_machine_state_opt(machine_dir: &Path) -> Result<Option<MachineState>, Vm
 fn clean_machine_owned_sockets(machine_dir: &Path, spec: &MachineSpec) -> Result<(), VmmError> {
     let data_dir = spec.effective_data_dir(machine_dir);
     let _ = remove_owned_stale_socket(&data_dir, &data_dir.join("agent.sock"))?;
+    let _ = remove_owned_stale_socket(&data_dir, &data_dir.join("control.sock"))?;
     let _ = remove_owned_stale_socket(machine_dir, &machine_dir.join("control.sock"))?;
     for exp in &spec.exposed_sockets {
         let _ = remove_owned_stale_socket(&data_dir, &exp.host_socket_path)?;
@@ -2088,6 +2433,131 @@ fn remove_agent_runtime_markers(data_dir: &Path) {
     let _ = fs::remove_file(data_dir.join("agent.protocol"));
 }
 
+fn copy_dir_tree_preserving_links(src: &Path, dst: &Path) -> Result<(), VmmError> {
+    fs::create_dir_all(dst).map_err(|source| VmmError::Io {
+        context: "creating cloned rootfs directory",
+        source,
+    })?;
+    if let Ok(meta) = fs::symlink_metadata(src) {
+        let _ = fs::set_permissions(dst, meta.permissions());
+    }
+    let entries = fs::read_dir(src).map_err(|source| VmmError::Io {
+        context: "reading source rootfs directory",
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| VmmError::Io {
+            context: "reading source rootfs entry",
+            source,
+        })?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let file_type = entry.file_type().map_err(|source| VmmError::Io {
+            context: "inspecting source rootfs entry type",
+            source,
+        })?;
+        if file_type.is_symlink() {
+            let link_target = fs::read_link(&src_path).map_err(|source| VmmError::Io {
+                context: "reading source rootfs symlink",
+                source,
+            })?;
+            std::os::unix::fs::symlink(&link_target, &dst_path).map_err(|source| VmmError::Io {
+                context: "creating cloned rootfs symlink",
+                source,
+            })?;
+        } else if file_type.is_dir() {
+            copy_dir_tree_preserving_links(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path).map_err(|source| VmmError::Io {
+                context: "copying source rootfs file",
+                source,
+            })?;
+            if let Ok(meta) = fs::symlink_metadata(&src_path) {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clone_rootfs_tree(src: &Path, dst: &Path) -> Result<(), VmmError> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(status) = Command::new("/bin/cp")
+            .args(["-cRPp"])
+            .arg(src)
+            .arg(dst)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            && status.success()
+        {
+            return Ok(());
+        }
+        let _ = fs::remove_dir_all(dst);
+    }
+    copy_dir_tree_preserving_links(src, dst)
+}
+
+/// Prepare a private per-machine rootfs at `<machine_dir>/rootfs` without mutating
+/// `spec.rootfs`. When `spec.rootfs` is provided, a fresh CoW clone is staged from
+/// `spec.rootfs` on every boot so stale VirtioFS rootfs mutations from a prior boot
+/// never break subsequent boots (persistent state lives on `/storage`), and
+/// `spec.agent` is atomically installed at `<machine_dir>/rootfs/init`.
+fn prepare_machine_rootfs(
+    machine_dir: &Path,
+    spec: &MachineSpec,
+    owner_token: Option<&str>,
+) -> Result<PathBuf, VmmError> {
+    let staged = machine_dir.join("rootfs");
+    match (&spec.rootfs, &spec.agent) {
+        (Some(source_rootfs), agent_opt) => {
+            let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let staging = machine_dir.join(format!(".rootfs.tmp.{}.{seq}", std::process::id()));
+            let retiring = machine_dir.join(format!(".rootfs.old.{}.{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&staging);
+            let _ = fs::remove_dir_all(&retiring);
+            let clone_res = (|| -> Result<(), VmmError> {
+                clone_rootfs_tree(source_rootfs, &staging)?;
+                if let Some(agent) = agent_opt {
+                    let _ = stage_minimal_rootfs(agent, &staging, owner_token)?;
+                }
+                if staged.exists() {
+                    fs::rename(&staged, &retiring).map_err(|source| VmmError::Io {
+                        context: "retiring previous machine rootfs",
+                        source,
+                    })?;
+                }
+                if let Err(source) = fs::rename(&staging, &staged) {
+                    if retiring.exists() {
+                        let _ = fs::rename(&retiring, &staged);
+                    }
+                    return Err(VmmError::Io {
+                        context: "installing cloned machine rootfs",
+                        source,
+                    });
+                }
+                Ok(())
+            })();
+            if clone_res.is_err() {
+                let _ = fs::remove_dir_all(&staging);
+            }
+            let _ = fs::remove_dir_all(&retiring);
+            clone_res?;
+            Ok(staged)
+        }
+        (None, Some(agent)) => {
+            let _ = stage_minimal_rootfs(agent, &staged, owner_token)?;
+            Ok(staged)
+        }
+        (None, None) => Err(VmmError::invalid_input(
+            "rootfs",
+            "machine has neither --rootfs nor --agent configured",
+        )),
+    }
+}
+
 /// Start a persistent machine in a detached background worker process and run guest bootstrap.
 pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport, VmmError> {
     let machine_dir = machine_dir_for(&options.root, &options.name)?;
@@ -2097,8 +2567,29 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             format!("machine '{}' does not exist", options.name),
         ));
     }
-    let _lock = DirectoryLock::acquire(&machine_dir, ".machine.lock")?;
-    let spec = load_machine_spec(&machine_dir)?;
+    let _lock = acquire_machine_lifecycle_lock(&options.root, &options.name)?;
+    if !machine_dir.join("machine.json").is_file() {
+        return Err(VmmError::invalid_input(
+            "name",
+            format!("machine '{}' does not exist", options.name),
+        ));
+    }
+    let mut spec = load_machine_spec(&machine_dir)?;
+    if let Some(new_data_dir) = &options.data_dir {
+        let old_data_dir = spec.effective_data_dir(&machine_dir);
+        if *new_data_dir != old_data_dir {
+            spec.data_dir = Some(new_data_dir.clone());
+            for exp in &mut spec.exposed_sockets {
+                if exp.host_socket_path.parent() == Some(old_data_dir.as_path())
+                    && let Some(file_name) = exp.host_socket_path.file_name()
+                {
+                    exp.host_socket_path = new_data_dir.join(file_name);
+                }
+            }
+            spec.validate(&machine_dir)?;
+            write_atomic_json_file(&machine_dir.join("machine.json"), &spec, 0o600)?;
+        }
+    }
     let data_dir = spec.effective_data_dir(&machine_dir);
     fs::create_dir_all(&data_dir).map_err(|source| VmmError::Io {
         context: "ensuring machine data directory exists",
@@ -2123,31 +2614,14 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     clean_machine_owned_sockets(&machine_dir, &spec)?;
 
     let owner_token = spec.labels.get(OWNER_TOKEN_LABEL).map(String::as_str);
-    let effective_rootfs = match (&spec.rootfs, &spec.agent) {
-        (Some(rootfs), Some(agent)) => {
-            if !rootfs.join("init").exists() {
-                let _ = stage_minimal_rootfs(agent, rootfs, owner_token)?;
-            }
-            rootfs.clone()
-        }
-        (Some(rootfs), None) => rootfs.clone(),
-        (None, Some(agent)) => {
-            let staged = machine_dir.join("rootfs");
-            let _ = stage_minimal_rootfs(agent, &staged, owner_token)?;
-            staged
-        }
-        (None, None) => {
-            return Err(VmmError::invalid_input(
-                "rootfs",
-                "machine has neither --rootfs nor --agent configured",
-            ));
-        }
-    };
+    let effective_rootfs = prepare_machine_rootfs(&machine_dir, &spec, owner_token)?;
     let owner_token_staged = effective_rootfs.join(INITRAMFS_OWNER_TOKEN_ENTRY).is_file();
 
     let vm_cfg = build_vm_config(&spec, &machine_dir, &effective_rootfs)?;
     let vm_config_path = machine_dir.join("vm-config.json");
     write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
+    ensure_vm_lock_file(&data_dir)?;
+    write_machine_name_marker(&data_dir, &spec.name)?;
     write_agent_config_file(&data_dir, &spec)?;
 
     let exe = env::current_exe().map_err(|source| VmmError::Io {
@@ -2169,14 +2643,38 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
         cmd.env(env_key, lib_path_val);
     }
 
+    let _interrupt_guard = StartupInterruptGuard::install();
+    if startup_interrupted() {
+        return Err(VmmError::supervisor(
+            "machine_start",
+            "interrupted before spawning machine worker",
+        ));
+    }
+
     let console_log = machine_dir.join("console.log");
     let mut guard = spawn_detached_worker(&mut cmd, &console_log)?;
     let worker_pid = guard.pid();
     let worker_start_token = guard.start_token();
     let agent_sock = data_dir.join("agent.sock");
-    let control_sock = machine_dir.join("control.sock");
+    let control_sock = data_dir.join("control.sock");
 
     let startup_result = (|| -> Result<MachineStartReport, VmmError> {
+        // Persist recoverable worker ownership immediately after spawning so even an
+        // untrappable crash (e.g. SIGKILL) while waiting for readiness leaves `state.json`
+        // and `agent.pid` populated for subsequent `status`/`stop`/`delete` calls.
+        let provisional_state = MachineState {
+            pid: worker_pid,
+            worker_start_token,
+            boot_uuid: String::new(),
+            incarnation_uuid: String::new(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: control_sock.clone(),
+            libkrun_path: options.libkrun_path.clone(),
+        };
+        write_agent_runtime_markers(&data_dir, worker_pid, worker_start_token)?;
+        write_atomic_json_file(&machine_dir.join("state.json"), &provisional_state, 0o600)?;
+
         let (facts, bootstrap) = with_ready_agent_session(
             &agent_sock,
             &mut guard,
@@ -2184,6 +2682,13 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             "machine_start",
             |session, _facts| bootstrap_machine_session(session, &spec, owner_token_staged),
         )?;
+
+        if startup_interrupted() {
+            return Err(VmmError::supervisor(
+                "machine_start",
+                "interrupted while completing machine startup",
+            ));
+        }
 
         let started_unix_ms = now_unix_ms();
         let state = MachineState {
@@ -2196,6 +2701,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             control_sock: control_sock.clone(),
             libkrun_path: options.libkrun_path.clone(),
         };
+        write_machine_name_marker(&data_dir, &spec.name)?;
         write_agent_config_file(&data_dir, &spec)?;
         write_disk_formatted_markers(&data_dir, &bootstrap)?;
         write_agent_runtime_markers(&data_dir, worker_pid, worker_start_token)?;
@@ -2238,7 +2744,20 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
         context: "ensuring machine data directory exists in worker",
         source,
     })?;
+    let _vm_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
+    write_machine_name_marker(&data_dir, &spec.name)?;
     write_agent_config_file(&data_dir, &spec)?;
+    let watched_shares: Vec<crate::fs_watch::WatchedShare> = spec
+        .volumes
+        .iter()
+        .filter(|vol| !vol.readonly)
+        .map(|vol| crate::fs_watch::WatchedShare {
+            tag: vol.tag.clone(),
+            host_root: vol.host_path.clone(),
+        })
+        .collect();
+    let _fs_watcher =
+        crate::fs_watch::spawn_share_watcher(watched_shares, data_dir.join("agent.sock"));
     let vm_config_path = machine_dir.join("vm-config.json");
     run_vmm_worker(&vm_config_path, libkrun_path, None)
 }
@@ -2252,7 +2771,13 @@ pub fn stop_machine(options: &MachineStopOptions) -> Result<MachineStopReport, V
             format!("machine '{}' does not exist", options.name),
         ));
     }
-    let _lock = DirectoryLock::acquire(&machine_dir, ".machine.lock")?;
+    let _lock = acquire_machine_lifecycle_lock(&options.root, &options.name)?;
+    if !machine_dir.join("machine.json").is_file() {
+        return Err(VmmError::invalid_input(
+            "name",
+            format!("machine '{}' does not exist", options.name),
+        ));
+    }
     let spec = load_machine_spec(&machine_dir)?;
     stop_machine_locked(&machine_dir, &spec, options.timeout)
 }
@@ -2278,13 +2803,26 @@ fn stop_machine_locked(
     let was_running = verify_process_alive(state.pid, state.worker_start_token);
     let graceful = if was_running {
         let rpc_timeout = timeout.min(Duration::from_secs(2));
-        if let Ok(stream) = connect_ready_agent(&state.agent_sock, rpc_timeout)
+        // The guest stops jobs and containers and syncs its disks before it replies,
+        // so a late or failed reply still means the guest may be shutting down:
+        // keep the full grace whenever the request was sent, and skip it only when
+        // no power-capable agent session existed.
+        let shutdown_requested = if let Ok(stream) =
+            connect_ready_agent(&state.agent_sock, rpc_timeout)
             && let Ok(mut session) = Session::negotiate(&stream, rpc_timeout)
             && session.has_capability(CAP_POWER)
         {
             let _ = session.shutdown(true);
-        }
-        wait_or_terminate_verified_process(state.pid, state.worker_start_token, timeout)
+            true
+        } else {
+            false
+        };
+        let grace = if shutdown_requested {
+            timeout
+        } else {
+            Duration::ZERO
+        };
+        wait_or_terminate_verified_process(state.pid, state.worker_start_token, grace)
     } else {
         true
     };
@@ -2305,49 +2843,56 @@ fn stop_machine_locked(
 /// Delete a persistent machine directory safely, refusing running machines unless `force` is true.
 pub fn delete_machine(options: &MachineDeleteOptions) -> Result<MachineDeleteReport, VmmError> {
     let machine_dir = machine_dir_for(&options.root, &options.name)?;
-    let meta = fs::symlink_metadata(&machine_dir).map_err(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            VmmError::invalid_input("name", format!("machine '{}' does not exist", options.name))
-        } else {
-            VmmError::Io {
-                context: "inspecting machine directory for deletion",
-                source: err,
+    let inspect_machine_dir = || -> Result<(), VmmError> {
+        let meta = fs::symlink_metadata(&machine_dir).map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                VmmError::invalid_input(
+                    "name",
+                    format!("machine '{}' does not exist", options.name),
+                )
+            } else {
+                VmmError::Io {
+                    context: "inspecting machine directory for deletion",
+                    source: err,
+                }
             }
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(VmmError::invalid_input(
+                "name",
+                format!(
+                    "refusing to delete non-directory path '{}'",
+                    machine_dir.display()
+                ),
+            ));
         }
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(VmmError::invalid_input(
-            "name",
-            format!(
-                "refusing to delete non-directory path '{}'",
-                machine_dir.display()
-            ),
-        ));
-    }
+        Ok(())
+    };
+    inspect_machine_dir()?;
 
-    let forced_stop = {
-        let _lock = DirectoryLock::acquire(&machine_dir, ".machine.lock")?;
-        let spec = load_machine_spec(&machine_dir)?;
-        let running = load_machine_state_opt(&machine_dir)?
-            .is_some_and(|st| verify_process_alive(st.pid, st.worker_start_token));
-        if running {
-            if !options.force {
-                return Err(VmmError::invalid_input(
-                    "machine_running",
-                    format!(
-                        "refusing to delete running machine '{}'; stop it first or pass --force",
-                        options.name
-                    ),
-                ));
-            }
-            let _ = stop_machine_locked(&machine_dir, &spec, options.timeout)?;
-            true
-        } else {
-            let data_dir = spec.effective_data_dir(&machine_dir);
-            remove_agent_runtime_markers(&data_dir);
-            let _ = clean_machine_owned_sockets(&machine_dir, &spec);
-            false
+    let _lock = acquire_machine_lifecycle_lock(&options.root, &options.name)?;
+    inspect_machine_dir()?;
+
+    let spec = load_machine_spec(&machine_dir)?;
+    let running = load_machine_state_opt(&machine_dir)?
+        .is_some_and(|st| verify_process_alive(st.pid, st.worker_start_token));
+    let forced_stop = if running {
+        if !options.force {
+            return Err(VmmError::invalid_input(
+                "machine_running",
+                format!(
+                    "refusing to delete running machine '{}'; stop it first or pass --force",
+                    options.name
+                ),
+            ));
         }
+        let _ = stop_machine_locked(&machine_dir, &spec, options.timeout)?;
+        true
+    } else {
+        let data_dir = spec.effective_data_dir(&machine_dir);
+        remove_agent_runtime_markers(&data_dir);
+        let _ = clean_machine_owned_sockets(&machine_dir, &spec);
+        false
     };
 
     fs::remove_dir_all(&machine_dir).map_err(|source| VmmError::Io {
@@ -2371,13 +2916,23 @@ pub fn update_machine(options: &MachineUpdateOptions) -> Result<MachineUpdateRep
             format!("machine '{}' does not exist", options.name),
         ));
     }
-    let _lock = DirectoryLock::acquire(&machine_dir, ".machine.lock")?;
+    let _lock = acquire_machine_lifecycle_lock(&options.root, &options.name)?;
+    if !machine_dir.join("machine.json").is_file() {
+        return Err(VmmError::invalid_input(
+            "name",
+            format!("machine '{}' does not exist", options.name),
+        ));
+    }
     let mut spec = load_machine_spec(&machine_dir)?;
 
     if let Some(rosetta) = options.rosetta {
         spec.rosetta = rosetta;
     }
     write_atomic_json_file(&machine_dir.join("machine.json"), &spec, 0o600)?;
+    let data_dir = spec.effective_data_dir(&machine_dir);
+    if data_dir.join("agent.config.json").exists() {
+        write_agent_config_file(&data_dir, &spec)?;
+    }
 
     let mut running = false;
     let mut live_applied = false;
@@ -2415,7 +2970,7 @@ pub fn status_machine(root: &Path, name: &str) -> Result<MachineStatusReport, Vm
     let spec = load_machine_spec(&machine_dir)?;
     let data_dir = spec.effective_data_dir(&machine_dir);
     let default_agent_sock = data_dir.join("agent.sock");
-    let default_control_sock = machine_dir.join("control.sock");
+    let default_control_sock = data_dir.join("control.sock");
 
     let Some(state) = load_machine_state_opt(&machine_dir)? else {
         return Ok(MachineStatusReport {
@@ -2455,7 +3010,7 @@ pub fn status_machine(root: &Path, name: &str) -> Result<MachineStatusReport, Vm
         running: true,
         pid: Some(state.pid),
         agent_ready,
-        boot_uuid: Some(state.boot_uuid),
+        boot_uuid: (!state.boot_uuid.is_empty()).then_some(state.boot_uuid),
         phys_footprint_kib: footprint.map(|f| f.phys_footprint_kib),
         rss_kib: footprint.map(|f| f.rss_kib),
         agent_sock: state.agent_sock,
@@ -2652,6 +3207,10 @@ mod tests {
         );
 
         // Dry-run VmConfig generation must validate and map disks, shares, vsock, and agent_launch.
+        assert_eq!(
+            fs::read_to_string(custom_data.join("name")).unwrap(),
+            "default\n"
+        );
         let vm_cfg = build_vm_config(&spec, &machine_dir, Path::new("/tmp/rootfs"))
             .expect("build_vm_config succeeds");
         assert_eq!(vm_cfg.initial_vcpus, 2);
@@ -2659,9 +3218,19 @@ mod tests {
         assert_eq!(vm_cfg.disks.len(), 2);
         assert_eq!(vm_cfg.disks[0].id, "storage");
         assert_eq!(vm_cfg.disks[1].id, "overlay");
-        assert_eq!(vm_cfg.shares.len(), 2);
+        let expected_shares = if Path::new(HOST_ROSETTA_DIR).is_dir() {
+            3
+        } else {
+            2
+        };
+        assert_eq!(vm_cfg.shares.len(), expected_shares);
         assert_eq!(vm_cfg.shares[0].tag, "share-0");
         assert_eq!(vm_cfg.shares[1].tag, "share-1");
+        if Path::new(HOST_ROSETTA_DIR).is_dir() {
+            assert_eq!(vm_cfg.shares[2].tag, "rosetta");
+        }
+        assert_eq!(vm_cfg.tsi_features, KRUN_TSI_HIJACK_INET);
+        assert!(vm_cfg.egress_policy.is_some());
         assert_eq!(vm_cfg.vsock_bridges.len(), 4);
         assert_eq!(vm_cfg.vsock_bridges[0].port, 5000);
         assert_eq!(
@@ -2677,7 +3246,7 @@ mod tests {
         assert!(!vm_cfg.vsock_bridges[3].listen);
         assert_eq!(
             vm_cfg.control_socket,
-            Some(machine_dir.join("control.sock"))
+            Some(custom_data.join("control.sock"))
         );
         assert_eq!(vm_cfg.agent_launch.exec_path, "/init");
         assert_eq!(
@@ -3008,7 +3577,7 @@ mod tests {
             incarnation_uuid: "00000000-0000-4000-8000-000000000102".to_owned(),
             started_unix_ms: now_unix_ms(),
             agent_sock: agent_sock.clone(),
-            control_sock: machine_dir.join("control.sock"),
+            control_sock: data_dir.join("control.sock"),
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
         };
         write_agent_runtime_markers(&data_dir, sleeper_pid, sleeper_token).unwrap();
@@ -3092,6 +3661,356 @@ mod tests {
         assert!(del_ok.deleted);
         assert!(!del_ok.forced_stop);
         assert!(!machine_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn long_root_with_short_data_dir_keeps_all_unix_sockets_within_macos_limit() {
+        let base = short_temp_dir("hvm-lr");
+        let long_root = base
+            .join("candidate-state-root-longer-than-macos-sun-path-limit")
+            .join("nested-run-smolvm-hack-vmm");
+        assert!(
+            long_root.to_str().unwrap().len() > 80,
+            "test root must force machine_dir/control.sock over 103 bytes"
+        );
+        let short_data = short_temp_dir("hvm-sd");
+        let mut req = base_create_req(&long_root, "hack-local-0123456789abcdef");
+        req.data_dir = Some(short_data.clone());
+        req.expose_sockets = vec![
+            ExposeSocketArg {
+                guest_path: "/run/hack-local/docker.sock".to_owned(),
+                host_socket_path: Some(short_data.join("docker.sock")),
+            },
+            ExposeSocketArg {
+                guest_path: "/run/hb/00".to_owned(),
+                host_socket_path: Some(short_data.join("00")),
+            },
+        ];
+        req.mount_sockets = vec![MountSocketArg {
+            host_socket_path: short_data.join("d00"),
+            guest_path: "/run/hd/00".to_owned(),
+        }];
+
+        let spec =
+            create_machine(&req).expect("create_machine succeeds with long root + short data_dir");
+        let machine_dir = machine_dir_for(&long_root, &spec.name).unwrap();
+        assert!(
+            machine_dir.join("control.sock").to_str().unwrap().len() > MAX_UNIX_SOCKET_PATH_BYTES,
+            "machine_dir/control.sock must exceed 103 bytes to prove control.sock moved to data_dir"
+        );
+        let vm_cfg = build_vm_config(&spec, &machine_dir, Path::new("/tmp/rootfs"))
+            .expect("build_vm_config succeeds with long root + short data_dir");
+        let ctrl = vm_cfg.control_socket.as_ref().expect("control_socket set");
+        assert_eq!(ctrl, &short_data.join("control.sock"));
+        assert!(ctrl.to_str().unwrap().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+        for bridge in &vm_cfg.vsock_bridges {
+            assert!(
+                bridge.host_socket_path.to_str().unwrap().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+                "vsock host socket exceeds 103 bytes: {}",
+                bridge.host_socket_path.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&short_data);
+    }
+
+    #[test]
+    fn prepare_machine_rootfs_clones_source_without_mutating_it() {
+        let root = short_temp_dir("hvm-rf");
+        let src_rootfs = root.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("etc")).unwrap();
+        fs::write(src_rootfs.join("etc/marker"), b"original\n").unwrap();
+        // Simulate real agent-rootfs where /init is a symlink to /sbin/init.
+        std::os::unix::fs::symlink("/sbin/init", src_rootfs.join("init")).unwrap();
+
+        let fake_agent = root.join("hack-vm-agent");
+        fs::write(&fake_agent, b"\x7fELFfake-agent").unwrap();
+
+        let machine_dir = root.join("machine");
+        fs::create_dir_all(&machine_dir).unwrap();
+        let mut req = base_create_req(&root, "rf1");
+        req.rootfs = Some(src_rootfs.clone());
+        req.agent = Some(fake_agent.clone());
+        let spec = create_machine(&req).unwrap();
+
+        let effective = prepare_machine_rootfs(&machine_dir, &spec, Some("tok-abc"))
+            .expect("prepare_machine_rootfs succeeds");
+        assert_eq!(effective, machine_dir.join("rootfs"));
+        assert_eq!(
+            fs::read(effective.join("init")).unwrap(),
+            b"\x7fELFfake-agent"
+        );
+        assert_eq!(
+            fs::read(effective.join("etc/marker")).unwrap(),
+            b"original\n"
+        );
+        // Source rootfs must remain completely untouched (init still symlink to /sbin/init).
+        let src_init_meta = fs::symlink_metadata(src_rootfs.join("init")).unwrap();
+        assert!(src_init_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(src_rootfs.join("init")).unwrap(),
+            PathBuf::from("/sbin/init")
+        );
+        assert!(!src_rootfs.join(INITRAMFS_OWNER_TOKEN_ENTRY).exists());
+
+        // Simulate guest mutations during boot 1 and verify boot 2 re-clones a clean rootfs.
+        fs::write(effective.join("etc/stale-boot-marker"), b"from-boot-1\n").unwrap();
+        let effective2 = prepare_machine_rootfs(&machine_dir, &spec, Some("tok-abc"))
+            .expect("second prepare_machine_rootfs succeeds");
+        assert_eq!(effective2, machine_dir.join("rootfs"));
+        assert!(!effective2.join("etc/stale-boot-marker").exists());
+        assert_eq!(
+            fs::read(effective2.join("etc/marker")).unwrap(),
+            b"original\n"
+        );
+        assert_eq!(
+            fs::read(effective2.join("init")).unwrap(),
+            b"\x7fELFfake-agent"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn machine_create_seeds_vm_lock_and_try_acquire_enforces_exclusive_flock() {
+        let root = short_temp_dir("hvm-vl");
+        let req = base_create_req(&root, "lockpool");
+        let spec = create_machine(&req).unwrap();
+        let data_dir = spec.effective_data_dir(&root.join("machines/lockpool"));
+        let lock_path = data_dir.join("vm.lock");
+        let meta = fs::symlink_metadata(&lock_path).expect("vm.lock created on machine create");
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let held = DirectoryLock::try_acquire(&data_dir, "vm.lock").expect("first lock succeeds");
+        let err = DirectoryLock::try_acquire(&data_dir, "vm.lock")
+            .err()
+            .expect("concurrent lock must fail while held");
+        assert!(matches!(err, VmmError::Io { .. }));
+        drop(held);
+
+        // Lockfile must remain in place after drop and be acquirable again.
+        assert!(lock_path.is_file());
+        let _reacquired =
+            DirectoryLock::try_acquire(&data_dir, "vm.lock").expect("reacquire after drop");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_startup_provisional_state_is_recoverable() {
+        let root = short_temp_dir("hvmm-prov");
+        let _spec = create_machine(&base_create_req(&root, "prov1")).unwrap();
+        let machine_dir = machine_dir_for(&root, "prov1").unwrap();
+        let agent_sock = machine_dir.join("agent.sock");
+        let control_sock = machine_dir.join("control.sock");
+        // Bind then drop a UnixListener so a stale agent.sock entry exists on disk.
+        let _stale_listener = UnixListener::bind(&agent_sock).unwrap();
+        drop(_stale_listener);
+
+        let mut sleeper = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = sleeper.id();
+        let tok = process_start_token(pid).unwrap();
+
+        let provisional = MachineState {
+            pid,
+            worker_start_token: tok,
+            boot_uuid: String::new(),
+            incarnation_uuid: String::new(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+        };
+        write_agent_runtime_markers(&machine_dir, pid, tok).unwrap();
+        write_atomic_json_file(&machine_dir.join("state.json"), &provisional, 0o600).unwrap();
+
+        // Status detects the live provisionally-started worker with agent_ready=false and boot_uuid=None.
+        let st = status_machine(&root, "prov1").unwrap();
+        assert!(st.running);
+        assert_eq!(st.pid, Some(pid));
+        assert!(!st.agent_ready);
+        assert_eq!(st.boot_uuid, None);
+
+        // Concurrent/subsequent start refuses to launch a second unmanaged VM.
+        let start_err = start_machine(&MachineStartOptions {
+            root: root.clone(),
+            name: "prov1".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("start must refuse provisionally-running machine");
+        assert!(start_err.to_string().contains("machine_running"));
+
+        // Stop cleanly terminates the provisionally-started worker and cleans markers/sockets.
+        let stop_rep = stop_machine(&MachineStopOptions {
+            root: root.clone(),
+            name: "prov1".to_owned(),
+            timeout: Duration::from_secs(2),
+        })
+        .expect("stop recovers provisionally-started machine");
+        assert!(stop_rep.stopped);
+        assert!(stop_rep.was_running);
+        assert_eq!(stop_rep.pid, Some(pid));
+        let _ = sleeper.wait();
+        assert!(!verify_process_alive(pid, tok));
+        assert!(!machine_dir.join("state.json").exists());
+        assert!(!machine_dir.join("agent.pid").exists());
+        assert!(!agent_sock.exists());
+
+        // Also verify `delete_machine --force` recovers a provisionally-started worker.
+        let mut sleeper2 = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep 2");
+        let pid2 = sleeper2.id();
+        let tok2 = process_start_token(pid2).unwrap();
+        let provisional2 = MachineState {
+            pid: pid2,
+            worker_start_token: tok2,
+            boot_uuid: String::new(),
+            incarnation_uuid: String::new(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock,
+            control_sock: machine_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+        };
+        write_agent_runtime_markers(&machine_dir, pid2, tok2).unwrap();
+        write_atomic_json_file(&machine_dir.join("state.json"), &provisional2, 0o600).unwrap();
+
+        let del = delete_machine(&MachineDeleteOptions {
+            root: root.clone(),
+            name: "prov1".to_owned(),
+            force: true,
+            timeout: Duration::from_secs(2),
+        })
+        .expect("force delete recovers provisionally-started machine");
+        assert!(del.deleted);
+        assert!(del.forced_stop);
+        let _ = sleeper2.wait();
+        assert!(!verify_process_alive(pid2, tok2));
+        assert!(!machine_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_wait_aborts_on_interrupt_and_reaps_worker() {
+        let dir = short_temp_dir("hvmm-intr");
+        let log_path = dir.join("worker.log");
+        let sock_path = dir.join("missing-agent.sock");
+
+        let _interrupt_guard = StartupInterruptGuard::install();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30");
+        let mut guard = spawn_detached_worker(&mut cmd, &log_path).expect("spawn detached sleep");
+        let pid = guard.pid();
+        let tok = guard.start_token();
+        assert!(verify_process_alive(pid, tok));
+
+        let signaller = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(60));
+            // SAFETY: `SIGTERM` is intercepted by the installed `StartupInterruptGuard`.
+            unsafe {
+                let _ = libc::raise(libc::SIGTERM);
+            }
+        });
+
+        let started = Instant::now();
+        let err = with_ready_agent_session(
+            &sock_path,
+            &mut guard,
+            Duration::from_secs(10),
+            "machine_start",
+            |_session, _facts| Ok(()),
+        )
+        .expect_err("wait must abort when interrupted");
+        signaller.join().unwrap();
+
+        assert!(
+            err.to_string().contains("interrupted"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "wait did not abort promptly on interrupt: {:?}",
+            started.elapsed()
+        );
+
+        drop(guard);
+        assert!(!verify_process_alive(pid, tok));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_machine_serializes_through_removal_with_parent_lock() {
+        let root = short_temp_dir("hvmm-delrace");
+        let _spec = create_machine(&base_create_req(&root, "race1")).unwrap();
+        let machine_dir = machine_dir_for(&root, "race1").unwrap();
+        assert!(root.join(".machine-locks").join("race1.lock").is_file());
+        assert!(!machine_dir.join(".machine.lock").exists());
+
+        // Hold the stable parent-level lifecycle lock and confirm concurrent delete blocks
+        // until the lock is released, and a waiting start/update sees the removed machine.
+        let lock = acquire_machine_lifecycle_lock(&root, "race1").unwrap();
+        let del_done = Arc::new(AtomicBool::new(false));
+        let del_done_t = Arc::clone(&del_done);
+        let root_del = root.clone();
+        let del_thread = thread::spawn(move || {
+            let res = delete_machine(&MachineDeleteOptions {
+                root: root_del,
+                name: "race1".to_owned(),
+                force: false,
+                timeout: Duration::from_secs(2),
+            });
+            del_done_t.store(true, Ordering::SeqCst);
+            res
+        });
+
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !del_done.load(Ordering::SeqCst),
+            "delete_machine must wait for parent lifecycle lock"
+        );
+        assert!(machine_dir.exists());
+
+        // Release parent lock so deletion proceeds through `remove_dir_all`.
+        drop(lock);
+        let del_res = del_thread.join().unwrap().expect("delete succeeds");
+        assert!(del_res.deleted);
+        assert!(!machine_dir.exists());
+
+        // Subsequent start/update/delete cleanly observe the deleted machine.
+        let start_err = start_machine(&MachineStartOptions {
+            root: root.clone(),
+            name: "race1".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("start after delete must fail");
+        assert!(start_err.to_string().contains("does not exist"));
+
+        let upd_err = update_machine(&MachineUpdateOptions {
+            root: root.clone(),
+            name: "race1".to_owned(),
+            rosetta: Some(true),
+        })
+        .expect_err("update after delete must fail");
+        assert!(upd_err.to_string().contains("does not exist"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -286,20 +286,21 @@ esac
         parsed["code"].as_str().unwrap().to_owned()
     };
 
-    // 1. Explicit opt-in with valid stub reaches Stage 1 preflight refusal.
-    let stage1_code = run(&[
+    // 1. Explicit `hack-vmm` is now a live Phase 2 backend (no Stage 1 preflight refusal)
+    //    and proceeds past backend selection to the hot-reload setting check.
+    let hack_vmm_code = run(&[
         ("HACK_NATIVE_VMM", "hack-vmm"),
         ("HACK_VMM_BINARY", vmm_stub.to_str().unwrap()),
         ("HACK_VMM_LIBKRUN", libkrun.to_str().unwrap()),
     ]);
-    assert_eq!(stage1_code, "hack_vmm_stage1_preflight_only");
+    assert_eq!(hack_vmm_code, "hot_reload_setting");
 
     // 2. Invalid backend selector fails closed without silent fallback.
     let invalid_code = run(&[("HACK_NATIVE_VMM", "bogus")]);
     assert_eq!(invalid_code, "invalid_vmm_backend");
 
-    // 3. Unset and explicit `smolvm` preserve the default SmolVM path (reaching
-    //    the SmolVM hot-reload check right after backend selection).
+    // 3. Unset (defaulting to `hack-vmm`) and explicit legacy `smolvm` both pass
+    //    backend selection and reach the hot-reload check right after.
     assert_eq!(run(&[]), "hot_reload_setting");
     assert_eq!(run(&[("HACK_NATIVE_VMM", "smolvm")]), "hot_reload_setting");
 }

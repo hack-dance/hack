@@ -42,12 +42,30 @@ afterEach(async () => {
   }
 });
 
-test("an ordinary run starts the hack it resolves", () => {
-  expect(resolveDaemonLaunch({ env: {} })).toEqual({ kind: "path" });
-  expect(
-    resolveDaemonLaunch({ env: { HACK_CANDIDATE_ENTRYPOINT: "  " } })
-  ).toEqual({ kind: "path" });
-});
+for (const main of [COMPILED_MAIN, "C:/~BUN/root/hack-cli", ENTRYPOINT]) {
+  test(`an ordinary run re-executes itself (${main})`, () => {
+    expect(
+      resolveDaemonLaunch({
+        env: {
+          HACK_CANDIDATE_ENTRYPOINT: "  ",
+          PATH: "/other/bin",
+          HACK_MCP_COMMAND: "/other/bin/hack",
+        },
+        main,
+        execPath: "/runtime/cli",
+      })
+    ).toEqual({
+      kind: "self",
+      argv: [
+        "/runtime/cli",
+        ...(main === ENTRYPOINT ? [ENTRYPOINT] : []),
+        "daemon",
+        "start",
+        "--foreground",
+      ],
+    });
+  });
+}
 
 for (const entrypoint of ["hack-next", "hack-v5"]) {
   test(`a compiled ${entrypoint} run starts its own bundle's hack-v5`, () => {

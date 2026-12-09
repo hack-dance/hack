@@ -1,5 +1,7 @@
 # Pull-request CI evidence
 
+> Contributor reference: this page documents Hack's internal pull-request CI selection policy for contributors rather than end-user CLI documentation.
+
 A PR uses a light tier by default: typecheck, lint/privacy, secret scan, docs
 checks when relevant, and selected Linux unit files on four Linux shards. It runs
 no macOS jobs, Docker E2E shards or state-model job. Ready PRs changing CLI

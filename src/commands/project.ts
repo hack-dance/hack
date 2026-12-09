@@ -341,6 +341,7 @@ import {
   stoppedGlobalProxyError,
 } from "../lib/compose-engine-preflight.ts";
 import {
+  composeEnvOverrideAdoptionBound,
   composeEnvOverridePath,
   inspectComposeEnvOverrideAtRest,
   prepareForegroundComposeEnvOverride,
@@ -4493,9 +4494,12 @@ async function resolveBranchComposeFiles(opts: {
     overrideDir,
     `compose.${opts.branch}.override.yml`
   );
+  const adoptionBound = await composeEnvOverrideAdoptionBound({
+    projectDir: opts.project.projectDir,
+  });
   await writeTextFileAtomicIfChanged(overridePath, override, {
     createMode: 0o600,
-    tightenExisting: true,
+    tightenExisting: !adoptionBound,
     noFollowTarget: true,
     staging: "sibling",
   });
@@ -4541,9 +4545,12 @@ export async function resolveRuntimeHostMetadataOverride(opts: {
       ? `compose.${opts.branch}.runtime.override.yml`
       : "compose.runtime.override.yml"
   );
+  const adoptionBound = await composeEnvOverrideAdoptionBound({
+    projectDir: opts.project.projectDir,
+  });
   await writeTextFileAtomicIfChanged(overridePath, override, {
     createMode: 0o600,
-    tightenExisting: true,
+    tightenExisting: !adoptionBound,
     noFollowTarget: true,
     staging: "sibling",
   });

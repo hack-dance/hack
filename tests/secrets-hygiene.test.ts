@@ -1417,3 +1417,60 @@ test("flags world-readable generated env/override files and fixes only their mod
   expect(await readFile(gitignorePath, "utf8")).toBe(gitignoreBefore);
   expect(await inspectSecretsHygiene(f.scope)).toEqual([]);
 });
+
+test("reports loose mode on adoption-pinned generated overrides without chmod-ing them during --fix (HACK-3259)", async () => {
+  const f = await fixture();
+  const internalDir = join(f.projectDir, ".internal");
+  const branchDir = join(f.projectDir, ".branch");
+  await mkdir(internalDir, { recursive: true });
+  await mkdir(branchDir, { recursive: true });
+  // Presence of the adoption state directory counts as adoption-bound (fail-closed).
+  await mkdir(join(internalDir, "legacy-compose-adoption-v1"), {
+    recursive: true,
+  });
+
+  const envOverride = join(internalDir, "compose.env.override.yml");
+  const runtimeOverride = join(internalDir, "compose.runtime.override.yml");
+  const branchRuntimeOverride = join(
+    branchDir,
+    "compose.feat.runtime.override.yml"
+  );
+  const envState = join(f.projectDir, ".env.state.json");
+
+  for (const path of [
+    envOverride,
+    runtimeOverride,
+    branchRuntimeOverride,
+    envState,
+  ]) {
+    await writeFile(path, "services: {}\n", { mode: 0o644 });
+    await chmod(path, 0o644);
+  }
+  const pinnedBefore = new Map<string, number>();
+  for (const path of [envOverride, runtimeOverride, branchRuntimeOverride]) {
+    pinnedBefore.set(path, (await lstat(path)).ctimeMs);
+  }
+
+  const findings = await inspectSecretsHygiene(f.scope);
+  for (const path of [envOverride, runtimeOverride, branchRuntimeOverride]) {
+    const matching = findings.filter((finding) => finding.path === path);
+    expect(matching).toHaveLength(1);
+    expect(matching[0]).toMatchObject({ status: "warn", fix: null });
+    expect(matching[0]?.message).toContain("hack config adopt");
+  }
+  const stateFindings = findings.filter((finding) => finding.path === envState);
+  expect(stateFindings).toHaveLength(1);
+  expect(stateFindings[0]?.fix?.kind).toBe("chmod");
+
+  const fixed = await applySecretsHygieneFixes({
+    findings,
+    report: () => undefined,
+  });
+  expect(fixed).toEqual({ applied: 1, skipped: 0 });
+  expect((await lstat(envState)).mode & 0o777).toBe(0o600);
+  for (const [path, ctimeBefore] of pinnedBefore) {
+    const after = await lstat(path);
+    expect(after.mode & 0o777).toBe(0o644);
+    expect(after.ctimeMs).toBe(ctimeBefore);
+  }
+});

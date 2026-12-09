@@ -17,6 +17,7 @@ import {
   type StaleMuxEnvironment,
 } from "../mux/private-environment.ts";
 import { childEnvironment } from "./child-environment.ts";
+import { composeEnvOverrideAdoptionBound } from "./compose-env-at-rest.ts";
 import {
   displayPath,
   MACHINE_LOCAL_LAYER_NAME,
@@ -73,6 +74,12 @@ type Holds =
 type Candidate = {
   readonly path: string;
   readonly holds: Holds;
+  /**
+   * When set, loose permissions are still reported, but `--fix` does not
+   * `chmod` the file (for example, a saved `hack config adopt` generation
+   * pins the file's mode and ctime in its integrity proof).
+   */
+  readonly modeFixBlockedReason?: string;
   /**
    * Inside a checkout: the ignore file and entry that keep it out of git.
    * Null for files outside any project tree (git common dir, Hack home).
@@ -269,6 +276,14 @@ const GENERATED_ENV_STATE_FILE = ".env.state.json";
 const GENERATED_COMPOSE_ENV_OVERRIDE =
   /^(?:(?:compose\.env|foreground-env\.[0-9a-f]{64})\.override|compose\.remote\.override\.[^/]+)\.yml$/;
 const GENERATED_COMPOSE_OVERRIDE = /^compose(?:\.[^/]+)?\.override\.yml$/;
+const ADOPTION_PINNED_INTERNAL_OVERRIDES = new Set([
+  "compose.env.override.yml",
+  "compose.runtime.override.yml",
+]);
+const ADOPTION_PINNED_BRANCH_OVERRIDE =
+  /^compose\.[^/]+\.runtime\.override\.yml$/;
+const ADOPTION_PINNED_MODE_FIX_REASON =
+  "a saved 'hack config adopt' generation pins this file's mode and metadata, so --fix leaves it unchanged until adoption is rolled back";
 
 /** What a file in `.hack` holds, or null when it holds no env values. */
 function holdsForProjectFile(name: string): Holds | null {
@@ -292,9 +307,21 @@ function holdsForGeneratedComposeOverride(name: string): Holds | null {
   return null;
 }
 
+/** True when a generated override file's mode/ctime can be pinned by a saved adoption proof. */
+function isAdoptionPinnedOverrideName(opts: {
+  readonly kind: "internal" | "branch";
+  readonly name: string;
+}): boolean {
+  return opts.kind === "internal"
+    ? ADOPTION_PINNED_INTERNAL_OVERRIDES.has(opts.name)
+    : ADOPTION_PINNED_BRANCH_OVERRIDE.test(opts.name);
+}
+
 /** Lists generated override candidates in a real (non-symlink) subdirectory of `.hack`. */
 async function generatedOverrideCandidates(opts: {
   readonly directory: string;
+  readonly kind: "internal" | "branch";
+  readonly adoptionBound: boolean;
 }): Promise<Candidate[]> {
   const stats = await lstat(opts.directory).catch(() => null);
   if (!(stats?.isDirectory() && !stats.isSymbolicLink())) {
@@ -303,17 +330,24 @@ async function generatedOverrideCandidates(opts: {
   const names = await readdir(opts.directory).catch(() => [] as string[]);
   return names.flatMap((name): Candidate[] => {
     const holds = holdsForGeneratedComposeOverride(name);
-    return holds
-      ? [
-          {
-            path: join(opts.directory, name),
-            holds,
-            // Managed gitignore/info-exclude checks handle `.internal/` and `.branch/`;
-            // secrets-hygiene here checks and repairs only file permissions and links.
-            ignore: null,
-          },
-        ]
-      : [];
+    if (!holds) {
+      return [];
+    }
+    const modeFixBlockedReason =
+      opts.adoptionBound &&
+      isAdoptionPinnedOverrideName({ kind: opts.kind, name })
+        ? ADOPTION_PINNED_MODE_FIX_REASON
+        : undefined;
+    return [
+      {
+        path: join(opts.directory, name),
+        holds,
+        ...(modeFixBlockedReason ? { modeFixBlockedReason } : {}),
+        // Managed gitignore/info-exclude checks handle `.internal/` and `.branch/`;
+        // secrets-hygiene here checks and repairs only file permissions and links.
+        ignore: null,
+      },
+    ];
   });
 }
 
@@ -333,6 +367,9 @@ async function projectCandidates(opts: {
         {
           path: join(projectDir, name),
           holds: "generated env state",
+          // Managed `.hack/.gitignore` and tracking checks in
+          // `doctor-generated-files.ts` own `.env.state.json` gitignore rules;
+          // secrets-hygiene checks and repairs only file mode and links here.
           ignore: null,
         },
       ];
@@ -353,12 +390,17 @@ async function projectCandidates(opts: {
       : [];
   });
   if (opts.inspectProjectDir) {
+    const adoptionBound = await composeEnvOverrideAdoptionBound({ projectDir });
     candidates.push(
       ...(await generatedOverrideCandidates({
         directory: join(projectDir, ".internal"),
+        kind: "internal",
+        adoptionBound,
       })),
       ...(await generatedOverrideCandidates({
         directory: join(projectDir, ".branch"),
+        kind: "branch",
+        adoptionBound,
       }))
     );
   }
@@ -406,6 +448,16 @@ function fileFindings(opts: {
   }
   if ((stats.mode & 0o077) === 0) {
     return [];
+  }
+  if (candidate.modeFixBlockedReason) {
+    return [
+      {
+        status: "warn",
+        path: candidate.path,
+        message: `${name} holds ${candidate.holds} and is readable or writable by other users (mode ${octal(stats.mode)}); ${candidate.modeFixBlockedReason}.`,
+        fix: null,
+      },
+    ];
   }
   const mode = stats.mode & 0o7700;
   return [

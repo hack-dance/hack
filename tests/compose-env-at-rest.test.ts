@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmod,
   lstat,
@@ -27,6 +28,7 @@ import {
   INTERRUPTED_PREPARATION_ADOPTED_COMPOSE_ENV_OVERRIDE_NEXT_STEP,
   inspectComposeEnvAtRest,
   inspectComposeEnvOverrideAtRest,
+  isEquivalentRetainedComposeEnvOverride,
   PENDING_ADOPTED_COMPOSE_ENV_OVERRIDE_NEXT_STEP,
   removePlaintextComposeEnvOverride,
   withComposeEnvOverride,
@@ -913,4 +915,88 @@ test("generated Compose overrides carry the do-not-read header and stay 0600 on 
   } finally {
     process.umask(previousUmask);
   }
+});
+
+test("isEquivalentRetainedComposeEnvOverride accepts pre-header foreground alias after upgrade (HACK-3259)", async () => {
+  const headered = renderComposeEnvReferenceOverride({
+    targetServices: ["web"],
+    globalEnv: {},
+    serviceEnv: { web: { SECRET: `${CANARY}-upgrade` } },
+  });
+  const legacy = renderComposeEnvReferenceOverride({
+    targetServices: ["web"],
+    globalEnv: {},
+    serviceEnv: { web: { SECRET: `${CANARY}-upgrade` } },
+    includeHeader: false,
+  });
+  expect(headered).not.toBeNull();
+  expect(legacy).not.toBeNull();
+  if (!(headered && legacy)) {
+    return;
+  }
+
+  await writeComposeEnvOverride({ projectDir, text: headered.text });
+  const legacyDigest = createHash("sha256").update(legacy.text).digest("hex");
+  const legacyAliasPath = join(
+    projectDir,
+    ".internal",
+    `foreground-env.${legacyDigest}.override.yml`
+  );
+  await writeFile(legacyAliasPath, legacy.text, { mode: 0o600 });
+
+  expect(
+    await isEquivalentRetainedComposeEnvOverride({
+      projectDir,
+      observedPath: legacyAliasPath,
+    })
+  ).toBe(true);
+});
+
+test("resolveRuntimeHostMetadataOverride preserves unchanged 0644 file when adoption-bound (HACK-3259)", async () => {
+  const composeFile = join(projectDir, "docker-compose.yml");
+  await writeFile(
+    composeFile,
+    "services:\n  web:\n    image: alpine:3.22\n    labels:\n      - traefik.enable=true\n"
+  );
+  const project = {
+    projectRoot: root,
+    projectDirName: ".hack" as const,
+    projectDir,
+    composeFile,
+    envFile: join(projectDir, ".env"),
+    configFile: join(projectDir, "hack.config.json"),
+    projectFile: join(projectDir, "hack.project.json"),
+    format: "legacy-compose" as const,
+    engine: "compose" as const,
+  };
+  const runtimeOverridePath = await resolveRuntimeHostMetadataOverride({
+    project,
+    composeFiles: [composeFile],
+    branch: null,
+    devHost: "app.hack.local",
+    aliasHost: null,
+    composeProject: "app",
+  });
+  expect(runtimeOverridePath).not.toBeNull();
+  if (!runtimeOverridePath) {
+    return;
+  }
+  await chmod(runtimeOverridePath, 0o644);
+  await mkdir(join(projectDir, ".internal", "legacy-compose-adoption-v1"), {
+    recursive: true,
+  });
+  const before = await lstat(runtimeOverridePath);
+
+  await resolveRuntimeHostMetadataOverride({
+    project,
+    composeFiles: [composeFile],
+    branch: null,
+    devHost: "app.hack.local",
+    aliasHost: null,
+    composeProject: "app",
+  });
+  const after = await lstat(runtimeOverridePath);
+  expect(after.mode & 0o777).toBe(0o644);
+  expect(after.ctimeMs).toBe(before.ctimeMs);
+  expect(after.ino).toBe(before.ino);
 });

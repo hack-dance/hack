@@ -76,7 +76,7 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Core objects",
     surfaces: ["docs", "skill"],
     bullets: [
-      "Project: a repo with a `.hack/` folder, in one of two formats. Compose format: `.hack/docker-compose.yml` plus a settings-only `.hack/hack.config.json`. Native format: one `.hack/hack.config.json` with a top-level `schema_version` key that also declares the services. A `hack.config.json` without `schema_version` is the legacy settings file and keeps working.",
+      "Project: a repo with a `.hack/` folder, in one of two formats. Native format (default for `hack init`): one `.hack/hack.config.json` with a top-level `schema_version` key that also declares the services. Compose format (`hack init --compose`, legacy): `.hack/docker-compose.yml` plus a settings-only `.hack/hack.config.json`. A `hack.config.json` without `schema_version` is the legacy settings file and keeps working.",
       "Service: one workload of the project (e.g. api, web, worker), declared as a Compose service or in the native-format file.",
       "Engine: what runs the services, `compose` or `native` (setting `runtime.engine`). The file format and the engine are separate choices.",
       "Instance: a running project; branch instances are separate copies started with `--branch`.",
@@ -87,7 +87,7 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Config + schema",
     surfaces: ["docs", "skill", "primer"],
     bullets: [
-      "Project config: `.hack/hack.config.json`. With a top-level `schema_version` it is the native-format project file; without one it is the legacy settings file beside `.hack/docker-compose.yml`. `.hack/hack.project.json` is the earlier name of the native-format file and is still read.",
+      "Project config: `.hack/hack.config.json`. With a top-level `schema_version` it is the native-format project file (written by `hack init` by default); without one it is the legacy settings file beside `.hack/docker-compose.yml` (`hack init --compose`). `.hack/hack.project.json` is the earlier name of the native-format file and is still read.",
       "Global config: `~/.hack/hack.config.json`",
       "Schema URL of a settings file without `schema_version`: `https://schemas.hack.local/hack.config.schema.json` (older projects keep `https://schemas.hack/...`).",
       "Check either format without starting anything: `hack config validate` (add `--json`).",
@@ -99,7 +99,7 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Project file formats",
     surfaces: [],
     bullets: [
-      "A project is in one of two formats. Compose format: `.hack/docker-compose.yml` declares the services and `.hack/hack.config.json` holds settings only. Native format: one `.hack/hack.config.json` declares services, routes and settings.",
+      "A project is in one of two formats. Native format (default for `hack init`): one `.hack/hack.config.json` declares services, routes and settings. Compose format (`hack init --compose`, legacy): `.hack/docker-compose.yml` declares the services and `.hack/hack.config.json` holds settings only.",
       "Tell them apart by the top-level `schema_version` key in `.hack/hack.config.json`: present means native format; absent means the legacy settings file, which keeps working. `.hack/hack.project.json` is the earlier name of the native-format file and is still read.",
       "The format is not the engine. Either engine (`runtime.engine`: `compose` or `native`) can be selected for either format, but not every project starts on both; `hack config validate` checks either format, and `hack doctor --native-preflight` says what stops a Compose-format project from starting on the native engine.",
       "A native-format file stands alone. Hack refuses project commands with `E_NATIVE_PROJECT_CONFLICT` when it sits beside an authored `docker-compose.yml`, a second native file, or a legacy config.",
@@ -210,7 +210,7 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Standard workflow",
     surfaces: ALL_SURFACES,
     bullets: [
-      "If `.hack/` is missing: `hack init`",
+      "If `.hack/` is missing: `hack init` (writes the native-format `.hack/hack.config.json`; pass `--compose` for the legacy Compose layout)",
       "Start services: `hack up --detach` (or `hack up -d`)",
       "On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs detached mode (`--detach`, or `--json`, which implies it). `hack exec` and `hack run` wait for ready on their own.",
       "Check status: `hack ps` or `hack status`. `hack ps --wide` adds container, exit code and port details; `hack ps --copies` lists every checkout and branch instance of the project.",
@@ -430,7 +430,7 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     bullets: [
       "Agent tools are explicit opt-ins: install the native hack plugin through the selected client, then invoke its skills. The plugin ships skills only, with no automatic hooks, rules or MCP server.",
       "For an explicitly selected standalone Codex skill, use hack setup codex with the intended scope. MCP is separate: select hack-mcp or hack mcp install with an explicit client and scope; preserve verified executable and candidate bundle selection. MCP installation never injects AGENTS.md or CLAUDE.md.",
-      "Agent-assisted onboarding: `hack init --with claude|codex` (new repos) or `hack agent onboard` (existing projects) print/hand off the full setup prompt; the `/hack-init` skill and the `hack-init` MCP prompt return the same content. No-shell clients pass `repoRoot` (the repository root path) to the `hack-init` MCP prompt to include Hack's repo inventory.",
+      "Agent-assisted onboarding (Compose format): `hack init --compose --with claude|codex` (new repos) or `hack agent onboard` (existing Compose projects) print/hand off the full setup prompt; the `/hack-init` skill and the `hack-init` MCP prompt return the same content. No-shell clients pass `repoRoot` (the repository root path) to the `hack-init` MCP prompt to include Hack's repo inventory.",
       "Init prompt: `hack agent init` (use --client cursor|claude|codex to open)",
       "Init patterns: `hack agent patterns`",
     ],

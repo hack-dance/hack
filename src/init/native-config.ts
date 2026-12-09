@@ -6,6 +6,7 @@ import type {
 import { DEFAULT_OAUTH_ALIAS_TLD } from "../constants.ts";
 import {
   INIT_DEFAULT_SERVICE_IMAGE,
+  type InitComposeBackend,
   type PlannedServiceRole,
   TODO_IMAGE_PLACEHOLDER,
   TODO_IMAGE_SENTINEL,
@@ -46,32 +47,40 @@ export type NativeInitConfigInput = {
   readonly devHost: string;
   readonly oauth: { readonly enabled: boolean; readonly tld: string };
   readonly services: readonly NativeInitServiceDraft[];
+  /**
+   * Active runtime engine the scaffold targets (default `"compose"`).
+   * Compose mounts `/app` read-write so dev servers such as `next dev` can
+   * write build caches into their working directory; the native engine admits
+   * only read-only host-mounted checkout sources.
+   */
+  readonly backend?: InitComposeBackend;
 };
 
 /**
  * Render the native-format `.hack/hack.config.json` for the services
  * `hack init` drafted: the one project file, with no Compose file beside it.
  *
- * Each service mounts the checkout read-write at `/app` and runs its command
- * through a shell, as the Compose scaffold does. Each routed service gets one
- * HTTP route named after it: the service whose subdomain is empty (else the
- * first routed service without one) is served at the dev host, the others
- * under their subdomain. A routed service left without a subdomain after that
- * takes its own name, numbered when the name is already a route host. The
- * native format reads the hostname `project` as the dev host itself, so no
- * service can be served under that subdomain: one that asks for it is
- * numbered too (`project-2`).
+ * Each service mounts the checkout at `/app` and runs its command through a
+ * shell, as the Compose scaffold does. On the default Compose backend the
+ * mount is `read-write` so discovered dev servers can write build directories
+ * (such as `.next`) into their working directory; when `backend` is `"native"`,
+ * the mount is `read-only` to match the native engine's source-mount admission.
+ * Each routed service gets one HTTP route named after it: the service whose
+ * subdomain is empty (else the first routed service without one) is served at
+ * the dev host, the others under their subdomain. A routed service left
+ * without a subdomain after that takes its own name, numbered when the name is
+ * already a route host. The native format reads the hostname `project` as the
+ * dev host itself, so no service can be served under that subdomain: one that
+ * asks for it is numbered too (`project-2`).
  *
- * A project with no routed service gets neither `routes` nor `open`: an
- * `open` preference without a route makes the Compose backend refuse the
- * start, because it then plans routing and finds no origin.
- *
- * The file leaves out what the native format refuses or does not apply yet:
- * `$schema` (an unknown field), `logs` and `internal` (accepted, not applied,
- * and reported on every start), and readiness (the Compose backend refuses
- * `http` and `tcp` probes). The function is pure and does not validate names:
- * a service name or subdomain the format rejects is reported by
- * `hack config validate`.
+ * The file leaves out defaults and settings that either engine refuses or does
+ * not apply: `$schema` (an unknown field), `open` (defaults to `auto`, and an
+ * explicit `open` setting is refused by the native engine), disabled `oauth`
+ * (defaults to disabled; emitted only when enabled), `logs` and `internal`
+ * (accepted, not applied, and reported on every start), and readiness (the
+ * Compose backend refuses `http` and `tcp` probes). The function is pure and
+ * does not validate names: a service name or subdomain the format rejects is
+ * reported by `hack config validate`.
  */
 export function renderNativeProjectConfigJson(
   input: NativeInitConfigInput
@@ -79,13 +88,14 @@ export function renderNativeProjectConfigJson(
   const services: Record<string, Workload> = {};
   const routes: Record<string, HttpRoute> = {};
   const hostnames = routeHostnames(input.services);
+  const sourceAccess = input.backend === "native" ? "read-only" : "read-write";
 
   for (const draft of input.services) {
     services[draft.name] = {
       image: draftImage(draft),
       working_directory: draft.workingDir,
       command: { shell: draft.command },
-      mounts: [{ source: ".", target: "/app", access: "read-write" }],
+      mounts: [{ source: ".", target: "/app", access: sourceAccess }],
     };
     const hostname = hostnames.get(draft);
     if (hostname !== undefined) {
@@ -103,11 +113,14 @@ export function renderNativeProjectConfigJson(
     schema_version: 1,
     name: input.name,
     dev_host: input.devHost,
-    oauth: {
-      enabled: input.oauth.enabled,
-      tld: tld.length > 0 ? tld : DEFAULT_OAUTH_ALIAS_TLD,
-    },
-    ...(routed ? { open: { prefer: "auto" } } : {}),
+    ...(input.oauth.enabled
+      ? {
+          oauth: {
+            enabled: true,
+            tld: tld.length > 0 ? tld : DEFAULT_OAUTH_ALIAS_TLD,
+          },
+        }
+      : {}),
     services,
     ...(routed ? { routes: { http: routes } } : {}),
   };

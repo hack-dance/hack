@@ -95,8 +95,9 @@ export type NativeProjectPsResult = {
   readonly run: string | null;
   readonly phase: string | null;
   /**
-   * A live run in one field: `warming` (every container started, the owner has
-   * not reported every goal met yet) or `ready`. Absent when there is no live run.
+   * A live run in one field: `warming` (a startup/restart is preparing or
+   * restoring, or every container started and the owner has not reported every
+   * goal met yet) or `ready`. Absent when there is no live run.
    */
   readonly readiness?: "warming" | "ready";
   readonly items: Item[];

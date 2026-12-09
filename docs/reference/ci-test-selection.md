@@ -20,6 +20,12 @@ manifests, lockfiles and Rust toolchains) automatically run the full Linux,
 Docker, state-model and build tiers. They defer macOS to the `next` integration
 run unless labeled `ci:mac` or `ci:full`. This macOS rule applies to every PR
 whose base is not `main`, including missing diffs or unavailable base policy.
+One exception keeps a macOS leg without a label: a ready PR that changes a
+non-Markdown file under `packages/hack-vmm/`, `packages/hack-image-store/` or
+`packages/hack-vm-protocol/` runs the guest-protocol job on both Ubuntu and
+macOS (the `guest_macos` output; HACK-3131). Only that job widens; the macOS
+unit pool, native compiler hosts and Candidate core stay deferred, and drafts
+stay light. The required `test` fan-in is unchanged.
 Ready PRs targeting `main` retain the full tier, including the Intel compiler.
 Linux unit-test preflight still prepares its matching compiler. The last Linux
 shard lists selected macOS
@@ -106,7 +112,8 @@ predecessors and API errors force full, so supersession cannot lose coverage.
 If the base predates the selector, bootstrap selects the full set. The independent
 shell applies PR tiers after either policy path, including old base policies.
 On ready PRs its full guard also enables Linux native hosts, Docker, state
-models and build smoke. macOS requires a main base or ci:mac/ci:full label;
+models and build smoke. macOS requires a main base or ci:mac/ci:full label,
+except the guest-protocol macOS leg for guest crate changes described above;
 draft fan-ins fail and keep heavy tiers disabled.
 The `resource_e2e` output enables the dedicated Ubuntu Docker resource
 inventory and desktop CLI contract job on full plans and changes to the

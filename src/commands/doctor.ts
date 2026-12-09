@@ -72,7 +72,10 @@ import {
   probeDaemonApi,
   resolveDaemonAutostartAccess,
 } from "../daemon/client.ts";
-import { resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import {
   resolveSystemdUnitPath,
@@ -232,6 +235,7 @@ import {
   readHackEnvContract,
 } from "../lib/hack-env.ts";
 import { normalizeHomeDir, resolveUserHomeDir } from "../lib/home-dir.ts";
+import { readHostCaBundleHint } from "../lib/host-ca-bundle.ts";
 import {
   canPrompt,
   confirmSafe,
@@ -414,6 +418,7 @@ import {
 type CheckStatus = "ok" | "warn" | "error";
 
 const NATIVE_TEMP_ALIASES_CHECK = "native temporary aliases";
+const HOST_CA_BUNDLE_CHECK = "host ca bundle";
 
 interface CheckResult {
   /** Display this check’s actionable message as its own row in the human summary. */
@@ -680,6 +685,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       PROXY_NETWORK_CHECK,
       "caddy local ca",
       "host tls trust",
+      HOST_CA_BUNDLE_CHECK,
       SUPERSEDED_ROOTS_CHECK,
       "native runtime setup",
       "native https owner",
@@ -1296,6 +1302,10 @@ async function runDoctorAudit(
       timeoutMs: 30_000,
     })
   );
+  const hostCaBundleHint = await checkHostCaBundleHint();
+  if (hostCaBundleHint !== null) {
+    results.push({ ...hostCaBundleHint, durationMs: 0 });
+  }
   if (isMac()) {
     results.push(
       await runCheck(s, "host tls trust", () => checkMacHostTlsTrust(), {
@@ -2932,6 +2942,26 @@ export async function checkCoreDnsForwarding(): Promise<CheckResult> {
 }
 
 const LOCAL_CA_TRUST_CHECK = "local ca trust";
+
+/**
+ * A hint, never a finding: the host names a CA bundle of its own while
+ * `containers.host_ca_bundle` is off, so containers behind a TLS re-signing
+ * proxy cannot verify HTTPS. No row when the hint does not apply, and none
+ * when the setting cannot be read (`hack up` reports that itself).
+ */
+export async function checkHostCaBundleHint(
+  read: () => Promise<string | null> = readHostCaBundleHint
+): Promise<CheckResult | null> {
+  const hint = await read().catch(() => null);
+  return hint === null
+    ? null
+    : {
+        name: HOST_CA_BUNDLE_CHECK,
+        status: "ok",
+        message: hint,
+        standaloneSummary: true,
+      };
+}
 
 /**
  * Whether the system trust store (and, on Linux, NSS) trusts the exported
@@ -6121,7 +6151,7 @@ async function resolveDaemonReportForDoctorFix(): Promise<
   const daemonStatus = await readDaemonStatus({ paths: daemonPaths });
   const probe = daemonStatus.socketExists
     ? await probeDaemonApi({
-        socketPath: daemonPaths.socketPath,
+        socketPath: resolveActiveDaemonSocketPath({ paths: daemonPaths }),
         timeoutMs: 500,
       })
     : { reachable: false, compatible: false, version: null };

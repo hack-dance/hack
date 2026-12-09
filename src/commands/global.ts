@@ -67,7 +67,10 @@ import {
 import { resolveDaemonPaths } from "../daemon/paths.ts";
 import { isProcessRunning } from "../daemon/process.ts";
 import { readDaemonStatus } from "../daemon/status.ts";
-import { caddyCaExportReplaceable } from "../lib/caddy-ca-export.ts";
+import {
+  caddyCaExportReplaceable,
+  exportCaddyCaFromContainer,
+} from "../lib/caddy-ca-export.ts";
 import {
   copyRuntimeRoot,
   inspectCaddyCaIdentity,
@@ -140,6 +143,7 @@ import {
 } from "../lib/global-stack-state.ts";
 import { getString, isRecord } from "../lib/guards.ts";
 import { resolveHackInvocation } from "../lib/hack-cli.ts";
+import { SYSTEM_CA_BUNDLE_CANDIDATES } from "../lib/host-ca-bundle.ts";
 import {
   canPrompt,
   confirmSafe,
@@ -205,6 +209,7 @@ import {
   withIngressChange,
 } from "../lib/proxy-ingress-addresses.ts";
 import { diagnoseProxyPortConflict } from "../lib/proxy-port-listeners.ts";
+import { ensurePublicTrustFileReadable } from "../lib/public-trust-file-mode.ts";
 import { stopRemoteCaddyRoutesStack } from "../lib/remote-caddy-routes.ts";
 import {
   detectDockerBackend,
@@ -5667,15 +5672,12 @@ async function writeMacHostTrustBundle(input: {
   }
   await ensureDir(dirname(bundlePath));
   await writeTextFileIfChanged(bundlePath, bundleText);
+  // Project containers mount the bundle; a strict umask would leave it 0600.
+  await ensurePublicTrustFileReadable(bundlePath);
   return bundlePath;
 }
 
-const LINUX_SYSTEM_BUNDLE_CANDIDATES = [
-  "/etc/ssl/certs/ca-certificates.crt",
-  "/etc/pki/tls/certs/ca-bundle.crt",
-  "/etc/ssl/ca-bundle.pem",
-  "/etc/ssl/cert.pem",
-] as const;
+const LINUX_SYSTEM_BUNDLE_CANDIDATES = SYSTEM_CA_BUNDLE_CANDIDATES;
 
 /**
  * Builds the combined public+local trust bundle on Linux by concatenating the
@@ -5726,6 +5728,8 @@ export async function writeLinuxHostTrustBundle(input: {
 
   await ensureDir(dirname(bundlePath));
   await writeTextFileIfChanged(bundlePath, `${systemBundle}\n${localCaPem}\n`);
+  // Project containers mount the bundle; a strict umask would leave it 0600.
+  await ensurePublicTrustFileReadable(bundlePath);
   return bundlePath;
 }
 
@@ -5815,17 +5819,13 @@ async function exportCaddyLocalCaCert(): Promise<string | null> {
   await ensureDir(outDir);
   const certPath = resolve(outDir, "caddy-local-authority.crt");
 
-  // Export the CA cert from Caddy's data dir in the container.
-  // Default location for internal PKI: /data/caddy/pki/authorities/local/root.crt
-  const cpExit = await run(
-    [
-      "docker",
-      "cp",
-      `${id}:/data/caddy/pki/authorities/local/root.crt`,
-      certPath,
-    ],
-    { stdin: "ignore" }
-  );
+  // Export the CA cert from Caddy's data dir in the container, readable by
+  // the non-root users of the project containers that mount it.
+  const cpExit = await exportCaddyCaFromContainer({
+    containerId: id,
+    certPath,
+    copy: (argv) => run([...argv], { stdin: "ignore" }),
+  });
   if (cpExit !== 0) {
     logger.warn({
       message: `Failed to export Caddy Local CA (exit ${cpExit}).`,

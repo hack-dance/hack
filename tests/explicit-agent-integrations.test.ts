@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fixtureChildren } from "./helpers/fixture-children.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
+const COMPILER = requireTestConfigCompiler();
 const children = fixtureChildren("explicit integration CLI fixture");
 let root: string | undefined;
 afterEach(async () => {
@@ -32,6 +34,7 @@ test("CLI retirement preserves project/global originals; selected skill and MCP 
       home: join(root, "home"),
       env: {
         PATH: join(root, "empty-path"),
+        HACK_CONFIG_COMPILER_BINARY: COMPILER,
         HACK_HOME: join(root, "state"),
         CODEX_HOME: join(root, "home/.codex"),
         HACK_GLOBAL_CONFIG_PATH: join(root, "state/hack.config.json"),

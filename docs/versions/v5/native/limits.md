@@ -50,7 +50,7 @@ in use. Images already loaded in the pool stay loaded.
 ## Native startup limits
 
 The direct `hack-vmm stack up` path waits for each service's configured
-`health_http_path` before starting its dependents. Without a health probe,
+`health_http_path` before starting the next service in dependency order. Without a health probe,
 `depends_on` guarantees start order only. These rules apply to the direct stack
 runner; the default project startup path has its own readiness checks.
 

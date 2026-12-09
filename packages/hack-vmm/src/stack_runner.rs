@@ -1049,17 +1049,36 @@ fn wait_for_http_health_while(
 
         on_poll()?;
         let attempt_timeout = remaining.min(Duration::from_millis(500));
+        let attempt_deadline = Instant::now() + attempt_timeout;
         match TcpStream::connect_timeout(&addr, attempt_timeout) {
             Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(attempt_timeout));
-                let _ = stream.set_write_timeout(Some(attempt_timeout));
+                let Some(remaining) = attempt_deadline.checked_duration_since(Instant::now())
+                else {
+                    continue;
+                };
+                let _ = stream.set_write_timeout(Some(remaining));
                 if let Err(err) = stream.write_all(request.as_bytes()) {
                     last_err = format!("write failed: {err}");
                 } else {
                     let mut buf = Vec::new();
-                    let mut limited = stream.take(MAX_HEALTH_RESPONSE_BYTES as u64);
-                    let _ = limited.read_to_end(&mut buf);
-                    if let Some(status) = parse_http_status_code(&buf) {
+                    // Read only the status line: a streaming body must not delay
+                    // readiness or starve the bootstrap session's keepalive.
+                    while buf.len() < MAX_HEALTH_RESPONSE_BYTES && !buf.ends_with(b"\n") {
+                        let Some(remaining) =
+                            attempt_deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        let _ = stream.set_read_timeout(Some(remaining));
+                        let mut byte = [0];
+                        if stream.read_exact(&mut byte).is_err() {
+                            break;
+                        }
+                        buf.push(byte[0]);
+                    }
+                    if buf.ends_with(b"\n")
+                        && let Some(status) = parse_http_status_code(&buf)
+                    {
                         if (200..400).contains(&status) {
                             return Ok(status);
                         }
@@ -2071,8 +2090,15 @@ mod tests {
             if let Ok((mut stream, _)) = uds_listener.accept() {
                 let mut req_buf = [0u8; 256];
                 let _ = stream.read(&mut req_buf);
-                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                let _ = stream.flush();
+                stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+                // A streaming body outlives the guest control session's idle
+                // deadline unless probing stops after the status line.
+                for _ in 0..110 {
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
         });
 
@@ -2103,15 +2129,42 @@ mod tests {
         let bound_port = ready.bindings[0].host_port;
         assert_ne!(bound_port, 0);
 
+        let probe_started = Instant::now();
         let status = wait_for_http_health(bound_port, "/healthz", Duration::from_secs(3))
             .expect("HTTP health probe succeeds through TCP->UDS proxy");
         assert_eq!(status, 200);
+        assert!(probe_started.elapsed() < Duration::from_secs(3));
 
         stop_flag.store(true, Ordering::SeqCst);
         proxy_thread.join().unwrap().expect("proxy exits cleanly");
         backend_thread.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_probe_deadline_bounds_a_trickled_status_line() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 256];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            for byte in b"HTTP/1.0 200 OK\r\n" {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let result = wait_for_http_health(port, "/healthz", Duration::from_millis(150));
+        backend.join().unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("stack_health_probe")
+        );
     }
 
     struct FakeSystem {
@@ -2305,6 +2358,7 @@ mod tests {
             while !health_stop_ref.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(3)))
                             .unwrap();

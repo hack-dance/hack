@@ -472,10 +472,32 @@ pub(super) fn verify_graph_retired(
     if inventory.incarnation != guest.incarnation() {
         return Err(error());
     }
-    for intent in &inventory.intents {
+    let verify_one = |intent: &Intent| -> Result<(), CandidateError> {
         let binding = intent.graph.as_ref().ok_or_else(error)?;
         super::engine::require_container_absent(guest, &binding.container)?;
-        retention::absent(guest, &intent.slot)?;
+        retention::absent(guest, &intent.slot)
+    };
+    for chunk in inventory
+        .intents
+        .chunks(crate::project::execution::MAX_WAVE_CONCURRENCY)
+    {
+        let outcomes: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+            vec![verify_one(&chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|intent| scope.spawn(|| verify_one(intent)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_else(|_| Err(error())))
+                    .collect()
+            })
+        };
+        for outcome in outcomes {
+            outcome?;
+        }
     }
     guest.verify()?;
     Ok(())
@@ -596,6 +618,34 @@ pub(super) fn retire(
     }
     let intent = live_intent(candidate, guest.incarnation(), slot, lease)?;
     retire_intent(guest, &intent)
+}
+pub(super) fn retire_slots_parallel(
+    candidate: &Candidate,
+    guest: &OwnedGuest<'_>,
+    slots: &[String],
+    fence: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    for chunk in slots.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        fence()?;
+        let outcomes: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+            vec![retire(candidate, guest, &chunk[0], None)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|slot| scope.spawn(|| retire(candidate, guest, slot, None)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_else(|_| Err(error())))
+                    .collect()
+            })
+        };
+        for outcome in outcomes {
+            outcome?;
+        }
+    }
+    Ok(())
 }
 /// The recorded intent a retirement may act on. A slot reserved by its graph's compaction
 /// tombstone is retained history (exact residue or a replay), never a live allocation.

@@ -150,7 +150,21 @@ pub(super) fn resume(
     verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
 ) -> Result<RuntimeStatus, CandidateError> {
     let lock = startup_lease(&root(candidate), START_LEASE_WAIT)?;
-    resume_leased(candidate, running, request, &lock, verify_retained)
+    resume_leased_inner(candidate, running, request, &lock, verify_retained, true)
+}
+
+/// Strictly read-only variant of [`resume`] for resident-service `runtime.up_warm`
+/// probes: never repairs sockets, never restores released aliases, and never writes
+/// tree witnesses. If any repair or durable write would be required, it refuses so
+/// the caller falls back to full one-shot `runtime up`.
+pub(super) fn resume_read_only(
+    candidate: &Candidate,
+    running: Running,
+    request: &StartRequest<'_>,
+    verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
+) -> Result<RuntimeStatus, CandidateError> {
+    let lock = state::Lock::acquire_existing_waiting(&root(candidate), START_LEASE_WAIT)?;
+    resume_leased_inner(candidate, running, request, &lock, verify_retained, false)
 }
 
 /// [`resume`] under a startup lease the caller already holds: a boot that waited for the
@@ -163,7 +177,20 @@ pub(super) fn resume_leased(
     lock: &state::Lock,
     verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
 ) -> Result<RuntimeStatus, CandidateError> {
-    restore_released_short_home(candidate)?;
+    resume_leased_inner(candidate, running, request, lock, verify_retained, true)
+}
+
+fn resume_leased_inner(
+    candidate: &Candidate,
+    running: Running,
+    request: &StartRequest<'_>,
+    lock: &state::Lock,
+    verify_retained: impl Fn(&state::Lock) -> Result<(), CandidateError>,
+    allow_writes: bool,
+) -> Result<RuntimeStatus, CandidateError> {
+    if allow_writes {
+        restore_released_short_home(candidate)?;
+    }
     verify_retained(lock)?;
     super::super::network_update::require_complete(candidate)?;
     super::super::share_update::require_complete(candidate)?;
@@ -176,34 +203,44 @@ pub(super) fn resume_leased(
     verify_running(candidate, &owner)?;
     request.check_bridge_registry(candidate, &owner)?;
     super::super::dependency_socket::verify(candidate, &owner)?;
-    verify_trees(candidate, &owner, lock)?;
+    verify_trees(candidate, &owner, lock, allow_writes)?;
     super::super::network_tools::verify(candidate)?;
     verify_retained(lock)?;
-    audit_boot(candidate, &owner)?;
+    if allow_writes {
+        audit_boot(candidate, &owner)?;
+    } else {
+        audit_with(candidate, &owner, Repair::Observe, &mut Vec::new())?;
+    }
+    memory_return::require_settled_for_admission(&root(candidate), &owner, allow_writes)?;
     status(candidate)
 }
 
 /// Provider trees of a running pool: the cheap witness check, or a content proof that then
-/// refreshes the witness for this provider process under the lease.
+/// refreshes the witness for this provider process under the lease (when `allow_writes` is true).
 fn verify_trees(
     candidate: &Candidate,
     owner: &Owner,
     lease: &state::Lock,
+    allow_writes: bool,
 ) -> Result<(), CandidateError> {
     let process = owner.process.as_ref().ok_or_else(changed)?;
-    let pins = [
-        (tree_witness::SMOLVM, &artifact::SMOLVM),
-        (tree_witness::ENGINE, &artifact::ENGINE),
-    ];
+    let pool_backend = super::pool_backend_kind(candidate, owner)?;
+    let check_smolvm = pool_backend == super::super::vm_backend::VmBackendKind::SmolVm;
+    let mut pins: Vec<(&str, &artifact::TreePin)> = Vec::with_capacity(2);
+    if check_smolvm {
+        pins.push((tree_witness::SMOLVM, &artifact::SMOLVM));
+    }
+    pins.push((tree_witness::ENGINE, &artifact::ENGINE));
     // Validate paths and pins before walking any provider tree. In particular, an
     // aliased tree must refuse without following it, and old pins keep their diagnostic.
-    let [smolvm_record, engine_record] =
-        pins.map(|(_, pin)| artifact::verify_record(candidate, pin));
-    let anchors = [smolvm_record?.tree_sha256, engine_record?.tree_sha256];
+    let mut anchors = Vec::with_capacity(pins.len());
+    for (_, pin) in &pins {
+        anchors.push(artifact::verify_record(candidate, pin)?.tree_sha256);
+    }
     let rootfs = root(candidate).join("rootfs");
     reject_aliased_state(&rootfs)?;
     let marker = rootfs_marker(owner)?;
-    let smolvm_root = artifact::tree_root(candidate, &artifact::SMOLVM);
+    let smolvm_root = check_smolvm.then(|| artifact::tree_root(candidate, &artifact::SMOLVM));
     let engine_root = artifact::tree_root(candidate, &artifact::ENGINE);
     #[cfg(test)]
     let fake_fs = tree_witness::current_fake_filesystem_type();
@@ -215,7 +252,10 @@ fn verify_trees(
             tree_witness::fake_filesystem_type(fake_fs);
             tree_witness::qualified_digest(&rootfs, Some(&marker))
         });
-        let smolvm_metadata = tree_witness::qualified_digest(&smolvm_root, None);
+        let smolvm_metadata = smolvm_root
+            .as_deref()
+            .map(|root| tree_witness::qualified_digest(root, None))
+            .transpose();
         let engine_metadata = tree_witness::qualified_digest(&engine_root, None);
         let rootfs_metadata = match rootfs_walk.join() {
             Ok(result) => result,
@@ -223,7 +263,11 @@ fn verify_trees(
         };
         (smolvm_metadata, engine_metadata, rootfs_metadata)
     });
-    let metadata = [smolvm_metadata?, engine_metadata?];
+    let mut metadata = Vec::with_capacity(pins.len());
+    if let Some(smolvm_meta) = smolvm_metadata? {
+        metadata.push(smolvm_meta);
+    }
+    metadata.push(engine_metadata?);
     let rootfs_metadata = rootfs_metadata?;
     // Qualification shares each tree's metadata walk. If any tree crosses a filesystem
     // boundary, accept no witness and publish none, while retaining full content proofs.
@@ -269,7 +313,7 @@ fn verify_trees(
             content: anchor,
         },
     );
-    if reproven && qualified && super::witness_qualified(candidate) {
+    if allow_writes && reproven && qualified && super::witness_qualified(candidate) {
         // Best effort, as at boot: without a witness the next command proves by content.
         let _ = tree_witness::record(candidate, lease, process, proven);
     }

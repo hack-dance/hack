@@ -50,18 +50,17 @@ function listedProject(opts: {
 }
 
 /**
- * `hack init --auto --native` (HACK-2854): a fresh repository gets one
- * native-format `.hack/hack.config.json` and no Compose file, the file passes
- * `hack config validate` as written, the project is registered, and the
- * project then starts, reports and stops on the Compose backend with the
- * commands init prints.
+ * `hack init --auto` (HACK-2854 / HACK-3074): a fresh repository gets one
+ * native-format `.hack/hack.config.json` and no Compose file by default, the
+ * file passes `hack config validate` as written, the project is registered,
+ * and the project then starts, reports and stops on the Compose backend with
+ * the commands init prints.
  *
  * What this does not prove: the file is edited before `up` for the hosted
  * runner. The image becomes the cached `oven/bun:1.4.4-slim` content ID with
  * `pull_policy: never` (the default init image is not cached and this
- * scenario never pulls), and the route and the `open` preference are removed
- * (the runner has no global proxy, which a routed native-format start needs,
- * and `open` without a route is refused at start). The result is the file
+ * scenario never pulls), and the route is removed (the runner has no global
+ * proxy, which a routed native-format start needs). The result is the file
  * init writes for a project with no routed service. The services, commands,
  * working directory and source mount are the ones init wrote. A start of the
  * unedited file with its route is not covered here.
@@ -70,12 +69,12 @@ export const initNativeComposeBackendScenario: Scenario = {
   name: "init-native-compose-backend",
   tier: "docker",
   summary:
-    "hack init --auto --native writes a native-format project that validates, starts, lists and stops on the Compose backend",
+    "hack init --auto writes a native-format project by default that validates, starts, lists and stops on the Compose backend",
   run: async (ctx) => {
     expect({
       that: resolveCliSpawnArgs([]).length === 1,
       message:
-        "init --native qualification requires HACK_E2E_CLI_BIN selecting the current compiled CLI and companion compiler",
+        "init-native qualification requires HACK_E2E_CLI_BIN selecting the current compiled CLI and companion compiler",
     });
     const docker = async (args: readonly string[]): Promise<string> => {
       const result = await runCommand({
@@ -92,7 +91,7 @@ export const initNativeComposeBackendScenario: Scenario = {
     };
     expect({
       that: (await docker(["info", "--format", "{{.OSType}}"])) === "linux",
-      message: "init --native fixture requires a Linux Docker daemon",
+      message: "init-native fixture requires a Linux Docker daemon",
     });
     const image = await docker([
       "image",
@@ -140,13 +139,13 @@ export const initNativeComposeBackendScenario: Scenario = {
       expectExit({
         result,
         codes: [0],
-        message: `hack ${args.join(" ")} must succeed for a project written by init --native`,
+        message: `hack ${args.join(" ")} must succeed for a project written by default init`,
       });
       return result;
     };
 
-    // 1. init writes the native file, no Compose file, and prints the steps.
-    const init = await cli(["init", "--auto", "--native", "--name", name]);
+    // 1. Default init writes the native file, no Compose file, and prints the steps.
+    const init = await cli(["init", "--auto", "--name", name]);
     const written = await Bun.file(configPath).text();
     const config: unknown = JSON.parse(written);
     expect({
@@ -162,7 +161,7 @@ export const initNativeComposeBackendScenario: Scenario = {
           (route) => isRecord(route) && route.hostname === "project"
         ),
       message:
-        "init --native must write one native-format project file with the discovered service routed at the dev host",
+        "default init must write one native-format project file with the discovered service routed at the dev host",
       result: init,
     });
     const entries = await readdir(hackDir);
@@ -174,15 +173,14 @@ export const initNativeComposeBackendScenario: Scenario = {
         ) &&
         entries.includes("README.md") &&
         entries.includes(".gitignore"),
-      message:
-        "init --native must write no Compose file or second project file",
+      message: "default init must write no Compose file or second project file",
       result: init,
     });
     const output = `${init.stdout}\n${init.stderr}`;
     for (const step of ["config validate", "up --detach", "open"]) {
       expect({
         that: output.includes(step),
-        message: `init --native next steps must name "${step}"`,
+        message: `default init next steps must name "${step}"`,
         result: init,
       });
     }
@@ -191,12 +189,12 @@ export const initNativeComposeBackendScenario: Scenario = {
     await cli(["config", "validate"]);
 
     // 3. A second init refuses and changes nothing.
-    const rerun = await raw(["init", "--auto", "--native", "--name", name]);
+    const rerun = await raw(["init", "--auto", "--name", name]);
     expect({
       that:
         rerun.exitCode !== 0 && (await Bun.file(configPath).text()) === written,
       message:
-        "a second init --native must refuse and leave the project file unchanged",
+        "a second default init must refuse and leave the project file unchanged",
       result: rerun,
     });
 
@@ -204,15 +202,14 @@ export const initNativeComposeBackendScenario: Scenario = {
     const before = await cli(["projects", "--json"]);
     expect({
       that: listedProject({ result: before, name }) !== null,
-      message: "hack projects must list the project init --native registered",
+      message: "hack projects must list the project default init registered",
       result: before,
     });
 
     // Hosted-runner edits, described in the scenario comment: cached image
-    // content ID, no pull, no route and no open preference. Everything else
-    // stays as init wrote it.
+    // content ID, no pull, and no route. Everything else stays as init wrote it.
     if (!(isRecord(config) && isRecord(config.services))) {
-      throw new Error("init --native project file has no services");
+      throw new Error("default init project file has no services");
     }
     const services: Record<string, unknown> = {};
     for (const [service, definition] of Object.entries(config.services)) {
@@ -222,7 +219,7 @@ export const initNativeComposeBackendScenario: Scenario = {
         pull_policy: "never",
       };
     }
-    const { routes: _routes, open: _open, ...unrouted } = config;
+    const { routes: _routes, ...unrouted } = config;
     const startable = `${JSON.stringify({ ...unrouted, services }, null, 2)}\n`;
     await Bun.write(configPath, startable);
     await cli(["config", "validate"]);
@@ -339,8 +336,8 @@ export const initNativeComposeBackendScenario: Scenario = {
           message: "Exactly one owned container must run for the service",
         });
 
-        // 6. HACK-3022: the listing names the running project. What state it
-        // reports for it is logged, not asserted; that part is still open.
+        // 6. HACK-3022: the listing reports the running project from the
+        // instance `hack ps` reads: its services, state and Compose project.
         const during = await cli(["projects", "--json"]);
         const row = listedProject({ result: during, name });
         if (!row) {
@@ -352,15 +349,26 @@ export const initNativeComposeBackendScenario: Scenario = {
           });
           return;
         }
-        const listedServices = Array.isArray(row.services)
-          ? row.services.length
-          : "none";
-        const diagnostic = isRecord(row.input_diagnostic)
-          ? String(row.input_diagnostic.code)
-          : "none";
-        ctx.log(
-          `HACK-3022 observation: hack projects --json lists the running project with state=${JSON.stringify(row.state)} status=${JSON.stringify(row.status)} runtime_status=${JSON.stringify(row.runtime_status)} services=${listedServices} input_diagnostic=${diagnostic}`
-        );
+        const service = Object.keys(services)[0];
+        const listed = Array.isArray(row.services) ? row.services : [];
+        expect({
+          that:
+            row.status === "running" &&
+            row.runtime_status === "running" &&
+            row.state === "running" &&
+            row.backend === "compose" &&
+            row.compose_project === runtime.composeProject &&
+            !Object.hasOwn(row, "input_diagnostic") &&
+            JSON.stringify(row.defined_services) ===
+              JSON.stringify([service]) &&
+            listed.length === 1 &&
+            isRecord(listed[0]) &&
+            listed[0].name === service &&
+            listed[0].state === "running",
+          message:
+            "hack projects --json must report the running init --native project's service and state",
+          result: during,
+        });
 
         expect({
           that:

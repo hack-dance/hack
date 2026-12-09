@@ -828,10 +828,13 @@ pub(super) fn upload_with(
         &[path, &compressed_path],
         None,
     )?;
-    for (index, chunk) in compressed.chunks(30 * 1024).enumerate() {
+    // 21 KiB raw base64-encodes to 28,672 bytes, staying inside hack-vm-protocol's
+    // 32 KiB stdin field limit with single-RPC delivery.
+    const UPLOAD_CHUNK_BYTES: usize = 21 * 1024;
+    for (index, chunk) in compressed.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
         execute(
             r#"test ! -L "$1"; test -f "$1"; test "$(stat -c %s "$1")" = "$2"; base64 -d >> "$1""#,
-            &[&compressed_path, &(index * 30 * 1024).to_string()],
+            &[&compressed_path, &(index * UPLOAD_CHUNK_BYTES).to_string()],
             Some(&STANDARD.encode(chunk)),
         )?;
     }

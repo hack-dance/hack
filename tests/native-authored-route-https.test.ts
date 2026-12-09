@@ -30,7 +30,10 @@ const SELECTION = {
   caddySha256: "d".repeat(64),
   httpsPort: 18_443,
 };
-function receipt(routed: boolean): NativeAuthoredReceipt {
+function receipt(
+  routed: boolean,
+  hostnames: readonly string[] = ["fixture.hack.local"]
+): NativeAuthoredReceipt {
   return {
     owner: "e".repeat(32),
     boot: "12345678-abcd-abcd-abcd-123456789abc",
@@ -38,9 +41,7 @@ function receipt(routed: boolean): NativeAuthoredReceipt {
       "container:web": {
         kind: "container",
         key: "web",
-        ...(routed
-          ? { routing: { hostnames: ["fixture.hack.local"], port: 80 } }
-          : {}),
+        ...(routed ? { routing: { hostnames: [...hostnames], port: 80 } } : {}),
       },
       "network:default": { kind: "network" },
     },
@@ -657,6 +658,66 @@ test("HACK-2946: a service that never listens is not reported ready; after the b
     "The route https://fixture.hack.local did not answer within 30 s: the native HTTPS frontend answered with status 502 by itself, and no answer came from port 80 of service web. Check that the service listens on port 80, on an address other containers can reach (0.0.0.0, not only 127.0.0.1). A service that needs longer to start needs a health check."
   );
   // The lease was taken, so the stop that follows still releases it.
+  events.length = 0;
+  await route.release();
+  expect(events).toEqual(["release", `recover ${"2".repeat(32)}`, "clear"]);
+});
+
+// HACK-3048: a project with `oauth.enabled` serves its project host and the
+// OAuth alias host. Here the project is on its own domain, so the alias host
+// is the second of the run's sorted hosts.
+const TWO_HOSTS = ["fixture.acme.test", "fixture.hack.gy"];
+
+test("HACK-3048: a run with the project host and the alias host takes one lease and is ready only after both answered", async () => {
+  const { route, events } = harness({ statuses: [502, 200] });
+  await route.acquire(receipt(true, TWO_HOSTS));
+  expect(nativeAuthoredReceiptRoute(receipt(true, TWO_HOSTS))).toEqual({
+    hostnames: TWO_HOSTS,
+    port: 80,
+  });
+  expect(events).toEqual([
+    `record ${"2".repeat(32)}`,
+    "acquired",
+    "verify fixture.acme.test/",
+    "sleep",
+    "verify fixture.acme.test/",
+    "verify fixture.hack.gy/",
+  ]);
+  // One lease for the run, released once for both hosts.
+  events.length = 0;
+  await route.release();
+  expect(events).toEqual(["release", `recover ${"2".repeat(32)}`, "clear"]);
+});
+
+test("HACK-3048: an alias host that never answers fails the start and names that host; the one lease is still released", async () => {
+  const { route, events, unanswered } = harness({
+    statuses: [200, "no-upstream"],
+  });
+  const failure = await route.acquire(receipt(true, TWO_HOSTS)).then(
+    () => undefined,
+    (error: unknown) => error
+  );
+  expect(failure).toBeInstanceOf(NativeAuthoredRouteUnansweredError);
+  const seen = (failure as NativeAuthoredRouteUnansweredError).route;
+  expect(seen).toEqual({
+    hostname: "fixture.hack.gy",
+    port: 80,
+    service: "web",
+    seen: "frontend",
+    statusCode: 502,
+    waitedMs: BOUND_MS,
+  });
+  expect(unanswered).toEqual([seen]);
+  // The project host answered its one request; only the alias host waited.
+  expect(
+    events.filter((event) => event === "verify fixture.acme.test/")
+  ).toHaveLength(1);
+  expect(
+    events.filter((event) => event === "verify fixture.hack.gy/")
+  ).toHaveLength(BOUND_MS / POLL_MS + 1);
+  expect(nativeAuthoredRouteUnansweredText(seen)).toStartWith(
+    "The route https://fixture.hack.gy did not answer within 30 s:"
+  );
   events.length = 0;
   await route.release();
   expect(events).toEqual(["release", `recover ${"2".repeat(32)}`, "clear"]);

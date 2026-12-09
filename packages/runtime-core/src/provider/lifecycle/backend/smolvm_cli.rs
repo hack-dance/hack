@@ -126,7 +126,7 @@ fn command(candidate: &Candidate, owner: &Owner) -> std::process::Command {
         // truncate imago backing files; retained disk identity requires exact size.
         .env("SMOLVM_DISK_TRIM", "0")
         .env("DYLD_LIBRARY_PATH", artifact::root(candidate).join("lib"));
-    // All provider invocations (including start/recovery and private exec) use
+    // All provider invocations (including create, start, stop, update and recovery) use
     // this clean environment. DNS-learned answers must not reopen host/private
     // ranges; Smol's local default floor is insufficient for public egress modes.
     if matches!(
@@ -185,24 +185,6 @@ fn failed_provider_command(output: &process::Captured) -> CandidateError {
             output.status,
             String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]).trim()
         ),
-    )
-}
-
-/// Start only the host transport; the caller retains its existing guest identity and wait loop.
-#[cfg(target_os = "macos")]
-pub(in crate::provider::lifecycle) fn spawn_exec(
-    candidate: &Candidate,
-    owner: &Owner,
-    arguments: &[&str],
-) -> std::io::Result<std::process::Child> {
-    use std::process::Stdio;
-    process::spawn_child(
-        command(candidate, owner)
-            .args(["machine", "exec", "--name", &owner.machine, "--"])
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
     )
 }
 

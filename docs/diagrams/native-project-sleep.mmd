@@ -1,0 +1,70 @@
+---
+title: ProjectSleep · opt-in sleep, wake and cleanup thaw
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    state "ready-observed" as ready
+    state "sleep-intent" as sintent
+    state "sleeping" as sleeping
+    state "wake-intent" as wintent
+    state "reconciled-cleanup-only" as lockout
+    state "cleanup-intent" as cintent
+    state "stopped" as stopped
+
+    [*] --> ready : up ready
+    ready --> sintent : SleepArm [live owner]
+    sintent --> sleeping : PauseSettled + SleepCommit
+    sleeping --> wintent : WakeArm [live owner]
+    sintent --> wintent : WakeSettle + WakeArm
+    wintent --> ready : UnpauseSettled + WakeCommit
+    sintent --> lockout : CleanupLockoutAmbiguous
+    wintent --> lockout : CleanupLockoutAmbiguous
+    sleeping --> wintent : CleanupThawSettled
+    lockout --> cintent : CleanupCommitIntent
+    wintent --> cintent : CleanupCommitIntent [thawed]
+    ready --> cintent : CleanupCommitIntent
+    cintent --> stopped : CleanupStopAndRemove
+    sleeping --> stopped : CrossBootCleanup [boot = 2]
+
+    note right of sintent
+        sleep_pending durable on disk
+        before POST /pause.
+        Wake refuses unsettled
+        sleep_pending.
+        INV IntentBeforeEffect,
+        ReadyImpliesNotPaused.
+    end note
+    note right of sleeping
+        Confirmed paused, no pending
+        markers or in-flight request.
+        Owner stays live; routes stay
+        published.
+        INV SleepingImpliesPaused,
+        DeadOwnerBlocksSleepWake.
+    end note
+    note left of lockout
+        Crash-ambiguous pending entry:
+        permanently locks out sleep
+        and wake while keeping pending
+        markers until removal proof.
+        INV CleanupOnlyLocksOutSleepWake.
+    end note
+    note right of cintent
+        thaw_for_cleanup runs before
+        stop; non-sleep phases defer
+        pending clear until
+        verify_none_paused passes.
+        INV NoStopWhilePaused.
+    end note
+
+    class ready ok
+    class stopped ok
+    class sintent wait
+    class sleeping wait
+    class wintent wait
+    class lockout fail
+    class cintent fail

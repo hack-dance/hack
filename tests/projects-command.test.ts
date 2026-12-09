@@ -58,3 +58,21 @@ test("buildRuntimeRecoveryNotice returns null without recovery metadata", () => 
 
   expect(notice).toBeNull();
 });
+
+test("listedRunningCount reports no count for an unverified native-format row (HACK-3022)", () => {
+  const base = {
+    name: "acme",
+    projectFormat: "native",
+    observation: undefined,
+    runtime: null,
+  } as const;
+  const count = (runtimeStatus: string) =>
+    __testOnlyProjectsCommand.listedRunningCount({
+      project: { ...base, runtimeStatus } as unknown as Parameters<
+        typeof __testOnlyProjectsCommand.listedRunningCount
+      >[0]["project"],
+      runtimeOk: true,
+    });
+  expect(count("unknown")).toBeNull();
+  expect(count("stopped")).toBe(0);
+});

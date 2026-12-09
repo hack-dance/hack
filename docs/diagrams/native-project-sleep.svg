@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-state" viewBox="0 0 1470 1232" width="1470" height="1232" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_tw:var(--pele-title-weight,bold);--_fm:var(--pele-font-mono,Geist Mono);font:15px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,Geist)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="state" data-theme="light"><style><![CDATA[/* Hack Dance house theme for Pele 1.9.x: ink on cream (fleet palette B). Light by default; dark via [data-theme=dark].
+   Colour only for meaning (house classes). Never resize label text: Pele sized label boxes for its own font size. */
+.pele {
+  --pele-font: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --pele-font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, monospace;
+  --pele-bg: #f3efe3;
+  --pele-fg: #1d1d1b;
+  --pele-muted: #3d3c37;
+  --pele-line: #3d3c37;
+  --pele-surface: #fbf9f1;
+  --pele-surface-alt: #e8e4d8;
+  --pele-border: #66625a;
+  --pele-accent: #1d1d1b;
+  --pele-critical: #c2461f;
+  --pele-error: #c2461f;
+  --pele-radius: 8px;
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: #5b3df5;
+  --pele-series-2: #0e9f8a;
+  --pele-series-3: #e08a00;
+  --pele-series-4: #d6345a;
+  --pele-series-5: #2f7de1;
+  --pele-series-6: #8a5cf6;
+  --pele-series-7: #4f9d2d;
+  --pele-series-8: #a0674b;
+  /* semantic state tints (house classes) */
+  --hd-live: #4b4790;
+  --hd-live-bg: #e6e4f0;
+  --hd-wait: #34506e;
+  --hd-wait-bg: #d3dbe5;
+  --hd-ok: #3a7a2e;
+  --hd-ok-bg: #e2ebd9;
+  --hd-fail: #c2461f;
+  --hd-fail-bg: #f5e0d6;
+  --hd-idle: #8a8576;
+  --hd-idle-bg: #e8e4d8;
+  background: var(--pele-bg);
+}
+.pele[data-theme="dark"],
+[data-theme="dark"] .pele {
+  --pele-bg: #11100e;
+  --pele-fg: #ede8d9;
+  --pele-muted: #c9c3b2;
+  --pele-line: #c9c3b2;
+  --pele-surface: #191815;
+  --pele-surface-alt: #1b1a17;
+  --pele-border: #8f897a;
+  --pele-accent: #ede8d9;
+  --pele-critical: #ff7a52;
+  --pele-error: #ff7a52;
+  --pele-series-1: #9a86ff;
+  --pele-series-2: #3fd1b8;
+  --pele-series-3: #ffb547;
+  --pele-series-4: #ff6b8b;
+  --pele-series-5: #6aa8ff;
+  --pele-series-6: #c4a5ff;
+  --pele-series-7: #8fd16a;
+  --pele-series-8: #d29b7f;
+  --hd-live: #a39ce0;
+  --hd-live-bg: #24223a;
+  --hd-wait: #9db4cf;
+  --hd-wait-bg: #22303d;
+  --hd-ok: #7cc25e;
+  --hd-ok-bg: #1c2a17;
+  --hd-fail: #ff7a52;
+  --hd-fail-bg: #33190f;
+  --hd-idle: #7a7466;
+  --hd-idle-bg: #1b1a17;
+}
+/* polish */
+.pele .pele-edge path {
+  stroke-width: 1.4px;
+  stroke-linecap: round;
+}
+.pele .pele-edge-label rect {
+  fill: var(--pele-bg);
+}
+.pele .pele-edge-label text {
+  fill: var(--pele-muted);
+}
+.pele .pele-cluster-label,
+.pele .pele-title {
+  letter-spacing: 0.01em;
+}
+.pele .pele-node > rect,
+.pele .pele-node > path,
+.pele .pele-node > polygon,
+.pele .pele-node > circle,
+.pele .pele-node > ellipse {
+  stroke-width: 1.2px;
+}
+/* house semantic classes: in Mermaid write `classDef live stroke-width:1.6px` + `class X live` */
+.pele .live > rect,
+.pele .live > path,
+.pele .live > polygon,
+.pele .live > circle,
+.pele .live > ellipse {
+  fill: var(--hd-live-bg) !important;
+  stroke: var(--hd-live) !important;
+}
+.pele .wait > rect,
+.pele .wait > path,
+.pele .wait > polygon,
+.pele .wait > circle,
+.pele .wait > ellipse {
+  fill: var(--hd-wait-bg) !important;
+  stroke: var(--hd-wait) !important;
+}
+.pele .ok > rect,
+.pele .ok > path,
+.pele .ok > polygon,
+.pele .ok > circle,
+.pele .ok > ellipse {
+  fill: var(--hd-ok-bg) !important;
+  stroke: var(--hd-ok) !important;
+}
+.pele .fail > rect,
+.pele .fail > path,
+.pele .fail > polygon,
+.pele .fail > circle,
+.pele .fail > ellipse {
+  fill: var(--hd-fail-bg) !important;
+  stroke: var(--hd-fail) !important;
+}
+.pele .idle > rect,
+.pele .idle > path,
+.pele .idle > polygon,
+.pele .idle > circle,
+.pele .idle > ellipse {
+  fill: var(--hd-idle-bg) !important;
+  stroke: var(--hd-idle) !important;
+  stroke-dasharray: 4 3;
+}
+.pele .live .pele-label {
+  fill: var(--hd-live);
+  font-weight: 600;
+}
+.pele .wait .pele-label {
+  fill: var(--hd-wait);
+  font-weight: 600;
+}
+.pele .ok .pele-label {
+  fill: var(--hd-ok);
+  font-weight: 600;
+}
+.pele .fail .pele-label {
+  fill: var(--hd-fail);
+  font-weight: 600;
+}
+.pele .idle .pele-label {
+  fill: var(--hd-idle);
+}
+]]></style><text class="pele-title" font-weight="var(--_tw)" text-anchor="middle" xml:space="preserve"><tspan x="735" y="40.75">ProjectSleep · opt-in sleep, wake and cleanup thaw</tspan></text><g transform="translate(0,35)"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-transition" data-id="edge0"><path d="M945.08,38L945.08,99"/><path class="pele-marker" d="M945.08,106L941.72,98L948.44,98Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge1"><path d="M920.98,149L920.98,157.09C920.98,159.7 381.5,164.9 381.5,167.5L381.5,247.5"/><path class="pele-marker" d="M381.5,254.5L378.14,246.5L384.86,246.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge2"><path d="M381.5,297.5L381.5,335C381.5,340.14 115.08,348.36 115.08,353.5L115.08,433.5"/><path class="pele-marker" d="M115.08,440.5L111.72,432.5L118.44,432.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge3"><path d="M115.08,483.5L115.08,521C115.08,545.8 129.75,561 153.68,561C177.62,561 192.28,571.64 192.28,589L192.28,613C192.28,637.8 277.32,653 416.07,653C554.81,653 639.85,658.99 639.85,668.75L639.85,674"/><path class="pele-marker" d="M639.85,681L636.49,673L643.21,673Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge4"><path d="M381.5,297.5L381.5,335C381.5,369 671.85,369 671.85,403L671.85,674"/><path class="pele-marker" d="M671.85,681L668.49,673L675.21,673Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge5"><path d="M687.85,681L687.85,668C687.85,594.5 843.86,594.5 843.86,521L843.86,217C843.86,189.5 936.98,189.5 936.98,162L936.98,156"/><path class="pele-marker" d="M936.98,149L940.34,157L933.62,157Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge6"><path d="M381.5,297.5L381.5,335C381.5,364.75 1003.19,373.25 1003.19,403L1003.19,760.5C1003.19,776.25 752.23,776.25 752.23,792L752.23,814"/><path class="pele-marker" d="M752.23,821L748.87,813L755.59,813Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge7"><path d="M656.78,724C656.78,733.25 752.23,733.25 752.23,742.5L752.23,814"/><path class="pele-marker" d="M752.23,821L748.87,813L755.59,813Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge8"><path d="M115.08,483.5L115.08,521C115.08,538.36 158.54,549 229.45,549C300.36,549 343.82,564.2 343.82,589L343.82,613C343.82,630.36 403.11,641 499.84,641C596.56,641 655.85,651.26 655.85,668L655.85,674"/><path class="pele-marker" d="M655.85,681L652.49,673L659.21,673Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge9"><path d="M752.23,864L752.23,935.5C752.23,942.17 1141.96,954.33 1141.96,961L1141.96,983"/><path class="pele-marker" d="M1141.96,990L1138.6,982L1145.32,982Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge10"><path d="M672.78,724C672.78,730.13 1141.96,742.38 1141.96,748.5L1141.96,983"/><path class="pele-marker" d="M1141.96,990L1138.6,982L1145.32,982Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge11"><path d="M961.18,149L961.18,162C961.18,189.5 1245.19,189.5 1245.19,217L1245.19,893C1245.19,927 1141.96,927 1141.96,961L1141.96,983"/><path class="pele-marker" d="M1141.96,990L1138.6,982L1145.32,982Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge12"><path d="M1141.96,1033L1141.96,1104.5C1141.96,1107.97 671.93,1114.91 671.93,1118.38L671.93,1123"/><path class="pele-marker" d="M671.93,1130L668.57,1122L675.29,1122Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge13"><path d="M115.08,483.5L115.08,1062C115.08,1084.37 655.93,1094.63 655.93,1117L655.93,1123"/><path class="pele-marker" d="M655.93,1130L652.57,1122L659.29,1122Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="sintent-sintent----note-14"><path d="M436.26,276L480.26,276"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="sleeping-sleeping----note-15"><path d="M159.01,462L203.01,462"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="lockout----note-16-lockout"><path d="M613.04,842.5L657.04,842.5"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="cintent-cintent----note-17"><path d="M1205.06,1011.5L1249.06,1011.5"/></g></g><g class="pele-edge-labels" font-size="13"><g class="pele-edge-label" data-id="edge0"><rect x="915.79" y="58.5" width="58.58" height="20" rx="3" fill="var(--_bg)"/><text x="945.08" y="73.05" text-anchor="middle">up ready</text></g><g class="pele-edge-label" data-id="edge1"><rect x="314.28" y="169.5" width="134.43" height="20" rx="3" fill="var(--_bg)"/><text x="381.5" y="184.05" text-anchor="middle">SleepArm [live owner]</text></g><g class="pele-edge-label" data-id="edge2"><rect x="26" y="355.5" width="178.16" height="20" rx="3" fill="var(--_bg)"/><text x="115.08" y="370.05" text-anchor="middle">PauseSettled + SleepCommit</text></g><g class="pele-edge-label" data-id="edge3"><rect x="125.08" y="591" width="134.41" height="20" rx="3" fill="var(--_bg)"/><text x="192.28" y="605.55" text-anchor="middle">WakeArm [live owner]</text></g><g class="pele-edge-label" data-id="edge4"><rect x="598.67" y="452" width="146.35" height="20" rx="3" fill="var(--_bg)"/><text x="671.85" y="466.55" text-anchor="middle">WakeSettle + WakeArm</text></g><g class="pele-edge-label" data-id="edge5"><rect x="788.01" y="445" width="111.7" height="34" rx="3" fill="var(--_bg)"/><text text-anchor="middle" xml:space="preserve"><tspan x="843.86" y="458.05">UnpauseSettled +</tspan><tspan x="843.86" y="475.05">WakeCommit</tspan></text></g><g class="pele-edge-label" data-id="edge6"><rect x="919.71" y="452" width="166.96" height="20" rx="3" fill="var(--_bg)"/><text x="1003.19" y="466.55" text-anchor="middle">CleanupLockoutAmbiguous</text></g><g class="pele-edge-label" data-id="edge7"><rect x="668.75" y="744.5" width="166.96" height="20" rx="3" fill="var(--_bg)"/><text x="752.23" y="759.05" text-anchor="middle">CleanupLockoutAmbiguous</text></g><g class="pele-edge-label" data-id="edge8"><rect x="279.49" y="591" width="128.67" height="20" rx="3" fill="var(--_bg)"/><text x="343.82" y="605.55" text-anchor="middle">CleanupThawSettled</text></g><g class="pele-edge-label" data-id="edge9"><rect x="685.38" y="913.5" width="133.71" height="20" rx="3" fill="var(--_bg)"/><text x="752.23" y="928.05" text-anchor="middle">CleanupCommitIntent</text></g><g class="pele-edge-label" data-id="edge10"><rect x="1048.72" y="832.5" width="186.46" height="20" rx="3" fill="var(--_bg)"/><text x="1141.96" y="847.05" text-anchor="middle">CleanupCommitIntent [thawed]</text></g><g class="pele-edge-label" data-id="edge11"><rect x="1178.33" y="452" width="133.71" height="20" rx="3" fill="var(--_bg)"/><text x="1245.19" y="466.55" text-anchor="middle">CleanupCommitIntent</text></g><g class="pele-edge-label" data-id="edge12"><rect x="1064.62" y="1082.5" width="154.68" height="20" rx="3" fill="var(--_bg)"/><text x="1141.96" y="1097.05" text-anchor="middle">CleanupStopAndRemove</text></g><g class="pele-edge-label" data-id="edge13"><rect x="27.44" y="832.5" width="175.28" height="20" rx="3" fill="var(--_bg)"/><text x="115.08" y="847.05" text-anchor="middle">CrossBootCleanup [boot = 2]</text></g></g><g class="pele-nodes"><g class="pele-node pele-state ok" data-id="ready" transform="translate(945.08,127.5)"><rect x="-68.1" y="-21.5" width="136.2" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">ready-observed</text></g><g class="pele-node pele-state wait" data-id="wintent" transform="translate(662.43,702.5)"><rect x="-54.35" y="-21.5" width="108.7" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">wake-intent</text></g><g class="pele-node pele-state ok" data-id="stopped" transform="translate(663.93,1151.5)"><rect x="-42.68" y="-21.5" width="85.37" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">stopped</text></g><g class="pele-node pele-state-start" data-id="root_start" transform="translate(945.08,31)"><circle r="7" fill="var(--_l)"/></g><g class="pele-node pele-state wait" data-id="sintent" transform="translate(381.5,276)"><rect x="-54.77" y="-21.5" width="109.54" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">sleep-intent</text></g><g class="pele-node pele-state wait" data-id="sleeping" transform="translate(115.08,462)"><rect x="-43.93" y="-21.5" width="87.86" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">sleeping</text></g><g class="pele-node pele-state fail" data-id="lockout" transform="translate(752.23,842.5)"><rect x="-95.19" y="-21.5" width="190.39" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">reconciled-cleanup-only</text></g><g class="pele-node pele-state fail" data-id="cintent" transform="translate(1141.96,1011.5)"><rect x="-63.11" y="-21.5" width="126.22" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">cleanup-intent</text></g><g class="pele-note" data-id="sintent----note-14" transform="translate(580.42,276)"><path d="M-100.16,-59H92.16L100.16,-51V59H-100.16Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M92.16,-59V-51H100.16" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-37.95">sleep_pending durable on disk</tspan><tspan x="0" y="-20.95">before POST /pause.</tspan><tspan x="0" y="-3.95">Wake refuses unsettled</tspan><tspan x="0" y="13.05">sleep_pending.</tspan><tspan x="0" y="30.05">INV IntentBeforeEffect,</tspan><tspan x="0" y="47.05">ReadyImpliesNotPaused.</tspan></text></g><g class="pele-note" data-id="sleeping----note-15" transform="translate(303.89,462)"><path d="M-100.88,-59H92.88L100.88,-51V59H-100.88Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M92.88,-59V-51H100.88" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-37.95">Confirmed paused, no pending</tspan><tspan x="0" y="-20.95">markers or in-flight request.</tspan><tspan x="0" y="-3.95">Owner stays live; routes stay</tspan><tspan x="0" y="13.05">published.</tspan><tspan x="0" y="30.05">INV SleepingImpliesPaused,</tspan><tspan x="0" y="47.05">DeadOwnerBlocksSleepWake.</tspan></text></g><g class="pele-note" data-id="lockout----note-16" transform="translate(488.33,842.5)"><path d="M-124.71,-50.5H116.71L124.71,-42.5V50.5H-124.71Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M116.71,-50.5V-42.5H124.71" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-29.45">Crash-ambiguous pending entry:</tspan><tspan x="0" y="-12.45">permanently locks out sleep</tspan><tspan x="0" y="4.55">and wake while keeping pending</tspan><tspan x="0" y="21.55">markers until removal proof.</tspan><tspan x="0" y="38.55">INV CleanupOnlyLocksOutSleepWake.</tspan></text></g><g class="pele-note" data-id="cintent----note-17" transform="translate(1347.05,1011.5)"><path d="M-97.99,-50.5H89.99L97.99,-42.5V50.5H-97.99Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M89.99,-50.5V-42.5H97.99" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-29.45">thaw_for_cleanup runs before</tspan><tspan x="0" y="-12.45">stop; non-sleep phases defer</tspan><tspan x="0" y="4.55">pending clear until</tspan><tspan x="0" y="21.55">verify_none_paused passes.</tspan><tspan x="0" y="38.55">INV NoStopWhilePaused.</tspan></text></g></g></g></svg>

@@ -448,7 +448,7 @@ Behavior:
     or window command from an earlier up can then stop or change a newer up's
     session of the same branch; `hack down` and `hack up` recover it. A late
     session creation leaves an empty session that the next `hack up` refuses;
-    stop it with tmux. Closing this gap is tracked in HACK-1849.
+    stop it with tmux.
   - A failed up releases only the helper holders it added, and only while it is the latest
     up of the instance to have its helpers ready and no `hack down` has started since
     (including one that was interrupted); otherwise the next `hack down` releases them.

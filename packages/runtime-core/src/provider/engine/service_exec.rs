@@ -476,17 +476,6 @@ const EXIT_POLL: Duration = if cfg!(test) {
 };
 
 impl Engine<'_> {
-    pub(in crate::provider) fn service_exec(
-        &self,
-        container: &str,
-        argv: &[String],
-        workdir: Option<&str>,
-        timeout: Duration,
-    ) -> Result<ExecOutput, CandidateError> {
-        self.service_exec_until(container, argv, workdir, Instant::now() + timeout, &|| {
-            Ok(())
-        })
-    }
     /// Caller-owned identity checks share the original observation deadline.
     pub(in crate::provider) fn service_exec_until(
         &self,

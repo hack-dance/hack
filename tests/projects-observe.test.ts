@@ -12,9 +12,10 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { GLOBAL_DAEMON_DIR_NAME } from "../src/constants.ts";
 import { DAEMON_CLI_VERSION } from "../src/daemon/client.ts";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
 import { machineData } from "./helpers/machine-output.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -53,10 +54,17 @@ async function project(name: string, native = false) {
 }
 
 beforeEach(async () => {
-  root = await realpath(
-    await mkdtemp(join(tmpdir(), "hack-projects-observe-"))
-  );
+  // The fake daemon listens under HACK_HOME. Keep the root short even when
+  // TMPDIR is long so the client never searches the shared runtime directory.
+  root = await mkdtemp("/tmp/hack-projects-observe-");
+  root = await realpath(root);
   state = join(root, "state");
+  expect(
+    daemonSocketsFitInDir({
+      dir: join(state, GLOBAL_DAEMON_DIR_NAME),
+      platform: "darwin",
+    })
+  ).toBe(true);
   bin = join(root, "bin");
   await mkdir(state);
   await mkdir(bin);
@@ -73,7 +81,7 @@ beforeEach(async () => {
   const docker = join(bin, "docker");
   await writeFile(
     docker,
-    `#!${process.execPath}\nconst args=process.argv.slice(2);\n// One append per call: the CLI may run two docker commands at once.\nrequire("node:fs").appendFileSync(process.env.CALLS, JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]==="info") console.log("OrbStack");\nelse if(args[0]==="context") console.log("orbstack");\nelse if(args[0]!=="inspect") process.exit(99);\n`
+    `#!${process.execPath}\nconst args=process.argv.slice(2);\n// One append per call: the CLI may run two docker commands at once.\nrequire("node:fs").appendFileSync(process.env.CALLS, JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]==="info") console.log("Docker Desktop");\nelse if(args[0]==="context") console.log("desktop-linux");\nelse if(args[0]!=="inspect") process.exit(99);\n`
   );
   await chmod(docker, 0o755);
   for (const name of [
@@ -103,6 +111,7 @@ async function run(args: string[], extra: Record<string, string> = {}) {
       root,
       env: {
         PATH: bin,
+        DOCKER_HOST: `unix://${join(root, "docker.sock")}`,
         HACK_HOME: state,
         HACK_GLOBAL_CONFIG_PATH: join(state, "hack.config.json"),
         CALLS: join(root, "calls"),
@@ -156,9 +165,12 @@ test("observe default preserves HOME and Hack home and never contacts Docker", a
     const native = payload.projects.find(
       (row: { name: string }) => row.name === "native-app"
     );
-    expect(native.backend).toBe("native");
+    // HACK-3022: a native-format project on the Compose engine is observed
+    // from the Compose runtime, which this default does not read.
+    expect(native.backend).toBe("compose");
     expect(native.state).toBe("unknown");
-    expect(native.state_reason).toBe("native-observer-required");
+    expect(native.state_reason).toBe("observation-unavailable");
+    expect(native.status).toBe("unknown");
     expect(native.started_at).toBeNull();
     expect(native.services).toEqual([]);
     expect(
@@ -202,16 +214,19 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
     ).toMatchObject({
       engine: "compose",
       engine_source: "default",
-      provider: "OrbStack",
+      provider: "Docker Desktop",
     });
     expect(
       payload.projects.find(
         (row: { name: string }) => row.name === "native-app"
       )
     ).toMatchObject({
-      backend: "native",
+      // No container carries its instance name: stopped, with no services
+      // declared in its file to report.
+      backend: "compose",
       state: "unknown",
-      state_reason: "observation-unavailable",
+      state_reason: null,
+      status: "stopped",
       services: [],
     });
     expect(
@@ -457,7 +472,7 @@ test("a cached Compose row gets the provider label from one read of the engine",
     const rows = JSON.parse(result.stdout).projects;
     expect(
       rows.find((row: { name: string }) => row.name === "compose-app").provider
-    ).toBe("OrbStack");
+    ).toBe("Docker Desktop");
     expect(
       rows.find((row: { name: string }) => row.name === "native-app").provider
     ).toBeNull();

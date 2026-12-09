@@ -21,7 +21,7 @@ import { optJson, optPath } from "../cli/options.ts";
 import { pathExists, readTextFile, writeTextFile } from "../lib/fs.ts";
 import { resolveUserHomeDir } from "../lib/home-dir.ts";
 import { canPrompt } from "../lib/interactivity.ts";
-import { findRepoRootForInit } from "../lib/project.ts";
+import { findRepoRootForSetup } from "../lib/project.ts";
 import { findExecutableInPath } from "../lib/shell.ts";
 import type { McpInstallScope, McpTarget } from "../mcp/install.ts";
 import {
@@ -593,7 +593,7 @@ async function resolveSetupRoot(opts: {
   readonly pathOpt: string | undefined;
 }): Promise<string> {
   const startDir = resolve(opts.ctx.cwd, opts.pathOpt ?? ".");
-  return await findRepoRootForInit(startDir);
+  return await findRepoRootForSetup(startDir);
 }
 
 function resolveAction(opts: {

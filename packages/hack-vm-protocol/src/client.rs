@@ -116,6 +116,231 @@ impl Write for Exchange<'_> {
     }
 }
 
+/// Guest memory telemetry returned by `Session::memory_stats`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryStats {
+    /// Total guest RAM in KiB.
+    pub total_kib: u64,
+    /// Estimated available guest RAM in KiB.
+    pub available_kib: u64,
+    /// Unused guest RAM in KiB.
+    pub free_kib: u64,
+    /// Kernel buffer memory in KiB.
+    pub buffers_kib: u64,
+    /// Page cache memory in KiB.
+    pub cached_kib: u64,
+    /// Reclaimable kernel slab memory in KiB.
+    pub reclaimable_kib: u64,
+    /// 10-second memory PSI `some` average in hundredths of a percent (`0..=10000`).
+    pub psi_some_avg10_x100: u32,
+    /// 10-second memory PSI `full` average in hundredths of a percent (`0..=10000`).
+    pub psi_full_avg10_x100: u32,
+}
+
+/// Guest memory reclaim outcome returned by `Session::memory_reclaim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryReclaimed {
+    /// Observed increase in available guest RAM in KiB.
+    pub reclaimed_kib: u64,
+    /// Available guest RAM in KiB after reclaim.
+    pub available_after_kib: u64,
+}
+
+/// Managed guest daemon state returned by `Session::daemon_*` methods (`CAP_DAEMON`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaemonState {
+    /// Current lifecycle state of the managed daemon.
+    pub state: DaemonLifecycle,
+    /// Daemon process identifier (`0` when [`DaemonLifecycle::Stopped`]).
+    pub pid: u32,
+}
+
+/// Active guest Unix socket bridge metadata returned by `Session::expose_unix_socket`
+/// and `Session::mount_unix_socket` (`CAP_SOCKETS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketReady {
+    /// Absolute guest Unix socket path.
+    pub guest_path: String,
+    /// Enforced Unix permission bits (`0o600..=0o770`, never world-accessible).
+    pub mode: u32,
+}
+
+/// Parameters for executing an isolated container directly inside the guest (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerRunSpec {
+    /// Bounded container execution identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Topmost-first ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    /// `erofs_devices[0]` is mounted as the highest OverlayFS `lowerdir` layer (taking precedence
+    /// over subsequent entries), and the final entry is the base image layer.
+    pub erofs_devices: Vec<String>,
+    /// Container program and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Container environment variables in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs.
+    pub workdir: String,
+    /// Optional cgroup v2 `memory.max` limit in bytes.
+    pub memory_max_bytes: Option<u64>,
+    /// Execution timeout in milliseconds (`1..=600_000`).
+    pub timeout_ms: u32,
+    /// Maximum captured bytes per stdout/stderr stream.
+    pub max_output_bytes: u32,
+}
+
+/// Outcome returned by `Session::container_run` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerRunResult {
+    /// Container execution identifier echoed from the request.
+    pub id: String,
+    /// Observed exit code (`0..=255` or negative signal/error status).
+    pub exit_code: i32,
+    /// Bounded captured UTF-8 standard output.
+    pub stdout: String,
+    /// Bounded captured UTF-8 standard error.
+    pub stderr: String,
+    /// Microseconds spent mounting EROFS block layers.
+    pub erofs_mount_us: u64,
+    /// Microseconds spent setting up tmpfs and OverlayFS.
+    pub overlay_mount_us: u64,
+    /// Microseconds spent running the isolated container process.
+    pub exec_us: u64,
+    /// Total microseconds spent inside the guest agent including cleanup.
+    pub total_us: u64,
+}
+
+/// Outcome returned by `Session::memory_trim` (`CAP_MEMORY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryTrimResult {
+    /// Guest `MemAvailable` in KiB before trimming.
+    pub before_available_kb: u64,
+    /// Guest `MemAvailable` in KiB after trimming.
+    pub after_available_kb: u64,
+    /// Guest `Cached` memory in KiB before trimming.
+    pub before_cached_kb: u64,
+    /// Guest `Cached` memory in KiB after trimming.
+    pub after_cached_kb: u64,
+    /// Elapsed microseconds spent trimming guest memory.
+    pub elapsed_us: u64,
+}
+
+/// Parameters for starting a persistent isolated container inside the guest (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStartSpec {
+    /// Bounded container identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Topmost-first ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    /// `erofs_devices[0]` is mounted as the highest OverlayFS `lowerdir` layer (taking precedence
+    /// over subsequent entries), and the final entry is the base image layer.
+    pub erofs_devices: Vec<String>,
+    /// Container program and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Container environment variables in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs.
+    pub workdir: String,
+    /// Optional cgroup v2 `memory.max` limit in MiB (`0` = unlimited).
+    pub memory_max_mib: u32,
+}
+
+/// Outcome returned by `Session::container_start` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStarted {
+    /// Container identifier echoed from the request.
+    pub id: String,
+    /// Container PID 1 in the guest root PID namespace.
+    pub pid: u32,
+    /// Microseconds spent mounting EROFS block layers.
+    pub erofs_mount_us: u64,
+    /// Microseconds spent mounting tmpfs and OverlayFS.
+    pub overlay_mount_us: u64,
+    /// Total elapsed microseconds spent starting the container.
+    pub start_us: u64,
+}
+
+/// Parameters for executing a command inside a running persistent container via `setns` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerExecSpec {
+    /// Target persistent container identifier.
+    pub id: String,
+    /// Program and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Additional environment variables in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs.
+    pub workdir: String,
+    /// Execution timeout in milliseconds (`1..=600_000`).
+    pub timeout_ms: u32,
+    /// Maximum captured bytes per stdout/stderr stream.
+    pub max_output_bytes: u32,
+}
+
+/// Outcome returned by `Session::container_exec` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerExecResult {
+    /// Observed process exit code (`-128..=255`).
+    pub exit_code: i32,
+    /// Bounded captured standard output bytes.
+    pub stdout: Vec<u8>,
+    /// Bounded captured standard error bytes.
+    pub stderr: Vec<u8>,
+    /// Microseconds spent running the `setns` exec process.
+    pub exec_us: u64,
+}
+
+/// Outcome returned by `Session::container_freeze` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerFreezeResult {
+    /// Target container identifier.
+    pub id: String,
+    /// True when the container cgroup is frozen.
+    pub frozen: bool,
+    /// Microseconds spent freezing the cgroup.
+    pub elapsed_us: u64,
+}
+
+/// Outcome returned by `Session::container_thaw` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerThawResult {
+    /// Target container identifier.
+    pub id: String,
+    /// True when the container cgroup remains frozen (`false` after successful thaw).
+    pub frozen: bool,
+    /// Microseconds spent thawing the cgroup.
+    pub elapsed_us: u64,
+}
+
+/// Outcome returned by `Session::container_stop` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStopped {
+    /// Target container identifier.
+    pub id: String,
+    /// Observed container exit code.
+    pub exit_code: i32,
+    /// Microseconds spent stopping and cleaning up the container.
+    pub stop_us: u64,
+}
+
+/// Outcome returned by `Session::tcp_forward_start` (`CAP_SOCKETS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpForwardStarted {
+    /// Listening guest `AF_VSOCK` port (`1024..=65535`, excluding `5000`).
+    pub vsock_port: u32,
+    /// Target guest loopback TCP port (`1..=65535`).
+    pub guest_port: u16,
+    /// True when the forwarder is active.
+    pub active: bool,
+}
+
+/// Outcome returned by `Session::tcp_forward_stop` (`CAP_SOCKETS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpForwardStopped {
+    /// Guest `AF_VSOCK` port targeted for teardown.
+    pub vsock_port: u32,
+    /// True when an active forwarder was stopped.
+    pub stopped: bool,
+}
+
 /// Host-side command transport. Each call uses a new channel on the session.
 pub trait GuestClient {
     /// Submit one command and collect its final response.
@@ -142,9 +367,13 @@ pub struct Session<'a> {
     pub output_retention: u32,
 }
 impl<'a> Session<'a> {
-    /// Offer all implemented versions and no optional extensions.
+    /// Capabilities offered by default when negotiating with a v2 peer.
+    pub const DEFAULT_CAPABILITIES: u64 = ALL_CAPABILITIES;
+
+    /// Offer all implemented versions and default client capabilities ([`ALL_CAPABILITIES`]).
+    /// Falls back cleanly to version 1 with zero capabilities against v1 peers.
     pub fn negotiate(stream: &'a UnixStream, timeout: Duration) -> Result<Self, Error> {
-        Self::offer(stream, timeout, (1, VERSION), 0)
+        Self::offer(stream, timeout, (1, VERSION), Self::DEFAULT_CAPABILITIES)
     }
     /// Open a command session only after Facts confirms the negotiated guest identity.
     /// Negotiation and Facts share one timeout. Subsequent commands each get the full timeout.
@@ -207,9 +436,7 @@ impl<'a> Session<'a> {
         else {
             return Err(Error::Invalid);
         };
-        if !(min..=max).contains(&version) || selected & !capabilities != 0 {
-            return Err(Error::Invalid);
-        }
+        validate_welcome(min, max, capabilities, version, selected, max_frame)?;
         Ok(Self {
             stream,
             timeout,
@@ -223,9 +450,519 @@ impl<'a> Session<'a> {
             output_retention,
         })
     }
+
+    /// Returns true if the negotiated session supports v2 and every bit in `cap`.
+    pub fn has_capability(&self, cap: u64) -> bool {
+        self.version >= 2 && (self.capabilities & cap) == cap
+    }
+
+    /// Read guest memory usage and PSI telemetry (`CAP_MEMORY`).
+    /// Returns `Error::Invalid` without sending if `CAP_MEMORY` was not negotiated.
+    pub fn memory_stats(&mut self) -> Result<MemoryStats, Error> {
+        match self.execute(&Request::MemoryStats {})? {
+            Response::MemoryStats {
+                total_kib,
+                available_kib,
+                free_kib,
+                buffers_kib,
+                cached_kib,
+                reclaimable_kib,
+                psi_some_avg10_x100,
+                psi_full_avg10_x100,
+            } => Ok(MemoryStats {
+                total_kib,
+                available_kib,
+                free_kib,
+                buffers_kib,
+                cached_kib,
+                reclaimable_kib,
+                psi_some_avg10_x100,
+                psi_full_avg10_x100,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Reclaim guest page cache and slab memory (`CAP_MEMORY`).
+    /// `drop_caches` must be in `0..=3`. Returns `Error::Invalid` before sending if
+    /// `CAP_MEMORY` was not negotiated or `drop_caches > 3`.
+    pub fn memory_reclaim(
+        &mut self,
+        sync_first: bool,
+        drop_caches: u8,
+        compact: bool,
+    ) -> Result<MemoryReclaimed, Error> {
+        match self.execute(&Request::MemoryReclaim {
+            sync_first,
+            drop_caches,
+            compact,
+        })? {
+            Response::MemoryReclaimed {
+                reclaimed_kib,
+                available_after_kib,
+            } => Ok(MemoryReclaimed {
+                reclaimed_kib,
+                available_after_kib,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Synchronize guest `CLOCK_REALTIME` to host Unix nanoseconds (`CAP_POWER`).
+    /// Returns the guest wall clock in Unix nanoseconds after synchronization, or
+    /// `Error::Invalid` before sending if `CAP_POWER` was not negotiated.
+    pub fn sync_clock(&mut self, host_unix_ns: u64) -> Result<u64, Error> {
+        match self.execute(&Request::SyncClock { host_unix_ns })? {
+            Response::ClockSynced { guest_unix_ns } => Ok(guest_unix_ns),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Flush optional filesystem buffers and request graceful guest-agent exit (`CAP_POWER`).
+    /// Returns `Error::Invalid` before sending if `CAP_POWER` was not negotiated.
+    pub fn shutdown(&mut self, sync_first: bool) -> Result<(), Error> {
+        match self.execute(&Request::Shutdown { sync_first })? {
+            Response::ShuttingDown {} => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Mount a virtiofs share at `guest_path` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or any field is invalid.
+    pub fn configure_mount(
+        &mut self,
+        tag: impl Into<String>,
+        guest_path: impl Into<String>,
+        readonly: bool,
+    ) -> Result<String, Error> {
+        match self.execute(&Request::ConfigureMount {
+            tag: tag.into(),
+            guest_path: guest_path.into(),
+            readonly,
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Mount a virtio-blk disk device (e.g. `/dev/vda`) with `fstype` (e.g. `"erofs"`) at
+    /// `guest_path` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or any field is invalid.
+    pub fn mount_disk(
+        &mut self,
+        device: impl Into<String>,
+        guest_path: impl Into<String>,
+        fstype: impl Into<String>,
+        readonly: bool,
+    ) -> Result<String, Error> {
+        match self.execute(&Request::MountDisk {
+            device: device.into(),
+            guest_path: guest_path.into(),
+            fstype: fstype.into(),
+            readonly,
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Configure guest network MTU (`576..=65535`) and `/etc/resolv.conf` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or any field is invalid.
+    pub fn configure_network(
+        &mut self,
+        mtu: u16,
+        nameservers: Vec<String>,
+        search_domains: Vec<String>,
+    ) -> Result<String, Error> {
+        match self.execute(&Request::ConfigureNetwork {
+            mtu,
+            nameservers,
+            search_domains,
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Register Rosetta x86_64 ELF translation with `binfmt_misc` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or `binfmt_path` is invalid.
+    pub fn enable_rosetta(&mut self, binfmt_path: impl Into<String>) -> Result<String, Error> {
+        match self.execute(&Request::EnableRosetta {
+            binfmt_path: binfmt_path.into(),
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Verify the guest owner token matches `expected_token` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` if
+    /// `CAP_BOOTSTRAP` was not negotiated or the peer did not reply `BootstrapOk`.
+    pub fn verify_owner(&mut self, expected_token: impl Into<String>) -> Result<String, Error> {
+        match self.execute(&Request::VerifyOwner {
+            expected_token: expected_token.into(),
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Start a managed container runtime daemon directly without a shell (`CAP_DAEMON`).
+    /// Returns the observed [`DaemonState`], or `Error::Invalid` before sending if
+    /// `CAP_DAEMON` was not negotiated or any field is invalid.
+    pub fn daemon_start(
+        &mut self,
+        kind: DaemonKind,
+        socket_path: impl Into<String>,
+        data_root: impl Into<String>,
+        args: Vec<String>,
+    ) -> Result<DaemonState, Error> {
+        match self.execute(&Request::DaemonStart {
+            kind,
+            socket_path: socket_path.into(),
+            data_root: data_root.into(),
+            args,
+        })? {
+            Response::DaemonState { state, pid } => Ok(DaemonState { state, pid }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Query lifecycle state and PID of a managed guest daemon (`CAP_DAEMON`).
+    /// Returns `Error::Invalid` before sending if `CAP_DAEMON` was not negotiated.
+    pub fn daemon_status(&mut self, kind: DaemonKind) -> Result<DaemonState, Error> {
+        match self.execute(&Request::DaemonStatus { kind })? {
+            Response::DaemonState { state, pid } => Ok(DaemonState { state, pid }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Gracefully quiesce a managed guest daemon within `timeout_ms` (`CAP_DAEMON`).
+    /// Returns the resulting [`DaemonState`], or `Error::Invalid` before sending if
+    /// `CAP_DAEMON` was not negotiated.
+    pub fn daemon_quiesce(
+        &mut self,
+        kind: DaemonKind,
+        timeout_ms: u32,
+    ) -> Result<DaemonState, Error> {
+        match self.execute(&Request::DaemonQuiesce { kind, timeout_ms })? {
+            Response::DaemonState { state, pid } => Ok(DaemonState { state, pid }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Expose a guest Unix socket over a vsock port (`CAP_SOCKETS`).
+    /// `mode` must be in `0o600..=0o770` with no world bits set.
+    /// Returns `Error::Invalid` before sending if `CAP_SOCKETS` was not negotiated or any field is invalid.
+    pub fn expose_unix_socket(
+        &mut self,
+        guest_path: impl Into<String>,
+        vsock_port: u32,
+        mode: u32,
+    ) -> Result<SocketReady, Error> {
+        match self.execute(&Request::ExposeUnixSocket {
+            guest_path: guest_path.into(),
+            vsock_port,
+            mode,
+        })? {
+            Response::SocketReady { guest_path, mode } => Ok(SocketReady { guest_path, mode }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Mount a host vsock service as a guest Unix socket with exact `mode` (`CAP_SOCKETS`).
+    /// `mode` must be in `0o600..=0o770` with no world bits set.
+    /// Returns `Error::Invalid` before sending if `CAP_SOCKETS` was not negotiated or any field is invalid.
+    pub fn mount_unix_socket(
+        &mut self,
+        guest_path: impl Into<String>,
+        vsock_port: u32,
+        mode: u32,
+    ) -> Result<SocketReady, Error> {
+        match self.execute(&Request::MountUnixSocket {
+            guest_path: guest_path.into(),
+            vsock_port,
+            mode,
+        })? {
+            Response::SocketReady { guest_path, mode } => Ok(SocketReady { guest_path, mode }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Stop and remove a bridged Unix socket (`CAP_SOCKETS`).
+    /// Returns `Error::Invalid` before sending if `CAP_SOCKETS` was not negotiated or `guest_path` is invalid.
+    pub fn remove_socket(&mut self, guest_path: impl Into<String>) -> Result<(), Error> {
+        match self.execute(&Request::RemoveSocket {
+            guest_path: guest_path.into(),
+        })? {
+            Response::Ack {} => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Invalidate/revalidate guest dentries for relative paths under `mount_tag` (`CAP_FS_NOTIFY`).
+    /// Returns the number of revalidated paths, or `Error::Invalid` before sending if
+    /// `CAP_FS_NOTIFY` was not negotiated or any path is invalid (absolute, `..`, or NUL).
+    pub fn invalidate_paths(
+        &mut self,
+        mount_tag: impl Into<String>,
+        paths: Vec<String>,
+    ) -> Result<u32, Error> {
+        match self.execute(&Request::InvalidatePaths {
+            mount_tag: mount_tag.into(),
+            paths,
+        })? {
+            Response::Invalidated { count } => Ok(count),
+            _ => Err(Error::Invalid),
+        }
+    }
+    /// Update the per-command exchange timeout for subsequent RPCs on this session.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Execute an isolated container directly inside the guest on EROFS + OverlayFS (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or any field is invalid.
+    pub fn container_run(&mut self, spec: ContainerRunSpec) -> Result<ContainerRunResult, Error> {
+        let req = Request::ContainerRun {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_bytes: spec.memory_max_bytes,
+            timeout_ms: spec.timeout_ms,
+            max_output_bytes: spec.max_output_bytes,
+        };
+        match self.execute(&req)? {
+            Response::ContainerRunResult {
+                id,
+                exit_code,
+                stdout,
+                stderr,
+                erofs_mount_us,
+                overlay_mount_us,
+                exec_us,
+                total_us,
+            } => Ok(ContainerRunResult {
+                id,
+                exit_code,
+                stdout,
+                stderr,
+                erofs_mount_us,
+                overlay_mount_us,
+                exec_us,
+                total_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Trim guest page cache and/or compact memory, returning before/after KiB counters and elapsed microseconds (`CAP_MEMORY`).
+    /// Returns `Error::Invalid` before sending if `CAP_MEMORY` was not negotiated.
+    pub fn memory_trim(
+        &mut self,
+        drop_caches: bool,
+        compact_memory: bool,
+    ) -> Result<MemoryTrimResult, Error> {
+        match self.execute(&Request::MemoryTrim {
+            drop_caches,
+            compact_memory,
+        })? {
+            Response::MemoryTrimResult {
+                before_available_kb,
+                after_available_kb,
+                before_cached_kb,
+                after_cached_kb,
+                elapsed_us,
+            } => Ok(MemoryTrimResult {
+                before_available_kb,
+                after_available_kb,
+                before_cached_kb,
+                after_cached_kb,
+                elapsed_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Start a persistent isolated container on EROFS + OverlayFS (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or any field is invalid.
+    pub fn container_start(&mut self, spec: ContainerStartSpec) -> Result<ContainerStarted, Error> {
+        let req = Request::ContainerStart {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_mib: spec.memory_max_mib,
+        };
+        match self.execute(&req)? {
+            Response::ContainerStarted {
+                id,
+                pid,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            } => Ok(ContainerStarted {
+                id,
+                pid,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Execute a command inside a running persistent container via `setns` (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or any field is invalid.
+    pub fn container_exec(
+        &mut self,
+        spec: ContainerExecSpec,
+    ) -> Result<ContainerExecResult, Error> {
+        let req = Request::ContainerExec {
+            id: spec.id,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            timeout_ms: spec.timeout_ms,
+            max_output_bytes: spec.max_output_bytes,
+        };
+        match self.execute(&req)? {
+            Response::ContainerExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                exec_us,
+            } => Ok(ContainerExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                exec_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// List all persistent managed containers and their live status/memory usage (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated.
+    pub fn container_ps(&mut self) -> Result<Vec<ContainerSummary>, Error> {
+        match self.execute(&Request::ContainerPs {})? {
+            Response::ContainerPsResult { containers } => Ok(containers),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Freeze a running persistent container via cgroup v2 `cgroup.freeze` (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or `id` is invalid.
+    pub fn container_freeze(
+        &mut self,
+        id: impl Into<String>,
+    ) -> Result<ContainerFreezeResult, Error> {
+        match self.execute(&Request::ContainerFreeze { id: id.into() })? {
+            Response::ContainerFreezeResult {
+                id,
+                frozen,
+                elapsed_us,
+            } => Ok(ContainerFreezeResult {
+                id,
+                frozen,
+                elapsed_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Thaw a frozen persistent container via cgroup v2 `cgroup.freeze` (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or `id` is invalid.
+    pub fn container_thaw(&mut self, id: impl Into<String>) -> Result<ContainerThawResult, Error> {
+        match self.execute(&Request::ContainerThaw { id: id.into() })? {
+            Response::ContainerThawResult {
+                id,
+                frozen,
+                elapsed_us,
+            } => Ok(ContainerThawResult {
+                id,
+                frozen,
+                elapsed_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Gracefully stop and clean up a persistent container (`CAP_CONTAINER`).
+    /// `grace_ms` must be in `0..=60_000`.
+    pub fn container_stop(
+        &mut self,
+        id: impl Into<String>,
+        grace_ms: u32,
+    ) -> Result<ContainerStopped, Error> {
+        match self.execute(&Request::ContainerStop {
+            id: id.into(),
+            grace_ms,
+        })? {
+            Response::ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            } => Ok(ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Start forwarding host connections on `AF_VSOCK` `vsock_port` (`1024..=65535`, `!= 5000`)
+    /// to guest loopback `127.0.0.1:guest_port` (`1..=65535`) (`CAP_SOCKETS`).
+    pub fn tcp_forward_start(
+        &mut self,
+        vsock_port: u32,
+        guest_port: u16,
+    ) -> Result<TcpForwardStarted, Error> {
+        match self.execute(&Request::TcpForwardStart {
+            vsock_port,
+            guest_port,
+        })? {
+            Response::TcpForwardStarted {
+                vsock_port,
+                guest_port,
+                active,
+            } => Ok(TcpForwardStarted {
+                vsock_port,
+                guest_port,
+                active,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Stop an active `AF_VSOCK`-to-loopback TCP forwarder on `vsock_port` (`CAP_SOCKETS`).
+    pub fn tcp_forward_stop(&mut self, vsock_port: u32) -> Result<TcpForwardStopped, Error> {
+        match self.execute(&Request::TcpForwardStop { vsock_port })? {
+            Response::TcpForwardStopped {
+                vsock_port,
+                stopped,
+            } => Ok(TcpForwardStopped {
+                vsock_port,
+                stopped,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
 }
 impl GuestClient for Session<'_> {
     fn execute(&mut self, req: &Request) -> Result<Response, Error> {
+        let required = req.required_capability();
+        if required != 0 && !self.has_capability(required) {
+            return Err(Error::Invalid);
+        }
         let handle = match req {
             Request::Start { handle, .. }
             | Request::Signal { handle, .. }
@@ -233,24 +970,184 @@ impl GuestClient for Session<'_> {
             | Request::Output { handle, .. }
             | Request::Release { handle } => Some(handle),
             Request::Hello { .. } => return Err(Error::Invalid),
-            Request::Facts {} | Request::List {} => None,
+            Request::Facts {}
+            | Request::List {}
+            | Request::MemoryStats {}
+            | Request::MemoryReclaim { .. }
+            | Request::MemoryTrim { .. }
+            | Request::Shutdown { .. }
+            | Request::SyncClock { .. }
+            | Request::ConfigureMount { .. }
+            | Request::MountDisk { .. }
+            | Request::ConfigureNetwork { .. }
+            | Request::EnableRosetta { .. }
+            | Request::VerifyOwner { .. }
+            | Request::DaemonStart { .. }
+            | Request::DaemonStatus { .. }
+            | Request::DaemonQuiesce { .. }
+            | Request::ExposeUnixSocket { .. }
+            | Request::MountUnixSocket { .. }
+            | Request::RemoveSocket { .. }
+            | Request::TcpForwardStart { .. }
+            | Request::TcpForwardStop { .. }
+            | Request::InvalidatePaths { .. }
+            | Request::ContainerRun { .. }
+            | Request::ContainerStart { .. }
+            | Request::ContainerExec { .. }
+            | Request::ContainerPs {}
+            | Request::ContainerFreeze { .. }
+            | Request::ContainerThaw { .. }
+            | Request::ContainerStop { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);
         }
-        let channel = self.next.take().ok_or(Error::Closed)?;
+        let channel = self.next.ok_or(Error::Closed)?;
+        let mut encoded = Vec::new();
+        req.encode(&mut encoded, channel, true)?;
+        if encoded.len() > self.max_frame as usize {
+            return Err(Error::Size);
+        }
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(Error::Invalid)?;
+        // Only consume/retire the channel once local validation has succeeded.
+        self.next = None;
         let mut io = Exchange {
             stream: self.stream,
-            deadline: Instant::now()
-                .checked_add(self.timeout)
-                .ok_or(Error::Invalid)?,
+            deadline,
         };
-        write_frame_limited(&mut io, channel, true, req, self.max_frame as usize)?;
+        io.write_all(&(encoded.len() as u32).to_be_bytes())?;
+        io.write_all(&encoded)?;
         let reply = read_frame(&mut io)?;
         if reply.channel != channel || !reply.end {
             return Err(Error::Invalid);
         }
         self.next = channel.checked_add(1);
         Ok(reply.message)
+    }
+}
+
+/// Validate a negotiated `Welcome` contract before constructing a [`Session`].
+///
+/// Enforces:
+/// - `version` falls within the client's offered `min..=max` range.
+/// - `selected` capability bits are a subset of the client's `offered` capabilities.
+/// - Protocol v1 (`version == 1`) carries zero capability bits (`selected == 0`).
+/// - `max_frame` lies within [`MIN_USABLE_FRAME`]..=[`MAX_FRAME`].
+fn validate_welcome(
+    min: u16,
+    max: u16,
+    offered: u64,
+    version: u16,
+    selected: u64,
+    max_frame: u32,
+) -> Result<(), Error> {
+    if !(min..=max).contains(&version) {
+        return Err(Error::Invalid);
+    }
+    if selected & !offered != 0 {
+        return Err(Error::Invalid);
+    }
+    if version == 1 && selected != 0 {
+        return Err(Error::Invalid);
+    }
+    if !(MIN_USABLE_FRAME as u32..=MAX_FRAME as u32).contains(&max_frame) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_welcome_enforces_frame_bounds_and_v1_capability_rules() {
+        // Valid v1 (zero capabilities) and v2 (offered capabilities) contracts succeed.
+        assert_eq!(
+            validate_welcome(1, VERSION, ALL_CAPABILITIES, 1, 0, MIN_USABLE_FRAME as u32),
+            Ok(())
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                2,
+                CAP_MEMORY | CAP_CONTAINER,
+                MAX_FRAME as u32,
+            ),
+            Ok(())
+        );
+
+        // Reject unusable or out-of-range max_frame values.
+        assert_eq!(
+            validate_welcome(1, VERSION, ALL_CAPABILITIES, 2, CAP_MEMORY, 0),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                2,
+                CAP_MEMORY,
+                (MIN_USABLE_FRAME as u32) - 1,
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                2,
+                CAP_MEMORY,
+                (MAX_FRAME as u32) + 1,
+            ),
+            Err(Error::Invalid)
+        );
+
+        // Reject any v2 capability bits when protocol_version == 1.
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                1,
+                CAP_MEMORY,
+                MAX_FRAME as u32
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                ALL_CAPABILITIES,
+                1,
+                CAP_BOOTSTRAP,
+                MAX_FRAME as u32
+            ),
+            Err(Error::Invalid)
+        );
+
+        // Reject unoffered capabilities and out-of-range protocol versions.
+        assert_eq!(
+            validate_welcome(
+                1,
+                VERSION,
+                CAP_MEMORY,
+                2,
+                CAP_MEMORY | CAP_POWER,
+                MAX_FRAME as u32
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            validate_welcome(2, VERSION, ALL_CAPABILITIES, 1, 0, MAX_FRAME as u32),
+            Err(Error::Invalid)
+        );
     }
 }

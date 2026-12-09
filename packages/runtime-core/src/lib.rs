@@ -21,6 +21,26 @@ use std::path::{Path, PathBuf};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const CANDIDATE_VERSION: &str = "5.0.0-dev.6";
+/// Fixed ASCII marker embedded in compiled binaries so clients can verify the
+/// selected executable's `HACK_RUNTIME_BUILD_ID` against a resident service's
+/// `hello` identity without spawning a subprocess (`RuntimeService.tla` `SameBuild`).
+#[used]
+pub static HACK_RUNTIME_BUILD_ID_MARKER: [u8; 90] = {
+    let bytes = concat!(
+        "HACK_RUNTIME_BUILD_ID_V1=",
+        env!("HACK_RUNTIME_BUILD_ID"),
+        "\n"
+    )
+    .as_bytes();
+    assert!(bytes.len() == 90);
+    let mut out = [0u8; 90];
+    let mut i = 0;
+    while i < 90 {
+        out[i] = bytes[i];
+        i += 1;
+    }
+    out
+};
 
 mod error;
 mod error_stop_diagnostics;
@@ -409,6 +429,15 @@ mod state_component_tests {
         let wire = serde_json::to_value(&error).unwrap();
         assert_eq!(wire["state_component"]["path"], ".hack-local");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn embedded_build_id_marker_matches_compile_time_build_id() {
+        let expected = format!(
+            "HACK_RUNTIME_BUILD_ID_V1={}\n",
+            env!("HACK_RUNTIME_BUILD_ID")
+        );
+        assert_eq!(HACK_RUNTIME_BUILD_ID_MARKER.as_slice(), expected.as_bytes());
     }
 }
 

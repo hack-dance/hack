@@ -525,9 +525,10 @@ private struct ProjectRowView: View {
 
             Spacer(minLength: 6)
 
-            if isBusy {
+            if isBusy || project.state == .stopping {
                 ProgressView()
                     .controlSize(.mini)
+                    .help(project.state == .stopping ? "Stopping \(project.name)" : "Working…")
                     .padding(.trailing, 4)
             } else {
                 HStack(spacing: 2) {
@@ -554,6 +555,14 @@ private struct ProjectRowView: View {
                             palette: palette,
                             disabled: !project.canAct,
                             action: onStop
+                        )
+                    } else if project.state == .unknown {
+                        HoverIconButton(
+                            systemName: "play.fill",
+                            help: "Status unknown",
+                            palette: palette,
+                            disabled: true,
+                            action: {}
                         )
                     } else {
                         HoverIconButton(

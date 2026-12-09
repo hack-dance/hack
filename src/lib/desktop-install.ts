@@ -5,23 +5,26 @@ import {
   lstat,
   mkdir,
   mkdtemp,
-  readdir,
   readFile,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { type ReleaseFetch, transferRelease } from "./release-transfer.ts";
 
 export const DESKTOP_RELEASE_REPO = "hack-dance/hack";
 export const DESKTOP_SUMS_ASSET = "SHA256SUMS-desktop";
 
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-next\.\d+)?$/;
+const VERSION_PARTS_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-next\.(\d+))?$/;
 const SUMS_LINE_PATTERN = /^([a-f0-9]{64}) {2}([^\s/]+)$/;
 const LINE_SPLIT_PATTERN = /\r?\n/;
 const REGEX_ESCAPE_PATTERN = /[.*+?^${}()|[\]\\]/g;
+const LINUX_ARCHIVE_NAME_PATTERN = /^[A-Za-z0-9._/-]+$/;
+const TEAM_ID_LINE_PATTERN = /^TeamIdentifier=([A-Z0-9]{10})$/m;
+const TRAILING_SLASH_PATTERN = /\/+$/;
 
 export type DesktopPlatform = "darwin" | "linux" | "unsupported";
 export type DesktopArch = "arm64" | "x86_64" | "unsupported";
@@ -230,20 +233,26 @@ async function readLinuxInstalledVersion(opts: {
   readonly home: string;
   readonly binaryPath: string;
 }): Promise<string | null> {
-  const versionFile = join(
-    opts.home,
-    ".local",
-    "share",
-    "hack-desktop",
-    "version"
-  );
-  try {
-    const content = (await readFile(versionFile, "utf8")).trim();
-    if (content.length > 0) {
-      return content;
+  if (opts.home && isAbsolute(opts.home)) {
+    const resolvedHome = resolve(opts.home);
+    const resolvedBin = resolve(opts.binaryPath);
+    if (resolvedBin.startsWith(`${resolvedHome}${sep}`)) {
+      const versionFile = join(
+        resolvedHome,
+        ".local",
+        "share",
+        "hack-desktop",
+        "version"
+      );
+      try {
+        const content = (await readFile(versionFile, "utf8")).trim();
+        if (content.length > 0) {
+          return content;
+        }
+      } catch {
+        // No sidecar version file.
+      }
     }
-  } catch {
-    // No sidecar version file.
   }
 
   // If installed via the Debian package under /usr/bin/hack-desktop, check dpkg status cleanly without spawning.
@@ -271,19 +280,64 @@ export function macMenuBarPathForApp(appPath: string): string {
   return join(appPath, "Contents", "Library", "LoginItems", "HackMenuBar.app");
 }
 
+function parseDesktopVersionParts(
+  version: string | null
+): readonly [number, number, number, number] | null {
+  if (!version) {
+    return null;
+  }
+  const match = VERSION_PARTS_PATTERN.exec(version.trim());
+  if (!match) {
+    return null;
+  }
+  return [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    match[4] === undefined ? Number.MAX_SAFE_INTEGER : Number(match[4]),
+  ];
+}
+
+function compareDesktopBundleRank(
+  a: DesktopInstallInfo,
+  b: DesktopInstallInfo,
+  userAppPath: string
+): number {
+  const va = parseDesktopVersionParts(a.version);
+  const vb = parseDesktopVersionParts(b.version);
+  if (va && vb) {
+    for (let i = 0; i < 4; i++) {
+      const diff = (va[i] ?? 0) - (vb[i] ?? 0);
+      if (diff !== 0) {
+        return diff;
+      }
+    }
+  } else if (va || vb) {
+    return va ? 1 : -1;
+  }
+  if (a.menubar.installed !== b.menubar.installed) {
+    return a.menubar.installed ? 1 : -1;
+  }
+  if (userAppPath && (a.path === userAppPath) !== (b.path === userAppPath)) {
+    return a.path === userAppPath ? 1 : -1;
+  }
+  return 0;
+}
+
 async function detectDarwinInstall(opts: {
   readonly rawPlatform: NodeJS.Platform;
   readonly arch: DesktopArch;
   readonly home: string;
   readonly searchPaths?: readonly string[];
 }): Promise<DesktopInstallInfo> {
+  const userAppPath = opts.home
+    ? join(opts.home, "Applications", "Hack Desktop.app")
+    : "";
   const candidates =
     opts.searchPaths ??
-    [
-      "/Applications/Hack Desktop.app",
-      opts.home ? join(opts.home, "Applications", "Hack Desktop.app") : "",
-    ].filter((p) => p.length > 0);
+    [userAppPath, "/Applications/Hack Desktop.app"].filter((p) => p.length > 0);
 
+  const found: DesktopInstallInfo[] = [];
   for (const appPath of candidates) {
     const execPath = join(appPath, "Contents", "MacOS", "hack-desktop");
     const plistPath = join(appPath, "Contents", "Info.plist");
@@ -292,7 +346,7 @@ async function detectDarwinInstall(opts: {
       const menuBarApp = macMenuBarPathForApp(appPath);
       const menuBarExec = join(menuBarApp, "Contents", "MacOS", "hack-menubar");
       const menuBarInstalled = await pathExists(menuBarExec);
-      return {
+      found.push({
         installed: true,
         version,
         path: appPath,
@@ -303,7 +357,15 @@ async function detectDarwinInstall(opts: {
           installed: menuBarInstalled,
           path: menuBarInstalled ? menuBarApp : null,
         },
-      };
+      });
+    }
+  }
+
+  if (found.length > 0) {
+    found.sort((a, b) => compareDesktopBundleRank(b, a, userAppPath));
+    const best = found[0];
+    if (best) {
+      return best;
     }
   }
 
@@ -412,32 +474,164 @@ async function isDirectoryWritable(dir: string): Promise<boolean> {
   }
 }
 
-async function findFileRecursive(
-  dir: string,
-  targetName: string,
-  maxDepth = 4
-): Promise<string | null> {
-  if (maxDepth < 0) {
-    return null;
+function requireAbsoluteHome(home: string): string {
+  if (!(home && isAbsolute(home))) {
+    throw new Error(
+      "HOME must be set to an absolute path to install Hack Desktop; installation unchanged."
+    );
   }
-  const entries = await readdir(dir, { withFileTypes: true });
+  return home;
+}
+
+function validateDarwinZipArchive(archivePath: string): void {
+  const listProc = Bun.spawnSync(["unzip", "-Z1", archivePath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (listProc.exitCode !== 0) {
+    const stderr = listProc.stderr.toString().trim();
+    throw new Error(
+      `Failed to inspect macOS archive: ${stderr || `exit ${listProc.exitCode}`}`
+    );
+  }
+  const entries = listProc.stdout
+    .toString("utf8")
+    .split(LINE_SPLIT_PATTERN)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+  if (entries.length === 0) {
+    throw new Error("Unsafe release archive layout; installation unchanged.");
+  }
+
+  let hasExecutable = false;
   for (const entry of entries) {
-    const fullPath = join(dir, entry.name);
-    if (entry.isFile() && entry.name === targetName) {
-      return fullPath;
+    if (entry.startsWith("/")) {
+      throw new Error("Unsafe release archive layout; installation unchanged.");
     }
-    if (entry.isDirectory()) {
-      const nested = await findFileRecursive(
-        fullPath,
-        targetName,
-        maxDepth - 1
-      );
-      if (nested) {
-        return nested;
-      }
+    const normalized = entry.replace(TRAILING_SLASH_PATTERN, "");
+    const parts = normalized.split("/");
+    if (parts.some((part) => part === ".." || part === ".")) {
+      throw new Error("Unsafe release archive layout; installation unchanged.");
+    }
+    const allowedRoot =
+      normalized === "Hack Desktop.app" ||
+      normalized.startsWith("Hack Desktop.app/") ||
+      normalized === "__MACOSX" ||
+      normalized.startsWith("__MACOSX/");
+    if (!allowedRoot) {
+      throw new Error("Unsafe release archive layout; installation unchanged.");
+    }
+    if (normalized === "Hack Desktop.app/Contents/MacOS/hack-desktop") {
+      hasExecutable = true;
     }
   }
-  return null;
+  if (!hasExecutable) {
+    throw new Error(
+      "Downloaded archive did not contain Hack Desktop.app; installation unchanged."
+    );
+  }
+}
+
+function verifyMacBundleSignature(appPath: string): void {
+  const verifyProc = Bun.spawnSync(
+    ["codesign", "--verify", "--deep", "--strict", appPath],
+    { stdout: "pipe", stderr: "pipe" }
+  );
+  if (verifyProc.exitCode !== 0) {
+    const stderr = verifyProc.stderr.toString().trim();
+    throw new Error(
+      `Downloaded Hack Desktop.app failed signature verification (${stderr || `exit ${verifyProc.exitCode}`}); installation unchanged.`
+    );
+  }
+
+  const infoProc = Bun.spawnSync(["codesign", "-dv", appPath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const infoText = `${infoProc.stdout.toString("utf8")}\n${infoProc.stderr.toString("utf8")}`;
+  if (
+    infoProc.exitCode !== 0 ||
+    !infoText.includes("Identifier=dance.hack.desktop") ||
+    !infoText.includes("Authority=Developer ID Application:") ||
+    !TEAM_ID_LINE_PATTERN.test(infoText)
+  ) {
+    throw new Error(
+      "Downloaded Hack Desktop.app did not match expected Developer ID signing identity; installation unchanged."
+    );
+  }
+
+  const assessProc = Bun.spawnSync(
+    ["spctl", "--assess", "--type", "execute", appPath],
+    { stdout: "pipe", stderr: "pipe" }
+  );
+  if (assessProc.exitCode !== 0) {
+    const stderr = assessProc.stderr.toString().trim();
+    throw new Error(
+      `Downloaded Hack Desktop.app failed Gatekeeper notarization check (${stderr || `exit ${assessProc.exitCode}`}); installation unchanged.`
+    );
+  }
+}
+
+function validateLinuxTarball(archivePath: string): void {
+  const namesProc = Bun.spawnSync(["tar", "-tzf", archivePath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const detailsProc = Bun.spawnSync(["tar", "-tvzf", archivePath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (namesProc.exitCode !== 0 || detailsProc.exitCode !== 0) {
+    throw new Error("Unsafe release archive layout; installation unchanged.");
+  }
+
+  const names = namesProc.stdout
+    .toString("utf8")
+    .split(LINE_SPLIT_PATTERN)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const details = detailsProc.stdout
+    .toString("utf8")
+    .split(LINE_SPLIT_PATTERN)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (names.length === 0 || names.length !== details.length) {
+    throw new Error("Unsafe release archive layout; installation unchanged.");
+  }
+
+  let hasBinary = false;
+  for (const name of names) {
+    if (!LINUX_ARCHIVE_NAME_PATTERN.test(name) || name.startsWith("/")) {
+      throw new Error("Unsafe release archive layout; installation unchanged.");
+    }
+    const normalized = name.replace(TRAILING_SLASH_PATTERN, "");
+    const parts = normalized.split("/");
+    if (parts.some((part) => part === ".." || part === ".")) {
+      throw new Error("Unsafe release archive layout; installation unchanged.");
+    }
+    const allowedRoot =
+      normalized === "bin" ||
+      normalized.startsWith("bin/") ||
+      normalized === "share" ||
+      normalized.startsWith("share/");
+    if (!allowedRoot) {
+      throw new Error("Unsafe release archive layout; installation unchanged.");
+    }
+    if (normalized === "bin/hack-desktop") {
+      hasBinary = true;
+    }
+  }
+
+  if (details.some((line) => !(line.startsWith("-") || line.startsWith("d")))) {
+    throw new Error("Unsafe release archive layout; installation unchanged.");
+  }
+
+  if (!hasBinary) {
+    throw new Error(
+      "Downloaded archive did not contain bin/hack-desktop; installation unchanged."
+    );
+  }
 }
 
 async function installDarwinArchive(opts: {
@@ -449,6 +643,9 @@ async function installDarwinArchive(opts: {
   readonly installDir?: string;
   readonly onProgress?: (message: string) => void;
 }): Promise<InstallDesktopResult> {
+  opts.onProgress?.("Validating verified Hack Desktop archive...");
+  validateDarwinZipArchive(opts.archivePath);
+
   opts.onProgress?.("Extracting verified Hack Desktop bundle...");
   const extractProc = Bun.spawnSync(
     ["ditto", "-x", "-k", opts.archivePath, opts.extractDir],
@@ -463,17 +660,22 @@ async function installDarwinArchive(opts: {
 
   const extractedApp = join(opts.extractDir, "Hack Desktop.app");
   const extractedExec = join(extractedApp, "Contents", "MacOS", "hack-desktop");
-  if (!(await pathExists(extractedExec))) {
+  const appStat = await lstat(extractedApp).catch(() => null);
+  const execStat = await lstat(extractedExec).catch(() => null);
+  if (!(appStat?.isDirectory() && execStat?.isFile())) {
     throw new Error(
       `Downloaded archive ${opts.spec.assetName} did not contain Hack Desktop.app; installation unchanged.`
     );
   }
 
+  opts.onProgress?.("Verifying Hack Desktop code signature...");
+  verifyMacBundleSignature(extractedApp);
+
   const targetDir =
     opts.installDir ??
     ((await isDirectoryWritable("/Applications"))
       ? "/Applications"
-      : join(opts.home, "Applications"));
+      : join(requireAbsoluteHome(opts.home), "Applications"));
   await mkdir(targetDir, { recursive: true });
   const destApp = join(targetDir, "Hack Desktop.app");
   const stamp = Date.now();
@@ -497,11 +699,10 @@ async function installDarwinArchive(opts: {
       await rename(destApp, backupApp);
     }
     await rename(stagingApp, destApp);
-    if (hadExisting) {
-      await rm(backupApp, { recursive: true, force: true });
-    }
   } catch (error) {
-    await rm(stagingApp, { recursive: true, force: true });
+    await rm(stagingApp, { recursive: true, force: true }).catch(
+      () => undefined
+    );
     if (
       hadExisting &&
       (await pathExists(backupApp)) &&
@@ -510,6 +711,13 @@ async function installDarwinArchive(opts: {
       await rename(backupApp, destApp).catch(() => undefined);
     }
     throw error;
+  }
+
+  // Best-effort cleanup of the previous bundle after the swap has succeeded.
+  if (hadExisting) {
+    await rm(backupApp, { recursive: true, force: true }).catch(
+      () => undefined
+    );
   }
 
   const menuBarApp = macMenuBarPathForApp(destApp);
@@ -534,6 +742,9 @@ async function installLinuxArchive(opts: {
   readonly installDir?: string;
   readonly onProgress?: (message: string) => void;
 }): Promise<InstallDesktopResult> {
+  opts.onProgress?.("Validating verified Hack Desktop archive...");
+  validateLinuxTarball(opts.archivePath);
+
   opts.onProgress?.("Extracting verified Hack Desktop archive...");
   const tarProc = Bun.spawnSync(
     ["tar", "-xzf", opts.archivePath, "-C", opts.extractDir, "--no-same-owner"],
@@ -546,14 +757,16 @@ async function installLinuxArchive(opts: {
     );
   }
 
-  const extractedBin = await findFileRecursive(opts.extractDir, "hack-desktop");
-  if (!extractedBin) {
+  const extractedBin = join(opts.extractDir, "bin", "hack-desktop");
+  const binStat = await lstat(extractedBin).catch(() => null);
+  if (!binStat?.isFile()) {
     throw new Error(
-      `Downloaded archive ${opts.spec.assetName} did not contain hack-desktop; installation unchanged.`
+      `Downloaded archive ${opts.spec.assetName} did not contain bin/hack-desktop; installation unchanged.`
     );
   }
 
-  const binDir = opts.installDir ?? join(opts.home, ".local", "bin");
+  const binDir =
+    opts.installDir ?? join(requireAbsoluteHome(opts.home), ".local", "bin");
   await mkdir(binDir, { recursive: true });
   const destBin = join(binDir, "hack-desktop");
   const stagingBin = join(binDir, `.hack-desktop.staging-${Date.now()}`);
@@ -562,7 +775,7 @@ async function installLinuxArchive(opts: {
   await chmod(stagingBin, 0o755);
   await rename(stagingBin, destBin);
 
-  if (opts.home) {
+  if (opts.home && isAbsolute(opts.home)) {
     const metaDir = join(opts.home, ".local", "share", "hack-desktop");
     await mkdir(metaDir, { recursive: true });
     await writeFile(join(metaDir, "version"), `${opts.spec.version}\n`, "utf8");

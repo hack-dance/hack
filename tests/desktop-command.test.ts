@@ -127,6 +127,63 @@ test("detectDesktopInstall reports menubar missing on older macOS bundles", asyn
   });
 });
 
+test("detectDesktopInstall prefers newer or menubar-equipped user bundle over stale system bundle", async () => {
+  const systemApp = join(root, "SystemApplications", "Hack Desktop.app");
+  const userApp = join(root, "Applications", "Hack Desktop.app");
+
+  await createFakeMacApp({
+    appDir: systemApp,
+    version: "5.0.0-next.30",
+    withMenuBar: false,
+  });
+  await createFakeMacApp({
+    appDir: userApp,
+    version: "5.0.0-next.35",
+    withMenuBar: true,
+  });
+
+  const infoNewerUser = await detectDesktopInstall({
+    platform: "darwin",
+    arch: "arm64",
+    home: root,
+    searchPaths: [systemApp, userApp],
+  });
+  expect(infoNewerUser.path).toBe(userApp);
+  expect(infoNewerUser.version).toBe("5.0.0-next.35");
+  expect(infoNewerUser.menubar.installed).toBe(true);
+  expect(infoNewerUser.menubar.path).toBe(macMenuBarPathForApp(userApp));
+
+  // Same version, only user bundle includes embedded menu bar helper.
+  await createFakeMacApp({
+    appDir: systemApp,
+    version: "5.0.0-next.35",
+    withMenuBar: false,
+  });
+  const infoEqualVersion = await detectDesktopInstall({
+    platform: "darwin",
+    arch: "arm64",
+    home: root,
+    searchPaths: [systemApp, userApp],
+  });
+  expect(infoEqualVersion.path).toBe(userApp);
+  expect(infoEqualVersion.menubar.installed).toBe(true);
+
+  // Newer system bundle wins over older user bundle.
+  await createFakeMacApp({
+    appDir: systemApp,
+    version: "5.0.0",
+    withMenuBar: true,
+  });
+  const infoNewerSystem = await detectDesktopInstall({
+    platform: "darwin",
+    arch: "arm64",
+    home: root,
+    searchPaths: [userApp, systemApp],
+  });
+  expect(infoNewerSystem.path).toBe(systemApp);
+  expect(infoNewerSystem.version).toBe("5.0.0");
+});
+
 test("detectDesktopInstall finds Linux binary and sidecar version with menubar unsupported", async () => {
   const binPath = join(root, ".local", "bin", "hack-desktop");
   const metaDir = join(root, ".local", "share", "hack-desktop");
@@ -204,13 +261,14 @@ test("resolveDesktopReleaseSpec and parseXmlPlistString match release asset nami
 
 test("downloadAndInstallDesktop verifies SHA256SUMS-desktop and installs Linux tarball", async () => {
   const stageDir = join(root, "stage");
-  await mkdir(stageDir, { recursive: true });
-  await writeFile(join(stageDir, "hack-desktop"), "#!/bin/sh\necho ok\n");
-  await chmod(join(stageDir, "hack-desktop"), 0o755);
+  const binStageDir = join(stageDir, "bin");
+  await mkdir(binStageDir, { recursive: true });
+  await writeFile(join(binStageDir, "hack-desktop"), "#!/bin/sh\necho ok\n");
+  await chmod(join(binStageDir, "hack-desktop"), 0o755);
 
   const tarballPath = join(root, "hack-desktop-5.0.0-linux-arm64.tar.gz");
   const tarProc = Bun.spawnSync(
-    ["tar", "-czf", tarballPath, "-C", stageDir, "hack-desktop"],
+    ["tar", "-czf", tarballPath, "-C", stageDir, "bin"],
     { stdout: "pipe", stderr: "pipe" }
   );
   expect(tarProc.exitCode).toBe(0);
@@ -253,6 +311,74 @@ test("downloadAndInstallDesktop verifies SHA256SUMS-desktop and installs Linux t
       )
     ).trim()
   ).toBe("5.0.0");
+});
+
+test("downloadAndInstallDesktop rejects unsafe Linux tarball layouts and relative HOME", async () => {
+  const stageDir = join(root, "bad-stage");
+  await mkdir(stageDir, { recursive: true });
+  await writeFile(join(stageDir, "hack-desktop"), "#!/bin/sh\necho bad\n");
+  await chmod(join(stageDir, "hack-desktop"), 0o755);
+
+  // Unexpected top-level file outside bin/ and share/ must be rejected before extraction.
+  const badTarballPath = join(root, "hack-desktop-5.0.0-linux-arm64.tar.gz");
+  const tarProc = Bun.spawnSync(
+    ["tar", "-czf", badTarballPath, "-C", stageDir, "hack-desktop"],
+    { stdout: "pipe", stderr: "pipe" }
+  );
+  expect(tarProc.exitCode).toBe(0);
+
+  const badBytes = new Uint8Array(await readFile(badTarballPath));
+  const badDigest = sha256Hex(badBytes);
+  const badSums = new TextEncoder().encode(
+    `${badDigest}  hack-desktop-5.0.0-linux-arm64.tar.gz\n`
+  );
+
+  const badFetch: ReleaseFetch = async (url) =>
+    url.endsWith(`/${DESKTOP_SUMS_ASSET}`)
+      ? makeResponse(badSums)
+      : makeResponse(badBytes);
+
+  await expect(
+    downloadAndInstallDesktop({
+      version: "5.0.0",
+      platform: "linux",
+      arch: "arm64",
+      home: root,
+      installDir: join(root, "never-installed"),
+      request: badFetch,
+    })
+  ).rejects.toThrow(/Unsafe release archive layout/);
+
+  // Empty HOME without explicit installDir must fail rather than installing relative to cwd.
+  const goodStage = join(root, "good-stage");
+  await mkdir(join(goodStage, "bin"), { recursive: true });
+  await writeFile(
+    join(goodStage, "bin", "hack-desktop"),
+    "#!/bin/sh\necho ok\n"
+  );
+  const goodTarballPath = join(root, "good.tar.gz");
+  expect(
+    Bun.spawnSync(["tar", "-czf", goodTarballPath, "-C", goodStage, "bin"])
+      .exitCode
+  ).toBe(0);
+  const goodBytes = new Uint8Array(await readFile(goodTarballPath));
+  const goodSums = new TextEncoder().encode(
+    `${sha256Hex(goodBytes)}  hack-desktop-5.0.0-linux-arm64.tar.gz\n`
+  );
+  const goodFetch: ReleaseFetch = async (url) =>
+    url.endsWith(`/${DESKTOP_SUMS_ASSET}`)
+      ? makeResponse(goodSums)
+      : makeResponse(goodBytes);
+
+  await expect(
+    downloadAndInstallDesktop({
+      version: "5.0.0",
+      platform: "linux",
+      arch: "arm64",
+      home: "",
+      request: goodFetch,
+    })
+  ).rejects.toThrow(/HOME must be set to an absolute path/);
 });
 
 test("downloadAndInstallDesktop refuses installation on SHA-256 mismatch", async () => {
@@ -313,6 +439,9 @@ test("runDesktopCommand never installs silently when non-interactive or declined
   expect(nonInteractiveExit).toBe(1);
   expect(installCalls).toBe(0);
   expect(stderrLines.join("\n")).toContain("SHA256SUMS-desktop");
+  expect(stderrLines.join("\n")).toContain(
+    "https://hack.foo/docs/v5/guides/install-desktop"
+  );
 
   const declinedExit = await runDesktopCommand({
     cliVersion: "5.0.0-next.35",

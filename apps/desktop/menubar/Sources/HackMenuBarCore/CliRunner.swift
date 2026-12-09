@@ -50,6 +50,14 @@ public struct CliRunner: Sendable {
         "LC_ALL",
         "LC_CTYPE",
         "TERM",
+        "HACK_HOME",
+        "HACK_GLOBAL_CONFIG_PATH",
+        "HACK_RUNTIME_BACKEND",
+        "HACK_LAUNCHD_DISABLE",
+        "HACK_SYSTEMD_DISABLE",
+        "HACK_NATIVE_HOME",
+        "HACK_NATIVE_BINARY",
+        "XDG_RUNTIME_DIR",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
@@ -59,6 +67,19 @@ public struct CliRunner: Sendable {
         "DOCKER_CONFIG",
         "DOCKER_TLS_VERIFY",
         "DOCKER_CERT_PATH",
+    ]
+
+    private static let absolutePathEnvKeys: Set<String> = [
+        "HOME",
+        "HACK_HOME",
+        "HACK_GLOBAL_CONFIG_PATH",
+        "HACK_NATIVE_HOME",
+        "HACK_NATIVE_BINARY",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
     ]
 
     public init(cliPath: String) {
@@ -77,9 +98,17 @@ public struct CliRunner: Sendable {
         let parentEnv = ProcessInfo.processInfo.environment
         var env: [String: String] = [:]
         for key in Self.allowedEnvKeys {
-            if let value = parentEnv[key] {
-                env[key] = value
+            guard let raw = parentEnv[key], !raw.isEmpty else { continue }
+            if raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+                continue
             }
+            if Self.absolutePathEnvKeys.contains(key), !raw.hasPrefix("/") {
+                continue
+            }
+            if key == "HACK_RUNTIME_BACKEND", raw != "compose" && raw != "native" {
+                continue
+            }
+            env[key] = raw
         }
         env["PATH"] = CliDiscovery.buildSafePath(for: cliPath, basePath: parentEnv["PATH"])
         env["HACK_NO_INTERACTIVE"] = "1"

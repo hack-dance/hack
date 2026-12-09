@@ -79,7 +79,7 @@ function printInstallGuidance(opts: {
   } else {
     opts.write("Releases: https://github.com/hack-dance/hack/releases");
   }
-  opts.write("Guide:   https://hack.dance/docs/guides/install-desktop");
+  opts.write("Guide:   https://hack.foo/docs/v5/guides/install-desktop");
 }
 
 export async function runDesktopCommand(opts: {

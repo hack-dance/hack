@@ -254,15 +254,15 @@ public struct UnixHttpClient: Sendable {
             if chunkSize == 0 {
                 break
             }
-            guard cursor + chunkSize <= data.endIndex else {
+            guard chunkSize <= data.endIndex - cursor else {
                 throw UnixHttpError.badResponse("truncated chunk")
             }
-            if out.count + chunkSize > Self.maxBodyBytes {
+            if chunkSize > Self.maxBodyBytes - out.count {
                 throw UnixHttpError.badResponse("chunked body exceeded size limit")
             }
             out.append(data[cursor..<(cursor + chunkSize)])
             cursor += chunkSize
-            guard cursor + 2 <= data.endIndex, data[cursor..<(cursor + 2)] == crlf else {
+            guard data.endIndex - cursor >= 2, data[cursor..<(cursor + 2)] == crlf else {
                 throw UnixHttpError.badResponse("missing chunk trailer CRLF")
             }
             cursor += 2

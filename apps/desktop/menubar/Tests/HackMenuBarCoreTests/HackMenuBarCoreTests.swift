@@ -109,7 +109,7 @@ struct StateReducerTests {
 
 @Suite("CliDiscovery")
 struct CliDiscoveryTests {
-    @Test("Discovers hack and hack-next, honors saved settings, and rejects world-writable files")
+    @Test("Discovers hack and hack-next, honors saved settings, and enforces trust boundary")
     func discoveryAndTrust() throws {
         let dir = try makePrivateTempDir(prefix: "hack-mb-cli")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -120,30 +120,45 @@ struct CliDiscoveryTests {
         let nextBin = binDir.appendingPathComponent("hack-next")
         try makeExecutable(at: hackBin)
         try makeExecutable(at: nextBin)
+        let hackReal = CliDiscovery.canonicalPath(hackBin.path)!
+        let nextReal = CliDiscovery.canonicalPath(nextBin.path)!
 
-        // Default selection prefers stable `hack` over `hack-next`.
+        // Default selection prefers stable `hack` over `hack-next` and stores canonical path.
         let defaultResult = CliDiscovery.discover(
             pathEnv: binDir.path,
             home: dir.path,
             savedCliPath: nil,
             trustCheck: { _ in true }
         )
-        #expect(defaultResult.selected?.path == hackBin.path)
+        #expect(defaultResult.selected?.path == hackReal)
 
-        // Saved CLI choice selects `hack-next`.
+        // Saved CLI choice selects `hack-next` (matched by original or canonical path).
         let savedResult = CliDiscovery.discover(
             pathEnv: binDir.path,
             home: dir.path,
             savedCliPath: nextBin.path,
             trustCheck: { _ in true }
         )
-        #expect(savedResult.selected?.path == nextBin.path)
+        #expect(savedResult.selected?.path == nextReal)
 
-        // World-writable binary fails real trust check.
-        let unsafeBin = binDir.appendingPathComponent("unsafe")
-        try makeExecutable(at: unsafeBin)
-        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: unsafeBin.path)
-        #expect(CliDiscovery.isTrustedExecutable(at: unsafeBin.path) == false)
+        // Trusted script with #!/bin/sh passes real trust check.
+        #expect(CliDiscovery.isTrustedExecutable(at: hackBin.path) == true)
+
+        // World-writable and group-writable files both fail real trust check.
+        let worldWritable = binDir.appendingPathComponent("unsafe-world")
+        try makeExecutable(at: worldWritable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: worldWritable.path)
+        #expect(CliDiscovery.isTrustedExecutable(at: worldWritable.path) == false)
+
+        let groupWritable = binDir.appendingPathComponent("unsafe-group")
+        try makeExecutable(at: groupWritable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: groupWritable.path)
+        #expect(CliDiscovery.isTrustedExecutable(at: groupWritable.path) == false)
+
+        // #!/usr/bin/env scripts are refused (matching Rust cli_choice.rs).
+        let envScript = binDir.appendingPathComponent("unsafe-env")
+        try makeExecutable(at: envScript, body: "#!/usr/bin/env sh\nexit 0\n")
+        #expect(CliDiscovery.isTrustedExecutable(at: envScript.path) == false)
     }
 }
 
@@ -227,6 +242,22 @@ struct UnixHttpClientTests {
         let client = UnixHttpClient(socketPath: sock)
         let status = try client.getJSON(DaemonApiStatus.self, pathAndQuery: "/v1/status", timeoutSeconds: 2.0)
         #expect(status.version == "5.0.0-next.35")
+        _ = done.wait(timeout: .now() + 2.0)
+    }
+
+    @Test("Rejects overflowing chunk size without crashing")
+    func rejectsOverflowingChunkSize() throws {
+        let dir = try makePrivateTempDir(prefix: "hmb-ov")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sock = dir.appendingPathComponent("hackd.sock").path
+
+        let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7fffffffffffffff\r\nabc\r\n0\r\n\r\n"
+        let done = try runOneShotUnixServer(socketPath: sock, response: resp)
+
+        let client = UnixHttpClient(socketPath: sock)
+        #expect(throws: UnixHttpError.self) {
+            _ = try client.get(pathAndQuery: "/v1/status", timeoutSeconds: 2.0)
+        }
         _ = done.wait(timeout: .now() + 2.0)
     }
 

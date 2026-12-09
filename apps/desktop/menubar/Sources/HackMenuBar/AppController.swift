@@ -23,8 +23,12 @@ final class AppController {
     var onClosePopover: (() -> Void)?
 
     private var watchTask: Task<Void, Never>?
+    private var watchGeneration: UInt64 = 0
+    private var snapshotRevision: UInt64 = 0
+    private var inflightRefresh: Task<Bool, Never>?
     private var lastSocketPath: String?
     private var wakeContinuation: CheckedContinuation<Void, Never>?
+    private var sleepTimerTask: Task<Void, Never>?
 
     init(appearanceOverride: AppearanceMode? = nil, fixtureName: String? = nil) {
         self.appearanceOverride = appearanceOverride
@@ -50,12 +54,11 @@ final class AppController {
         onStatusIconChanged?(snapshot.statusIcon)
         guard fixtureName == nil else { return }
         guard watchTask == nil else { return }
-        watchTask = Task { [weak self] in
-            await self?.runWatchLoop()
-        }
+        startWatchTask()
     }
 
     func stop() {
+        watchGeneration &+= 1
         watchTask?.cancel()
         watchTask = nil
         resumeSleep()
@@ -66,36 +69,80 @@ final class AppController {
         guard fixtureName == nil else { return }
         resumeSleep()
         Task { [weak self] in
-            await self?.fetchFullSnapshot(allowLongPoll: false)
+            guard let self else { return }
+            let previousSocket = self.lastSocketPath
+            let previousCli = self.snapshot.cliPath
+            _ = await self.fetchFullSnapshot(allowLongPoll: false)
+            if self.watchTask != nil &&
+                (self.lastSocketPath != previousSocket || self.snapshot.cliPath != previousCli)
+            {
+                self.restartWatchLoop()
+            }
         }
     }
 
     // MARK: - Watch loop (R9 long-poll when daemon is running, 10s poll when off)
 
-    private func runWatchLoop() async {
-        while !Task.isCancelled {
-            let canLongPoll = await fetchFullSnapshot(allowLongPoll: false)
-            if Task.isCancelled { break }
+    private func startWatchTask() {
+        watchGeneration &+= 1
+        let generation = watchGeneration
+        watchTask = Task { [weak self] in
+            await self?.runWatchLoop(generation: generation)
+        }
+    }
 
-            if canLongPoll, let socketPath = lastSocketPath, let token = snapshot.stateToken {
-                await runLongPollUntilError(socketPath: socketPath, initialToken: token)
+    private func restartWatchLoop() {
+        watchTask?.cancel()
+        watchTask = nil
+        resumeSleep()
+        startWatchTask()
+    }
+
+    private func runWatchLoop(generation: UInt64) async {
+        while !Task.isCancelled && generation == watchGeneration {
+            let canLongPoll = await fetchFullSnapshot(allowLongPoll: false)
+            if Task.isCancelled || generation != watchGeneration { break }
+
+            if canLongPoll,
+               let socketPath = lastSocketPath,
+               let cliPath = snapshot.cliPath,
+               let token = snapshot.stateToken
+            {
+                await runLongPollUntilError(
+                    socketPath: socketPath,
+                    cliPath: cliPath,
+                    generation: generation,
+                    initialToken: token
+                )
             } else {
                 await interruptibleSleep(seconds: 10.0)
             }
         }
     }
 
-    private func runLongPollUntilError(socketPath: String, initialToken: String) async {
+    private func runLongPollUntilError(
+        socketPath: String,
+        cliPath: String,
+        generation: UInt64,
+        initialToken: String
+    ) async {
         var token = initialToken
-        while !Task.isCancelled {
+        let clock = ContinuousClock()
+        while !Task.isCancelled && generation == watchGeneration {
             let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
             let path = "/v1/projects?wait=\(encoded)&wait_timeout_ms=25000"
+            let startedAt = clock.now
             let result: Result<ProjectsPayload, Error> = await Task.detached(priority: .utility) {
                 let client = UnixHttpClient(socketPath: socketPath)
                 return Result { try client.getJSON(ProjectsPayload.self, pathAndQuery: path, timeoutSeconds: 30.0) }
             }.value
+            let elapsed = startedAt.duration(to: clock.now)
 
-            if Task.isCancelled { break }
+            if Task.isCancelled || generation != watchGeneration { break }
+            // Reject responses belonging to a previously selected CLI or hackd socket.
+            guard socketPath == lastSocketPath, cliPath == snapshot.cliPath else {
+                return
+            }
 
             switch result {
             case .success(let payload):
@@ -103,7 +150,7 @@ final class AppController {
                 let nextToken = payload.stateToken
                 updateSnapshot(MenuSnapshot(
                     daemon: snapshot.daemon,
-                    cliPath: snapshot.cliPath,
+                    cliPath: cliPath,
                     cliVersion: snapshot.cliVersion,
                     logPath: snapshot.logPath,
                     runtimeOk: payload.runtimeOk,
@@ -113,7 +160,13 @@ final class AppController {
                     notice: snapshot.notice
                 ))
                 if let nextToken, !nextToken.isEmpty {
+                    let unchangedImmediate = (nextToken == token && elapsed < .seconds(1))
                     token = nextToken
+                    if unchangedImmediate {
+                        // hackd replies immediately when its wait cap (PROJECTS_WAIT_MAX_WAITERS) is full;
+                        // back off to avoid spinning CPU on both client and daemon.
+                        await interruptibleSleep(seconds: 3.0)
+                    }
                 } else {
                     // Older daemon without R9 state_token: modest 5s poll before rechecking.
                     await interruptibleSleep(seconds: 5.0)
@@ -134,10 +187,26 @@ final class AppController {
 
     @discardableResult
     private func fetchFullSnapshot(allowLongPoll: Bool) async -> Bool {
-        if isRefreshing { return false }
+        if let existing = inflightRefresh {
+            let canLongPoll = await existing.value
+            return canLongPoll || allowLongPoll
+        }
         isRefreshing = true
-        defer { isRefreshing = false }
+        let startedRevision = snapshotRevision
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            defer {
+                self.isRefreshing = false
+                self.inflightRefresh = nil
+            }
+            return await self.performFullSnapshotFetch(startedRevision: startedRevision)
+        }
+        inflightRefresh = task
+        let canLongPoll = await task.value
+        return canLongPoll || allowLongPoll
+    }
 
+    private func performFullSnapshotFetch(startedRevision: UInt64) async -> Bool {
         let result = await Task.detached(priority: .userInitiated) { () -> (MenuSnapshot, String?, Bool) in
             let discovery = CliDiscovery.discover()
             guard let cli = discovery.selected else {
@@ -273,12 +342,17 @@ final class AppController {
             }
         }.value
 
+        let sameTarget = (result.1 == lastSocketPath && result.0.cliPath == snapshot.cliPath)
+        let longPollSuperceded = sameTarget && snapshotRevision != startedRevision && result.0.daemon == snapshot.daemon
         lastSocketPath = result.1
-        updateSnapshot(result.0)
-        return result.2 || allowLongPoll
+        if !longPollSuperceded {
+            updateSnapshot(result.0)
+        }
+        return result.2
     }
 
     private func updateSnapshot(_ next: MenuSnapshot) {
+        snapshotRevision &+= 1
         let oldIcon = snapshot.statusIcon
         snapshot = next
         if oldIcon != next.statusIcon {
@@ -288,18 +362,24 @@ final class AppController {
 
     private func interruptibleSleep(seconds: TimeInterval) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            sleepTimerTask?.cancel()
             wakeContinuation = continuation
-            let timerTask = Task {
-                try? await Task.sleep(for: .seconds(seconds))
+            sleepTimerTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .seconds(seconds))
+                } catch {
+                    return
+                }
                 await MainActor.run {
-                    self.resumeSleep()
+                    self?.resumeSleep()
                 }
             }
-            _ = timerTask
         }
     }
 
     private func resumeSleep() {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
         if let continuation = wakeContinuation {
             wakeContinuation = nil
             continuation.resume()
@@ -352,8 +432,8 @@ final class AppController {
         }
 
         let standardPaths = [
-            "/Applications/Hack Desktop.app",
             (NSHomeDirectory() as NSString).appendingPathComponent("Applications/Hack Desktop.app"),
+            "/Applications/Hack Desktop.app",
         ]
         for path in standardPaths where fm.fileExists(atPath: path) {
             return URL(fileURLWithPath: path)

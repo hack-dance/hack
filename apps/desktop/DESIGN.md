@@ -461,10 +461,10 @@ embedded inside `Hack Desktop.app/Contents/Library/LoginItems/HackMenuBar.app`.
 
 | Criterion | Native Swift helper (`apps/desktop/menubar`) | Rust `tray-icon` in `apps/desktop` |
 |---|---|---|
-| Always-on footprint | Separate ~15 MB RSS process with no Metal, GPUI, or `libghostty-vt` context; stays resident after Hack Desktop quits. | Same-process keeps the full GPUI window app resident; separate Rust binary still duplicates runtime/event-loop plumbing and ~30+ crates in `Cargo.lock`. |
+| Always-on footprint | Separate lightweight native AppKit/SwiftUI process with no Metal, GPUI, or `libghostty-vt` context; stays resident after Hack Desktop quits. | Same-process keeps the full GPUI window app resident; separate Rust binary still duplicates runtime/event-loop plumbing and ~30+ crates in `Cargo.lock`. |
 | GPUI event loop | Zero coupling: GPUI keeps owning `hack-desktop`'s `NSApplication` loop untouched. | `tray-icon` requires main-thread `NSApplication` ownership and is untested alongside GPUI's event loop. |
 | Visual polish & macOS UX | Native `NSStatusItem` with crisp monochrome template Hack mark + subtle status indicator, plus a transient `NSPopover` styled with `DESIGN-V1.md` tokens (Builtin Light & Merino Dark). | `tray-icon` / `muda` only provides standard text-only `NSMenu` items (no popover or DESIGN-V1 rows/dots). |
-| Start at login | Native `SMAppService.loginItem(identifier: "dance.hack.menubar")` (opt-in, no hand-written LaunchAgent plist). | Requires raw Objective-C FFI or a manual LaunchAgent plist. |
+| Start at login | Native `SMAppService.mainApp` invoked inside `HackMenuBar.app` (opt-in, no hand-written LaunchAgent plist). | Requires raw Objective-C FFI or a manual LaunchAgent plist. |
 | Release signing & notarization | Built with system Swift in `desktop-release.yml` (`macos-15` / `macos-15-intel`), signed inside-out before `Hack Desktop.app` in `package-macos.sh`, notarized and stapled with existing secrets and no extra release downloads. | Signs inside the same bundle, but adds Rust crate lockfile churn and cross-platform conditional deps. |
 
 Retained `apps/macos/` check: `apps/macos/Packages/Features/DashboardFeature/Sources/DashboardFeature/MenuBarView.swift`
@@ -487,15 +487,17 @@ The menu bar helper follows the same principles as Hack Desktop:
 
 - **View over `hack` and `hackd` only**: no stored project state, no database,
   no credentials. It reads the same CLI selection file
-  (`~/Library/Application Support/dance.hack.desktop/settings.json`) and checks
-  that the resolved `hack` / `hack-next` executable and its parent directories
-  are not writable by other users.
+  (`~/Library/Application Support/dance.hack.desktop/settings.json`), checks
+  every symlink hop, resolved executable, `#!` script interpreter, ancestor
+  directory permissions, and macOS extended ACLs so another user cannot modify
+  the target, and executes the verified canonical path.
 - **Cheap refresh**: connects read-only to the owner-verified `hackd` Unix
   socket (`getpeereid` UID check + private directory permission check) and uses
   R9 long-polling (`GET /v1/projects?wait=<state_token>&wait_timeout_ms=25000`)
-  when a compatible `hackd` is running, falling back to a 10-second retry timer
-  when `hackd` is off or unreachable. Observation passes
-  `HACK_DAEMON_AUTOSTART_DISABLE=1` so polls never start `hackd` or Docker.
+  when a compatible `hackd` is running, with backoff when a server replies
+  immediately without a token change and a 10-second retry timer when `hackd`
+  is off or unreachable. Observation passes `HACK_DAEMON_AUTOSTART_DISABLE=1`
+  so polls never start `hackd` or Docker.
 - **CLI as sole writer**: Start/Stop/Open project actions and Start/Stop/Restart
   `hackd` invoke the selected CLI with `--no-interactive` (passing
   `HACK_MCP_COMMAND` for daemon actions so `hackd` starts from the same CLI).
@@ -503,7 +505,7 @@ The menu bar helper follows the same principles as Hack Desktop:
   four quiet states: daemon off (dimmed outline), idle (clean mark), N running
   (mark + compact running count), and attention/failure (mark + subtle warning
   dot).
-- **Start at login**: opt-in toggle backed by `SMAppService` (off by default).
+- **Start at login**: opt-in toggle backed by `SMAppService.mainApp` (off by default).
 
 ## Open questions for the lead
 

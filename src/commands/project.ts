@@ -509,8 +509,8 @@ import { runLifecycleCommandChild } from "../lib/lifecycle-command-child.ts";
 import {
   buildLifecycleHookErrorDetail,
   buildLifecycleHookFailureInfo,
+  buildNativeLifecycleHookErrorPayload,
   createLifecycleStderrTailBuffer,
-  extractExplicitLifecycleHookHint,
   formatLifecycleHookErrorMessage,
   isHumanActionLifecycleExitCode,
   type LifecycleHookFailureInfo,
@@ -8331,30 +8331,15 @@ async function handleNativeUp({
       const cleanup = adoptNativeLifecycleCleanup(lifecycle);
       if (lifecycle.code !== 0) {
         await cleanup();
-        const humanRequired = isHumanActionLifecycleExitCode(lifecycle.code);
-        const explicitHint =
-          humanRequired && lifecycle.hookFailure
-            ? extractExplicitLifecycleHookHint(lifecycle.hookFailure.stderrTail)
-            : null;
-        let message = `Lifecycle (native up before) failed (exit ${lifecycle.code}); values omitted.`;
-        if (humanRequired) {
-          message = explicitHint
-            ? `Lifecycle (native up before) requires human action (exit ${lifecycle.code}); do not retry automatically. ${explicitHint}`
-            : `Lifecycle (native up before) requires human action (exit ${lifecycle.code}); values omitted.`;
-        }
-        throw new HackCliError({
-          code: lifecycleHookErrorCode(lifecycle.code),
-          message,
-          ...(humanRequired
-            ? {
-                detail: buildLifecycleHookErrorDetail({
-                  exitCode: lifecycle.code,
-                  phase: "before",
-                  ...(explicitHint ? { hint: explicitHint } : {}),
-                }),
-              }
-            : {}),
-        });
+        throw new HackCliError(
+          buildNativeLifecycleHookErrorPayload({
+            phase: "before",
+            phaseLabel: "Lifecycle (native up before)",
+            exitCode: lifecycle.code,
+            stderrTail: lifecycle.hookFailure?.stderrTail,
+            defaultFailedMessage: `Lifecycle (native up before) failed (exit ${lifecycle.code}); values omitted.`,
+          })
+        );
       }
       // Native declares these before review; a hook cannot change them now.
       // This re-reads hack.config.json, not the pre-hook `cfg` snapshot.
@@ -8407,25 +8392,16 @@ async function handleNativeUp({
             return;
           }
           if (code !== 0) {
-            const humanRequired = isHumanActionLifecycleExitCode(code);
-            throw new HackCliError({
-              code: lifecycleHookErrorCode(code),
-              message: humanRequired
-                ? formatLifecycleHookErrorMessage({
-                    fallbackMessage: `Lifecycle (native up after) requires human action (exit ${code}).`,
-                    failure: afterFailure,
-                  })
-                : "Native up lifecycle readiness hook failed; values omitted.",
-              ...(humanRequired
-                ? {
-                    detail: buildLifecycleHookErrorDetail({
-                      exitCode: code,
-                      failure: afterFailure,
-                      phase: "after",
-                    }),
-                  }
-                : {}),
-            });
+            throw new HackCliError(
+              buildNativeLifecycleHookErrorPayload({
+                phase: "after",
+                phaseLabel: "Lifecycle (native up after)",
+                exitCode: code,
+                stderrTail: afterFailure?.stderrTail,
+                defaultFailedMessage:
+                  "Native up lifecycle readiness hook failed; values omitted.",
+              })
+            );
           }
 
           await recordEnvMigrationProjectRun({

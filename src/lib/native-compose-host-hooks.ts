@@ -132,7 +132,7 @@ export async function runNativeComposeBeforeHooks(opts: {
   return { outcome: "complete", value: 0 };
 }
 
-function createNativeHookOutputSink(opts: { readonly json: boolean }): {
+function createNativeHookStderrSink(): {
   readonly sink: OutputSink;
   readonly explicitHint: () => string | null;
 } {
@@ -163,8 +163,7 @@ function createNativeHookOutputSink(opts: { readonly json: boolean }): {
   return {
     sink: {
       write(chunk, stream) {
-        if (stream === "stdout") {
-          (opts.json ? process.stderr : process.stdout).write(chunk);
+        if (stream !== "stderr") {
           return;
         }
         process.stderr.write(chunk);
@@ -191,7 +190,7 @@ async function runPreparedHook(opts: {
 }): Promise<NativeComposeBeforeHooksResult> {
   const { hook, env } = opts;
   let group: number | undefined;
-  const output = createNativeHookOutputSink({ json: opts.json });
+  const stderrCapture = createNativeHookStderrSink();
   const code = await run(
     "exec" in hook.command
       ? hook.command.exec
@@ -201,7 +200,8 @@ async function runPreparedHook(opts: {
       env,
       unsetEnvKeys: hostInvocationUnsetKeys(hook),
       stdin: "inherit",
-      outputSink: output.sink,
+      stdout: opts.json ? "stderr" : "inherit",
+      stderrSink: stderrCapture.sink,
       forwardSignals: true,
       timeoutMs: Math.max(1, opts.deadline - Date.now()),
       onSpawn: (event) => {
@@ -216,7 +216,7 @@ async function runPreparedHook(opts: {
   }
   const value = code || (opts.signal.aborted ? 130 : 0);
   const hint = isHumanActionLifecycleExitCode(value)
-    ? output.explicitHint()
+    ? stderrCapture.explicitHint()
     : null;
   return {
     outcome: "complete",

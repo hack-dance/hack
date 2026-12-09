@@ -10,9 +10,12 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  buildHintOnlyLifecycleHookFailure,
   buildLifecycleHookErrorDetail,
   buildLifecycleHookFailureInfo,
+  buildNativeLifecycleHookErrorPayload,
   createLifecycleStderrTailBuffer,
+  extractExplicitLifecycleHookHint,
   extractLifecycleHookHint,
   formatLifecycleHookErrorMessage,
   isHumanActionLifecycleExitCode,
@@ -235,6 +238,89 @@ describe("lifecycle-hook-failure helpers", () => {
         "SSO session expired.",
         "HACK_HINT: Run 'aws sso login --profile dev'",
       ],
+    });
+  });
+
+  test("native hook error payload exposes only explicit HACK_HINT on exit 80 for both before and after phases", () => {
+    expect(
+      extractExplicitLifecycleHookHint(["secret-token", "expired session"])
+    ).toBeNull();
+    expect(
+      extractExplicitLifecycleHookHint([
+        "secret-token",
+        "HACK_HINT: Run 'aws sso login'",
+      ])
+    ).toBe("Run 'aws sso login'");
+
+    const afterWithHint = buildNativeLifecycleHookErrorPayload({
+      phase: "after",
+      phaseLabel: "Lifecycle (native up after)",
+      exitCode: 80,
+      stderrTail: ["raw-secret-line", "HACK_HINT: Approve browser prompt"],
+      defaultFailedMessage:
+        "Native up lifecycle readiness hook failed; values omitted.",
+    });
+    expect(afterWithHint).toEqual({
+      code: "E_LIFECYCLE_HUMAN_REQUIRED",
+      message:
+        "Lifecycle (native up after) requires human action (exit 80); do not retry automatically. Approve browser prompt",
+      detail: {
+        exitCode: 80,
+        phase: "after",
+        humanActionRequired: true,
+        retryable: false,
+        hint: "Approve browser prompt",
+      },
+    });
+    expect(JSON.stringify(afterWithHint)).not.toContain("raw-secret-line");
+
+    const afterWithoutHint = buildNativeLifecycleHookErrorPayload({
+      phase: "after",
+      phaseLabel: "Lifecycle (native up after)",
+      exitCode: 80,
+      stderrTail: ["raw-secret-line"],
+      defaultFailedMessage:
+        "Native up lifecycle readiness hook failed; values omitted.",
+    });
+    expect(afterWithoutHint).toEqual({
+      code: "E_LIFECYCLE_HUMAN_REQUIRED",
+      message:
+        "Lifecycle (native up after) requires human action (exit 80); values omitted.",
+      detail: {
+        exitCode: 80,
+        phase: "after",
+        humanActionRequired: true,
+        retryable: false,
+      },
+    });
+    expect(JSON.stringify(afterWithoutHint)).not.toContain("raw-secret-line");
+
+    const afterRegularFail = buildNativeLifecycleHookErrorPayload({
+      phase: "after",
+      phaseLabel: "Lifecycle (native up after)",
+      exitCode: 1,
+      stderrTail: ["HACK_HINT: ignored on exit 1"],
+      defaultFailedMessage:
+        "Native up lifecycle readiness hook failed; values omitted.",
+    });
+    expect(afterRegularFail).toEqual({
+      code: "E_LIFECYCLE_FAILED",
+      message: "Native up lifecycle readiness hook failed; values omitted.",
+    });
+
+    expect(
+      buildHintOnlyLifecycleHookFailure({
+        phaseTitle: "Native host before hook",
+        exitCode: 80,
+        hint: "Run sso login",
+      })
+    ).toEqual({
+      phaseTitle: "Native host before hook",
+      hookName: "",
+      exitCode: 80,
+      humanActionRequired: true,
+      stderrTail: [],
+      hint: "Run sso login",
     });
   });
 });

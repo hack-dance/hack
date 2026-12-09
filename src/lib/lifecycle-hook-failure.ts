@@ -127,6 +127,22 @@ export function lifecycleHookErrorCode(exitCode: number): HackErrorCode {
     : "E_LIFECYCLE_FAILED";
 }
 
+/** Build a hint-only failure record for native paths that omit raw stderr. */
+export function buildHintOnlyLifecycleHookFailure(opts: {
+  readonly phaseTitle: string;
+  readonly exitCode: number;
+  readonly hint: string;
+}): LifecycleHookFailureInfo {
+  return {
+    phaseTitle: opts.phaseTitle,
+    hookName: "",
+    exitCode: opts.exitCode,
+    humanActionRequired: isHumanActionLifecycleExitCode(opts.exitCode),
+    stderrTail: [],
+    hint: opts.hint,
+  };
+}
+
 export function buildLifecycleHookFailureInfo(opts: {
   readonly phaseTitle: string;
   readonly hookName: string;
@@ -183,5 +199,45 @@ export function buildLifecycleHookErrorDetail(opts: {
     ...(opts.failure && opts.failure.stderrTail.length > 0
       ? { stderrTail: [...opts.failure.stderrTail] }
       : {}),
+  };
+}
+
+/**
+ * Build the coded error payload for native lifecycle hooks (`before` and
+ * `after`) while preserving the native values-omitted contract: raw stderr is
+ * never echoed, and only an explicit `HACK_HINT:` line on exit 80 is surfaced.
+ */
+export function buildNativeLifecycleHookErrorPayload(opts: {
+  readonly phase: "before" | "after";
+  readonly phaseLabel: string;
+  readonly exitCode: number;
+  readonly stderrTail?: readonly string[];
+  readonly defaultFailedMessage: string;
+}): {
+  readonly code: HackErrorCode;
+  readonly message: string;
+  readonly detail?: Record<string, unknown>;
+} {
+  const code = lifecycleHookErrorCode(opts.exitCode);
+  if (!isHumanActionLifecycleExitCode(opts.exitCode)) {
+    return {
+      code,
+      message: opts.defaultFailedMessage,
+    };
+  }
+  const explicitHint = opts.stderrTail
+    ? extractExplicitLifecycleHookHint(opts.stderrTail)
+    : null;
+  const message = explicitHint
+    ? `${opts.phaseLabel} requires human action (exit ${opts.exitCode}); do not retry automatically. ${explicitHint}`
+    : `${opts.phaseLabel} requires human action (exit ${opts.exitCode}); values omitted.`;
+  return {
+    code,
+    message,
+    detail: buildLifecycleHookErrorDetail({
+      exitCode: opts.exitCode,
+      phase: opts.phase,
+      ...(explicitHint ? { hint: explicitHint } : {}),
+    }),
   };
 }

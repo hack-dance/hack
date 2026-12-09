@@ -39,6 +39,7 @@ import {
 import { isRecord } from "./guards.ts";
 import { confirmSafe } from "./interactivity.ts";
 import {
+  buildHintOnlyLifecycleHookFailure,
   buildLifecycleHookErrorDetail,
   lifecycleHookErrorCode,
 } from "./lifecycle-hook-failure.ts";
@@ -2934,14 +2935,11 @@ async function prepareBeforeHooks(opts: {
         nativeComposeHookCommand("up", options),
         undefined,
         explicitHint
-          ? {
+          ? buildHintOnlyLifecycleHookFailure({
               phaseTitle: "Native host before hook",
-              hookName: "",
               exitCode: result.value,
-              humanActionRequired: true,
-              stderrTail: [],
               hint: explicitHint,
-            }
+            })
           : undefined
       );
     }

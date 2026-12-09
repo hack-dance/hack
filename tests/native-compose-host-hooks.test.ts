@@ -367,3 +367,42 @@ test("exit 80 forwards only an explicit HACK_HINT line and omits raw stderr", as
   ]);
   expect(regularFailure).toEqual({ outcome: "complete", value: 1 });
 });
+
+test("native compose hooks keep stdout inherited when json is false while still capturing HACK_HINT from stderr", async () => {
+  const root = await fixture();
+  const { fstatSync } = await import("node:fs");
+  const stdoutStat = fstatSync(1);
+  const hooks = [
+    hook("check-stdout", {
+      exec: [
+        process.execPath,
+        "-e",
+        [
+          'const { fstatSync } = await import("node:fs");',
+          "const s = fstatSync(1);",
+          'await Bun.write("stdout-ino", JSON.stringify({ dev: s.dev, ino: s.ino }));',
+          'console.error("HACK_HINT: Run sso login");',
+          "process.exit(80);",
+        ].join(" "),
+      ],
+    }),
+  ];
+  const result = await runNativeComposeBeforeHooks({
+    hooks,
+    projectRoot: root,
+    environmentPlan: environment(hooks),
+    resolveHostValues: () => Promise.resolve({}),
+    signal: new AbortController().signal,
+    timeoutMs: 5000,
+    json: false,
+  });
+  expect(result).toEqual({
+    outcome: "complete",
+    value: 80,
+    hint: "Run sso login",
+  });
+  const childStdout = JSON.parse(
+    await readFile(join(root, "stdout-ino"), "utf8")
+  ) as { readonly dev: number; readonly ino: number };
+  expect(childStdout).toEqual({ dev: stdoutStat.dev, ino: stdoutStat.ino });
+});

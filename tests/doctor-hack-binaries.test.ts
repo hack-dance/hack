@@ -473,6 +473,56 @@ test("inspectHackBinaries redacts symlinked home paths and checkMcpHackConfigs r
   }
 });
 
+test("inspectHackBinaries preserves argv[0] when probing version-manager dispatcher shims", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-shim-"));
+  try {
+    const bin1 = join(root, "bin1");
+    const shims = join(root, "shims");
+    const dispatcherDir = join(root, "dispatcher");
+    const currentBin = await writeFakeHackBinary({
+      dir: bin1,
+      version: "0.5.0",
+    });
+
+    await mkdir(shims, { recursive: true });
+    await mkdir(dispatcherDir, { recursive: true });
+    const dispatcher = join(dispatcherDir, "mise");
+    await writeFile(
+      dispatcher,
+      [
+        "#!/bin/sh",
+        'case "${0##*/}" in',
+        "  hack) printf 'hack 0.4.4\\n' ;;",
+        "  *) printf '2026.10.8 macos-arm64\\n' ;;",
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+    await symlink(dispatcher, join(shims, "hack"));
+
+    const inspection = await inspectHackBinaries({
+      path: [bin1, shims].join(delimiter),
+      hackHome: join(root, "hack-home"),
+      userHome: root,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+
+    expect(inspection.check.status).toBe("warn");
+    expect(inspection.report.olderCount).toBe(1);
+    expect(inspection.report.pathBinaries).toHaveLength(2);
+    expect(inspection.report.pathBinaries[1]).toMatchObject({
+      path: "~/shims/hack",
+      version: "0.4.4",
+      older: true,
+      current: false,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("hack doctor --json warns and names both versions when an older hack is second on PATH", async () => {
   const root = await mkdtemp(join(tmpdir(), "hack-doctor-cli-bins-"));
   try {

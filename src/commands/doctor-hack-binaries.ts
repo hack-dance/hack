@@ -217,7 +217,9 @@ async function defaultProbeHackVersion(opts: {
   }
   // Every Hack release exits early on `--version` before touching HACK_HOME or
   // starting migrations; HACK_DAEMON_AUTOSTART_DISABLE=1 also guards autostart.
-  // Execute the vetted realpath directly to close the symlink retarget TOCTOU gap.
+  // Execute the vetted original path (not the resolved realpath) so
+  // version-manager shims (mise, asdf, Volta) preserve argv[0] and dispatch to
+  // `hack` instead of printing the dispatcher's own version.
   const env: Record<string, string> = {
     PATH: opts.pathEnv,
     HACK_DAEMON_AUTOSTART_DISABLE: "1",
@@ -227,7 +229,7 @@ async function defaultProbeHackVersion(opts: {
   if (opts.userHome) {
     env.HOME = opts.userHome;
   }
-  const result = await exec([opts.realpath, "--version"], {
+  const result = await exec([opts.path, "--version"], {
     stdin: "ignore",
     env,
     timeoutMs: VERSION_PROBE_TIMEOUT_MS,
@@ -400,6 +402,9 @@ async function discoverPathHackBinaries(opts: {
     readonly resolved: string;
   }[] = [];
 
+  // Deduplicating and caching by realpath assumes every discovered entry here
+  // is invoked under the `hack` basename (so symlinks pointing at the same
+  // version-manager dispatcher all dispatch to `hack`).
   for (const dir of directories) {
     const candidate = join(dir, "hack");
     const info = await stat(candidate).catch(() => null);

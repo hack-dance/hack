@@ -14,7 +14,6 @@ export type StopKillTimeoutEntry = {
 };
 
 const DOCKER_EVENTS_TIMEOUT_MS = 2000;
-const DOCKER_EVENTS_WINDOW_PADDING_SECONDS = 2;
 const NATIVE_RUN_ID_PATTERN = /^[a-f0-9]{32}$/;
 const MAX_SHUTDOWN_JSON_BYTES = 256 * 1024;
 const MAX_NATIVE_STATE_JSON_BYTES = 1024 * 1024;
@@ -112,6 +111,40 @@ function parseDockerEventLine(rawLine: string): ParsedDockerEvent | null {
   };
 }
 
+function isWithinEventWindow(opts: {
+  readonly gracefulNano: number;
+  readonly killNano: number;
+  readonly sinceNano: number | null;
+  readonly untilNano: number | null;
+}): boolean {
+  if (opts.killNano < opts.gracefulNano) {
+    return false;
+  }
+  if (opts.sinceNano !== null && opts.gracefulNano < opts.sinceNano) {
+    return false;
+  }
+  if (opts.untilNano !== null && opts.killNano > opts.untilNano) {
+    return false;
+  }
+  return true;
+}
+
+function isTrackableKillEvent(
+  event: ParsedDockerEvent,
+  serviceFilter: string | undefined
+): event is ParsedDockerEvent & {
+  readonly signal: string;
+  readonly timeNano: number;
+} {
+  return (
+    event.action === "kill" &&
+    event.service.length > 0 &&
+    (serviceFilter === undefined || event.service === serviceFilter) &&
+    event.signal !== null &&
+    event.timeNano !== null
+  );
+}
+
 /**
  * Correlate `docker events --format '{{json .}}'` lines for a Compose project
  * stop window. A container reached the kill timeout when Docker sent a
@@ -124,11 +157,17 @@ export function parseDockerStopKillTimeouts(opts: {
   readonly stdout: string;
   readonly service?: string;
   readonly containerIds?: readonly string[];
+  readonly sinceMs?: number;
+  readonly untilMs?: number;
 }): StopKillTimeoutEntry[] {
   const allowedIds =
     opts.containerIds && opts.containerIds.length > 0
       ? new Set(opts.containerIds)
       : null;
+  const sinceNano =
+    opts.sinceMs !== undefined ? Math.floor(opts.sinceMs * 1_000_000) : null;
+  const untilNano =
+    opts.untilMs !== undefined ? Math.ceil(opts.untilMs * 1_000_000) : null;
   const lastGracefulKillByContainer = new Map<string, number>();
   const maxWaitByService = new Map<string, number>();
 
@@ -141,13 +180,7 @@ export function parseDockerStopKillTimeouts(opts: {
       lastGracefulKillByContainer.delete(event.containerId);
       continue;
     }
-    if (
-      event.action !== "kill" ||
-      !event.service ||
-      (opts.service !== undefined && event.service !== opts.service) ||
-      !event.signal ||
-      event.timeNano === null
-    ) {
+    if (!isTrackableKillEvent(event, opts.service)) {
       continue;
     }
     if (!isSigkillSignal(event.signal)) {
@@ -156,15 +189,24 @@ export function parseDockerStopKillTimeouts(opts: {
     }
     const gracefulNano = lastGracefulKillByContainer.get(event.containerId);
     lastGracefulKillByContainer.delete(event.containerId);
-    if (gracefulNano !== undefined && event.timeNano >= gracefulNano) {
-      const waitMs = Math.max(
-        0,
-        Math.round((event.timeNano - gracefulNano) / 1_000_000)
-      );
-      const previous = maxWaitByService.get(event.service);
-      if (previous === undefined || waitMs > previous) {
-        maxWaitByService.set(event.service, waitMs);
-      }
+    if (
+      gracefulNano === undefined ||
+      !isWithinEventWindow({
+        gracefulNano,
+        killNano: event.timeNano,
+        sinceNano,
+        untilNano,
+      })
+    ) {
+      continue;
+    }
+    const waitMs = Math.max(
+      0,
+      Math.round((event.timeNano - gracefulNano) / 1_000_000)
+    );
+    const previous = maxWaitByService.get(event.service);
+    if (previous === undefined || waitMs > previous) {
+      maxWaitByService.set(event.service, waitMs);
     }
   }
 
@@ -215,11 +257,7 @@ export async function collectComposeKillTimeouts(opts: {
   if (!opts.composeProject) {
     return [];
   }
-  const windowSeconds = Math.max(
-    1,
-    Math.ceil(Math.max(0, opts.untilMs - opts.sinceMs) / 1000) +
-      DOCKER_EVENTS_WINDOW_PADDING_SECONDS
-  );
+  const effectiveUntilMs = Math.max(opts.untilMs, opts.sinceMs);
   const run = opts.executeDocker ?? exec;
   const definedEnv = toDefinedEnv(opts.env);
   try {
@@ -228,9 +266,9 @@ export async function collectComposeKillTimeouts(opts: {
         "docker",
         "events",
         "--since",
-        `${windowSeconds}s`,
+        new Date(opts.sinceMs).toISOString(),
         "--until",
-        "0s",
+        new Date(effectiveUntilMs).toISOString(),
         "--filter",
         "type=container",
         "--filter",
@@ -252,6 +290,8 @@ export async function collectComposeKillTimeouts(opts: {
       stdout: result.stdout,
       service: opts.service,
       containerIds: opts.containerIds,
+      sinceMs: opts.sinceMs,
+      untilMs: effectiveUntilMs,
     });
   } catch {
     return [];

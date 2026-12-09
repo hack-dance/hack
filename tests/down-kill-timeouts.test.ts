@@ -194,18 +194,37 @@ test("parseDockerStopKillTimeouts correlates graceful stop signal to SIGKILL and
   ).toEqual([{ service: "worker", waitMs: 5000 }]);
 });
 
-test("collectComposeKillTimeouts pads the query window and fails closed to empty on errors", async () => {
+test("collectComposeKillTimeouts queries exact RFC3339 bounds, excludes earlier stop timeouts, and fails closed on errors", async () => {
   const seenCommands: string[][] = [];
-  const baseNano = 1_775_000_000_000_000_000;
+  const sinceMs = 1_775_000_000_250;
+  const untilMs = 1_775_000_010_750;
+  const baseNano = 1_775_000_000_300_000_000;
+  const earlierNano = 1_774_999_998_500_000_000;
   const entries = await collectComposeKillTimeouts({
     composeProject: "demo-app",
-    sinceMs: 1_775_000_000_250,
-    untilMs: 1_775_000_010_750,
+    sinceMs,
+    untilMs,
     executeDocker: async (cmd) => {
       seenCommands.push([...cmd]);
       return {
         exitCode: 0,
         stdout: [
+          // Historical timeout from a previous `hack down` before `sinceMs` must be excluded.
+          dockerEventLine({
+            id: "ctr-prior",
+            action: "kill",
+            service: "stale-worker",
+            signal: "15",
+            timeNano: earlierNano,
+          }),
+          dockerEventLine({
+            id: "ctr-prior",
+            action: "kill",
+            service: "stale-worker",
+            signal: "9",
+            timeNano: earlierNano + 1_000_000_000,
+          }),
+          // In-window timeout from this `hack down` is kept.
           dockerEventLine({
             id: "ctr-1",
             action: "kill",
@@ -231,9 +250,9 @@ test("collectComposeKillTimeouts pads the query window and fails closed to empty
       "docker",
       "events",
       "--since",
-      "13s",
+      new Date(sinceMs).toISOString(),
       "--until",
-      "0s",
+      new Date(untilMs).toISOString(),
       "--filter",
       "type=container",
       "--filter",
@@ -453,103 +472,96 @@ async function runDownWithStubDocker(opts: {
     ].join("\n")
   );
 
-  const baseNano = 1_775_000_000_000_000_000;
-  const eventsPayload = opts.emitKillTimeout
-    ? [
-        dockerEventLine({
-          id: "ctr-web",
-          action: "kill",
-          service: "web",
-          signal: "15",
-          timeNano: baseNano,
-        }),
-        dockerEventLine({
-          id: "ctr-web",
-          action: "die",
-          service: "web",
-          timeNano: baseNano + 100_000_000,
-        }),
-        dockerEventLine({
-          id: "ctr-worker",
-          action: "kill",
-          service: "worker",
-          signal: "15",
-          timeNano: baseNano,
-        }),
-        dockerEventLine({
-          id: "ctr-worker",
-          action: "kill",
-          service: "worker",
-          signal: "9",
-          timeNano: baseNano + 10_045_000_000,
-        }),
-        dockerEventLine({
-          id: "ctr-worker",
-          action: "stop",
-          service: "worker",
-          timeNano: baseNano + 10_060_000_000,
-        }),
-      ].join("\n")
-    : [
-        dockerEventLine({
-          id: "ctr-web",
-          action: "kill",
-          service: "web",
-          signal: "15",
-          timeNano: baseNano,
-        }),
-        dockerEventLine({
-          id: "ctr-web",
-          action: "die",
-          service: "web",
-          timeNano: baseNano + 100_000_000,
-        }),
-      ].join("\n");
-
   const eventsFile = join(root, "docker-events.jsonl");
   const stateFile = join(root, "down-called.flag");
-  await writeFile(eventsFile, `${eventsPayload}\n`);
 
   const dockerStub = join(binDir, "docker");
   await writeFile(
     dockerStub,
-    `#!/bin/sh
-set -eu
-if [ "$1" = "info" ]; then
-  echo "stub-daemon-id"
-  exit 0
-fi
-if [ "$1" = "events" ]; then
-  cat ${JSON.stringify(eventsFile)}
-  exit 0
-fi
-if [ "$1" = "compose" ]; then
-  for arg in "$@"; do
-    if [ "$arg" = "down" ]; then
-      touch ${JSON.stringify(stateFile)}
-      exit 0
-    fi
-    if [ "$arg" = "ps" ]; then
-      if [ ! -f ${JSON.stringify(stateFile)} ]; then
-        printf '{"Service":"web","State":"running","Name":"demo-app-web-1"}\\n'
-        printf '{"Service":"worker","State":"running","Name":"demo-app-worker-1"}\\n'
-      fi
-      exit 0
-    fi
-  done
-  exit 0
-fi
-if [ "$1" = "ps" ]; then
-  if [ ! -f ${JSON.stringify(stateFile)} ]; then
-    printf 'ctr-web\\tdemo-app\\tweb\\t%s\\trunning\\n' ${JSON.stringify(hackDir)}
-    printf 'ctr-worker\\tdemo-app\\tworker\\t%s\\trunning\\n' ${JSON.stringify(hackDir)}
-  fi
-  exit 0
-fi
-if [ "$1" = "network" ] && [ "$2" = "ls" ]; then
-  exit 0
-fi
-exit 0
+    `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+
+const args = process.argv.slice(2);
+const eventsFile = ${JSON.stringify(eventsFile)};
+const stateFile = ${JSON.stringify(stateFile)};
+const hackDir = ${JSON.stringify(hackDir)};
+const emitKillTimeout = ${JSON.stringify(opts.emitKillTimeout)};
+
+function eventLine(e) {
+  return JSON.stringify({
+    Type: "container",
+    Action: e.action,
+    id: e.id,
+    Actor: {
+      ID: e.id,
+      Attributes: {
+        "com.docker.compose.project": "demo-app",
+        "com.docker.compose.service": e.service,
+        ...(e.signal !== undefined ? { signal: e.signal } : {}),
+      },
+    },
+    time: Math.floor(e.timeNano / 1_000_000_000),
+    timeNano: e.timeNano,
+  });
+}
+
+if (args[0] === "info") {
+  console.log("stub-daemon-id");
+  process.exit(0);
+}
+if (args[0] === "events") {
+  if (existsSync(eventsFile)) {
+    process.stdout.write(readFileSync(eventsFile, "utf8"));
+  }
+  process.exit(0);
+}
+if (args[0] === "compose") {
+  if (args.includes("down")) {
+    const startMs = Date.now() + 10;
+    await Bun.sleep(260);
+    const startNano = startMs * 1_000_000;
+    const priorNano = (startMs - 5000) * 1_000_000;
+    const lines = emitKillTimeout
+      ? [
+          // Historical timeout before this hack down window must be excluded.
+          eventLine({ id: "ctr-prior", action: "kill", service: "prior-worker", signal: "15", timeNano: priorNano }),
+          eventLine({ id: "ctr-prior", action: "kill", service: "prior-worker", signal: "9", timeNano: priorNano + 1_000_000_000 }),
+          // Polite service exits on SIGTERM.
+          eventLine({ id: "ctr-web", action: "kill", service: "web", signal: "15", timeNano: startNano }),
+          eventLine({ id: "ctr-web", action: "die", service: "web", timeNano: startNano + 20_000_000 }),
+          // Stubborn service hits the kill timeout inside this down window.
+          eventLine({ id: "ctr-worker", action: "kill", service: "worker", signal: "15", timeNano: startNano }),
+          eventLine({ id: "ctr-worker", action: "kill", service: "worker", signal: "9", timeNano: startNano + 220_000_000 }),
+          eventLine({ id: "ctr-worker", action: "stop", service: "worker", timeNano: startNano + 230_000_000 }),
+        ]
+      : [
+          eventLine({ id: "ctr-web", action: "kill", service: "web", signal: "15", timeNano: startNano }),
+          eventLine({ id: "ctr-web", action: "die", service: "web", timeNano: startNano + 20_000_000 }),
+        ];
+    writeFileSync(eventsFile, lines.join("\\n") + "\\n");
+    writeFileSync(stateFile, "down\\n");
+    process.exit(0);
+  }
+  if (args.includes("ps")) {
+    if (!existsSync(stateFile)) {
+      console.log('{"Service":"web","State":"running","Name":"demo-app-web-1"}');
+      console.log('{"Service":"worker","State":"running","Name":"demo-app-worker-1"}');
+    }
+    process.exit(0);
+  }
+  process.exit(0);
+}
+if (args[0] === "ps") {
+  if (!existsSync(stateFile)) {
+    console.log(\`ctr-web\\tdemo-app\\tweb\\t\${hackDir}\\trunning\`);
+    console.log(\`ctr-worker\\tdemo-app\\tworker\\t\${hackDir}\\trunning\`);
+  }
+  process.exit(0);
+}
+if (args[0] === "network" && args[1] === "ls") {
+  process.exit(0);
+}
+process.exit(0);
 `
   );
   await chmod(dockerStub, 0o755);
@@ -613,14 +625,15 @@ test("hack down --json and human output report services that hit the kill timeou
   expect(payload.ok).toBe(true);
   expect(payload.data.action).toBe("down");
   expect(payload.data.killTimeouts).toEqual([
-    { service: "worker", waitMs: 10_045 },
+    { service: "worker", waitMs: 220 },
   ]);
 
   const humanRun = await runDownWithStubDocker({ emitKillTimeout: true });
   expect(humanRun.exitCode).toBe(0);
   const combined = `${humanRun.stdout}\n${humanRun.stderr}`;
   expect(combined).toContain("kill timeout");
-  expect(combined).toContain("worker (10.0s)");
+  expect(combined).toContain("worker (0.2s)");
+  expect(combined).not.toContain("prior-worker");
   expect(combined).toContain("did not exit on its stop signal");
 }, 30_000);
 

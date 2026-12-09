@@ -1222,18 +1222,23 @@ type DownContext = {
 
 async function downContext(input: LifecycleInput): Promise<DownContext> {
   const startedAt = performance.now();
-  // A saved run that cannot be read names no services or run id; the stop or
-  // recovery then reports that run itself.
+  if (!input.options.json) {
+    const run = await nativeAuthoredSelectedRun(input.scope).catch(() => null);
+    return { startedAt, running: [], run };
+  }
+  // A saved run that cannot be read names no services; the stop or recovery
+  // then reports that run itself.
   const saved = await (input.seams.savedRun ?? loadNativeAuthoredProjectRun)(
     input.scope
   ).catch(() => null);
-  const run = saved?.record.receipt.review.provenance.run ?? null;
+  const run =
+    saved?.record?.receipt?.review?.provenance?.run ??
+    (await nativeAuthoredSelectedRun(input.scope).catch(() => null));
   return {
     startedAt,
-    running:
-      input.options.json && saved
-        ? nativeAuthoredRunningServices(saved.record.receipt.readiness)
-        : [],
+    running: saved
+      ? nativeAuthoredRunningServices(saved.record.receipt.readiness)
+      : [],
     run,
   };
 }

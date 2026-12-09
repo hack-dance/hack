@@ -77,6 +77,12 @@ const DEFAULT_EGRESS_DNS_RESOLVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
 pub const OWNER_TOKEN_LABEL: &str = "hack-local.owner";
 /// Required Unix permission bits for bridged Unix sockets (`CAP_SOCKETS`).
 pub const BRIDGED_SOCKET_MODE: u32 = 0o600;
+/// Default guest `RLIMIT_NOFILE` passed to `krun_set_rlimits` (`"<linux_rlimit_id>=<soft>:<hard>"`).
+///
+/// Linux `RLIMIT_NOFILE` is resource ID `7` (note: distinct from macOS's `8`).
+/// Raising the guest soft/hard limit to 65536 prevents `EMFILE` during concurrent
+/// `bun install`, build, and dev-server file-descriptor bursts.
+pub const DEFAULT_GUEST_NOFILE_RLIMIT: &str = "7=65536:65536";
 
 /// Maximum machine name length in ASCII characters.
 pub const MAX_MACHINE_NAME_LEN: usize = 64;
@@ -1701,6 +1707,12 @@ pub fn build_vm_config(
             host_path: vol.host_path.clone(),
         })
         .collect();
+    let mut read_only_share_tags: Vec<String> = spec
+        .volumes
+        .iter()
+        .filter(|vol| vol.readonly)
+        .map(|vol| vol.tag.clone())
+        .collect();
     if spec.rosetta
         && Path::new(HOST_ROSETTA_DIR).is_dir()
         && !shares.iter().any(|share| share.tag == "rosetta")
@@ -1709,6 +1721,7 @@ pub fn build_vm_config(
             tag: "rosetta".to_owned(),
             host_path: PathBuf::from(HOST_ROSETTA_DIR),
         });
+        read_only_share_tags.push("rosetta".to_owned());
     }
 
     let data_dir = spec.effective_data_dir(machine_dir);
@@ -1778,6 +1791,7 @@ pub fn build_vm_config(
         root_dir: Some(effective_rootfs_dir.to_path_buf()),
         disks,
         shares,
+        read_only_share_tags,
         share_umask: DEFAULT_SHARE_UMASK,
         vsock_bridges,
         tsi_features,
@@ -1791,7 +1805,7 @@ pub fn build_vm_config(
             ],
             env: Vec::new(),
             workdir: "/".to_owned(),
-            rlimits: Vec::new(),
+            rlimits: vec![DEFAULT_GUEST_NOFILE_RLIMIT.to_owned()],
         },
         control_socket: Some(control_sock),
         disable_implicit_init: true,
@@ -2498,8 +2512,8 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             control_sock: control_sock.clone(),
             libkrun_path: options.libkrun_path.clone(),
         };
-        write_machine_name_marker(&data_dir, &spec.name)?;
-        write_agent_config_file(&data_dir, &spec)?;
+        // `name` and `agent.config.json` were already written atomically before
+        // spawning the worker while holding `.machine.lock` (and `spec` is immutable).
         write_disk_formatted_markers(&data_dir, &bootstrap)?;
         write_agent_runtime_markers(&data_dir, worker_pid, worker_start_token)?;
         write_atomic_json_file(&machine_dir.join("state.json"), &state, 0o600)?;
@@ -2532,6 +2546,22 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     }
 }
 
+/// Seed `name` and `agent.config.json` in `data_dir` only if they are missing.
+///
+/// Normal `start_machine` launches write both files atomically before spawning
+/// the worker; skipping redundant rewrites here avoids a concurrent atomic
+/// rename race and extra disk fsyncs on every cold boot while preserving
+/// standalone `--internal-vmm-machine-worker` launches.
+fn ensure_worker_metadata_markers(data_dir: &Path, spec: &MachineSpec) -> Result<(), VmmError> {
+    if !data_dir.join("name").is_file() {
+        write_machine_name_marker(data_dir, &spec.name)?;
+    }
+    if !data_dir.join("agent.config.json").is_file() {
+        write_agent_config_file(data_dir, spec)?;
+    }
+    Ok(())
+}
+
 /// Entrypoint for `--internal-vmm-machine-worker --machine-dir <dir> --libkrun <path>`.
 pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(), VmmError> {
     let _ = validate_absolute_host_path("machine_dir", machine_dir)?;
@@ -2542,8 +2572,7 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
         source,
     })?;
     let _vm_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
-    write_machine_name_marker(&data_dir, &spec.name)?;
-    write_agent_config_file(&data_dir, &spec)?;
+    ensure_worker_metadata_markers(&data_dir, &spec)?;
     let watched_shares: Vec<crate::fs_watch::WatchedShare> = spec
         .volumes
         .iter()
@@ -3561,6 +3590,90 @@ mod tests {
         assert!(lock_path.is_file());
         let _reacquired =
             DirectoryLock::try_acquire(&data_dir, "vm.lock").expect("reacquire after drop");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_vm_config_sets_guest_nofile_rlimit_and_readonly_share_tags() {
+        let root = short_temp_dir("hvm-ro");
+        let rw_dir = root.join("rw");
+        let ro_dir = root.join("ro");
+        let rootfs = root.join("rootfs");
+        fs::create_dir_all(&rw_dir).unwrap();
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+
+        let mut req = base_create_req(&root, "rlimit-ro");
+        req.rootfs = Some(rootfs.clone());
+        req.rosetta = false;
+        req.volumes = vec![
+            VolumeArg {
+                host_path: rw_dir,
+                guest_path: "/workspace".to_owned(),
+                readonly: false,
+            },
+            VolumeArg {
+                host_path: ro_dir,
+                guest_path: "/certs".to_owned(),
+                readonly: true,
+            },
+        ];
+        let spec = create_machine(&req).unwrap();
+        let ro_tag = spec
+            .volumes
+            .iter()
+            .find(|v| v.readonly)
+            .map(|v| v.tag.clone())
+            .expect("readonly volume tag assigned");
+        let machine_dir = root.join("machines/rlimit-ro");
+        let vm_cfg = build_vm_config(&spec, &machine_dir, &rootfs).expect("build_vm_config");
+
+        assert_eq!(
+            vm_cfg.agent_launch.rlimits,
+            vec![DEFAULT_GUEST_NOFILE_RLIMIT.to_owned()]
+        );
+        assert_eq!(vm_cfg.read_only_share_tags, vec![ro_tag.clone()]);
+
+        // When rosetta is enabled and present on the host, its share is also marked read-only.
+        let mut rosetta_spec = spec;
+        rosetta_spec.rosetta = true;
+        let rosetta_cfg =
+            build_vm_config(&rosetta_spec, &machine_dir, &rootfs).expect("build_vm_config rosetta");
+        if rosetta_cfg.shares.iter().any(|s| s.tag == "rosetta") {
+            assert_eq!(
+                rosetta_cfg.read_only_share_tags,
+                vec![ro_tag, "rosetta".to_owned()]
+            );
+        } else {
+            assert_eq!(rosetta_cfg.read_only_share_tags, vec![ro_tag]);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_worker_metadata_markers_seeds_missing_and_skips_existing() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = short_temp_dir("hvm-meta");
+        let req = base_create_req(&root, "meta1");
+        let spec = create_machine(&req).unwrap();
+        let data_dir = root.join("fresh-data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        ensure_worker_metadata_markers(&data_dir, &spec).expect("seed missing markers");
+        let name_path = data_dir.join("name");
+        let cfg_path = data_dir.join("agent.config.json");
+        assert!(name_path.is_file());
+        assert!(cfg_path.is_file());
+
+        let name_ino_before = fs::metadata(&name_path).unwrap().ino();
+        let cfg_ino_before = fs::metadata(&cfg_path).unwrap().ino();
+
+        // Second call must be a no-op (no atomic temp+rename replacing the inode).
+        ensure_worker_metadata_markers(&data_dir, &spec).expect("skip existing markers");
+        assert_eq!(fs::metadata(&name_path).unwrap().ino(), name_ino_before);
+        assert_eq!(fs::metadata(&cfg_path).unwrap().ino(), cfg_ino_before);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

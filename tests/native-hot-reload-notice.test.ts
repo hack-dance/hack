@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test";
 import {
   NATIVE_HOT_RELOAD_FORCED_COST,
+  NATIVE_HOT_RELOAD_SETTING,
+  NATIVE_HOT_RELOAD_SKIP_SETTING,
+  nativeHotReloadEnvironment,
   nativeHotReloadNoticeFromPool,
   parseNativeHotReloadNotice,
+  parseNativeHotReloadSkip,
   renderNativeHotReloadNotice,
 } from "../src/backends/native-hot-reload-notice.ts";
 
@@ -73,4 +77,49 @@ test("HACK-2409: off by setting and forced on each say what was chosen", () => {
   // The user who forces it is told the cost of the choice.
   expect(forced).toContain(NATIVE_HOT_RELOAD_FORCED_COST);
   expect(forced).toContain("30 seconds");
+});
+
+test("HACK-3322: HACK_NATIVE_HOT_RELOAD_SKIP validates literal rules and forwards only on runtime up", () => {
+  expect(parseNativeHotReloadSkip(undefined)).toBeNull();
+  expect(parseNativeHotReloadSkip("")).toBeNull();
+  expect(
+    parseNativeHotReloadSkip(
+      " /build , dist, !apps/web/dist , !.cache/generated/ "
+    )
+  ).toBe("/build,dist,!apps/web/dist,!.cache/generated/");
+
+  expect(
+    nativeHotReloadEnvironment(["runtime", "up"], {
+      [NATIVE_HOT_RELOAD_SETTING]: "on",
+      [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build, target",
+    })
+  ).toEqual({
+    [NATIVE_HOT_RELOAD_SETTING]: "on",
+    [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build,target",
+  });
+
+  expect(
+    nativeHotReloadEnvironment(["runtime", "status"], {
+      [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build",
+    })
+  ).toEqual({});
+
+  for (const refused of [
+    " ",
+    ",",
+    "dist,",
+    "dist,,build",
+    "!",
+    "/",
+    "./",
+    "..",
+    "a/../b",
+    "a//b",
+    "*.log",
+    "foo?.ts",
+    "a\\b",
+    "a\nb",
+  ]) {
+    expect(() => parseNativeHotReloadSkip(refused)).toThrow();
+  }
 });

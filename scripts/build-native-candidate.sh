@@ -208,6 +208,7 @@ if [ "$with_vmm" = true ]; then
       vmm_provider_archive="$vmm_provider_out/hack-vmm-provider-0.1.0-darwin-arm64.tar.gz"
       vmm_provider_sha=$(awk '{print $1}' "$vmm_provider_archive.sha256")
       bun scripts/stage-vmm-libraries.ts "$vmm_provider_archive" "$vmm_provider_sha" "$vmm_stage"
+      bash scripts/check-pinned-agent-rootfs.sh "$vmm_stage/agent-rootfs.tar.gz"
       rm -rf "$vmm_provider_work"
     else
       rm -rf "$vmm_provider_work"

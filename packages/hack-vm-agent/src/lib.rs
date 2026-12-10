@@ -178,6 +178,7 @@ pub struct Agent {
     shutdown_wake: Option<WakePipe>,
     supervisor_wake: Option<WakePipe>,
     supervisor_wakeups: AtomicU64,
+    idle_read_wakeups: AtomicU64,
     system: Arc<dyn SystemOps>,
     bootstrap: Arc<dyn BootstrapOps>,
     containers: Arc<dyn ContainerOps>,
@@ -215,6 +216,7 @@ impl Agent {
             shutdown_wake: WakePipe::new(),
             supervisor_wake: WakePipe::new(),
             supervisor_wakeups: AtomicU64::new(0),
+            idle_read_wakeups: AtomicU64::new(0),
             system,
             bootstrap: Arc::new(OsBootstrap),
             containers: Arc::new(OsContainerRuntime::default()),
@@ -855,6 +857,7 @@ struct FdExchange<'a> {
     fd: BorrowedFd<'a>,
     deadline: Instant,
     shutdown: Option<&'a AtomicBool>,
+    shutdown_wake: Option<RawFd>,
 }
 
 impl FdExchange<'_> {
@@ -871,19 +874,51 @@ impl FdExchange<'_> {
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or(io::ErrorKind::TimedOut)?;
-            let mut pfd = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events,
-                revents: 0,
-            };
-            let max_slice_ms = if self.shutdown.is_some() {
-                50u128
+            let ready = if let (Some(shutdown), Some(wake_fd)) = (self.shutdown, self.shutdown_wake)
+            {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: self.fd.as_raw_fd(),
+                        events,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let ms = remaining
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(i32::MAX as u128) as i32;
+                // SAFETY: `self.fd` and `wake_fd` remain live across `poll(2)` and `pfds` is valid.
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ms) };
+                if rc > 0
+                    && (pfds[1].revents & libc::POLLIN) != 0
+                    && shutdown.load(Ordering::Acquire)
+                {
+                    return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+                }
+                if rc > 0 && pfds[0].revents == 0 {
+                    continue;
+                }
+                rc
             } else {
-                i32::MAX as u128
+                let mut pfd = libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events,
+                    revents: 0,
+                };
+                let max_slice_ms = if self.shutdown.is_some() {
+                    50u128
+                } else {
+                    i32::MAX as u128
+                };
+                let ms = remaining.as_nanos().div_ceil(1_000_000).min(max_slice_ms) as i32;
+                // SAFETY: `self.fd` is a live borrowed socket fd and `pfd` is a valid single-element array.
+                unsafe { libc::poll(&mut pfd, 1, ms) }
             };
-            let ms = remaining.as_nanos().div_ceil(1_000_000).min(max_slice_ms) as i32;
-            // SAFETY: `self.fd` is a live borrowed socket fd and `pfd` is a valid single-element array.
-            let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
             if ready == 0 {
                 continue;
             }
@@ -907,6 +942,67 @@ impl FdExchange<'_> {
                 io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
             ) {
                 return Err(err);
+            }
+        }
+    }
+}
+
+/// Block indefinitely until `fd` is readable (data or peer disconnect) or `agent` triggers
+/// shutdown via its [`WakePipe`]. Eliminates periodic timer wakeups on idle persistent
+/// control-plane connections (such as the host `fs_watch` session).
+fn wait_idle_read_or_shutdown(fd: BorrowedFd<'_>, agent: &Agent) -> bool {
+    loop {
+        if agent.is_shutting_down() {
+            return false;
+        }
+        if let Some(wake) = &agent.shutdown_wake {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake.read_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `fd` is live for this call and `wake` is owned by `agent`.
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            agent.idle_read_wakeups.fetch_add(1, Ordering::Relaxed);
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            if agent.is_shutting_down() {
+                return false;
+            }
+            if pfds[0].revents != 0 {
+                return true;
+            }
+        } else {
+            let mut pfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `fd` is live for this call and `pfd` is a valid single-element array.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 250) };
+            agent.idle_read_wakeups.fetch_add(1, Ordering::Relaxed);
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            if agent.is_shutting_down() {
+                return false;
+            }
+            if ready > 0 && pfd.revents != 0 {
+                return true;
             }
         }
     }
@@ -974,10 +1070,12 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
     if agent.is_shutting_down() {
         return;
     }
+    let shutdown_wake = agent.shutdown_wake.as_ref().map(WakePipe::read_fd);
     let mut io = FdExchange {
         fd,
         deadline: Instant::now() + Duration::from_secs(10),
         shutdown: Some(&agent.shutdown),
+        shutdown_wake,
     };
     let Ok(Frame {
         channel: 0,
@@ -1025,8 +1123,13 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
         return;
     }
     let mut last = 0;
+    let mut persistent_notify = false;
     loop {
-        if agent.is_shutting_down() {
+        if persistent_notify {
+            if !wait_idle_read_or_shutdown(fd, agent) {
+                return;
+            }
+        } else if agent.is_shutting_down() {
             return;
         }
         io.deadline = Instant::now() + Duration::from_secs(10);
@@ -1047,6 +1150,9 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
         let reply = if required != 0 && (version < 2 || capabilities & required != required) {
             Response::Invalid {}
         } else {
+            if matches!(message, Request::InvalidatePaths { .. }) {
+                persistent_notify = true;
+            }
             agent.dispatch(message)
         };
         let shutting_down = matches!(reply, Response::ShuttingDown {});
@@ -2001,6 +2107,7 @@ mod tests {
                 fd: stream.as_fd(),
                 deadline: Instant::now() + Duration::from_secs(2),
                 shutdown: None,
+                shutdown_wake: None,
             };
             write_frame(
                 &mut io,
@@ -2081,5 +2188,121 @@ mod tests {
         assert_eq!(fs::read_to_string(&idle_poll).unwrap(), "50\n");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_persistent_session_has_zero_poll_wakeups_and_wakes_immediately_on_shutdown() {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let system = Arc::new(TestSystemOps {
+            proc_root: PathBuf::from("/proc"),
+        });
+        let agent = Arc::new(Agent::new(
+            "12345678-0000-4000-a000-000000000021".into(),
+            "12345678-0000-4000-a000-000000000022".into(),
+            "6.12.0".into(),
+            system,
+        ));
+        assert!(agent.shutdown_wake.is_some());
+
+        let server_agent = Arc::clone(&agent);
+        let server = thread::spawn(move || serve_fd(server_sock.as_fd(), &server_agent));
+
+        // Authenticate persistent session.
+        let mut client_io = FdExchange {
+            fd: client_sock.as_fd(),
+            deadline: Instant::now() + Duration::from_secs(2),
+            shutdown: None,
+            shutdown_wake: None,
+        };
+        write_frame(
+            &mut client_io,
+            0,
+            true,
+            &Request::Hello {
+                min: 1,
+                max: 2,
+                capabilities: AGENT_CAPABILITIES,
+            },
+        )
+        .unwrap();
+        let welcome: Frame<Response> = read_frame(&mut client_io).unwrap();
+        assert!(matches!(welcome.message, Response::Welcome { .. }));
+
+        // First InvalidatePaths promotes the session into persistent zero-wakeup idle mode.
+        write_frame(
+            &mut client_io,
+            1,
+            true,
+            &Request::InvalidatePaths {
+                mount_tag: "share-0".into(),
+                paths: vec!["src/app.ts".into()],
+            },
+        )
+        .unwrap();
+        let initial_reply: Frame<Response> = read_frame(&mut client_io).unwrap();
+        assert_eq!(initial_reply.message, Response::Unknown {});
+
+        // Sleep 250ms while the persistent session sits idle: zero periodic poll wakeups must occur.
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            agent.idle_read_wakeups.load(Ordering::Relaxed),
+            0,
+            "idle persistent session must block in poll(-1) without periodic timer wakeups"
+        );
+
+        // Sending a second request wakes the session once and serves it immediately.
+        write_frame(
+            &mut client_io,
+            2,
+            true,
+            &Request::InvalidatePaths {
+                mount_tag: "share-0".into(),
+                paths: vec!["src/app.ts".into()],
+            },
+        )
+        .unwrap();
+        let reply: Frame<Response> = read_frame(&mut client_io).unwrap();
+        assert_eq!(reply.message, Response::Unknown {});
+        assert_eq!(agent.idle_read_wakeups.load(Ordering::Relaxed), 1);
+
+        // Idle again, then trigger shutdown: WakePipe must wake serve_fd immediately.
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(agent.idle_read_wakeups.load(Ordering::Relaxed), 1);
+        let shutdown_start = Instant::now();
+        agent.trigger_shutdown();
+        server.join().unwrap();
+        assert!(
+            shutdown_start.elapsed() < Duration::from_millis(200),
+            "shutdown WakePipe should wake idle serve_fd immediately"
+        );
+        assert_eq!(agent.idle_read_wakeups.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn fd_exchange_wakes_immediately_from_long_deadline_via_shutdown_wake_pipe() {
+        let (server_sock, _client_sock) = UnixStream::pair().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakePipe::new().expect("wake pipe"));
+
+        let shutdown_ref = Arc::clone(&shutdown);
+        let wake_ref = Arc::clone(&wake);
+        let reader = thread::spawn(move || {
+            let mut io = FdExchange {
+                fd: server_sock.as_fd(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                shutdown: Some(&shutdown_ref),
+                shutdown_wake: Some(wake_ref.read_fd()),
+            };
+            let mut buf = [0u8; 8];
+            io.read(&mut buf)
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        shutdown.store(true, Ordering::Release);
+        wake.signal();
+        let err = reader.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

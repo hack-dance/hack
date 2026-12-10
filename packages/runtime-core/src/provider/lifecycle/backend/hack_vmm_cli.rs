@@ -218,6 +218,9 @@ fn build_command(
     if crate::provider::hot_reload::Choice::off(owner.hot_reload) {
         command.env("HACK_VMM_NO_HOT_RELOAD", "1");
     }
+    if let Some(skip) = owner.hot_reload_skip.as_deref() {
+        command.env(crate::provider::hot_reload::PROVIDER_SKIP_SWITCH, skip);
+    }
     command
 }
 
@@ -1234,7 +1237,25 @@ mod tests {
                 env[std::ffi::OsStr::new("SMOLVM_IDLE_RECLAIM")],
                 Some(std::ffi::OsStr::new(expected_idle.as_str()))
             );
+            assert!(
+                !env.contains_key(std::ffi::OsStr::new(
+                    crate::provider::hot_reload::PROVIDER_SKIP_SWITCH
+                )),
+                "skip override must be absent when owner.hot_reload_skip is None"
+            );
         }
+
+        owner.hot_reload_skip = Some("/build,target,!apps/web/dist".into());
+        let cmd = build_command(&candidate, &owner, Path::new("/tmp/hack-vmm"), None);
+        let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new(
+                crate::provider::hot_reload::PROVIDER_SKIP_SWITCH
+            ))
+            .copied()
+            .flatten(),
+            Some(std::ffi::OsStr::new("/build,target,!apps/web/dist"))
+        );
     }
 
     #[test]

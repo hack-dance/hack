@@ -1029,6 +1029,8 @@ const STORAGE_TOOL_PAYLOAD = [
   NATIVE_STORAGE_TOOL_MANIFEST,
 ] as const;
 
+const NATIVE_FIXTURE_PAYLOAD = [...PRERELEASE_PAYLOAD, ...VMM_PAYLOAD] as const;
+
 async function fixture(root: string) {
   const bundle = join(root, "bundle");
   // The storage tool packager requires the builder's private bundle directory.
@@ -1053,9 +1055,14 @@ async function fixture(root: string) {
     directory: bundle,
     sourceRevision: input.sourceRevision,
   });
+  for (const name of VMM_PAYLOAD) {
+    const mode = PAYLOAD_MODES[name] ?? 0o600;
+    await writeFile(join(bundle, name), `synthetic ${name}\n`, { mode });
+    await chmod(join(bundle, name), mode);
+  }
   await Bun.write(
     join(bundle, "SHA256SUMS"),
-    await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+    await renderChecksums({ root: bundle, names: NATIVE_FIXTURE_PAYLOAD })
   );
   return bundle;
 }
@@ -1079,7 +1086,11 @@ async function compilerFixture(bundle: string) {
     join(bundle, "SHA256SUMS"),
     await renderChecksums({
       root: bundle,
-      names: [...PRERELEASE_PAYLOAD, ...CONFIG_COMPILER_PAYLOAD],
+      names: [
+        ...PRERELEASE_PAYLOAD,
+        ...CONFIG_COMPILER_PAYLOAD,
+        ...VMM_PAYLOAD,
+      ],
     })
   );
 }
@@ -1097,7 +1108,12 @@ test("packages the compiler and both schemas beside the CLI", async () => {
         .map((entry) => entry.name)
         .sort()
     ).toEqual(
-      [...PRERELEASE_PAYLOAD, ...CONFIG_COMPILER_PAYLOAD, "SHA256SUMS"].sort()
+      [
+        ...PRERELEASE_PAYLOAD,
+        ...CONFIG_COMPILER_PAYLOAD,
+        ...VMM_PAYLOAD,
+        "SHA256SUMS",
+      ].sort()
     );
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -1122,6 +1138,7 @@ test("packages and extracts the supervisor extension with executable mode", asyn
           ...PRERELEASE_PAYLOAD,
           "hack-lifecycle-supervisor",
           ...CONFIG_COMPILER_PAYLOAD,
+          ...VMM_PAYLOAD,
         ],
       })
     );
@@ -1156,7 +1173,7 @@ test("packages and extracts the supervisor extension with executable mode", asyn
   }
 });
 
-test("packages and extracts the complete VMM payload with exact modes and refuses partial VMM sets", async () => {
+test("packages and extracts the complete VMM payload with exact modes and refuses partial or missing VMM sets", async () => {
   const root = await mkdtemp(join(tmpdir(), "hack-vmm-prerelease-package-"));
   try {
     const bundle = await fixture(root);
@@ -1166,11 +1183,6 @@ test("packages and extracts the complete VMM payload with exact modes and refuse
       "synthetic supervisor\n",
       { mode: 0o755 }
     );
-    for (const name of VMM_PAYLOAD) {
-      await writeFile(join(bundle, name), `synthetic ${name}\n`, {
-        mode: PAYLOAD_MODES[name] ?? 0o600,
-      });
-    }
     const allNames = [
       ...PRERELEASE_PAYLOAD,
       "hack-lifecycle-supervisor",
@@ -1222,7 +1234,30 @@ test("packages and extracts the complete VMM payload with exact modes and refuse
         bundle,
         output: join(root, "partial-vmm"),
       })
-    ).rejects.toThrow("Native VMM payload");
+    ).rejects.toThrow("complete VMM payload");
+
+    // Completely absent VMM group must also be refused for darwin-arm64 packaging.
+    for (const name of VMM_PAYLOAD) {
+      await rm(join(bundle, name), { force: true });
+    }
+    await Bun.write(
+      join(bundle, "SHA256SUMS"),
+      await renderChecksums({
+        root: bundle,
+        names: [
+          ...PRERELEASE_PAYLOAD,
+          "hack-lifecycle-supervisor",
+          ...CONFIG_COMPILER_PAYLOAD,
+        ],
+      })
+    );
+    await expect(
+      packagePrerelease({
+        plan: createPrereleasePlan(input),
+        bundle,
+        output: join(root, "missing-vmm"),
+      })
+    ).rejects.toThrow("complete VMM payload");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1238,6 +1273,7 @@ test("preserves the older complete compiler/project-schema pair", async () => {
       ...PRERELEASE_PAYLOAD,
       "hack-config-compiler",
       "hack.project.schema.json",
+      ...VMM_PAYLOAD,
     ];
     await Bun.write(
       join(bundle, "SHA256SUMS"),
@@ -1277,7 +1313,7 @@ for (const members of [
         join(bundle, "SHA256SUMS"),
         await renderChecksums({
           root: bundle,
-          names: [...PRERELEASE_PAYLOAD, ...members],
+          names: [...PRERELEASE_PAYLOAD, ...members, ...VMM_PAYLOAD],
         })
       );
       await expect(
@@ -1433,7 +1469,7 @@ test("refuses a storage tool manifest not bound to the witness or planned source
       );
       await Bun.write(
         join(bundle, "SHA256SUMS"),
-        await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+        await renderChecksums({ root: bundle, names: NATIVE_FIXTURE_PAYLOAD })
       );
       await expect(
         packagePrerelease({
@@ -1498,7 +1534,7 @@ test("packages complete metadata-bound archive and refuses replacement, tamperin
     }
     const members = await archiveMembers(join(output, plan.archive));
     expect(members.map((member) => member.name).sort()).toEqual(
-      [...PRERELEASE_PAYLOAD, "SHA256SUMS"].sort()
+      [...NATIVE_FIXTURE_PAYLOAD, "SHA256SUMS"].sort()
     );
     expect(members.every((member) => member.file)).toBe(true);
     await expect(packagePrerelease({ plan, bundle, output })).rejects.toThrow();
@@ -1541,7 +1577,7 @@ test("packages exactly the native payload members despite macOS source extended 
   const root = await mkdtemp(join(tmpdir(), "hack-prerelease-xattr-"));
   try {
     const bundle = await fixture(root);
-    const names = [...PRERELEASE_PAYLOAD, "SHA256SUMS"];
+    const names = [...NATIVE_FIXTURE_PAYLOAD, "SHA256SUMS"];
     if (process.platform === "darwin") {
       // Setting an attribute needs write access; restore the witness's packaged mode.
       const witness = join(bundle, NATIVE_STORAGE_TOOL_FILE);
@@ -1642,6 +1678,7 @@ test("packages a verified MCP selection with exact nested checksums and inventor
     const names = [
       ...PRERELEASE_PAYLOAD,
       ...CONFIG_COMPILER_PAYLOAD,
+      ...VMM_PAYLOAD,
       ...nested,
     ];
     await Bun.write(

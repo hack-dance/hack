@@ -2790,11 +2790,30 @@ mod tests {
                     Ok((mut stream, _)) => {
                         stream.set_nonblocking(false).unwrap();
                         stream
-                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .set_read_timeout(Some(Duration::from_millis(250)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_millis(250)))
                             .unwrap();
                         let mut request = [0; 256];
-                        let received = stream.read(&mut request).unwrap();
-                        assert!(received > 0);
+                        match stream.read(&mut request) {
+                            Ok(0) => continue,
+                            Ok(_) => {}
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::TimedOut
+                                        | io::ErrorKind::ConnectionReset
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::BrokenPipe
+                                        | io::ErrorKind::UnexpectedEof
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(err) => panic!("health request read: {err}"),
+                        }
                         let attempt = requests_ref.fetch_add(1, Ordering::SeqCst);
                         let status = if !becomes_healthy
                             || attempt < 2
@@ -2804,7 +2823,21 @@ mod tests {
                         } else {
                             "200 OK"
                         };
-                        write!(stream, "HTTP/1.0 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                        if let Err(err) =
+                            write!(stream, "HTTP/1.0 {status}\r\nContent-Length: 0\r\n\r\n")
+                        {
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                            ) {
+                                continue;
+                            }
+                            panic!("health response write: {err}");
+                        }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));

@@ -15,10 +15,12 @@
 //!   macOS APFS (which would emit a second FSEvent echo storm and clobber `mtime` backwards
 //!   during active guest writes). `utimensat` is used only as a fallback when
 //!   `/proc/smolvm-fsnotify` is absent or returns an error.
-//! - `posix_fadvise(POSIX_FADV_DONTNEED)` runs only for regular files `<= 16 MiB` within
-//!   interactive batches (`<= 32` paths). This preserves instant hot-reload freshness even
-//!   for same-mtime/same-size in-place source edits while preventing mid-stream page-cache
-//!   eviction on large sequential I/O files (e.g. 512 MiB writes) or bulk installs.
+//! - `posix_fadvise(POSIX_FADV_DONTNEED)` runs for every regular file invalidated by
+//!   `InvalidatePaths` regardless of file size or batch length (each RPC is already bounded by
+//!   `MAX_INVALIDATE_PATHS_PER_RPC`). This preserves instant hot-reload freshness even for
+//!   same-mtime/same-size in-place host edits, large files (`> 16 MiB`), and bulk bursts
+//!   (`> 32` paths) where `statx(AT_STATX_FORCE_SYNC)` alone only refreshes metadata and not
+//!   cached VirtioFS data pages.
 use crate::bootstrap::find_virtiofs_mount;
 use hack_vm_protocol::Response;
 use std::{
@@ -30,24 +32,6 @@ use std::{
 };
 
 const MAX_MOUNTS_FILE_BYTES: u64 = 64 * 1024;
-
-/// Maximum regular-file size (16 MiB) eligible for explicit `posix_fadvise(DONTNEED)`
-/// page-cache eviction on `InvalidatePaths`.
-///
-/// Larger files (streaming writes, database files, archive payloads) rely on
-/// `statx(AT_STATX_FORCE_SYNC)` attribute revalidation so active sequential I/O never
-/// suffers mid-stream page-cache eviction.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) const MAX_FADVISE_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Maximum `InvalidatePaths` batch size eligible for per-file `posix_fadvise(DONTNEED)`.
-///
-/// Interactive source edits (1–32 files) get unconditional page-cache eviction before
-/// fsnotify delivery so same-mtime/same-size in-place edits are never read stale. Bulk
-/// bursts (`bun install`, large unpacks, >32 files/batch) skip the extra `open`/`fadvise`/
-/// `close` syscalls and rely on `statx(AT_STATX_FORCE_SYNC)`.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) const MAX_FADVISE_BATCH_PATHS: usize = 32;
 
 /// Operating-system boundary for `CAP_FS_NOTIFY` mount resolution and dentry revalidation.
 pub trait FsNotifyOps: Send + Sync {
@@ -86,13 +70,17 @@ pub fn is_safe_relative_path(path: &str) -> bool {
 }
 
 /// Returns true when explicit `posix_fadvise(POSIX_FADV_DONTNEED)` should run for a path.
+///
+/// Every regular file notified by `InvalidatePaths` evicts clean cached pages before
+/// fsnotify delivery — including files larger than 16 MiB and batches larger than 32 paths —
+/// because `statx(AT_STATX_FORCE_SYNC)` refreshes metadata only, not VirtioFS data pages.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const fn should_evict_page_cache(
     is_regular: bool,
-    file_size: u64,
-    batch_len: usize,
+    _file_size: u64,
+    _batch_len: usize,
 ) -> bool {
-    is_regular && file_size <= MAX_FADVISE_FILE_BYTES && batch_len <= MAX_FADVISE_BATCH_PATHS
+    is_regular
 }
 
 /// Returns true when `utimensat` fallback is needed because `/proc/smolvm-fsnotify` was
@@ -315,11 +303,9 @@ impl OsFsNotify {
         let c_path = if should_evict_page_cache(is_regular, stx.stx_size, batch_len) {
             let c_path = CString::new(full_path.as_os_str().as_encoded_bytes())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            // For small regular files in interactive edit batches, drop cached pages BEFORE
-            // injecting fsnotify so immediate in-place edits are never served stale from
-            // FUSE/VirtioFS page cache even if mtime and size collide. Large streaming files
-            // (>16 MiB) and bulk bursts (>32 paths) skip `fadvise` to avoid evicting active
-            // guest sequential I/O page cache.
+            // Drop clean cached pages BEFORE injecting fsnotify so host-side edits (including
+            // same-mtime/same-size in-place edits, large files >16 MiB, and bulk bursts >32
+            // paths) are never served stale from the VirtioFS/FUSE page cache.
             // SAFETY: `c_path` is a valid NUL-terminated C string.
             let fd = unsafe {
                 libc::open(
@@ -686,28 +672,17 @@ mod tests {
 
     #[test]
     fn page_cache_eviction_and_utimensat_fallback_policies() {
-        // Small regular files in interactive batches get explicit page-cache eviction.
+        // Every regular file gets explicit page-cache eviction — including interactive edits,
+        // large files (> 16 MiB), and bulk batches (> 32 paths).
         assert!(should_evict_page_cache(true, 4096, 1));
-        assert!(should_evict_page_cache(
-            true,
-            MAX_FADVISE_FILE_BYTES,
-            MAX_FADVISE_BATCH_PATHS
-        ));
-        // Large streaming files (> 16 MiB) skip fadvise to avoid mid-stream eviction.
-        assert!(!should_evict_page_cache(
-            true,
-            MAX_FADVISE_FILE_BYTES + 1,
-            1
-        ));
-        assert!(!should_evict_page_cache(true, 512 * 1024 * 1024, 1));
-        // Bulk bursts (> 32 paths) skip fadvise.
-        assert!(!should_evict_page_cache(
-            true,
-            1024,
-            MAX_FADVISE_BATCH_PATHS + 1
-        ));
+        assert!(should_evict_page_cache(true, 16 * 1024 * 1024, 32));
+        assert!(should_evict_page_cache(true, 16 * 1024 * 1024 + 1, 1));
+        assert!(should_evict_page_cache(true, 512 * 1024 * 1024, 1));
+        assert!(should_evict_page_cache(true, 1024, 33));
+        assert!(should_evict_page_cache(true, 64 * 1024 * 1024, 128));
         // Non-regular files (directories/symlinks) never call fadvise.
         assert!(!should_evict_page_cache(false, 0, 1));
+        assert!(!should_evict_page_cache(false, 4096, 64));
 
         // When /proc/smolvm-fsnotify succeeds, skip utimensat completely.
         assert!(!should_fallback_to_utimensat(&Ok(true)));

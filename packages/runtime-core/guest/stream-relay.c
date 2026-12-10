@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <errno.h>
 #include <dirent.h>
 #include <limits.h>
@@ -29,7 +30,7 @@
 #define HANDSHAKE_TIMEOUT_MS 5000
 struct flow {
     int fd[2], connecting, awaiting, publishing, eof[2], shut[2];
-    size_t used[2];
+    size_t used[2], hdr_sent;
     unsigned char data[2][CAPACITY];
     int64_t activity;
 };
@@ -60,6 +61,11 @@ static int configure(int fd) {
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
         fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ? -1 : 0;
+}
+static void set_nodelay(int fd) {
+    int on = 1;
+    /* Ignore ENOPROTOOPT/EINVAL on non-TCP sockets; best-effort for AF_INET/AF_INET6. */
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
 }
 static void release(struct flow *flow) {
     for (int side = 0; side < 2; side++) if (flow->fd[side] >= 0) close(flow->fd[side]);
@@ -111,12 +117,79 @@ static int connect_target(struct flow *flow, const struct sockaddr_in *target) {
     if (publish_mode && private_upstream(&before)) return -1;
     flow->fd[1] = socket(publish_mode ? AF_UNIX : AF_INET, SOCK_STREAM, 0);
     if (flow->fd[1] < 0 || configure(flow->fd[1])) return -1;
+    if (!publish_mode) set_nodelay(flow->fd[1]);
     int connected = publish_mode
         ? connect(flow->fd[1], (const struct sockaddr *)&upstream, sizeof(upstream))
         : connect(flow->fd[1], (const struct sockaddr *)target, sizeof(*target));
     if (connected && errno != EINPROGRESS) return -1;
     if (publish_mode && (private_upstream(&after) || before.st_dev != after.st_dev || before.st_ino != after.st_ino)) return -1;
     flow->connecting = connected != 0;
+    return 0;
+}
+/* Immediately flush buffered bytes from src_side toward fd[1 - src_side].
+ * Avoids a second poll() round-trip when the peer socket is already writable. */
+static int flush_side(struct flow *flow, int src_side, int64_t tick) {
+    int dst = 1 - src_side;
+    while (flow->used[src_side] > 0) {
+        ssize_t n = send(flow->fd[dst], flow->data[src_side], flow->used[src_side], 0);
+        if (n > 0) {
+            flow->used[src_side] -= (size_t)n;
+            if (flow->used[src_side] > 0) {
+                memmove(flow->data[src_side], flow->data[src_side] + n, flow->used[src_side]);
+            }
+            flow->activity = tick;
+            if (flow->used[src_side] > 0) break;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+/* Attempt nonblocking send of the 36-byte HKR1<token> reservation header. */
+static int try_send_reservation(struct flow *flow, const unsigned char header[36]) {
+    while (flow->hdr_sent < 36) {
+        ssize_t n = send(flow->fd[1], header + flow->hdr_sent, 36 - flow->hdr_sent, 0);
+        if (n > 0) {
+            flow->hdr_sent += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            return -1;
+        }
+    }
+    if (flow->hdr_sent == 36) flow->publishing = 2;
+    return 0;
+}
+/* Read pending HKR1<token> bytes on a guarded guest relay, connect to target once
+ * verified, and immediately attempt the 0x01 ACK when connect completes synchronously. */
+static int try_recv_reservation(struct flow *flow, const unsigned char header[36],
+        const struct sockaddr_in *target, int64_t tick) {
+    ssize_t n = recv(flow->fd[0], flow->data[0] + flow->used[0], 36 - flow->used[0], 0);
+    if (n > 0) {
+        flow->used[0] += (size_t)n;
+        if (memcmp(flow->data[0], header, flow->used[0])) return -1;
+        if (flow->used[0] == 36) {
+            flow->awaiting = 0;
+            flow->used[0] = 0;
+            flow->data[1][0] = 1;
+            flow->used[1] = 1;
+            flow->activity = tick;
+            if (connect_target(flow, target)) return -1;
+            if (!flow->connecting && flush_side(flow, 1, tick) < 0) return -1;
+        }
+    } else if (!n || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        return -1;
+    }
     return 0;
 }
 static int number(const char *text, long limit, long *out) {
@@ -421,10 +494,15 @@ int main(int argc, char **argv) {
             for (int side = 0; side < 2; side++) {
                 short events = 0;
                 if (flow->fd[side] >= 0) {
-                    if (flow->awaiting) events = side == 0 ? POLLIN : 0;
-                    else if (flow->connecting) events = side == 1 ? POLLOUT : 0;
-                    else if (flow->publishing) events = side == 1 ? (flow->publishing == 1 ? POLLOUT : POLLIN) : 0;
-                    else {
+                    if (flow->awaiting) {
+                        events = side == 0 ? POLLIN : 0;
+                    } else if (flow->connecting) {
+                        if (side == 1) events = POLLOUT;
+                        else if (publish_mode && !flow->eof[0] && flow->used[0] < CAPACITY) events = POLLIN;
+                    } else if (flow->publishing) {
+                        if (side == 1) events = flow->publishing == 1 ? POLLOUT : POLLIN;
+                        else if (!flow->eof[0] && flow->used[0] < CAPACITY) events = POLLIN;
+                    } else {
                         if (!flow->eof[side] && flow->used[side] < CAPACITY) events |= POLLIN;
                         if (flow->used[1-side]) events |= POLLOUT;
                     }
@@ -441,6 +519,8 @@ int main(int argc, char **argv) {
             ssize_t size = recv(control_fd, message, sizeof(message), 0);
             if (size == (ssize_t)sizeof(stop_message) && !memcmp(message, stop_message, sizeof(stop_message))) break;
         }
+        int64_t tick = now_ms();
+        if (tick < 0) { failed = 1; break; }
         /* Process only descriptors from this poll before accepting new flows. */
         for (int i = 0; i < CONNECTIONS; i++) {
             struct flow *flow = &flows[i];
@@ -449,76 +529,89 @@ int main(int argc, char **argv) {
                 short events = descriptors[1 + i*2 + side].revents;
                 if (!events) continue;
                 if (flow->awaiting) {
-                    if (now_ms()-flow->activity >= handshake_budget(idle)) { release(flow); break; }
+                    if (tick - flow->activity >= handshake_budget(idle)) { release(flow); break; }
                     if (events & (POLLERR | POLLNVAL)) { release(flow); break; }
                     if (side == 0 && (events & (POLLIN | POLLHUP))) {
-                        ssize_t n = recv(flow->fd[0], flow->data[0]+flow->used[0],
-                            sizeof(header)-flow->used[0], 0);
-                        if (n > 0) {
-                            flow->used[0] += (size_t)n;
-                            if (memcmp(flow->data[0], header, flow->used[0])) { release(flow); break; }
-                            if (flow->used[0] == sizeof(header)) {
-                                flow->awaiting = 0; flow->used[0] = 0;
-                                flow->data[1][0] = 1; flow->used[1] = 1;
-                                flow->activity = now_ms();
-                                if (connect_target(flow, &target)) { release(flow); break; }
-                            }
-                        } else if (!n || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
-                            release(flow); break;
-                        }
+                        if (try_recv_reservation(flow, header, &target, tick) < 0) { release(flow); break; }
                     }
                     continue;
                 }
                 if (flow->connecting && side == 1) {
                     int error = 0;
                     socklen_t length = sizeof(error);
-                    if (getsockopt(flow->fd[1], SOL_SOCKET, SO_ERROR, &error, &length) || error) release(flow);
-                    else flow->connecting = 0;
+                    if (getsockopt(flow->fd[1], SOL_SOCKET, SO_ERROR, &error, &length) || error) {
+                        release(flow);
+                        break;
+                    }
+                    flow->connecting = 0;
+                    if (flow->publishing == 1) {
+                        if (try_send_reservation(flow, header) < 0) { release(flow); break; }
+                    } else if (flow->used[1] > 0) {
+                        if (flush_side(flow, 1, tick) < 0) { release(flow); break; }
+                    }
                     continue;
                 }
                 if (flow->publishing) {
-                    int64_t checked = now_ms();
-                    if (checked < 0 || checked-flow->activity >= handshake_budget(idle) ||
+                    if (tick - flow->activity >= handshake_budget(idle) ||
                         (events & (POLLERR | POLLNVAL))) { release(flow); break; }
+                    if (side == 0) {
+                        /* Buffer client bytes in parallel with the HKR1/ACK handshake;
+                         * forwarding still strictly waits for a valid 0x01 ACK on fd[1]. */
+                        if ((events & (POLLIN | POLLHUP)) && !flow->eof[0] && flow->used[0] < CAPACITY) {
+                            ssize_t n = recv(flow->fd[0], flow->data[0] + flow->used[0],
+                                CAPACITY - flow->used[0], 0);
+                            if (n > 0) flow->used[0] += (size_t)n;
+                            else if (!n) flow->eof[0] = 1;
+                            else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                                release(flow); break;
+                            }
+                        }
+                        continue;
+                    }
                     if (flow->publishing == 1 && (events & POLLOUT)) {
-                        ssize_t n = send(flow->fd[1], flow->data[0], flow->used[0], 0);
-                        if (n > 0) {
-                            flow->used[0] -= (size_t)n;
-                            memmove(flow->data[0], flow->data[0]+n, flow->used[0]);
-                            if (!flow->used[0]) flow->publishing = 2;
-                        } else if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) { release(flow); break; }
+                        if (try_send_reservation(flow, header) < 0) { release(flow); break; }
                     } else if (flow->publishing == 2 && (events & (POLLIN | POLLHUP))) {
                         unsigned char ack;
                         ssize_t n = recv(flow->fd[1], &ack, 1, 0);
-                        if (n == 1 && ack == 1) { flow->publishing = 0; flow->activity = now_ms(); }
-                        else if (n >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) { release(flow); break; }
+                        if (n == 1 && ack == 1) {
+                            flow->publishing = 0;
+                            flow->activity = tick;
+                            if (flow->used[0] > 0 && flush_side(flow, 0, tick) < 0) {
+                                release(flow); break;
+                            }
+                        } else if (n >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                            release(flow); break;
+                        }
                     } else if (events & POLLHUP) { release(flow); break; }
                     continue;
                 }
                 if (events & (POLLERR | POLLNVAL)) { release(flow); break; }
                 if ((events & POLLOUT) && flow->used[1-side]) {
-                    ssize_t n = send(flow->fd[side], flow->data[1-side], flow->used[1-side], 0);
-                    if (n > 0) {
-                        flow->used[1-side] -= (size_t)n;
-                        memmove(flow->data[1-side], flow->data[1-side]+n, flow->used[1-side]);
-                        flow->activity = now_ms();
-                    } else if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) { release(flow); break; }
+                    if (flush_side(flow, 1-side, tick) < 0) { release(flow); break; }
                 }
                 if ((events & (POLLIN | POLLHUP)) && !flow->eof[side] && flow->used[side] < CAPACITY) {
                     ssize_t n = recv(flow->fd[side], flow->data[side]+flow->used[side], CAPACITY-flow->used[side], 0);
-                    if (n > 0) { flow->used[side] += (size_t)n; flow->activity = now_ms(); }
-                    else if (!n) flow->eof[side] = 1;
-                    else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) { release(flow); break; }
+                    if (n > 0) {
+                        flow->used[side] += (size_t)n;
+                        flow->activity = tick;
+                        if (flush_side(flow, side, tick) < 0) { release(flow); break; }
+                    } else if (!n) {
+                        flow->eof[side] = 1;
+                    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        release(flow); break;
+                    }
                 }
             }
             if (flow->fd[0] < 0) continue;
-            for (int side = 0; side < 2; side++) {
-                if (flow->eof[side] && !flow->used[side] && !flow->shut[1-side]) {
-                    shutdown(flow->fd[1-side], SHUT_WR);
-                    flow->shut[1-side] = 1;
+            if (!flow->awaiting && !flow->connecting && !flow->publishing) {
+                for (int side = 0; side < 2; side++) {
+                    if (flow->eof[side] && !flow->used[side] && !flow->shut[1-side]) {
+                        shutdown(flow->fd[1-side], SHUT_WR);
+                        flow->shut[1-side] = 1;
+                    }
                 }
+                if (flow->eof[0] && flow->eof[1] && !flow->used[0] && !flow->used[1]) release(flow);
             }
-            if (flow->eof[0] && flow->eof[1] && !flow->used[0] && !flow->used[1]) release(flow);
         }
         if (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL)) { failed = 1; break; }
         if (descriptors[0].revents & POLLIN) {
@@ -528,12 +621,20 @@ int main(int argc, char **argv) {
                 int index;
                 for (index = 0; index < CONNECTIONS && flows[index].fd[0] >= 0; index++) {}
                 if (index == CONNECTIONS || configure(client)) { close(client); continue; }
+                if (publish_mode && !publish_unix) set_nodelay(client);
                 struct flow *flow = &flows[index];
                 flow->fd[0] = client;
                 flow->awaiting = guarded && !publish_mode;
-                if (publish_mode) { flow->publishing = 1; memcpy(flow->data[0], header, sizeof(header)); flow->used[0] = sizeof(header); }
-                if (!flow->awaiting && connect_target(flow, &target)) { release(flow); continue; }
-                flow->activity = now_ms();
+                flow->publishing = publish_mode ? 1 : 0;
+                flow->activity = tick;
+                if (flow->awaiting) {
+                    if (try_recv_reservation(flow, header, &target, tick) < 0) { release(flow); continue; }
+                } else {
+                    if (connect_target(flow, &target)) { release(flow); continue; }
+                    if (publish_mode && !flow->connecting && try_send_reservation(flow, header) < 0) {
+                        release(flow); continue;
+                    }
+                }
             }
         }
     }

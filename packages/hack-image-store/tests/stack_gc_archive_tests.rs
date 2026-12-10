@@ -677,13 +677,19 @@ fn cli_gc_pinned_safe_budget_eviction_shared_layers_orphans_and_dry_run() {
                 archive.to_str().unwrap(),
                 "--ref",
                 image_ref,
+                "--platform",
+                "linux/arm64",
                 "--block-size",
                 "4k",
                 "--json",
             ])
             .output()
             .expect("ingest archive");
-        assert!(out.status.success());
+        assert!(
+            out.status.success(),
+            "ingest-oci-archive failed for {image_ref}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     // Stamp deterministic creation times: svc:pinned is OLDER (100), svc:old is NEWER (200),
@@ -823,6 +829,155 @@ fn cli_gc_pinned_safe_budget_eviction_shared_layers_orphans_and_dry_run() {
     assert!(noop.removed_images.is_empty());
     assert!(noop.removed_blobs.is_empty());
     assert_eq!(noop.retained_images, vec!["svc:pinned@4k"]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ingest_oci_archive_defaults_multi_arch_archive_to_host_linux_platform() {
+    let Some(host_platform) = hack_image_store::oci_manifest::OciPlatform::host_linux() else {
+        return;
+    };
+    let (host_os, host_arch) = host_platform
+        .split_once('/')
+        .expect("host_linux is os/arch");
+    let foreign_arch = if host_arch == "arm64" {
+        "amd64"
+    } else {
+        "arm64"
+    };
+
+    let root = temp_dir("multiarch-default");
+    let store_dir = root.join("store");
+
+    // Build two distinct layers so we can confirm which manifest entry was selected.
+    let foreign_layer_raw = build_tar(&[("etc/arch", format!("{foreign_arch}\n").as_bytes())]);
+    let foreign_diff = sha256_digest(&foreign_layer_raw);
+    let foreign_layer_gz = gzip_bytes(&foreign_layer_raw);
+    let foreign_layer_digest = sha256_digest(&foreign_layer_gz);
+    let foreign_cfg = serde_json::to_vec(&json!({
+        "architecture": foreign_arch,
+        "os": host_os,
+        "config": { "Cmd": ["/bin/sh"] },
+        "rootfs": { "type": "layers", "diff_ids": [foreign_diff] }
+    }))
+    .unwrap();
+    let foreign_cfg_digest = sha256_digest(&foreign_cfg);
+    let foreign_manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        "config": {
+            "mediaType": OCI_IMAGE_CONFIG_MEDIA_TYPE,
+            "digest": foreign_cfg_digest,
+            "size": foreign_cfg.len(),
+        },
+        "layers": [{
+            "mediaType": OCI_LAYER_TAR_GZIP_MEDIA_TYPE,
+            "digest": foreign_layer_digest,
+            "size": foreign_layer_gz.len(),
+        }]
+    }))
+    .unwrap();
+    let foreign_manifest_digest = sha256_digest(&foreign_manifest);
+
+    let host_layer_raw = build_tar(&[("etc/arch", format!("{host_arch}\n").as_bytes())]);
+    let host_diff = sha256_digest(&host_layer_raw);
+    let host_layer_gz = gzip_bytes(&host_layer_raw);
+    let host_layer_digest = sha256_digest(&host_layer_gz);
+    let host_cfg = serde_json::to_vec(&json!({
+        "architecture": host_arch,
+        "os": host_os,
+        "config": { "Cmd": ["/bin/sh"] },
+        "rootfs": { "type": "layers", "diff_ids": [host_diff] }
+    }))
+    .unwrap();
+    let host_cfg_digest = sha256_digest(&host_cfg);
+    let host_manifest = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        "config": {
+            "mediaType": OCI_IMAGE_CONFIG_MEDIA_TYPE,
+            "digest": host_cfg_digest,
+            "size": host_cfg.len(),
+        },
+        "layers": [{
+            "mediaType": OCI_LAYER_TAR_GZIP_MEDIA_TYPE,
+            "digest": host_layer_digest,
+            "size": host_layer_gz.len(),
+        }]
+    }))
+    .unwrap();
+    let host_manifest_digest = sha256_digest(&host_manifest);
+
+    // Put the foreign architecture FIRST in index.json so naive index[0] selection would fail.
+    let index_bytes = serde_json::to_vec(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_INDEX_MEDIA_TYPE,
+        "manifests": [
+            {
+                "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "digest": foreign_manifest_digest,
+                "size": foreign_manifest.len(),
+                "platform": { "os": host_os, "architecture": foreign_arch }
+            },
+            {
+                "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "digest": host_manifest_digest,
+                "size": host_manifest.len(),
+                "platform": { "os": host_os, "architecture": host_arch }
+            }
+        ]
+    }))
+    .unwrap();
+    let oci_layout = br#"{"imageLayoutVersion":"1.0.0"}"#;
+
+    let f_layer_path = format!("blobs/sha256/{}", sha256_hex(&foreign_layer_gz));
+    let f_cfg_path = format!("blobs/sha256/{}", sha256_hex(&foreign_cfg));
+    let f_man_path = format!("blobs/sha256/{}", sha256_hex(&foreign_manifest));
+    let h_layer_path = format!("blobs/sha256/{}", sha256_hex(&host_layer_gz));
+    let h_cfg_path = format!("blobs/sha256/{}", sha256_hex(&host_cfg));
+    let h_man_path = format!("blobs/sha256/{}", sha256_hex(&host_manifest));
+
+    let archive_tar = build_tar(&[
+        ("oci-layout", oci_layout),
+        ("index.json", &index_bytes),
+        (&f_layer_path, &foreign_layer_gz),
+        (&f_cfg_path, &foreign_cfg),
+        (&f_man_path, &foreign_manifest),
+        (&h_layer_path, &host_layer_gz),
+        (&h_cfg_path, &host_cfg),
+        (&h_man_path, &host_manifest),
+    ]);
+    let archive_path = root.join("multiarch.tar");
+    fs::write(&archive_path, archive_tar).unwrap();
+
+    // Invoke CLI `ingest-oci-archive` WITHOUT `--platform`: must pick host Linux platform.
+    let out = Command::new(cli_bin())
+        .args([
+            "ingest-oci-archive",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--archive",
+            archive_path.to_str().unwrap(),
+            "--ref",
+            "multiarch:latest",
+            "--block-size",
+            "4k",
+            "--json",
+        ])
+        .output()
+        .expect("run ingest-oci-archive without --platform");
+    assert!(
+        out.status.success(),
+        "ingest-oci-archive failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse ingest JSON");
+    assert_eq!(parsed["platform"], host_platform);
+    assert_eq!(parsed["manifest_digest"], host_manifest_digest);
+    let erofs_path = PathBuf::from(parsed["erofs_layers"][0].as_str().unwrap());
+    let arch_file = read_erofs_file(&erofs_path, "etc/arch").unwrap();
+    assert_eq!(arch_file, format!("{host_arch}\n").as_bytes());
 
     let _ = fs::remove_dir_all(&root);
 }

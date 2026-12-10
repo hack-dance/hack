@@ -575,6 +575,32 @@ describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => 
       apply_command: "hack env apply --branch feat-1",
     });
 
+    const statusBranchStale = await runCli([
+      "status",
+      "--branch",
+      "feat-1",
+      "--json",
+    ]);
+    expect(statusBranchStale.exitCode, statusBranchStale.stderr).toBe(0);
+    const statusBranchStaleJson = JSON.parse(statusBranchStale.stdout) as {
+      readonly branch: string;
+      readonly projects: readonly {
+        readonly env_freshness?: {
+          readonly stale: boolean;
+          readonly apply_command: string | null;
+        };
+      }[];
+    };
+    expect(statusBranchStaleJson.branch).toBe("feat-1");
+    expect(statusBranchStaleJson.projects).toHaveLength(1);
+    expect(statusBranchStaleJson.projects[0]?.env_freshness).toMatchObject({
+      stale: true,
+      apply_command: "hack env apply --branch feat-1",
+    });
+    expect(statusBranchStale.stdout + statusBranchStale.stderr).not.toContain(
+      canary
+    );
+
     const statusStaleText = await runCli(["status"]);
     expect(statusStaleText.exitCode, statusStaleText.stderr).toBe(0);
     expect(statusStaleText.stdout).toContain("hack env apply --branch feat-1");

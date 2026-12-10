@@ -6,11 +6,13 @@ The [overview](../native/README.md) and
 [known limits](../native/limits.md) explain its scope. The
 [reference map](../native/reference.md) lists this page's sections by topic.
 
-The native backend is beta. `hack-native` is an opt-in Apple Silicon macOS executor installed alongside
-Hack's supported CLI. It does not replace `hack`, select a Docker context, migrate
-projects, or install DNS or trust automatically. Its graph commands support a
-bounded subset;
-this bundle is not application parity or release qualification.
+Stable v5 runs projects on the Compose backend through `hack`. The native backend
+is an opt-in beta for Apple Silicon macOS only, delivered by the separate
+`hack-next` channel; see
+[Turn on the native engine (preview)](https://hack.foo/docs/v5/install#turn-on-the-native-engine-preview).
+`hack-native` is its executor. It does not replace `hack`, select a Docker context,
+migrate projects, or install DNS or trust automatically. Its graph commands support a
+bounded subset of Compose; it is not full application parity.
 
 Build with the repository's pinned Bun 1.4.4, Rust 1.97.1 and Zig 0.15.2 toolchain, Python 3,
 and the Rust `aarch64-unknown-linux-musl` standard library already installed. The
@@ -105,7 +107,7 @@ Setup creates missing directories privately after consent.
 Use its canonical absolute path without symlink components (on macOS, use
 `/private/tmp` rather than `/tmp`). Every lower-level `hack-native` command requires this explicit home,
 including help and version. Its `checkout` field is the historical receipt name
-for this stable home; `channel` reports `installed-candidate`. State remains under
+for this fixed home; `channel` reports `installed-candidate`. State remains under
 `<home>/.hack-local`. Keep this home fixed across binary upgrades: receipts and
 child processes bind to its identity. Moving an executable is supported; moving
 an active home or adopting another installation's state is not.
@@ -121,7 +123,7 @@ Neither entrypoint migrates a project or falls back to Docker for an unsupported
 local build reports its repository version; only a versioned bundle includes
 candidate version provenance. The entrypoint alone does not identify a release.
 `hack-v5` passes arguments, exit codes and signals through `exec`; it never replaces
-the installed stable executable.
+the installed `hack`.
 
 Native `up` accepts an explicit branch or the branch inferred from a linked Git
 worktree when its exact source root can be shared with a fresh or matching pool.
@@ -823,7 +825,7 @@ not 443 (for example `https://app.example.hack:18443`), from the same host setti
 Without these flags, `hack up` stays attached and Ctrl-C requests ordinary stop.
 Detached startup has no terminal stdin and suppresses hook/owner output rather
 than persisting potentially private values. Service logs remain available through
-`hack logs`. Its JSON result uses the v4 lifecycle envelope.
+`hack logs`. Its JSON result uses the same lifecycle envelope as the Compose backend.
 When startup fails, the launcher reports the runtime's validated code and fixed
 reason, including the service when available, in human and JSON output. Hook
 output and arbitrary owner diagnostics remain suppressed.
@@ -831,7 +833,7 @@ output and arbitrary owner diagnostics remain suppressed.
 A private IPC readiness/acceptance exchange transfers only launcher responsibility;
 it creates no new runtime authority. Launcher loss before acceptance requests
 ordinary graceful stop. After acceptance, terminal exit does not stop the owner.
-An unconfirmed startup keeps the original recovery evidence: inspect `hack ps`
+An unconfirmed startup removes nothing: run `hack ps` to see what it left
 before retrying. Owner death uses the existing explicit recovery path, with its
 same incarnation checks and retained-uncertainty limits. No daemon adoption,
 automatic replay, or separate graph supervision tick is introduced.
@@ -839,7 +841,8 @@ automatic replay, or separate graph supervision tick is introduced.
 Foreground image-project `up` prints each startup step (input, runtime, images,
 services) and one started line, `Project started (SERVICES; run RUN)`, once every
 container has started and its run mapping is published, then `All services ready`
-once every goal is met and every route answers. With `--wait` it prints one ready
+once every goal is met, every route answers and a connection through each published
+loopback port reaches its service: the service accepted a connection, not only the host listener bound. With `--wait` it prints one ready
 line, `Project is ready (SERVICES; run RUN)`, at that point instead. Under it, `up` lists each routed
 service's reviewed hostnames as HTTPS URLs (with the `HACK_NATIVE_HTTPS_PORT`
 port unless it is 443) and the published loopback ports. Without the native
@@ -1021,6 +1024,14 @@ pool records a fresh random `/private/tmp/hkl-*` alias in its receipt and create
 that one instead. A pool with dependency sockets refuses a fresh alias with
 `socket_alias_collision`, because its provider record pins those socket paths under the
 original alias; remove the entry at that path and retry.
+
+The first creation of an alias, and a restore that cannot take the alias lease or
+create the link, also refuse with `socket_alias_collision`. That refusal carries a
+`cause_code` naming the error, never a path: `already_exists` (an entry holds the
+path), `os_error_<errno>` (the operating system's error number) or `io_<kind>` (an
+error without a number, such as `io_permission_denied` when the lease file in
+`/private/tmp` is not a private regular file of this user). `hack` prints it after
+the code, as in `(socket_alias_collision: os_error_13)`.
 
 For any other receipt with an absent alias, normal commands report
 `provider_home_missing`; they do not initialize another pool or recreate the alias
@@ -1274,7 +1285,12 @@ stateDiagram-v2
     state "native orphaned" as norphaned
     state "native removed" as nremoved
     state "native refused" as nrefused
-    [*] --> nstarting : native-authored hack up
+    state "native VM not running" as nvm
+    [*] --> nvmcheck : native-authored hack up
+    state nvmcheck <<choice>>
+    nvmcheck --> nstarting : [VM running]
+    nvmcheck --> nvm : [VM not running]
+    nvm --> nstarting : hack up starts the VM
     nstarting --> nready : start completes
     nstarting --> norphaned : forced down, starting
     nready --> norphaned : forced down, owner exits
@@ -1282,7 +1298,7 @@ stateDiagram-v2
     state nrecover <<choice>>
     nrecover --> nremoved : [graph2, no env]
     nrecover --> nrefused : [data, source or env]
-    nremoved --> nstarting : hack up
+    nremoved --> nvmcheck : hack up
 
     note right of ready
         runtime down refuses a live
@@ -1342,6 +1358,16 @@ stateDiagram-v2
         DownConfirms,
         NoOwnerLeftByForce.
     end note
+    note right of nvm
+        No VM yet, VM stopped, or its
+        provider died. hack up creates
+        or starts it (runtime up, after
+        runtime recover), then starts
+        as on a running VM. A VM that
+        cannot start refuses the start
+        with nothing of the project
+        started. INV NativeUpActs.
+    end note
     note right of nrefused
         Data, source, custom network
         or managed env: no pool start.
@@ -1357,6 +1383,7 @@ stateDiagram-v2
     class orphaned wait
     class norphaned wait
     class crashed wait
+    class nvm wait
     class finalizing wait
     class stranded fail
     class nrefused fail
@@ -1502,9 +1529,9 @@ the result; its existing native graph and ownership checks still apply.
 
 #### A run mapping from another native home
 
-Each launcher version has its own native home, but the run mapping lives in the
-project. After an upgrade, a mapping the previous version left behind names that
-version's home. Project commands from the new home (`ps`, `up` in the foreground
+The run mapping lives in the project and names the home that created it.
+Managed upgrades with shared-home support keep that home. Older managers and
+independent installations can select a different one. Project commands from the new home (`ps`, `up` in the foreground
 or with `--detach`, `down`, `doctor --native-cleanup inspect`) refuse it with a line
 that names the owning home and what to do. The refusal has its own code,
 `E_NATIVE_RUN_MAPPING_FOREIGN_HOME`; with `--json` its `error.detail` carries
@@ -1561,8 +1588,8 @@ instance with fresh data.
 
 Compatibility is qualified for specific bundle hashes and state formats. The
 displayed version alone does not establish frontend/executor or downgrade
-compatibility. V4 and candidate homes remain separate; this procedure does not
-migrate V4 data into the candidate or replace the installed `hack`. DNS, trust and
+compatibility. Compose-backend state and native homes remain separate; this procedure does not
+migrate Compose data into the native home or replace the installed `hack`. DNS, trust and
 client configuration are outside this bundle-selection procedure.
 
 For ordinary setup and consent, use the short
@@ -1732,7 +1759,8 @@ unchanged individual manual commands (also supported by earlier prereleases):
 
 For a `hack-next` install, `hack-native` is
 `~/.hack-next/versions/<version>/bundle/hack-native` and its home is
-`~/.hack-next/versions/<version>/native-home`. `runtime probe` checks the research
+the `native_home` in `hack-next --manager status` (older managers use
+`~/.hack-next/versions/<version>/native-home`). `runtime probe` checks the research
 profile unless you pass `--profile development`; the research profile can report
 "not admitted" on a Mac that the development profile admits. The Alpine package
 hashes are listed in `provider-pins.json` and under
@@ -1776,8 +1804,10 @@ changed: its volumes and prepared tree stay in place, and a build that pins the
 recorded release still runs it. `runtime probe` and `runtime repair-provider-tree`
 refuse the same way, and so does `runtime down` while the old provider runs, so stop a
 running pool (`hack down`, then `runtime down`) before installing a build with a new pin; a pool left running must be
-stopped with the build that started it. For an incompatible stranded home, use the native executor from the release that
-started its pool to run `runtime down --json` on that home. Preserve the home for
+stopped with the build that started it. For an incompatible stranded home, stop its projects using the release that started
+the pool. Run that release's `doctor` and use the pool-stop command it prints.
+On an older release without that hint, run its native executor with
+`--candidate-root <original-native-home> runtime down --json`. Preserve the home for
 its retained data, then prepare a fresh home for the new build.
 
 A failed `up` can leave the native VM pool running, and the failure message says how to
@@ -1890,8 +1920,8 @@ Doctor never installs or downloads it, with `--fix` either.
 
 Every message about the image builder names one setup command: the `hack up`
 refusal, the `hack native setup` hint and warning, and doctor's message with its
-JSON `detail`. A stable install prints `hack native setup --accept-downloads`. A
-candidate launcher under your home prints its path from the home,
+JSON `detail`. Run through `hack`, it prints `hack native setup --accept-downloads`. A
+`hack-next` launcher under your home prints its path from the home,
 `~/.hack-next/bin/hack-next native setup --accept-downloads`, which runs as pasted
 and shows no home directory, so a saved doctor report carries none. A launcher
 outside the home, or one whose path needs shell quoting, keeps its full quoted
@@ -2012,7 +2042,7 @@ This command changes only host candidate artifacts and does not boot or modify a
 
 Preparation verifies the pinned archive hashes before extraction; SmolVM also
 requires its existing signature verification. No fallback to global providers or
-v4 state is enabled. Runtime startup is a further explicit operation subject to
+Compose-backend state is enabled. Runtime startup is a further explicit operation subject to
 host resource admission. Read `--help` for the candidate command surface.
 
 The development profile reserves the declared 32 GiB storage disk and 10 GiB
@@ -2035,6 +2065,14 @@ It reports host load without refusing solely because unrelated jobs raise the
 one-minute average. The research profile keeps its normal-only pressure policy,
 16 GiB raw-free-memory floor, 100 GiB disk floor and host-load qualification
 envelope.
+
+A refused start fails with `admission_rejected` and a closed `admission`
+diagnostic: one entry for each failed predicate (`host`, `memory`,
+`memory_pressure`, `load`, `disk`, `thermal` or `swap`) with the observed and
+required byte counts for memory and disk. `runtime probe --profile development
+--json` prints the same list under `refusal`. The CLI writes its message from
+these entries ("Free disk is 55.7 GiB; the first native start needs 58 GiB free
+..."), and `hack doctor` reports them as `native start capacity`.
 
 For live Development effects, the host headroom floor is 2 GiB under normal
 pressure and 4 GiB under warning, plus measured provider footprint above the
@@ -2229,7 +2267,7 @@ command, entrypoint, environment and user, the cache declaration, its image, the
 declared lockfile and runtime-file contents, and the cache volume layout: every
 service that mounts the cache volume, with its target, subpath and `:ro` mode. Any
 of those services can write the shared contents, so adding, removing or changing
-such a mount is a cache input; mounts stay as declared, as in Compose and v4, and
+such a mount is a cache input; mounts stay as declared, as on the Compose backend, and
 are not forced read-only. Caches are shared across linked worktrees and branch
 instances only while every service other than the initializers mounts them
 read-only. A service that mounts the cache read-write can change its contents
@@ -2758,6 +2796,17 @@ configuration must confirm. An amd64 archive is cached under its own address, ne
 reused for arm64, and imports only into a pool booted with translation; see
 [amd64 emulation with Rosetta 2](#amd64-emulation-with-rosetta-2).
 
+`ensure-image` alone also takes `--report-download`, as the first argument after
+`--json` and before the image policy flags. With it the runtime writes
+`hack.image-wait:working <pinned reference>` to stderr just before it downloads an
+image archive from the registry, and `hack.image-wait:finished <pinned reference>`
+when that download ends, whatever its result. An image that is loaded in the guest,
+and one whose archive the host already holds, is not downloaded and writes neither
+line. Without the argument nothing is written. A native-format `hack up` passes it
+to say "Image <reference>: not in the native VM; pulling it." On every other request
+that takes image policy flags, and in any other position, the argument is refused
+(`image_policy`).
+
 A completed load receipt bound to the requested registry pin lets
 `ensure-image` check the running guest by exact image ID and platform without
 a provider mutation lease or an archive read. A digest reference hashes the
@@ -3006,6 +3055,14 @@ notices that its provider's process is gone and ends as for an ended boot, and
 `hack up` and `hack down` run `runtime recover` first (under the provider lease,
 with the recorded provider proven gone by its identity), say so in one line, and
 continue as after any pool stop (HACK-2579).
+
+The full provider pin qualification checks database contents after a VM crash. Its
+PostgreSQL fixture inserts a unique row into the named volume with `fsync` and
+`synchronous_commit` enabled. As soon as PostgreSQL acknowledges the commit, the
+test verifies and kills the fixture's provider process. After pool recovery,
+`down --recover` and `up -d`, it requires a different guest boot, the same machine
+disks, and both the original and freshly committed rows. The host stays running
+throughout this test. See step 11 in `scripts/qualify-provider-pin.ts`.
 
 This also covers a run that `hack down` had already stopped with its data kept
 while the pool kept running, when the provider dies afterwards: killed, crashed, or
@@ -4827,12 +4884,12 @@ relay, and reports normal macOS TLS separately. `--browser-result` records
 your manual observation for that origin; CLI success alone does not prove a
 browser session works.
 
-The native candidate refuses `hack global install`: that command owns the
-Docker global stack and could change installed v4 routing. For a dedicated
-custom suffix alongside v4, run `hack global dns preview --domain v5.hack.gy`
+The native backend refuses `hack global install`: that command owns the
+Compose backend's Docker global stack and could change its routing. For a dedicated
+custom suffix beside the Compose backend's domains, run `hack global dns preview --domain v5.hack.gy`
 and then `hack global dns activate --domain v5.hack.gy`. Without `--domain`,
 these commands use the global `default_domain` only when it is a custom suffix;
-changing that shared setting also changes the installed v4 CLI's default. With a
+changing that shared setting also changes the Compose backend's default. With a
 built-in default such as `hack.local`, they stop with a usage message that names
 `hack doctor --fix` and the rollback command below. Preview is read-only;
 activation shows the exact scoped claim and requires interactive confirmation
@@ -4848,7 +4905,7 @@ and configuration. It restarts that verified job directly through launchctl, so
 activation does not need Homebrew metadata downloads as root. Missing, changed or
 ambiguous service ownership refuses. It adds one owned dnsmasq include file and
 one resolver file pointing the selected suffix to 127.0.0.1, while leaving
-the built-in v4 DNS rules intact. An existing or overlapping foreign claim,
+the built-in DNS rules intact. An existing or overlapping foreign claim,
 uninspected configuration source, or uncertain prior activation refuses.
 Activation verifies direct and system DNS and conditionally removes only its
 own files if verification fails. To remove this scoped claim, use
@@ -4861,7 +4918,7 @@ interrupted deactivation retains a `removing` receipt. Both refuse automatic
 retry until the partial state has been reviewed and explicitly recovered; do
 not delete these files or receipts blindly. The built-in `hack`,
 `hack.local`, and `hack.gy` roots cannot be claimed wholesale by this command;
-a dedicated `v5.hack.gy` subtree is supported when its v4 parent is verified.
+a dedicated `v5.hack.gy` subtree is supported when its built-in `hack.gy` parent rule is verified.
 Existing project hosts and reviewed routes are not migrated.
 A suffix outside `.local`, such as `v5.hack.gy`, also avoids the macOS
 Local Network grant that browsers other than Safari need for `.local` names;

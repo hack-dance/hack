@@ -246,7 +246,7 @@ function isExpectedRouteAddress(opts: {
     if (opts.expectedAddresses && opts.expectedAddresses.length > 0) {
       return opts.expectedAddresses.includes(opts.address);
     }
-    // Native HTTPS frontend binds exclusively to 127.0.0.1 (native-project-https.ts).
+    // Native HTTPS frontend binds exclusively to 127.0.0.1 (src/backends/native-project-https.ts).
     return opts.address === "127.0.0.1";
   }
   if (isLoopbackAddress(opts.address)) {

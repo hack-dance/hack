@@ -1521,6 +1521,7 @@ test("global status route inspection derives native serving from native observat
       view: legacyOnNative,
       runtimeOk: true,
       caddyIp: null,
+      nativeHttpsPort: null,
       lookup: async () => ({ state: "no-answer" }),
     });
   expect(serviceRoutes).toEqual([
@@ -1551,6 +1552,7 @@ test("global status route inspection derives native serving from native observat
       },
       runtimeOk: true,
       caddyIp: null,
+      nativeHttpsPort: null,
       lookup: async () => ({ state: "no-answer" }),
     });
   expect(fallbackRoutes).toEqual([
@@ -1578,6 +1580,7 @@ test("global status route inspection derives native serving from native observat
       },
       runtimeOk: true,
       caddyIp: null,
+      nativeHttpsPort: null,
       lookup: async () => ({ state: "no-answer" }),
     });
   expect(unknownNativeRoutes.map((route) => route.serving)).toEqual([
@@ -1604,6 +1607,7 @@ test("global status route inspection derives native serving from native observat
         ],
       },
       caddyIp: null,
+      nativeHttpsPort: null,
       lookup: async () => ({ state: "no-answer" }),
     });
   expect(serializedNativeRoutes).toEqual(serviceRoutes);
@@ -2113,4 +2117,181 @@ test("global status route discovery includes numbered Caddy site labels on both 
       lookup: async () => ({ state: "no-answer" }),
     });
   expect(serializedRoutes).toEqual(expected);
+});
+
+test("global status keeps Compose caddyIp out of native DNS validation and preserves native HTTPS ports", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-global-native-port-"));
+  tempRoots.push(root);
+  const projectDir = join(root, ".hack");
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(
+    join(projectDir, "docker-compose.yml"),
+    `services:
+  web:
+    image: nginx:alpine
+    labels:
+      caddy: native-global.hack.local
+      caddy_1: admin.native-global.hack.local
+`
+  );
+
+  const prevBinary = process.env.HACK_NATIVE_CADDY_BINARY;
+  const prevSha = process.env.HACK_NATIVE_CADDY_SHA256;
+  const prevPort = process.env.HACK_NATIVE_HTTPS_PORT;
+  process.env.HACK_NATIVE_CADDY_BINARY = "/opt/candidate/caddy";
+  process.env.HACK_NATIVE_CADDY_SHA256 = "a".repeat(64);
+  process.env.HACK_NATIVE_HTTPS_PORT = "18443";
+
+  const view = makeBaseProjectView({
+    name: "native-global",
+    devHost: "native-global.hack.local",
+    repoRoot: root,
+    projectDir,
+    definedServices: ["web"],
+    serviceHosts: {
+      web: ["native-global.hack.local"],
+    },
+    engineSelection: { engine: "native", engine_source: "project" },
+    status: "stopped",
+    runtimeStatus: "stopped",
+    observation: {
+      backend: "native",
+      state: "running",
+      state_reason: null,
+      started_at: "2026-04-20T00:00:00.000Z",
+      services: [
+        {
+          name: "web",
+          state: "running",
+          ready: true,
+          completed: null,
+          health: null,
+          exit_code: null,
+          started_at: "2026-04-20T00:00:00.000Z",
+        },
+      ],
+    },
+  });
+
+  const serializedRow = {
+    name: "native-global",
+    engine: "native",
+    backend: "native",
+    state: "running",
+    status: "stopped",
+    runtime_status: "stopped",
+    dev_host: "native-global.hack.local",
+    repo_root: root,
+    project_dir: projectDir,
+    service_hosts: {
+      web: ["native-global.hack.local"],
+    },
+    services: [{ name: "web", state: "running" }],
+  };
+
+  try {
+    const directResolving =
+      await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+        view,
+        runtimeOk: true,
+        caddyIp: "172.30.0.2",
+        lookup: async () => ({ state: "resolved", addresses: ["127.0.0.1"] }),
+      });
+    expect(directResolving).toEqual([
+      {
+        url: "https://native-global.hack.local:18443",
+        host: "native-global.hack.local",
+        service: "web",
+        serving: true,
+        dns: "resolves",
+      },
+      {
+        url: "https://admin.native-global.hack.local:18443",
+        host: "admin.native-global.hack.local",
+        service: "web",
+        serving: true,
+        dns: "resolves",
+      },
+    ]);
+
+    const serializedResolving =
+      await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+        row: serializedRow,
+        caddyIp: "172.30.0.2",
+        lookup: async () => ({ state: "resolved", addresses: ["127.0.0.1"] }),
+      });
+    expect(serializedResolving).toEqual(directResolving);
+
+    const directWrongCaddyIp =
+      await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+        view,
+        runtimeOk: true,
+        caddyIp: "172.30.0.2",
+        lookup: async () => ({ state: "resolved", addresses: ["172.30.0.2"] }),
+      });
+    expect(directWrongCaddyIp.map((route) => route.dns)).toEqual([
+      "wrong_address",
+      "wrong_address",
+    ]);
+    expect(directWrongCaddyIp[0]?.dns_fix_command).toBe("hack doctor --fix");
+
+    const serializedWrongCaddyIp =
+      await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+        row: serializedRow,
+        caddyIp: "172.30.0.2",
+        lookup: async () => ({ state: "resolved", addresses: ["172.30.0.2"] }),
+      });
+    expect(serializedWrongCaddyIp).toEqual(directWrongCaddyIp);
+
+    const fallbackNativePort =
+      await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+        view: {
+          ...view,
+          projectDir: null,
+          serviceHosts: null,
+          openUrl: { url: "https://native-global.hack.local", host: "dev" },
+        },
+        runtimeOk: true,
+        caddyIp: "172.30.0.2",
+        lookup: async () => ({ state: "resolved", addresses: ["127.0.0.1"] }),
+      });
+    expect(fallbackNativePort).toEqual([
+      {
+        url: "https://native-global.hack.local:18443",
+        host: "native-global.hack.local",
+        service: null,
+        serving: true,
+        dns: "resolves",
+      },
+    ]);
+
+    const serializedFallbackNativePort =
+      await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+        row: {
+          ...serializedRow,
+          project_dir: null,
+          service_hosts: null,
+          open_url: "https://native-global.hack.local",
+        },
+        caddyIp: "172.30.0.2",
+        lookup: async () => ({ state: "resolved", addresses: ["127.0.0.1"] }),
+      });
+    expect(serializedFallbackNativePort).toEqual(fallbackNativePort);
+  } finally {
+    if (prevBinary === undefined) {
+      Reflect.deleteProperty(process.env, "HACK_NATIVE_CADDY_BINARY");
+    } else {
+      process.env.HACK_NATIVE_CADDY_BINARY = prevBinary;
+    }
+    if (prevSha === undefined) {
+      Reflect.deleteProperty(process.env, "HACK_NATIVE_CADDY_SHA256");
+    } else {
+      process.env.HACK_NATIVE_CADDY_SHA256 = prevSha;
+    }
+    if (prevPort === undefined) {
+      Reflect.deleteProperty(process.env, "HACK_NATIVE_HTTPS_PORT");
+    } else {
+      process.env.HACK_NATIVE_HTTPS_PORT = prevPort;
+    }
+  }
 });

@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import { resolveNativeStatusHttpsPort } from "../backends/native-project-settings.ts";
@@ -1528,12 +1528,20 @@ async function renderProjectRoutes(opts: {
   }
 }
 
-function normalizeRouteUrl(raw: string): string {
+function normalizeRouteUrl(raw: string, httpsPort?: number | null): string {
   const trimmed = raw.trim();
-  if (trimmed.includes("://")) {
-    return trimmed;
+  const withScheme = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+  if (!httpsPort || httpsPort === 443) {
+    return withScheme;
   }
-  return `https://${trimmed}`;
+  const parsed = URL.parse(withScheme);
+  if (!parsed || parsed.protocol !== "https:" || parsed.port) {
+    return withScheme;
+  }
+  parsed.port = String(httpsPort);
+  return parsed.pathname === "/" && !parsed.search && !parsed.hash
+    ? parsed.origin
+    : parsed.href;
 }
 
 function isNativeStatusDefinitelyStopped(
@@ -1546,9 +1554,29 @@ function isNativeStatusDefinitelyStopped(
   );
 }
 
+async function resolveGlobalNativeHttpsPort(opts: {
+  readonly backend: "compose" | "native";
+  readonly projectName: string | null;
+  readonly projectRoot: string | null;
+  readonly nativeHttpsPort?: number | null;
+}): Promise<number | null> {
+  if (opts.backend !== "native") {
+    return null;
+  }
+  if (opts.nativeHttpsPort !== undefined) {
+    return opts.nativeHttpsPort;
+  }
+  return await resolveNativeStatusHttpsPort({
+    env: process.env,
+    projectName: opts.projectName ?? "",
+    projectRoot: opts.projectRoot ?? "",
+  }).catch(() => null);
+}
+
 async function readComposeRouteMetadata(opts: {
   readonly projectDir: string | null;
   readonly devHost: string | null;
+  readonly httpsPort?: number | null;
   readonly includeUpstreams: boolean;
 }): Promise<{
   readonly serviceUrls: ReadonlyMap<string, readonly string[]>;
@@ -1570,6 +1598,7 @@ async function readComposeRouteMetadata(opts: {
     baseHosts: opts.devHost
       ? resolveProjectRouteBaseHosts({ devHost: opts.devHost, aliasHost: null })
       : [],
+    httpsPort: opts.httpsPort,
   });
   const upstreams = opts.includeUpstreams
     ? extractComposeServiceRouteUpstreams(composeYaml)
@@ -1580,6 +1609,7 @@ async function readComposeRouteMetadata(opts: {
 function mergeServiceRouteUrls(opts: {
   readonly serviceHosts: Readonly<Record<string, unknown>> | null;
   readonly composeServiceUrls: ReadonlyMap<string, readonly string[]>;
+  readonly httpsPort?: number | null;
 }): readonly (readonly [string, readonly string[]])[] {
   const merged = new Map<string, string[]>();
   const addUrl = (service: string, url: string) => {
@@ -1599,14 +1629,14 @@ function mergeServiceRouteUrls(opts: {
       }
       for (const host of hosts) {
         if (typeof host === "string") {
-          addUrl(service, normalizeRouteUrl(host));
+          addUrl(service, normalizeRouteUrl(host, opts.httpsPort));
         }
       }
     }
   }
   for (const [service, urls] of opts.composeServiceUrls.entries()) {
     for (const url of urls) {
-      addUrl(service, normalizeRouteUrl(url));
+      addUrl(service, normalizeRouteUrl(url, opts.httpsPort));
     }
   }
   return [...merged.entries()];
@@ -1808,6 +1838,7 @@ async function inspectProjectViewRoutes(opts: {
   readonly view: ProjectView;
   readonly runtimeOk: boolean;
   readonly caddyIp: string | null;
+  readonly nativeHttpsPort?: number | null;
   readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
 }): Promise<readonly RouteStatus[]> {
   const { view } = opts;
@@ -1819,10 +1850,18 @@ async function inspectProjectViewRoutes(opts: {
       : "compose";
   const projectRunning =
     view.status === "running" && (backend === "native" || opts.runtimeOk);
+  const httpsPort = await resolveGlobalNativeHttpsPort({
+    backend,
+    projectName: view.composeProject ?? view.name,
+    projectRoot:
+      view.repoRoot ?? (view.projectDir ? dirname(view.projectDir) : null),
+    nativeHttpsPort: opts.nativeHttpsPort,
+  });
   const { serviceUrls: composeServiceUrls, upstreams } =
     await readComposeRouteMetadata({
       projectDir: view.projectDir,
       devHost: view.devHost,
+      httpsPort,
       includeUpstreams: projectRunning && backend === "compose",
     });
 
@@ -1831,6 +1870,7 @@ async function inspectProjectViewRoutes(opts: {
   const serviceRouteEntries = mergeServiceRouteUrls({
     serviceHosts: view.serviceHosts,
     composeServiceUrls,
+    httpsPort,
   });
   for (const [service, urls] of serviceRouteEntries) {
     const { serving, runningContainers } = resolveViewServiceServing({
@@ -1869,9 +1909,10 @@ async function inspectProjectViewRoutes(opts: {
   }
 
   if (candidates.length === 0) {
-    const fallbackUrl =
-      view.openUrl?.url ??
-      (view.devHost ? normalizeRouteUrl(view.devHost) : null);
+    const rawFallbackUrl = view.openUrl?.url ?? view.devHost ?? null;
+    const fallbackUrl = rawFallbackUrl
+      ? normalizeRouteUrl(rawFallbackUrl, httpsPort)
+      : null;
     if (fallbackUrl) {
       const runningContainers =
         backend === "compose" && projectRunning
@@ -1930,7 +1971,8 @@ async function inspectProjectViewRoutes(opts: {
   return await inspectRoutesStatus({
     routes: candidates,
     backend,
-    expectedAddresses: opts.caddyIp ? [opts.caddyIp] : undefined,
+    expectedAddresses:
+      backend === "compose" && opts.caddyIp ? [opts.caddyIp] : undefined,
     lookup: opts.lookup,
   });
 }
@@ -1986,6 +2028,7 @@ function extractSerializedObservedServices(
 async function inspectSerializedStatusRowRoutes(opts: {
   readonly row: Readonly<Record<string, unknown>>;
   readonly caddyIp: string | null;
+  readonly nativeHttpsPort?: number | null;
   readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
 }): Promise<readonly RouteStatus[]> {
   const backend: "compose" | "native" =
@@ -2009,10 +2052,29 @@ async function inspectSerializedStatusRowRoutes(opts: {
     collectSerializedRunningContainers(opts.row);
   const projectDir =
     typeof opts.row.project_dir === "string" ? opts.row.project_dir : null;
+  let projectName: string | null = null;
+  if (typeof opts.row.compose_project === "string") {
+    projectName = opts.row.compose_project;
+  } else if (typeof opts.row.name === "string") {
+    projectName = opts.row.name;
+  }
+  let projectRoot: string | null = null;
+  if (typeof opts.row.repo_root === "string") {
+    projectRoot = opts.row.repo_root;
+  } else if (projectDir) {
+    projectRoot = dirname(projectDir);
+  }
+  const httpsPort = await resolveGlobalNativeHttpsPort({
+    backend,
+    projectName,
+    projectRoot,
+    nativeHttpsPort: opts.nativeHttpsPort,
+  });
   const { serviceUrls: composeServiceUrls, upstreams } =
     await readComposeRouteMetadata({
       projectDir,
       devHost,
+      httpsPort,
       includeUpstreams: projectRunning && backend === "compose",
     });
 
@@ -2024,6 +2086,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
   const serviceRouteEntries = mergeServiceRouteUrls({
     serviceHosts,
     composeServiceUrls,
+    httpsPort,
   });
   for (const [service, urls] of serviceRouteEntries) {
     const runningContainers =
@@ -2076,12 +2139,15 @@ async function inspectSerializedStatusRowRoutes(opts: {
     }
   }
   if (candidates.length === 0) {
-    let fallbackUrl: string | null = null;
+    let rawFallbackUrl: string | null = null;
     if (typeof opts.row.open_url === "string") {
-      fallbackUrl = opts.row.open_url;
+      rawFallbackUrl = opts.row.open_url;
     } else if (devHost) {
-      fallbackUrl = normalizeRouteUrl(devHost);
+      rawFallbackUrl = devHost;
     }
+    const fallbackUrl = rawFallbackUrl
+      ? normalizeRouteUrl(rawFallbackUrl, httpsPort)
+      : null;
     if (fallbackUrl) {
       let serving: RouteServingState;
       if (hasNativeObservation) {
@@ -2126,7 +2192,8 @@ async function inspectSerializedStatusRowRoutes(opts: {
   return await inspectRoutesStatus({
     routes: candidates,
     backend,
-    expectedAddresses: opts.caddyIp ? [opts.caddyIp] : undefined,
+    expectedAddresses:
+      backend === "compose" && opts.caddyIp ? [opts.caddyIp] : undefined,
     lookup: opts.lookup,
   });
 }

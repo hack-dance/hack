@@ -91,6 +91,7 @@ import type {
   RegisteredProjectWorktree,
 } from "./projects-registry.ts";
 import { selectRegisteredProjectByName } from "./projects-registry.ts";
+import type { RouteStatus } from "./route-status.ts";
 import {
   countRunningServices,
   type RuntimeProject,
@@ -217,6 +218,7 @@ export type ProjectView = {
     readonly url: string;
     readonly host: "dev" | "alias";
   } | null;
+  readonly routes?: readonly RouteStatus[];
   readonly sessions: readonly ProjectSession[];
   readonly lifecycle: ProjectLifecycleView | null;
   readonly worktrees: readonly RegisteredProjectWorktree[] | null;
@@ -1564,6 +1566,7 @@ export function serializeProjectView(
     })),
     open_url: view.openUrl?.url ?? null,
     open_url_host: view.openUrl?.host ?? null,
+    ...(view.routes ? { routes: view.routes } : {}),
     sessions: view.sessions.map((entry) => ({
       name: entry.name,
       backend: entry.backend,

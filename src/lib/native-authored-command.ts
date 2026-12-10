@@ -116,6 +116,7 @@ import {
 } from "./native-authored-down-result.ts";
 import { nativeAuthoredFormRefusalMessage } from "./native-authored-form-refusal.ts";
 import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
+import { nativeAuthoredOpenTarget } from "./native-authored-open.ts";
 import {
   nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
@@ -158,6 +159,13 @@ import {
 } from "./native-up-refusals.ts";
 import { scopedHackCommand } from "./printed-shell-command.ts";
 import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
+import {
+  formatRouteStatusLines,
+  inspectRoutesStatus,
+  type RouteCandidate,
+  type RouteServingState,
+  type RouteStatus,
+} from "./route-status.ts";
 import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
@@ -749,12 +757,17 @@ async function showStatus(options: {
   readonly json?: boolean;
   readonly psWide?: boolean;
   readonly statusMetadata?: NativeComposeCommandOptions["statusMetadata"];
+  readonly routes?: readonly RouteStatus[];
 }): Promise<void> {
   const { result } = options;
   if (options.json) {
     emitCliResult({
       result: okResult({
-        data: { ...result, ...(await options.statusMetadata?.()) },
+        data: {
+          ...result,
+          ...(await options.statusMetadata?.()),
+          ...(options.routes?.length ? { routes: options.routes } : {}),
+        },
       }),
     });
     return;
@@ -793,6 +806,9 @@ async function showStatus(options: {
     ]),
   });
   noteLostFrontend(result);
+  for (const line of formatRouteStatusLines(options.routes ?? [])) {
+    process.stdout.write(`${line}\n`);
+  }
   const policy = (await options.statusMetadata?.())?.autostart;
   if (policy?.enabled) {
     await display.kv({
@@ -1078,6 +1094,62 @@ async function statusAddressing(input: LifecycleInput): Promise<{
   };
 }
 
+async function inspectNativeAuthoredStatusRoutes(opts: {
+  readonly input: LifecycleInput;
+  readonly result: NativeAuthoredProjectStatus;
+}): Promise<readonly RouteStatus[]> {
+  const candidates: RouteCandidate[] = [];
+  const seen = new Set<string>();
+  if (opts.result.status === "observed") {
+    for (const item of opts.result.items) {
+      if (!item.address || seen.has(item.address)) {
+        continue;
+      }
+      seen.add(item.address);
+      candidates.push({
+        url: item.address,
+        service: item.service,
+        serving: item.state === "running",
+        devHost: URL.parse(item.address)?.hostname ?? undefined,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    const target = await nativeAuthoredOpenTarget({
+      projectRoot: opts.input.scope.projectRoot,
+      ...(opts.input.scope.branch ? { instance: opts.input.scope.branch } : {}),
+      env: opts.input.env,
+    }).catch(() => null);
+    if (target) {
+      let serving: RouteServingState = "unknown";
+      if (opts.result.status === "observed") {
+        serving = opts.result.items.some(
+          (item) => item.service === target.service && item.state === "running"
+        );
+      } else if (
+        opts.result.status === "not_started" ||
+        opts.result.status === "runtime_not_set_up" ||
+        opts.result.status === "runtime_not_running"
+      ) {
+        serving = false;
+      }
+      candidates.push({
+        url: target.url,
+        service: target.service,
+        serving,
+        devHost: target.devHost,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    return [];
+  }
+  return await inspectRoutesStatus({
+    routes: candidates,
+    backend: "native",
+  });
+}
+
 async function runStatus(input: LifecycleInput): Promise<number> {
   const observed = await (input.seams.observe ?? nativeAuthoredProjectPs)({
     runtime: input.runtime,
@@ -1097,12 +1169,16 @@ async function runStatus(input: LifecycleInput): Promise<number> {
     ))
       ? { ...observed, frontend: "lost" as const }
       : observed;
+  const routes = input.options.statusMetadata
+    ? await inspectNativeAuthoredStatusRoutes({ input, result })
+    : [];
   await showStatus({
     selection: input.options,
     result,
     json: input.options.json,
     psWide: input.options.psWide,
     statusMetadata: input.options.statusMetadata,
+    routes,
   });
   return 0;
 }

@@ -203,6 +203,7 @@ import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
 import { enforceProjectPrerequisites } from "./project-prerequisites.ts";
 import { readProjectSettings } from "./project-settings.ts";
 import type { serializeProjectAutostart } from "./project-views.ts";
+import { inspectRoutesStatus, type RouteCandidate } from "./route-status.ts";
 import { activeRuntimeEngine, type EngineSelection } from "./runtime-engine.ts";
 import { type RunOptions, run } from "./shell.ts";
 
@@ -3010,16 +3011,33 @@ async function writeNativeComposeStarted(opts: {
     return;
   }
   const document = await opts.store.readGenerationDocument(generation);
-  const urls = [
-    ...new Set(
-      [
-        ...nativeComposePsAddresses({
-          document,
-          generationId: generation.generationId,
-        }).values(),
-      ].flat()
-    ),
-  ];
+  const routeMap = nativeComposePsAddresses({
+    document,
+    generationId: generation.generationId,
+  });
+  const candidates: RouteCandidate[] = [];
+  const seenUrls = new Set<string>();
+  for (const [service, serviceUrls] of routeMap.entries()) {
+    for (const url of serviceUrls) {
+      if (seenUrls.has(url)) {
+        continue;
+      }
+      seenUrls.add(url);
+      candidates.push({
+        url,
+        service,
+        serving: true,
+      });
+    }
+  }
+  const urls = candidates.map((candidate) => candidate.url);
+  const routes =
+    candidates.length > 0
+      ? await inspectRoutesStatus({
+          routes: candidates,
+          backend: "compose",
+        })
+      : [];
   // As for a Compose-file project: the start checks that each route is
   // dispatched, not that the application answers, so the first request is
   // left to the user and the routes count as warming.
@@ -3029,6 +3047,7 @@ async function writeNativeComposeStarted(opts: {
     durationMs: opts.durationMs,
     warming: urls.length,
     verb: opts.verb,
+    routes,
   });
 }
 

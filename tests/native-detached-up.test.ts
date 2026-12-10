@@ -257,6 +257,17 @@ for (const mode of [
               failed: [],
             },
             readiness: "ready",
+            routes: [
+              expect.objectContaining({
+                url: "https://sample.hack.local",
+                host: "sample.hack.local",
+                service: null,
+                serving: true,
+                dns: expect.stringMatching(
+                  /^(resolves|unconfigured|wrong_address)$/
+                ),
+              }),
+            ],
             durationMs: expect.any(Number),
           },
         });
@@ -1207,7 +1218,7 @@ test("detached native up closes with its served URL, published port or no addres
       expect(stderr).toBe(SERVICE_PROGRESS);
       expect(stdout).toStartWith(`${address || "no address"}  up in `);
       expect(stdout).toMatch(
-        warming ? / · native · 1 route warming\n$/ : /\d+\.\ds · native\n$/
+        warming ? / · native · 1 route warming$/m : /\d+\.\ds · native$/m
       );
       await stop(root);
     } finally {

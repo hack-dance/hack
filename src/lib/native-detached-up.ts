@@ -106,6 +106,13 @@ import {
   NativeAuthoredAttemptLimitError,
   nativeStartOutcomeUnknown,
 } from "./native-up-refusals.ts";
+import {
+  formatRouteStatusLines,
+  type HostAddressLookupResult,
+  inspectRoutesStatus,
+  type RouteServingState,
+  type RouteStatus,
+} from "./route-status.ts";
 
 export const NATIVE_DETACHED_OWNER_ARGUMENT =
   "--internal-native-detached-owner";
@@ -1440,6 +1447,36 @@ function nativeReadyAddress(address: unknown): string | undefined {
     : undefined;
 }
 
+export async function inspectNativeDetachedReadyRoutes(opts: {
+  readonly readyUrl: string | undefined;
+  readonly started: readonly string[];
+  readonly readiness?: "warming" | "ready";
+  readonly warming?: readonly string[];
+  readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
+}): Promise<readonly RouteStatus[]> {
+  if (!opts.readyUrl) {
+    return [];
+  }
+  const routeUrl = LOOPBACK_ADDRESS.test(opts.readyUrl)
+    ? `http://${opts.readyUrl}`
+    : opts.readyUrl;
+  const serving: RouteServingState =
+    opts.readiness === "warming" || (opts.warming?.length ?? 0) > 0
+      ? "unknown"
+      : opts.started.length > 0;
+  return await inspectRoutesStatus({
+    routes: [
+      {
+        url: routeUrl,
+        service: null,
+        serving,
+      },
+    ],
+    backend: "native",
+    lookup: opts.lookup,
+  });
+}
+
 /**
  * Feed the owner's phase reports into the start's clocks and reject through
  * `expire` once one runs out (HACK-2351). Phase reports never resolve a start.
@@ -1796,6 +1833,13 @@ export async function startNativeDetachedUp(opts: {
     const data = await result.promise;
     const resultTiming = beginUpTiming("cli.result.prepare");
     const durationMs = Date.now() - startedAt;
+    const readyUrl = nativeReadyAddress(data.address);
+    const routes = await inspectNativeDetachedReadyRoutes({
+      readyUrl,
+      started: data.started,
+      readiness: data.readiness,
+      warming: data.warming,
+    });
     if (opts.json) {
       const services = {
         started: [...data.started].sort(),
@@ -1814,6 +1858,7 @@ export async function startNativeDetachedUp(opts: {
             branch: data.branch,
             composeProject: data.composeProject,
             services,
+            ...(routes.length > 0 ? { routes } : {}),
             ...(data.warnings?.length ? { warnings: data.warnings } : {}),
             ...(opts.targeted ? {} : { readiness: data.readiness ?? "ready" }),
             durationMs,
@@ -1826,24 +1871,26 @@ export async function startNativeDetachedUp(opts: {
         process.stderr.write(`${warning}
 `);
       }
-      const url = nativeReadyAddress(data.address);
       resultTiming?.();
       completeUpTimings();
       writeLifecycleStarted({
-        url,
+        url: readyUrl,
         backend: "native",
         durationMs,
         warming: data.warming?.length ?? 0,
+        routes,
       });
     } else {
       const status =
         data.readiness === "warming"
           ? "Project restarted; services and routes warm up now."
           : "Project restarted and is ready.";
-      const address = nativeReadyAddress(data.address);
       process.stdout.write(
-        `${address ? `${address}  ` : ""}${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`
+        `${readyUrl ? `${readyUrl}  ` : ""}${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`
       );
+      for (const line of formatRouteStatusLines(routes)) {
+        process.stdout.write(`${line}\n`);
+      }
     }
     return 0;
   } catch (error) {

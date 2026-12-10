@@ -325,6 +325,25 @@ const UNRESOLVED_SITE_EXPRESSION = /\{\{[\s\S]*?\}\}|\$\{[^}]*\}/g;
 const SITE_TEMPLATE = /[*{}$]/;
 const SITE_SCHEME = /^[a-z][a-z\d+.-]*:\/\//i;
 
+/**
+ * Parse concrete HTTP/HTTPS route URLs from a Caddy site label or host entry,
+ * filtering out wildcards, template/env interpolations, and non-concrete sites.
+ */
+export function concreteCaddySiteUrls(opts: {
+  readonly label: string;
+  readonly httpsPort?: number | null;
+}): readonly string[] {
+  const sanitized = opts.label.replaceAll(UNRESOLVED_SITE_EXPRESSION, "{}");
+  const urls = new Set<string>();
+  for (const site of splitCaddySites(sanitized)) {
+    const url = composeSiteUrl(site, opts.httpsPort);
+    if (url) {
+      urls.add(url);
+    }
+  }
+  return [...urls];
+}
+
 function composeSiteUrl(
   site: string,
   httpsPort?: number | null

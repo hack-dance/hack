@@ -1,3 +1,4 @@
+import type { RouteStatus } from "../lib/route-status.ts";
 import {
   selectLifecycleAddress,
   writeLifecycleStarted,
@@ -8,12 +9,15 @@ export function writeComposeStarted(opts: {
   readonly running: readonly string[];
   readonly primaryHost: string | null;
   readonly durationMs: number;
+  readonly routes?: readonly RouteStatus[];
 }): void {
-  const urls = [
-    ...new Set(
-      opts.running.flatMap((service) => opts.addresses.get(service) ?? [])
-    ),
-  ];
+  const urls = opts.routes
+    ? opts.routes.filter((route) => route.serving).map((route) => route.url)
+    : [
+        ...new Set(
+          opts.running.flatMap((service) => opts.addresses.get(service) ?? [])
+        ),
+      ];
   // Container observations do not establish HTTP readiness. Counting these
   // routes leaves the first request to the user instead of warming it here.
   writeLifecycleStarted({
@@ -21,5 +25,6 @@ export function writeComposeStarted(opts: {
     backend: "compose",
     durationMs: opts.durationMs,
     warming: urls.length,
+    routes: opts.routes,
   });
 }

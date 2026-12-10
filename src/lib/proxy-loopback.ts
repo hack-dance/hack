@@ -430,6 +430,10 @@ function sameLoopbackAddress(address: string, binding: string): boolean {
     : address === binding || v4 === binding;
 }
 
+export function isLoopbackAddress(address: string): boolean {
+  return isLoopback(address);
+}
+
 function isLoopback(address: string): boolean {
   return (
     address === "::1" ||

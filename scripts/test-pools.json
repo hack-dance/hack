@@ -155,6 +155,7 @@
     "tests/project-target-inspect.test.ts",
     "tests/project-views-branch-identity.test.ts",
     "tests/projects-observe.test.ts",
+    "tests/route-serving-dns.test.ts",
     "tests/secret-store-retire.test.ts",
     "tests/upgrade-check.test.ts"
   ],

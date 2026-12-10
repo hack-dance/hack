@@ -1,6 +1,7 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
+import { resolveNativeStatusHttpsPort } from "../backends/native-project-settings.ts";
 import {
   type NativeRuntimeSelection,
   resolveNativeRuntimeSelection,
@@ -32,6 +33,7 @@ import {
   resolveGlobalCaddyIp,
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
+import { resolveComposeProjectName } from "../lib/compose-project-name.ts";
 import { readComposeProvider } from "../lib/compose-provider.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
@@ -45,6 +47,8 @@ import {
 import {
   findProjectContext,
   readProjectConfig,
+  readProjectDevHost,
+  resolveProjectRouteBaseHosts,
   resolveWorktreeAutoBranch,
 } from "../lib/project.ts";
 import { ProjectInputSelectionError } from "../lib/project-input-selection.ts";
@@ -80,9 +84,27 @@ import {
   touchProjectRegistration,
 } from "../lib/projects-registry.ts";
 import {
+  createRouteDnsLookupPool,
+  extractComposeServiceRouteUpstreams,
+  extractLoopbackPublicationsFromDockerPorts,
+  formatRouteDnsState,
+  formatRouteStatusLines,
+  type HostAddressLookupResult,
+  inspectRoutesStatus,
+  type RouteCandidate,
+  type RouteServingState,
+  type RouteStatus,
+  resolveRouteUpstream,
+  selectDirectLoopbackEndpoint,
+} from "../lib/route-status.ts";
+import {
   activeEngineLabel,
   activeRuntimeEngine,
 } from "../lib/runtime-engine.ts";
+import {
+  composeServiceAddresses,
+  concreteCaddySiteUrls,
+} from "../lib/runtime-host-metadata.ts";
 import type {
   RuntimeContainer,
   RuntimeProject,
@@ -711,6 +733,11 @@ async function runNativeStatus(opts: {
     project: registration,
     global,
   });
+  const routes = await inspectNativeStatusRoutes({
+    project,
+    branch,
+    result,
+  });
   if (opts.json) {
     emitCliResult({
       result: okResult({
@@ -719,11 +746,15 @@ async function runNativeStatus(opts: {
           ...engine,
           autostart,
           autostart_global: global,
+          ...(routes.length > 0 ? { routes } : {}),
         },
       }),
     });
   } else {
     await displayNativePs(withImageTags, false);
+    for (const line of formatRouteStatusLines(routes)) {
+      process.stdout.write(`${line}\n`);
+    }
     if (registration?.autostart) {
       const policy = registration.autostart;
       await display.kv({
@@ -808,7 +839,7 @@ async function runProjects(opts: {
       : (await pruneMissingTempRootProjects()).registry
   );
 
-  const views = await profiler.measure("project_views_ms", () =>
+  const rawViews = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
       observeNative: !opts.observe || opts.observeRuntime === true,
       registryProjects: registry.projects,
@@ -818,6 +849,23 @@ async function runProjects(opts: {
       includeUnregistered: opts.includeUnregistered,
     })
   );
+  const statusCaddyIp = opts.status ? await resolveGlobalCaddyIp() : null;
+  const views: readonly ProjectView[] = opts.status
+    ? await profiler.measure("routes_ms", async () => {
+        const lookup = createRouteDnsLookupPool({ concurrency: 4 });
+        return await Promise.all(
+          rawViews.map(async (view) => ({
+            ...view,
+            routes: await inspectProjectViewRoutes({
+              view,
+              runtimeOk: runtime.ok,
+              caddyIp: statusCaddyIp,
+              lookup,
+            }),
+          }))
+        );
+      })
+    : rawViews;
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })
@@ -923,7 +971,7 @@ async function runProjects(opts: {
   await renderProjectInputDiagnostics(views);
 
   if (opts.details) {
-    const caddyIp = await resolveGlobalCaddyIp();
+    const caddyIp = opts.status ? statusCaddyIp : await resolveGlobalCaddyIp();
     for (const p of views) {
       await renderProjectDetails({
         project: p,
@@ -1063,22 +1111,43 @@ async function outputDaemonProjects({
     });
     const composeProvider =
       opts.status || hasComposeRow(payload.projects) ? await provider() : null;
+    const caddyIp = opts.status ? await resolveGlobalCaddyIp() : null;
+    const enrichRows = async () => {
+      const lookup = opts.status
+        ? createRouteDnsLookupPool({ concurrency: 4 })
+        : undefined;
+      return Array.isArray(payload.projects)
+        ? await Promise.all(
+            payload.projects.map(async (row: unknown) => {
+              if (!isRecord(row)) {
+                return row;
+              }
+              const routes = opts.status
+                ? await inspectSerializedStatusRowRoutes({
+                    row,
+                    caddyIp,
+                    lookup,
+                  })
+                : undefined;
+              return {
+                ...row,
+                provider: row.engine === "compose" ? composeProvider : null,
+                ...(routes ? { routes } : {}),
+              };
+            })
+          )
+        : payload.projects;
+    };
+    const enrichedProjects = opts.status
+      ? await profiler.measure("routes_ms", enrichRows)
+      : await enrichRows();
     writeProfiledProjects({
       payload: {
         ...payload,
         ...(opts.status
           ? { ...activeRuntimeEngine(), provider: composeProvider }
           : {}),
-        projects: Array.isArray(payload.projects)
-          ? payload.projects.map((row: unknown) =>
-              isRecord(row)
-                ? {
-                    ...row,
-                    provider: row.engine === "compose" ? composeProvider : null,
-                  }
-                : row
-            )
-          : payload.projects,
+        projects: enrichedProjects,
       },
       profiler,
       started,
@@ -1393,6 +1462,10 @@ async function renderProjectDetails(opts: {
     rows,
   });
 
+  if (p.routes && p.routes.length > 0) {
+    await renderProjectRoutes({ routes: p.routes });
+  }
+
   if (p.lifecycle) {
     await renderProjectLifecycle({ lifecycle: p.lifecycle });
   }
@@ -1423,6 +1496,710 @@ async function renderProjectDetails(opts: {
       rows: branchRows,
     });
   }
+}
+
+function formatServingCell(serving: RouteStatus["serving"]): string {
+  if (serving === true) {
+    return "serving";
+  }
+  if (serving === false) {
+    return "not serving";
+  }
+  return "unknown";
+}
+
+async function renderProjectRoutes(opts: {
+  readonly routes: readonly RouteStatus[];
+}): Promise<void> {
+  await display.section("Routes");
+  await display.table({
+    columns: ["Route", "Service", "Serving", "DNS", "Loopback"],
+    rows: opts.routes.map((route) => [
+      route.url,
+      route.service ?? "",
+      formatServingCell(route.serving),
+      formatRouteDnsState(route.dns),
+      route.loopback_url ?? "",
+    ]),
+  });
+  const fixCommands = [
+    ...new Set(
+      opts.routes.flatMap((route) =>
+        route.dns_fix_command ? [route.dns_fix_command] : []
+      )
+    ),
+  ];
+  if (fixCommands.length > 0) {
+    await display.kv({
+      entries: fixCommands.map((cmd) => ["Fix DNS", cmd] as const),
+    });
+  }
+}
+
+function normalizeRouteUrl(
+  raw: string,
+  httpsPort?: number | null
+): string | null {
+  return concreteCaddySiteUrls({ label: raw, httpsPort })[0] ?? null;
+}
+
+function isNativeStatusDefinitelyStopped(
+  status: Awaited<ReturnType<typeof nativeProjectPs>>["status"]
+): boolean {
+  return (
+    status === "not_started" ||
+    status === "runtime_not_set_up" ||
+    status === "runtime_not_running"
+  );
+}
+
+async function resolveGlobalNativeHttpsPort(opts: {
+  readonly backend: "compose" | "native";
+  readonly projectName: string | null;
+  readonly projectRoot: string | null;
+  readonly nativeHttpsPort?: number | null;
+}): Promise<number | null> {
+  if (opts.backend !== "native") {
+    return null;
+  }
+  if (opts.nativeHttpsPort !== undefined) {
+    return opts.nativeHttpsPort;
+  }
+  return await resolveNativeStatusHttpsPort({
+    env: process.env,
+    projectName: opts.projectName ?? "",
+    projectRoot: opts.projectRoot ?? "",
+  }).catch(() => null);
+}
+
+async function readComposeRouteMetadata(opts: {
+  readonly projectDir: string | null;
+  readonly devHost: string | null;
+  readonly httpsPort?: number | null;
+  readonly includeUpstreams: boolean;
+}): Promise<{
+  readonly serviceUrls: ReadonlyMap<string, readonly string[]>;
+  readonly upstreams: ReturnType<typeof extractComposeServiceRouteUpstreams>;
+}> {
+  if (!opts.projectDir) {
+    return { serviceUrls: new Map(), upstreams: new Map() };
+  }
+  const composeFile = resolve(opts.projectDir, PROJECT_COMPOSE_FILENAME);
+  const composeYaml = await Bun.file(composeFile)
+    .text()
+    .catch(() => "");
+  if (!composeYaml.trim()) {
+    return { serviceUrls: new Map(), upstreams: new Map() };
+  }
+  const serviceUrls = composeServiceAddresses({
+    composeYaml,
+    branch: null,
+    baseHosts: opts.devHost
+      ? resolveProjectRouteBaseHosts({ devHost: opts.devHost, aliasHost: null })
+      : [],
+    httpsPort: opts.httpsPort,
+  });
+  const upstreams = opts.includeUpstreams
+    ? extractComposeServiceRouteUpstreams(composeYaml)
+    : new Map();
+  return { serviceUrls, upstreams };
+}
+
+function mergeServiceRouteUrls(opts: {
+  readonly serviceHosts: Readonly<Record<string, unknown>> | null;
+  readonly composeServiceUrls: ReadonlyMap<string, readonly string[]>;
+  readonly httpsPort?: number | null;
+}): readonly (readonly [string, readonly string[]])[] {
+  const merged = new Map<string, string[]>();
+  const addLabel = (service: string, rawLabel: string) => {
+    for (const url of concreteCaddySiteUrls({
+      label: rawLabel,
+      httpsPort: opts.httpsPort,
+    })) {
+      const existing = merged.get(service);
+      if (existing) {
+        if (!existing.includes(url)) {
+          existing.push(url);
+        }
+        continue;
+      }
+      merged.set(service, [url]);
+    }
+  };
+  if (opts.serviceHosts) {
+    for (const [service, hosts] of Object.entries(opts.serviceHosts)) {
+      if (!Array.isArray(hosts)) {
+        continue;
+      }
+      for (const host of hosts) {
+        if (typeof host === "string") {
+          addLabel(service, host);
+        }
+      }
+    }
+  }
+  for (const [service, urls] of opts.composeServiceUrls.entries()) {
+    for (const url of urls) {
+      addLabel(service, url);
+    }
+  }
+  return [...merged.entries()];
+}
+
+async function inspectNativeStatusRoutes(opts: {
+  readonly project: NonNullable<Awaited<ReturnType<typeof findProjectContext>>>;
+  readonly branch: string | null;
+  readonly result: Awaited<ReturnType<typeof nativeProjectPs>>;
+}): Promise<readonly RouteStatus[]> {
+  const composeYaml = await Bun.file(opts.project.composeFile)
+    .text()
+    .catch(() => "");
+  const [devHost, cfg] = await Promise.all([
+    readProjectDevHost(opts.project),
+    readProjectConfig(opts.project).catch(() => null),
+  ]);
+  const projectName = await resolveComposeProjectName({
+    project: opts.project,
+    cfg: cfg ?? undefined,
+  });
+  const httpsPort = await resolveNativeStatusHttpsPort({
+    env: process.env,
+    projectName,
+    projectRoot: opts.project.projectRoot,
+  }).catch(() => null);
+  const addresses = composeServiceAddresses({
+    composeYaml,
+    branch: opts.branch,
+    baseHosts: devHost
+      ? resolveProjectRouteBaseHosts({ devHost, aliasHost: null })
+      : [],
+    httpsPort,
+  });
+  const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
+  const candidates: RouteCandidate[] = [];
+  const seenUrls = new Set<string>();
+  const runningServices = new Set(
+    opts.result.items
+      .filter((item) => item.state === "running")
+      .map((item) => item.service)
+  );
+  for (const [service, urls] of addresses.entries()) {
+    let serving: RouteServingState = "unknown";
+    if (opts.result.status === "observed") {
+      serving = runningServices.has(service);
+    } else if (isNativeStatusDefinitelyStopped(opts.result.status)) {
+      serving = false;
+    }
+    const nativePubs =
+      serving === true
+        ? (opts.result.ports ?? [])
+            .filter(
+              (port) => port.state === "observed" && port.service === service
+            )
+            .map((port) => ({
+              host: "127.0.0.1",
+              port: port.port,
+              targetPort: port.target,
+            }))
+        : [];
+    for (const url of urls) {
+      if (seenUrls.has(url)) {
+        continue;
+      }
+      seenUrls.add(url);
+      const upstream = resolveRouteUpstream({
+        upstreams,
+        service,
+        url,
+      });
+      candidates.push({
+        url,
+        service,
+        serving,
+        directLoopback: selectDirectLoopbackEndpoint({
+          publications: nativePubs,
+          upstream,
+        }),
+        devHost,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    return [];
+  }
+  return await inspectRoutesStatus({
+    routes: candidates,
+    backend: "native",
+  });
+}
+
+function isNativeObservationUnobserved(opts: {
+  readonly state: unknown;
+  readonly stateReason?: unknown;
+  readonly services: readonly {
+    readonly name: string;
+    readonly state: string;
+  }[];
+}): boolean {
+  if (opts.state === "unknown") {
+    return true;
+  }
+  if (
+    opts.stateReason === "native-runtime-degraded" ||
+    opts.stateReason === "observation-unavailable" ||
+    opts.stateReason === "native-observer-required"
+  ) {
+    return true;
+  }
+  return opts.state === "degraded" && opts.services.length === 0;
+}
+
+function resolveNativeObservedServiceServing(opts: {
+  readonly state: unknown;
+  readonly stateReason?: unknown;
+  readonly services: readonly {
+    readonly name: string;
+    readonly state: string;
+  }[];
+  readonly service: string;
+}): RouteServingState {
+  if (isNativeObservationUnobserved(opts)) {
+    return "unknown";
+  }
+  const entry = opts.services.find((svc) => svc.name === opts.service);
+  if (entry?.state === "unknown") {
+    return "unknown";
+  }
+  return entry?.state === "running";
+}
+
+function resolveNativeObservedFallbackServing(opts: {
+  readonly state: unknown;
+  readonly stateReason?: unknown;
+  readonly services: readonly {
+    readonly name: string;
+    readonly state: string;
+  }[];
+}): RouteServingState {
+  if (isNativeObservationUnobserved(opts)) {
+    return "unknown";
+  }
+  return (
+    opts.state === "running" ||
+    opts.services.some((svc) => svc.state === "running")
+  );
+}
+
+function resolveViewServiceServing(opts: {
+  readonly view: ProjectView;
+  readonly backend: "compose" | "native";
+  readonly runtimeOk: boolean;
+  readonly service: string;
+}): {
+  readonly serving: RouteServingState;
+  readonly runningContainers: readonly RuntimeContainer[];
+} {
+  if (opts.backend === "native") {
+    if (opts.view.observation?.backend === "native") {
+      return {
+        serving: resolveNativeObservedServiceServing({
+          state: opts.view.observation.state,
+          stateReason: opts.view.observation.state_reason,
+          services: opts.view.observation.services,
+          service: opts.service,
+        }),
+        runningContainers: [],
+      };
+    }
+    return {
+      serving:
+        opts.view.status === "unknown"
+          ? "unknown"
+          : opts.view.status === "running",
+      runningContainers: [],
+    };
+  }
+  if (
+    !opts.runtimeOk ||
+    opts.view.status === "unknown" ||
+    opts.view.runtimeStatus === "unknown"
+  ) {
+    return { serving: "unknown", runningContainers: [] };
+  }
+  if (opts.view.status !== "running") {
+    return { serving: false, runningContainers: [] };
+  }
+  const runningContainers = (
+    opts.view.runtime?.services.get(opts.service)?.containers ?? []
+  ).filter((container) => container.state === "running");
+  return {
+    serving: runningContainers.length > 0,
+    runningContainers,
+  };
+}
+
+async function inspectProjectViewRoutes(opts: {
+  readonly view: ProjectView;
+  readonly runtimeOk: boolean;
+  readonly caddyIp: string | null;
+  readonly nativeHttpsPort?: number | null;
+  readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
+}): Promise<readonly RouteStatus[]> {
+  const { view } = opts;
+  const backend: "compose" | "native" =
+    view.engineSelection?.engine === "native" ||
+    (view.engineSelection === undefined &&
+      view.observation?.backend === "native")
+      ? "native"
+      : "compose";
+  const projectRunning =
+    view.status === "running" && (backend === "native" || opts.runtimeOk);
+  const httpsPort = await resolveGlobalNativeHttpsPort({
+    backend,
+    projectName: view.composeProject ?? view.name,
+    projectRoot:
+      view.repoRoot ?? (view.projectDir ? dirname(view.projectDir) : null),
+    nativeHttpsPort: opts.nativeHttpsPort,
+  });
+  const { serviceUrls: composeServiceUrls, upstreams } =
+    await readComposeRouteMetadata({
+      projectDir: view.projectDir,
+      devHost: view.devHost,
+      httpsPort,
+      includeUpstreams: projectRunning && backend === "compose",
+    });
+
+  const candidates: RouteCandidate[] = [];
+  const seenUrls = new Set<string>();
+  const serviceRouteEntries = mergeServiceRouteUrls({
+    serviceHosts: view.serviceHosts,
+    composeServiceUrls,
+    httpsPort,
+  });
+  for (const [service, urls] of serviceRouteEntries) {
+    const { serving, runningContainers } = resolveViewServiceServing({
+      view,
+      backend,
+      runtimeOk: opts.runtimeOk,
+      service,
+    });
+    const publications =
+      serving === true
+        ? runningContainers.flatMap((container) =>
+            extractLoopbackPublicationsFromDockerPorts(container.ports)
+          )
+        : [];
+    for (const url of urls) {
+      if (seenUrls.has(url)) {
+        continue;
+      }
+      seenUrls.add(url);
+      const upstream = resolveRouteUpstream({
+        upstreams,
+        service,
+        url,
+      });
+      candidates.push({
+        url,
+        service,
+        serving,
+        directLoopback:
+          serving === true
+            ? selectDirectLoopbackEndpoint({ publications, upstream })
+            : null,
+        devHost: view.devHost,
+      });
+    }
+  }
+
+  if (candidates.length === 0) {
+    const rawFallbackUrl = view.openUrl?.url ?? view.devHost ?? null;
+    const fallbackUrl = rawFallbackUrl
+      ? normalizeRouteUrl(rawFallbackUrl, httpsPort)
+      : null;
+    if (fallbackUrl) {
+      const runningContainers =
+        backend === "compose" && projectRunning
+          ? [...(view.runtime?.services.values() ?? [])].flatMap((svc) =>
+              svc.containers.filter(
+                (container) => container.state === "running"
+              )
+            )
+          : [];
+      let serving: RouteServingState;
+      if (backend === "native") {
+        if (view.observation?.backend === "native") {
+          serving = resolveNativeObservedFallbackServing({
+            state: view.observation.state,
+            stateReason: view.observation.state_reason,
+            services: view.observation.services,
+          });
+        } else {
+          serving =
+            view.status === "unknown" ? "unknown" : view.status === "running";
+        }
+      } else if (
+        !opts.runtimeOk ||
+        view.status === "unknown" ||
+        view.runtimeStatus === "unknown"
+      ) {
+        serving = "unknown";
+      } else {
+        serving = projectRunning && runningContainers.length > 0;
+      }
+      const fallbackPubs =
+        serving === true
+          ? runningContainers.flatMap((container) =>
+              extractLoopbackPublicationsFromDockerPorts(container.ports)
+            )
+          : [];
+      candidates.push({
+        url: fallbackUrl,
+        service: null,
+        serving,
+        directLoopback:
+          serving === true
+            ? selectDirectLoopbackEndpoint({
+                publications: fallbackPubs,
+                upstream: null,
+              })
+            : null,
+        devHost: view.devHost,
+      });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return [];
+  }
+  return await inspectRoutesStatus({
+    routes: candidates,
+    backend,
+    expectedAddresses:
+      backend === "compose" && opts.caddyIp ? [opts.caddyIp] : undefined,
+    lookup: opts.lookup,
+  });
+}
+
+function collectSerializedRunningContainers(
+  row: Readonly<Record<string, unknown>>
+) {
+  const runtimeObj = isRecord(row.runtime) ? row.runtime : null;
+  const runtimeServicesRaw =
+    runtimeObj && Array.isArray(runtimeObj.services) ? runtimeObj.services : [];
+  const runningByService = new Map<
+    string,
+    readonly Record<string, unknown>[]
+  >();
+  const allRunningContainers: Record<string, unknown>[] = [];
+  for (const svcRaw of runtimeServicesRaw) {
+    if (!isRecord(svcRaw) || typeof svcRaw.service !== "string") {
+      continue;
+    }
+    const containers = Array.isArray(svcRaw.containers)
+      ? svcRaw.containers.filter(
+          (c): c is Record<string, unknown> =>
+            isRecord(c) && c.state === "running"
+        )
+      : [];
+    if (containers.length > 0) {
+      runningByService.set(svcRaw.service, containers);
+      allRunningContainers.push(...containers);
+    }
+  }
+  return { runningByService, allRunningContainers };
+}
+
+function extractSerializedObservedServices(
+  row: Readonly<Record<string, unknown>>
+): readonly { readonly name: string; readonly state: string }[] {
+  if (!Array.isArray(row.services)) {
+    return [];
+  }
+  const services: { readonly name: string; readonly state: string }[] = [];
+  for (const entry of row.services) {
+    if (
+      isRecord(entry) &&
+      typeof entry.name === "string" &&
+      typeof entry.state === "string"
+    ) {
+      services.push({ name: entry.name, state: entry.state });
+    }
+  }
+  return services;
+}
+
+async function inspectSerializedStatusRowRoutes(opts: {
+  readonly row: Readonly<Record<string, unknown>>;
+  readonly caddyIp: string | null;
+  readonly nativeHttpsPort?: number | null;
+  readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
+}): Promise<readonly RouteStatus[]> {
+  const backend: "compose" | "native" =
+    opts.row.engine === "native" ||
+    (opts.row.engine === undefined && opts.row.backend === "native")
+      ? "native"
+      : "compose";
+  const hasNativeObservation =
+    backend === "native" &&
+    opts.row.backend === "native" &&
+    typeof opts.row.state === "string";
+  const observedServices = hasNativeObservation
+    ? extractSerializedObservedServices(opts.row)
+    : [];
+  const statusUnknown =
+    opts.row.status === "unknown" || opts.row.runtime_status === "unknown";
+  const projectRunning = opts.row.status === "running";
+  const devHost =
+    typeof opts.row.dev_host === "string" ? opts.row.dev_host : null;
+  const { runningByService, allRunningContainers } =
+    collectSerializedRunningContainers(opts.row);
+  const projectDir =
+    typeof opts.row.project_dir === "string" ? opts.row.project_dir : null;
+  let projectName: string | null = null;
+  if (typeof opts.row.compose_project === "string") {
+    projectName = opts.row.compose_project;
+  } else if (typeof opts.row.name === "string") {
+    projectName = opts.row.name;
+  }
+  let projectRoot: string | null = null;
+  if (typeof opts.row.repo_root === "string") {
+    projectRoot = opts.row.repo_root;
+  } else if (projectDir) {
+    projectRoot = dirname(projectDir);
+  }
+  const httpsPort = await resolveGlobalNativeHttpsPort({
+    backend,
+    projectName,
+    projectRoot,
+    nativeHttpsPort: opts.nativeHttpsPort,
+  });
+  const { serviceUrls: composeServiceUrls, upstreams } =
+    await readComposeRouteMetadata({
+      projectDir,
+      devHost,
+      httpsPort,
+      includeUpstreams: projectRunning && backend === "compose",
+    });
+
+  const candidates: RouteCandidate[] = [];
+  const seenUrls = new Set<string>();
+  const serviceHosts = isRecord(opts.row.service_hosts)
+    ? opts.row.service_hosts
+    : null;
+  const serviceRouteEntries = mergeServiceRouteUrls({
+    serviceHosts,
+    composeServiceUrls,
+    httpsPort,
+  });
+  for (const [service, urls] of serviceRouteEntries) {
+    const runningContainers =
+      backend === "compose" && projectRunning
+        ? (runningByService.get(service) ?? [])
+        : [];
+    let serving: RouteServingState;
+    if (hasNativeObservation) {
+      serving = resolveNativeObservedServiceServing({
+        state: opts.row.state,
+        stateReason: opts.row.state_reason,
+        services: observedServices,
+        service,
+      });
+    } else if (statusUnknown) {
+      serving = "unknown";
+    } else if (backend === "native") {
+      serving = projectRunning;
+    } else {
+      serving = projectRunning && runningContainers.length > 0;
+    }
+    const publications =
+      serving === true
+        ? runningContainers.flatMap((c) =>
+            typeof c.ports === "string"
+              ? extractLoopbackPublicationsFromDockerPorts(c.ports)
+              : []
+          )
+        : [];
+    for (const url of urls) {
+      if (seenUrls.has(url)) {
+        continue;
+      }
+      seenUrls.add(url);
+      const upstream = resolveRouteUpstream({
+        upstreams,
+        service,
+        url,
+      });
+      candidates.push({
+        url,
+        service,
+        serving,
+        directLoopback:
+          serving === true
+            ? selectDirectLoopbackEndpoint({ publications, upstream })
+            : null,
+        devHost,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    let rawFallbackUrl: string | null = null;
+    if (typeof opts.row.open_url === "string") {
+      rawFallbackUrl = opts.row.open_url;
+    } else if (devHost) {
+      rawFallbackUrl = devHost;
+    }
+    const fallbackUrl = rawFallbackUrl
+      ? normalizeRouteUrl(rawFallbackUrl, httpsPort)
+      : null;
+    if (fallbackUrl) {
+      let serving: RouteServingState;
+      if (hasNativeObservation) {
+        serving = resolveNativeObservedFallbackServing({
+          state: opts.row.state,
+          stateReason: opts.row.state_reason,
+          services: observedServices,
+        });
+      } else if (statusUnknown) {
+        serving = "unknown";
+      } else if (backend === "native") {
+        serving = projectRunning;
+      } else {
+        serving = projectRunning && allRunningContainers.length > 0;
+      }
+      const fallbackPubs =
+        backend === "compose" && serving === true
+          ? allRunningContainers.flatMap((c) =>
+              typeof c.ports === "string"
+                ? extractLoopbackPublicationsFromDockerPorts(c.ports)
+                : []
+            )
+          : [];
+      candidates.push({
+        url: fallbackUrl,
+        service: null,
+        serving,
+        directLoopback:
+          serving === true
+            ? selectDirectLoopbackEndpoint({
+                publications: fallbackPubs,
+                upstream: null,
+              })
+            : null,
+        devHost,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    return [];
+  }
+  return await inspectRoutesStatus({
+    routes: candidates,
+    backend,
+    expectedAddresses:
+      backend === "compose" && opts.caddyIp ? [opts.caddyIp] : undefined,
+    lookup: opts.lookup,
+  });
 }
 
 async function renderProjectLifecycle(opts: {
@@ -1992,6 +2769,8 @@ export const __testOnlyProjectsCommand = {
   parseDaemonRuntimeRecoveryMeta,
   applyPrune,
   listedRunningCount,
+  inspectProjectViewRoutes,
+  inspectSerializedStatusRowRoutes,
 };
 
 /**

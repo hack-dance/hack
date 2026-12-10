@@ -289,8 +289,11 @@ import {
   reportInitDiscoveryFindings,
 } from "../init/validation.ts";
 import {
+  formatLifecycleHookPhase,
   noteActivityBranch,
+  noteActivityErrorCode,
   noteActivityFailedServices,
+  noteActivityPhase,
 } from "../lib/activity-log.ts";
 import {
   answerExistingRequest,
@@ -341,6 +344,7 @@ import {
   stoppedGlobalProxyError,
 } from "../lib/compose-engine-preflight.ts";
 import {
+  composeEnvOverrideAdoptionBound,
   composeEnvOverridePath,
   inspectComposeEnvOverrideAtRest,
   prepareForegroundComposeEnvOverride,
@@ -1936,6 +1940,8 @@ function composeStartupIncompleteMessage(
   opts: Parameters<typeof buildStartupIncompleteMessage>[0]
 ): string {
   noteActivityFailedServices(opts.failed);
+  noteActivityErrorCode("E_STARTUP_INCOMPLETE");
+  noteActivityPhase("compose.up");
   return buildStartupIncompleteMessage(opts);
 }
 
@@ -1948,6 +1954,9 @@ function emitLifecycleResult(opts: {
   readonly result: CliResult<LifecycleJsonData>;
   readonly exitCode: number;
 }): number {
+  if (!opts.result.ok) {
+    noteActivityErrorCode(opts.result.error.code);
+  }
   if (closeLifecycleProgress({ result: opts.result })) {
     return opts.exitCode;
   }
@@ -3132,6 +3141,13 @@ export async function runLifecycleCommands(opts: {
       command: cmd,
       index,
     });
+    noteActivityPhase(
+      formatLifecycleHookPhase({
+        title: opts.title,
+        serviceName,
+        index,
+      })
+    );
     if (cmd.persistent === true && opts.onPersistentCommand) {
       const clear = opts.onHookStart?.(serviceName);
       try {
@@ -3149,6 +3165,7 @@ export async function runLifecycleCommands(opts: {
         if (error instanceof HackCliError && error.code === "E_CANCELLED") {
           throw error;
         }
+        noteActivityErrorCode("E_LIFECYCLE_FAILED");
         const message =
           error instanceof Error
             ? error.message
@@ -3166,6 +3183,7 @@ export async function runLifecycleCommands(opts: {
         });
         return 1;
       }
+      noteActivityPhase(null);
       opts.onHookComplete?.(
         serviceName,
         "running",
@@ -3237,6 +3255,9 @@ export async function runLifecycleCommands(opts: {
       return 130;
     }
     if (exitCode !== 0) {
+      if (exitCode !== 130 && exitCode !== 143) {
+        noteActivityErrorCode(lifecycleHookErrorCode(exitCode));
+      }
       const failureInfo = buildLifecycleHookFailureInfo({
         phaseTitle: opts.title,
         hookName: serviceName,
@@ -3261,6 +3282,7 @@ export async function runLifecycleCommands(opts: {
       });
       return exitCode;
     }
+    noteActivityPhase(null);
     opts.onHookComplete?.(serviceName, "done", performance.now() - startedAt);
   }
   return 0;
@@ -4536,7 +4558,15 @@ async function resolveBranchComposeFiles(opts: {
     overrideDir,
     `compose.${opts.branch}.override.yml`
   );
-  await writeTextFileIfChanged(overridePath, override, 0o600);
+  const adoptionBound = await composeEnvOverrideAdoptionBound({
+    projectDir: opts.project.projectDir,
+  });
+  await writeTextFileAtomicIfChanged(overridePath, override, {
+    createMode: 0o600,
+    tightenExisting: !adoptionBound,
+    noFollowTarget: true,
+    staging: "sibling",
+  });
   return [opts.project.composeFile, overridePath];
 }
 
@@ -4579,7 +4609,15 @@ export async function resolveRuntimeHostMetadataOverride(opts: {
       ? `compose.${opts.branch}.runtime.override.yml`
       : "compose.runtime.override.yml"
   );
-  await writeTextFileIfChanged(overridePath, override, 0o600);
+  const adoptionBound = await composeEnvOverrideAdoptionBound({
+    projectDir: opts.project.projectDir,
+  });
+  await writeTextFileAtomicIfChanged(overridePath, override, {
+    createMode: 0o600,
+    tightenExisting: !adoptionBound,
+    noFollowTarget: true,
+    staging: "sibling",
+  });
   return overridePath;
 }
 
@@ -5029,6 +5067,9 @@ async function writeInternalComposeOverride(opts: {
   await ensureDir(dirname(opts.path), 0o700);
   await writeTextFileAtomicIfChanged(opts.path, opts.text, {
     createMode: 0o600,
+    tightenExisting: true,
+    noFollowTarget: true,
+    staging: "sibling",
   });
   return opts.path;
 }
@@ -8363,6 +8404,7 @@ async function handleNativeUp({
           composeProject,
           signal,
         });
+      noteActivityPhase("native.up");
       return {
         cleanup,
         listenerHooks: resolvePersistentLifecycleNames(cfg.lifecycle),
@@ -9118,6 +9160,7 @@ async function handleUpUnlocked({
     }
     // Detached children and setup continuations use exactly the selected home.
     process.env.HACK_NATIVE_HOME = native.home;
+    noteActivityPhase("native.up");
   }
   if ((args.options.detach || args.options.json) && native) {
     refuseUnsupportedNativeUpOptions({
@@ -10574,6 +10617,7 @@ async function runResolvedComposeUp({
         run: (path) => launch([...composeFilesWithMetadata, path]),
       });
     };
+    noteActivityPhase("compose.up");
     const guarded = await launchWithEnv().finally(async () => {
       progress?.settle();
       foregroundReceiptStop.abort();
@@ -10597,6 +10641,7 @@ async function runResolvedComposeUp({
         code: bootstrapCode,
         timeoutMs: detach ? startupTimeoutMs : undefined,
       });
+      noteActivityErrorCode(failure.code);
       if (json) {
         return emitLifecycleResult({
           result: errorResult(failure),
@@ -10610,6 +10655,7 @@ async function runResolvedComposeUp({
       const error = guarded.superseded;
       await lifecycleCleanup?.();
       await discardPublishedRuntimeSelection();
+      noteActivityErrorCode("E_LIFECYCLE_FAILED");
       if (json) {
         return emitLifecycleResult({
           result: errorResult({
@@ -10638,6 +10684,7 @@ async function runResolvedComposeUp({
       await discardPublishedRuntimeSelection();
       if (foregroundTermination.guard?.exitCode() != null) {
         const message = "Project startup interrupted.";
+        noteActivityErrorCode("E_CANCELLED");
         if (json) {
           return emitLifecycleResult({
             result: errorResult({ code: "E_CANCELLED", message }),
@@ -10654,6 +10701,7 @@ async function runResolvedComposeUp({
         budgets,
         inProgress: upPhase.inProgress(),
       });
+      noteActivityErrorCode(failure.code);
       if (json) {
         return emitLifecycleResult({
           result: errorResult({
@@ -10738,6 +10786,7 @@ async function runResolvedComposeUp({
         );
       }
     }
+    noteActivityPhase(null);
     let afterFailure: LifecycleHookFailureInfo | undefined;
     if (!serviceScoped) {
       if (admission && cfg.lifecycle?.up?.after?.length) {
@@ -12406,6 +12455,7 @@ async function handleDownUnlocked({
         json: args.options.json === true,
       });
     }
+    noteActivityPhase("native.down");
     const result = await nativeProjectDown({
       ...(await nativeDownRequest({
         project,
@@ -12858,6 +12908,7 @@ async function runDownCommand({
     });
     reportLifecycleProgress({ service: null, phase: "stopping" });
     await assertDownOwnership();
+    noteActivityPhase("compose.down");
     code = await composeRuntimeBackend.down({
       composeFiles: [project.composeFile],
       composeProject: composeProjectName,
@@ -12902,6 +12953,7 @@ async function runDownCommand({
   }
 
   if (code !== 0) {
+    noteActivityErrorCode("E_COMPOSE_FAILED");
     const failure =
       retryFailure ??
       buildComposeDownFailure({
@@ -12927,6 +12979,7 @@ async function runDownCommand({
     return code;
   }
   if (!stopObservation.complete) {
+    noteActivityErrorCode("E_DOWN_INCOMPLETE");
     // Compose exited 0, but the instance is not down: report what was
     // observed. The runtime state entry is kept for the next down.
     const message = downIncompleteMessage({ observation: stopObservation });
@@ -12999,6 +13052,7 @@ async function runDownCommand({
     composeProject: lifecycleComposeProject,
   });
   await maybeManageProjectLogsAfterDown({ project, branch });
+  noteActivityPhase(null);
 
   if (cfg.lifecycle?.down?.after?.length) {
     // All teardown effects are complete. An after-hook can start the copy.
@@ -13162,6 +13216,9 @@ async function runRestartDownPhase(opts: {
       cfg: opts.cfg,
       composeProject: opts.lifecycleComposeProject,
     });
+    if (!opts.preserveComposeRuntime) {
+      noteActivityPhase("compose.down");
+    }
     downCode = opts.preserveComposeRuntime
       ? 0
       : await composeRuntimeBackend.down({
@@ -13197,6 +13254,7 @@ async function runRestartDownPhase(opts: {
     });
     return { code: 1, sharedHelperFailures: helperReleaseFailures };
   }
+  noteActivityPhase(null);
 
   if (!opts.preserveComposeRuntime) {
     await maybeManageProjectLogsAfterDown({
@@ -13722,6 +13780,7 @@ async function runRestartUpPhase(opts: {
     });
     const upPhase = trackComposeStartupPhase();
     containerStartBegun = true;
+    noteActivityPhase("compose.up");
     const guarded = await composeUpGuardedBySharedHelpers({
       assertCurrent: assertHelpersCurrent,
       up: (beforeStart) =>
@@ -13820,6 +13879,7 @@ async function runRestartUpPhase(opts: {
     );
     await opts.settlePublication();
     cancellation.signal.throwIfAborted();
+    noteActivityPhase(null);
     if (opts.cfg.lifecycle?.up?.after?.length) {
       releasedForAfterHook = true;
       await opts.admission.leave();

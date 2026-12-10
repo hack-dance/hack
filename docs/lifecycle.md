@@ -668,10 +668,12 @@ since hook and process startup are common failure points around `hack up`.
 ### Activity log
 
 Every `hack up`, `hack down` and `hack restart`, on either backend, appends one
-names-only record (time, project, branch, action, origin, outcome, failed
-services, duration) to `<hack home>/activity.jsonl`; `hack activity --json`
-reads it newest first. `HACK_ORIGIN` (`cli`, `app`, `autostart`, `agent`) names
-who asked. See the [activity log reference](./reference/activity-log.md).
+names-only record (time, project, branch, action, origin, backend, outcome,
+error code, phase, failed services, duration) to `<hack home>/activity.jsonl`;
+`hack activity --json` reads it newest first. `HACK_ORIGIN` (`cli`, `app`,
+`autostart`, `agent`) names who asked, with coding-agent shell markers
+auto-detected as `agent` when `HACK_ORIGIN` is unset. See the
+[activity log reference](./reference/activity-log.md).
 
 ## Sessions backend
 

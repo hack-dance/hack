@@ -6,6 +6,7 @@ import {
   type ComposeEnvOverrideContent,
   classifyComposeEnvOverrideText,
   EMPTY_COMPOSE_ENV_REFERENCE_OVERRIDE,
+  GENERATED_COMPOSE_ENV_OVERRIDE_HEADER,
 } from "./compose-managed-env.ts";
 import { COMPOSE_ENV_OVERRIDE_WAIT_MS } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
@@ -253,13 +254,19 @@ export async function isEquivalentRetainedComposeEnvOverride(opts: {
     }
     if (
       !canonical ||
-      classifyComposeEnvOverrideText(canonical.text).kind !== "references" ||
-      observedPath !==
+      classifyComposeEnvOverrideText(canonical.text).kind !== "references"
+    ) {
+      return false;
+    }
+    const matchedText = equivalentComposeEnvOverrideTexts(canonical.text).find(
+      (candidate) =>
+        observedPath ===
         foregroundComposeEnvPath({
           ...opts,
-          digest: createHash("sha256").update(canonical.text).digest("hex"),
+          digest: createHash("sha256").update(candidate).digest("hex"),
         })
-    ) {
+    );
+    if (matchedText === undefined) {
       return false;
     }
     const observed = await readReplaceablePrivateFile({
@@ -269,11 +276,26 @@ export async function isEquivalentRetainedComposeEnvOverride(opts: {
     return (
       observed !== null &&
       (observed.mode & 0o077) === 0 &&
-      observed.text === canonical.text
+      observed.text === matchedText
     );
   } catch {
     return false;
   }
+}
+
+/**
+ * Headered and pre-header reference override texts represent the same Compose
+ * environment mapping, so containers retained across an upgrade keep matching
+ * their content-addressed foreground alias without unnecessary recreate churn.
+ */
+function equivalentComposeEnvOverrideTexts(text: string): readonly string[] {
+  if (text.startsWith(GENERATED_COMPOSE_ENV_OVERRIDE_HEADER)) {
+    const legacy = text.slice(GENERATED_COMPOSE_ENV_OVERRIDE_HEADER.length);
+    return legacy.length > 0 ? [text, legacy] : [text];
+  }
+  return text === EMPTY_COMPOSE_ENV_REFERENCE_OVERRIDE
+    ? [text]
+    : [text, `${GENERATED_COMPOSE_ENV_OVERRIDE_HEADER}${text}`];
 }
 
 async function withReferenceFile<T>(opts: {

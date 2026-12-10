@@ -2,7 +2,7 @@
 use super::*;
 use crate::error::StopFailureStage;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -81,6 +81,15 @@ mod test_socket {
     feature = "environment-launcher"
 ))]
 pub(in crate::provider) use test_socket::with_socket as with_test_stop_socket;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::provider) struct StopTiming {
+    /// True when the engine actually executed the stop (HTTP 204); false when
+    /// the container was already stopped (HTTP 304).
+    pub(in crate::provider) stopped_by_request: bool,
+    /// Wall-clock duration of the successful stop HTTP request in milliseconds.
+    pub(in crate::provider) wait_ms: u64,
+}
 
 pub(in crate::provider) struct StopFailure {
     pub id: String,
@@ -167,15 +176,25 @@ impl Engine<'_> {
         result.map(|_| ())
     }
 
+    #[cfg(target_os = "macos")]
     pub(in crate::provider) fn stop_containers_diagnosed(
         &self,
         stops: &[(String, u64)],
     ) -> Result<(), StopBatchFailure> {
+        self.stop_containers_timed(stops).map(|_| ())
+    }
+
+    pub(in crate::provider) fn stop_containers_timed(
+        &self,
+        stops: &[(String, u64)],
+    ) -> Result<BTreeMap<String, StopTiming>, StopBatchFailure> {
         validate(stops).map_err(StopBatchFailure::plain)?;
         self.guest.verify().map_err(StopBatchFailure::plain)?;
         #[cfg(test)]
         if fixture::active(self.guest.candidate()) {
+            let mut timings = BTreeMap::new();
             for (id, grace) in stops {
+                let started = Instant::now();
                 let path = format!("/v1.53/containers/{id}/stop?t={grace}");
                 if let Err(error) =
                     fixture::request(self.guest.candidate(), Method::POST, &path, None)
@@ -190,10 +209,19 @@ impl Engine<'_> {
                             .into_boxed_slice(),
                         });
                     }
+                } else {
+                    timings.insert(
+                        id.clone(),
+                        StopTiming {
+                            stopped_by_request: true,
+                            wait_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        },
+                    );
                 }
             }
             self.guest.verify().map_err(StopBatchFailure::plain)?;
-            return Ok(());
+            return Ok(timings);
         }
         let result = crate::timings::measure(crate::timings::Step::ContainerStop, None, |_| {
             batch(
@@ -262,13 +290,13 @@ const POLICY: Policy = Policy {
     now: Instant::now,
 };
 
-type Attempt = Result<(), (CandidateError, StopFailureStage)>;
+type Attempt<T = ()> = Result<T, (CandidateError, StopFailureStage)>;
 
 fn batch(
     client: &Client,
     stops: &[(String, u64)],
     deadline: Instant,
-) -> Result<(), StopBatchFailure> {
+) -> Result<BTreeMap<String, StopTiming>, StopBatchFailure> {
     validate(stops).map_err(StopBatchFailure::plain)?;
     // Test transport selection is thread-local to the caller, so resolve every
     // target before any worker starts.
@@ -289,7 +317,7 @@ fn batch(
             )
         })
         .collect::<Vec<_>>();
-    dispatch(stops, deadline, POLICY, |index, remaining| {
+    dispatch_with(stops, deadline, POLICY, |index, remaining| {
         let (client, path) = &targets[index];
         send(client, path, remaining)
     })
@@ -297,7 +325,8 @@ fn batch(
 
 /// One HTTP stop. A non-connect failure is never retried: the request may have
 /// reached the engine, and only later ownership-checked inspection decides.
-fn send(client: &Client, path: &str, remaining: Duration) -> Attempt {
+fn send(client: &Client, path: &str, remaining: Duration) -> Attempt<StopTiming> {
+    let started = Instant::now();
     let response = client.post(path).timeout(remaining).send().map_err(|error| {
         let stage = if error.is_connect() && error.is_timeout() {
             StopFailureStage::ConnectTimeout
@@ -315,20 +344,24 @@ fn send(client: &Client, path: &str, remaining: Duration) -> Attempt {
             stage,
         )
     })?;
+    let wait_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     // A natural exit can race the preceding running observation. Only
     // subsequent ownership-checked inspection establishes terminal state.
     if response.status().as_u16() == 304 {
-        return Ok(());
+        return Ok(StopTiming {
+            stopped_by_request: false,
+            wait_ms,
+        });
     }
     response_bytes(response)
-        .map(|_| ())
+        .map(|_| StopTiming {
+            stopped_by_request: true,
+            wait_ms,
+        })
         .map_err(|error| (error, StopFailureStage::Response))
 }
 
-/// Runs every stop through at most `policy.concurrency` workers that share one
-/// queue, then joins them all, even after failures. Every stop gets exactly one
-/// recorded outcome: a stop whose worker panicked, or that no worker could take,
-/// is reported with the `worker` stage, because its effect is unknown.
+#[cfg(test)]
 fn dispatch<S>(
     stops: &[(String, u64)],
     deadline: Instant,
@@ -336,7 +369,24 @@ fn dispatch<S>(
     send: S,
 ) -> Result<(), StopBatchFailure>
 where
-    S: Fn(usize, Duration) -> Attempt + Sync,
+    S: Fn(usize, Duration) -> Attempt<()> + Sync,
+{
+    dispatch_with(stops, deadline, policy, send).map(|_| ())
+}
+
+/// Runs every stop through at most `policy.concurrency` workers that share one
+/// queue, then joins them all, even after failures. Every stop gets exactly one
+/// recorded outcome: a stop whose worker panicked, or that no worker could take,
+/// is reported with the `worker` stage, because its effect is unknown.
+fn dispatch_with<T, S>(
+    stops: &[(String, u64)],
+    deadline: Instant,
+    policy: Policy,
+    send: S,
+) -> Result<BTreeMap<String, T>, StopBatchFailure>
+where
+    T: Send,
+    S: Fn(usize, Duration) -> Attempt<T> + Sync,
 {
     let next = AtomicUsize::new(0);
     let unreachable = AtomicBool::new(false);
@@ -367,10 +417,14 @@ where
     });
     let mut first_error = None;
     let mut failures = Vec::new();
+    let mut succeeded = BTreeMap::new();
     for ((id, _), slot) in stops.iter().zip(outcomes) {
         let outcome = slot.into_inner().unwrap_or_else(PoisonError::into_inner);
         let (error, stage) = match outcome {
-            Some(Ok(())) => continue,
+            Some(Ok(value)) => {
+                succeeded.insert(id.clone(), value);
+                continue;
+            }
             Some(Err(failed)) => failed,
             None => (
                 failure(
@@ -390,7 +444,7 @@ where
             error,
             failures: failures.into(),
         }),
-        None => Ok(()),
+        None => Ok(succeeded),
     }
 }
 
@@ -399,15 +453,15 @@ where
 /// unreachable for this batch and later connect failures return at once.
 /// When the deadline passes during a backoff, the stop keeps its last connect
 /// stage: no attempt sent request bytes, so its effect is known, not uncertain.
-fn attempt<S>(
+fn attempt<T, S>(
     index: usize,
     deadline: Instant,
     policy: Policy,
     unreachable: &AtomicBool,
     send: &S,
-) -> Attempt
+) -> Attempt<T>
 where
-    S: Fn(usize, Duration) -> Attempt,
+    S: Fn(usize, Duration) -> Attempt<T>,
 {
     let mut window = None;
     let mut backoff = policy.backoff_start;
@@ -782,7 +836,7 @@ mod tests {
         // With no connect failure recorded, an expired deadline still reports Deadline.
         let base = Instant::now();
         VIRTUAL.with(|clock| clock.set(Some(base + Duration::from_millis(1))));
-        let outcome = attempt(
+        let outcome: Result<(), _> = attempt(
             0,
             base,
             virtual_policy(virtual_advance),

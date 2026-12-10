@@ -148,6 +148,7 @@ if(same(args,["container","inspect","--format",${JSON.stringify(CONTAINER_INSPEC
 if(same(args,["network","inspect","--format",${JSON.stringify(NETWORK_INSPECT)},networkId])){
  if(!doc)await fail();const n=doc.networks.default,l=n.labels;console.log(JSON.stringify({id:networkId,name:n.name,project,version:l["io.hack.native-config.version"],instance:l["io.hack.native-config.instance"],owner:l["io.hack.native-config.owner"],driver:"bridge",internal:n.internal??false,containers:{[id]:{}}}));process.exit(0);
 }
+if(args[0]==="events"&&args.includes("--format")&&args.includes("{{json .}}"))process.exit(0);
 await fail();
 `
   );

@@ -7,6 +7,10 @@ import {
   currentLauncherCommand,
 } from "../lib/candidate-launcher.ts";
 import { beginUpTiming, withCommandTimings } from "../lib/command-timings.ts";
+import {
+  collectComposeKillTimeouts,
+  type StopKillTimeoutEntry,
+} from "../lib/down-kill-timeouts.ts";
 import { reportLooseEnvLayerModes } from "../lib/env-layer-modes.ts";
 import {
   assertEnvMigrationFinished,
@@ -64,6 +68,7 @@ import {
 import { printUpTimings } from "../lib/up-timings-output.ts";
 import {
   selectLifecycleAddress,
+  writeLifecycleKillTimeouts,
   writeLifecycleStopped,
 } from "../ui/lifecycle-closing.ts";
 import {
@@ -1561,6 +1566,8 @@ export type LifecycleJsonData = {
   /** One-shot dependencies this command stopped mid-run (HACK-2310). */
   readonly interrupted?: readonly string[];
   readonly warnings?: readonly string[];
+  /** Services that did not exit on SIGTERM and reached the kill timeout (HACK-3251). */
+  readonly killTimeouts?: readonly StopKillTimeoutEntry[];
   readonly stoppedContainerIds?: readonly string[];
   readonly stoppedContainers?: readonly {
     readonly id: string;
@@ -1690,6 +1697,7 @@ export function buildLifecycleJsonData(opts: {
   readonly cacheVolumesRemoved?: readonly string[];
   readonly cacheVolumesKept?: readonly CacheVolumeKept[];
   readonly interruption?: OneShotInterruption;
+  readonly killTimeouts?: readonly StopKillTimeoutEntry[];
   readonly durationMs: number;
 }): LifecycleJsonData {
   return {
@@ -1714,6 +1722,9 @@ export function buildLifecycleJsonData(opts: {
           interrupted: [...opts.interruption.services],
           warnings: [opts.interruption.warning],
         }
+      : {}),
+    ...(opts.killTimeouts && opts.killTimeouts.length > 0
+      ? { killTimeouts: [...opts.killTimeouts] }
       : {}),
     durationMs: opts.durationMs,
   };
@@ -11474,12 +11485,14 @@ async function runServiceStop(opts: {
     }),
     stoppedAt: new Date().toISOString(),
   });
+  let killTimeouts: readonly StopKillTimeoutEntry[] = [];
   if (active.length) {
     const mutation = createServiceMutationPublication({
       projectDir: opts.project.projectDir,
       composeProject: opts.lifecycleComposeProject,
     });
     await mutation.stage();
+    const stopWindowSinceMs = Date.now();
     const stop = async () => {
       await opts.assertEngine();
       return await opts.executeDocker(
@@ -11502,6 +11515,7 @@ async function runServiceStop(opts: {
       );
     };
     const result = await stop().finally(mutation.settle);
+    const stopWindowUntilMs = Date.now();
     if (result.exitCode !== 0) {
       // Docker prints one requested ID per successful stop, even when other
       // replicas fail. Only exact matches are receipts for this action.
@@ -11517,9 +11531,20 @@ async function runServiceStop(opts: {
         detail: confirmedIds.length ? receipt(confirmedIds) : undefined,
       });
     }
+    killTimeouts = await collectComposeKillTimeouts({
+      composeProject: opts.composeProjectName,
+      sinceMs: stopWindowSinceMs,
+      untilMs: stopWindowUntilMs,
+      cwd,
+      env: opts.env,
+      service: opts.service,
+      containerIds: stoppedContainerIds,
+      executeDocker: opts.executeDocker,
+    });
   }
   if (!opts.json) {
     logger.info({ message: `${opts.service} stopped` });
+    writeLifecycleKillTimeouts(killTimeouts);
     return 0;
   }
   return emitLifecycleResult({
@@ -11531,6 +11556,7 @@ async function runServiceStop(opts: {
           branch: opts.branch,
           composeProject: opts.composeProjectName ?? opts.base,
           stopped: active.length > 0 ? [opts.service] : [],
+          killTimeouts,
           durationMs: Date.now() - startedAt,
         }),
         ...receipt(stoppedContainerIds),
@@ -12354,6 +12380,8 @@ async function handleDownUnlocked({
       writeLifecycleStopped(performance.now() - startedAt, {
         retained: result.status === "stopped",
         unchanged: result.status === "not_started",
+        killTimeouts:
+          result.status === "stopped" ? result.killTimeouts : undefined,
       });
       if (result.runtimeStarted) {
         logger.info({ message: nativeRecoveryRuntimeStartedNote() });
@@ -12764,6 +12792,7 @@ async function runDownCommand({
   let stopObservation: DownObservation = { complete: true };
   let retryFailure: ComposeDownRetryFailure | null = null;
   let helperReleaseFailures: readonly string[] = [];
+  let stopWindowSinceMs = Date.now();
   try {
     await assertDownEngine();
     await markLifecycleSharedHelpersStopping({
@@ -12772,6 +12801,7 @@ async function runDownCommand({
     });
     reportLifecycleProgress({ service: null, phase: "stopping" });
     await assertDownOwnership();
+    stopWindowSinceMs = Date.now();
     code = await composeRuntimeBackend.down({
       composeFiles: [project.composeFile],
       composeProject: composeProjectName,
@@ -12879,6 +12909,13 @@ async function runDownCommand({
     return 1;
   }
   reportLifecycleProgress({ service: null, phase: "stopped" });
+  const killTimeouts = await collectComposeKillTimeouts({
+    composeProject: composeProjectName ?? baseProjectName,
+    sinceMs: stopWindowSinceMs,
+    untilMs: Date.now(),
+    cwd: dirname(project.composeFile),
+    env: composeEnv,
+  });
   if (helperReleaseFailures.length > 0) {
     const message = sharedHelperReleaseFailureMessage(helperReleaseFailures);
     if (json) {
@@ -12941,7 +12978,7 @@ async function runDownCommand({
       return 1;
     }
     if (afterCode === 0) {
-      writeLifecycleStopped(performance.now() - startedAt);
+      writeLifecycleStopped(performance.now() - startedAt, { killTimeouts });
     }
     return afterCode;
   }
@@ -12979,6 +13016,7 @@ async function runDownCommand({
         branch,
         composeProject: composeProjectName ?? baseProjectName,
         stopped: runningServicesBeforeDown,
+        killTimeouts,
         cacheVolumesRemoved: cacheRemoval.removed,
         cacheVolumesKept: pruneCaches ? cacheVolumesKept : undefined,
         interruption: interruptionCheck.interruption,

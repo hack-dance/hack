@@ -6161,6 +6161,7 @@ mod wave7_perf_tests {
             exit_code: 0,
             oom_killed: false,
             stop_requested: true,
+            kill_timeout_ms: None,
         }
     }
 

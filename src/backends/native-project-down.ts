@@ -1,5 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
+import {
+  readNativeShutdownKillTimeouts,
+  type StopKillTimeoutEntry,
+} from "../lib/down-kill-timeouts.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
   resolveProjectEnvConfig,
@@ -1416,12 +1420,17 @@ async function nativeProjectDownOnce(opts: {
     await wait();
     await owedAfterStop();
     await clearFailure();
-    return {
-      backend: "native",
-      status: "stopped",
+    const killTimeouts = await readNativeShutdownKillTimeouts({
+      nativeHome: opts.scope.nativeHome,
       run: run.run,
-      dataPreserved: true,
-    } as const;
+    });
+    return {
+      backend: "native" as const,
+      status: "stopped" as const,
+      run: run.run,
+      dataPreserved: true as const,
+      ...(killTimeouts.length > 0 ? { killTimeouts } : {}),
+    };
   }
   if (
     stoppedRetained(initial) &&
@@ -1450,11 +1459,11 @@ async function nativeProjectDownOnce(opts: {
     await owedAfterStop();
     await clearFailure();
     return {
-      backend: "native",
-      status: "stopped",
+      backend: "native" as const,
+      status: "stopped" as const,
       run: run.run,
-      dataPreserved: true,
-    } as const;
+      dataPreserved: true as const,
+    };
   }
   const initialPhase =
     isRecord(initial) && isRecord(initial.receipt)
@@ -1537,6 +1546,11 @@ async function nativeProjectDownOnce(opts: {
     notice: opts.notice,
   });
   verify(await inspect(), run, true);
+  const killTimeouts: readonly StopKillTimeoutEntry[] =
+    await readNativeShutdownKillTimeouts({
+      nativeHome: opts.scope.nativeHome,
+      run: run.run,
+    });
   await opts.retireHostProcesses?.(run);
   await opts.after?.(run);
   if (hooks && session) {
@@ -1547,11 +1561,12 @@ async function nativeProjectDownOnce(opts: {
   await wait();
   await clearFailure();
   return {
-    backend: "native",
-    status: "stopped",
+    backend: "native" as const,
+    status: "stopped" as const,
     run: run.run,
-    dataPreserved: true,
-  } as const;
+    dataPreserved: true as const,
+    ...(killTimeouts.length > 0 ? { killTimeouts } : {}),
+  };
 }
 
 /**

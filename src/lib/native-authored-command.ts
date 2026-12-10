@@ -101,12 +101,16 @@ import {
 } from "../backends/native-runtime-client.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { display } from "../ui/display.ts";
-import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
+import {
+  writeLifecycleKillTimeouts,
+  writeLifecycleStopped,
+} from "../ui/lifecycle-closing.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import { readNativeAuthoredKillTimeouts } from "./down-kill-timeouts.ts";
 import { isRecord } from "./guards.ts";
 import {
   NATIVE_AUTHORED_DOWN_NOTES,
@@ -1207,28 +1211,35 @@ export const NATIVE_AUTHORED_TAKEOVER_NOTES = {
 export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT =
   "The foreground hack up of this project is gone; its graph owner is stopping the project with data retained. Waiting for it to exit.";
 
-/** What `down --json` reports besides the outcome; read before anything is stopped. */
+/** What `down` reports besides the outcome; read before anything is stopped. */
 type DownContext = {
   readonly startedAt: number;
   /** The services of the saved ready run; empty for a text `down`. */
   readonly running: readonly string[];
+  /** The saved run id (when available) so post-stop kill timeouts can be read. */
+  readonly run: string | null;
 };
 
 async function downContext(input: LifecycleInput): Promise<DownContext> {
   const startedAt = performance.now();
   if (!input.options.json) {
-    return { startedAt, running: [] };
+    const run = await nativeAuthoredSelectedRun(input.scope).catch(() => null);
+    return { startedAt, running: [], run };
   }
   // A saved run that cannot be read names no services; the stop or recovery
   // then reports that run itself.
   const saved = await (input.seams.savedRun ?? loadNativeAuthoredProjectRun)(
     input.scope
   ).catch(() => null);
+  const run =
+    saved?.record?.receipt?.review?.provenance?.run ??
+    (await nativeAuthoredSelectedRun(input.scope).catch(() => null));
   return {
     startedAt,
     running: saved
       ? nativeAuthoredRunningServices(saved.record.receipt.readiness)
       : [],
+    run,
   };
 }
 
@@ -1247,10 +1258,20 @@ async function reportDown(
   if (outcome !== "stopped") {
     logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
   }
+  const ended = outcome === "stopped" || outcome === "recovered";
+  const killTimeouts =
+    ended && context.run
+      ? await readNativeAuthoredKillTimeouts({
+          nativeHome: input.scope.nativeHome,
+          run: context.run,
+        })
+      : [];
   const durationMs = performance.now() - context.startedAt;
   if (!input.options.json) {
     if (outcome === "stopped") {
-      writeLifecycleStopped(durationMs, { retained: true });
+      writeLifecycleStopped(durationMs, { retained: true, killTimeouts });
+    } else if (killTimeouts.length > 0) {
+      writeLifecycleKillTimeouts(killTimeouts);
     }
     return 0;
   }
@@ -1263,6 +1284,7 @@ async function reportDown(
         branch: input.scope.branch,
         outcome,
         running: context.running,
+        killTimeouts,
         durationMs,
       }),
     }),

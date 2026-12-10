@@ -176,7 +176,7 @@ impl Engine<'_> {
         result.map(|_| ())
     }
 
-    #[cfg(any(target_os = "macos", all(test, feature = "environment-launcher")))]
+    #[cfg(target_os = "macos")]
     pub(in crate::provider) fn stop_containers_diagnosed(
         &self,
         stops: &[(String, u64)],

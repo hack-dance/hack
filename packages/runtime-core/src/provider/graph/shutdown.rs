@@ -132,16 +132,14 @@ pub(super) fn stop_selected(
         .filter(|(_, p)| p.running)
         .map(|(_, p)| (p.id.clone(), u64::from(p.grace_seconds)))
         .collect::<Vec<_>>();
-    let timings = engine
-        .stop_containers_timed(&stops)
-        .map_err(|failure| {
-            let admitted = selected
-                .iter()
-                .filter(|(_, prepared)| prepared.running)
-                .map(|(resource, prepared)| (prepared.id.as_str(), resource.key.as_str()))
-                .collect::<BTreeMap<_, _>>();
-            stop_error(failure, &admitted)
-        })?;
+    let timings = engine.stop_containers_timed(&stops).map_err(|failure| {
+        let admitted = selected
+            .iter()
+            .filter(|(_, prepared)| prepared.running)
+            .map(|(resource, prepared)| (prepared.id.as_str(), resource.key.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        stop_error(failure, &admitted)
+    })?;
     // No container deletion is authorized until every selected instance has a
     // fresh matching terminal observation and that evidence is durable.
     let observe_terminal =

@@ -36,7 +36,6 @@ mod service_exec;
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(in crate::provider) use service_exec::Capture;
 mod stop;
-pub(in crate::provider) use stop::{StopBatchFailure, StopTiming};
 #[cfg(test)]
 pub(in crate::provider) use stop::StopFailure;
 #[cfg(all(
@@ -46,6 +45,7 @@ pub(in crate::provider) use stop::StopFailure;
     feature = "environment-launcher"
 ))]
 pub(in crate::provider) use stop::with_test_stop_socket;
+pub(in crate::provider) use stop::{StopBatchFailure, StopTiming};
 
 const MAX_BODY: u64 = 4 * 1024 * 1024;
 

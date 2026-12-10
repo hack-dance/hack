@@ -21,7 +21,7 @@ use hack_vm_protocol::{
     ALL_CAPABILITIES, Frame, Handle, MAX_FRAME, MAX_JOBS, Request, Response, negotiate, read_frame,
     write_frame,
 };
-use jobs::Job;
+use jobs::{Job, PollHandle};
 use port_forward::{OsPortForwardOps, PortForwardManager, PortForwardOps};
 use sockets::{OsSocketOps, SocketManager, SocketOps};
 use std::{
@@ -30,7 +30,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::{
             fs::MetadataExt,
             net::{UnixListener, UnixStream},
@@ -39,7 +39,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -103,6 +103,66 @@ impl Drop for AdmissionGuard<'_> {
     }
 }
 
+/// Nonblocking CLOEXEC self-pipe used to wake idle `poll(2)` loops immediately
+/// without periodic timer wakeups.
+struct WakePipe {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+impl WakePipe {
+    fn new() -> Option<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: Both descriptors are fresh valid fds owned exclusively here.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: Both descriptors are fresh valid fds owned exclusively here.
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: `fd` is a live pipe descriptor owned here.
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        Some(Self { read, write })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+
+    fn signal(&self) {
+        let byte: u8 = 1;
+        // SAFETY: `self.write` is a live nonblocking pipe descriptor.
+        unsafe {
+            let _ = libc::write(self.write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `self.read` is a live nonblocking pipe descriptor and `buf` is valid writable memory.
+            let rc =
+                unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if rc > 0 {
+                continue;
+            }
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
 /// Stateful guest agent handling command executions and v2 native system capabilities.
 pub struct Agent {
     boot: String,
@@ -115,6 +175,9 @@ pub struct Agent {
     admission_closed: AtomicBool,
     cleanup_done: Mutex<bool>,
     shutdown: AtomicBool,
+    shutdown_wake: Option<WakePipe>,
+    supervisor_wake: Option<WakePipe>,
+    supervisor_wakeups: AtomicU64,
     system: Arc<dyn SystemOps>,
     bootstrap: Arc<dyn BootstrapOps>,
     containers: Arc<dyn ContainerOps>,
@@ -149,6 +212,9 @@ impl Agent {
             admission_closed: AtomicBool::new(false),
             cleanup_done: Mutex::new(false),
             shutdown: AtomicBool::new(false),
+            shutdown_wake: WakePipe::new(),
+            supervisor_wake: WakePipe::new(),
+            supervisor_wakeups: AtomicU64::new(0),
             system,
             bootstrap: Arc::new(OsBootstrap),
             containers: Arc::new(OsContainerRuntime::default()),
@@ -222,6 +288,18 @@ impl Agent {
         self.admission_closed.load(Ordering::Acquire)
     }
 
+    /// Number of event-loop wakeups performed by the background job supervisor thread.
+    pub fn supervisor_wakeups(&self) -> u64 {
+        self.supervisor_wakeups.load(Ordering::Relaxed)
+    }
+
+    fn wake_supervisor(&self) {
+        self.work.notify_all();
+        if let Some(wake) = &self.supervisor_wake {
+            wake.signal();
+        }
+    }
+
     fn try_enter_admission(&self) -> Option<AdmissionGuard<'_>> {
         let mut state = self
             .admission
@@ -242,7 +320,7 @@ impl Agent {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             jobs.closed = true;
         }
-        self.work.notify_all();
+        self.wake_supervisor();
         self.port_forwards.close_admission();
         self.containers.close_admission();
         self.sockets.close_admission();
@@ -329,6 +407,9 @@ impl Agent {
         if drained.is_empty() {
             return;
         }
+        // Wake the supervisor immediately so it drops any cloned pipe/exit FDs for the
+        // drained jobs before we terminate and reap them.
+        self.wake_supervisor();
 
         // Send SIGTERM to all unfinished jobs first, wait bounded grace, then SIGKILL + reap all.
         for job in &mut drained {
@@ -394,7 +475,10 @@ impl Agent {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.shutdown.store(true, Ordering::Release);
         }
-        self.work.notify_all();
+        self.wake_supervisor();
+        if let Some(wake) = &self.shutdown_wake {
+            wake.signal();
+        }
     }
 
     /// Execute one already capability-checked request.
@@ -712,13 +796,14 @@ impl Agent {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if jobs.closed {
                 jobs.live.remove(&handle.id);
-                self.work.notify_all();
                 drop(jobs);
+                self.wake_supervisor();
                 job.terminate_and_reap(Duration::from_millis(200));
                 return Response::Conflict {};
             }
             jobs.live.insert(handle.id, Some(job));
-            self.work.notify_one();
+            drop(jobs);
+            self.wake_supervisor();
             return status;
         }
         let Some(entry) = jobs.live.get_mut(&handle.id) else {
@@ -735,21 +820,32 @@ impl Agent {
                 Response::Conflict {}
             };
         };
-        job.refresh();
-        match req {
+        let fds_changed = job.refresh();
+        let response = match req {
             Inspect { .. } => job.inspect(),
             Signal { signal, .. } => job.signal(signal),
             Output { stream, offset, .. } => job.output(stream, offset),
             Release { .. } if job.finished() => {
                 if job.release().is_err() {
+                    drop(jobs);
+                    if fds_changed {
+                        self.wake_supervisor();
+                    }
                     return Response::Unknown {};
                 }
                 jobs.live.remove(&handle.id);
-                Response::Released {}
+                drop(jobs);
+                self.wake_supervisor();
+                return Response::Released {};
             }
             Release { .. } => Response::Conflict {},
             _ => unreachable!(),
+        };
+        drop(jobs);
+        if fds_changed {
+            self.wake_supervisor();
         }
+        response
     }
 }
 
@@ -977,26 +1073,103 @@ pub fn serve_connection(stream: UnixStream, agent: &Agent) {
 
 fn spawn_job_supervisor(agent: Arc<Agent>) -> io::Result<thread::JoinHandle<()>> {
     thread::Builder::new().spawn(move || {
+        let mut prev_exit_signaled = false;
         loop {
-            let guard = agent
-                .jobs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut jobs = agent
-                .work
-                .wait_while(guard, |registry| {
-                    !agent.is_shutting_down()
-                        && !registry.live.values().flatten().any(Job::needs_refresh)
-                })
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if agent.is_shutting_down() {
-                break;
+            let Some(wake) = &agent.supervisor_wake else {
+                // Rare fallback if self-pipe creation failed: park on Condvar when idle and
+                // use a bounded 50 ms refresh cadence while jobs need observation.
+                let guard = agent
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut jobs = agent
+                    .work
+                    .wait_while(guard, |registry| {
+                        !agent.is_shutting_down()
+                            && !registry.live.values().flatten().any(Job::needs_refresh)
+                    })
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if agent.is_shutting_down() {
+                    break;
+                }
+                for job in jobs.live.values_mut().flatten() {
+                    job.refresh();
+                }
+                drop(jobs);
+                agent.supervisor_wakeups.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+
+            // Drain BEFORE acquiring `agent.jobs` so any signal written after a subsequent
+            // registry mutation or shutdown store remains readable when `poll(2)` runs.
+            wake.drain();
+
+            let (handles, mut pfds, needs_fallback, any_finished_now, has_exit_watcher) = {
+                let mut jobs = agent
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if agent.is_shutting_down() {
+                    break;
+                }
+                let mut handles: Vec<PollHandle> = Vec::new();
+                let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(1 + jobs.live.len() * 3);
+                pfds.push(libc::pollfd {
+                    fd: wake.read_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                let mut needs_fallback = false;
+                let mut any_finished_now = false;
+                for job in jobs.live.values_mut().flatten() {
+                    let was_finished = job.finished();
+                    job.refresh();
+                    if !was_finished && job.finished() {
+                        any_finished_now = true;
+                    }
+                    if job.collect_poll_targets(&mut handles, &mut pfds) {
+                        needs_fallback = true;
+                    }
+                }
+                let has_exit_watcher = handles.iter().any(PollHandle::is_exit);
+                (
+                    handles,
+                    pfds,
+                    needs_fallback,
+                    any_finished_now,
+                    has_exit_watcher,
+                )
+            };
+
+            if prev_exit_signaled && !any_finished_now && has_exit_watcher {
+                // Guard against the tiny kernel window (notably on macOS kqueue NOTE_EXIT)
+                // where exit notification fires just before `waitid(WNOHANG)` observes SZOMB.
+                thread::sleep(Duration::from_millis(1));
             }
-            for job in jobs.live.values_mut().flatten() {
-                job.refresh();
+
+            let timeout_ms: libc::c_int = if needs_fallback { 50 } else { -1 };
+            // SAFETY: `pfds[0]` is `agent.supervisor_wake`'s read fd (owned by `agent` for the
+            // lifetime of this thread) and `pfds[1..]` correspond 1:1 to `handles` held alive
+            // on this stack frame for the entire duration of `poll(2)`.
+            let rc =
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            prev_exit_signaled = rc > 0
+                && handles
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, handle)| handle.is_exit() && pfds[idx + 1].revents != 0);
+            // Drop owned FD handles immediately so closed job pipes are never retained across
+            // the next lock acquisition.
+            drop(handles);
+            agent.supervisor_wakeups.fetch_add(1, Ordering::Relaxed);
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(50));
             }
-            drop(jobs);
-            thread::sleep(Duration::from_millis(5));
         }
     })
 }
@@ -1008,19 +1181,47 @@ fn wait_for_peers_drain(peers: &AtomicUsize, budget: Duration) {
     }
 }
 
+fn poll_listener_or_shutdown(listener_fd: RawFd, agent: &Agent) -> libc::c_int {
+    if let Some(wake) = &agent.shutdown_wake {
+        let mut pfds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `listener_fd` is owned by the caller and `wake` is owned by `agent`.
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if ready > 0
+            && (pfds[1].revents & libc::POLLIN) != 0
+            && (pfds[0].revents & libc::POLLIN) == 0
+        {
+            return 0;
+        }
+        ready
+    } else {
+        let mut pfd = libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `listener_fd` is owned by the caller across `poll`.
+        unsafe { libc::poll(&mut pfd, 1, 250) }
+    }
+}
+
 /// Run the supervisor thread and accept loop for `listener` until `Shutdown` is triggered.
 pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let supervisor_handle = spawn_job_supervisor(agent.clone())?;
     let peers = Arc::new(AtomicUsize::new(0));
     while !agent.is_shutting_down() {
-        let mut pfd = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `listener` owns `pfd.fd` and `pfd` is a valid single-element array.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        let ready = poll_listener_or_shutdown(listener.as_raw_fd(), &agent);
         if ready < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -1067,7 +1268,7 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
         }
     }
     let _ = agent.run_shutdown_cleanup_once(true);
-    agent.work.notify_all();
+    agent.wake_supervisor();
     let _ = supervisor_handle.join();
     wait_for_peers_drain(&peers, Duration::from_millis(250));
     Ok(())
@@ -1077,8 +1278,6 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
 /// `hack-vm-protocol` v2 connections until `Shutdown` is triggered.
 #[cfg(target_os = "linux")]
 pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-
     if port == 0 || port == u32::MAX {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -1119,13 +1318,7 @@ pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
     let supervisor_handle = spawn_job_supervisor(agent.clone())?;
     let peers = Arc::new(AtomicUsize::new(0));
     while !agent.is_shutting_down() {
-        let mut pfd = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `listener` owns `pfd.fd` and `pfd` is a valid single-element array.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        let ready = poll_listener_or_shutdown(listener.as_raw_fd(), &agent);
         if ready < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -1178,7 +1371,7 @@ pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
         }
     }
     let _ = agent.run_shutdown_cleanup_once(true);
-    agent.work.notify_all();
+    agent.wake_supervisor();
     let _ = supervisor_handle.join();
     wait_for_peers_drain(&peers, Duration::from_millis(250));
     Ok(())
@@ -1363,7 +1556,7 @@ fn bring_up_loopback() {
 pub fn mount_pid1_filesystems() {
     use std::ffi::CStr;
 
-    let specs: [(&CStr, &CStr, &CStr, libc::c_ulong); 6] = [
+    let specs: [(&CStr, &CStr, &CStr, libc::c_ulong); 8] = [
         (
             c"proc",
             c"/proc",
@@ -1383,6 +1576,18 @@ pub fn mount_pid1_filesystems() {
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         ),
         (c"devtmpfs", c"/dev", c"devtmpfs", libc::MS_NOSUID),
+        (
+            c"devpts",
+            c"/dev/pts",
+            c"devpts",
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+        ),
+        (
+            c"tmpfs",
+            c"/dev/shm",
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+        ),
         (
             c"tmpfs",
             c"/run",
@@ -1417,6 +1622,83 @@ pub fn mount_pid1_filesystems() {
     let _ = fs::create_dir_all("/mnt");
     let _ = fs::create_dir_all("/etc");
     bring_up_loopback();
+    raise_pid1_nofile_limit();
+    let idle_poll_us = std::env::var("HACK_VM_IDLE_POLL_US").ok();
+    apply_pid1_kernel_knobs(Path::new("/"), idle_poll_us.as_deref());
+}
+
+/// Best-effort write to an existing sysfs/procfs knob without creating absent files.
+#[cfg(any(target_os = "linux", test))]
+fn write_existing_kernel_knob(path: &Path, value: &str) {
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).truncate(true).open(path) {
+        let _ = file.write_all(value.as_bytes());
+    }
+}
+
+/// Apply best-effort PID 1 guest memory-return and sysctl tuning under `root` (`/` in production).
+///
+/// Never fails boot if a knob is absent or read-only:
+/// - `page_reporting_order = 2`: enables 16 KiB free-page reporting from boot (matching Apple
+///   Silicon host page size instead of Linux's 2 MiB default).
+/// - `fs.inotify.max_user_watches = 655360`, `fs.inotify.max_user_instances = 1280`,
+///   `vm.max_map_count = 262144`: matches container/dev workload limits (`smolvm` parity).
+/// - Optional `HACK_VM_IDLE_POLL_US`: when explicitly set to a valid microsecond value
+///   (`0..=10_000`), writes `/proc/smolvm-idle-poll-us`; left untouched by default so vsock
+///   latency is preserved unless explicitly configured for benchmarking.
+#[cfg(any(target_os = "linux", test))]
+fn apply_pid1_kernel_knobs(root: &Path, idle_poll_us: Option<&str>) {
+    const KNOBS: &[(&str, &str)] = &[
+        (
+            "sys/module/page_reporting/parameters/page_reporting_order",
+            "2\n",
+        ),
+        ("proc/sys/fs/inotify/max_user_watches", "655360\n"),
+        ("proc/sys/fs/inotify/max_user_instances", "1280\n"),
+        ("proc/sys/vm/max_map_count", "262144\n"),
+    ];
+    for (rel, val) in KNOBS {
+        write_existing_kernel_knob(&root.join(rel), val);
+    }
+    if let Some(raw) = idle_poll_us
+        && let Ok(us) = raw.trim().parse::<u32>()
+        && us <= 10_000
+    {
+        write_existing_kernel_knob(&root.join("proc/smolvm-idle-poll-us"), &format!("{us}\n"));
+    }
+}
+
+/// Best-effort raise of guest `RLIMIT_NOFILE` to at least 65,536 (preserving any higher
+/// inherited limit and falling back to the inherited hard limit if unprivileged).
+#[cfg(target_os = "linux")]
+fn raise_pid1_nofile_limit() {
+    const TARGET_NOFILE: libc::rlim_t = 65_536;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is valid writable storage for `getrlimit(2)` and initialized for `setrlimit(2)`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        let desired_max = limit.rlim_max.max(TARGET_NOFILE);
+        let desired_cur = limit.rlim_cur.max(TARGET_NOFILE).min(desired_max);
+        if desired_cur > limit.rlim_cur || desired_max > limit.rlim_max {
+            let raised = libc::rlimit {
+                rlim_cur: desired_cur,
+                rlim_max: desired_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) != 0 {
+                let soft_only = libc::rlimit {
+                    rlim_cur: limit.rlim_max.min(TARGET_NOFILE).max(limit.rlim_cur),
+                    rlim_max: limit.rlim_max,
+                };
+                if soft_only.rlim_cur > limit.rlim_cur {
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &soft_only);
+                }
+            }
+        }
+    }
 }
 
 /// No-op on non-Linux hosts.
@@ -1759,5 +2041,45 @@ mod tests {
         server.join().unwrap().unwrap();
         assert!(agent.is_shutting_down());
         let _ = fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn apply_pid1_kernel_knobs_writes_existing_knobs_and_respects_idle_poll_env() {
+        let root = std::env::temp_dir().join(format!("hva-knobs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let order = root.join("sys/module/page_reporting/parameters/page_reporting_order");
+        let watches = root.join("proc/sys/fs/inotify/max_user_watches");
+        let instances = root.join("proc/sys/fs/inotify/max_user_instances");
+        let map_count = root.join("proc/sys/vm/max_map_count");
+        let idle_poll = root.join("proc/smolvm-idle-poll-us");
+
+        for path in [&order, &watches, &instances, &idle_poll] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "initial\n").unwrap();
+        }
+
+        // Default (idle_poll_us = None): tunes existing knobs, leaves idle_poll untouched,
+        // and does not create absent files (`map_count` intentionally missing).
+        apply_pid1_kernel_knobs(&root, None);
+        assert_eq!(fs::read_to_string(&order).unwrap(), "2\n");
+        assert_eq!(fs::read_to_string(&watches).unwrap(), "655360\n");
+        assert_eq!(fs::read_to_string(&instances).unwrap(), "1280\n");
+        assert!(!map_count.exists());
+        assert_eq!(fs::read_to_string(&idle_poll).unwrap(), "initial\n");
+
+        // Invalid or out-of-range idle poll values are ignored safely.
+        apply_pid1_kernel_knobs(&root, Some("not-a-number"));
+        assert_eq!(fs::read_to_string(&idle_poll).unwrap(), "initial\n");
+        apply_pid1_kernel_knobs(&root, Some("999999"));
+        assert_eq!(fs::read_to_string(&idle_poll).unwrap(), "initial\n");
+
+        // Valid HACK_VM_IDLE_POLL_US writes the knob, and now-existing map_count is tuned too.
+        fs::create_dir_all(map_count.parent().unwrap()).unwrap();
+        fs::write(&map_count, "65530\n").unwrap();
+        apply_pid1_kernel_knobs(&root, Some(" 50 "));
+        assert_eq!(fs::read_to_string(&map_count).unwrap(), "262144\n");
+        assert_eq!(fs::read_to_string(&idle_poll).unwrap(), "50\n");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

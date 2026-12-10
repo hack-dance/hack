@@ -369,6 +369,7 @@ hack up [services...] [options]
 | `--refresh-images` | Native backend: refresh the project's mutable image tags from the registry. |
 | `--offline` | Native backend: use recorded image resolutions and local archives without contacting a registry. |
 | `--wait` | Native: return once every service is ready and every route answers (default: once every container has started). Compose: passed to docker compose up --wait (needs -d) |
+| `--host-ca-bundle <auto|off|path>` | Compose backend: mount the host's CA bundle into every service and point the CA variables at it for this start (auto: SSL_CERT_FILE, else NODE_EXTRA_CA_CERTS); overrides containers.host_ca_bundle |
 | `--timings` | Native backend: print the startup timeline to stderr |
 | `--timings-file <file>` | Native backend: write startup timing records to a new JSONL file |
 | `--always` | Mark this project for machine-local autostart and start it |
@@ -2011,6 +2012,34 @@ hack global authorize [options]
 
 | Option | Description |
 | --- | --- |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+
+## `hack desktop`
+
+Open or install Hack Desktop and its menu bar app
+
+### Usage
+
+```bash
+hack desktop [options]
+```
+
+Opens the installed Hack Desktop app, starts the menu bar helper (`--menubar`),
+or inspects the current desktop installation (`--json`).
+
+If Hack Desktop is not installed, prints installation guidance and—when running
+interactively—offers to download, verify (SHA-256 against SHA256SUMS-desktop),
+and install the desktop release matching this CLI version after confirmation.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--menubar` | Start the Hack menu bar app (macOS only) |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -3702,7 +3731,7 @@ Non-secret values may be passed as arguments. For secrets, pipe the value with -
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |
@@ -3740,7 +3769,7 @@ Same value rules as `hack env add`: pipe secrets with --value-stdin or use the h
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
 | `--ref` | Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |

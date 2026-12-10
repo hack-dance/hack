@@ -128,6 +128,7 @@ success behavior stays covered by command-specific suites.
 | `hack data cleanup --json` | Envelope; versioned `data.schema`: `hack.data-cleanup.v1` |
 | `hack data export --json` | Envelope; versioned `data.schema`: `hack.data-export.v1` |
 | `hack data import --json` | Envelope; versioned `data.schema`: `hack.data-import.v1` |
+| `hack desktop --json` | Envelope; versioned `data.schema`: `hack.desktop.v1` |
 | `hack dispatch logs --json` | Legacy bare object (no `data` envelope) |
 | `hack dispatch run --json` | Legacy bare object (no `data` envelope) |
 | `hack dispatch status --json` | Legacy bare object (no `data` envelope) |
@@ -338,7 +339,7 @@ Additive fields keep a command's row and shape above; consumers ignore keys they
 
 - Compose `hack ps --json`: each `items[]` entry is a Compose `ps` object. An entry whose image
   architecture differs from the engine's adds `emulated: true`; the key is absent when the
-  architectures match or Docker could not report them (HACK-2323).
+  architectures match or Docker could not report them.
 - `hack doctor --json`: the `emulated services`, `polling watchers`, `shared volume
   architectures` and `dev image tags` checks add a `devPerformance` object with a `kind`, the
   services, project-relative files and lines, and architectures. `hack doctor --fix --only

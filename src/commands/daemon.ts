@@ -79,7 +79,6 @@ import {
 import { HackCliError } from "../lib/cli-result.ts";
 import { updateGlobalConfig } from "../lib/config.ts";
 import { readTextFile } from "../lib/fs.ts";
-import { resolveHackInvocation } from "../lib/hack-cli.ts";
 import { resolveUserHomeDir } from "../lib/home-dir.ts";
 import { readProjectsRegistry } from "../lib/projects-registry.ts";
 import {
@@ -937,16 +936,15 @@ export function detachedStartFailureMessage(opts: {
 async function startDaemonDetached(opts: {
   readonly paths: DaemonPaths;
   /**
-   * What to run. Defaults to the `hack` this CLI resolves (an ordinary
-   * start); a replacement passes {@link executingDaemonArgv}, this CLI
-   * itself (HACK-2216).
+   * What to run. Defaults to this CLI (or its candidate bundle launcher);
+   * a replacement passes {@link executingDaemonArgv} (HACK-2216).
    */
   readonly argv?: readonly string[];
   /** Replaces the caller's PATH (a replacement; see startReplacementDirectly). */
   readonly path?: string;
 }): Promise<number> {
   const { paths } = opts;
-  const argv = opts.argv ?? (await resolveDaemonStartArgv());
+  const argv = opts.argv ?? resolveDaemonStartArgv();
   if (typeof argv === "string") {
     logger.error({ message: argv });
     return 1;
@@ -977,22 +975,22 @@ async function startDaemonDetached(opts: {
   if (outcome.kind !== "ready") {
     const late = diagnoseDaemonPaths({ paths });
     logger.warn({
-      message: detachedStartFailureMessage({
+      message: `${detachedStartFailureMessage({
         outcome: outcome.kind,
         directoryRefusal: late,
         exitCode: spawned.exitCode(),
-      }),
+      })} | Launched: ${JSON.stringify(argv)}`,
     });
     return 1;
   }
-  // "started" needs positive evidence (HACK-2263): the program started may
-  // not be this CLI, so its API must answer with this CLI's version.
+  // "started" needs positive evidence (HACK-2263): the executable or source
+  // may have changed on disk, so its API must answer with this CLI's version.
   const api = await waitForDaemonApi({ paths });
   if (!(api.reachable && api.compatible)) {
     logger.error({
       message: api.reachable
-        ? `Started hackd, but it reports version ${api.version ?? "unknown"}, not this CLI's ${DAEMON_CLI_VERSION}; it is not this Hack's hackd | Check: hack daemon status`
-        : "Started hackd, but its API did not answer, so its version is unknown | Check: hack daemon status",
+        ? `Started hackd, but it reports version ${api.version ?? "unknown"}, not this CLI's ${DAEMON_CLI_VERSION}; it is not this Hack's hackd | Launched: ${JSON.stringify(argv)} | Check: hack daemon status`
+        : `Started hackd, but its API did not answer, so its version is unknown | Launched: ${JSON.stringify(argv)} | Check: hack daemon status`,
     });
     return 1;
   }
@@ -1003,26 +1001,16 @@ async function startDaemonDetached(opts: {
 
 /**
  * The argv of an ordinary detached start ({@link resolveDaemonLaunch}): the
- * `hack` this CLI resolves, or in a candidate run its own bundle's
+ * running CLI itself, or in a candidate run its own bundle's
  * launcher. A string is the refusal when a candidate run cannot prove what
  * it would start.
  */
-async function resolveDaemonStartArgv(): Promise<readonly string[] | string> {
+function resolveDaemonStartArgv(): readonly string[] | string {
   const launch = resolveDaemonLaunch();
   if (launch.kind === "refused") {
     return launch.message;
   }
-  if (launch.kind === "candidate") {
-    return launch.argv;
-  }
-  const invocation = await resolveHackInvocation();
-  return [
-    invocation.bin,
-    ...invocation.args,
-    "daemon",
-    "start",
-    "--foreground",
-  ];
+  return launch.argv;
 }
 
 async function handleDaemonStop({

@@ -197,12 +197,43 @@ pub fn verify(candidate: &Candidate) -> Result<Artifact, CandidateError> {
     verify_tree(candidate, &SMOLVM)
 }
 
+/// Returns true when the home's providers directory contains a prepared SmolVM record.
+pub(super) fn smolvm_record_exists(candidate: &Candidate) -> Result<bool, CandidateError> {
+    candidate
+        .state_root
+        .join("providers")
+        .join(SMOLVM.record)
+        .try_exists()
+        .map_err(io)
+}
+
 /// [`verify`] before stopping a provider that is already running. A home that still records
 /// a [`Predecessor`] runs the predecessor's tree until it is upgraded, so that tree is
 /// verified against its own record and this executor can stop it; everything that starts a
 /// provider still requires this executor's pin.
 pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, CandidateError> {
     let providers = candidate.state_root.join("providers");
+    if super::vm_backend::VmBackendKind::from_environment()?
+        == super::vm_backend::VmBackendKind::HackVmm
+        && !smolvm_record_exists(candidate)?
+    {
+        use super::vm_backend::VmBackend as _;
+        let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
+        let report = backend.preflight()?;
+        if !report.ready {
+            return Err(CandidateError::new(
+                "hack_vmm_preflight_failed",
+                report.detail.unwrap_or_else(|| {
+                    "hack-vmm preflight reported backend is not ready.".to_owned()
+                }),
+            ));
+        }
+        return Ok(Artifact {
+            version: "hack-vmm".to_owned(),
+            archive_sha256: String::new(),
+            tree_sha256: String::new(),
+        });
+    }
     let prepared = providers.join(SMOLVM.directory);
     reject_aliased_state(&prepared)?;
     let artifact: Artifact = state::read(&providers.join(SMOLVM.record))?;

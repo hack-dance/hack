@@ -22,6 +22,10 @@
 //!   host memory pressure.
 //! - [`power`]: deterministic idle freeze/thaw and post-thaw `CAP_POWER` clock
 //!   synchronization state machine.
+//! - [`machine`]: persistent named microVM machine lifecycle (`hack-vmm machine`)
+//!   with atomic persistence, deterministic vsock bridging, and verified worker management.
+//! - [`stack_runner`]: multi-service direct EROFS microVM stack runner (`hack-vmm stack`)
+//!   with topological startup, VirtioFS shares, and detached TCP-to-vsock port proxying.
 //! - [`supervisor`]: end-to-end [`supervisor::VmmSupervisor`] orchestrating the
 //!   Hack v5.1 owned-VMM control plane over `hack-vm-protocol` v2 sessions and
 //!   optional live VMM control sockets.
@@ -30,12 +34,15 @@ use std::{fmt, path::PathBuf};
 
 pub mod config;
 pub mod control_client;
+pub mod fs_watch;
 pub mod initramfs;
 pub mod krun;
 pub mod live_boot;
+pub mod machine;
 pub mod memory_controller;
 pub mod power;
 pub mod preflight;
+pub mod stack_runner;
 pub mod supervisor;
 
 /// Package version of `hack-vmm`.

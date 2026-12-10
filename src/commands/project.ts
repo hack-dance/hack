@@ -50,6 +50,7 @@ import {
   refuseRemoteStart,
 } from "../lib/project-remote-selection.ts";
 import { projectRemoteStatuses } from "../lib/project-remote-status.ts";
+import { ensurePublicTrustFileReadable } from "../lib/public-trust-file-mode.ts";
 import {
   type CheckoutWitness,
   readComposeContainerIds,
@@ -288,8 +289,11 @@ import {
   reportInitDiscoveryFindings,
 } from "../init/validation.ts";
 import {
+  formatLifecycleHookPhase,
   noteActivityBranch,
+  noteActivityErrorCode,
   noteActivityFailedServices,
+  noteActivityPhase,
 } from "../lib/activity-log.ts";
 import {
   answerExistingRequest,
@@ -486,6 +490,20 @@ import {
   selectHackEnvValues,
   upsertDotEnvValue,
 } from "../lib/hack-env.ts";
+import {
+  composeServiceEnvironmentKeys,
+  HOST_CA_BUNDLE_CONTAINER_PATH,
+  HOST_CA_BUNDLE_FLAG,
+  HOST_CA_BUNDLE_NATIVE_REASON,
+  HOST_CA_VARIABLES,
+  type HostCaBundleMount,
+  hostCaBundleEnvironment,
+  hostCaBundleNativeNotice,
+  parseHostCaBundleSetting,
+  prepareHostCaBundleMount,
+  resolveHostCaBundleSource,
+  withHostCaBundleRequest,
+} from "../lib/host-ca-bundle.ts";
 import { initProjectExistsError } from "../lib/init-existing-project.ts";
 import { canPrompt, requireInteractive } from "../lib/interactivity.ts";
 import { resolveInternalExtraHosts } from "../lib/internal-extra-hosts.ts";
@@ -934,6 +952,14 @@ const optWait = defineOption({
   description:
     "Native: return once every service is ready and every route answers (default: once every container has started). Compose: passed to docker compose up --wait (needs -d)",
 } as const);
+const optHostCaBundle = defineOption({
+  name: "hostCaBundle",
+  type: "string",
+  long: "--host-ca-bundle",
+  valueHint: "<auto|off|path>",
+  description:
+    "Compose backend: mount the host's CA bundle into every service and point the CA variables at it for this start (auto: SSL_CERT_FILE, else NODE_EXTRA_CA_CERTS); overrides containers.host_ca_bundle",
+} as const);
 const optRestartWait = defineOption({
   name: "wait",
   type: "boolean",
@@ -965,6 +991,7 @@ const upOptions = [
   optRefreshImages,
   optImageOffline,
   optWait,
+  optHostCaBundle,
   defineOption({
     name: "timings",
     type: "boolean",
@@ -1902,6 +1929,8 @@ function composeStartupIncompleteMessage(
   opts: Parameters<typeof buildStartupIncompleteMessage>[0]
 ): string {
   noteActivityFailedServices(opts.failed);
+  noteActivityErrorCode("E_STARTUP_INCOMPLETE");
+  noteActivityPhase("compose.up");
   return buildStartupIncompleteMessage(opts);
 }
 
@@ -1914,6 +1943,9 @@ function emitLifecycleResult(opts: {
   readonly result: CliResult<LifecycleJsonData>;
   readonly exitCode: number;
 }): number {
+  if (!opts.result.ok) {
+    noteActivityErrorCode(opts.result.error.code);
+  }
   if (closeLifecycleProgress({ result: opts.result })) {
     return opts.exitCode;
   }
@@ -3087,6 +3119,13 @@ export async function runLifecycleCommands(opts: {
       command: cmd,
       index,
     });
+    noteActivityPhase(
+      formatLifecycleHookPhase({
+        title: opts.title,
+        serviceName,
+        index,
+      })
+    );
     if (cmd.persistent === true && opts.onPersistentCommand) {
       const clear = opts.onHookStart?.(serviceName);
       try {
@@ -3104,6 +3143,7 @@ export async function runLifecycleCommands(opts: {
         if (error instanceof HackCliError && error.code === "E_CANCELLED") {
           throw error;
         }
+        noteActivityErrorCode("E_LIFECYCLE_FAILED");
         const message =
           error instanceof Error
             ? error.message
@@ -3121,6 +3161,7 @@ export async function runLifecycleCommands(opts: {
         });
         return 1;
       }
+      noteActivityPhase(null);
       opts.onHookComplete?.(
         serviceName,
         "running",
@@ -3190,6 +3231,9 @@ export async function runLifecycleCommands(opts: {
       return 130;
     }
     if (exitCode !== 0) {
+      if (exitCode !== 130 && exitCode !== 143) {
+        noteActivityErrorCode("E_LIFECYCLE_FAILED");
+      }
       const failure = `${opts.title} failed (exit ${exitCode}): ${label}`;
       if (opts.summarizeFailure) {
         opts.summarizeFailure(serviceName);
@@ -3203,6 +3247,7 @@ export async function runLifecycleCommands(opts: {
       });
       return exitCode;
     }
+    noteActivityPhase(null);
     opts.onHookComplete?.(serviceName, "done", performance.now() - startedAt);
   }
   return 0;
@@ -4583,7 +4628,14 @@ async function renderInternalComposeOverrideText(opts: {
     ...opts.project,
     staticHosts: internal.extraHosts ?? undefined,
   });
-  if (!shouldBuildInternalOverride({ internal, managedExtraHosts })) {
+  // Off by default: reads one global config value and no bundle file.
+  const hostCaRequested = (await resolveHostCaBundleSource()).source !== null;
+  if (
+    !(
+      hostCaRequested ||
+      shouldBuildInternalOverride({ internal, managedExtraHosts })
+    )
+  ) {
     return null;
   }
 
@@ -4609,7 +4661,20 @@ async function renderInternalComposeOverrideText(opts: {
     caddyHosts: dns.caddyHosts,
     managedExtraHosts,
   });
-  if (!(dns.dnsServer || tls.caPath || Object.keys(extraHosts).length > 0)) {
+  // `containers.host_ca_bundle` (off by default). The copy holds Hack's
+  // local CA too, so pointing the CA variables at it keeps `*.hack` trust.
+  // An unusable bundle refuses here, before anything starts.
+  const hostCa = hostCaRequested
+    ? await prepareHostCaBundleMount({ localCaPath: tls.caPath })
+    : null;
+  if (
+    !(
+      dns.dnsServer ||
+      tls.caPath ||
+      hostCa ||
+      Object.keys(extraHosts).length > 0
+    )
+  ) {
     return null;
   }
   const text = renderInternalOverride({
@@ -4618,6 +4683,7 @@ async function renderInternalComposeOverrideText(opts: {
     extraHosts,
     caPath: tls.caPath,
     trustBundlePath: tls.bundlePath,
+    hostCa,
   });
 
   return text;
@@ -4774,6 +4840,13 @@ async function resolveInternalTlsPaths(opts: {
         "Combined trust bundle not found; containers get Node-only trust for *.hack hosts (OpenSSL-based tools keep public roots but won't trust internal TLS). Run `hack global trust` to generate it.",
     });
   }
+  // A service that runs as a non-root user reads these mounts as "others".
+  // An export an earlier Hack left 0600 (`docker cp` keeps Caddy's mode) is
+  // repaired here, so the fix does not wait for the next `hack global ca`.
+  await ensurePublicTrustFileReadable(caPath);
+  if (bundlePath) {
+    await ensurePublicTrustFileReadable(bundlePath);
+  }
   return { caPath, bundlePath };
 }
 
@@ -4796,6 +4869,8 @@ export function renderInternalOverride(opts: {
   readonly extraHosts: Record<string, string>;
   readonly caPath: string | null;
   readonly trustBundlePath: string | null;
+  /** `containers.host_ca_bundle`: Hack's copy of the host CA bundle, if on. */
+  readonly hostCa?: Pick<HostCaBundleMount, "hostPath" | "complete"> | null;
 }): string {
   const overrideServices = buildInternalOverrideServices({
     services: opts.services,
@@ -4803,6 +4878,7 @@ export function renderInternalOverride(opts: {
     extraHosts: opts.extraHosts,
     caPath: opts.caPath,
     trustBundlePath: opts.trustBundlePath,
+    hostCa: opts.hostCa ?? null,
   });
   const override = { services: overrideServices };
   const yaml = YAML.stringify(override, null, 2);
@@ -4812,6 +4888,8 @@ export function renderInternalOverride(opts: {
 export interface InternalOverrideService {
   readonly name: string;
   readonly enableInternalDns: boolean;
+  /** Variable names the service sets under `environment` in the project file. */
+  readonly environmentKeys?: readonly string[];
 }
 
 function buildInternalOverrideServices(opts: {
@@ -4820,6 +4898,7 @@ function buildInternalOverrideServices(opts: {
   readonly extraHosts: Record<string, string>;
   readonly caPath: string | null;
   readonly trustBundlePath: string | null;
+  readonly hostCa: Pick<HostCaBundleMount, "hostPath" | "complete"> | null;
 }): Record<string, Record<string, unknown>> {
   const overrideServices: Record<string, Record<string, unknown>> = {};
 
@@ -4844,10 +4923,50 @@ function buildInternalOverrideServices(opts: {
         bundleMounted: opts.trustBundlePath !== null,
       });
     }
+    if (opts.hostCa) {
+      applyHostCaBundle({ entry, service, hostCa: opts.hostCa });
+    }
     overrideServices[service.name] = entry;
   }
 
   return overrideServices;
+}
+
+/**
+ * Adds the host CA bundle to one service's override entry: the read-only
+ * mount, and the CA variables pointing at it in place of the internal trust
+ * values (the mounted copy already holds Hack's local CA). With the setting
+ * on, a CA variable the service sets itself under `environment` is left out
+ * of the override altogether, so the project file's value reaches the
+ * container. With an incomplete bundle the replace-semantics variables keep
+ * their internal trust values.
+ */
+function applyHostCaBundle(opts: {
+  readonly entry: Record<string, unknown>;
+  readonly service: InternalOverrideService;
+  readonly hostCa: Pick<HostCaBundleMount, "hostPath" | "complete">;
+}): void {
+  const serviceKeys = opts.service.environmentKeys ?? [];
+  const environment: Record<string, string> = {
+    ...(isRecord(opts.entry.environment)
+      ? (opts.entry.environment as Record<string, string>)
+      : {}),
+    ...hostCaBundleEnvironment({ complete: opts.hostCa.complete, serviceKeys }),
+  };
+  for (const variable of HOST_CA_VARIABLES) {
+    if (serviceKeys.includes(variable)) {
+      delete environment[variable];
+    }
+  }
+  opts.entry.volumes = [
+    ...(Array.isArray(opts.entry.volumes) ? opts.entry.volumes : []),
+    `${opts.hostCa.hostPath}:${HOST_CA_BUNDLE_CONTAINER_PATH}:ro`,
+  ];
+  if (Object.keys(environment).length > 0) {
+    opts.entry.environment = environment;
+  } else {
+    opts.entry.environment = undefined;
+  }
 }
 
 /**
@@ -4969,6 +5088,7 @@ async function readComposeServicesForInternalOverride(
     out.push({
       name,
       enableInternalDns: networks.includes(DEFAULT_INGRESS_NETWORK),
+      environmentKeys: composeServiceEnvironmentKeys(definition),
     });
   }
   return out;
@@ -8218,6 +8338,7 @@ async function handleNativeUp({
           composeProject,
           signal,
         });
+      noteActivityPhase("native.up");
       return {
         cleanup,
         listenerHooks: resolvePersistentLifecycleNames(cfg.lifecycle),
@@ -8732,6 +8853,51 @@ function nativeImageTagMode(
 async function handleUp(
   input: Parameters<typeof handleUpUnlocked>[0]
 ): Promise<number> {
+  const raw = input.args.options.hostCaBundle;
+  if (raw === undefined) {
+    await noteHostCaBundleOnNative({ json: input.args.options.json === true });
+    return await handleUpWithHostCaBundle(input);
+  }
+  if (activeRuntimeEngine().engine === "native") {
+    throw new CliUsageError(
+      `${HOST_CA_BUNDLE_FLAG} requires the Compose backend (${HOST_CA_BUNDLE_NATIVE_REASON}).`
+    );
+  }
+  let setting: ReturnType<typeof parseHostCaBundleSetting>;
+  try {
+    setting = parseHostCaBundleSetting(raw, { cwd: input.ctx.cwd });
+  } catch {
+    throw new CliUsageError(
+      `${HOST_CA_BUNDLE_FLAG} must be auto, off or the path of a CA bundle file.`
+    );
+  }
+  return await withHostCaBundleRequest(setting, () =>
+    handleUpWithHostCaBundle(input)
+  );
+}
+
+/**
+ * A native start does not apply `containers.host_ca_bundle`: say so once, in
+ * the foreground, when the setting would otherwise have changed the services.
+ */
+async function noteHostCaBundleOnNative(opts: {
+  readonly json: boolean;
+}): Promise<void> {
+  if (
+    activeRuntimeEngine().engine !== "native" ||
+    isNativeDetachedOwnerProcess()
+  ) {
+    return;
+  }
+  const { source } = await resolveHostCaBundleSource();
+  if (source !== null) {
+    nativeLocalDirectoriesWarn(opts.json)(hostCaBundleNativeNotice(source));
+  }
+}
+
+async function handleUpWithHostCaBundle(
+  input: Parameters<typeof handleUpUnlocked>[0]
+): Promise<number> {
   validateComposeExpectation(input.args.options);
   const { json, timings, timingsFile } = input.args.options;
   if (timings || timingsFile !== undefined || json) {
@@ -8919,6 +9085,7 @@ async function handleUpUnlocked({
     }
     // Detached children and setup continuations use exactly the selected home.
     process.env.HACK_NATIVE_HOME = native.home;
+    noteActivityPhase("native.up");
   }
   if ((args.options.detach || args.options.json) && native) {
     refuseUnsupportedNativeUpOptions({
@@ -10362,6 +10529,7 @@ async function runResolvedComposeUp({
         run: (path) => launch([...composeFilesWithMetadata, path]),
       });
     };
+    noteActivityPhase("compose.up");
     const guarded = await launchWithEnv().finally(async () => {
       progress?.settle();
       foregroundReceiptStop.abort();
@@ -10385,6 +10553,7 @@ async function runResolvedComposeUp({
         code: bootstrapCode,
         timeoutMs: detach ? startupTimeoutMs : undefined,
       });
+      noteActivityErrorCode(failure.code);
       if (json) {
         return emitLifecycleResult({
           result: errorResult(failure),
@@ -10398,6 +10567,7 @@ async function runResolvedComposeUp({
       const error = guarded.superseded;
       await lifecycleCleanup?.();
       await discardPublishedRuntimeSelection();
+      noteActivityErrorCode("E_LIFECYCLE_FAILED");
       if (json) {
         return emitLifecycleResult({
           result: errorResult({
@@ -10426,6 +10596,7 @@ async function runResolvedComposeUp({
       await discardPublishedRuntimeSelection();
       if (foregroundTermination.guard?.exitCode() != null) {
         const message = "Project startup interrupted.";
+        noteActivityErrorCode("E_CANCELLED");
         if (json) {
           return emitLifecycleResult({
             result: errorResult({ code: "E_CANCELLED", message }),
@@ -10442,6 +10613,7 @@ async function runResolvedComposeUp({
         budgets,
         inProgress: upPhase.inProgress(),
       });
+      noteActivityErrorCode(failure.code);
       if (json) {
         return emitLifecycleResult({
           result: errorResult({
@@ -10526,6 +10698,7 @@ async function runResolvedComposeUp({
         );
       }
     }
+    noteActivityPhase(null);
     if (!serviceScoped) {
       if (admission && cfg.lifecycle?.up?.after?.length) {
         releasedForAfterHook = true;
@@ -12172,6 +12345,7 @@ async function handleDownUnlocked({
         json: args.options.json === true,
       });
     }
+    noteActivityPhase("native.down");
     const result = await nativeProjectDown({
       ...(await nativeDownRequest({
         project,
@@ -12608,6 +12782,7 @@ async function runDownCommand({
     });
     reportLifecycleProgress({ service: null, phase: "stopping" });
     await assertDownOwnership();
+    noteActivityPhase("compose.down");
     code = await composeRuntimeBackend.down({
       composeFiles: [project.composeFile],
       composeProject: composeProjectName,
@@ -12652,6 +12827,7 @@ async function runDownCommand({
   }
 
   if (code !== 0) {
+    noteActivityErrorCode("E_COMPOSE_FAILED");
     const failure =
       retryFailure ??
       buildComposeDownFailure({
@@ -12677,6 +12853,7 @@ async function runDownCommand({
     return code;
   }
   if (!stopObservation.complete) {
+    noteActivityErrorCode("E_DOWN_INCOMPLETE");
     // Compose exited 0, but the instance is not down: report what was
     // observed. The runtime state entry is kept for the next down.
     const message = downIncompleteMessage({ observation: stopObservation });
@@ -12749,6 +12926,7 @@ async function runDownCommand({
     composeProject: lifecycleComposeProject,
   });
   await maybeManageProjectLogsAfterDown({ project, branch });
+  noteActivityPhase(null);
 
   if (cfg.lifecycle?.down?.after?.length) {
     // All teardown effects are complete. An after-hook can start the copy.
@@ -12887,6 +13065,9 @@ async function runRestartDownPhase(opts: {
       cfg: opts.cfg,
       composeProject: opts.lifecycleComposeProject,
     });
+    if (!opts.preserveComposeRuntime) {
+      noteActivityPhase("compose.down");
+    }
     downCode = opts.preserveComposeRuntime
       ? 0
       : await composeRuntimeBackend.down({
@@ -12922,6 +13103,7 @@ async function runRestartDownPhase(opts: {
     });
     return { code: 1, sharedHelperFailures: helperReleaseFailures };
   }
+  noteActivityPhase(null);
 
   if (!opts.preserveComposeRuntime) {
     await maybeManageProjectLogsAfterDown({
@@ -13431,6 +13613,7 @@ async function runRestartUpPhase(opts: {
     });
     const upPhase = trackComposeStartupPhase();
     containerStartBegun = true;
+    noteActivityPhase("compose.up");
     const guarded = await composeUpGuardedBySharedHelpers({
       assertCurrent: assertHelpersCurrent,
       up: (beforeStart) =>
@@ -13529,6 +13712,7 @@ async function runRestartUpPhase(opts: {
     );
     await opts.settlePublication();
     cancellation.signal.throwIfAborted();
+    noteActivityPhase(null);
     if (opts.cfg.lifecycle?.up?.after?.length) {
       releasedForAfterHook = true;
       await opts.admission.leave();
@@ -14015,6 +14199,7 @@ async function handleRestart({
           use: undefined,
           detach: false,
           always: false,
+          hostCaBundle: undefined,
           refreshImages: false,
           timings: false,
           timingsFile: undefined,

@@ -1,4 +1,12 @@
-use backend::smolvm_cli::{SmolvmCli, binary, root};
+use backend::hack_vmm_cli::{
+    SelectedLifecycleBackend, any_provider_executable_running, resolve_agent_binary,
+};
+#[cfg(all(test, target_os = "macos"))]
+use backend::hack_vmm_cli::{active_provider_binary_path, active_provider_binary_path as binary};
+pub(super) use backend::hack_vmm_cli::{
+    pool_backend_kind, provider_binary_for_owner, smolvm_database_path,
+};
+use backend::smolvm_cli::root;
 use backend::{MachineSpec, VmBackend};
 mod admission_pool;
 mod backend;
@@ -46,12 +54,6 @@ use std::os::unix::{
 };
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-/// Expected executable for read-only identity checks; grants no launch authority.
-#[cfg(target_os = "macos")]
-pub(super) fn provider_binary(candidate: &Candidate) -> std::path::PathBuf {
-    binary(candidate)
-}
 
 #[derive(Debug, Serialize)]
 pub struct RuntimeStatus {
@@ -263,7 +265,7 @@ pub(super) fn recorded_process(
         pid,
         start_micros: start,
         uid: unsafe { libc::geteuid() },
-        executable: binary(candidate),
+        executable: provider_binary_for_owner(candidate, owner),
     })
 }
 pub(super) fn verify_live(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateError> {
@@ -273,7 +275,8 @@ pub(super) fn verify_live(candidate: &Candidate, owner: &Owner) -> Result<(), Ca
             "No independently retained provider identity.",
         )
     })?;
-    if recorded.executable != binary(candidate) {
+    let expected_binary = provider_binary_for_owner(candidate, owner);
+    if recorded.executable != expected_binary {
         artifact::check_process_pin(candidate, &recorded.executable)?;
     }
     if recorded_process(candidate, owner)? != *recorded {
@@ -285,7 +288,7 @@ pub(super) fn verify_live(candidate: &Candidate, owner: &Owner) -> Result<(), Ca
     identity::verify(
         recorded,
         &identity::observe(recorded.pid)?,
-        &binary(candidate),
+        &expected_binary,
         unsafe { libc::geteuid() },
     )?;
     verify_disks(candidate, owner)
@@ -1156,7 +1159,7 @@ fn enable_amd64_emulation(
     if owner.amd64_emulation {
         require_host_translation()?;
         if owner.created && !super::config_audit::recorded_amd64_emulation(candidate, owner)? {
-            SmolvmCli::new(candidate, owner).enable_translation()?;
+            SelectedLifecycleBackend::resolve(candidate, owner)?.enable_translation()?;
         }
     }
     if enabled {
@@ -1216,8 +1219,8 @@ fn audit_with(
             super::bridge::observe_sockets(owner.socket_layout, &directory, bridge)?;
         }
     }
-    // The pinned SmolVM consumes and removes boot-config.json. Its retained running config plus
-    // independently observed disk descriptors form the host audit boundary.
+    // The provider retains its running configuration alongside the independently observed disk
+    // descriptors, forming the host audit boundary.
     // Guest mount mode and executable digests are verified before engine startup.
     let config: Value =
         serde_json::from_str(&provider_file(candidate, owner, "agent.config.json")?).map_err(
@@ -1262,7 +1265,7 @@ fn audit_with(
     let directory = owner.real_data_dir(candidate)?;
     super::disk_audit::verify(
         process,
-        &binary(candidate),
+        &provider_binary_for_owner(candidate, owner),
         &[directory.join("storage.raw"), directory.join("overlay.raw")],
     )?;
     Ok(())
@@ -1840,24 +1843,7 @@ fn start_pool_observed(
     admission_reused: &mut Option<bool>,
 ) -> Result<RuntimeStatus, CandidateError> {
     // A mistyped setting is refused before any effect.
-    let vmm_backend = super::vm_backend::VmBackendKind::from_environment()?;
-    if vmm_backend == super::vm_backend::VmBackendKind::HackVmm {
-        use super::vm_backend::VmBackend as _;
-        let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
-        let report = backend.preflight()?;
-        if !report.ready {
-            return Err(CandidateError::new(
-                "hack_vmm_preflight_failed",
-                report.detail.unwrap_or_else(|| {
-                    "hack-vmm preflight reported backend is not ready.".to_owned()
-                }),
-            ));
-        }
-        return Err(CandidateError::new(
-            "hack_vmm_stage1_preflight_only",
-            "HACK_NATIVE_VMM=hack-vmm preflight succeeded; full native pool lifecycle cutover is gated on Stage 2 guest image integration.",
-        ));
-    }
+    let mut vmm_backend = super::vm_backend::VmBackendKind::from_environment()?;
     let hot_reload = super::hot_reload::Setting::from_environment()?;
     let admission_reuse = admission::opening::Reuse::from_environment()?;
     let requested = bridge_request.initial();
@@ -1930,6 +1916,7 @@ fn start_pool_observed(
     let (existing, existing_network, existing_dependencies, existing_share, existing_additional) =
         if owner_present {
             let owner = Owner::load(candidate)?;
+            vmm_backend = pool_backend_kind(candidate, &owner)?;
             request.check(
                 &owner,
                 emulation_pool_alive(candidate, &owner, request.amd64_emulation)?,
@@ -2029,12 +2016,29 @@ fn start_pool_observed(
     // No thread, or a proof that fails or panics, is no early proof, never a refusal.
     let (proven_trees, early_rootfs) =
         rootfs_proof::early_beside(candidate, || -> Result<_, CandidateError> {
-            let smolvm = artifact::verify_witnessed(candidate, &artifact::SMOLVM)?;
+            let mut trees = std::collections::BTreeMap::new();
+            match vmm_backend {
+                super::vm_backend::VmBackendKind::HackVmm => {
+                    use super::vm_backend::VmBackend as _;
+                    let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
+                    let report = backend.preflight()?;
+                    if !report.ready {
+                        return Err(CandidateError::new(
+                            "hack_vmm_preflight_failed",
+                            report.detail.unwrap_or_else(|| {
+                                "hack-vmm preflight reported backend is not ready.".to_owned()
+                            }),
+                        ));
+                    }
+                }
+                super::vm_backend::VmBackendKind::SmolVm => {
+                    let smolvm = artifact::verify_witnessed(candidate, &artifact::SMOLVM)?;
+                    trees.insert(super::tree_witness::SMOLVM.to_owned(), smolvm);
+                }
+            }
             let engine = artifact::verify_witnessed(candidate, &artifact::ENGINE)?;
-            Ok(std::collections::BTreeMap::from([
-                (super::tree_witness::SMOLVM.to_owned(), smolvm),
-                (super::tree_witness::ENGINE.to_owned(), engine),
-            ]))
+            trees.insert(super::tree_witness::ENGINE.to_owned(), engine);
+            Ok(trees)
         });
     let mut proven_trees = proven_trees?;
     super::network_tools::verify(candidate)?;
@@ -2286,7 +2290,11 @@ fn start_pool_observed(
         super::prepared_start::before_create(candidate, &owner, &lock, start.prepared)?;
         phase(candidate, &mut owner, "creating")?;
         let spec = pool_spec(candidate, &owner, profile);
-        create_machine(&SmolvmCli::new(candidate, &owner), &spec, fresh)?;
+        create_machine(
+            &SelectedLifecycleBackend::resolve(candidate, &owner)?,
+            &spec,
+            fresh,
+        )?;
         super::config_audit::pin_created_network(candidate, &mut owner)?;
         owner.created = true;
         owner.save(candidate)?;
@@ -2353,12 +2361,16 @@ fn start_pool_observed(
     owner.process = None;
     phase(candidate, &mut owner, "booting")?;
     crate::timings::measure(crate::timings::Step::VmBoot, None, |_| {
-        start_machine(&SmolvmCli::new(candidate, &owner), permit)?;
+        start_machine(
+            &SelectedLifecycleBackend::resolve(candidate, &owner)?,
+            permit,
+        )?;
         let observed = recorded_process(candidate, &owner)?;
+        let expected_binary = provider_binary_for_owner(candidate, &owner);
         identity::verify(
             &observed,
             &identity::observe(observed.pid)?,
-            &binary(candidate),
+            &expected_binary,
             unsafe { libc::geteuid() },
         )?;
         owner.process = Some(observed);
@@ -2376,7 +2388,7 @@ fn start_pool_observed(
             // Disk rejection must not keep an allocation alive. Process authority is
             // independent of disk adoption; this is an unclean stop, never reconciliation.
             let process = owner.process.as_ref().expect("process just recorded");
-            let cleanup = stop_verified_provider(process, &binary(candidate));
+            let cleanup = stop_verified_provider(process, &expected_binary);
             state::write(
                 &root(candidate).join("failed-boot.json"),
                 &failed_boot_record(error, process, cleanup.is_ok()),
@@ -2499,7 +2511,14 @@ fn verify_templates(
     lock: &state::Lock,
     stage: super::disk_template::Stage,
 ) -> Result<(), CandidateError> {
-    super::prepared_start::verify(candidate, owner, lock, stage)
+    let effective_stage = if stage == super::disk_template::Stage::AfterFirstStart
+        && backend::hack_vmm_cli::owns_blank_profile_disks(candidate, owner)
+    {
+        super::disk_template::Stage::BeforeUse
+    } else {
+        stage
+    };
+    super::prepared_start::verify(candidate, owner, lock, effective_stage)
 }
 
 fn verify_disk_allocation(
@@ -2650,6 +2669,25 @@ fn adopt_boot(
     super::prepared_start::after_adoption(candidate, owner, lock);
     agent::ping(&socket(candidate, owner, "agent.sock")?)?;
     phase(candidate, owner, "provisioning")?;
+    let (agent_digest, guest_agent_path) = if pool_backend_kind(candidate, owner)?
+        == super::vm_backend::VmBackendKind::HackVmm
+    {
+        let vmm_bin = provider_binary_for_owner(candidate, owner);
+        let agent_bin = resolve_agent_binary(candidate, &vmm_bin).ok_or_else(|| {
+                CandidateError::new(
+                    "hack_vmm_agent_missing",
+                    "hack-vm-agent binary was not found beside hack-vmm or in providers/hack-vmm/bin/hack-vm-agent.",
+                )
+            })?;
+        (artifact::digest(&agent_bin)?, "/init")
+    } else {
+        (
+            artifact::digest(
+                &artifact::root(candidate).join("agent-rootfs/usr/local/bin/smolvm-agent"),
+            )?,
+            "/usr/local/bin/smolvm-agent",
+        )
+    };
     let boot = guest(
         candidate,
         owner,
@@ -2659,14 +2697,13 @@ fn adopt_boot(
             &owner.storage.as_ref().expect("storage verified").uuid,
             previous_boot.unwrap_or("new"),
             &artifact::digest(&artifact::engine_root(candidate).join("dockerd"))?,
-            &artifact::digest(
-                &artifact::root(candidate).join("agent-rootfs/usr/local/bin/smolvm-agent"),
-            )?,
+            &agent_digest,
             if owner.socket_layout.is_legacy() {
                 "legacy"
             } else {
                 "compact"
             },
+            guest_agent_path,
         ],
         false,
     )?;
@@ -2960,15 +2997,39 @@ fn prepare_rootfs(
                 "Unclaimed runtime rootfs exists; refusing adoption.",
             ));
         }
-        process::run(
-            process::clean_command(Path::new("/bin/cp"))
-                .args(["-RPp"])
-                .arg(artifact::root(candidate).join("agent-rootfs"))
-                .arg(&destination),
-            Duration::from_secs(60),
-        )?;
-        let source_hash =
-            artifact::rootfs_digest(&artifact::root(candidate).join("agent-rootfs"), None)?;
+        let source_rootfs = artifact::root(candidate).join("agent-rootfs");
+        #[cfg(target_os = "macos")]
+        {
+            if process::run(
+                process::clean_command(Path::new("/bin/cp"))
+                    .args(["-cRPp"])
+                    .arg(&source_rootfs)
+                    .arg(&destination),
+                Duration::from_secs(60),
+            )
+            .is_err()
+            {
+                let _ = fs::remove_dir_all(&destination);
+                process::run(
+                    process::clean_command(Path::new("/bin/cp"))
+                        .args(["-RPp"])
+                        .arg(&source_rootfs)
+                        .arg(&destination),
+                    Duration::from_secs(60),
+                )?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            process::run(
+                process::clean_command(Path::new("/bin/cp"))
+                    .args(["-RPp"])
+                    .arg(&source_rootfs)
+                    .arg(&destination),
+                Duration::from_secs(60),
+            )?;
+        }
+        let source_hash = artifact::rootfs_digest(&source_rootfs, None)?;
         if artifact::rootfs_digest(&destination, None)? != source_hash {
             return Err(CandidateError::new(
                 "artifact_digest_mismatch",
@@ -3693,7 +3754,7 @@ fn stop_silent_guest(candidate: &Candidate, owner: &mut Owner) -> Result<(), Can
     })?;
     if identity::alive(process.pid)? {
         verify_live(candidate, owner)?;
-        stop_verified_provider(&process, &binary(candidate))?;
+        stop_verified_provider(&process, &provider_binary_for_owner(candidate, owner))?;
     }
     finish_stopped(candidate, owner, "recovered-unclean")
 }
@@ -3800,7 +3861,7 @@ sync"#,
     let process = owner.process.as_ref().expect("live identity verified");
     // Revalidate immediately before signalling. macOS has no Linux pidfd equivalent;
     // this is cooperative same-user ownership, not hostile-process containment.
-    identity::terminate(process, &binary(candidate))?;
+    identity::terminate(process, &provider_binary_for_owner(candidate, owner))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     // A provider that exited but is not yet reaped (a zombie) is gone too (HACK-2579).
     while !identity::provider_gone(process)? && Instant::now() < deadline {
@@ -4187,7 +4248,7 @@ pub(super) fn kill_owned_vm_for_test(candidate: &Candidate) -> Result<(), Candid
     identity::verify(
         recorded,
         &identity::observe(recorded.pid)?,
-        &binary(candidate),
+        &provider_binary_for_owner(candidate, &guest.owner),
         unsafe { libc::geteuid() },
     )?;
     // Test-only abrupt VM loss, after checking native PID/start/UID/executable identity.
@@ -5327,7 +5388,7 @@ printf 'status=%s%s\n' "$status" "$left"
         let recorded = owner.process.as_ref().unwrap();
         // Deliberately bypass guest/engine quiescence to exercise an unclean provider exit.
         // The normal adapter's native PID/start/UID/executable checks still gate the signal.
-        identity::terminate(recorded, &binary(&candidate)).unwrap();
+        identity::terminate(recorded, &active_provider_binary_path(&candidate)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         while identity::alive(recorded.pid).unwrap() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));

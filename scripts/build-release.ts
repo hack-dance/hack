@@ -26,7 +26,6 @@ const NATIVE_RELEASE_DATA = [
   "provider-pins.json",
   "libkrun.dylib",
   "libkrunfw.5.dylib",
-  "libkrunfw.dylib",
   "storage-template.ext4.zst",
   "overlay-template.ext4.zst",
   "agent-rootfs.tar.gz",

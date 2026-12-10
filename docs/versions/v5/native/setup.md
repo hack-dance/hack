@@ -12,9 +12,10 @@ prepare your native runtime home.
 Apple Silicon release and candidate builds automatically assemble and verify the
 standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`)
 from the pinned `provider-smolvm-1.35.4-hack.1` base archive and the freshly built
-`hack-vm-agent`, then stage `libkrun.dylib`, `libkrunfw.5.dylib`, `libkrunfw.dylib`,
+`hack-vm-agent`, then stage `libkrun.dylib`, `libkrunfw.5.dylib`,
 `storage-template.ext4.zst`, `overlay-template.ext4.zst`, and `agent-rootfs.tar.gz`
-as flat regular files beside `hack-vmm` (`assets/native/`). Release workflows sign
+as flat regular files beside `hack-vmm` (`assets/native/` in stable bundles and
+the top-level bundle directory in `hack-next` prereleases). Release workflows sign
 and notarize the `libkrun`/`libkrunfw` dylibs alongside `hack-vmm` and
 `hack-image-store`; `hack native setup` and `hack native up` unpack
 `agent-rootfs.tar.gz` atomically into `.hack-local/providers/hack-vmm/agent-rootfs`.
@@ -118,7 +119,7 @@ record `.hack-local/providers/buildx.json`). Remove them, then run
 
 ## Offline inputs
 
-Supply both inputs from the matching pinned release (`hack-vmm` binaries ship with the Hack bundle):
+Supply both inputs from the matching pinned release (`hack-vmm`, `libkrun`, `libkrunfw.5.dylib`, and its guest rootfs and disk templates ship directly inside both `hack-next` prerelease bundles and stable native bundles):
 
 ```sh
 hack native setup \

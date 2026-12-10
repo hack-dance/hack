@@ -55,7 +55,7 @@ function writeStagedFile(path: string, data: Uint8Array, mode: number): void {
  * Verify a standalone `hack-vmm` provider archive against an independently
  * supplied SHA-256 digest and stage all VMM runtime libraries and guest inputs
  * as flat regular files inside `destination` (`assets/native`):
- * - `libkrun.dylib`, `libkrunfw.5.dylib`, `libkrunfw.dylib`
+ * - `libkrun.dylib`, `libkrunfw.5.dylib`
  * - `storage-template.ext4.zst`, `overlay-template.ext4.zst` (when present)
  * - `agent-rootfs.tar.gz` (deterministic flat archive of `agent-rootfs/`, when
  *   present) so the release tarball and installed `assets/` tree stay 100%
@@ -80,7 +80,6 @@ export function stageVmmLibraries(opts: {
   const files = [
     ["libkrun.dylib", recipe.contents.libkrun],
     ["libkrunfw.5.dylib", recipe.contents.libkrunfw],
-    ["libkrunfw.dylib", recipe.contents.libkrunfw],
   ] as const;
   for (const [name, source] of files) {
     const entry = verified.entries.find(

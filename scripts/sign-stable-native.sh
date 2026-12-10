@@ -105,10 +105,10 @@ if [ -e "$release/assets/native/hack-vmm" ] || [ -L "$release/assets/native/hack
   has_vmm=true
 fi
 
-# When any libkrun/libkrunfw dylib is staged, all three must be present as regular
+# When any libkrun/libkrunfw dylib is staged, both must be present as regular
 # single-link files alongside hack-vmm so every shipped dylib is signed and notarized.
 has_vmm_dylibs=false
-vmm_dylibs=(assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib assets/native/libkrunfw.dylib)
+vmm_dylibs=(assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib)
 for dylib in "${vmm_dylibs[@]}"; do
   if [ -e "$release/$dylib" ] || [ -L "$release/$dylib" ]; then
     has_vmm_dylibs=true

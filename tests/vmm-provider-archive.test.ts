@@ -74,11 +74,13 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       expect(readFileSync(join(destination, "libkrun.dylib"))).toEqual(
         readFileSync(inputs.libkrunPath)
       );
-      for (const name of ["libkrunfw.5.dylib", "libkrunfw.dylib"]) {
-        const path = join(destination, name);
-        expect(statSync(path).isFile()).toBe(true);
-        expect(readFileSync(path)).toEqual(readFileSync(inputs.libkrunfwPath));
-      }
+      expect(statSync(join(destination, "libkrunfw.5.dylib")).isFile()).toBe(
+        true
+      );
+      expect(readFileSync(join(destination, "libkrunfw.5.dylib"))).toEqual(
+        readFileSync(inputs.libkrunfwPath)
+      );
+      expect(existsSync(join(destination, "libkrunfw.dylib"))).toBe(false);
       expect(existsSync(join(root, "providers"))).toBe(false);
       expect(() => stage(built.archiveSha256)).toThrow("EEXIST");
     } finally {
@@ -510,7 +512,6 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       for (const stagedFile of [
         "libkrun.dylib",
         "libkrunfw.5.dylib",
-        "libkrunfw.dylib",
         "storage-template.ext4.zst",
         "overlay-template.ext4.zst",
         "agent-rootfs.tar.gz",

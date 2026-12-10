@@ -74,6 +74,16 @@ export const CONFIG_COMPILER_PAYLOAD = [
   "hack.project.schema.json",
   "hack.local.schema.json",
 ] as const;
+export const VMM_PAYLOAD = [
+  "hack-vmm",
+  "hack-image-store",
+  "hack-vm-agent",
+  "libkrun.dylib",
+  "libkrunfw.5.dylib",
+  "storage-template.ext4.zst",
+  "overlay-template.ext4.zst",
+  "agent-rootfs.tar.gz",
+] as const;
 /**
  * Exact modes the bundle builder sets and the installer reproduces. The storage
  * witness is a guest-only ELF that runtime admission requires to be owner
@@ -86,6 +96,14 @@ export const PAYLOAD_MODES: Readonly<Record<string, number>> = {
   "hack-lifecycle-supervisor": 0o755,
   "hack.project.schema.json": 0o600,
   "hack.local.schema.json": 0o600,
+  "hack-vmm": 0o755,
+  "hack-image-store": 0o755,
+  "hack-vm-agent": 0o755,
+  "libkrun.dylib": 0o600,
+  "libkrunfw.5.dylib": 0o600,
+  "storage-template.ext4.zst": 0o600,
+  "overlay-template.ext4.zst": 0o600,
+  "agent-rootfs.tar.gz": 0o600,
 };
 /**
  * The native candidate platform, and the platform the release-level
@@ -824,6 +842,16 @@ function configCompilerPayload(entries: readonly string[]) {
   return compilerPayload;
 }
 
+function vmmPayload(entries: readonly string[]) {
+  const present = VMM_PAYLOAD.filter((name) => entries.includes(name));
+  if (present.length !== 0 && present.length !== VMM_PAYLOAD.length) {
+    throw new Error(
+      "Native VMM payload must include all VMM binaries, libraries, templates, and agent-rootfs.tar.gz together"
+    );
+  }
+  return present;
+}
+
 function renderReleaseMetadata(
   metadata: ReturnType<typeof prereleaseMetadata>
 ) {
@@ -863,11 +891,18 @@ export async function packagePrerelease({
       : []),
     ...configCompilerPayload(entries),
   ];
+  const vmm = vmmPayload(entries);
   const mcpPayload = await nativeCandidateMcpPayload(bundle);
-  const payload = [...PRERELEASE_PAYLOAD, ...helperPayload, ...mcpPayload];
+  const payload = [
+    ...PRERELEASE_PAYLOAD,
+    ...helperPayload,
+    ...vmm,
+    ...mcpPayload,
+  ];
   const expected = [
     ...PRERELEASE_PAYLOAD,
     ...helperPayload,
+    ...vmm,
     "SHA256SUMS",
     ...(mcpPayload.length ? ["mcp"] : []),
   ].sort();

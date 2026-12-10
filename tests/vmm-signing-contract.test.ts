@@ -44,7 +44,7 @@ async function createSigningFixture(opts: {
   const withImageStore = opts.withImageStore ?? true;
   const dylibNames =
     opts.withDylibs === true
-      ? ["libkrun.dylib", "libkrunfw.5.dylib", "libkrunfw.dylib"]
+      ? ["libkrun.dylib", "libkrunfw.5.dylib"]
       : Array.isArray(opts.withDylibs)
         ? opts.withDylibs
         : [];
@@ -283,10 +283,10 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     expect(script).toContain("packages/hack-image-store/Cargo.toml");
     expect(script).toContain("packages/hack-vm-agent/Cargo.toml");
     expect(script).toContain(
-      '/usr/bin/codesign --force --sign - --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"'
+      '/usr/bin/codesign --force --sign - --options runtime --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"'
     );
     expect(script).toContain(
-      '/usr/bin/codesign --force --sign - "$vmm_stage/hack-image-store"'
+      '/usr/bin/codesign --force --sign - --options runtime "$vmm_stage/hack-image-store"'
     );
     expect(script).toContain(
       "shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent > SHA256SUMS"
@@ -601,7 +601,6 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
       for (const dylib of [
         "assets/native/libkrun.dylib",
         "assets/native/libkrunfw.5.dylib",
-        "assets/native/libkrunfw.dylib",
       ]) {
         const dylibPath = join(fullFixture.release, dylib);
         const signLines = codesignLog
@@ -628,13 +627,13 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     // Missing one dylib must fail before signing any binary.
     const partial = await createSigningFixture({
       layout: "stable",
-      withDylibs: ["libkrun.dylib", "libkrunfw.5.dylib"],
+      withDylibs: ["libkrun.dylib"],
     });
     try {
       const result = runSignScript(partial);
       expect(result.exitCode).not.toBe(0);
       expect(result.stderr.toString()).toContain(
-        "Missing regular file VMM dylib libkrunfw.dylib"
+        "Missing regular file VMM dylib libkrunfw.5.dylib"
       );
       expect(existsSync(partial.logFile)).toBe(false);
     } finally {
@@ -670,7 +669,6 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     for (const asset of [
       "libkrun.dylib",
       "libkrunfw.5.dylib",
-      "libkrunfw.dylib",
       "storage-template.ext4.zst",
       "overlay-template.ext4.zst",
       "agent-rootfs.tar.gz",
@@ -678,5 +676,10 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
       expect(releaseYml).toContain(asset);
       expect(prereleaseYml).toContain(asset);
     }
+    expect(releaseYml).not.toContain("libkrunfw.dylib");
+    expect(prereleaseYml).not.toContain("libkrunfw.dylib");
+    expect(prereleaseYml).toContain(
+      "shasum -a 256 hack-vmm hack-image-store hack-vm-agent libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz >> SHA256SUMS"
+    );
   });
 });

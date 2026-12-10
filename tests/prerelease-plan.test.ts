@@ -33,6 +33,7 @@ import {
   requireUnreleasedCandidateLine,
   selectPrereleaseCiRun,
   stableReleaseVersion,
+  VMM_PAYLOAD,
   verifyPrereleaseCi,
   verifyPublishGate,
   verifyReleaseAssets as verifyReleaseAssetsActual,
@@ -1155,6 +1156,78 @@ test("packages and extracts the supervisor extension with executable mode", asyn
   }
 });
 
+test("packages and extracts the complete VMM payload with exact modes and refuses partial VMM sets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-vmm-prerelease-package-"));
+  try {
+    const bundle = await fixture(root);
+    await compilerFixture(bundle);
+    await writeFile(
+      join(bundle, "hack-lifecycle-supervisor"),
+      "synthetic supervisor\n",
+      { mode: 0o755 }
+    );
+    for (const name of VMM_PAYLOAD) {
+      await writeFile(join(bundle, name), `synthetic ${name}\n`, {
+        mode: PAYLOAD_MODES[name] ?? 0o600,
+      });
+    }
+    const allNames = [
+      ...PRERELEASE_PAYLOAD,
+      "hack-lifecycle-supervisor",
+      ...CONFIG_COMPILER_PAYLOAD,
+      ...VMM_PAYLOAD,
+    ];
+    await Bun.write(
+      join(bundle, "SHA256SUMS"),
+      await renderChecksums({ root: bundle, names: allNames })
+    );
+    const plan = createPrereleasePlan(input);
+    const output = join(root, "assets");
+    await packagePrerelease({ plan, bundle, output });
+    const archive = join(output, plan.archive);
+    expect(
+      (await archiveMembers(archive)).map((entry) => entry.name).sort()
+    ).toEqual([...allNames, "SHA256SUMS"].sort());
+
+    const extracted = join(root, "extracted");
+    extractArchive({
+      archive,
+      checksum: digest(archive),
+      destination: extracted,
+      version: plan.version,
+      signatures: () => {},
+    });
+    for (const name of VMM_PAYLOAD) {
+      expect(await Bun.file(join(extracted, name)).text()).toBe(
+        `synthetic ${name}\n`
+      );
+    }
+
+    // Wrong permissions on a VMM data file must fail packaging.
+    await chmod(join(bundle, "libkrun.dylib"), 0o644);
+    await expect(
+      packagePrerelease({
+        plan: createPrereleasePlan(input),
+        bundle,
+        output: join(root, "bad-mode"),
+      })
+    ).rejects.toThrow("unsafe permissions");
+    await chmod(join(bundle, "libkrun.dylib"), 0o600);
+
+    // Partial VMM group must be refused fail-closed.
+    await rm(join(bundle, "libkrunfw.5.dylib"));
+    await expect(
+      packagePrerelease({
+        plan: createPrereleasePlan(input),
+        bundle,
+        output: join(root, "partial-vmm"),
+      })
+    ).rejects.toThrow("Native VMM payload");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("preserves the older complete compiler/project-schema pair", async () => {
   const root = await mkdtemp(join(tmpdir(), "hack-compiler-legacy-pair-"));
   try {
@@ -2015,6 +2088,12 @@ function bundleChecksumContract(script: string) {
       branch = "both";
       continue;
     }
+    if (
+      (line === 'if [ "$with_vmm" = true ]; then' || line === "fi") &&
+      branch === "both"
+    ) {
+      continue;
+    }
     const command =
       /^shasum -a 256 ([\w.*/-]+(?: [\w.*/-]+)*) (>>?) SHA256SUMS$/.exec(line);
     if (!command?.[1]) {
@@ -2053,6 +2132,7 @@ test("packager payload is exactly the versioned bundle the builder checksums, in
     ...PRERELEASE_PAYLOAD,
     "hack-lifecycle-supervisor",
     ...CONFIG_COMPILER_PAYLOAD,
+    ...VMM_PAYLOAD,
   ]);
   // nativeCandidateMcpPayload owns this group and returns it in this order.
   expect(versioned.filter((name) => name.startsWith("mcp/"))).toEqual([
@@ -2068,7 +2148,7 @@ test("packager payload is exactly the versioned bundle the builder checksums, in
   // Modes the script sets are the modes packaging and installation require.
   const chmods = new Map<string, number>();
   for (const [, mode, targets] of script.matchAll(
-    /^chmod ([0-7]{3}) ((?:"\$out\/[\w.-]+" ?)+)$/gm
+    /^\s*chmod ([0-7]{3}) ((?:"\$out\/[\w.-]+" ?)+)$/gm
   )) {
     for (const [, name] of (targets ?? "").matchAll(/"\$out\/([\w.-]+)"/g)) {
       chmods.set(name ?? "", Number.parseInt(mode ?? "", 8));
@@ -2110,12 +2190,14 @@ test("installer accepts exactly the versioned bundle contract with the packaged 
         "    return False",
         "print(json.dumps({",
         "    'accepted': sorted(m.payload_inventory(names | {'SHA256SUMS'})),",
-        "    'top_level': sorted(m.PAYLOAD | m.COMPILER_PAYLOAD | m.STORAGE_TOOL_PAYLOAD | m.SUPERVISOR_PAYLOAD),",
+        "    'top_level': sorted(m.PAYLOAD | m.COMPILER_PAYLOAD | m.STORAGE_TOOL_PAYLOAD | m.SUPERVISOR_PAYLOAD | m.VMM_PAYLOAD),",
         "    'member_ceiling': m.MAX_ARCHIVE_MEMBERS,",
         "    'modes': {name: m.payload_mode(name) for name in sorted(names)},",
         "    'foreign_refused': refused(names | {'SHA256SUMS', 'native-storage-tool.sig'}),",
         "    'storage_partial_refused': [refused(names - {name} | {'SHA256SUMS'})",
         "                                for name in sorted(m.STORAGE_TOOL_PAYLOAD)],",
+        "    'vmm_partial_refused': [refused(names - {name} | {'SHA256SUMS'})",
+        "                            for name in sorted(m.VMM_PAYLOAD)],",
         "}))",
       ].join("\n"),
       new URL("../scripts/install-prerelease.py", import.meta.url).pathname,
@@ -2132,6 +2214,7 @@ test("installer accepts exactly the versioned bundle contract with the packaged 
     modes: Record<string, number>;
     foreign_refused: boolean;
     storage_partial_refused: boolean[];
+    vmm_partial_refused: boolean[];
   };
   expect(result.accepted).toEqual([...names].sort());
   expect(result.top_level).toEqual(
@@ -2142,6 +2225,7 @@ test("installer accepts exactly the versioned bundle contract with the packaged 
   }
   expect(result.foreign_refused).toBe(true);
   expect(result.storage_partial_refused).toEqual([true, true]);
+  expect(result.vmm_partial_refused).toEqual(VMM_PAYLOAD.map(() => true));
   // The packaged archive holds the versioned payload plus SHA256SUMS. Its member
   // count must stay below the installer's fixed ceiling, leaving headroom for a
   // reviewed addition, instead of filling it exactly.

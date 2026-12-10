@@ -268,7 +268,6 @@ jobs:
           test -x "$vmm_bundle/assets/native/hack-vm-agent"
           test -s "$vmm_bundle/assets/native/libkrun.dylib"
           test -s "$vmm_bundle/assets/native/libkrunfw.5.dylib"
-          test -s "$vmm_bundle/assets/native/libkrunfw.dylib"
           test -s "$vmm_bundle/assets/native/storage-template.ext4.zst"
           test -s "$vmm_bundle/assets/native/overlay-template.ext4.zst"
           test -s "$vmm_bundle/assets/native/agent-rootfs.tar.gz"
@@ -284,7 +283,6 @@ jobs:
           cp -p "$vmm_bundle/assets/native/hack-image-store" "$sign_stage/assets/native/hack-image-store"
           cp -p "$vmm_bundle/assets/native/libkrun.dylib" "$sign_stage/assets/native/libkrun.dylib"
           cp -p "$vmm_bundle/assets/native/libkrunfw.5.dylib" "$sign_stage/assets/native/libkrunfw.5.dylib"
-          cp -p "$vmm_bundle/assets/native/libkrunfw.dylib" "$sign_stage/assets/native/libkrunfw.dylib"
           bash scripts/sign-stable-native.sh "$sign_stage"
           cp -p "$sign_stage/hack-cli" "$HACK_PRERELEASE_BUNDLE/hack-cli"
           cp -p "$sign_stage/hack-native" "$HACK_PRERELEASE_BUNDLE/hack-native"
@@ -294,13 +292,25 @@ jobs:
           cp -p "$sign_stage/assets/native/hack-image-store" "$vmm_bundle/assets/native/hack-image-store"
           cp -p "$sign_stage/assets/native/libkrun.dylib" "$vmm_bundle/assets/native/libkrun.dylib"
           cp -p "$sign_stage/assets/native/libkrunfw.5.dylib" "$vmm_bundle/assets/native/libkrunfw.5.dylib"
-          cp -p "$sign_stage/assets/native/libkrunfw.dylib" "$vmm_bundle/assets/native/libkrunfw.dylib"
           cp -p "$sign_stage/notarization.json" "$vmm_bundle/notarization.json"
           cp -p "$sign_stage/notarized-binaries.sha256" "$vmm_bundle/notarized-binaries.sha256"
+          # Ship signed VMM binaries, dylibs, and guest inputs directly in the prerelease bundle.
+          for vmm_bin in hack-vmm hack-image-store hack-vm-agent; do
+            cp -p "$vmm_bundle/assets/native/$vmm_bin" "$HACK_PRERELEASE_BUNDLE/$vmm_bin"
+            chmod 755 "$HACK_PRERELEASE_BUNDLE/$vmm_bin"
+          done
+          for vmm_data in libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
+            cp -p "$vmm_bundle/assets/native/$vmm_data" "$HACK_PRERELEASE_BUNDLE/$vmm_data"
+            chmod 600 "$HACK_PRERELEASE_BUNDLE/$vmm_data"
+          done
+          env -u DYLD_LIBRARY_PATH \
+            "$HACK_PRERELEASE_BUNDLE/hack-vmm" inspect-abi --libkrun "$HACK_PRERELEASE_BUNDLE/libkrun.dylib" |
+            jq -e '.all_required_present == true and .krunfw_loadable == true'
           (
             cd "$HACK_PRERELEASE_BUNDLE"
             shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-v5 provider-pins.json README.md prerelease.json > SHA256SUMS
             shasum -a 256 hack-lifecycle-supervisor hack-config-compiler hack.project.schema.json hack.local.schema.json >> SHA256SUMS
+            shasum -a 256 hack-vmm hack-image-store hack-vm-agent libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz >> SHA256SUMS
             shasum -a 256 mcp/*/manifest.json mcp/*/hack-mcp-adapter mcp/*/hack-mcp-owner mcp/*/hack-mcp-backend >> SHA256SUMS
           )
           (
@@ -311,7 +321,6 @@ jobs:
               assets/native/hack-vm-agent \
               assets/native/libkrun.dylib \
               assets/native/libkrunfw.5.dylib \
-              assets/native/libkrunfw.dylib \
               assets/native/storage-template.ext4.zst \
               assets/native/overlay-template.ext4.zst \
               assets/native/agent-rootfs.tar.gz \

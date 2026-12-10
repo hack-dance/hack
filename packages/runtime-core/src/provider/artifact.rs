@@ -184,6 +184,29 @@ const AGENT_ROOTFS_STAMP_NAME: &str = "agent-rootfs.sha256";
 const MAX_AGENT_ROOTFS_ENTRIES: usize = 16_384;
 const MAX_AGENT_ROOTFS_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Pinned SHA-256 of the deterministic `agent-rootfs.tar.gz` archive built by
+/// `scripts/prepare-vmm-provider-archive.ts` and `scripts/stage-vmm-libraries.ts`
+/// from the reviewed `provider-smolvm-1.35.4-hack.1` base archive.
+pub const PINNED_AGENT_ROOTFS_ARCHIVE_SHA256: &str =
+    "aa3694c431f786699ab13721276d8755da2624fd968620a79e604cc42b9f70c9";
+
+fn verify_agent_rootfs_archive_digest(
+    archive: &Path,
+    expected_sha256: &str,
+) -> Result<String, CandidateError> {
+    let actual = digest(archive)?;
+    if actual != expected_sha256 {
+        return Err(CandidateError::new(
+            "artifact_digest_mismatch",
+            format!(
+                "Guest agent-rootfs archive at {} failed SHA-256 verification (expected {expected_sha256}, got {actual}).",
+                archive.display()
+            ),
+        ));
+    }
+    Ok(actual)
+}
+
 /// Resolve a flat compressed `agent-rootfs.tar.gz` archive staged in `providers/hack-vmm/`
 /// or beside the resolved `hack-vmm` binary (or its parent `assets/` directory). Refuses
 /// symlinks or non-regular files.
@@ -219,13 +242,45 @@ pub fn resolve_agent_rootfs_archive(
 }
 
 /// Read-only check that guest `agent-rootfs` is available either as a staged
-/// `agent-rootfs.tar.gz` archive or as an unpacked `agent-rootfs/` directory.
-/// Never writes to disk.
+/// `agent-rootfs.tar.gz` archive matching [`PINNED_AGENT_ROOTFS_ARCHIVE_SHA256`]
+/// or as an unpacked `agent-rootfs/` directory. Never writes to disk.
 pub fn verify_agent_rootfs_available(candidate: &Candidate) -> Result<(), CandidateError> {
-    if resolve_agent_rootfs_archive(candidate)?.is_some() {
+    verify_agent_rootfs_available_with_expected_sha(candidate, PINNED_AGENT_ROOTFS_ARCHIVE_SHA256)
+}
+
+fn verify_agent_rootfs_available_with_expected_sha(
+    candidate: &Candidate,
+    expected_sha256: &str,
+) -> Result<(), CandidateError> {
+    if let Some(archive) = resolve_agent_rootfs_archive(candidate)? {
+        verify_agent_rootfs_archive_digest(&archive, expected_sha256)?;
         return Ok(());
     }
     resolve_agent_rootfs(candidate).map(|_| ())
+}
+
+fn set_dir_permissions_no_follow(dir: &Path, mode: u32) -> Result<(), CandidateError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP)
+                || error.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                CandidateError::new(
+                    "artifact_invalid",
+                    format!(
+                        "Expected a real non-symlink directory while extracting guest agent-rootfs at {}.",
+                        dir.display()
+                    ),
+                )
+            } else {
+                io(error)
+            }
+        })?;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(io)
 }
 
 fn make_dirs_writable_no_follow(dir: &Path) {
@@ -235,7 +290,7 @@ fn make_dirs_writable_no_follow(dir: &Path) {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return;
     }
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(meta.mode() | 0o700));
+    let _ = set_dir_permissions_no_follow(dir, meta.mode() | 0o700);
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -263,7 +318,8 @@ fn extract_agent_rootfs_archive(
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut root_mode: u32 = 0o755;
-    let mut dirs_to_restore: Vec<(PathBuf, u32)> = Vec::new();
+    let mut dirs_to_restore: std::collections::BTreeMap<PathBuf, u32> =
+        std::collections::BTreeMap::new();
     let mut entry_count: usize = 0;
     let mut total_bytes: u64 = 0;
 
@@ -333,27 +389,74 @@ fn extract_agent_rootfs_archive(
         }
 
         let mut dest = staging_root.to_path_buf();
+        let mut existing_dir = false;
         for (idx, part) in parts.iter().enumerate() {
             dest.push(part);
-            if idx + 1 < parts.len()
-                && let Ok(meta) = fs::symlink_metadata(&dest)
-                && meta.file_type().is_symlink()
-            {
-                return Err(CandidateError::new(
-                    "artifact_invalid",
-                    format!(
-                        "Unsafe symlink ancestor in guest agent-rootfs archive: {}",
-                        raw_path.display()
-                    ),
-                ));
+            let is_last = idx + 1 == parts.len();
+            match fs::symlink_metadata(&dest) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(CandidateError::new(
+                            "artifact_invalid",
+                            format!(
+                                "Unsafe symlink path in guest agent-rootfs archive: {}",
+                                raw_path.display()
+                            ),
+                        ));
+                    }
+                    if !is_last {
+                        if !meta.is_dir() {
+                            return Err(CandidateError::new(
+                                "artifact_invalid",
+                                format!(
+                                    "Non-directory ancestor in guest agent-rootfs archive: {}",
+                                    raw_path.display()
+                                ),
+                            ));
+                        }
+                    } else if entry_type == tar::EntryType::Directory {
+                        if !meta.is_dir() {
+                            return Err(CandidateError::new(
+                                "artifact_invalid",
+                                format!(
+                                    "Directory entry collides with non-directory in guest agent-rootfs archive: {}",
+                                    raw_path.display()
+                                ),
+                            ));
+                        }
+                        existing_dir = true;
+                    } else {
+                        return Err(CandidateError::new(
+                            "artifact_invalid",
+                            format!(
+                                "Duplicate entry path in guest agent-rootfs archive: {}",
+                                raw_path.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !is_last {
+                        fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&dest)
+                            .map_err(io)?;
+                    }
+                }
+                Err(error) => return Err(io(error)),
             }
         }
 
         match entry_type {
             tar::EntryType::Directory => {
-                fs::create_dir_all(&dest).map_err(io)?;
-                fs::set_permissions(&dest, fs::Permissions::from_mode(mode | 0o700)).map_err(io)?;
-                dirs_to_restore.push((dest, mode));
+                if !existing_dir {
+                    fs::DirBuilder::new()
+                        .mode(mode | 0o700)
+                        .create(&dest)
+                        .map_err(io)?;
+                }
+                set_dir_permissions_no_follow(&dest, mode | 0o700)?;
+                dirs_to_restore.insert(dest, mode);
             }
             tar::EntryType::Regular => {
                 let size = entry.header().size().map_err(io)?;
@@ -364,18 +467,16 @@ fn extract_agent_rootfs_archive(
                         "Guest agent-rootfs archive exceeds extracted size limit.",
                     ));
                 }
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(io)?;
-                }
                 let mut out = fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .mode(mode)
                     .open(&dest)
                     .map_err(io)?;
                 std::io::copy(&mut entry, &mut out).map_err(io)?;
-                drop(out);
-                fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).map_err(io)?;
+                out.set_permissions(fs::Permissions::from_mode(mode))
+                    .map_err(io)?;
             }
             tar::EntryType::Symlink => {
                 let target = entry
@@ -391,9 +492,6 @@ fn extract_agent_rootfs_archive(
                         )
                     })?
                     .into_owned();
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(io)?;
-                }
                 std::os::unix::fs::symlink(&target, &dest).map_err(io)?;
             }
             other => {
@@ -408,25 +506,34 @@ fn extract_agent_rootfs_archive(
         }
     }
 
-    dirs_to_restore.sort_by_key(|b| std::cmp::Reverse(b.0.components().count()));
-    for (dir, mode) in dirs_to_restore {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).map_err(io)?;
+    let mut dirs_deepest_first: Vec<(PathBuf, u32)> = dirs_to_restore.into_iter().collect();
+    dirs_deepest_first.sort_by_key(|b| std::cmp::Reverse(b.0.components().count()));
+    for (dir, mode) in dirs_deepest_first {
+        set_dir_permissions_no_follow(&dir, mode)?;
     }
-    fs::set_permissions(staging_root, fs::Permissions::from_mode(root_mode)).map_err(io)?;
+    set_dir_permissions_no_follow(staging_root, root_mode)?;
     Ok(())
 }
 
 /// Ensure an unpacked `agent-rootfs` directory is ready for `prepare_rootfs` or setup.
 ///
 /// When a flat `agent-rootfs.tar.gz` archive is staged beside `hack-vmm` (as shipped in
-/// release and prerelease bundles), atomically extract it into `providers/hack-vmm/agent-rootfs`
-/// whenever absent or whenever the archive SHA-256 changes. Otherwise fall back to an
-/// already-unpacked `agent-rootfs/` directory via [`resolve_agent_rootfs`].
+/// release and prerelease bundles), verify it against [`PINNED_AGENT_ROOTFS_ARCHIVE_SHA256`]
+/// and atomically extract it into `providers/hack-vmm/agent-rootfs` whenever absent or
+/// whenever the recorded archive SHA-256 changes. Otherwise fall back to an already-unpacked
+/// `agent-rootfs/` directory via [`resolve_agent_rootfs`].
 pub fn ensure_agent_rootfs(candidate: &Candidate) -> Result<PathBuf, CandidateError> {
+    ensure_agent_rootfs_with_expected_sha(candidate, PINNED_AGENT_ROOTFS_ARCHIVE_SHA256)
+}
+
+fn ensure_agent_rootfs_with_expected_sha(
+    candidate: &Candidate,
+    expected_sha256: &str,
+) -> Result<PathBuf, CandidateError> {
     let Some(archive) = resolve_agent_rootfs_archive(candidate)? else {
         return resolve_agent_rootfs(candidate);
     };
-    let archive_sha = digest(&archive)?;
+    let archive_sha = verify_agent_rootfs_archive_digest(&archive, expected_sha256)?;
     let root = vmm_root(candidate);
     let target = root.join("agent-rootfs");
     let stamp = root.join(AGENT_ROOTFS_STAMP_NAME);
@@ -3168,13 +3275,25 @@ mod tests {
 
         let archive = bundle.join(AGENT_ROOTFS_ARCHIVE_NAME);
         write_tarball(&archive, b"busybox-v1\n");
+        let sha_v1 = digest(&archive).unwrap();
 
-        // Read-only availability check passes without writing to disk.
-        verify_agent_rootfs_available(&candidate).unwrap();
+        // Production entry points refuse any archive that misses the pinned digest before extraction.
+        assert_eq!(
+            verify_agent_rootfs_available(&candidate).unwrap_err().code,
+            "artifact_digest_mismatch"
+        );
+        assert_eq!(
+            ensure_agent_rootfs(&candidate).unwrap_err().code,
+            "artifact_digest_mismatch"
+        );
+        assert!(!vmm_root(&candidate).join("agent-rootfs").exists());
+
+        // Read-only availability check passes when the digest matches, without writing to disk.
+        verify_agent_rootfs_available_with_expected_sha(&candidate, &sha_v1).unwrap();
         assert!(!vmm_root(&candidate).join("agent-rootfs").exists());
 
         // First ensure extracts into providers/hack-vmm/agent-rootfs with exact modes & symlinks.
-        let extracted = ensure_agent_rootfs(&candidate).unwrap();
+        let extracted = ensure_agent_rootfs_with_expected_sha(&candidate, &sha_v1).unwrap();
         assert_eq!(extracted, vmm_root(&candidate).join("agent-rootfs"));
         assert_eq!(
             fs::read(extracted.join("bin/busybox")).unwrap(),
@@ -3200,15 +3319,73 @@ mod tests {
         );
 
         // Second call reuses existing extraction.
-        assert_eq!(ensure_agent_rootfs(&candidate).unwrap(), extracted);
+        assert_eq!(
+            ensure_agent_rootfs_with_expected_sha(&candidate, &sha_v1).unwrap(),
+            extracted
+        );
 
         // Updating the staged archive refreshes atomically even with read-only var/empty (0o500).
         write_tarball(&archive, b"busybox-v2\n");
-        let refreshed = ensure_agent_rootfs(&candidate).unwrap();
+        let sha_v2 = digest(&archive).unwrap();
+        assert_eq!(
+            ensure_agent_rootfs_with_expected_sha(&candidate, &sha_v1)
+                .unwrap_err()
+                .code,
+            "artifact_digest_mismatch"
+        );
+        let refreshed = ensure_agent_rootfs_with_expected_sha(&candidate, &sha_v2).unwrap();
         assert_eq!(refreshed, extracted);
         assert_eq!(
             fs::read(refreshed.join("bin/busybox")).unwrap(),
             b"busybox-v2\n"
+        );
+
+        remove_tree_no_follow(&root);
+    }
+
+    #[test]
+    fn extract_agent_rootfs_archive_refuses_directory_entry_after_same_path_symlink() {
+        let root = fixture();
+        let outside = root.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let archive_path = root.join("symlink-dir-collision.tar.gz");
+        {
+            let file = File::create(&archive_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            link_hdr.set_cksum();
+            builder
+                .append_link(&mut link_hdr, "agent-rootfs/escape", &outside)
+                .unwrap();
+
+            let mut dir_hdr = tar::Header::new_gnu();
+            dir_hdr.set_entry_type(tar::EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o777);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "agent-rootfs/escape", std::io::empty())
+                .unwrap();
+
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+
+        let staging = root.join("staging");
+        fs::DirBuilder::new().mode(0o700).create(&staging).unwrap();
+        let err = extract_agent_rootfs_archive(&archive_path, &staging).unwrap_err();
+        assert_eq!(err.code, "artifact_invalid");
+        assert_eq!(
+            fs::symlink_metadata(&outside).unwrap().mode() & 0o777,
+            0o700,
+            "outside symlink target directory mode must never be modified"
         );
 
         remove_tree_no_follow(&root);

@@ -17,7 +17,6 @@ import {
 } from "../scripts/installer/bundle.ts";
 import { Channel } from "../scripts/installer/channel.ts";
 import {
-  archiveEntries,
   digest,
   hash,
   inventory,
@@ -236,10 +235,10 @@ describe("prerelease manager VMM payload group support", () => {
     ];
     expect(() =>
       inventory([...linuxBase, ...VMM_FILES], "linux-x86_64")
-    ).toThrow();
-    expect(() =>
-      archiveEntries([...linuxBase, "hack-vmm"], "linux-x86_64")
-    ).toThrow();
+    ).toThrow("Incomplete or foreign Compose candidate bundle.");
+    expect(() => inventory([...linuxBase, "hack-vmm"], "linux-x86_64")).toThrow(
+      "Incomplete or foreign Compose candidate bundle."
+    );
   });
 
   test("verifySignatures checks Mach-O VMM binaries and dylibs on macOS and rejects unsigned copies", () => {

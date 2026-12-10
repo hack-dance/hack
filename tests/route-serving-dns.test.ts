@@ -41,6 +41,10 @@ const NATIVE_CLIENT_MODULE = resolve(
   import.meta.dir,
   "../src/backends/native-runtime-client.ts"
 );
+const NATIVE_AUTHORED_OPEN_MODULE = resolve(
+  import.meta.dir,
+  "../src/lib/native-authored-open.ts"
+);
 const NATIVE_COMPOSE_OPEN_MODULE = resolve(
   import.meta.dir,
   "../src/lib/native-compose-open.ts"
@@ -1273,4 +1277,177 @@ mock.module(${JSON.stringify(NATIVE_AUTHORED_OBSERVE_MODULE)}, () => ({
     dns: "unconfigured",
     dns_fix_command: "hack doctor --fix",
   });
+}, 90_000);
+
+test("HACK-3261: hack status inspects routes for native-format projects on the native backend", async () => {
+  const runNativeAuthoredStatusCase = async (opts: {
+    readonly observation: "running" | "stopped";
+    readonly dnsMode: "resolves" | "unconfigured";
+    readonly args: readonly string[];
+  }) => {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "hack-native-authored-status-"))
+    );
+    tempRoots.push(root);
+    const home = join(root, "home");
+    const hackHome = join(home, ".hack");
+    const projectRoot = join(root, "project");
+    await mkdir(hackHome, { recursive: true });
+    await mkdir(join(projectRoot, ".hack"), { recursive: true });
+    await writeFile(
+      join(projectRoot, ".hack", "hack.project.json"),
+      JSON.stringify({ schema_version: 1, name: "native-app" })
+    );
+
+    const resolverReply =
+      opts.dnsMode === "resolves"
+        ? `{ exitCode: 0, stdout: command[0] === "getent" ? "127.0.0.1 STREAM route\\n" : "name: route\\nip_address: 127.0.0.1\\n", stderr: "" }`
+        : `{ exitCode: command[0] === "getent" ? 2 : 0, stdout: "", stderr: "" }`;
+    const authoredPsBody =
+      opts.observation === "running"
+        ? {
+            backend: "native",
+            status: "observed",
+            run: "d".repeat(32),
+            phase: "ready-observed",
+            items: [
+              {
+                service: "web",
+                container: "4".repeat(64),
+                state: "running",
+                health: "healthy",
+                exitCode: null,
+                address: "https://native-app.hack.local:18443",
+              },
+            ],
+          }
+        : {
+            backend: "native",
+            status: "not_started",
+            run: null,
+            phase: null,
+            items: [],
+          };
+
+    const preload = join(root, "native-authored-status-preload.ts");
+    await writeFile(
+      preload,
+      `import { mock } from "bun:test";
+const shell = { ...await import(${JSON.stringify(SHELL_MODULE)}) };
+const execute = shell.exec;
+mock.module(${JSON.stringify(SHELL_MODULE)}, () => ({
+  ...shell,
+  exec: async (command, options) => {
+    if (command[0] === "getent" || command[0] === "/usr/bin/dscacheutil") {
+      return ${resolverReply};
+    }
+    return execute(command, options);
+  },
+}));
+const nativeClient = { ...await import(${JSON.stringify(NATIVE_CLIENT_MODULE)}) };
+mock.module(${JSON.stringify(NATIVE_CLIENT_MODULE)}, () => ({
+  ...nativeClient,
+  resolveNativeRuntimeSelection: () => ({
+    binary: "/opt/candidate/hack-native",
+    home: ${JSON.stringify(join(root, "native-home"))},
+  }),
+}));
+const nativeAuthoredObserve = { ...await import(${JSON.stringify(NATIVE_AUTHORED_OBSERVE_MODULE)}) };
+mock.module(${JSON.stringify(NATIVE_AUTHORED_OBSERVE_MODULE)}, () => ({
+  ...nativeAuthoredObserve,
+  nativeAuthoredProjectPs: async () => (${JSON.stringify(authoredPsBody)}),
+}));
+const nativeAuthoredOpen = { ...await import(${JSON.stringify(NATIVE_AUTHORED_OPEN_MODULE)}) };
+mock.module(${JSON.stringify(NATIVE_AUTHORED_OPEN_MODULE)}, () => ({
+  ...nativeAuthoredOpen,
+  nativeAuthoredOpenTarget: async () => ({
+    url: "https://native-app.hack.local:18443",
+    service: "web",
+    devHost: "native-app.hack.local",
+    httpsPort: 18443,
+    preferredHostname: "native-app.hack.local",
+  }),
+}));
+`
+    );
+
+    const child = Bun.spawn(
+      [process.execPath, "--preload", preload, CLI, "status", ...opts.args],
+      {
+        cwd: projectRoot,
+        env: {
+          HOME: home,
+          HACK_HOME: hackHome,
+          HACK_DAEMON_AUTOSTART_DISABLE: "1",
+          HACK_RUNTIME_BACKEND: "native",
+          NO_COLOR: "1",
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }
+    );
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return { code, stdout, stderr };
+  };
+
+  const runningJson = await runNativeAuthoredStatusCase({
+    observation: "running",
+    dnsMode: "unconfigured",
+    args: ["--json"],
+  });
+  expect(runningJson.code, runningJson.stderr).toBe(0);
+  const runningParsed = JSON.parse(runningJson.stdout) as {
+    readonly ok: boolean;
+    readonly data: { readonly routes?: readonly RouteStatus[] };
+  };
+  expect(runningParsed.ok).toBe(true);
+  expect(runningParsed.data.routes).toEqual([
+    {
+      url: "https://native-app.hack.local:18443",
+      host: "native-app.hack.local",
+      service: "web",
+      serving: true,
+      dns: "unconfigured",
+      dns_fix_command: "hack doctor --fix",
+    },
+  ]);
+
+  const stoppedJson = await runNativeAuthoredStatusCase({
+    observation: "stopped",
+    dnsMode: "unconfigured",
+    args: ["--json"],
+  });
+  expect(stoppedJson.code, stoppedJson.stderr).toBe(0);
+  const stoppedParsed = JSON.parse(stoppedJson.stdout) as {
+    readonly ok: boolean;
+    readonly data: { readonly routes?: readonly RouteStatus[] };
+  };
+  expect(stoppedParsed.ok).toBe(true);
+  expect(stoppedParsed.data.routes).toEqual([
+    {
+      url: "https://native-app.hack.local:18443",
+      host: "native-app.hack.local",
+      service: "web",
+      serving: false,
+      dns: "unconfigured",
+      dns_fix_command: "hack doctor --fix",
+    },
+  ]);
+
+  const stoppedHuman = await runNativeAuthoredStatusCase({
+    observation: "stopped",
+    dnsMode: "unconfigured",
+    args: [],
+  });
+  expect(stoppedHuman.code, stoppedHuman.stderr).toBe(0);
+  expect(stoppedHuman.stdout).toContain("https://native-app.hack.local:18443");
+  expect(stoppedHuman.stdout).toContain("not serving");
+  expect(stoppedHuman.stdout).toContain("dns: unconfigured");
+  expect(stoppedHuman.stdout).toContain("hack doctor --fix");
 }, 90_000);

@@ -17791,6 +17791,8 @@ async function handleOpen({
     prefer: args.options.prefer,
   });
   if (nativeOpenResult !== null) {
+    // Saved native-compose generations intentionally stay free of Docker and DNS
+    // probes and emit `{ url }` (see native-compose-open.ts and native-compose-open.test.ts).
     const route =
       nativeOpenResult.kind === "authored"
         ? await inspectNativeAuthoredOpenRoute(nativeOpenResult)

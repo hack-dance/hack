@@ -3523,22 +3523,29 @@ fn down_observed(
         idle()?;
     }
     let mut owner = Owner::load(candidate)?;
-    let interrupted_create = owner.phase == "creating" && !owner.created && owner.process.is_none();
-    let uncreated_initializing =
-        owner.phase == "initializing" && !owner.created && owner.process.is_none();
-    let stopped = provider_stopped(&owner.phase, initial.process_alive) || uncreated_initializing;
+    let stopped = provider_stopped(&owner.phase, initial.process_alive);
     // Liveness is observed again under the lease: a start that booted the pool after
     // the lease-free `status` above has finished by now and may have left a live run.
     if refuses_live_runs(on_live, &owner.phase, || provider_running(&owner))? {
         pool_users::refuse_live_runs(&candidate.state_root)?;
     }
     memory_return::cancel_scheduled(&root(candidate));
+    // HACK-3388: recover an interrupted first create (`phase == "creating"`, `created == false`,
+    // no provider process and no disks) on `down`, clearing any verified legacy `smolvm.db` or
+    // `hack-vmm` machine record before returning the pool to `initializing`.
+    let interrupted_create = owner.phase == "creating" && !owner.created && owner.process.is_none();
+    if interrupted_create {
+        interrupted::recover(candidate, &mut owner, &lock)?;
+    }
+    let stopped = stopped
+        || interrupted_create
+        || (owner.phase == "initializing" && !owner.created && owner.process.is_none());
     // When there is a pool to stop, one host sample is taken beside the stop, on its own
     // thread, so a start that follows soon need not wait out its admission window
     // (`admission::opening`). It is taken on the unowned basis, which claims nothing about
     // this pool. The stop never waits for it and cannot fail on it: it is settled after the
     // stop, under this lease, if it is back by then.
-    let stop_sample = if stopped || interrupted_create {
+    let stop_sample = if stopped {
         admission::opening::StopSample::NotTaken
     } else {
         let checkout = candidate.checkout.clone();
@@ -3548,25 +3555,16 @@ fn down_observed(
             || admission::opening::Host::now(&admission::opening::System),
         )
     };
-    let release = |owner: &Owner| -> Result<(), CandidateError> {
-        super::hostname_authority::managed::stop(candidate, owner)?;
-        super::publication::release(candidate, &owner.token, None)
-    };
-    // HACK-3388: recover an interrupted first create (`phase == "creating"`, `created == false`,
-    // no provider process and no disks) on `down`, clearing any verified legacy `smolvm.db` or
-    // `hack-vmm` machine record before returning the pool to `initializing`.
-    if interrupted_create {
-        interrupted::recover(candidate, &mut owner, &lock)?;
-        release(&owner)?;
-        memory_return::clear_after_boot_ended(&root(candidate));
-        return status(candidate);
-    }
     // Only stopping a provider reaches the prepared tree. A stopped pool's down executes
     // nothing from it, so a tree changed outside Hack cannot block quiescence; any later
     // start still verifies the tree (see `repair_provider_trees`).
     if !stopped {
         artifact::verify_for_stop(candidate, &owner)?;
     }
+    let release = |owner: &Owner| -> Result<(), CandidateError> {
+        super::hostname_authority::managed::stop(candidate, owner)?;
+        super::publication::release(candidate, &owner.token, None)
+    };
     if stopped {
         release(&owner)?;
         memory_return::clear_after_boot_ended(&root(candidate));

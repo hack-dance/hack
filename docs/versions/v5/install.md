@@ -104,7 +104,15 @@ administrator password.
 - On macOS, a non-interactive run skips the optional `chafa` and `mkcert` and
   prints how to install them. If DNS needs `dnsmasq`, it stops with
   `E_INTERACTIVE_REQUIRED` and prints `brew install dnsmasq`. Pass
-  `--install-brew-deps` to let Hack install them with Homebrew.
+  `--install-brew-deps` to let Hack install them with Homebrew. Running
+  `dnsmasq` on port 53 via `sudo brew services` can leave Homebrew's `dnsmasq`
+  symlinks or Cellar files owned by `root`; if `brew upgrade dnsmasq` later
+  fails with a permission error, `hack doctor` (`dnsmasq:brew-ownership`)
+  detects those paths and prints the `chown` recovery command.
+- When re-running `hack global install` after a Hack upgrade, older
+  Hack-rendered global config and schema files are grouped into one confirmation
+  prompt (with `.bak-<UTC>` backups written before replacing), while hand-edited
+  files still prompt individually.
 - Log history (Loki, Alloy and Grafana) is opt-in. Add it any time with
   `hack global up --logging`.
 

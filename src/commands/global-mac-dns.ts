@@ -5,7 +5,7 @@
  * --observe`. They read files, run `brew --prefix` and send one DNS
  * query; nothing is started or changed.
  */
-import { readFile } from "node:fs/promises";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DEFAULT_CADDY_IP, LEGACY_GRAFANA_HOST } from "../constants.ts";
 import { resolveGlobalCaddyIp } from "../lib/caddy-hosts.ts";
@@ -17,9 +17,15 @@ import {
   resolverHasNameserver,
 } from "./doctor-utils.ts";
 
+export const DNSMASQ_BREW_OWNERSHIP_CHECK = "dnsmasq:brew-ownership" as const;
+
 /** One check's outcome, in `hack doctor`'s shape. */
 export type CheckResult = {
-  readonly name: `resolver:${string}` | `dnsmasq.conf:${string}` | "dnsmasq:53";
+  readonly name:
+    | `resolver:${string}`
+    | `dnsmasq.conf:${string}`
+    | "dnsmasq:53"
+    | typeof DNSMASQ_BREW_OWNERSHIP_CHECK;
   readonly status: "ok" | "warn" | "error";
   readonly message: string;
 };
@@ -126,6 +132,158 @@ export async function checkMacDnsmasqPort53(): Promise<CheckResult> {
     name: "dnsmasq:53",
     status: ok ? "ok" : "warn",
     message: `${LEGACY_GRAFANA_HOST} → ${ip} (from 127.0.0.1:53)`,
+  };
+}
+
+type OwnershipStat = {
+  readonly uid: number;
+  readonly isDirectory: () => boolean;
+};
+
+const SHELL_SAFE_PATH_PATTERN = /^[a-zA-Z0-9_./-]+$/;
+
+function quoteShellPath(path: string): string {
+  return SHELL_SAFE_PATH_PATTERN.test(path)
+    ? path
+    : `'${path.replaceAll("'", "'\\''")}'`;
+}
+
+async function safeLstat(
+  lstatFn: (path: string) => Promise<OwnershipStat>,
+  path: string
+): Promise<OwnershipStat | null> {
+  try {
+    return await lstatFn(path);
+  } catch {
+    return null;
+  }
+}
+
+async function collectCellarDnsmasqRootPaths(opts: {
+  readonly cellarDir: string;
+  readonly lstatFn: (path: string) => Promise<OwnershipStat>;
+  readonly readdirFn: (path: string) => Promise<readonly string[]>;
+}): Promise<string[]> {
+  const found: string[] = [];
+  const cellarStat = await safeLstat(opts.lstatFn, opts.cellarDir);
+  if (!cellarStat) {
+    return found;
+  }
+  if (cellarStat.uid === 0) {
+    found.push(opts.cellarDir);
+  }
+  if (!cellarStat.isDirectory()) {
+    return found;
+  }
+  const versions = await opts.readdirFn(opts.cellarDir).catch(() => []);
+  for (const version of versions) {
+    const versionDir = resolve(opts.cellarDir, version);
+    const candidates = [
+      versionDir,
+      resolve(versionDir, "sbin"),
+      resolve(versionDir, "sbin", "dnsmasq"),
+      resolve(versionDir, "homebrew.mxcl.dnsmasq.plist"),
+      resolve(versionDir, "homebrew.dnsmasq.service"),
+    ];
+    for (const candidate of candidates) {
+      const stat = await safeLstat(opts.lstatFn, candidate);
+      if (stat && stat.uid === 0) {
+        found.push(candidate);
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * Checks whether `sudo brew services restart dnsmasq` left Homebrew's
+ * dnsmasq symlinks or Cellar files owned by root, which breaks later
+ * `brew upgrade` / `brew reinstall` / `brew uninstall` runs.
+ */
+export async function checkMacDnsmasqBrewOwnership(opts?: {
+  readonly brewPrefix?: () => Promise<string | null>;
+  readonly lstat?: (path: string) => Promise<OwnershipStat>;
+  readonly readdir?: (path: string) => Promise<readonly string[]>;
+}): Promise<CheckResult> {
+  const brewPrefix = await (opts?.brewPrefix ?? observeBrewPrefix)();
+  if (!brewPrefix) {
+    return {
+      name: DNSMASQ_BREW_OWNERSHIP_CHECK,
+      status: "ok",
+      message: "Homebrew not found; skipped",
+    };
+  }
+
+  const lstatFn = opts?.lstat ?? lstat;
+  const readdirFn = opts?.readdir ?? readdir;
+
+  const prefixStat = await safeLstat(lstatFn, brewPrefix);
+  if (prefixStat && prefixStat.uid === 0) {
+    return {
+      name: DNSMASQ_BREW_OWNERSHIP_CHECK,
+      status: "ok",
+      message: `${brewPrefix} is root-owned; skipped`,
+    };
+  }
+
+  const optPath = resolve(brewPrefix, "opt", "dnsmasq");
+  const linkedPath = resolve(
+    brewPrefix,
+    "var",
+    "homebrew",
+    "linked",
+    "dnsmasq"
+  );
+  const cellarDir = resolve(brewPrefix, "Cellar", "dnsmasq");
+
+  const [optStat, linkedStat, cellarStat] = await Promise.all([
+    safeLstat(lstatFn, optPath),
+    safeLstat(lstatFn, linkedPath),
+    safeLstat(lstatFn, cellarDir),
+  ]);
+
+  if (!(optStat || linkedStat || cellarStat)) {
+    return {
+      name: DNSMASQ_BREW_OWNERSHIP_CHECK,
+      status: "ok",
+      message: "dnsmasq not installed via Homebrew",
+    };
+  }
+
+  const rootOwned: string[] = [];
+  const chownTargets: string[] = [];
+
+  if (optStat && optStat.uid === 0) {
+    rootOwned.push(optPath);
+    chownTargets.push(optPath);
+  }
+  if (linkedStat && linkedStat.uid === 0) {
+    rootOwned.push(linkedPath);
+    chownTargets.push(linkedPath);
+  }
+  const cellarRootOwned = await collectCellarDnsmasqRootPaths({
+    cellarDir,
+    lstatFn,
+    readdirFn,
+  });
+  if (cellarRootOwned.length > 0) {
+    rootOwned.push(...cellarRootOwned);
+    chownTargets.push(cellarDir);
+  }
+
+  if (rootOwned.length === 0) {
+    return {
+      name: DNSMASQ_BREW_OWNERSHIP_CHECK,
+      status: "ok",
+      message: `dnsmasq Homebrew paths under ${brewPrefix} are user-owned`,
+    };
+  }
+
+  const quotedTargets = chownTargets.map(quoteShellPath).join(" ");
+  return {
+    name: DNSMASQ_BREW_OWNERSHIP_CHECK,
+    status: "warn",
+    message: `Root-owned Homebrew dnsmasq paths (${rootOwned.join(", ")}) from \`sudo brew services\` can block \`brew upgrade\`/\`reinstall\`/\`uninstall\`. Recover: sudo brew services stop dnsmasq && sudo chown -hR "$(id -un):admin" ${quotedTargets} && brew upgrade dnsmasq && sudo brew services start dnsmasq`,
   };
 }
 

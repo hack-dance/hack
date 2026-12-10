@@ -75,7 +75,6 @@ function macSnapshot(
   return {
     brew: BREW,
     dnsmasqInstalled: true,
-    services: "dnsmasq stopped root\n",
     helperPath: HELPER,
     helperInstalled: false,
     resolverDomains: DOMAINS,
@@ -285,24 +284,27 @@ test("macOS install plans terminal retry alternatives even with non-TTY planning
       });
       expect(exit).toBe(interactive ? 0 : 1);
       expect(
-        rootSteps(plan)
-          .filter((step) => step.id.startsWith("global-up-restart"))
-          .filter((_, index) => interactive || index === 0)
-          .map((step) => step.argv)
-      ).toEqual(recorded);
+        rootSteps(plan).filter((step) =>
+          step.id.startsWith("global-up-restart")
+        )
+      ).toEqual([]);
       expect(
         rootSteps(plan)
           .filter((step) => step.id.startsWith("dns-bootstrap-restart"))
           .filter((_, index) => interactive || index === 0)
           .map((step) => step.argv)
       ).toEqual(recorded);
-      expect(rootSteps(plan)[0]?.shell).toContain(
-        "'/opt/Example Tools/bin/brew'"
-      );
       expect(
-        plan.steps.findIndex((step) => step.id.startsWith("global-up-restart"))
-      ).toBeLessThan(
+        rootSteps(plan).find((step) =>
+          step.id.startsWith("dns-bootstrap-restart")
+        )?.shell
+      ).toContain("'/opt/Example Tools/bin/brew'");
+      expect(
         plan.steps.findIndex((step) => step.id === "global-stack")
+      ).toBeLessThan(
+        plan.steps.findIndex((step) =>
+          step.id.startsWith("dns-bootstrap-restart")
+        )
       );
       expect(
         rootSteps(plan)
@@ -327,7 +329,7 @@ test("macOS install plans terminal retry alternatives even with non-TTY planning
         ["sudo", "/usr/bin/killall", "-HUP", "mDNSResponder"],
       ]);
       expect(
-        rootSteps(plan).find((step) => step.id === "global-up-restart-1-2")
+        rootSteps(plan).find((step) => step.id === "dns-bootstrap-restart-1-2")
           ?.when
       ).toContain("only on an interactive terminal");
       Object.defineProperty(process.stdin, "isTTY", {
@@ -376,8 +378,11 @@ test("macOS helper fallback, retained resolver, authorization gates and no-brew 
   );
   const root = rootSteps(plan);
   expect(
+    root.filter((step) => step.id.startsWith("global-up-restart"))
+  ).toEqual([]);
+  expect(
     root
-      .filter((step) => step.id.startsWith("global-up-restart"))
+      .filter((step) => step.id.startsWith("dns-bootstrap-restart"))
       .map((step) => step.argv)
   ).toEqual([
     ["sudo", "-n", HELPER, "restart-dnsmasq"],
@@ -472,22 +477,20 @@ test("macOS helper fallback, retained resolver, authorization gates and no-brew 
   expect(rootSteps(noBrew)).toEqual([]);
 });
 
-test("macOS unknown service or formula state and a future CA keep the plan incomplete", async () => {
-  for (const unknown of [
-    { services: null },
-    { dnsmasqInstalled: "unknown" as const },
-  ]) {
-    const plan = await planGlobalInstall(
-      deps({
-        platform: "darwin",
-        macSnapshot: () => Promise.resolve(macSnapshot(unknown)),
-      })
-    );
-    expect(plan.complete).toBe(false);
-    expect(
-      rootSteps(plan).filter((step) => step.id.startsWith("global-up-restart"))
-    ).toEqual([]);
-  }
+test("macOS unknown formula state and a future CA keep the plan incomplete", async () => {
+  const formulaUnknown = await planGlobalInstall(
+    deps({
+      platform: "darwin",
+      macSnapshot: () =>
+        Promise.resolve(macSnapshot({ dnsmasqInstalled: "unknown" as const })),
+    })
+  );
+  expect(formulaUnknown.complete).toBe(false);
+  expect(
+    rootSteps(formulaUnknown).filter((step) =>
+      step.id.startsWith("dns-bootstrap-restart")
+    )
+  ).toEqual([]);
   const defaults = deps();
   const plan = await planGlobalInstall(
     deps({

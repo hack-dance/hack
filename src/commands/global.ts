@@ -164,6 +164,10 @@ import { inspectMacCaEligibility } from "../lib/mac-ca-trust.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { childStdoutTarget } from "../lib/machine-stdout.ts";
 import {
+  type GlobalManagedAsset,
+  writeGlobalManagedAssets,
+} from "../lib/managed-global-assets.ts";
+import {
   isHackRenderedLoggingCompose,
   proxyStartBindFailure,
   removeUnstartedProxyContainers,
@@ -1204,7 +1208,7 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     logging: logging.enabled,
   });
   logger.success({ message: "Global files ready in ~/.hack/" });
-  const up = await runGlobalUp();
+  const up = await runGlobalUp({ deferHostDns: true });
   if (up.error) {
     logger.error({ message: `${up.error.code}: ${up.error.message}` });
   }
@@ -1569,34 +1573,85 @@ async function writeGlobalInstallAssets(opts: {
       defaultDomain,
     }),
   });
-  await writeWithPromptIfDifferent(
-    opts.paths.coreDnsConfig,
-    templates.coreDnsConfig
-  );
+  const managedAssets: GlobalManagedAsset[] = [
+    {
+      path: opts.paths.coreDnsConfig,
+      content: templates.coreDnsConfig,
+      kind: "corefile",
+    },
+  ];
   if (opts.logging) {
-    await writeGlobalLoggingAssets({
-      paths: opts.paths,
-      templates,
-      startInterval: opts.startInterval,
+    await writeLoggingCompose({
+      path: opts.paths.loggingCompose,
+      content: renderGlobalLoggingCompose({
+        startInterval: opts.startInterval,
+      }),
     });
+    managedAssets.push(
+      ...buildGlobalLoggingManagedAssets({
+        paths: opts.paths,
+        templates,
+      })
+    );
   }
-  await writeWithPromptIfDifferent(
-    opts.paths.configSchema,
-    renderProjectConfigSchemaJson()
+  managedAssets.push(
+    {
+      path: opts.paths.configSchema,
+      content: renderProjectConfigSchemaJson(),
+      kind: "config-schema",
+    },
+    {
+      path: opts.paths.envSchema,
+      content: renderProjectEnvSchemaJson(),
+      kind: "env-schema",
+    },
+    {
+      path: opts.paths.managedEnvSchema,
+      content: renderProjectManagedEnvSchemaJson(),
+      kind: "managed-env-schema",
+    },
+    {
+      path: opts.paths.branchesSchema,
+      content: renderProjectBranchesSchemaJson(),
+      kind: "branches-schema",
+    }
   );
-  await writeWithPromptIfDifferent(
-    opts.paths.envSchema,
-    renderProjectEnvSchemaJson()
-  );
-  await writeWithPromptIfDifferent(
-    opts.paths.managedEnvSchema,
-    renderProjectManagedEnvSchemaJson()
-  );
-  await writeWithPromptIfDifferent(
-    opts.paths.branchesSchema,
-    renderProjectBranchesSchemaJson()
-  );
+  await writeGlobalManagedAssets({ assets: managedAssets });
   return templates;
+}
+
+function buildGlobalLoggingManagedAssets(opts: {
+  readonly paths: ReturnType<typeof getGlobalPaths>;
+  readonly templates: ContainerConfigTemplates;
+}): readonly GlobalManagedAsset[] {
+  const { paths, templates } = opts;
+  return [
+    {
+      path: paths.alloyConfig,
+      content: renderGlobalAlloyConfig(),
+      kind: "alloy",
+    },
+    {
+      path: paths.lokiConfig,
+      content: templates.lokiConfig,
+      kind: "loki",
+    },
+    {
+      path: paths.grafanaDatasource,
+      content: templates.grafanaDatasource,
+      kind: "grafana-datasource",
+    },
+    {
+      path: paths.grafanaDashboardsProvisioning,
+      content: templates.grafanaDashboardsProvisioning,
+      kind: "grafana-dashboards-provisioning",
+    },
+    {
+      path: paths.grafanaDashboard,
+      content: templates.grafanaDashboard,
+      kind: "grafana-dashboard",
+    },
+  ];
 }
 
 /**
@@ -1607,7 +1662,8 @@ async function writeGlobalInstallAssets(opts: {
  * confirmation that defaults to no, with a backup first: that file decides
  * whether the unauthenticated Loki and Grafana are routed through the proxy,
  * so a hardened copy is never undone, and started, unasked. The configs
- * beside it (Loki, Alloy, Grafana) also ask before an overwrite.
+ * beside it (Loki, Alloy, Grafana) batch older Hack renderings into one
+ * prompt with `.bak-<UTC>` backups and prompt individually for hand edits.
  */
 async function writeGlobalLoggingAssets(opts: {
   readonly paths: ReturnType<typeof getGlobalPaths>;
@@ -1619,23 +1675,9 @@ async function writeGlobalLoggingAssets(opts: {
     path: paths.loggingCompose,
     content: renderGlobalLoggingCompose({ startInterval: opts.startInterval }),
   });
-  await writeWithPromptIfDifferent(
-    paths.alloyConfig,
-    renderGlobalAlloyConfig()
-  );
-  await writeWithPromptIfDifferent(paths.lokiConfig, templates.lokiConfig);
-  await writeWithPromptIfDifferent(
-    paths.grafanaDatasource,
-    templates.grafanaDatasource
-  );
-  await writeWithPromptIfDifferent(
-    paths.grafanaDashboardsProvisioning,
-    templates.grafanaDashboardsProvisioning
-  );
-  await writeWithPromptIfDifferent(
-    paths.grafanaDashboard,
-    templates.grafanaDashboard
-  );
+  await writeGlobalManagedAssets({
+    assets: buildGlobalLoggingManagedAssets({ paths, templates }),
+  });
 }
 
 /** Returns `false` only when a confirmed host step failed (exit non-zero). */
@@ -2269,29 +2311,6 @@ async function writeGlobalManagedCompose(opts: {
   }
 }
 
-async function writeWithPromptIfDifferent(
-  absolutePath: string,
-  content: string
-): Promise<void> {
-  const existing = await readTextFile(absolutePath);
-  if (existing === content) {
-    return;
-  }
-
-  if (existing !== null) {
-    const ok = await confirmSafe({
-      message: `Overwrite existing file?\n${absolutePath}`,
-      initialValue: false,
-      nonInteractive: "accept-default",
-    });
-    if (!ok) {
-      return;
-    }
-  }
-
-  await writeTextFileIfChanged(absolutePath, content);
-}
-
 /**
  * The `daemon.autoStart` step of `hack global up`: runs `hack daemon start`
  * through the first `hack` on PATH and only warns when it fails.
@@ -2726,6 +2745,12 @@ function globalUpData(result: GlobalUpResult) {
 type UpOptions = {
   /** A `--logging`/`--no-logging` choice that could not be saved. */
   readonly loggingOverride?: boolean;
+  /**
+   * True when called from `hack global install`, which updates dnsmasq.conf
+   * and `/etc/resolver/*` and performs the single macOS dnsmasq restart
+   * immediately afterward.
+   */
+  readonly deferHostDns?: boolean;
 };
 
 async function runGlobalUp(opts: UpOptions = {}): Promise<GlobalUpResult> {
@@ -2819,7 +2844,7 @@ async function runGlobalUpChange(opts: UpOptions): Promise<GlobalUpResult> {
     composeFile: paths.caddyCompose,
     login,
   });
-  if (isMac() && globalDnsRecoveryAllowed({ login })) {
+  if (isMac() && !opts.deferHostDns && globalDnsRecoveryAllowed({ login })) {
     await ensureMacDnsmasqRunning();
   }
   if (!(await pathExists(paths.caddyCompose))) {
@@ -4630,10 +4655,6 @@ async function readMacInstallSnapshot(
     formula === null || formula.exitCode === 124 || formula.exitCode === 127
       ? "unknown"
       : formula.exitCode === 0;
-  const services =
-    brew && installed === true
-      ? await probe(["brew", "services", "list"])
-      : null;
   const resolverDomains: string[] = [];
   const builtInDomains: ReadonlySet<string> = new Set([
     DEFAULT_PROJECT_TLD,
@@ -4652,7 +4673,6 @@ async function readMacInstallSnapshot(
   return {
     brew,
     dnsmasqInstalled: brew ? installed : false,
-    services: services?.exitCode === 0 ? services.stdout : null,
     helperPath: MAC_DNS_RECOVERY_HELPER_PATH,
     helperInstalled: await pathExists(MAC_DNS_RECOVERY_HELPER_PATH),
     resolverDomains,
@@ -5360,6 +5380,7 @@ function noteDnsConfigured(opts: {
       ),
       `- dnsmasq: ${opts.dnsmasqConf}`,
       ...opts.domains.map((domain) => `- resolver: /etc/resolver/${domain}`),
+      "- note: running dnsmasq as root via `sudo brew services` sets root ownership on Homebrew's dnsmasq paths; if a later `brew upgrade dnsmasq` fails with permissions, run `hack doctor` for the exact `chown` recovery command.",
     ].join("\n"),
     "DNS"
   );

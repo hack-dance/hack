@@ -410,9 +410,11 @@ import {
 } from "./doctor-utils.ts";
 import { inspectLinuxGlobalDns } from "./global-linux-dns.ts";
 import {
+  checkMacDnsmasqBrewOwnership,
   checkMacDnsmasqConfigForDomain,
   checkMacDnsmasqPort53,
   checkMacResolverForDomain,
+  DNSMASQ_BREW_OWNERSHIP_CHECK,
 } from "./global-mac-dns.ts";
 import { inspectProxyNetwork } from "./global-proxy-network.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
@@ -723,6 +725,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       `dnsmasq.conf:${DEFAULT_NEW_PROJECT_TLD}`,
       `dnsmasq.conf:${DEFAULT_OAUTH_ALIAS_ROOT}`,
       "dnsmasq:53",
+      DNSMASQ_BREW_OWNERSHIP_CHECK,
       LINUX_DNS_ROUTE_CHECK,
       HACK_LOCAL_REPAIR_CHECK,
       HACK_LOCAL_ROUTE_CHECK,
@@ -1242,6 +1245,16 @@ async function runDoctorAudit(
       await runCheck(s, "dnsmasq:53", () => checkMacDnsmasqPort53(), {
         timeoutMs: 2000,
       })
+    );
+    results.push(
+      await runCheck(
+        s,
+        DNSMASQ_BREW_OWNERSHIP_CHECK,
+        () => checkMacDnsmasqBrewOwnership(),
+        {
+          timeoutMs: 2000,
+        }
+      )
     );
   }
   if (isLinux()) {

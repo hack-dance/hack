@@ -214,7 +214,7 @@ fn method() -> Method {
 /// `{"method": "lsof", "reason": ...}` with the reason one of `not_built_for_this_platform`,
 /// `query_unanswered`, `self_test_failed` and `self_test_unavailable`, or
 /// `{"method": "unknown", "reason": "self_test_timed_out"}`.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MethodReport {
     method: MethodName,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,28 +261,45 @@ impl From<Method> for MethodReport {
 /// temporary directory stalls.
 pub(super) const STATUS_METHOD_WAIT: Duration = Duration::from_millis(100);
 
+/// Cached definitive result of the process's `runtime status` disk-handle self-test.
+/// Kernel capabilities do not change within a process lifetime; caching avoids spawning a
+/// thread, creating/mapping/unlinking a temp file, and querying VM regions on every `status()`.
+/// Transient timeouts (`MethodName::Unknown`) are never cached so a momentary filesystem stall
+/// does not poison later calls.
+static STATUS_METHOD_CACHE: std::sync::OnceLock<MethodReport> = std::sync::OnceLock::new();
+
 /// The method a disk-holder scan started now would use, or unknown when the self-test did
 /// not answer within `limit`, for `runtime status`.
 ///
-/// It is computed, not remembered: it runs the self-test a scan runs first, on this host
-/// with this build, so it says nothing about any pool or any scan that already ran. On
-/// macOS the self-test makes a private file in this process's temporary directory, maps
-/// one page of it and removes it again. That is the one thing an otherwise read-only
-/// status writes, and the one thing in it that a stalled filesystem can hold up. So the
-/// test runs on a thread of its own and this waits at most `limit` for its answer; status
-/// is never held longer, and this never fails. If the file cannot be made, the answer is
-/// `lsof` with `self_test_unavailable`.
+/// The first definitive self-test answer is cached in [`STATUS_METHOD_CACHE`] for the
+/// lifetime of the process (kernel mapping-query support is immutable for a running binary).
+/// On macOS the initial self-test makes a private file in this process's temporary directory,
+/// maps one page of it and removes it again on a dedicated thread bounded by `limit`.
+/// If the file cannot be made, the answer is `lsof` with `self_test_unavailable`.
 ///
-/// A test that has not answered is left to finish by itself. Its answer is then dropped,
-/// and its file and mapping are removed by the test's own guards when it resumes, as on
-/// every other path. A process that exits while the test is still stalled can leave that
-/// one private file in the temporary directory.
-/// While it is still running, later calls in this process report unknown at once and start
-/// no second test ([`STATUS_TEST_RUNNING`]).
+/// A test that has not answered is left to finish by itself; its answer is dropped and
+/// transient `unknown` results are never cached. While it is still running, later calls in
+/// this process report unknown at once and start no second test ([`STATUS_TEST_RUNNING`]).
 ///
 /// A scan does not use this: it runs the self-test inside its own bounded work.
 pub(super) fn method_within(limit: Duration) -> MethodReport {
-    answer_within(method, limit, &STATUS_TEST_RUNNING)
+    cached_answer_within(&STATUS_METHOD_CACHE, method, limit, &STATUS_TEST_RUNNING)
+}
+
+fn cached_answer_within(
+    cache: &std::sync::OnceLock<MethodReport>,
+    test: impl FnOnce() -> Method + Send + 'static,
+    limit: Duration,
+    running: &'static AtomicBool,
+) -> MethodReport {
+    if let Some(&cached) = cache.get() {
+        return cached;
+    }
+    let report = answer_within(test, limit, running);
+    if report.method != MethodName::Unknown {
+        let _ = cache.set(report);
+    }
+    report
 }
 
 /// Whether a self-test started for `runtime status` is still running in this process.

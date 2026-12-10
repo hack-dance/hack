@@ -760,7 +760,9 @@ start a daemon as part of the command. `tests/gateway-e2e.test.ts` needs
   `lifecycle-host-process`, `worktree-parallel-up`. When docker or the network
   is missing these SKIP with a reason instead of failing. Lifecycle host
   processes only start via `hack up` (no standalone lifecycle command), which
-  is why that scenario is tier 2.
+  is why that scenario is tier 2. After `down`, the lifecycle scenarios
+  check for live members of the recorded process groups. An exited process
+  can still answer a signal-zero probe while its parent is reaping it.
 
 ## Agent surface freeze
 

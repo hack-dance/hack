@@ -504,7 +504,7 @@ messages!(Request,1;
     /// Read guest identity and operating-system facts.
     2=>Facts{},
     /// Reserve a handle and launch argv in cwd with explicit env and initial stdin.
-    3=>Start{handle:Execution,argv:Arguments,env:Environment,cwd:Directory,stdin:Bytes},
+    3=>Start{handle:Execution,argv:Arguments,env:Environment,cwd:Directory,stdin:StartStdin},
     /// Read the retained process outcome.
     4=>Inspect{handle:Execution},
     /// Deliver a signal to the owned child.

@@ -93,11 +93,15 @@ for helper in hack-config-compiler hack-lifecycle-supervisor; do
   require_regular_single_link_file "$release/$helper" "helper binary $helper"
 done
 
+# The stable layout does not stage the VMM binaries yet. A bundle that carries either
+# hack-vmm or hack-image-store must carry both, and both are then signed and notarized.
 has_vmm=false
-if [ -e "$release/assets/native/hack-vmm" ] || [ -L "$release/assets/native/hack-vmm" ]; then
+if [ -e "$release/assets/native/hack-vmm" ] || [ -L "$release/assets/native/hack-vmm" ] ||
+  [ -e "$release/assets/native/hack-image-store" ] || [ -L "$release/assets/native/hack-image-store" ]; then
   require_dir_not_symlink "$release/assets" "assets directory"
   require_dir_not_symlink "$release/assets/native" "assets/native directory"
   require_regular_single_link_file "$release/assets/native/hack-vmm" "hack-vmm binary"
+  require_regular_single_link_file "$release/assets/native/hack-image-store" "hack-image-store binary"
   has_vmm=true
 fi
 
@@ -143,15 +147,19 @@ for name in "$native_bin" hack-config-compiler hack-lifecycle-supervisor; do
 done
 
 notarized_bins=("$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
+plain_bins=("$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
 if [ "$has_vmm" = true ]; then
+  codesign "${sign[@]}" "$release/assets/native/hack-image-store"
   codesign "${sign[@]}" --entitlements "$scripts/vmm.entitlements" "$release/assets/native/hack-vmm"
   codesign --display --entitlements - --xml "$release/assets/native/hack-vmm" > "$work/vmm-entitlements.plist"
   test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' "$work/vmm-entitlements.plist")" = true
-  notarized_bins+=(assets/native/hack-vmm)
+  test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.cs.disable-library-validation' "$work/vmm-entitlements.plist")" = true
+  notarized_bins+=(assets/native/hack-vmm assets/native/hack-image-store)
+  plain_bins+=(assets/native/hack-image-store)
 fi
 
-# Keep hack and hack-native free of the hypervisor entitlement.
-for name in "$cli_bin" "$native_bin"; do
+# Keep hack, hack-native, helpers, and hack-image-store free of the hypervisor entitlement.
+for name in "${plain_bins[@]}"; do
   entitlements_file="$work/entitlements-$(basename "$name").plist"
   codesign --display --entitlements - --xml "$release/$name" > "$entitlements_file"
   if [ -s "$entitlements_file" ] &&

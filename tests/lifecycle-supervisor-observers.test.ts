@@ -92,7 +92,9 @@ test("shutdown confirmation budgets native stop work and retries an unknown repl
       // First native request used lock admission and guard/orphan stop work.
       now += budgets.length === 1 ? 36_000 : 3000;
       return Promise.resolve(
-        budgets.length === 1 ? receipt({ outcome: "unknown" }) : stopped
+        budgets.length === 1
+          ? receipt({ outcome: "unknown", reason: "stop-incomplete" })
+          : stopped
       );
     },
   });
@@ -117,7 +119,9 @@ test("shutdown confirmation retains ownership when unknown outlasts its shared d
       attempt: (remainingMs) => {
         budgets.push(remainingMs);
         now += 20;
-        return Promise.resolve(receipt({ outcome: "unknown" }));
+        return Promise.resolve(
+          receipt({ outcome: "unknown", reason: "stop-incomplete" })
+        );
       },
     })
   ).rejects.toThrow("ownership was retained");
@@ -149,6 +153,59 @@ test("shutdown confirmation retries stopped replies until the final census prove
     ).toBe(stopped);
     expect(attempts).toBe(2);
   }
+});
+
+test("shutdown confirmation fails once for permanent or unspecified native failures", async () => {
+  for (const reason of [
+    "foreign-live-process",
+    "foreign-unknown-process",
+    "retire-failed",
+    "stop-lock-failed",
+    "unrecognized",
+    undefined,
+  ]) {
+    let attempts = 0;
+    await expect(
+      confirmLifecycleSupervisorStop({
+        timeoutMs: 40_000,
+        now: () => 0,
+        sleep: () => {
+          throw new Error("permanent failure must not sleep");
+        },
+        attempt: () => {
+          attempts += 1;
+          return Promise.resolve(receipt({ outcome: "unknown", reason }));
+        },
+      })
+    ).rejects.toThrow("ownership was retained");
+    expect(attempts).toBe(1);
+  }
+});
+
+test("shutdown confirmation backs off recoverable failures within the original deadline", async () => {
+  let now = 0;
+  const sleeps: number[] = [];
+  await expect(
+    confirmLifecycleSupervisorStop({
+      timeoutMs: 3650,
+      now: () => now,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        now += ms;
+        return Promise.resolve();
+      },
+      attempt: () =>
+        Promise.resolve(
+          receipt({
+            outcome: "unknown",
+            reason: "io-error",
+            liveProcessNames: [],
+          })
+        ),
+    })
+  ).rejects.toThrow("ownership was retained");
+  expect(sleeps).toEqual([50, 100, 200, 400, 800, 1000, 1000, 100]);
+  expect(now).toBe(3650);
 });
 
 test("shutdown confirmation rejects late success and refusals", async () => {

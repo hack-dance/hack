@@ -35,7 +35,8 @@ current launch; it is cleared for add so a lost incremental reply must publish a
 fresh verified receipt, rather than rely on the earlier launch's publication.
 No fairness or eventual command exit is assumed.
 
-CLI stop confirmation retries validated native `unknown` replies within one
+CLI stop confirmation retries validated native recoverable `unknown` replies and
+`stopped` replies with an uncertain final census within one
 40-second monotonic deadline. Each attempt receives the remaining budget, including
 its preflight and native stop work. `tests/lifecycle-supervisor-observers.test.ts`
 uses a fake clock for late success, exhaustion, refusal and live-member rejection;

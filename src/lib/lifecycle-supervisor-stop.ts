@@ -17,6 +17,7 @@ export async function confirmLifecycleSupervisorStop(opts: {
   const now = opts.now ?? (() => performance.now());
   const sleep = opts.sleep ?? ((ms) => Bun.sleep(ms));
   const deadline = now() + opts.timeoutMs;
+  let pollMs = 50;
   for (;;) {
     const remainingMs = deadline - now();
     if (remainingMs <= 0) {
@@ -33,14 +34,23 @@ export async function confirmLifecycleSupervisorStop(opts: {
     }
     // Native stop work can finish before the final receipt's fresh census
     // succeeds. A stopped outcome with unknown/live members is still pending.
-    if (receipt.outcome !== "unknown" && receipt.outcome !== "stopped") {
+    const retryableUnknown =
+      receipt.outcome === "unknown" &&
+      [
+        "stop-incomplete",
+        "stop-lock-wait-expired",
+        "receipt-read-failed",
+        "io-error",
+      ].includes(receipt.reason ?? "");
+    if (!retryableUnknown && receipt.outcome !== "stopped") {
       throw unconfirmed();
     }
     const remainingAfterAttempt = deadline - now();
     if (remainingAfterAttempt <= 0) {
       throw unconfirmed();
     }
-    await sleep(Math.min(50, remainingAfterAttempt));
+    await sleep(Math.min(pollMs, remainingAfterAttempt));
+    pollMs = Math.min(pollMs * 2, 1000);
   }
 }
 

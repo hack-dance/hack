@@ -73,11 +73,15 @@ Replies contain `version`, `supervisorPid`, `processes`, and `outcome` (`ready`,
 `observed`, `stopped`, `unknown` or `refused`). A stop whose confirmation times out emits
 `unknown` and exits nonzero. Callers must inspect both the receipt and exit status.
 
-The CLI retries complete, validated `unknown` stop replies and `stopped` replies
+The CLI retries complete, validated recoverable `unknown` stop replies and `stopped` replies
 whose final census still lists live or unknown members, using the same owner
 token within one 40-second confirmation budget. Native lock admission, stop work,
 preflight and each reply consume that budget; retries receive only the remaining
-time. Refused or malformed replies and transport failures still fail closed.
+time. Recoverable reasons are `stop-incomplete`, `stop-lock-wait-expired`,
+`receipt-read-failed`, and `io-error`. Retries back off from 50 ms to at most one
+second. Other reasons (including `foreign-*`, `retire-failed`, and
+`stop-lock-failed`), unspecified reasons, refused or malformed replies and
+transport failures fail promptly with ownership retained.
 Only a successful `stopped` reply with no live or unknown members permits removal
 of ownership and dependencies. An expired budget retains them for `hack down`.
 See the [shutdown confirmation flow](./diagrams/lifecycle-shutdown-confirm.svg).

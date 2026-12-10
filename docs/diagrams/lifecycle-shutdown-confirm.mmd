@@ -3,10 +3,10 @@ stateDiagram-v2
     [*] --> Confirming
     Confirming --> Stopping: [time remains]
     Stopping --> Checking: framed reply
-    Checking --> Confirming: [uncertain] poll
+    Checking --> Confirming: [retryable]
     Checking --> Released: [stopped and absent]
     Stopping --> Retained: request failed
-    Checking --> Retained: invalid or late
+    Checking --> Retained: permanent or late
     Confirming --> Retained: deadline expired
     Released --> [*]
     Retained --> [*]

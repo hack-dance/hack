@@ -1,10 +1,12 @@
 # Troubleshooting
 
 If the lifecycle supervisor cannot confirm shutdown, Hack keeps ownership and
-dependencies so `hack down` can retry. A temporary `unknown` stop reply is retried
+dependencies so `hack down` can retry. A recoverable `unknown` stop reply, or a
+`stopped` reply whose final census is still uncertain, is retried
 within the original 40-second confirmation budget, including the supervisor's
 stop work. Hack releases ownership only after confirming that no live or unknown
-process remains. See the [supervisor contract](../../lifecycle-supervisor.md).
+process remains. Permanent refusal reasons fail promptly. See the
+[supervisor contract](https://github.com/hack-dance/hack/blob/next/docs/lifecycle-supervisor.md).
 
 Run `hack doctor` using the **same CLI, backend and home** as the command that
 failed. Check the reported engine and its source. Read the named finding before using `--fix`;

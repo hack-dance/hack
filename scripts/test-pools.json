@@ -21,6 +21,7 @@
     "tests/global-command.test.ts",
     "tests/global-service-hosts.test.ts",
     "tests/global-status-observe.test.ts",
+    "tests/installer-vmm-payload.test.ts",
     "tests/lifecycle-private-output.test.ts",
     "tests/linux-dns.test.ts",
     "tests/linux-first-run-check.test.ts",

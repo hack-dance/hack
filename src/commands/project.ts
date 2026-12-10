@@ -344,6 +344,7 @@ import {
   stoppedGlobalProxyError,
 } from "../lib/compose-engine-preflight.ts";
 import {
+  composeEnvOverrideAdoptionBound,
   composeEnvOverridePath,
   inspectComposeEnvOverrideAtRest,
   prepareForegroundComposeEnvOverride,
@@ -4514,7 +4515,15 @@ async function resolveBranchComposeFiles(opts: {
     overrideDir,
     `compose.${opts.branch}.override.yml`
   );
-  await writeTextFileIfChanged(overridePath, override, 0o600);
+  const adoptionBound = await composeEnvOverrideAdoptionBound({
+    projectDir: opts.project.projectDir,
+  });
+  await writeTextFileAtomicIfChanged(overridePath, override, {
+    createMode: 0o600,
+    tightenExisting: !adoptionBound,
+    noFollowTarget: true,
+    staging: "sibling",
+  });
   return [opts.project.composeFile, overridePath];
 }
 
@@ -4557,7 +4566,15 @@ export async function resolveRuntimeHostMetadataOverride(opts: {
       ? `compose.${opts.branch}.runtime.override.yml`
       : "compose.runtime.override.yml"
   );
-  await writeTextFileIfChanged(overridePath, override, 0o600);
+  const adoptionBound = await composeEnvOverrideAdoptionBound({
+    projectDir: opts.project.projectDir,
+  });
+  await writeTextFileAtomicIfChanged(overridePath, override, {
+    createMode: 0o600,
+    tightenExisting: !adoptionBound,
+    noFollowTarget: true,
+    staging: "sibling",
+  });
   return overridePath;
 }
 
@@ -5007,6 +5024,9 @@ async function writeInternalComposeOverride(opts: {
   await ensureDir(dirname(opts.path), 0o700);
   await writeTextFileAtomicIfChanged(opts.path, opts.text, {
     createMode: 0o600,
+    tightenExisting: true,
+    noFollowTarget: true,
+    staging: "sibling",
   });
   return opts.path;
 }

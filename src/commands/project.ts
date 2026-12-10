@@ -109,6 +109,7 @@ import {
 import { buildOnboardingPrompt } from "../agents/onboarding-prompt.ts";
 import { composeLogBackend, lokiLogBackend } from "../backends/log-backend.ts";
 import { nativeAdmissionReuseEnvironment } from "../backends/native-admission-reuse.ts";
+import { nativeAuthoredProjectPs } from "../backends/native-authored-project-observe.ts";
 import { createNativeDependencyOwnerResolver } from "../backends/native-dependency-owners.ts";
 import { nativeHotReloadEnvironment } from "../backends/native-hot-reload-notice.ts";
 import {
@@ -557,7 +558,10 @@ import {
   refuseNativeComposeBackendFeatures,
 } from "../lib/native-compose-backend-features.ts";
 import { tryNativeComposeCommand } from "../lib/native-compose-command.ts";
-import { tryNativeComposeOpen } from "../lib/native-compose-open.ts";
+import {
+  type NativeComposeOpenResult,
+  tryNativeComposeOpenResult,
+} from "../lib/native-compose-open.ts";
 import {
   composeUpUsageRefusal,
   composeUpWaitRefusal,
@@ -17778,7 +17782,7 @@ async function handleOpen({
   readonly ctx: CliContext;
   readonly args: OpenArgs;
 }): Promise<number> {
-  const nativeOrigin = await tryNativeComposeOpen({
+  const nativeOpenResult = await tryNativeComposeOpenResult({
     cwd: ctx.cwd,
     path: args.options.path,
     project: args.options.project,
@@ -17786,11 +17790,16 @@ async function handleOpen({
     target: args.positionals.target,
     prefer: args.options.prefer,
   });
-  if (nativeOrigin !== null) {
+  if (nativeOpenResult !== null) {
+    const route =
+      nativeOpenResult.kind === "authored"
+        ? await inspectNativeAuthoredOpenRoute(nativeOpenResult)
+        : undefined;
     return await emitOpenOrigin({
-      url: nativeOrigin,
+      url: nativeOpenResult.url,
       json: args.options.json === true,
       origin: "native",
+      ...(route ? { route } : {}),
     });
   }
   const project = await resolveProjectForArgs({
@@ -17876,7 +17885,9 @@ async function handleOpen({
   const origin: "compose" | "native" = nativeOpen.native ? "native" : "compose";
   const routeOrigin: "compose" | "native" =
     nativeOpen.native ||
-    (resolveNativeRuntimeSelection() !== null && targetRaw !== "logs")
+    (targetRaw !== "logs" &&
+      (activeRuntimeEngine().engine === "native" ||
+        tryResolveNativeRuntimeSelection() !== null))
       ? "native"
       : "compose";
   const route = await inspectOpenRoute({
@@ -17895,6 +17906,54 @@ async function handleOpen({
     json,
     origin: route ? routeOrigin : origin,
     ...(route ? { route } : {}),
+  });
+}
+
+function tryResolveNativeRuntimeSelection() {
+  try {
+    return resolveNativeRuntimeSelection();
+  } catch {
+    return null;
+  }
+}
+
+async function inspectNativeAuthoredOpenRoute(
+  target: Extract<NativeComposeOpenResult, { readonly kind: "authored" }>
+): Promise<RouteStatus> {
+  const runtime = tryResolveNativeRuntimeSelection();
+  const ps = runtime
+    ? await nativeAuthoredProjectPs({
+        runtime,
+        scope: {
+          projectRoot: target.projectRoot,
+          projectDir: resolve(target.projectRoot, ".hack"),
+          nativeHome: runtime.home,
+          branch: target.instance ?? null,
+        },
+        ...(target.httpsPort === undefined
+          ? {}
+          : { httpsPort: target.httpsPort }),
+        preferredHostname: target.preferredHostname,
+      }).catch(() => null)
+    : null;
+  let serving: RouteServingState = "unknown";
+  if (ps !== null) {
+    if (ps.status === "observed") {
+      serving = ps.items.some(
+        (item) => item.service === target.service && item.state === "running"
+      );
+    } else if (isNativePsDefinitelyStopped(ps.status)) {
+      serving = false;
+    }
+  }
+  return await inspectRouteStatus({
+    route: {
+      url: target.url,
+      service: target.service,
+      serving,
+      devHost: target.devHost,
+    },
+    backend: "native",
   });
 }
 
@@ -18098,7 +18157,7 @@ async function inspectOpenRoute(opts: {
         .text()
         .catch(() => ""),
       (async () => {
-        const runtime = resolveNativeRuntimeSelection();
+        const runtime = tryResolveNativeRuntimeSelection();
         if (!runtime) {
           return null;
         }

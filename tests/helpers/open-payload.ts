@@ -27,8 +27,10 @@ export function expectOpenPayload(stdout: string, url: string): void {
     for (const key of Object.keys(payload)) {
       expect(ALLOWED_ROUTE_KEYS.has(key), `unexpected key: ${key}`).toBe(true);
     }
-    expect(typeof payload.serving).toBe("boolean");
-    expect(["resolves", "unconfigured", "wrong_address"]).toContain(
+    expect(
+      typeof payload.serving === "boolean" || payload.serving === "unknown"
+    ).toBe(true);
+    expect(["resolves", "unconfigured", "wrong_address", "unknown"]).toContain(
       payload.dns as string
     );
     if ("resolved_addresses" in payload) {

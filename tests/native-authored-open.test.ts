@@ -15,6 +15,7 @@ import {
 } from "../src/lib/native-authored-open.ts";
 import { NATIVE_ROUTE_SHAPE_REASONS } from "../src/lib/native-authored-start-admission.ts";
 import { NativeConfigCompilerError } from "../src/lib/native-config-compiler.ts";
+import { expectOpenPayload } from "./helpers/open-payload.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
@@ -585,6 +586,18 @@ async function runOpen(opts: {
   return { stdout, stderr, exit };
 }
 
+function expectNativeOpenJson(stdout: string, url: string): void {
+  expectOpenPayload(stdout, url);
+  const parsed = JSON.parse(stdout) as Record<string, unknown>;
+  expect([false, "unknown"] as readonly unknown[]).toContain(parsed.serving);
+  expect([
+    "resolves",
+    "unconfigured",
+    "wrong_address",
+    "unknown",
+  ] as readonly unknown[]).toContain(parsed.dns);
+}
+
 test(
   "HACK-3024: hack open --json prints the address of a routed native-format project on the native engine, started or not",
   async () => {
@@ -603,9 +616,10 @@ test(
         process.platform === "darwin" ? `${LOCAL_NETWORK_HINT_MESSAGE}\n` : ""
       );
       expect(opened.exit).toBe(0);
-      expect(JSON.parse(opened.stdout)).toEqual({
-        url: "https://routed-example.hack.local:18443",
-      });
+      expectNativeOpenJson(
+        opened.stdout,
+        "https://routed-example.hack.local:18443"
+      );
     }
     // From a subdirectory of the project, the same address.
     const nested = await runOpen({
@@ -615,9 +629,10 @@ test(
       subdirectory: true,
     });
     expect(nested.exit).toBe(0);
-    expect(JSON.parse(nested.stdout)).toEqual({
-      url: "https://routed-example.hack.local:18443",
-    });
+    expectNativeOpenJson(
+      nested.stdout,
+      "https://routed-example.hack.local:18443"
+    );
     // No private state was written for the lookup.
     expect(await Bun.file(join(directory, ".hack", ".internal")).exists()).toBe(
       false
@@ -644,7 +659,7 @@ test(
         args: [...args],
       });
       expect(opened.exit).toBe(0);
-      expect(JSON.parse(opened.stdout)).toEqual({ url });
+      expectNativeOpenJson(opened.stdout, url);
     }
     // Without an alias, --prefer alias is a usage error that says so.
     const plain = await runOpen({
@@ -694,7 +709,7 @@ test(
         args: [...args],
       });
       expect(opened.exit).toBe(0);
-      expect(JSON.parse(opened.stdout)).toEqual({ url });
+      expectNativeOpenJson(opened.stdout, url);
     }
     expect(await Bun.file(join(directory, ".hack", ".internal")).exists()).toBe(
       false

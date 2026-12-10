@@ -499,16 +499,18 @@ export class Channel {
   private fileLock({
     name,
     shared,
-    create = false,
     wait = false,
   }: {
-    readonly name: string;
+    readonly name: ".manager.lock" | "versions" | "bin";
     readonly shared: boolean;
-    readonly create?: boolean;
     readonly wait?: boolean;
   }) {
     const path = this.path(name);
-    const before = lexists(path) ? owned(path, false, 0o600) : null;
+    // Existing directory inodes preserve the predecessor's strict root allowlist,
+    // even when a foreign manager only inspects the channel or refuses takeover.
+    const directory = name !== ".manager.lock";
+    const mode = directory ? 0o700 : 0o600;
+    const before = owned(path, directory, mode);
     const library = dlopen(
       process.platform === "darwin"
         ? "/usr/lib/libSystem.B.dylib"
@@ -519,10 +521,10 @@ export class Channel {
     try {
       fd = openSync(
         path,
-        constants.O_RDWR |
-          constants.O_NOFOLLOW |
-          (create ? constants.O_CREAT : 0),
-        0o600
+        constants.O_NOFOLLOW |
+          (directory
+            ? constants.O_RDONLY | constants.O_DIRECTORY
+            : constants.O_RDWR)
       );
     } catch (error) {
       library.close();
@@ -535,17 +537,15 @@ export class Channel {
           ? "Another candidate manager or launcher is active."
           : "Another candidate manager is publishing a selection; retry after it finishes."
       );
-      const after = owned(path, false, 0o600);
+      const after = owned(path, directory, mode);
       const opened = fstatSync(fd);
       requireThat(
-        (!before || (before.dev === after.dev && before.ino === after.ino)) &&
+        before.dev === after.dev &&
+          before.ino === after.ino &&
           after.dev === opened.dev &&
           after.ino === opened.ino,
         "Manager lock changed."
       );
-      if (!before) {
-        syncDirectory(this.root);
-      }
     } catch (error) {
       closeSync(fd);
       library.close();
@@ -576,15 +576,14 @@ export class Channel {
     try {
       if (publishing) {
         releasePublication = this.fileLock({
-          name: ".publication.lock",
+          name: "versions",
           shared: false,
-          create: true,
         });
       }
       releaseSelection = this.fileLock({
-        name: ".selection.lock",
+        name: "bin",
         shared: shared || this.request?.command === "status",
-        create: true,
+        wait: true,
       });
       this.releaseSelectionLock = () => {
         releaseSelection?.();
@@ -606,11 +605,26 @@ export class Channel {
       releaseLifetime();
       throw error;
     }
+    let released = false;
     return () => {
+      if (released) {
+        return;
+      }
+      released = true;
       this.lockVerified = null;
       this.releaseSelectionLock?.();
       releasePublication?.();
       releaseLifetime();
+    };
+  }
+  private acquireSelectionSnapshot() {
+    if (this.releaseSelectionLock) {
+      return;
+    }
+    const release = this.fileLock({ name: "bin", shared: false, wait: true });
+    this.releaseSelectionLock = () => {
+      release();
+      this.releaseSelectionLock = null;
     };
   }
   /** receiptRoot differs only while validating an uninstalled retained sibling. */
@@ -741,8 +755,6 @@ export class Channel {
       ".channel.json",
       ".selection.json",
       ".manager.lock",
-      ".selection.lock",
-      ".publication.lock",
       "manager",
       "bin",
       "versions",
@@ -1164,7 +1176,6 @@ export class Channel {
     // download, extraction and verification. Only publication needs a snapshot
     // lock; a launch releases it immediately after spawning its pinned child.
     const coordinated = this.releaseSelectionLock !== null;
-    this.releaseSelectionLock?.();
     // The publication mutex excludes another installer. A killed download's
     // private stage is disposable; published versions and user homes are not.
     for (const name of readdirSync(this.root)) {
@@ -1180,6 +1191,7 @@ export class Channel {
     mkdirSync(stage, { mode: 0o700 });
     const created = lstatSync(stage);
     try {
+      this.releaseSelectionLock?.();
       const input = archive
         ? { archive: canonical(archive), checksum: checksum as string }
         : await officialArchive(stage, version, undefined, this.platform);
@@ -1227,16 +1239,7 @@ export class Channel {
       );
       syncDirectory(installation);
       if (coordinated) {
-        const release = this.fileLock({
-          name: ".selection.lock",
-          shared: false,
-          create: true,
-          wait: true,
-        });
-        this.releaseSelectionLock = () => {
-          release();
-          this.releaseSelectionLock = null;
-        };
+        this.acquireSelectionSnapshot();
       }
       this.validate();
       const destination = this.path(`versions/${version}`);
@@ -1289,6 +1292,11 @@ export class Channel {
       this.missing.clear();
       this.missingSelectedOwner = undefined;
     } finally {
+      // Root entry enumeration and deletion must share snapshot coordination,
+      // including verification failure before the normal publication reacquire.
+      if (coordinated) {
+        this.acquireSelectionSnapshot();
+      }
       // Only this invocation's stage, with the identity recorded at creation, is ours.
       try {
         const info = lstatSync(stage);

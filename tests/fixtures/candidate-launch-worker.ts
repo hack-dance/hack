@@ -23,6 +23,54 @@ if (args[0] === "--legacy-lease") {
     closeSync(fd);
     library.close();
   }
+} else if (args[0] === "--snapshot" || args[0] === "--publication") {
+  const shared = args[0] === "--snapshot";
+  const channel = new Channel(
+    root,
+    source,
+    { signatures: () => {} },
+    undefined,
+    {
+      command: shared ? "run" : "install",
+    }
+  );
+  process.stdout.write("attempting\n");
+  const release = channel.lock(shared);
+  try {
+    process.stdout.write("acquired\n");
+  } finally {
+    release();
+  }
+} else if (args[0] === "--failing-install") {
+  const channel = new Channel(
+    root,
+    source,
+    {
+      signatures: () => {
+        process.stdout.write("verifying\n");
+        readSync(0, Buffer.alloc(1), 0, 1, null);
+        throw new Error("fixture verification failure");
+      },
+    },
+    undefined,
+    { command: "install" }
+  );
+  const release = channel.lock();
+  try {
+    await channel.install("5.0.0-next.2", args[1], args[2]);
+  } catch (error) {
+    if (
+      !(
+        error instanceof Error &&
+        error.message === "fixture verification failure"
+      )
+    ) {
+      throw error;
+    }
+    process.stdout.write("cleaned\n");
+  } finally {
+    release();
+  }
 } else {
   const channel = new Channel(
     root,

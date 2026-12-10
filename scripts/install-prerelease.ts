@@ -172,6 +172,17 @@ export async function main(inputArgv: string[]) {
         callerUmask
       );
     }
+    const nativeHome =
+      command === "status" &&
+      platform === "darwin-arm64" &&
+      channel.state.selected
+        ? channel.nativeHome(channel.state.selected)
+        : undefined;
+    // Keep the validated receipt snapshot, then release before slow ps/kernel
+    // inspection so reporting cannot delay publication or a new launch.
+    if (command === "status") {
+      release();
+    }
     const processes =
       command === "status"
         ? await candidateProcesses({
@@ -184,11 +195,7 @@ export async function main(inputArgv: string[]) {
       JSON.stringify({
         selected: channel.state.selected,
         previous: channel.state.previous,
-        ...(command === "status" &&
-        platform === "darwin-arm64" &&
-        channel.state.selected
-          ? { native_home: channel.nativeHome(channel.state.selected) }
-          : {}),
+        ...(nativeHome ? { native_home: nativeHome } : {}),
         installed: Object.keys(channel.state.installed).sort((a, b) =>
           compareCandidateVersions(a, b)
         ),

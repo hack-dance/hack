@@ -1,3 +1,4 @@
+import { realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DAEMON_PROCESS_TITLE } from "../constants.ts";
 import { readProcessImage } from "../daemon/process-image.ts";
@@ -149,14 +150,15 @@ export async function inspectCandidateProcesses(opts: {
   readonly execPath?: string;
 }): Promise<CandidateProcessReport | null> {
   const launcher = bundleChannelLauncher(opts.execPath ?? process.execPath);
-  const root = launcher
+  const channelRoot = launcher
     ? dirname(dirname(launcher))
     : join(opts.homeDir, ".hack-next");
-  const file = Bun.file(join(root, ".selection.json"));
+  const file = Bun.file(join(channelRoot, ".selection.json"));
   if (!(await file.exists())) {
     return null;
   }
   try {
+    const root = await realpath(channelRoot);
     if (file.size > 256 * 1024) {
       throw new Error("Oversized receipt");
     }
@@ -203,14 +205,13 @@ export function candidateProcessSummary(
       ? "No candidate version installed."
       : "Candidate process versions could not be fully inspected; running versions are unknown.";
   }
-  const older = report.running.filter(
-    (item) => Bun.semver.order(item.version, latest) < 0
-  );
   const groups = report.installed.flatMap((version) => {
-    const processes = older.filter((item) => item.version === version);
+    const processes = report.running.filter((item) => item.version === version);
+    const label =
+      version !== report.selected || version !== latest ? "still on" : "on";
     return processes.length
       ? [
-          `${processes.length} process${processes.length === 1 ? "" : "es"} still on ${version} (PIDs ${processes.map((item) => item.pid).join(", ")})`,
+          `${processes.length} process${processes.length === 1 ? "" : "es"} ${label} ${version} (PIDs ${processes.map((item) => item.pid).join(", ")})`,
         ]
       : [];
   });

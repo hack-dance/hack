@@ -362,12 +362,17 @@ Both work while MCP servers, daemons and host exec sessions run. A reviewed
 so an existing busy channel can adopt this behavior. New launches
 continue during download and verification; only the short publication and launch
 pinning steps coordinate. Another installer must finish before a new one starts.
+The manager retains the original lifetime-lock inode and uses the existing
+`versions` and `bin` directory inodes for writer and snapshot coordination.
+This leaves predecessor channel layouts unchanged on inspection or refusal.
+Launches wait through a publication snapshot; stage cleanup uses the same
+coordination as validation. Status releases its snapshot before sampling processes.
 Running processes keep their original executables. Neither command stops a pool,
 restarts a daemon, or migrates native state. Native executor compatibility checks
 still apply; a different provider pin can require an idle-pool setup upgrade.
 
 `--manager status`, `hack-next upgrade check` and `hack-next doctor` report the
-installed/selected version and observed processes still running older bundles,
+installed/selected version and observed processes grouped by running bundle,
 including their PIDs. Process enumeration is a sample; an unavailable process
 table reports unknown, and a process that hides its executable path may be omitted.
 These observations never authorize stopping a process.

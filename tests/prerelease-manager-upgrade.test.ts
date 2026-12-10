@@ -3,6 +3,7 @@ import {
   appendFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -103,6 +104,154 @@ function archive(
   return { archive: path, checksum: digest(path) };
 }
 const next18Payload = { "hack-lifecycle-supervisor": "#!/bin/sh\nexit 0\n" };
+
+for (const command of [
+  "status",
+  "uninstall",
+  "select",
+  "rollback",
+  "stable",
+  "install",
+  "upgrade",
+  "upgrade-manager",
+]) {
+  fixtureTest(
+    `a foreign ${command} leaves the predecessor channel usable`,
+    async () => {
+      const root = scratch();
+      const source = join(root, "old-manager");
+      const freshSource = join(root, "new-manager");
+      writeFileSync(source, "predecessor", { mode: 0o700 });
+      writeFileSync(freshSource, "replacement", { mode: 0o700 });
+      const old = new Next17Channel(join(root, "channel"), source, hooks);
+      old.initialize();
+      const before = readdirSync(old.root).sort();
+      const fresh = new Channel(old.root, freshSource, hooks, undefined, {
+        command,
+      });
+      const release = fresh.lock(false, command === "upgrade-manager");
+      try {
+        if (command === "install" || command === "upgrade") {
+          const input = archive(root, "5.0.0-next.18", next18Payload);
+          await expect(
+            fresh.install(
+              "5.0.0-next.18",
+              input.archive,
+              input.checksum,
+              command === "upgrade"
+            )
+          ).rejects.toThrow("upgrade-manager");
+        } else if (command === "upgrade-manager") {
+          expect(() => fresh.upgradeManager()).toThrow("reviewed predecessors");
+        }
+      } finally {
+        release();
+      }
+      expect(readdirSync(old.root).sort()).toEqual(before);
+      expect(() => old.validate()).not.toThrow();
+    }
+  );
+}
+
+for (const writer of [true, false]) {
+  fixtureTest(
+    `${writer ? "launch" : "installer"} waits for a transient selection snapshot`,
+    async () => {
+      const root = scratch();
+      const source = join(root, "manager");
+      writeFileSync(source, "manager", { mode: 0o700 });
+      const channel = new Channel(
+        join(root, "channel"),
+        source,
+        hooks,
+        undefined,
+        { command: writer ? "install" : "run" }
+      );
+      channel.initialize();
+      const release = channel.lock(!writer);
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, "fixtures/candidate-launch-worker.ts"),
+          channel.root,
+          source,
+          writer ? "--snapshot" : "--publication",
+        ],
+        { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 10_000 }
+      );
+      try {
+        const reader = child.stdout.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+          "attempting"
+        );
+        reader.releaseLock();
+        await Bun.sleep(150);
+        expect(child.exitCode).toBeNull();
+      } finally {
+        release();
+      }
+      const output = child.stdout.getReader();
+      expect(new TextDecoder().decode((await output.read()).value)).toContain(
+        "acquired"
+      );
+      output.releaseLock();
+      expect(await child.exited).toBe(0);
+    }
+  );
+}
+
+fixtureTest(
+  "failed install waits for snapshot readers before removing its stage",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager", { mode: 0o700 });
+    const channel = new Channel(join(root, "channel"), source, hooks);
+    channel.initialize();
+    const input = archive(root, "5.0.0-next.2");
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        join(import.meta.dir, "fixtures/candidate-launch-worker.ts"),
+        channel.root,
+        source,
+        "--failing-install",
+        input.archive,
+        input.checksum,
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: 10_000 }
+    );
+    let release: (() => void) | undefined;
+    try {
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+        "verifying"
+      );
+      reader.releaseLock();
+      release = new Channel(channel.root, source, hooks).lock(true);
+      child.stdin.write("x");
+      child.stdin.end();
+      await Bun.sleep(150);
+      expect(child.exitCode).toBeNull();
+      expect(
+        readdirSync(channel.root).filter((name) => name.startsWith(".stage-"))
+      ).toHaveLength(1);
+    } finally {
+      release?.();
+      child.stdin.end();
+      await child.exited;
+    }
+    const output = child.stdout.getReader();
+    expect(new TextDecoder().decode((await output.read()).value)).toContain(
+      "cleaned"
+    );
+    output.releaseLock();
+    expect(child.exitCode).toBe(0);
+    expect(
+      readdirSync(channel.root).filter((name) => name.startsWith(".stage-"))
+    ).toHaveLength(0);
+  }
+);
 
 fixtureTest(
   "installed-forward upgrade preserves the existing refusal to switch independent native homes",

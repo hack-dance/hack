@@ -4,7 +4,10 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,10 +15,12 @@ import { DAEMON_PROCESS_TITLE } from "../src/constants.ts";
 import {
   candidateProcesses,
   candidateProcessSummary,
+  inspectCandidateProcesses,
 } from "../src/lib/candidate-processes.ts";
 
 test("a renamed daemon is counted through its kernel executable image", async () => {
-  const root = mkdtempSync(join(tmpdir(), "candidate-title-"));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "candidate-title-")));
+  const root = join(home, ".hack-next");
   const bundle = join(root, "versions/5.0.0-next.1/bundle");
   mkdirSync(bundle, { recursive: true });
   const executable = join(bundle, "hack-cli");
@@ -55,10 +60,28 @@ test("a renamed daemon is counted through its kernel executable image", async ()
     expect(candidateProcessSummary(report)).toContain(
       "1 process still on 5.0.0-next.1"
     );
+    writeFileSync(
+      join(root, ".selection.json"),
+      JSON.stringify({
+        installed: { "5.0.0-next.1": "fixture", "5.0.0-next.2": "fixture" },
+        selected: "5.0.0-next.2",
+      })
+    );
+    const alias = join(home, "alias");
+    symlinkSync(home, alias);
+    const aliasedReport = await inspectCandidateProcesses({
+      homeDir: alias,
+      execPath: "/unrelated/hack",
+    });
+    expect(aliasedReport?.running).toContainEqual({
+      pid: child.pid,
+      version: "5.0.0-next.1",
+      command: "hack-cli",
+    });
   } finally {
     child.stdin.end();
     await child.exited;
-    rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 }, 15_000);
 
@@ -78,6 +101,21 @@ test("candidate diagnostics count executable versions without retaining command 
     "5.0.0-next.2 installed; selected 5.0.0-next.2; 3 processes still on 5.0.0-next.1 (PIDs 11, 12, 13)"
   );
 });
+
+for (const selected of [null, "5.0.0-next.1"]) {
+  test(`diagnostics expose newest processes after selecting ${selected ?? "stable"}`, async () => {
+    const report = await candidateProcesses({
+      root: "/channel",
+      installed: ["5.0.0-next.1", "5.0.0-next.2"],
+      selected,
+      processTable:
+        " 42 /channel/versions/5.0.0-next.2/bundle/hack-cli daemon run\n",
+    });
+    expect(candidateProcessSummary(report)).toContain(
+      "1 process still on 5.0.0-next.2 (PIDs 42)"
+    );
+  });
+}
 
 test("a failed process observation is unknown, never zero old processes", async () => {
   const report = await candidateProcesses({

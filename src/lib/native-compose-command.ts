@@ -38,6 +38,11 @@ import {
 } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
 import { confirmSafe } from "./interactivity.ts";
+import {
+  buildHintOnlyLifecycleHookFailure,
+  buildLifecycleHookErrorDetail,
+  lifecycleHookErrorCode,
+} from "./lifecycle-hook-failure.ts";
 import { warnLocalDirectoriesNotApplied } from "./local-directories-project.ts";
 import { tryNativeAuthoredCommand } from "./native-authored-command.ts";
 import { nativeComposeRuntimeMetadataSelection } from "./native-authored-runtime-metadata.ts";
@@ -2868,10 +2873,11 @@ async function prepareBeforeHooks(opts: {
     environmentPlan: inputs.result.environment_plan,
     managedValues,
   });
+  let hookHint: string | undefined;
   const result = await mutation.runBeforeHooks({
     assertFresh: inputs.assertFresh,
-    effect: () =>
-      runNativeComposeBeforeHooks({
+    effect: async () => {
+      const hookResult = await runNativeComposeBeforeHooks({
         hooks,
         projectRoot,
         environmentPlan: inputs.result.environment_plan,
@@ -2885,7 +2891,10 @@ async function prepareBeforeHooks(opts: {
         signal,
         timeoutMs: resolveComposeStartupTimeoutMs(),
         json: options.json === true,
-      }),
+      });
+      hookHint = hookResult.hint;
+      return hookResult;
+    },
   });
   if (result.outcome !== "complete") {
     throw new HackCliError({
@@ -2896,18 +2905,42 @@ async function prepareBeforeHooks(opts: {
     });
   }
   if (result.value !== 0) {
-    const message =
+    const code = lifecycleHookErrorCode(result.value);
+    const humanActionRequired = code === "E_LIFECYCLE_HUMAN_REQUIRED";
+    const explicitHint = humanActionRequired ? hookHint : undefined;
+    let message =
       "Native host before hook failed; no engine startup ran. Values omitted.";
+    if (humanActionRequired) {
+      message = explicitHint
+        ? `Native host before hook requires human action; no engine startup ran. ${explicitHint}`
+        : "Native host before hook requires human action; no engine startup ran. Values omitted.";
+    }
     if (options.json) {
       emitCliResult({
-        result: errorResult({ code: "E_LIFECYCLE_FAILED", message }),
+        result: errorResult({
+          code,
+          message,
+          detail: buildLifecycleHookErrorDetail({
+            exitCode: result.value,
+            phase: "before",
+            ...(explicitHint ? { hint: explicitHint } : {}),
+          }),
+        }),
       });
     } else {
       writeUpHookBlocker(
         "before",
         result.value,
         undefined,
-        nativeComposeHookCommand("up", options)
+        nativeComposeHookCommand("up", options),
+        undefined,
+        explicitHint
+          ? buildHintOnlyLifecycleHookFailure({
+              phaseTitle: "Native host before hook",
+              exitCode: result.value,
+              hint: explicitHint,
+            })
+          : undefined
       );
     }
     return { inputs, code: result.value };

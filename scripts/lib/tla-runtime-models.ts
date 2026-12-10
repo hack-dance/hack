@@ -2442,6 +2442,10 @@ const contracts: readonly ModelContract[] = [
           "sigAt = 0",
           "elapsed = 1",
         ],
+        // With two workers TLC may report a longer violation first (the signal
+        // at elapsed 1, held to elapsed 2; hosted CI, PR #1563). One worker
+        // reports this control's own shortest trace.
+        workers: 1,
       },
       {
         // Without the check, a signal that arrived during the wait could

@@ -123,6 +123,10 @@ export const REVIEWED_PREDECESSORS: readonly string[] = [
   "231153d3e6d27db12d42a1019abdeedff0a981072a571f3b5966e79d51b5f872",
   "95adb0550a8da554c13b8a676e8ea15718a7bedca7be0f522ce0ab8344770a73",
   "a11036a7742335069e24c0ec0189dc559782902d21ac22d467136efd427a0432",
+  // 5.0.0-next.36: darwin-arm64, then linux-x86_64 and linux-arm64
+  "8ee9fef8f8df749fae668c2fb23fa04a4d067b29e3cc43777c537bf3ed518439",
+  "00b2b47405beee1d4572c98cdb2b99540c76f1c5bae15ca22585fc6ca5bd6092",
+  "45e4cfd1b1d13bf321e14ad0f4a2657faa6d0a5e89b23edddca9aee20dc60c0e",
 ];
 export const launcherBytes = () =>
   Buffer.from(

@@ -22,12 +22,20 @@ import {
   inspectRouteStatus,
   inspectRoutesStatus,
   type RouteStatus,
-  resolveRouteUpstreamPort,
+  resolveRouteUpstream,
   selectDirectLoopbackEndpoint,
 } from "../src/lib/route-status.ts";
 
 const CLI = resolve(import.meta.dir, "../index.ts");
 const SHELL_MODULE = resolve(import.meta.dir, "../src/lib/shell.ts");
+const NATIVE_OBSERVE_MODULE = resolve(
+  import.meta.dir,
+  "../src/backends/native-project-observe.ts"
+);
+const NATIVE_CLIENT_MODULE = resolve(
+  import.meta.dir,
+  "../src/backends/native-runtime-client.ts"
+);
 const tempRoots: string[] = [];
 
 afterEach(async () => {
@@ -227,19 +235,19 @@ test("route-status preserves loopback bind addresses and matches published TCP p
   expect(
     selectDirectLoopbackEndpoint({
       publications: multiPortDocker,
-      upstreamPort: 3000,
+      upstream: { port: 3000, protocol: "http" },
     })
   ).toEqual({ host: "127.0.0.1", port: 3456 });
   expect(
     selectDirectLoopbackEndpoint({
       publications: multiPortDocker,
-      upstreamPort: 4000,
+      upstream: { port: 4000, protocol: "http" },
     })
   ).toBeNull();
   expect(
     selectDirectLoopbackEndpoint({
       publications: multiPortDocker,
-      upstreamPort: null,
+      upstream: null,
     })
   ).toBeNull();
 
@@ -254,6 +262,18 @@ services:
       caddy.reverse_proxy: "{{upstreams 3000}}"
       caddy_1: admin.app.hack.local
       caddy_1.reverse_proxy: "{{upstreams 4000}}"
+  tls_api:
+    ports:
+      - "127.0.0.1:3443:3443"
+    labels:
+      caddy: tls.app.hack.local
+      caddy.reverse_proxy: "{{upstreams https 3443}}"
+  grpc:
+    ports:
+      - "127.0.0.1:50051:50051"
+    labels:
+      caddy: grpc.app.hack.local
+      caddy.reverse_proxy: "{{upstreams h2c 50051}}"
   api:
     ports:
       - target: 8080
@@ -275,31 +295,74 @@ services:
   expect(composePorts.has("udp_only")).toBe(false);
 
   const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
-  const webUpstream = resolveRouteUpstreamPort({
+  const webUpstream = resolveRouteUpstream({
     upstreams,
     service: "web",
     url: "https://app.hack.local",
   });
-  expect(webUpstream).toBe(3000);
+  expect(webUpstream).toEqual({ port: 3000, protocol: "http" });
   expect(
     selectDirectLoopbackEndpoint({
       publications: composePorts.get("web") ?? [],
-      upstreamPort: webUpstream,
+      upstream: webUpstream,
     })
   ).toEqual({ host: "::1", port: 3456 });
 
-  const adminUpstream = resolveRouteUpstreamPort({
+  const adminUpstream = resolveRouteUpstream({
     upstreams,
     service: "web",
     url: "https://admin.app.hack.local",
   });
-  expect(adminUpstream).toBe(4000);
+  expect(adminUpstream).toEqual({ port: 4000, protocol: "http" });
   expect(
     selectDirectLoopbackEndpoint({
       publications: composePorts.get("web") ?? [],
-      upstreamPort: adminUpstream,
+      upstream: adminUpstream,
     })
   ).toBeNull();
+
+  const tlsUpstream = resolveRouteUpstream({
+    upstreams,
+    service: "tls_api",
+    url: "https://tls.app.hack.local",
+  });
+  expect(tlsUpstream).toEqual({ port: 3443, protocol: "https" });
+  const tlsEndpoint = selectDirectLoopbackEndpoint({
+    publications: composePorts.get("tls_api") ?? [],
+    upstream: tlsUpstream,
+  });
+  expect(tlsEndpoint).toEqual({
+    host: "127.0.0.1",
+    port: 3443,
+    protocol: "https",
+  });
+
+  const grpcUpstream = resolveRouteUpstream({
+    upstreams,
+    service: "grpc",
+    url: "https://grpc.app.hack.local",
+  });
+  expect(grpcUpstream).toEqual({ port: 50_051, protocol: "h2c" });
+  expect(
+    selectDirectLoopbackEndpoint({
+      publications: composePorts.get("grpc") ?? [],
+      upstream: grpcUpstream,
+    })
+  ).toBeNull();
+});
+
+test("route-status preserves https scheme in loopback_url for HTTPS upstreams", async () => {
+  const httpsRoute = await inspectRouteStatus({
+    route: {
+      url: "https://tls.app.hack.local/status",
+      service: "tls_api",
+      serving: true,
+      directLoopback: { host: "127.0.0.1", port: 3443, protocol: "https" },
+    },
+    backend: "compose",
+    lookup: async () => ({ state: "no-answer" }),
+  });
+  expect(httpsRoute.loopback_url).toBe("https://127.0.0.1:3443/status");
 });
 
 test("inspectRoutesStatus and createRouteDnsLookupPool cache lookups and bound concurrency", async () => {
@@ -348,6 +411,8 @@ type FixtureDnsMode = "unconfigured" | "wrong_address" | "resolves";
 async function createRouteCliFixture(opts: {
   readonly running: boolean;
   readonly dnsMode: FixtureDnsMode;
+  readonly composeYaml?: string;
+  readonly nativePs?: NativeProjectPsResult;
 }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "hack-route-dns-")));
   tempRoots.push(root);
@@ -373,21 +438,22 @@ async function createRouteCliFixture(opts: {
   );
   await writeFile(
     join(projectDir, "docker-compose.yml"),
-    [
-      "name: route-demo",
-      "services:",
-      "  web:",
-      "    image: example/web:1",
-      "    ports:",
-      '      - "127.0.0.1:3456:3000"',
-      "    labels:",
-      "      caddy: route-demo.hack.local",
-      "  api:",
-      "    image: example/api:1",
-      "    labels:",
-      "      caddy: api.route-demo.hack.local",
-      "",
-    ].join("\n")
+    opts.composeYaml ??
+      [
+        "name: route-demo",
+        "services:",
+        "  web:",
+        "    image: example/web:1",
+        "    ports:",
+        '      - "127.0.0.1:3456:3000"',
+        "    labels:",
+        "      caddy: route-demo.hack.local",
+        "  api:",
+        "    image: example/api:1",
+        "    labels:",
+        "      caddy: api.route-demo.hack.local",
+        "",
+      ].join("\n")
   );
 
   await writeFile(
@@ -459,6 +525,23 @@ exit 0
       : opts.dnsMode === "wrong_address"
         ? `{ exitCode: 0, stdout: command[0] === "getent" ? "198.51.100.42 STREAM route\\n" : "name: route\\nip_address: 198.51.100.42\\n", stderr: "" }`
         : `{ exitCode: command[0] === "getent" ? 2 : 0, stdout: "", stderr: "" }`;
+  const nativePreloadBlock = opts.nativePs
+    ? `
+const nativeClient = { ...await import(${JSON.stringify(NATIVE_CLIENT_MODULE)}) };
+mock.module(${JSON.stringify(NATIVE_CLIENT_MODULE)}, () => ({
+  ...nativeClient,
+  resolveNativeRuntimeSelection: () => ({
+    binary: "/opt/candidate/hack-native",
+    home: ${JSON.stringify(join(root, "native-home"))},
+  }),
+}));
+const nativeObserve = { ...await import(${JSON.stringify(NATIVE_OBSERVE_MODULE)}) };
+mock.module(${JSON.stringify(NATIVE_OBSERVE_MODULE)}, () => ({
+  ...nativeObserve,
+  nativeProjectPs: async () => (${JSON.stringify(opts.nativePs)}),
+}));
+`
+    : "";
   await writeFile(
     preload,
     `import { mock } from "bun:test";
@@ -473,6 +556,7 @@ mock.module(${JSON.stringify(SHELL_MODULE)}, () => ({
     return execute(command, options);
   },
 }));
+${nativePreloadBlock}
 `
   );
 
@@ -480,7 +564,7 @@ mock.module(${JSON.stringify(SHELL_MODULE)}, () => ({
     HOME: home,
     HACK_HOME: hackHome,
     HACK_DAEMON_AUTOSTART_DISABLE: "1",
-    HACK_RUNTIME_BACKEND: "compose",
+    HACK_RUNTIME_BACKEND: opts.nativePs ? "native" : "compose",
     NO_COLOR: "1",
     PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
   };
@@ -852,3 +936,75 @@ test("HACK-3261: native status routes preserve the configured native HTTPS port"
   expect(parsed.data.routes?.[0]?.service).toBe("web");
   expect(parsed.data.routes?.[0]?.serving).toBe(true);
 });
+
+test("HACK-3261: hack open never reports serving: false for include-only or unparseable compose files", async () => {
+  const includeFixture = await createRouteCliFixture({
+    running: true,
+    dnsMode: "resolves",
+    composeYaml: "name: route-demo\ninclude:\n  - ./base.yml\n",
+  });
+  const includeOpen = await includeFixture.runCli(["open", "--json"]);
+  expect(includeOpen.code, includeOpen.stderr).toBe(0);
+  expect(JSON.parse(includeOpen.stdout)).toEqual({
+    url: "https://route-demo.hack.local",
+    serving: true,
+    dns: "resolves",
+  });
+
+  const brokenFixture = await createRouteCliFixture({
+    running: true,
+    dnsMode: "resolves",
+    composeYaml: "name: route-demo\nservices: [unclosed\n",
+  });
+  const brokenOpen = await brokenFixture.runCli(["open", "--json"]);
+  expect(brokenOpen.code, brokenOpen.stderr).toBe(0);
+  expect(JSON.parse(brokenOpen.stdout)).toEqual({
+    url: "https://route-demo.hack.local",
+    serving: "unknown",
+    dns: "resolves",
+  });
+}, 90_000);
+
+test("HACK-3261: hack open inspects explicit project URLs with the native backend when native runtime is selected", async () => {
+  const nativeFixture = await createRouteCliFixture({
+    running: false,
+    dnsMode: "unconfigured",
+    nativePs: {
+      backend: "native",
+      status: "observed",
+      run: "b".repeat(32),
+      phase: "ready-observed",
+      items: [
+        {
+          service: "web",
+          container: "2".repeat(64),
+          phase: "started",
+          state: "running",
+          health: "healthy",
+          exitCode: null,
+        },
+      ],
+      ports: [
+        {
+          service: "web",
+          port: 3456,
+          target: 3000,
+          state: "observed",
+        },
+      ],
+    },
+  });
+
+  const explicitOpen = await nativeFixture.runCli([
+    "open",
+    "https://route-demo.hack.local:18443",
+    "--json",
+  ]);
+  expect(explicitOpen.code, explicitOpen.stderr).toBe(0);
+  const parsed = JSON.parse(explicitOpen.stdout) as Record<string, unknown>;
+  expect(parsed.url).toBe("https://route-demo.hack.local:18443");
+  expect(parsed.serving).toBe(true);
+  expect(parsed.dns).toBe("unconfigured");
+  expect(parsed.dns_fix_command).toBe("hack doctor --fix");
+  expect(parsed.loopback_url).toBe("http://127.0.0.1:3456");
+}, 90_000);

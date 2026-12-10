@@ -94,7 +94,7 @@ import {
   type RouteCandidate,
   type RouteServingState,
   type RouteStatus,
-  resolveRouteUpstreamPort,
+  resolveRouteUpstream,
   selectDirectLoopbackEndpoint,
 } from "../lib/route-status.ts";
 import {
@@ -1620,7 +1620,7 @@ async function inspectNativeStatusRoutes(opts: {
         continue;
       }
       seenUrls.add(url);
-      const upstreamPort = resolveRouteUpstreamPort({
+      const upstream = resolveRouteUpstream({
         upstreams,
         service,
         url,
@@ -1631,7 +1631,7 @@ async function inspectNativeStatusRoutes(opts: {
         serving,
         directLoopback: selectDirectLoopbackEndpoint({
           publications: nativePubs,
-          upstreamPort,
+          upstream,
         }),
         devHost,
       });
@@ -1738,7 +1738,7 @@ async function inspectProjectViewRoutes(opts: {
         continue;
       }
       seenUrls.add(url);
-      const upstreamPort = resolveRouteUpstreamPort({
+      const upstream = resolveRouteUpstream({
         upstreams,
         service,
         url,
@@ -1749,7 +1749,7 @@ async function inspectProjectViewRoutes(opts: {
         serving,
         directLoopback:
           serving === true
-            ? selectDirectLoopbackEndpoint({ publications, upstreamPort })
+            ? selectDirectLoopbackEndpoint({ publications, upstream })
             : null,
         devHost: view.devHost,
       });
@@ -1792,7 +1792,7 @@ async function inspectProjectViewRoutes(opts: {
           serving === true
             ? selectDirectLoopbackEndpoint({
                 publications: fallbackPubs,
-                upstreamPort: null,
+                upstream: null,
               })
             : null,
         devHost: view.devHost,
@@ -1908,7 +1908,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
           continue;
         }
         seenUrls.add(url);
-        const upstreamPort = resolveRouteUpstreamPort({
+        const upstream = resolveRouteUpstream({
           upstreams,
           service,
           url,
@@ -1919,7 +1919,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
           serving,
           directLoopback:
             serving === true
-              ? selectDirectLoopbackEndpoint({ publications, upstreamPort })
+              ? selectDirectLoopbackEndpoint({ publications, upstream })
               : null,
           devHost,
         });
@@ -1958,7 +1958,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
           serving === true
             ? selectDirectLoopbackEndpoint({
                 publications: fallbackPubs,
-                upstreamPort: null,
+                upstream: null,
               })
             : null,
         devHost,

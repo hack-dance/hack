@@ -17,8 +17,9 @@ const DOCKER_PORT_ENTRY =
 const SHORT_COMPOSE_PORT =
   /^(?:(?<host>\[[^\]]+\]|[^:/]+):)?(?<pub>\d+)(?:-\d+)?:(?<target>\d+)(?:-\d+)?(?:\/(?<proto>tcp|udp))?$/i;
 const CADDY_UPSTREAMS_PATTERN =
-  /\{\{\s*upstreams\s+(?:(?:http|https|h2c)\s+)?(?<port>[1-9]\d{0,4})\s*\}\}/i;
-const REVERSE_PROXY_PORT_PATTERN = /:(?<port>[1-9]\d{0,4})(?:$|\s|\/)/;
+  /\{\{\s*upstreams\s+(?:(?<scheme>http|https|h2c)\s+)?(?<port>[1-9]\d{0,4})\s*\}\}/i;
+const REVERSE_PROXY_PORT_PATTERN =
+  /(?:(?<scheme>http|https|h2c):\/\/)?(?:\[[^\]]+\]|[^\s:/]*):(?<port>[1-9]\d{0,4})(?:$|\s|\/)/i;
 const CADDY_HOST_SPLIT = /[\s,]+/;
 const CADDY_PREFIX_PATTERN = /^(caddy(?:_\d+)?)\.reverse_proxy$/;
 
@@ -38,10 +39,20 @@ export type RouteDnsState =
   | "wrong_address"
   | "unknown";
 
+/** Upstream transport protocol parsed from a Caddy reverse_proxy directive. */
+export type RouteUpstreamProtocol = "http" | "https" | "h2c";
+
+/** Parsed upstream target port and protocol for a routed service. */
+export type RouteUpstream = {
+  readonly port: number;
+  readonly protocol: RouteUpstreamProtocol;
+};
+
 /** Loopback endpoint reachable directly on the host without DNS. */
 export type DirectLoopbackEndpoint = {
   readonly host: string;
   readonly port: number;
+  readonly protocol?: "http" | "https";
 };
 
 /** Published host loopback TCP binding linked to its container target port. */
@@ -51,10 +62,10 @@ export type DirectLoopbackPublication = {
   readonly targetPort: number;
 };
 
-/** Parsed Caddy reverse_proxy upstream target ports for one Compose service. */
+/** Parsed Caddy reverse_proxy upstream target ports and protocols for one Compose service. */
 export type ServiceRouteUpstreams = {
-  readonly byHost: ReadonlyMap<string, number>;
-  readonly defaultPort: number | null;
+  readonly byHost: ReadonlyMap<string, RouteUpstream>;
+  readonly defaultUpstream: RouteUpstream | null;
 };
 
 /**
@@ -464,15 +475,43 @@ function normalizeComposeLabels(labelsRaw: unknown): Record<string, string> {
   return labels;
 }
 
-function parseReverseProxyUpstreamPort(value: string): number | null {
-  const upstreamsMatch = CADDY_UPSTREAMS_PATTERN.exec(value);
-  if (upstreamsMatch?.groups?.port) {
-    return parseValidPort(upstreamsMatch.groups.port);
+function parseUpstreamProtocol(raw: string | undefined): RouteUpstreamProtocol {
+  const lower = raw?.toLowerCase();
+  if (lower === "https" || lower === "h2c") {
+    return lower;
   }
-  const directMatch = REVERSE_PROXY_PORT_PATTERN.exec(value.trim());
-  return directMatch?.groups?.port
-    ? parseValidPort(directMatch.groups.port)
-    : null;
+  return "http";
+}
+
+function parseReverseProxyUpstream(opts: {
+  readonly value: string;
+  readonly transportTls: boolean;
+}): RouteUpstream | null {
+  const upstreamsMatch = CADDY_UPSTREAMS_PATTERN.exec(opts.value);
+  if (upstreamsMatch?.groups?.port) {
+    const port = parseValidPort(upstreamsMatch.groups.port);
+    if (port === null) {
+      return null;
+    }
+    let protocol = parseUpstreamProtocol(upstreamsMatch.groups.scheme);
+    if (protocol === "http" && opts.transportTls) {
+      protocol = "https";
+    }
+    return { port, protocol };
+  }
+  const directMatch = REVERSE_PROXY_PORT_PATTERN.exec(opts.value.trim());
+  if (!directMatch?.groups?.port) {
+    return null;
+  }
+  const port = parseValidPort(directMatch.groups.port);
+  if (port === null) {
+    return null;
+  }
+  let protocol = parseUpstreamProtocol(directMatch.groups.scheme);
+  if (protocol === "http" && opts.transportTls) {
+    protocol = "https";
+  }
+  return { port, protocol };
 }
 
 function parseCaddyHostTokens(raw: string): readonly string[] {
@@ -495,9 +534,50 @@ function parseCaddyHostTokens(raw: string): readonly string[] {
   return hosts;
 }
 
+function extractSingleServiceRouteUpstreams(
+  labelsRaw: unknown
+): ServiceRouteUpstreams | null {
+  const labels = normalizeComposeLabels(labelsRaw);
+  const byHost = new Map<string, RouteUpstream>();
+  const uniqueUpstreams = new Map<string, RouteUpstream>();
+  for (const [key, value] of Object.entries(labels)) {
+    const match = CADDY_PREFIX_PATTERN.exec(key);
+    const prefix = match?.[1];
+    if (!prefix) {
+      continue;
+    }
+    const transportTls = Object.keys(labels).some(
+      (labelKey) =>
+        labelKey === `${prefix}.reverse_proxy.transport.tls` ||
+        labelKey.startsWith(`${prefix}.reverse_proxy.transport.tls_`)
+    );
+    const upstream = parseReverseProxyUpstream({ value, transportTls });
+    if (!upstream) {
+      continue;
+    }
+    uniqueUpstreams.set(`${upstream.protocol}:${upstream.port}`, upstream);
+    const hostLabel = labels[prefix];
+    if (hostLabel) {
+      for (const host of parseCaddyHostTokens(hostLabel)) {
+        byHost.set(host, upstream);
+      }
+    }
+  }
+  if (byHost.size === 0 && uniqueUpstreams.size === 0) {
+    return null;
+  }
+  return {
+    byHost,
+    defaultUpstream:
+      uniqueUpstreams.size === 1
+        ? ([...uniqueUpstreams.values()][0] ?? null)
+        : null,
+  };
+}
+
 /**
- * Extract Caddy `reverse_proxy` upstream container ports per service (and per
- * declared route hostname) from a `docker-compose.yml` file.
+ * Extract Caddy `reverse_proxy` upstream container ports and protocols per
+ * service (and per declared route hostname) from a `docker-compose.yml` file.
  */
 export function extractComposeServiceRouteUpstreams(
   composeYaml: string
@@ -519,49 +599,23 @@ export function extractComposeServiceRouteUpstreams(
     if (!isRecord(serviceRaw) || serviceRaw.labels === undefined) {
       continue;
     }
-    const labels = normalizeComposeLabels(serviceRaw.labels);
-    const byHost = new Map<string, number>();
-    const allPorts = new Set<number>();
-    for (const [key, value] of Object.entries(labels)) {
-      const match = CADDY_PREFIX_PATTERN.exec(key);
-      if (!match) {
-        continue;
-      }
-      const prefix = match[1];
-      if (!prefix) {
-        continue;
-      }
-      const port = parseReverseProxyUpstreamPort(value);
-      if (port === null) {
-        continue;
-      }
-      allPorts.add(port);
-      const hostLabel = labels[prefix];
-      if (hostLabel) {
-        for (const host of parseCaddyHostTokens(hostLabel)) {
-          byHost.set(host, port);
-        }
-      }
-    }
-    if (byHost.size > 0 || allPorts.size > 0) {
-      map.set(serviceName, {
-        byHost,
-        defaultPort: allPorts.size === 1 ? ([...allPorts][0] ?? null) : null,
-      });
+    const entry = extractSingleServiceRouteUpstreams(serviceRaw.labels);
+    if (entry) {
+      map.set(serviceName, entry);
     }
   }
   return map;
 }
 
 /**
- * Resolve the routed container upstream port for a service + route URL using
- * parsed Compose Caddy labels.
+ * Resolve the routed container upstream port and protocol for a service +
+ * route URL using parsed Compose Caddy labels.
  */
-export function resolveRouteUpstreamPort(opts: {
+export function resolveRouteUpstream(opts: {
   readonly upstreams: ReadonlyMap<string, ServiceRouteUpstreams>;
   readonly service: string | null;
   readonly url: string;
-}): number | null {
+}): RouteUpstream | null {
   if (!opts.service) {
     return null;
   }
@@ -579,26 +633,31 @@ export function resolveRouteUpstreamPort(opts: {
       return exact;
     }
   }
-  return info.defaultPort;
+  return info.defaultUpstream;
 }
 
 /**
  * Pick the published host loopback endpoint that actually reaches a route's
- * application upstream port. When `upstreamPort` is known, only bindings
- * targeting that port qualify. When `upstreamPort` is unknown, a binding is
- * used only if all loopback publications target one unambiguous container port.
+ * application upstream port and browser-compatible protocol. When `upstream`
+ * is known, only bindings targeting `upstream.port` qualify, HTTPS upstreams
+ * preserve `protocol: "https"`, and non-browser protocols such as `h2c` omit
+ * loopback fallback. When `upstream` is unknown, a binding is used only if all
+ * loopback publications target one unambiguous container port.
  */
 export function selectDirectLoopbackEndpoint(opts: {
   readonly publications: readonly DirectLoopbackPublication[];
-  readonly upstreamPort: number | null;
+  readonly upstream: RouteUpstream | null;
 }): DirectLoopbackEndpoint | null {
   if (opts.publications.length === 0) {
     return null;
   }
+  if (opts.upstream?.protocol === "h2c") {
+    return null;
+  }
   let matching: readonly DirectLoopbackPublication[];
-  if (opts.upstreamPort !== null) {
+  if (opts.upstream !== null) {
     matching = opts.publications.filter(
-      (pub) => pub.targetPort === opts.upstreamPort
+      (pub) => pub.targetPort === opts.upstream?.port
     );
   } else {
     const distinctTargets = new Set(
@@ -614,7 +673,12 @@ export function selectDirectLoopbackEndpoint(opts: {
   }
   const preferred =
     matching.find((pub) => pub.host === "127.0.0.1") ?? matching[0];
-  return preferred ? { host: preferred.host, port: preferred.port } : null;
+  if (!preferred) {
+    return null;
+  }
+  return opts.upstream?.protocol === "https"
+    ? { host: preferred.host, port: preferred.port, protocol: "https" }
+    : { host: preferred.host, port: preferred.port };
 }
 
 function isLocalHostname(hostname: string): boolean {
@@ -627,9 +691,10 @@ function isLocalHostname(hostname: string): boolean {
 /**
  * Build a direct loopback URL that works right now without DNS when a serving
  * container publishes a host loopback TCP port matching the route's upstream
- * (e.g. `http://127.0.0.1:<port>` or `http://[::1]:<port>`). Returns `null`
- * for proxy-only routes because a bare proxy IP loses the TLS SNI and HTTP
- * Host needed to select the routed application.
+ * (e.g. `http://127.0.0.1:<port>`, `https://127.0.0.1:<port>`, or
+ * `http://[::1]:<port>`). Returns `null` for proxy-only routes because a bare
+ * proxy IP loses the TLS SNI and HTTP Host needed to select the routed
+ * application.
  */
 export function buildLoopbackAlternativeUrl(opts: {
   readonly url: string;
@@ -652,12 +717,13 @@ export function buildLoopbackAlternativeUrl(opts: {
   if (!(bindHost && port !== null)) {
     return null;
   }
+  const scheme = direct.protocol === "https" ? "https" : "http";
   const hostLiteral = isIP(bindHost) === 6 ? `[${bindHost}]` : bindHost;
   const pathSuffix =
     parsed.pathname === "/" && !parsed.search && !parsed.hash
       ? ""
       : `${parsed.pathname}${parsed.search}${parsed.hash}`;
-  return `http://${hostLiteral}:${port}${pathSuffix}`;
+  return `${scheme}://${hostLiteral}:${port}${pathSuffix}`;
 }
 
 async function classifyRouteDns(opts: {

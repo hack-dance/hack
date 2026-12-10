@@ -693,7 +693,7 @@ import {
   type RouteCandidate,
   type RouteServingState,
   type RouteStatus,
-  resolveRouteUpstreamPort,
+  resolveRouteUpstream,
   selectDirectLoopbackEndpoint,
 } from "../lib/route-status.ts";
 import { canReuseRunningDependencyCache } from "../lib/run-dependency-cache.ts";
@@ -5046,6 +5046,41 @@ async function readComposeServiceNames(
     return [];
   }
   return Object.keys(servicesRaw).sort((a, b) => a.localeCompare(b));
+}
+
+type ComposeFileServicesState =
+  | "may_have_services"
+  | "explicitly_empty"
+  | "unverified";
+
+async function classifyComposeFileServicesForOpen(
+  composeFile: string
+): Promise<ComposeFileServicesState> {
+  const text = await readTextFile(composeFile);
+  if (!text?.trim()) {
+    return "unverified";
+  }
+  let parsed: unknown;
+  try {
+    parsed = YAML.parse(text);
+  } catch {
+    return "unverified";
+  }
+  if (!isRecord(parsed)) {
+    return "unverified";
+  }
+  const hasInclude =
+    parsed.include !== undefined &&
+    !(Array.isArray(parsed.include) && parsed.include.length === 0);
+  if (hasInclude) {
+    return "may_have_services";
+  }
+  if (!isRecord(parsed.services)) {
+    return "unverified";
+  }
+  return Object.keys(parsed.services).length === 0
+    ? "explicitly_empty"
+    : "may_have_services";
 }
 
 /**
@@ -17834,9 +17869,14 @@ async function handleOpen({
     httpsPort: nativeOpen.httpsPort,
   });
   const origin: "compose" | "native" = nativeOpen.native ? "native" : "compose";
+  const routeOrigin: "compose" | "native" =
+    nativeOpen.native ||
+    (resolveNativeRuntimeSelection() !== null && targetRaw !== "logs")
+      ? "native"
+      : "compose";
   const route = await inspectOpenRoute({
     url,
-    origin,
+    origin: routeOrigin,
     targetRaw,
     project,
     cfg,
@@ -17848,7 +17888,7 @@ async function handleOpen({
   return await emitOpenOrigin({
     url,
     json,
-    origin,
+    origin: route ? routeOrigin : origin,
     ...(route ? { route } : {}),
   });
 }
@@ -17882,7 +17922,7 @@ async function inspectComposeUpRoutes(opts: {
         continue;
       }
       seenUrls.add(url);
-      const upstreamPort = resolveRouteUpstreamPort({
+      const upstream = resolveRouteUpstream({
         upstreams,
         service,
         url,
@@ -17893,7 +17933,7 @@ async function inspectComposeUpRoutes(opts: {
         serving: true,
         directLoopback: selectDirectLoopbackEndpoint({
           publications,
-          upstreamPort,
+          upstream,
         }),
       });
     }
@@ -18069,22 +18109,40 @@ async function inspectOpenRoute(opts: {
     const runningServices = (ps?.items ?? []).filter(
       (svc) => svc.state === "running"
     );
-    const matchedService = requestedService
-      ? (runningServices.find((svc) => svc.service === requestedService)
-          ?.service ?? requestedService)
+    const nativeTargetHost =
+      URL.parse(opts.url)?.hostname.toLowerCase() ?? null;
+    let hostMatchedService: string | null = null;
+    if (!requestedService && nativeTargetHost) {
+      for (const [service, urls] of addresses.entries()) {
+        if (
+          urls.some(
+            (candidate) =>
+              candidate === opts.url ||
+              URL.parse(candidate)?.hostname.toLowerCase() === nativeTargetHost
+          )
+        ) {
+          hostMatchedService = service;
+          break;
+        }
+      }
+    }
+    const effectiveService = requestedService ?? hostMatchedService;
+    const matchedService = effectiveService
+      ? (runningServices.find((svc) => svc.service === effectiveService)
+          ?.service ?? effectiveService)
       : (runningServices[0]?.service ?? null);
     let serving: RouteServingState = "unknown";
     if (ps !== null) {
       if (ps.status === "observed") {
-        serving = requestedService
-          ? runningServices.some((svc) => svc.service === requestedService)
+        serving = effectiveService
+          ? runningServices.some((svc) => svc.service === effectiveService)
           : runningServices.length > 0;
       } else if (isNativePsDefinitelyStopped(ps.status)) {
         serving = false;
       }
     }
     const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
-    const upstreamPort = resolveRouteUpstreamPort({
+    const upstream = resolveRouteUpstream({
       upstreams,
       service: matchedService,
       url: opts.url,
@@ -18110,7 +18168,7 @@ async function inspectOpenRoute(opts: {
         serving,
         directLoopback: selectDirectLoopbackEndpoint({
           publications: nativePubs,
-          upstreamPort,
+          upstream,
         }),
         devHost: opts.devHost,
       },
@@ -18119,15 +18177,16 @@ async function inspectOpenRoute(opts: {
   }
 
   if (opts.targetRaw !== "logs") {
-    const definedServices = await readComposeServiceNames(
+    const composeServicesState = await classifyComposeFileServicesForOpen(
       opts.project.composeFile
     );
-    if (definedServices.length === 0) {
+    if (composeServicesState !== "may_have_services") {
       return await inspectRouteStatus({
         route: {
           url: opts.url,
           service: null,
-          serving: false,
+          serving:
+            composeServicesState === "explicitly_empty" ? false : "unknown",
           devHost: opts.devHost,
         },
         backend: "compose",
@@ -18171,7 +18230,7 @@ async function inspectOpenRoute(opts: {
         serving,
         directLoopback: selectDirectLoopbackEndpoint({
           publications: grafanaPubs,
-          upstreamPort: 3000,
+          upstream: { port: 3000, protocol: "http" },
         }),
       },
       backend: "compose",
@@ -18229,7 +18288,7 @@ async function inspectOpenRoute(opts: {
       .text()
       .catch(() => "");
     const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
-    const upstreamPort = resolveRouteUpstreamPort({
+    const upstream = resolveRouteUpstream({
       upstreams,
       service: matchedService,
       url: opts.url,
@@ -18244,7 +18303,7 @@ async function inspectOpenRoute(opts: {
       : [];
     directLoopback = selectDirectLoopbackEndpoint({
       publications: dockerPubs.length > 0 ? dockerPubs : composePubs,
-      upstreamPort,
+      upstream,
     });
   }
   return await inspectRouteStatus({

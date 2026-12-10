@@ -23,6 +23,7 @@ import {
   jsonBytes,
   payloadMode,
 } from "../scripts/installer/integrity.ts";
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 const VMM_FILES = [
   "hack-vmm",
@@ -111,7 +112,7 @@ function buildArchive(opts: {
   writeFileSync(join(bundle, "SHA256SUMS"), sums, { mode: 0o600 });
 
   const archivePath = join(opts.root, `${opts.name}.tar.gz`);
-  const tar = Bun.spawnSync(
+  const tar = spawnSyncBounded(
     [
       "/usr/bin/tar",
       "--format=ustar",
@@ -265,7 +266,7 @@ describe("prerelease manager VMM payload group support", () => {
       const target = join(bundle, name);
       copyFileSync(sampleBin, target);
       chmodSync(target, payloadMode(name));
-      const sign = Bun.spawnSync(
+      const sign = spawnSyncBounded(
         ["/usr/bin/codesign", "--force", "--sign", "-", target],
         {
           stdin: "ignore",
@@ -332,7 +333,7 @@ assert set(mod.VMM_SIGNED) == {"hack-vmm", "hack-image-store", "libkrun.dylib", 
 assert {"hack-vmm", "hack-image-store", "hack-vm-agent"}.issubset(mod.EXECUTABLES)
 print("OK")
 `;
-    const res = Bun.spawnSync(["python3", "-c", script], {
+    const res = spawnSyncBounded(["python3", "-c", script], {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

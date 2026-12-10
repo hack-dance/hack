@@ -63,8 +63,9 @@ do the committed `.hack/native/adaptation.json` and the per-machine
 Every invocation re-verifies the retained bundle bytes and receipts, and strict
 signature verification checks all bundled macOS binaries. Download and archive code
 loads only when installing software. Concurrent observation and stop commands can
-accompany a foreground `hack-next` command; selecting another bundle refuses while
-any launcher is active.
+accompany a foreground `hack-next` command. Installing and upgrading can also run
+alongside long-lived MCP servers and host exec sessions. Each launch keeps the
+bundle it started with until it exits; an upgrade selects the bundle for new launches.
 
 ## Linux: the Compose-only candidate
 
@@ -112,9 +113,9 @@ What differs from the macOS bundle:
   [Test both backends](#test-both-backends).
 - `uninstall` does not stop the global proxy and logging containers either: run
   `hack-next global down` before `hack-next --manager uninstall --apply`.
-- Selection changes (`upgrade`, `select`, `rollback`, `stable`, `uninstall`) do
-  not stop or inspect your Compose projects. They take the channel lock, which
-  refuses while a `hack-next` command is running.
+- Installation and forward `upgrade` leave running Compose projects and CLI
+  processes alone. `select`, `rollback`, `stable` and `uninstall` still require
+  launchers to exit; they never stop your Compose projects.
 
 Trust model, the same on macOS and Linux: the installer pins only the manager's
 SHA-256, and the manager then accepts the archive digest listed in the release's
@@ -348,12 +349,33 @@ The standalone manager runs through the launcher:
 `NEWER` and `OLDER` stand for prerelease numbers: `upgrade` takes a version newer than
 the selected one, and `rollback` takes an older version you already installed.
 `select` takes any installed version, older or newer, so after a rollback it moves
-forward again; `upgrade` to an installed version refuses and names this command.
+forward again. `upgrade` can also select an already installed newer version in
+the same native-home lineage. A version bound to an independent native home
+still requires an explicit `select`, so an upgrade cannot silently change which
+retained data you use. This distinction does not apply to Compose-only Linux.
 
-Stop every retained version's graphs and runtime first. Version changes take the
-channel's exclusive lock, refuse active launchers and apply quiescence checks to
-the affected homes. `upgrade` installs and selects a newer bundle while keeping
-the previous one; `rollback` selects a retained older bundle. With the shared-home manager,
+`install --version VERSION` downloads, verifies and retains a bundle without
+changing an existing selection. The first install selects its initial bundle.
+`upgrade` installs and selects a newer bundle while keeping the previous one.
+Both work while MCP servers, daemons and host exec sessions run. A reviewed
+`upgrade-manager` also replaces the retained manager while those processes run,
+so an existing busy channel can adopt this behavior. New launches
+continue during download and verification; only the short publication and launch
+pinning steps coordinate. Another installer must finish before a new one starts.
+Running processes keep their original executables. Neither command stops a pool,
+restarts a daemon, or migrates native state. Native executor compatibility checks
+still apply; a different provider pin can require an idle-pool setup upgrade.
+
+`--manager status`, `hack-next upgrade check` and `hack-next doctor` report the
+installed/selected version and observed processes still running older bundles,
+including their PIDs. Process enumeration is a sample; an unavailable process
+table reports unknown, and a process that hides its executable path may be omitted.
+These observations never authorize stopping a process.
+
+Before `select`, `rollback`, `stable` or `uninstall --apply`,
+let launchers exit and stop affected native graphs and runtimes. These operations
+retain the exclusive lifetime lock and native quiescence checks.
+`rollback` selects a retained older bundle. With the shared-home manager,
 `upgrade` keeps the original native volumes, CLI state and project mapping.
 `--manager status` reports the selected `native_home` on macOS. Keep the
 version directory that owns it. Installations created with an older manager
@@ -406,15 +428,17 @@ Run it as one command. Every step is joined with `&&`, so a failed download, a
 missing or mismatched checksum, or a failed signature check stops before the
 manager runs. The work happens in a new private temporary directory.
 
-The upgrade takes the channel lock, refuses active launchers, recognizes only
+The manager replacement serializes publication, recognizes only
 reviewed predecessor managers and the standard launcher, and keeps every installed
 bundle, home and selection. A reviewed local archive can be installed with an
 independently obtained digest through `--archive /path` and `--sha256 DIGEST` on
 `install` or `upgrade`.
 
 Selection changes commit by one atomic receipt replacement. A failed download,
-checksum, signature or quiescence check, or an interrupted replacement, preserves
-the previous selection. Old or foreign roots refuse; do not delete or rewrite a
+checksum, signature or pre-publication quiescence check preserves the previous
+selection. An interruption during receipt publication can leave either selection;
+if durability is reported as unknown, inspect the on-disk status before retrying.
+Retained bundles and homes are preserved. Old or foreign roots refuse; do not delete or rewrite a
 root to bypass ownership checks. If you previously exported native selectors in
 your shell, unset `HACK_RUNTIME_BACKEND`, `HACK_NATIVE_BINARY`, `HACK_NATIVE_HOME`,
 `HACK_HOME` and `HACK_GLOBAL_CONFIG_PATH` before running stable Hack.

@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  candidateProcesses,
+  candidateProcessSummary,
+} from "../src/lib/candidate-processes.ts";
 import { Channel, rollbackUninstall } from "./installer/channel.ts";
 import {
   candidateVersion,
@@ -168,6 +172,14 @@ export async function main(inputArgv: string[]) {
         callerUmask
       );
     }
+    const processes =
+      command === "status"
+        ? await candidateProcesses({
+            root: channel.root,
+            installed: Object.keys(channel.state.installed),
+            selected: channel.state.selected,
+          })
+        : null;
     console.log(
       JSON.stringify({
         selected: channel.state.selected,
@@ -180,6 +192,9 @@ export async function main(inputArgv: string[]) {
         installed: Object.keys(channel.state.installed).sort((a, b) =>
           compareCandidateVersions(a, b)
         ),
+        ...(processes
+          ? { processes, process_summary: candidateProcessSummary(processes) }
+          : {}),
         launcher: join(root, "bin/hack-next"),
       })
     );

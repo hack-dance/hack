@@ -10,13 +10,14 @@ use crate::provider::vm_backend::{HackVmmBackend, VmBackendKind};
 use crate::provider::{NetworkIntent, artifact, identity, process, state, state::Owner};
 use crate::{Candidate, CandidateError};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MACHINE_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const SPARSE_BLOCK_BYTES: usize = 4096;
+const DECOMPRESS_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Directory holding `hack-vmm` machine definitions and runtime state inside the pool.
 pub(in crate::provider::lifecycle) fn vmm_root(candidate: &Candidate) -> PathBuf {
@@ -179,22 +180,17 @@ impl<'a> HackVmmCli<'a> {
         })
     }
 
+    fn command(&self) -> std::process::Command {
+        build_command(
+            self.candidate,
+            self.owner,
+            self.backend.binary(),
+            self.backend.libkrun_path(),
+        )
+    }
+
     fn invoke(&self, arguments: &[String]) -> Result<String, CandidateError> {
-        let mut command = process::clean_command(self.backend.binary());
-        command
-            .env("HOME", &self.owner.short_home)
-            .env("TMPDIR", pool_root(self.candidate).join("tmp"));
-        if let Some(libkrun) = self.backend.libkrun_path() {
-            if let Some(parent) = libkrun.parent() {
-                #[cfg(target_os = "macos")]
-                command.env("DYLD_LIBRARY_PATH", parent);
-                #[cfg(not(target_os = "macos"))]
-                command.env("LD_LIBRARY_PATH", parent);
-            }
-        }
-        if crate::provider::hot_reload::Choice::off(self.owner.hot_reload) {
-            command.env("HACK_VMM_NO_HOT_RELOAD", "1");
-        }
+        let mut command = self.command();
         let arg_refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let output = process::capture(command.args(&arg_refs), MACHINE_COMMAND_TIMEOUT)?;
         if output.status.success() {
@@ -222,13 +218,102 @@ impl<'a> HackVmmCli<'a> {
     }
 }
 
+fn build_command(
+    candidate: &Candidate,
+    owner: &Owner,
+    binary: &Path,
+    libkrun: Option<&Path>,
+) -> std::process::Command {
+    let mut command = process::clean_command(binary);
+    command
+        .env("HOME", &owner.short_home)
+        .env("TMPDIR", pool_root(candidate).join("tmp"));
+    if let Some(libkrun) = libkrun {
+        if let Some(parent) = libkrun.parent() {
+            #[cfg(target_os = "macos")]
+            command.env("DYLD_LIBRARY_PATH", parent);
+            #[cfg(not(target_os = "macos"))]
+            command.env("LD_LIBRARY_PATH", parent);
+        }
+    }
+    if matches!(
+        &owner.network,
+        NetworkIntent::ApprovedHosts { .. } | NetworkIntent::Internet
+    ) {
+        command.env("SMOLVM_EGRESS_FLOOR", "strict");
+    }
+    let policy = owner.reclamation.unwrap_or_default();
+    command
+        .env(
+            "SMOLVM_BALLOON_RECLAIM",
+            if policy.enabled { "1" } else { "0" },
+        )
+        .env(
+            "SMOLVM_IDLE_RECLAIM",
+            policy.idle_minutes.unwrap_or(0).to_string(),
+        );
+    if crate::provider::hot_reload::Choice::off(owner.hot_reload) {
+        command.env("HACK_VMM_NO_HOT_RELOAD", "1");
+    }
+    if let Some(skip) = owner.hot_reload_skip.as_deref() {
+        command.env(crate::provider::hot_reload::PROVIDER_SKIP_SWITCH, skip);
+    }
+    command
+}
+
+fn pinned_template_logical_len(expanded_name: &str) -> Option<u64> {
+    crate::provider::disk_template::PINNED
+        .iter()
+        .find(|template| template.name == expanded_name)
+        .map(|template| template.logical_len)
+}
+
+/// Returns true when this pool has an actual `hack-vmm` machine (`machine.json` created by
+/// `HackVmmCli::create`) whose profile requests a disk strictly smaller than the pinned stock
+/// template (e.g., `Profile::Research` 4 GiB < 20/10 GiB) and `prepare_machine_disks` created
+/// those blank sparse disks at the exact profile sizes without expanding stock templates.
+pub(in crate::provider::lifecycle) fn owns_blank_profile_disks(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> bool {
+    if !vmm_root(candidate)
+        .join("machines")
+        .join(&owner.machine)
+        .join("machine.json")
+        .is_file()
+    {
+        return false;
+    }
+    let storage_bytes = u64::from(owner.profile.storage_gib()) * 1024 * 1024 * 1024;
+    let overlay_bytes = u64::from(owner.profile.overlay_gib()) * 1024 * 1024 * 1024;
+    let storage_skipped = pinned_template_logical_len("storage-template.ext4")
+        .is_some_and(|storage_len| storage_bytes < storage_len);
+    let overlay_skipped = pinned_template_logical_len("overlay-template.ext4")
+        .is_some_and(|overlay_len| overlay_bytes < overlay_len);
+    if !storage_skipped && !overlay_skipped {
+        return false;
+    }
+    let Ok(disk_dir) = owner.real_data_dir(candidate) else {
+        return false;
+    };
+    let disk_has_len = |name: &str, expected: u64| {
+        fs::symlink_metadata(disk_dir.join(name))
+            .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == expected)
+    };
+    (!storage_skipped || disk_has_len("storage.raw", storage_bytes))
+        && (!overlay_skipped || disk_has_len("overlay.raw", overlay_bytes))
+}
+
 /// Ensure `storage.raw` and `overlay.raw` exist in `owner.real_data_dir(candidate)` with
 /// the exact profile byte lengths before launching `hack-vmm machine start`.
 ///
 /// - If both raw disks already exist (e.g. restart of an adopted pool), leaves them untouched.
-/// - Otherwise ensures `$HOME/.smolvm/{storage,overlay}-template.ext4` are expanded from
-///   the verified `*.ext4.zst` inputs (preserving any already-activated prepared-base
-///   templates) and clones/copies them to `storage.raw` / `overlay.raw` at profile size.
+/// - If a disk's profile size is smaller than the compressed template's uncompressed size
+///   (from the zstd frame header or pinned template metadata) and no expanded template exists
+///   yet, skips decompressing that template and atomically creates a blank sparse `0o600` disk
+///   of the exact profile size (the guest agent formats it).
+/// - Otherwise expands missing `*.ext4.zst` templates into `$HOME/.smolvm/*.ext4` in parallel
+///   and clones/copies them to `storage.raw` / `overlay.raw` at profile size.
 fn prepare_machine_disks(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateError> {
     let disk_dir = owner.real_data_dir(candidate)?;
     state::private_directory(&disk_dir)?;
@@ -243,46 +328,223 @@ fn prepare_machine_disks(candidate: &Candidate, owner: &Owner) -> Result<(), Can
     let templates_dir = pool_root(candidate).join("home/.smolvm");
     state::private_directory(&templates_dir)?;
 
-    let targets = [
-        (
-            "storage-template.ext4.zst",
-            "storage-template.ext4",
-            &storage_raw,
-            owner.profile.storage_gib(),
-        ),
-        (
+    let storage_bytes = u64::from(owner.profile.storage_gib()) * 1024 * 1024 * 1024;
+    let overlay_bytes = u64::from(owner.profile.overlay_gib()) * 1024 * 1024 * 1024;
+    let storage_template_len = pinned_template_logical_len("storage-template.ext4");
+    let overlay_template_len = pinned_template_logical_len("overlay-template.ext4");
+
+    std::thread::scope(|scope| {
+        let storage_handle = scope.spawn(|| {
+            prepare_single_disk(
+                &templates_dir,
+                "storage-template.ext4.zst",
+                "storage-template.ext4",
+                &storage_raw,
+                storage_bytes,
+                storage_template_len,
+            )
+        });
+        let overlay_result = prepare_single_disk(
+            &templates_dir,
             "overlay-template.ext4.zst",
             "overlay-template.ext4",
             &overlay_raw,
-            owner.profile.overlay_gib(),
-        ),
-    ];
-
-    for (compressed_name, expanded_name, raw_path, target_gib) in targets {
-        let expanded_path = templates_dir.join(expanded_name);
-        if !expanded_path.try_exists().map_err(state::io)? {
-            let compressed_path = templates_dir.join(compressed_name);
-            if !compressed_path.try_exists().map_err(state::io)? {
-                return Err(CandidateError::new(
-                    "disk_template_missing",
-                    format!(
-                        "Compressed disk template {compressed_name} is missing; cannot prepare VM disks."
-                    ),
-                ));
-            }
-            expand_zst_sparse_atomic(&compressed_path, &expanded_path)?;
-        }
-
-        if !raw_path.try_exists().map_err(state::io)? {
-            let target_bytes = u64::from(target_gib) * 1024 * 1024 * 1024;
-            materialize_disk_from_template(&expanded_path, raw_path, target_bytes)?;
-        }
-    }
-    Ok(())
+            overlay_bytes,
+            overlay_template_len,
+        );
+        let storage_result = storage_handle.join().map_err(|_| {
+            CandidateError::new(
+                "provider_state",
+                "Storage disk preparation worker terminated unexpectedly.",
+            )
+        })?;
+        storage_result?;
+        overlay_result
+    })
 }
 
-/// Atomically decompress a `.zst` ext4 template into a sparse `0o600` file, skipping all-zero
-/// 4 KiB blocks so disk usage stays minimal while preserving exact logical content and length.
+fn prepare_single_disk(
+    templates_dir: &Path,
+    compressed_name: &str,
+    expanded_name: &str,
+    raw_path: &Path,
+    target_bytes: u64,
+    known_template_bytes: Option<u64>,
+) -> Result<(), CandidateError> {
+    if raw_path.try_exists().map_err(state::io)? {
+        return Ok(());
+    }
+    let expanded_path = templates_dir.join(expanded_name);
+    if !expanded_path.try_exists().map_err(state::io)? {
+        let compressed_path = templates_dir.join(compressed_name);
+        if !compressed_path.try_exists().map_err(state::io)? {
+            return Err(CandidateError::new(
+                "disk_template_missing",
+                format!(
+                    "Compressed disk template {compressed_name} is missing; cannot prepare VM disks."
+                ),
+            ));
+        }
+        if zst_frame_content_size(&compressed_path)
+            .or(known_template_bytes)
+            .is_some_and(|template_len| target_bytes < template_len)
+        {
+            return create_blank_sparse_disk_atomic(raw_path, target_bytes);
+        }
+        expand_zst_sparse_atomic(&compressed_path, &expanded_path)?;
+    }
+
+    materialize_disk_from_template(&expanded_path, raw_path, target_bytes)
+}
+
+/// Peek the first zstd frame's declared uncompressed content size without decompressing.
+/// Returns `None` when the header omits content size or cannot be read (callers then
+/// fall back to pinned template metadata or full decompression).
+fn zst_frame_content_size(source: &Path) -> Option<u64> {
+    let mut input = File::open(source).ok()?;
+    let mut frame_decoder = ruzstd::decoding::FrameDecoder::new();
+    frame_decoder.reset(&mut input).ok()?;
+    Some(frame_decoder.content_size()).filter(|&size| size > 0)
+}
+
+/// Atomically create a blank `0o600` sparse disk image of exact byte length `target_bytes`.
+fn create_blank_sparse_disk_atomic(
+    destination: &Path,
+    target_bytes: u64,
+) -> Result<(), CandidateError> {
+    let parent = destination.parent().ok_or_else(|| {
+        CandidateError::new("provider_state", "Disk path has no parent directory.")
+    })?;
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("disk.raw");
+    let temp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&temp);
+
+    let result = (|| -> Result<(), CandidateError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(state::io)?;
+        file.set_len(target_bytes).map_err(state::io)?;
+        file.sync_all().map_err(state::io)?;
+        drop(file);
+        fs::rename(&temp, destination).map_err(state::io)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Fast word-at-a-time check for an all-zero slice without `unsafe` or panics.
+#[inline]
+fn is_all_zero(chunk: &[u8]) -> bool {
+    let mut chunks = chunk.chunks_exact(16);
+    for block in &mut chunks {
+        if let Ok(bytes) = <[u8; 16]>::try_from(block) {
+            if u128::from_ne_bytes(bytes) != 0 {
+                return false;
+            }
+        }
+    }
+    chunks.remainder().iter().all(|&byte| byte == 0)
+}
+
+/// Sparse file writer that coalesces contiguous all-zero 4 KiB pages into a single deferred
+/// `seek(SeekFrom::Current(...))` and contiguous non-zero pages into a single `write_all`.
+struct SparseWriter {
+    file: File,
+    pending_hole_bytes: u64,
+    logical_len: u64,
+    #[cfg(test)]
+    seeks: usize,
+}
+
+impl SparseWriter {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            pending_hole_bytes: 0,
+            logical_len: 0,
+            #[cfg(test)]
+            seeks: 0,
+        }
+    }
+
+    fn write_buffer(&mut self, data: &[u8]) -> Result<(), CandidateError> {
+        let mut run_start: Option<usize> = None;
+        let mut offset = 0_usize;
+        while offset < data.len() {
+            let end = (offset + SPARSE_BLOCK_BYTES).min(data.len());
+            let page = &data[offset..end];
+            if is_all_zero(page) {
+                if let Some(start) = run_start.take() {
+                    self.flush_data(&data[start..offset])?;
+                }
+                self.pending_hole_bytes = self
+                    .pending_hole_bytes
+                    .checked_add(page.len() as u64)
+                    .ok_or_else(|| {
+                        CandidateError::new(
+                            "disk_template_untrusted",
+                            "Decompressed disk template size overflow.",
+                        )
+                    })?;
+            } else if run_start.is_none() {
+                run_start = Some(offset);
+            }
+            offset = end;
+        }
+        if let Some(start) = run_start {
+            self.flush_data(&data[start..data.len()])?;
+        }
+        self.logical_len = self
+            .logical_len
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| {
+                CandidateError::new(
+                    "disk_template_untrusted",
+                    "Decompressed disk template size overflow.",
+                )
+            })?;
+        Ok(())
+    }
+
+    fn flush_data(&mut self, bytes: &[u8]) -> Result<(), CandidateError> {
+        if self.pending_hole_bytes > 0 {
+            let skip = i64::try_from(self.pending_hole_bytes).map_err(|_| {
+                CandidateError::new(
+                    "disk_template_untrusted",
+                    "Decompressed disk template hole offset overflow.",
+                )
+            })?;
+            self.file.seek(SeekFrom::Current(skip)).map_err(state::io)?;
+            #[cfg(test)]
+            {
+                self.seeks += 1;
+            }
+            self.pending_hole_bytes = 0;
+        }
+        self.file.write_all(bytes).map_err(state::io)?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), CandidateError> {
+        self.file.set_len(self.logical_len).map_err(state::io)?;
+        self.file.sync_all().map_err(state::io)?;
+        Ok(())
+    }
+}
+
+/// Atomically decompress a `.zst` ext4 template into a sparse `0o600` file, coalescing
+/// contiguous all-zero 4 KiB pages into deferred holes so disk usage and syscall overhead
+/// stay minimal while preserving exact logical content and length.
 fn expand_zst_sparse_atomic(source: &Path, destination: &Path) -> Result<(), CandidateError> {
     let parent = destination.parent().ok_or_else(|| {
         CandidateError::new("provider_state", "Template path has no parent directory.")
@@ -295,47 +557,48 @@ fn expand_zst_sparse_atomic(source: &Path, destination: &Path) -> Result<(), Can
     let _ = fs::remove_file(&temp);
 
     let result = (|| -> Result<(), CandidateError> {
-        let input = File::open(source).map_err(state::io)?;
+        let input = BufReader::with_capacity(
+            DECOMPRESS_BUFFER_BYTES,
+            File::open(source).map_err(state::io)?,
+        );
         let mut decoder = ruzstd::decoding::StreamingDecoder::new(input).map_err(|error| {
             CandidateError::new(
                 "disk_template_untrusted",
                 format!("Failed to decode compressed disk template {file_name}: {error}"),
             )
         })?;
-        let mut output = OpenOptions::new()
+        let output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temp)
             .map_err(state::io)?;
+        let mut writer = SparseWriter::new(output);
+        let mut buf = vec![0_u8; DECOMPRESS_BUFFER_BYTES];
 
-        let mut buf = [0_u8; SPARSE_BLOCK_BYTES];
-        let mut filled = 0_usize;
-        let mut logical_len = 0_u64;
         loop {
-            let read = decoder.read(&mut buf[filled..]).map_err(|error| {
-                CandidateError::new(
-                    "disk_template_untrusted",
-                    format!("Failed while decompressing disk template {file_name}: {error}"),
-                )
-            })?;
-            if read == 0 {
-                if filled > 0 {
-                    write_sparse_chunk(&mut output, &buf[..filled], logical_len)?;
-                    logical_len += filled as u64;
+            let mut filled = 0_usize;
+            while filled < buf.len() {
+                let read = decoder.read(&mut buf[filled..]).map_err(|error| {
+                    CandidateError::new(
+                        "disk_template_untrusted",
+                        format!("Failed while decompressing disk template {file_name}: {error}"),
+                    )
+                })?;
+                if read == 0 {
+                    break;
                 }
+                filled += read;
+            }
+            if filled == 0 {
                 break;
             }
-            filled += read;
-            if filled == buf.len() {
-                write_sparse_chunk(&mut output, &buf, logical_len)?;
-                logical_len += buf.len() as u64;
-                filled = 0;
+            writer.write_buffer(&buf[..filled])?;
+            if filled < buf.len() {
+                break;
             }
         }
-        output.set_len(logical_len).map_err(state::io)?;
-        output.sync_all().map_err(state::io)?;
-        drop(output);
+        writer.finish()?;
         fs::rename(&temp, destination).map_err(state::io)?;
         Ok(())
     })();
@@ -344,14 +607,6 @@ fn expand_zst_sparse_atomic(source: &Path, destination: &Path) -> Result<(), Can
         let _ = fs::remove_file(&temp);
     }
     result
-}
-
-fn write_sparse_chunk(output: &mut File, chunk: &[u8], offset: u64) -> Result<(), CandidateError> {
-    if chunk.iter().any(|&byte| byte != 0) {
-        output.seek(SeekFrom::Start(offset)).map_err(state::io)?;
-        output.write_all(chunk).map_err(state::io)?;
-    }
-    Ok(())
 }
 
 /// Clone (APFS CoW) or sparse-copy `template` to `destination` atomically with mode `0o600`
@@ -367,6 +622,10 @@ fn materialize_disk_from_template(
     destination: &Path,
     target_bytes: u64,
 ) -> Result<(), CandidateError> {
+    let template_len = fs::metadata(template).map_err(state::io)?.len();
+    if target_bytes < template_len {
+        return create_blank_sparse_disk_atomic(destination, target_bytes);
+    }
     let parent = destination.parent().ok_or_else(|| {
         CandidateError::new("provider_state", "Disk path has no parent directory.")
     })?;
@@ -378,33 +637,22 @@ fn materialize_disk_from_template(
     let _ = fs::remove_file(&temp);
 
     let result = (|| -> Result<(), CandidateError> {
-        let template_len = fs::metadata(template).map_err(state::io)?.len();
-        if target_bytes < template_len {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-                .map_err(state::io)?;
-            file.set_len(target_bytes).map_err(state::io)?;
-            file.sync_all().map_err(state::io)?;
-        } else {
-            if crate::provider::prepared_base::clone_file(template, &temp).is_err() {
-                let _ = fs::remove_file(&temp);
-                sparse_copy_file(template, &temp)?;
-            }
-            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).map_err(state::io)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&temp)
-                .map_err(state::io)?;
-            let current_len = file.metadata().map_err(state::io)?.len();
-            if current_len != target_bytes {
-                file.set_len(target_bytes).map_err(state::io)?;
-            }
-            file.sync_all().map_err(state::io)?;
+        if crate::provider::prepared_base::clone_file(template, &temp).is_err() {
+            let _ = fs::remove_file(&temp);
+            sparse_copy_file(template, &temp)?;
         }
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).map_err(state::io)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&temp)
+            .map_err(state::io)?;
+        let current_len = file.metadata().map_err(state::io)?.len();
+        if current_len != target_bytes {
+            file.set_len(target_bytes).map_err(state::io)?;
+        }
+        file.sync_all().map_err(state::io)?;
+        drop(file);
         fs::rename(&temp, destination).map_err(state::io)?;
         Ok(())
     })();
@@ -416,26 +664,36 @@ fn materialize_disk_from_template(
 }
 
 fn sparse_copy_file(source: &Path, destination: &Path) -> Result<(), CandidateError> {
-    let mut input = File::open(source).map_err(state::io)?;
-    let mut output = OpenOptions::new()
+    let mut input = BufReader::with_capacity(
+        DECOMPRESS_BUFFER_BYTES,
+        File::open(source).map_err(state::io)?,
+    );
+    let output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(destination)
         .map_err(state::io)?;
-    let mut buf = [0_u8; SPARSE_BLOCK_BYTES];
-    let mut offset = 0_u64;
+    let mut writer = SparseWriter::new(output);
+    let mut buf = vec![0_u8; DECOMPRESS_BUFFER_BYTES];
     loop {
-        let read = input.read(&mut buf).map_err(state::io)?;
-        if read == 0 {
+        let mut filled = 0_usize;
+        while filled < buf.len() {
+            let read = input.read(&mut buf[filled..]).map_err(state::io)?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
             break;
         }
-        write_sparse_chunk(&mut output, &buf[..read], offset)?;
-        offset += read as u64;
+        writer.write_buffer(&buf[..filled])?;
+        if filled < buf.len() {
+            break;
+        }
     }
-    output.set_len(offset).map_err(state::io)?;
-    output.sync_all().map_err(state::io)?;
-    Ok(())
+    writer.finish()
 }
 
 impl VmBackend for HackVmmCli<'_> {
@@ -928,5 +1186,272 @@ mod tests {
         );
 
         fs::remove_dir_all(&checkout).unwrap();
+    }
+
+    #[test]
+    fn hack_vmm_command_forwards_reclamation_and_strict_egress_env() {
+        let candidate = Candidate::discover(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let mut owner: Owner = serde_json::from_value(json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "stopped", "process": null,
+            "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+
+        for intent in [
+            NetworkIntent::Isolated,
+            NetworkIntent::HostGateway,
+            NetworkIntent::Internet,
+            NetworkIntent::approved_hosts(vec!["registry.example.com".into()]).unwrap(),
+        ] {
+            let strict = matches!(
+                &intent,
+                NetworkIntent::ApprovedHosts { .. } | NetworkIntent::Internet
+            );
+            owner.network = intent;
+            let cmd = build_command(
+                &candidate,
+                &owner,
+                Path::new("/tmp/hack-vmm"),
+                Some(Path::new("/tmp/lib/libkrun.dylib")),
+            );
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(
+                env.get(std::ffi::OsStr::new("SMOLVM_EGRESS_FLOOR"))
+                    .copied()
+                    .flatten(),
+                strict.then_some(std::ffi::OsStr::new("strict"))
+            );
+        }
+
+        for policy in [
+            state::ReclamationPolicy::default(),
+            state::ReclamationPolicy {
+                enabled: false,
+                idle_minutes: None,
+            },
+            state::ReclamationPolicy {
+                enabled: true,
+                idle_minutes: Some(5),
+            },
+        ] {
+            owner.reclamation = Some(policy);
+            let cmd = build_command(&candidate, &owner, Path::new("/tmp/hack-vmm"), None);
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(
+                env[std::ffi::OsStr::new("SMOLVM_BALLOON_RECLAIM")],
+                Some(std::ffi::OsStr::new(if policy.enabled { "1" } else { "0" }))
+            );
+            let expected_idle = policy.idle_minutes.unwrap_or(0).to_string();
+            assert_eq!(
+                env[std::ffi::OsStr::new("SMOLVM_IDLE_RECLAIM")],
+                Some(std::ffi::OsStr::new(expected_idle.as_str()))
+            );
+            assert!(
+                !env.contains_key(std::ffi::OsStr::new(
+                    crate::provider::hot_reload::PROVIDER_SKIP_SWITCH
+                )),
+                "skip override must be absent when owner.hot_reload_skip is None"
+            );
+        }
+
+        owner.hot_reload_skip = Some("/build,target,!apps/web/dist".into());
+        let cmd = build_command(&candidate, &owner, Path::new("/tmp/hack-vmm"), None);
+        let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new(
+                crate::provider::hot_reload::PROVIDER_SKIP_SWITCH
+            ))
+            .copied()
+            .flatten(),
+            Some(std::ffi::OsStr::new("/build,target,!apps/web/dist"))
+        );
+    }
+
+    #[test]
+    fn expand_zst_sparse_atomic_coalesces_holes_and_preserves_exact_content() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-zst-sparse-{}-{}",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Span > 2 MiB (multiple DECOMPRESS_BUFFER_BYTES buffers) with:
+        // - leading zero hole across buffer 0
+        // - non-zero run spanning across a 1 MiB buffer boundary
+        // - huge middle zero hole spanning across buffer 1 -> buffer 2
+        // - trailing non-4KiB-aligned tail with non-zero bytes
+        let total_len = 2 * DECOMPRESS_BUFFER_BYTES + 6000;
+        let mut raw = vec![0_u8; total_len];
+        raw[SPARSE_BLOCK_BYTES * 3..SPARSE_BLOCK_BYTES * 3 + 128].fill(0xA5);
+        // Span the 1 MiB boundary cleanly
+        raw[DECOMPRESS_BUFFER_BYTES - SPARSE_BLOCK_BYTES..DECOMPRESS_BUFFER_BYTES + 512].fill(0x5C);
+        // Non-zero tail in partial final page
+        raw[total_len - 17..total_len].copy_from_slice(b"sparse-tail-bytes");
+
+        let compressed = compress_to_vec(raw.as_slice(), CompressionLevel::Fastest);
+        let zst_path = dir.join("disk-template.ext4.zst");
+        let ext4_path = dir.join("disk-template.ext4");
+        fs::write(&zst_path, &compressed).unwrap();
+
+        // ruzstd::encoding::compress_to_vec omits Frame_Content_Size in the header.
+        assert_eq!(zst_frame_content_size(&zst_path), None);
+
+        // Verify zst_frame_content_size reads an explicit RFC 8878 8-byte Frame_Content_Size header.
+        let header_zst = dir.join("with-fcs.ext4.zst");
+        let mut frame_with_fcs = Vec::with_capacity(16);
+        frame_with_fcs.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // Zstd magic
+        frame_with_fcs.push(0xE0); // FCS_Field_Size=3 (8 bytes), Single_Segment_Flag=1
+        frame_with_fcs.extend_from_slice(&(total_len as u64).to_le_bytes());
+        frame_with_fcs.extend_from_slice(&[0x01, 0x00, 0x00]); // empty last raw block
+        fs::write(&header_zst, &frame_with_fcs).unwrap();
+        assert_eq!(zst_frame_content_size(&header_zst), Some(total_len as u64));
+
+        expand_zst_sparse_atomic(&zst_path, &ext4_path).unwrap();
+
+        let meta = fs::metadata(&ext4_path).unwrap();
+        assert_eq!(meta.len(), total_len as u64);
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let actual = fs::read(&ext4_path).unwrap();
+        assert_eq!(actual, raw);
+
+        // Verify SparseWriter coalesces thousands of contiguous zero 4 KiB pages into a
+        // single seek() per non-zero run AND creates an actually sparse file on APFS
+        // (APFS eagerly materializes holes smaller than ~16 MiB).
+        let big_sparse_path = dir.join("big-sparse.raw");
+        let big_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&big_sparse_path)
+            .unwrap();
+        let mut writer = SparseWriter::new(big_file);
+        let zero_meg = vec![0_u8; DECOMPRESS_BUFFER_BYTES];
+        let mut data_meg = vec![0_u8; DECOMPRESS_BUFFER_BYTES];
+        data_meg[..64].fill(0xAB);
+        // 18 MiB leading hole -> 1 MiB chunk with 1 non-zero page -> 18 MiB middle hole -> 1 non-zero page
+        for _ in 0..18 {
+            writer.write_buffer(&zero_meg).unwrap();
+        }
+        writer.write_buffer(&data_meg).unwrap();
+        for _ in 0..18 {
+            writer.write_buffer(&zero_meg).unwrap();
+        }
+        writer
+            .write_buffer(&data_meg[..SPARSE_BLOCK_BYTES])
+            .unwrap();
+        // 9,216+ contiguous zero pages collapsed into just 2 seek() syscalls!
+        assert_eq!(writer.seeks, 2);
+        writer.finish().unwrap();
+        let big_meta = fs::metadata(&big_sparse_path).unwrap();
+        let expected_big_len = (37 * DECOMPRESS_BUFFER_BYTES + SPARSE_BLOCK_BYTES) as u64;
+        assert_eq!(big_meta.len(), expected_big_len);
+        assert!(
+            big_meta.blocks() * 512 < 1024 * 1024,
+            "expected sparse allocation (< 1 MiB), got {} allocated bytes for {} logical bytes",
+            big_meta.blocks() * 512,
+            expected_big_len
+        );
+
+        // Also test all-zero file (single trailing hole only).
+        let zeros = vec![0_u8; DECOMPRESS_BUFFER_BYTES + 8192];
+        let zero_zst = dir.join("zero.ext4.zst");
+        let zero_ext4 = dir.join("zero.ext4");
+        fs::write(
+            &zero_zst,
+            compress_to_vec(zeros.as_slice(), CompressionLevel::Fastest),
+        )
+        .unwrap();
+        expand_zst_sparse_atomic(&zero_zst, &zero_ext4).unwrap();
+        assert_eq!(fs::metadata(&zero_ext4).unwrap().len(), zeros.len() as u64);
+        assert_eq!(fs::read(&zero_ext4).unwrap(), zeros);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prepare_single_disk_skips_decompressing_template_larger_than_target() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-skip-template-{}-{}",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        let templates_dir = dir.join("templates");
+        let disks_dir = dir.join("disks");
+        fs::create_dir_all(&templates_dir).unwrap();
+        fs::create_dir_all(&disks_dir).unwrap();
+
+        // 1) Skip via explicit zstd Frame_Content_Size header (without pinned fallback).
+        let mut fcs_template = Vec::with_capacity(16);
+        fcs_template.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        fcs_template.push(0xE0); // 8-byte Frame_Content_Size, single segment
+        fcs_template.extend_from_slice(&(20_u64 * 1024 * 1024 * 1024).to_le_bytes());
+        fcs_template.extend_from_slice(&[0x01, 0x00, 0x00]);
+        fs::write(
+            templates_dir.join("overlay-template.ext4.zst"),
+            &fcs_template,
+        )
+        .unwrap();
+
+        let overlay_raw = disks_dir.join("overlay.raw");
+        let target_bytes = 64 * 1024;
+        prepare_single_disk(
+            &templates_dir,
+            "overlay-template.ext4.zst",
+            "overlay-template.ext4",
+            &overlay_raw,
+            target_bytes,
+            None,
+        )
+        .unwrap();
+        assert!(!templates_dir.join("overlay-template.ext4").exists());
+        assert_eq!(fs::metadata(&overlay_raw).unwrap().len(), target_bytes);
+
+        // 2) Skip via known_template_bytes fallback when zstd header omits Frame_Content_Size.
+        let template_len = 2 * 1024 * 1024_u64;
+        let template_raw = vec![0_u8; template_len as usize];
+        let compressed = compress_to_vec(template_raw.as_slice(), CompressionLevel::Fastest);
+        fs::write(templates_dir.join("storage-template.ext4.zst"), &compressed).unwrap();
+
+        let raw_path = disks_dir.join("storage.raw");
+        prepare_single_disk(
+            &templates_dir,
+            "storage-template.ext4.zst",
+            "storage-template.ext4",
+            &raw_path,
+            target_bytes,
+            Some(template_len),
+        )
+        .unwrap();
+
+        // Expanded template must NOT have been decompressed, and raw disk must be exact size.
+        assert!(!templates_dir.join("storage-template.ext4").exists());
+        let meta = fs::metadata(&raw_path).unwrap();
+        assert_eq!(meta.len(), target_bytes);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        // 3) When target >= template size, template IS decompressed and materialized.
+        let big_raw_path = disks_dir.join("big-storage.raw");
+        let big_target = 3 * 1024 * 1024;
+        prepare_single_disk(
+            &templates_dir,
+            "storage-template.ext4.zst",
+            "storage-template.ext4",
+            &big_raw_path,
+            big_target,
+            Some(template_len),
+        )
+        .unwrap();
+        assert!(templates_dir.join("storage-template.ext4").exists());
+        assert_eq!(fs::metadata(&big_raw_path).unwrap().len(), big_target);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

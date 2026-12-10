@@ -2129,7 +2129,7 @@ allows cleanup to retry after each commit. The missing-receipt control fails
 `CleanupAdmitsRestore` at `Refuse` after cleanup finished and compute is absent.
 The reachability control reaches
 `Restore` after both IDs match and compute is absent. See the
-[source mapping and state chart](../../../docs/reference/v5-model-coverage.md#cleanup-identity-after-an-unacknowledged-create-hack-2628).
+[source mapping and state chart](../../../docs/reference/v5-model-coverage.md#cleanup-identity-after-an-unacknowledged-create).
 
 ## Down after a lost foreground
 

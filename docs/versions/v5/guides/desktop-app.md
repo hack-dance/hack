@@ -215,6 +215,32 @@ upgrade.
 The app never runs a whole `hack upgrade apply` on its own. See
 [Upgrade from v4](../upgrade.md).
 
+## Menu bar app (macOS)
+
+On macOS, `Hack Desktop.app` bundles a small native status-item helper
+(`HackMenuBar.app`) that can stay in your menu bar without keeping the full
+window open. Start it with:
+
+```sh
+hack desktop --menubar
+```
+
+It follows the same boundary as Hack Desktop: it reads `hackd` over the
+read-only Unix socket (using long-poll updates when `hackd` is running, or a
+10-second check when `hackd` is off), runs the selected `hack` CLI for every
+action, and stores no credentials or extra project state.
+
+- **Status icon** — dim when `hackd` is off, solid when idle, shows the running
+  count when projects are up, and adds a red dot when a project fails or the
+  runtime needs attention.
+- **Popover actions** — open Hack Desktop (`⌘O`), start/stop/open/view logs for
+  projects, start/restart/stop `hackd` or open its log file, toggle opt-in
+  **Start at login** (`SMAppService`), and quit the menu bar helper (`⌘Q`)
+  without stopping `hackd` or running projects.
+- **Linux** — no system tray is bundled on Linux yet. `hack desktop` opens Hack
+  Desktop on Linux, and `hack desktop --menubar` reports that the menu bar
+  helper is macOS-only.
+
 ## What it never does
 
 - It never runs a repair, an upgrade step or an update on its own. Doctor

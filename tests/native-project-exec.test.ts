@@ -776,3 +776,40 @@ test("ordinary exec observes and pins a same-run container replacement completin
     truncated: false,
   });
 });
+
+test("HACK-3262: graph_service_exec_not_run releases a background command slot and is retryable", async () => {
+  const marker = join(
+    await realpath(await mkdtemp(join(tmpdir(), "native-exec-not-run-"))),
+    "exit-confirmed"
+  );
+  roots.push(join(marker, ".."));
+  const previous = process.env[NATIVE_EXIT_CONFIRMED_ENV];
+  process.env[NATIVE_EXIT_CONFIRMED_ENV] = marker;
+  try {
+    const opts = await fixture();
+    await expect(
+      nativeProjectExec({
+        ...opts,
+        service: "web",
+        argv: ["true"],
+        onLeaseWait: () => undefined,
+        invoke: async (request) => {
+          if (request.args[1] === "status") {
+            return snapshot();
+          }
+          if (request.args[1] === "refresh-dependencies") {
+            return refreshed();
+          }
+          throw new NativeRuntimeRequestError({
+            message:
+              "Service exec stopped before the command ran: creating the exec instance failed. No request was replayed; it is safe to retry.",
+            nativeCode: "graph_service_exec_not_run",
+          });
+        },
+      })
+    ).rejects.toThrow("safe to retry");
+    expect(await lstat(marker).catch(() => null)).not.toBeNull();
+  } finally {
+    restoreEnv(NATIVE_EXIT_CONFIRMED_ENV, previous);
+  }
+});

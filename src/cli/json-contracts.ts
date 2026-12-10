@@ -46,6 +46,7 @@ export const JSON_COMMAND_SHAPES = {
   "daemon stop": "schema-envelope",
   "daemon restart": "schema-envelope",
   "daemon install": "schema-envelope",
+  desktop: "schema-envelope",
   "dispatch run": "legacy-object",
   "dispatch status": "legacy-object",
   "dispatch logs": "legacy-object",
@@ -143,6 +144,7 @@ export const SCHEMA_JSON_VARIANTS = [
   { command: "data export", flags: [], schema: "hack.data-export.v1" },
   { command: "data import", flags: [], schema: "hack.data-import.v1" },
   { command: "data cleanup", flags: [], schema: "hack.data-cleanup.v1" },
+  { command: "desktop", flags: [], schema: MACHINE_SCHEMAS.desktop },
   {
     command: "projects",
     flags: ["--observe"],

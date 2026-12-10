@@ -230,9 +230,7 @@ test("removeDotEnvKey keeps mode 0600 on the rewritten file", async () => {
   });
   expect(result.changed).toBe(true);
   expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
-  expect(await readFile(project.envFile, "utf8")).toBe(
-    `${GENERATED_ENV_FILE_HEADER}KEEP=1\n`
-  );
+  expect(await readFile(project.envFile, "utf8")).toBe("KEEP=1\n");
 });
 
 test("negative control: a symlinked .hack/.env is refused without reading or writing its target", async () => {
@@ -484,8 +482,32 @@ test("a set whose unlocked read races another writer's atomic replace keeps both
   }
   expect(racing.calls()).toBeGreaterThan(1);
   expect(await readFile(project.envFile, "utf8")).toBe(
-    `${GENERATED_ENV_FILE_HEADER}OTHER=2\nPRESET=1\n${SENTINEL_KEY}=${SENTINEL_VALUE}\n`
+    `OTHER=2\nPRESET=1\n${SENTINEL_KEY}=${SENTINEL_VALUE}\n`
   );
+  expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
+});
+
+test("legacy .hack/.env set and unset preserve exact dotenv bytes without the generated header (HACK-3259)", async () => {
+  const project = await createProject();
+  await writeFile(project.envFile, "KEEP=preserved\nREMOVE=temp\n", {
+    mode: 0o600,
+  });
+
+  await upsertDotEnvValue({
+    envFile: project.envFile,
+    key: "ADDED",
+    value: "ok",
+  });
+  expect(await readFile(project.envFile, "utf8")).toBe(
+    "ADDED=ok\nKEEP=preserved\nREMOVE=temp\n"
+  );
+  expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
+
+  await removeDotEnvKey({ envFile: project.envFile, key: "REMOVE" });
+  await removeDotEnvKey({ envFile: project.envFile, key: "ADDED" });
+  const finalText = await readFile(project.envFile, "utf8");
+  expect(finalText).toBe("KEEP=preserved\n");
+  expect(finalText).not.toContain(GENERATED_ENV_FILE_HEADER);
   expect((await stat(project.envFile)).mode & 0o777).toBe(0o600);
 });
 

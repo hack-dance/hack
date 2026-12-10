@@ -1891,10 +1891,12 @@ A fresh boot also starts one best-effort job in the guest
 background mode, after the engine answers and before the pool is recorded as running. It
 does two things. It sets the guest kernel's free page reporting to 16 KiB blocks (order
 2) instead of the default 2 MiB, so freed memory in smaller pieces is handed back to the
-host. And it compacts guest memory once, after the guest has been quiet for six
-15-second windows in a row (90 s, each under 15% of one CPU busy), giving up after 15
-minutes. The wait is longer than the provider agent's own page-cache trim, which needs
-one quiet minute, so the compaction comes after it.
+host. And it compacts guest memory after the guest has been quiet for seven 10-second
+windows in a row (70 s, each under 15% of one CPU busy), giving up on a busy cycle after
+10 minutes, then sleeps in 60-second idle-watch intervals and re-arms compaction after
+later activity settles back into quiet windows. The 70 s wait is longer than both the
+provider agent's own page-cache trim (one quiet minute) and the 15-second post-down
+cache-drop debounce, so compaction comes after them.
 Neither setting returns memory alone on this runtime; together they do. Boot does
 not wait for the job and ignores its result: a guest kernel without either setting, a
 refused write or a guest that never goes quiet is recorded and nothing fails. It runs at
@@ -2003,6 +2005,18 @@ waits for the scan and hot reload works; above it the boot does not wait and hot
   whatever the size; `off` drops them whatever the size. The CLI gives runtime subprocesses
   a closed environment, so it hands this setting to `runtime up` explicitly and refuses
   a mistyped value itself, before the runtime starts.
+- **Tuning the skip list.** `hack-vmm`'s host watcher skips VCS metadata, package dependency
+  trees and framework caches by default (`.git`, `node_modules`, `.next`, `.turbo`, `.vite`,
+  `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.cache`, `.bun`, `.DS_Store`, and editor swap
+  files), while keeping `build`, `dist` and `target` active. Projects can tune the list per
+  share via `.hack/hot-reload-ignore` (regular file, up to 64 KiB, opened without following
+  symlinks, one literal rule per line, `#` comments allowed) or pool-wide via
+  `HACK_NATIVE_HOT_RELOAD_SKIP` (comma-separated rules validated fail-closed at `runtime up`,
+  recorded on `owner.hot_reload_skip`, and forwarded to `hack-vmm` as `HACK_VMM_HOT_RELOAD_SKIP`).
+  A bare folder name matches at any depth (`target`), a leading `/` or `./` or internal `/`
+  anchors to the share root (`/build`, `apps/web/dist`), and a leading `!` re-enables hot
+  reload for matching paths (`!.cache/generated`). Last matching rule wins across defaults,
+  `.hack/hot-reload-ignore`, and `HACK_NATIVE_HOT_RELOAD_SKIP`.
 - **The record.** The choice is made at every boot and written to the owner receipt
   (`hot_reload`) only when it is not the plain default: off, or forced on over a large share.
   `lifecycle::command` sets the provider's switch on every invocation from that record.

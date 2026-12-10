@@ -898,6 +898,11 @@ pub struct Owner {
     /// at every boot, and applied to every provider invocation while it stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_reload: Option<super::hot_reload::Choice>,
+    /// Optional validated comma-separated hot-reload skip/include rules
+    /// (`HACK_NATIVE_HOT_RELOAD_SKIP`) forwarded to `hack-vmm` for this boot. Absent when
+    /// unset so receipts without custom skip rules keep identical bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_reload_skip: Option<String>,
 }
 
 /// The engine identity of the boot whose `down` completed cleanly.
@@ -1428,6 +1433,7 @@ impl Owner {
             reclamation: None,
             clean_stop: None,
             hot_reload: None,
+            hot_reload_skip: None,
             daemon_pid: None,
             daemon_start: None,
             rootfs_digest: None,

@@ -34,16 +34,17 @@ use crate::{
     machine::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
         MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, connect_ready_agent,
-        library_path_env_var, now_unix_ms, process_start_token, read_bounded_json_file,
-        remove_owned_stale_socket, spawn_detached_worker, startup_interrupted,
-        validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
-        validate_unix_socket_path, verify_process_alive, wait_or_terminate_verified_process,
+        is_worker_live, library_path_env_var, now_unix_ms, process_start_token,
+        read_bounded_json_file, remove_owned_stale_socket, spawn_detached_worker,
+        startup_interrupted, validate_absolute_guest_path, validate_absolute_host_path,
+        validate_machine_name, validate_unix_socket_path, verify_process_alive,
+        wait_for_unverified_worker_exit, wait_or_terminate_verified_process,
         with_ready_agent_session, write_atomic_json_file,
     },
 };
 use hack_vm_protocol::{
     CAP_BOOTSTRAP, CAP_CONTAINER, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
-    client::{ContainerExecSpec, ContainerStartSpec, Session},
+    client::{ContainerExecSpec, ContainerStartSpec, GuestClient, Session},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,12 +52,15 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::PermissionsExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -90,9 +94,21 @@ const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 /// Global termination flag toggled by the async-signal-safe SIGTERM/SIGINT handler in
 /// `--internal-vmm-port-proxy`.
 static PORT_PROXY_STOP: AtomicBool = AtomicBool::new(false);
+/// Nonblocking wakeup pipe write descriptor signaled by `handle_port_proxy_signal` so the
+/// blocking `poll(2)` accept loop exits immediately without idle wakeups.
+static PORT_PROXY_WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_port_proxy_signal(_sig: libc::c_int) {
     PORT_PROXY_STOP.store(true, Ordering::SeqCst);
+    let fd = PORT_PROXY_WAKE_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is POSIX async-signal-safe; `fd` is a nonblocking pipe write end
+        // whose atomic slot is cleared back to `-1` before close by `SignalWakeGuard`.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
 }
 
 const fn default_stack_cpus() -> u8 {
@@ -286,6 +302,18 @@ pub struct StackState {
     pub service_order: Vec<String>,
     pub services: Vec<StackServiceState>,
     pub forwards: Vec<BoundForward>,
+    /// True while `stack up` is still in flight (before final readiness and
+    /// state persistence). Abandoned provisional workers are recovered under
+    /// `.stack.lock` by subsequent `stack up` calls rather than blocking with
+    /// `stack_running`.
+    #[serde(default)]
+    pub provisional: bool,
+}
+
+impl StackState {
+    pub(crate) fn is_provisional(&self) -> bool {
+        self.provisional || self.boot_uuid.is_empty()
+    }
 }
 
 /// Options for [`stack_up`].
@@ -900,6 +928,62 @@ fn splice_tcp_and_unix(mut tcp: TcpStream, uds_path: &Path) {
     let _ = t2u.join();
 }
 
+fn create_wakeup_pipe() -> Result<(OwnedFd, OwnedFd), VmmError> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is valid writable storage for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(VmmError::Io {
+            context: "creating port-proxy shutdown wakeup pipe",
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two freshly owned descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe(2)` succeeded and returned two freshly owned descriptors.
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        // SAFETY: `fd` is a live pipe descriptor owned by this function.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+        {
+            return Err(VmmError::Io {
+                context: "configuring port-proxy shutdown wakeup pipe",
+                source: io::Error::last_os_error(),
+            });
+        }
+    }
+    Ok((read_fd, write_fd))
+}
+
+struct SignalWakeGuard {
+    registered: bool,
+    _write_fd: OwnedFd,
+}
+
+impl SignalWakeGuard {
+    fn new(write_fd: OwnedFd, register_signal_wake: bool) -> Self {
+        if register_signal_wake {
+            PORT_PROXY_WAKE_WRITE_FD.store(write_fd.as_raw_fd(), Ordering::Release);
+        }
+        Self {
+            registered: register_signal_wake,
+            _write_fd: write_fd,
+        }
+    }
+}
+
+impl Drop for SignalWakeGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            // Clear the global descriptor BEFORE `_write_fd` closes so the signal handler
+            // never writes to a closed or reused descriptor.
+            PORT_PROXY_WAKE_WRITE_FD.store(-1, Ordering::Release);
+        }
+    }
+}
+
 /// Bind all configured `127.0.0.1:<host_port>` listeners, publish `ready_path` atomically,
 /// and proxy accepted TCP streams to each corresponding `libkrun` vsock Unix socket until
 /// `stop_flag` becomes true.
@@ -907,6 +991,18 @@ pub fn run_port_proxy_loop(
     spec: &ProxySpec,
     ready_path: &Path,
     stop_flag: &Arc<AtomicBool>,
+) -> Result<(), VmmError> {
+    // External callers toggle `stop_flag` directly without signaling the wakeup pipe,
+    // so bound `poll(2)` wait to 50ms while keeping accept latency event-driven (0ms).
+    run_port_proxy_loop_inner(spec, ready_path, stop_flag, 50, false)
+}
+
+fn run_port_proxy_loop_inner(
+    spec: &ProxySpec,
+    ready_path: &Path,
+    stop_flag: &Arc<AtomicBool>,
+    poll_timeout_ms: libc::c_int,
+    register_signal_wake: bool,
 ) -> Result<(), VmmError> {
     let mut listeners: Vec<(TcpListener, PathBuf)> = Vec::with_capacity(spec.bindings.len());
     let mut bound: Vec<BoundForward> = Vec::with_capacity(spec.bindings.len());
@@ -940,8 +1036,16 @@ pub fn run_port_proxy_loop(
         listeners.push((listener, entry.host_socket_path.clone()));
     }
 
+    let (wake_read, wake_write) = create_wakeup_pipe()?;
+    let _wake_guard = SignalWakeGuard::new(wake_write, register_signal_wake);
+
     let pid = std::process::id();
-    let start_token = process_start_token(pid).unwrap_or(0);
+    let Some(start_token) = process_start_token(pid).filter(|&tok| tok != 0) else {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!("unable to resolve non-zero kernel start token for port-proxy pid {pid}"),
+        ));
+    };
     let report = ProxyReadyReport {
         pid,
         start_token,
@@ -949,13 +1053,67 @@ pub fn run_port_proxy_loop(
     };
     write_atomic_json_file(ready_path, &report, 0o600)?;
 
+    let wake_index = listeners.len();
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(listeners.len() + 1);
+    for (listener, _) in &listeners {
+        pfds.push(libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    pfds.push(libc::pollfd {
+        fd: wake_read.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+
     while !stop_flag.load(Ordering::SeqCst) && !PORT_PROXY_STOP.load(Ordering::SeqCst) {
-        let mut accepted_any = false;
-        for (listener, uds_path) in &listeners {
+        for pfd in &mut pfds {
+            pfd.revents = 0;
+        }
+        // SAFETY: All listener fds and `wake_read` remain owned and live across `poll(2)`.
+        let ready = unsafe {
+            libc::poll(
+                pfds.as_mut_ptr(),
+                pfds.len() as libc::nfds_t,
+                poll_timeout_ms,
+            )
+        };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "polling stack port-proxy listeners",
+                source: err,
+            });
+        }
+        if ready == 0 {
+            continue;
+        }
+        if (pfds[wake_index].revents & libc::POLLIN) != 0 {
+            let mut drain = [0u8; 64];
+            // SAFETY: `wake_read` is a live nonblocking pipe descriptor.
+            unsafe {
+                let _ = libc::read(
+                    wake_read.as_raw_fd(),
+                    drain.as_mut_ptr().cast(),
+                    drain.len(),
+                );
+            }
+            continue;
+        }
+        for (idx, (listener, uds_path)) in listeners.iter().enumerate() {
+            if (pfds[idx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) == 0 {
+                continue;
+            }
             loop {
                 match listener.accept() {
                     Ok((tcp, _peer)) => {
-                        accepted_any = true;
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_nodelay(true);
                         let target = uds_path.clone();
                         let _ = thread::Builder::new()
                             .name("stack-port-splice".to_owned())
@@ -966,9 +1124,6 @@ pub fn run_port_proxy_loop(
                     Err(_) => break,
                 }
             }
-        }
-        if !accepted_any {
-            thread::sleep(Duration::from_millis(15));
         }
     }
 
@@ -981,8 +1136,8 @@ pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmErro
     let _ = validate_absolute_host_path("ready", ready_path)?;
     PORT_PROXY_STOP.store(false, Ordering::SeqCst);
 
-    // SAFETY: `handle_port_proxy_signal` only calls `AtomicBool::store`, which is
-    // strictly async-signal-safe.
+    // SAFETY: `handle_port_proxy_signal` only touches atomics and calls async-signal-safe
+    // `write(2)` on a nonblocking pipe write fd.
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -1000,7 +1155,9 @@ pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmErro
         "reading stack port-proxy spec",
     )?;
     let stop_flag = Arc::new(AtomicBool::new(false));
-    run_port_proxy_loop(&spec, ready_path, &stop_flag)
+    // Production proxy blocks indefinitely in `poll(2)` with zero idle wakeups;
+    // SIGTERM/SIGINT wakes `poll(2)` immediately through the shutdown pipe.
+    run_port_proxy_loop_inner(&spec, ready_path, &stop_flag, -1, true)
 }
 
 /// Entrypoint for `--internal-vmm-stack-worker --state-dir <dir> --libkrun <path>`.
@@ -1021,14 +1178,15 @@ pub fn wait_for_http_health(
     path: &str,
     timeout: Duration,
 ) -> Result<u16, VmmError> {
-    wait_for_http_health_until(host_port, path, timeout, None)
+    wait_for_http_health_while(host_port, path, timeout, None, || Ok(()))
 }
 
-fn wait_for_http_health_until(
+fn wait_for_http_health_while(
     host_port: u16,
     path: &str,
     timeout: Duration,
     interrupted: Option<&AtomicBool>,
+    mut on_poll: impl FnMut() -> Result<(), VmmError>,
 ) -> Result<u16, VmmError> {
     validate_health_http_path(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], host_port));
@@ -1054,18 +1212,38 @@ fn wait_for_http_health_until(
             ));
         };
 
+        on_poll()?;
         let attempt_timeout = remaining.min(Duration::from_millis(500));
+        let attempt_deadline = Instant::now() + attempt_timeout;
         match TcpStream::connect_timeout(&addr, attempt_timeout) {
             Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(attempt_timeout));
-                let _ = stream.set_write_timeout(Some(attempt_timeout));
+                let Some(remaining) = attempt_deadline.checked_duration_since(Instant::now())
+                else {
+                    continue;
+                };
+                let _ = stream.set_write_timeout(Some(remaining));
                 if let Err(err) = stream.write_all(request.as_bytes()) {
                     last_err = format!("write failed: {err}");
                 } else {
                     let mut buf = Vec::new();
-                    let mut limited = stream.take(MAX_HEALTH_RESPONSE_BYTES as u64);
-                    let _ = limited.read_to_end(&mut buf);
-                    if let Some(status) = parse_http_status_code(&buf) {
+                    // Read only the status line: a streaming body must not delay
+                    // readiness or starve the bootstrap session's keepalive.
+                    while buf.len() < MAX_HEALTH_RESPONSE_BYTES && !buf.ends_with(b"\n") {
+                        let Some(remaining) =
+                            attempt_deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        let _ = stream.set_read_timeout(Some(remaining));
+                        let mut byte = [0];
+                        if stream.read_exact(&mut byte).is_err() {
+                            break;
+                        }
+                        buf.push(byte[0]);
+                    }
+                    if buf.ends_with(b"\n")
+                        && let Some(status) = parse_http_status_code(&buf)
+                    {
                         if (200..400).contains(&status) {
                             return Ok(status);
                         }
@@ -1103,7 +1281,7 @@ fn parse_http_status_code(response: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
-/// Summary of guest-side stack initialization before host port-proxy binding.
+/// Summary of stack initialization after service readiness checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackSessionBootstrap {
     pub shares_mounted: usize,
@@ -1113,11 +1291,24 @@ pub struct StackSessionBootstrap {
 }
 
 /// Mount VirtioFS shares, start all services in deterministic topological order via
-/// `ContainerStart`, and enable guest `AF_VSOCK` -> loopback TCP forwards over `session`.
+/// `ContainerStart`, enable guest `AF_VSOCK` -> loopback TCP forwards, and wait for
+/// each configured HTTP probe before starting the next service. Host port-proxy
+/// bindings must already be ready; services without a probe require only startup.
 pub fn bootstrap_stack_session(
     session: &mut Session<'_>,
     manifest: &StackManifest,
-    forwards: &[ResolvedForward],
+    forwards: &[BoundForward],
+    timeout: Duration,
+) -> Result<StackSessionBootstrap, VmmError> {
+    bootstrap_stack_session_until(session, manifest, forwards, timeout, None)
+}
+
+fn bootstrap_stack_session_until(
+    session: &mut Session<'_>,
+    manifest: &StackManifest,
+    forwards: &[BoundForward],
+    timeout: Duration,
+    interrupted: Option<&AtomicBool>,
 ) -> Result<StackSessionBootstrap, VmmError> {
     if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
@@ -1154,6 +1345,12 @@ pub fn bootstrap_stack_session(
     let mut started_services = Vec::with_capacity(order_indices.len());
 
     for idx in order_indices {
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_up",
+                "interrupted while bootstrapping stack services",
+            ));
+        }
         let svc = &manifest.services[idx];
         let started = session
             .container_start(ContainerStartSpec {
@@ -1169,14 +1366,14 @@ pub fn bootstrap_stack_session(
                 source,
             })?;
         service_order.push(svc.id.clone());
-        started_services.push(StackServiceState {
+        let mut service_state = StackServiceState {
             id: started.id,
             pid: started.pid,
             erofs_mount_us: started.erofs_mount_us,
             overlay_mount_us: started.overlay_mount_us,
             start_us: started.start_us,
             health_checked: false,
-        });
+        };
 
         // Start any TCP forwards declared for this service immediately after it starts.
         for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
@@ -1196,6 +1393,38 @@ pub fn bootstrap_stack_session(
                 ));
             }
         }
+
+        if let Some(health_path) = &svc.health_http_path {
+            let bound = forwards
+                .iter()
+                .find(|f| f.service_id == svc.id)
+                .ok_or_else(|| {
+                    VmmError::invalid_input(
+                        "services.health_http_path",
+                        format!(
+                            "service '{}' has no bound host port for its health probe",
+                            svc.id
+                        ),
+                    )
+                })?;
+            // The agent closes idle control connections after ten seconds. Keep
+            // this session usable when a service's readiness takes longer.
+            let mut last_keepalive = Instant::now();
+            wait_for_http_health_while(bound.host_port, health_path, timeout, interrupted, || {
+                if last_keepalive.elapsed() >= Duration::from_secs(1) {
+                    session
+                        .execute(&hack_vm_protocol::Request::Facts {})
+                        .map_err(|source| VmmError::Protocol {
+                            context: "keeping stack bootstrap session alive",
+                            source,
+                        })?;
+                    last_keepalive = Instant::now();
+                }
+                Ok(())
+            })?;
+            service_state.health_checked = true;
+        }
+        started_services.push(service_state);
     }
 
     let memory = query_memory_stats(session);
@@ -1329,7 +1558,12 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     let _lock = DirectoryLock::acquire(&options.state_dir, ".stack.lock")?;
 
     if let Some(existing) = load_stack_state_opt(&options.state_dir)? {
-        if verify_process_alive(existing.worker_pid, existing.worker_start_token) {
+        let worker_live = is_worker_live(
+            existing.worker_pid,
+            existing.worker_start_token,
+            &existing.agent_sock,
+        );
+        if worker_live && !existing.is_provisional() {
             return Err(VmmError::invalid_input(
                 "stack_running",
                 format!(
@@ -1338,17 +1572,11 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
                 ),
             ));
         }
-        if let (Some(proxy_pid), Some(proxy_tok)) = (existing.proxy_pid, existing.proxy_start_token)
-        {
-            let _ = wait_or_terminate_verified_process(proxy_pid, proxy_tok, Duration::ZERO);
-        }
-        let stale_socks: Vec<PathBuf> = existing
-            .forwards
-            .iter()
-            .map(|f| f.host_socket_path.clone())
-            .collect();
-        let _ = fs::remove_file(options.state_dir.join("stack-state.json"));
-        clean_stack_owned_sockets(&options.state_dir, &stale_socks)?;
+        // Recover either an abandoned provisional startup (e.g. a prior `stack up`
+        // was SIGKILLed before finalizing) or stale dead-worker state while holding
+        // `.stack.lock`.
+        let recovery_timeout = options.timeout.min(Duration::from_secs(3));
+        let _ = stack_down_locked(&options.state_dir, recovery_timeout)?;
     }
 
     let effective_rootfs = match (&manifest.rootfs, &manifest.agent) {
@@ -1449,19 +1677,12 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             service_order: Vec::new(),
             services: Vec::new(),
             forwards: provisional_forwards,
+            provisional: true,
         };
         write_atomic_json_file(
             &options.state_dir.join("stack-state.json"),
             &provisional_state,
             0o600,
-        )?;
-
-        let (facts, mut boot) = with_ready_agent_session(
-            &agent_sock,
-            &mut worker_guard,
-            options.timeout,
-            "stack_up",
-            |session, _facts| bootstrap_stack_session(session, &manifest, &forwards),
         )?;
 
         let (proxy_pid, proxy_start_token, bound_forwards) = if forwards.is_empty() {
@@ -1498,10 +1719,6 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             proxy_guard_opt = Some(pguard);
             provisional_state.proxy_pid = Some(ppid);
             provisional_state.proxy_start_token = Some(ptok_initial);
-            provisional_state.boot_uuid = facts.boot.clone();
-            provisional_state.incarnation_uuid = facts.incarnation.clone();
-            provisional_state.service_order = boot.service_order.clone();
-            provisional_state.services = boot.services.clone();
             write_atomic_json_file(
                 &options.state_dir.join("stack-state.json"),
                 &provisional_state,
@@ -1520,24 +1737,31 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             } else {
                 ptok_initial
             };
+            provisional_state.proxy_start_token = Some(ptok);
+            provisional_state.forwards = ready.bindings.clone();
+            write_atomic_json_file(
+                &options.state_dir.join("stack-state.json"),
+                &provisional_state,
+                0o600,
+            )?;
             (Some(ppid), Some(ptok), ready.bindings)
         };
 
-        // Run optional HTTP health probes against bound host TCP ports.
-        for svc_state in &mut boot.services {
-            if let Some(svc_spec) = manifest.services.iter().find(|s| s.id == svc_state.id)
-                && let Some(ref health_path) = svc_spec.health_http_path
-                && let Some(bound) = bound_forwards.iter().find(|b| b.service_id == svc_state.id)
-            {
-                let _ = wait_for_http_health_until(
-                    bound.host_port,
-                    health_path,
+        let (facts, boot) = with_ready_agent_session(
+            &agent_sock,
+            &mut worker_guard,
+            options.timeout,
+            "stack_up",
+            |session, _facts| {
+                bootstrap_stack_session_until(
+                    session,
+                    &manifest,
+                    &bound_forwards,
                     options.timeout,
                     Some(interrupt_guard.flag()),
-                )?;
-                svc_state.health_checked = true;
-            }
-        }
+                )
+            },
+        )?;
 
         if interrupt_guard.is_interrupted() {
             return Err(VmmError::supervisor(
@@ -1563,6 +1787,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             service_order: boot.service_order,
             services: boot.services.clone(),
             forwards: bound_forwards.clone(),
+            provisional: false,
         };
         write_atomic_json_file(&options.state_dir.join("stack-state.json"), &state, 0o600)?;
 
@@ -1613,7 +1838,11 @@ fn require_live_stack_state(state_dir: &Path) -> Result<StackState, VmmError> {
             ),
         ));
     };
-    if !verify_process_alive(state.worker_pid, state.worker_start_token) {
+    if !is_worker_live(
+        state.worker_pid,
+        state.worker_start_token,
+        &state.agent_sock,
+    ) {
         return Err(VmmError::supervisor(
             "stack_state",
             format!(
@@ -1645,7 +1874,11 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
         });
     };
 
-    let worker_alive = verify_process_alive(state.worker_pid, state.worker_start_token);
+    let worker_alive = is_worker_live(
+        state.worker_pid,
+        state.worker_start_token,
+        &state.agent_sock,
+    );
     let proxy_alive = match (state.proxy_pid, state.proxy_start_token) {
         (Some(pid), Some(tok)) => verify_process_alive(pid, tok),
         _ => false,
@@ -1668,7 +1901,9 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
         });
     }
 
-    let host_footprint = sample_process_footprint(state.worker_pid);
+    let host_footprint = (state.worker_start_token != 0)
+        .then(|| sample_process_footprint(state.worker_pid))
+        .flatten();
     let probe_timeout = Duration::from_secs(2);
     let (agent_ready, containers, memory) =
         match connect_ready_agent(&state.agent_sock, probe_timeout)
@@ -1870,9 +2105,12 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
         });
     }
     let _lock = DirectoryLock::acquire(&options.state_dir, ".stack.lock")?;
+    stack_down_locked(&options.state_dir, options.timeout)
+}
 
-    let Some(state) = load_stack_state_opt(&options.state_dir)? else {
-        clean_stack_owned_sockets(&options.state_dir, &[])?;
+fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownReport, VmmError> {
+    let Some(state) = load_stack_state_opt(state_dir)? else {
+        clean_stack_owned_sockets(state_dir, &[])?;
         return Ok(StackDownReport {
             name: None,
             stopped: true,
@@ -1885,7 +2123,11 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
         });
     };
 
-    let worker_alive = verify_process_alive(state.worker_pid, state.worker_start_token);
+    let worker_alive = is_worker_live(
+        state.worker_pid,
+        state.worker_start_token,
+        &state.agent_sock,
+    );
     let proxy_alive = match (state.proxy_pid, state.proxy_start_token) {
         (Some(pid), Some(tok)) => verify_process_alive(pid, tok),
         _ => false,
@@ -1896,7 +2138,7 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
     let mut shutdown_requested = false;
 
     if worker_alive {
-        let rpc_timeout = options.timeout.min(Duration::from_secs(5));
+        let rpc_timeout = timeout.min(Duration::from_secs(5));
         if let Ok(stream) = connect_ready_agent(&state.agent_sock, rpc_timeout)
             && let Ok(mut session) = Session::ready(&stream, rpc_timeout)
         {
@@ -1935,12 +2177,35 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
     }
     if worker_alive {
         let grace = if shutdown_requested {
-            options.timeout
+            timeout
         } else {
             Duration::ZERO
         };
-        graceful =
-            wait_or_terminate_verified_process(state.worker_pid, state.worker_start_token, grace);
+        if state.worker_start_token != 0 {
+            graceful = wait_or_terminate_verified_process(
+                state.worker_pid,
+                state.worker_start_token,
+                grace,
+            );
+        } else {
+            let wait_budget = if shutdown_requested {
+                timeout
+            } else {
+                timeout.min(Duration::from_millis(250))
+            };
+            if !wait_for_unverified_worker_exit(state.worker_pid, &state.agent_sock, wait_budget) {
+                return Err(VmmError::supervisor(
+                    "stack_down",
+                    format!(
+                        "stack '{}' worker (pid={}) is still holding '{}' without a verified start token; refusing unverified kill",
+                        state.name,
+                        state.worker_pid,
+                        state.agent_sock.display()
+                    ),
+                ));
+            }
+            graceful = shutdown_requested;
+        }
     }
 
     let fwd_socks: Vec<PathBuf> = state
@@ -1948,10 +2213,10 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
         .iter()
         .map(|f| f.host_socket_path.clone())
         .collect();
-    let _ = fs::remove_file(options.state_dir.join("stack-state.json"));
-    let _ = fs::remove_file(options.state_dir.join("proxy-spec.json"));
-    let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
-    clean_stack_owned_sockets(&options.state_dir, &fwd_socks)?;
+    let _ = fs::remove_file(state_dir.join("stack-state.json"));
+    let _ = fs::remove_file(state_dir.join("proxy-spec.json"));
+    let _ = fs::remove_file(state_dir.join("proxy-ready.json"));
+    clean_stack_owned_sockets(state_dir, &fwd_socks)?;
 
     Ok(StackDownReport {
         name: Some(state.name),
@@ -2146,8 +2411,15 @@ mod tests {
             if let Ok((mut stream, _)) = uds_listener.accept() {
                 let mut req_buf = [0u8; 256];
                 let _ = stream.read(&mut req_buf);
-                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                let _ = stream.flush();
+                stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+                // A streaming body outlives the guest control session's idle
+                // deadline unless probing stops after the status line.
+                for _ in 0..110 {
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
         });
 
@@ -2178,14 +2450,150 @@ mod tests {
         let bound_port = ready.bindings[0].host_port;
         assert_ne!(bound_port, 0);
 
+        let probe_started = Instant::now();
         let status = wait_for_http_health(bound_port, "/healthz", Duration::from_secs(3))
             .expect("HTTP health probe succeeds through TCP->UDS proxy");
         assert_eq!(status, 200);
+        assert!(probe_started.elapsed() < Duration::from_secs(3));
 
         stop_flag.store(true, Ordering::SeqCst);
         proxy_thread.join().unwrap().expect("proxy exits cleanly");
         backend_thread.join().unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_probe_deadline_bounds_a_trickled_status_line() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 256];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            for byte in b"HTTP/1.0 200 OK\r\n" {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let result = wait_for_http_health(port, "/healthz", Duration::from_millis(150));
+        backend.join().unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("stack_health_probe")
+        );
+    }
+
+    #[test]
+    fn port_proxy_event_driven_accept_handles_delayed_write_and_wakeup_pipe() {
+        // Verify the nonblocking wakeup pipe wakes a blocking poll(-1) immediately.
+        let (wake_read, wake_write) = create_wakeup_pipe().unwrap();
+        let wake_thread = thread::spawn(move || {
+            let mut pfd = libc::pollfd {
+                fd: wake_read.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `wake_read` is owned by this thread across `poll(2)`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            assert_eq!(rc, 1);
+            assert_ne!(pfd.revents & libc::POLLIN, 0);
+        });
+        thread::sleep(Duration::from_millis(10));
+        let wake_start = Instant::now();
+        let byte: u8 = 1;
+        // SAFETY: `wake_write` is a live nonblocking pipe descriptor.
+        assert_eq!(
+            unsafe { libc::write(wake_write.as_raw_fd(), (&byte as *const u8).cast(), 1) },
+            1
+        );
+        wake_thread.join().unwrap();
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(200),
+            "wakeup pipe took too long: {:?}",
+            wake_start.elapsed()
+        );
+
+        // Verify event-driven accept handles delayed client writes and fast sequential accepts.
+        let dir = short_temp_dir("hvm-px-ev");
+        let uds_path = dir.join("f6001.sock");
+        let ready_path = dir.join("proxy-ready.json");
+
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+        let backend_thread = thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = uds_listener.accept() {
+                    let mut req_buf = [0u8; 4];
+                    if stream.read_exact(&mut req_buf).is_ok() {
+                        assert_eq!(&req_buf, b"ping");
+                        let _ = stream.write_all(b"pong");
+                        let _ = stream.flush();
+                    }
+                }
+            }
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "api".to_owned(),
+                host_port: 0,
+                guest_port: 8081,
+                vsock_port: 6001,
+                host_socket_path: uds_path,
+            }],
+        };
+
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        let bound_port = ready.bindings[0].host_port;
+
+        // First connection delays writing after connect to ensure blocking mode is restored on accept.
+        let mut delayed = TcpStream::connect(("127.0.0.1", bound_port)).unwrap();
+        delayed
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        delayed.write_all(b"ping").unwrap();
+        let mut reply = [0u8; 4];
+        delayed.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"pong");
+        drop(delayed);
+
+        // Next 3 back-to-back connections should be accepted without 15ms polling sleep jitter.
+        let burst_start = Instant::now();
+        for _ in 0..3 {
+            let mut client = TcpStream::connect(("127.0.0.1", bound_port)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client.write_all(b"ping").unwrap();
+            let mut buf = [0u8; 4];
+            client.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"pong");
+        }
+        assert!(
+            burst_start.elapsed() < Duration::from_millis(250),
+            "event-driven port-proxy burst took too long: {:?}",
+            burst_start.elapsed()
+        );
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        backend_thread.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2268,6 +2676,8 @@ mod tests {
         stopped_order: Mutex<Vec<String>>,
         frozen: Mutex<BTreeMap<String, bool>>,
         next_pid: AtomicU64,
+        dependency_port: Option<u16>,
+        dependent_initialized: AtomicBool,
     }
 
     impl ContainerOps for MockContainers {
@@ -2278,6 +2688,19 @@ mod tests {
             &self,
             input: &ContainerStartInput,
         ) -> io::Result<ContainerStartOutcome> {
+            if input.id == "api"
+                && let Some(port) = self.dependency_port
+            {
+                let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                stream.write_all(b"GET /healthz HTTP/1.0\r\n\r\n")?;
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response)?;
+                self.dependent_initialized.store(
+                    parse_http_status_code(&response) == Some(200),
+                    Ordering::SeqCst,
+                );
+            }
             self.started_order.lock().unwrap().push(input.id.clone());
             self.frozen.lock().unwrap().insert(input.id.clone(), false);
             let pid = (self.next_pid.fetch_add(1, Ordering::Relaxed) as u32) + 100;
@@ -2339,10 +2762,106 @@ mod tests {
     }
 
     #[test]
-    fn mock_agent_stack_bootstrap_ps_exec_freeze_thaw_down_roundtrip() {
+    fn mock_agent_stack_waits_for_dependency_health_before_dependent_initialization() {
+        check_dependency_initialization(true);
+    }
+
+    #[test]
+    fn mock_agent_stack_does_not_start_dependent_after_dependency_health_timeout() {
+        check_dependency_initialization(false);
+    }
+
+    fn check_dependency_initialization(becomes_healthy: bool) {
         let state_dir = short_temp_dir("hvm-se2e");
-        let manifest = sample_manifest();
-        let forwards = manifest.resolve_forwards(&state_dir).unwrap();
+        let mut manifest = sample_manifest();
+        manifest.services[0].health_http_path = None;
+        manifest.services[1].health_http_path = Some("/healthz".to_owned());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dependency_port = listener.local_addr().unwrap().port();
+        let health_stop = Arc::new(AtomicBool::new(false));
+        let health_stop_ref = Arc::clone(&health_stop);
+        let requests = Arc::new(AtomicU64::new(0));
+        let requests_ref = Arc::clone(&requests);
+        let health_thread = thread::spawn(move || {
+            let started = Instant::now();
+            while !health_stop_ref.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(250)))
+                            .unwrap();
+                        stream
+                            .set_write_timeout(Some(Duration::from_millis(250)))
+                            .unwrap();
+                        let mut request = [0; 256];
+                        match stream.read(&mut request) {
+                            Ok(0) => continue,
+                            Ok(_) => {}
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::TimedOut
+                                        | io::ErrorKind::ConnectionReset
+                                        | io::ErrorKind::ConnectionAborted
+                                        | io::ErrorKind::BrokenPipe
+                                        | io::ErrorKind::UnexpectedEof
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(err) => panic!("health request read: {err}"),
+                        }
+                        let attempt = requests_ref.fetch_add(1, Ordering::SeqCst);
+                        let status = if !becomes_healthy
+                            || attempt < 2
+                            || started.elapsed() < Duration::from_secs(11)
+                        {
+                            "503 Unavailable"
+                        } else {
+                            "200 OK"
+                        };
+                        if let Err(err) =
+                            write!(stream, "HTTP/1.0 {status}\r\nContent-Length: 0\r\n\r\n")
+                        {
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::BrokenPipe
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                            ) {
+                                continue;
+                            }
+                            panic!("health response write: {err}");
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("health listener: {err}"),
+                }
+            }
+        });
+        let forwards: Vec<BoundForward> = manifest
+            .resolve_forwards(&state_dir)
+            .unwrap()
+            .into_iter()
+            .map(|f| BoundForward {
+                host_port: if f.service_id == "db" {
+                    dependency_port
+                } else {
+                    18080
+                },
+                service_id: f.service_id,
+                guest_port: f.guest_port,
+                vsock_port: f.vsock_port,
+                host_socket_path: f.host_socket_path,
+            })
+            .collect();
         let agent_sock = state_dir.join("agent.sock");
 
         // Stack ps before launch reports stopped cleanly.
@@ -2353,7 +2872,10 @@ mod tests {
         let listener = UnixListener::bind(&agent_sock).unwrap();
         let mock_boot = Arc::new(MockBootstrap::default());
         let mock_boot_ref = Arc::clone(&mock_boot);
-        let mock_ctr = Arc::new(MockContainers::default());
+        let mock_ctr = Arc::new(MockContainers {
+            dependency_port: Some(dependency_port),
+            ..MockContainers::default()
+        });
         let mock_ctr_ref = Arc::clone(&mock_ctr);
         let mock_pf = Arc::new(MockPortForwards::default());
         let mock_pf_ref = Arc::clone(&mock_pf);
@@ -2377,9 +2899,30 @@ mod tests {
         // 1. Bootstrap stack session: mounts share, starts `db` BEFORE `api`, starts forwards.
         let stream = UnixStream::connect(&agent_sock).unwrap();
         let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
-        let boot = bootstrap_stack_session(&mut session, &manifest, &forwards)
-            .expect("bootstrap_stack_session succeeds");
+        let timeout = Duration::from_secs(if becomes_healthy { 15 } else { 1 });
+        let boot = bootstrap_stack_session(&mut session, &manifest, &forwards, timeout);
+        health_stop.store(true, Ordering::SeqCst);
+        health_thread.join().unwrap();
+        let dependent_initialized = mock_ctr.dependent_initialized.load(Ordering::SeqCst);
+        if !becomes_healthy || !dependent_initialized {
+            session.shutdown(true).unwrap();
+            drop(stream);
+            agent_thread.join().unwrap().expect("agent exited cleanly");
+            fs::remove_dir_all(&state_dir).unwrap();
+            assert!(
+                !becomes_healthy,
+                "dependent without a health probe must connect successfully during initialization"
+            );
+            assert!(boot.unwrap_err().to_string().contains("stack_health_probe"));
+            assert_eq!(*mock_ctr.started_order.lock().unwrap(), vec!["db"]);
+            assert_eq!(*mock_pf.started.lock().unwrap(), vec![(6010, 5432)]);
+            return;
+        }
+        let boot = boot.expect("bootstrap_stack_session succeeds");
         drop(stream);
+        assert!(requests.load(Ordering::SeqCst) >= 4);
+        assert!(boot.services[0].health_checked);
+        assert!(!boot.services[1].health_checked);
 
         assert_eq!(boot.shares_mounted, 1);
         assert_eq!(boot.service_order, vec!["db", "api"]);
@@ -2415,20 +2958,8 @@ mod tests {
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
             service_order: boot.service_order,
             services: boot.services,
-            forwards: forwards
-                .iter()
-                .map(|f| BoundForward {
-                    service_id: f.service_id.clone(),
-                    host_port: if f.requested_host_port == 0 {
-                        18080
-                    } else {
-                        f.requested_host_port
-                    },
-                    guest_port: f.guest_port,
-                    vsock_port: f.vsock_port,
-                    host_socket_path: f.host_socket_path.clone(),
-                })
-                .collect(),
+            forwards: forwards.clone(),
+            provisional: false,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
 
@@ -2557,6 +3088,7 @@ mod tests {
                 vsock_port: 6000,
                 host_socket_path: fwd_sock.clone(),
             }],
+            provisional: true,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &provisional, 0o600).unwrap();
 
@@ -2568,16 +3100,6 @@ mod tests {
         assert_eq!(ps.proxy_pid, Some(proxy_pid));
         assert!(!ps.agent_ready);
         assert_eq!(ps.boot_uuid, None);
-
-        // stack_up refuses duplicate launch against provisionally-started stack.
-        let up_err = stack_up(&StackUpOptions {
-            manifest_path,
-            state_dir: state_dir.clone(),
-            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
-            timeout: Duration::from_secs(1),
-        })
-        .expect_err("stack_up must refuse provisionally-running stack");
-        assert!(up_err.to_string().contains("stack_running"));
 
         // stack_down terminates both worker and proxy and cleans state/sockets.
         let down = stack_down(&StackDownOptions {
@@ -2596,6 +3118,229 @@ mod tests {
         assert!(!state_dir.join("stack-state.json").exists());
         assert!(!agent_sock.exists());
         assert!(!fwd_sock.exists());
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn stack_up_recovers_abandoned_provisional_worker_and_proxy_under_lock() {
+        let state_dir = short_temp_dir("hvmm-stk-rec");
+        let manifest_path = state_dir.join("stack.json");
+        let mut manifest = sample_manifest();
+        // Force deterministic failure right after provisional recovery (before spawning any new worker).
+        manifest.rootfs = None;
+        manifest.agent = Some(state_dir.join("missing-agent"));
+        write_atomic_json_file(&manifest_path, &manifest, 0o600).unwrap();
+
+        let agent_sock = state_dir.join("agent.sock");
+        let fwd_sock = state_dir.join("f6000.sock");
+
+        // Stage 2 provisional state (boot_uuid already populated, provisional=true, both worker + proxy live).
+        drop(UnixListener::bind(&agent_sock).unwrap());
+        drop(UnixListener::bind(&fwd_sock).unwrap());
+        let mut worker = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn provisional worker");
+        let worker_pid = worker.id();
+        let worker_tok = process_start_token(worker_pid).unwrap();
+        let mut proxy = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn provisional proxy");
+        let proxy_pid = proxy.id();
+        let proxy_tok = process_start_token(proxy_pid).unwrap();
+
+        let stage2_provisional = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid,
+            worker_start_token: worker_tok,
+            proxy_pid: Some(proxy_pid),
+            proxy_start_token: Some(proxy_tok),
+            boot_uuid: "00000000-0000-4000-8000-000000000401".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000402".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            service_order: vec!["db".to_owned(), "api".to_owned()],
+            services: Vec::new(),
+            forwards: vec![BoundForward {
+                service_id: "api".to_owned(),
+                host_port: 8080,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: fwd_sock.clone(),
+            }],
+            provisional: true,
+        };
+        write_atomic_json_file(
+            &state_dir.join("stack-state.json"),
+            &stage2_provisional,
+            0o600,
+        )
+        .unwrap();
+
+        // `stack_up` must NOT fail with `stack_running`; it must recover both worker and proxy first.
+        let up_err = stack_up(&StackUpOptions {
+            manifest_path: manifest_path.clone(),
+            state_dir: state_dir.clone(),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(2),
+        })
+        .expect_err("expected failure at missing agent after provisional recovery");
+        assert!(
+            !up_err.to_string().contains("stack_running"),
+            "provisional stack must be recovered, not refused as stack_running: {up_err}"
+        );
+        let _ = worker.wait();
+        let _ = proxy.wait();
+        assert!(!verify_process_alive(worker_pid, worker_tok));
+        assert!(!verify_process_alive(proxy_pid, proxy_tok));
+        assert!(!state_dir.join("stack-state.json").exists());
+        assert!(!agent_sock.exists());
+        assert!(!fwd_sock.exists());
+
+        // Finalized live stack (`provisional: false` + non-empty `boot_uuid`) MUST still be refused.
+        let mut live_worker = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn finalized worker");
+        let live_pid = live_worker.id();
+        let live_tok = process_start_token(live_pid).unwrap();
+        let finalized = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid: live_pid,
+            worker_start_token: live_tok,
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: "00000000-0000-4000-8000-000000000403".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000404".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            service_order: Vec::new(),
+            services: Vec::new(),
+            forwards: Vec::new(),
+            provisional: false,
+        };
+        write_atomic_json_file(&state_dir.join("stack-state.json"), &finalized, 0o600).unwrap();
+
+        let dup_err = stack_up(&StackUpOptions {
+            manifest_path,
+            state_dir: state_dir.clone(),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("finalized running stack must still refuse duplicate stack_up");
+        assert!(dup_err.to_string().contains("stack_running"));
+        assert!(verify_process_alive(live_pid, live_tok));
+
+        let _ = live_worker.kill();
+        let _ = live_worker.wait();
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn zero_start_token_live_stack_worker_is_detected_via_socket_lock_and_not_treated_as_dead() {
+        use std::{fs::OpenOptions, os::fd::AsRawFd};
+
+        let state_dir = short_temp_dir("hvmm-stk-z0");
+        let manifest_path = state_dir.join("stack.json");
+        let manifest = sample_manifest();
+        write_atomic_json_file(&manifest_path, &manifest, 0o600).unwrap();
+
+        let agent_sock = state_dir.join("agent.sock");
+        let lock_path = state_dir.join(".agent.sock.lock");
+        let lock_holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open .agent.sock.lock");
+        // SAFETY: `lock_holder` is a valid open file descriptor owned by this test.
+        let lock_rc =
+            unsafe { libc::flock(lock_holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(lock_rc, 0, "acquire test flock on .agent.sock.lock");
+
+        let zero_token_state = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid: std::process::id(),
+            worker_start_token: 0,
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: "00000000-0000-4000-8000-000000000501".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000502".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            service_order: Vec::new(),
+            services: Vec::new(),
+            forwards: Vec::new(),
+            provisional: false,
+        };
+        write_atomic_json_file(
+            &state_dir.join("stack-state.json"),
+            &zero_token_state,
+            0o600,
+        )
+        .unwrap();
+
+        // Live zero-token worker must NOT read as dead, and must not sample footprint of unverified PID.
+        let ps = stack_ps(&state_dir).unwrap();
+        assert!(ps.running);
+        assert_eq!(ps.worker_pid, Some(std::process::id()));
+        assert!(ps.host_footprint.is_none());
+
+        // `stack_up` refuses double-launch while held.
+        let up_err = stack_up(&StackUpOptions {
+            manifest_path,
+            state_dir: state_dir.clone(),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("stack_up must refuse live zero-token worker");
+        assert!(up_err.to_string().contains("stack_running"));
+
+        // `stack_down` fails closed without wiping state or sending unverified kill while held.
+        let down_err = stack_down(&StackDownOptions {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_millis(150),
+        })
+        .expect_err("stack_down must fail closed if zero-token worker does not exit gracefully");
+        assert!(
+            down_err
+                .to_string()
+                .contains("without a verified start token")
+        );
+        assert!(state_dir.join("stack-state.json").is_file());
+
+        // Once the holder releases `.agent.sock.lock`, ps reads stopped and stack_down cleans up.
+        drop(lock_holder);
+        let ps_after = stack_ps(&state_dir).unwrap();
+        assert!(!ps_after.running);
+        let down_ok = stack_down(&StackDownOptions {
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_secs(1),
+        })
+        .expect("stack_down cleans up after zero-token worker exits");
+        assert!(!down_ok.was_running);
+        assert!(!state_dir.join("stack-state.json").exists());
 
         let _ = fs::remove_dir_all(&state_dir);
     }

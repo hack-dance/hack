@@ -1168,8 +1168,9 @@ fn enable_amd64_emulation(
 
 /// Returns `true` strictly for a pre-Phase-3 (`next.36`) home left in an interrupted first create:
 /// `phase == "creating"`, `created == false`, no provider process, no `hack-vmm` `machine.json`,
-/// and a legacy `smolvm.db` regular file present. Non-legacy `hack-vmm` interrupted creates keep
-/// the modelled `recovery_required` gate until explicit `runtime recover`.
+/// and an outstanding verified legacy `smolvm.db` machine row for `owner.machine`. Non-legacy
+/// `hack-vmm` interrupted creates (including a subsequent create after legacy recovery leaves an
+/// empty `smolvm.db`) keep the modelled `recovery_required` gate until explicit `runtime recover`.
 fn is_legacy_interrupted_create(
     candidate: &Candidate,
     owner: &Owner,
@@ -1183,8 +1184,7 @@ fn is_legacy_interrupted_create(
     if has_vmm_machine {
         return Ok(false);
     }
-    let db = smolvm_database_path(candidate);
-    Ok(fs::symlink_metadata(&db).is_ok_and(|meta| meta.is_file()))
+    super::config_audit::machine_recorded(candidate, owner)
 }
 
 /// HACK-3388: recover a pre-Phase-3 (`next.36`) home left in an interrupted first create

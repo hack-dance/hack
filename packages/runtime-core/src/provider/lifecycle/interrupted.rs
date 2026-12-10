@@ -1220,6 +1220,33 @@ mod tests {
             Owner::load(&non_legacy_pool.candidate).unwrap().phase,
             "creating"
         );
+
+        // 6. A second interrupted `hack-vmm` create AFTER successful legacy recovery (when the
+        //    empty `smolvm.db` file still exists on disk without any `vms` row) must NOT be
+        //    misclassified as legacy or auto-recovered by `up` or `down`.
+        assert!(
+            super::super::smolvm_database_path(&up_pool.candidate).is_file(),
+            "legacy recovery leaves the emptied smolvm.db file on disk"
+        );
+        up_owner.phase = "creating".into();
+        up_owner.created = false;
+        up_owner.process = None;
+        {
+            let lock = state::Lock::acquire(&root(&up_pool.candidate)).unwrap();
+            up_owner.save(&up_pool.candidate).unwrap();
+            super::super::recover_interrupted_create_for_up(
+                &up_pool.candidate,
+                &mut up_owner,
+                &lock,
+            )
+            .unwrap();
+        }
+        assert_eq!(up_owner.phase, "creating");
+        assert_eq!(Owner::load(&up_pool.candidate).unwrap().phase, "creating");
+        let second_create_down_err =
+            super::super::down(&up_pool.candidate, super::super::LiveRuns::Refuse).unwrap_err();
+        assert_ne!(second_create_down_err.code, "unaudited_provider_config");
+        assert_eq!(Owner::load(&up_pool.candidate).unwrap().phase, "creating");
     }
 
     #[test]

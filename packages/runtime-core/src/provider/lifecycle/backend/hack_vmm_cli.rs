@@ -57,22 +57,17 @@ pub(in crate::provider::lifecycle) fn provider_binary_for_kind(
 
 /// Resolve the expected provider binary path for an existing pool `owner`.
 ///
-/// If a pre-upgrade `next.36` pool recorded a legacy `smolvm-bin` process under this
-/// candidate's `state_root`, preserve that executable path so `runtime down` /
-/// `runtime recover` can still terminate it cleanly during upgrade.
+/// If a pre-upgrade `next.36` pool recorded the pinned legacy `smolvm-bin` process inside
+/// `providers/smolvm-1.35.4-darwin-arm64/smolvm-bin`, preserve that executable path so
+/// `runtime down` / `runtime recover` can still terminate it cleanly during upgrade.
 pub(in crate::provider) fn provider_binary_for_owner(
     candidate: &Candidate,
     owner: &Owner,
 ) -> PathBuf {
-    if let Some(proc_id) = &owner.process
-        && proc_id
-            .executable
-            .file_name()
-            .and_then(|name| name.to_str())
-            == Some("smolvm-bin")
-        && proc_id.executable.starts_with(&candidate.state_root)
+    if let Some(legacy_bin) =
+        crate::provider::artifact::legacy_smolvm_owner_binary(candidate, owner)
     {
-        return proc_id.executable.clone();
+        return legacy_bin;
     }
     active_provider_binary_path(candidate)
 }

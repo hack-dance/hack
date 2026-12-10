@@ -113,6 +113,11 @@ pub const VMM_PROVIDER_VERSION: &str = "0.1.0";
 /// templates without forcing a destructive reset.
 pub const LEGACY_SMOLVM_DIR: &str = "smolvm-1.35.4-darwin-arm64";
 
+/// Pinned SHA-256 of the `smolvm-bin` executable inside `providers/smolvm-1.35.4-darwin-arm64/`
+/// (identical across `smolvm` 1.35.4 and `provider-smolvm-1.35.4-hack.1`).
+pub const LEGACY_SMOLVM_BIN_SHA256: &str =
+    "d34262fb6db33ac14819a3ea25beeb12848c71554ef8e4c4227781ac64c7b983";
+
 /// Compressed disk template digests shipped by `v5.0.0-next.36` (`provider-smolvm-1.35.4-hack.1`).
 const LEGACY_SMOLVM_TEMPLATES: [(&str, &str); 2] = [
     (
@@ -578,23 +583,21 @@ pub(super) fn matches_legacy_guest_template(
     }
 }
 
-/// If `owner` records a running pre-Phase-3 (`next.36`) `smolvm-bin` executable inside this
-/// candidate's `providers/` tree, return that executable path.
-fn legacy_smolvm_owner_binary(candidate: &Candidate, owner: &state::Owner) -> Option<PathBuf> {
-    let providers_root = candidate.state_root.join("providers");
+/// If `owner` records a running pre-Phase-3 (`next.36`) `smolvm-bin` executable at the
+/// exact pinned legacy path `providers/smolvm-1.35.4-darwin-arm64/smolvm-bin`, return it.
+pub(super) fn legacy_smolvm_owner_binary(
+    candidate: &Candidate,
+    owner: &state::Owner,
+) -> Option<PathBuf> {
+    let expected = legacy_smolvm_root(candidate).join("smolvm-bin");
     let proc_id = owner.process.as_ref()?;
-    if proc_id
-        .executable
-        .file_name()
-        .and_then(|name| name.to_str())
-        == Some("smolvm-bin")
-        && proc_id.executable.starts_with(&providers_root)
+    if proc_id.executable == expected
         && !proc_id
             .executable
             .components()
             .any(|component| matches!(component, std::path::Component::ParentDir))
     {
-        return Some(proc_id.executable.clone());
+        return Some(expected);
     }
     None
 }
@@ -624,13 +627,21 @@ fn verify_hack_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
 
 /// Verify the provider backend before stopping a pool that is already running.
 ///
-/// When stopping a pre-upgrade `next.36` pool whose recorded process is a legacy
-/// `smolvm-bin` under `providers/`, verify that legacy executable directly instead of
-/// requiring `hack-vmm` preflight (so `runtime down` can cleanly stop an already-running
-/// legacy pool during upgrade).
+/// When stopping a pre-upgrade `next.36` pool whose recorded process is the pinned legacy
+/// `providers/smolvm-1.35.4-darwin-arm64/smolvm-bin`, verify that exact executable's
+/// ownership, permissions, and SHA-256 directly instead of requiring `hack-vmm` preflight
+/// (so `runtime down` can cleanly stop an already-running legacy pool during upgrade).
 pub(super) fn verify_for_stop(
     candidate: &Candidate,
     owner: &state::Owner,
+) -> Result<Artifact, CandidateError> {
+    verify_for_stop_with_legacy_digest(candidate, owner, LEGACY_SMOLVM_BIN_SHA256)
+}
+
+fn verify_for_stop_with_legacy_digest(
+    candidate: &Candidate,
+    owner: &state::Owner,
+    expected_legacy_sha256: &str,
 ) -> Result<Artifact, CandidateError> {
     if let Some(legacy_bin) = legacy_smolvm_owner_binary(candidate, owner) {
         let Some(parent) = legacy_bin.parent() else {
@@ -650,6 +661,15 @@ pub(super) fn verify_for_stop(
                 "artifact_invalid",
                 format!(
                     "Legacy SmolVM binary at {} must be an owned regular executable.",
+                    legacy_bin.display()
+                ),
+            ));
+        }
+        if digest(&legacy_bin)? != expected_legacy_sha256 {
+            return Err(CandidateError::new(
+                "artifact_digest_mismatch",
+                format!(
+                    "Legacy SmolVM binary at {} does not match the pinned 1.35.4 digest.",
                     legacy_bin.display()
                 ),
             ));
@@ -2946,6 +2966,7 @@ mod tests {
         fs::create_dir_all(legacy_bin.parent().unwrap()).unwrap();
         fs::write(&legacy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture_sha = digest(&legacy_bin).unwrap();
 
         let legacy_owner: state::Owner = serde_json::from_value(serde_json::json!({
             "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
@@ -2961,14 +2982,23 @@ mod tests {
         }))
         .unwrap();
 
-        // Even with no hack-vmm binary anywhere, stopping a running legacy smolvm-bin pool passes.
-        let verified = verify_for_stop(&candidate, &legacy_owner).unwrap();
+        // Even with no hack-vmm binary anywhere, stopping a verified legacy 1.35.4 smolvm-bin passes.
+        let verified =
+            verify_for_stop_with_legacy_digest(&candidate, &legacy_owner, &fixture_sha).unwrap();
         assert_eq!(verified.version, LEGACY_SMOLVM_DIR);
+
+        // Tampered smolvm-bin digest at the pinned legacy path is refused.
+        assert_eq!(
+            verify_for_stop(&candidate, &legacy_owner).unwrap_err().code,
+            "artifact_digest_mismatch"
+        );
 
         // Non-executable legacy binary is refused.
         fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
-            verify_for_stop(&candidate, &legacy_owner).unwrap_err().code,
+            verify_for_stop_with_legacy_digest(&candidate, &legacy_owner, &fixture_sha)
+                .unwrap_err()
+                .code,
             "artifact_invalid"
         );
 
@@ -2978,7 +3008,36 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_file(&legacy_bin).unwrap();
         std::os::unix::fs::symlink(&target, &legacy_bin).unwrap();
-        assert!(verify_for_stop(&candidate, &legacy_owner).is_err());
+        assert!(
+            verify_for_stop_with_legacy_digest(&candidate, &legacy_owner, &fixture_sha).is_err()
+        );
+
+        // Another directory under providers/ is NOT accepted as legacy smolvm-1.35.4-darwin-arm64.
+        let other_provider_bin = candidate
+            .state_root
+            .join("providers/other-provider/smolvm-bin");
+        fs::create_dir_all(other_provider_bin.parent().unwrap()).unwrap();
+        fs::write(&other_provider_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&other_provider_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let other_provider_owner: state::Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "running",
+            "process": {
+                "pid": 12345,
+                "start_micros": 1_000_000,
+                "uid": unsafe { libc::geteuid() },
+                "executable": other_provider_bin
+            },
+            "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+        assert_eq!(
+            verify_for_stop_with_legacy_digest(&candidate, &other_provider_owner, &fixture_sha)
+                .unwrap_err()
+                .code,
+            "hack_vmm_unavailable"
+        );
 
         // Ambient smolvm-bin outside providers/ is never treated as a legacy owner and falls
         // through to hack-vmm verification (which fails when hack-vmm is absent).

@@ -9,6 +9,7 @@ import {
   resolveLifecycleLogPath,
 } from "./lifecycle-runtime.ts";
 import { LIFECYCLE_SUPERVISOR_VERSION } from "./lifecycle-supervisor-handshake.ts";
+import { confirmLifecycleSupervisorStop } from "./lifecycle-supervisor-stop.ts";
 import { ensurePrivateDirectory } from "./private-file.ts";
 import { withProjectsRegistryLock } from "./projects-registry-lock.ts";
 
@@ -110,7 +111,9 @@ export function resolveLifecycleSupervisorBinary(): string {
 }
 
 /** Validate the public, value-free handshake before publishing any ownership. */
-export async function preflightLifecycleSupervisor(): Promise<{
+export async function preflightLifecycleSupervisor(
+  opts: { readonly timeoutMs?: number } = {}
+): Promise<{
   path: string;
   version: string;
 }> {
@@ -125,7 +128,7 @@ export async function preflightLifecycleSupervisor(): Promise<{
       stdin: "ignore",
       stdout: "pipe",
       stderr: "ignore",
-      timeout: 2000,
+      timeout: Math.max(1, opts.timeoutMs ?? 2000),
     });
     const version = (await new Response(child.stdout).text()).trim();
     if (
@@ -197,7 +200,10 @@ export async function stopLifecycleSupervisor(
       unknownProcessNames: [],
     };
   }
-  return await request({ ...opts, action: "stop" });
+  return await confirmLifecycleSupervisorStop({
+    timeoutMs: REQUEST_TIMEOUT_MS,
+    attempt: (timeoutMs) => request({ ...opts, action: "stop", timeoutMs }),
+  });
 }
 
 async function lifecycleSupervisorProvenUnstarted(
@@ -243,9 +249,16 @@ async function request(
   opts: Instance & {
     readonly action: "serve" | "add" | "status" | "stop";
     readonly processes?: readonly LifecycleSupervisorProcess[];
+    readonly timeoutMs?: number;
   }
 ): Promise<LifecycleSupervisorReceipt> {
-  await preflightLifecycleSupervisor();
+  const deadlineAt = performance.now() + (opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
+  // Stop's version probe shares its confirmation budget; a separate short
+  // preflight cap could otherwise fail before native stop even begins.
+  await preflightLifecycleSupervisor({
+    timeoutMs:
+      opts.timeoutMs === undefined ? 2000 : deadlineAt - performance.now(),
+  });
   const payload = new TextEncoder().encode(
     JSON.stringify({
       version: 1,
@@ -271,6 +284,10 @@ async function request(
   new DataView(frame.buffer).setUint32(0, payload.length);
   frame.set(payload, 4);
   payload.fill(0);
+  if (performance.now() >= deadlineAt) {
+    frame.fill(0);
+    throw failure();
+  }
   let child: Bun.Subprocess<"pipe", "pipe", "ignore">;
   try {
     // The Rust owner calls setsid. `detached: true` would make it a group
@@ -290,7 +307,10 @@ async function request(
   child.unref();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timeout = setTimeout(() => reject(failure()), REQUEST_TIMEOUT_MS);
+    timeout = setTimeout(
+      () => reject(failure()),
+      Math.max(0, deadlineAt - performance.now())
+    );
   });
   const reader = child.stdout.getReader();
   try {
@@ -309,10 +329,7 @@ async function request(
                   !receipt.processes.some(
                     (state) => state.name === process.name
                   )
-              ))) ||
-          (opts.action === "stop" &&
-            (receipt.liveProcessNames.length > 0 ||
-              receipt.unknownProcessNames.length > 0))
+              )))
         ) {
           throw failure();
         }
@@ -329,9 +346,11 @@ async function request(
         ) {
           throw failure();
         }
+        const pendingStop =
+          opts.action === "stop" && receipt.outcome === "unknown";
         if (opts.action !== "serve") {
           const exitCode = await child.exited;
-          if (exitCode !== 0) {
+          if (exitCode !== 0 && !pendingStop) {
             throw failure();
           }
         }
@@ -341,7 +360,7 @@ async function request(
           serve: "ready",
           add: "ready",
         }[opts.action];
-        if (receipt.outcome !== expected) {
+        if (receipt.outcome !== expected && !pendingStop) {
           throw failure();
         }
         return receipt;

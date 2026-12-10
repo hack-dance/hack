@@ -13,6 +13,7 @@ import {
   resolveLifecycleSupervisorRoot,
   withLifecycleSupervisorControllerLock,
 } from "../src/lib/lifecycle-supervisor.ts";
+import { confirmLifecycleSupervisorStop } from "../src/lib/lifecycle-supervisor-stop.ts";
 import {
   classifySupervisorLifecycleHygiene,
   inspectLifecycleStateEntries,
@@ -72,6 +73,108 @@ function receipt(
     ...overrides,
   };
 }
+
+test("shutdown confirmation budgets native stop work and retries an unknown reply", async () => {
+  let now = 0;
+  const budgets: number[] = [];
+  const sleeps: number[] = [];
+  const stopped = receipt({ outcome: "stopped", liveProcessNames: [] });
+  const result = await confirmLifecycleSupervisorStop({
+    timeoutMs: 40_000,
+    now: () => now,
+    sleep: (ms) => {
+      sleeps.push(ms);
+      now += ms;
+      return Promise.resolve();
+    },
+    attempt: (remainingMs) => {
+      budgets.push(remainingMs);
+      // First native request used lock admission and guard/orphan stop work.
+      now += budgets.length === 1 ? 36_000 : 3000;
+      return Promise.resolve(
+        budgets.length === 1 ? receipt({ outcome: "unknown" }) : stopped
+      );
+    },
+  });
+  expect(result).toBe(stopped);
+  expect(budgets).toEqual([40_000, 3950]);
+  expect(sleeps).toEqual([50]);
+});
+
+test("shutdown confirmation retains ownership when unknown outlasts its shared deadline", async () => {
+  let now = 0;
+  const budgets: number[] = [];
+  const sleeps: number[] = [];
+  await expect(
+    confirmLifecycleSupervisorStop({
+      timeoutMs: 125,
+      now: () => now,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        now += ms;
+        return Promise.resolve();
+      },
+      attempt: (remainingMs) => {
+        budgets.push(remainingMs);
+        now += 20;
+        return Promise.resolve(receipt({ outcome: "unknown" }));
+      },
+    })
+  ).rejects.toThrow("ownership was retained");
+  expect(budgets).toEqual([125, 55]);
+  expect(sleeps).toEqual([50, 35]);
+  expect(now).toBe(125);
+});
+
+test("shutdown confirmation retries stopped replies until the final census proves absence", async () => {
+  for (const names of ["liveProcessNames", "unknownProcessNames"] as const) {
+    let now = 0;
+    let attempts = 0;
+    const stopped = receipt({ outcome: "stopped", liveProcessNames: [] });
+    expect(
+      await confirmLifecycleSupervisorStop({
+        timeoutMs: 100,
+        now: () => now,
+        sleep: (ms) => {
+          now += ms;
+          return Promise.resolve();
+        },
+        attempt: () => {
+          attempts += 1;
+          return Promise.resolve(
+            attempts === 1 ? { ...stopped, [names]: ["worker"] } : stopped
+          );
+        },
+      })
+    ).toBe(stopped);
+    expect(attempts).toBe(2);
+  }
+});
+
+test("shutdown confirmation rejects late success and refusals", async () => {
+  for (const outcome of ["refused", "observed", "ready"] as const) {
+    await expect(
+      confirmLifecycleSupervisorStop({
+        timeoutMs: 100,
+        now: () => 0,
+        attempt: () => Promise.resolve(receipt({ outcome })),
+      })
+    ).rejects.toThrow("ownership was retained");
+  }
+  let now = 0;
+  await expect(
+    confirmLifecycleSupervisorStop({
+      timeoutMs: 100,
+      now: () => now,
+      attempt: () => {
+        now = 101;
+        return Promise.resolve(
+          receipt({ outcome: "stopped", liveProcessNames: [] })
+        );
+      },
+    })
+  ).rejects.toThrow("ownership was retained");
+});
 
 function classify(
   observation: LifecycleSupervisorReceipt | null,

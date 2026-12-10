@@ -35,6 +35,15 @@ current launch; it is cleared for add so a lost incremental reply must publish a
 fresh verified receipt, rather than rely on the earlier launch's publication.
 No fairness or eventual command exit is assumed.
 
+CLI stop confirmation retries validated native `unknown` replies within one
+40-second monotonic deadline. Each attempt receives the remaining budget, including
+its preflight and native stop work. `tests/lifecycle-supervisor-observers.test.ts`
+uses a fake clock for late success, exhaustion, refusal and live-member rejection;
+`tests/lifecycle-supervisor-controller.test.ts` injects one unknown native reply
+before a real stop and verifies common-state removal only after confirmation.
+These retries stutter at the model's retained-ownership boundary; elapsed time,
+retry count and native transient errors remain outside this atomic abstraction.
+
 Assumptions: private lock integrity, serialized writers for this instance, atomic
 state publication, native readback that correctly separates live/unknown/absent,
 and no hidden late effect after the protected native admission has settled. A

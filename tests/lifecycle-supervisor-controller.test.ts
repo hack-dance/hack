@@ -276,6 +276,72 @@ nativeTest(
   30_000
 );
 
+for (const outcome of ["unknown", "stopped"] as const) {
+  nativeTest(
+    `creator abort confirms shutdown after a transient ${outcome} native stop reply with uncertain members`,
+    () =>
+      fixture(async (project) => {
+        const owner = controller(project);
+        await owner.startMany({ processes: [{ name: "worker", command }] });
+        await owner.finalize();
+        const wrapper = join(project.projectRoot, "unknown-first-stop");
+        const marker = join(project.projectRoot, "stop-attempts");
+        await Bun.write(
+          wrapper,
+          `#!${process.execPath} --no-env-file
+const action = process.argv.at(-1);
+if (action === "--version") {
+  const child = Bun.spawn([${JSON.stringify(supervisorBinary)}, action], {env:{},stdin:"ignore",stdout:"inherit",stderr:"ignore"});
+  process.exit(await child.exited);
+}
+const reader = Bun.stdin.stream().getReader();
+let frame = Buffer.alloc(0);
+while (true) {
+  const part = await reader.read();
+  if (part.done) process.exit(91);
+  frame = Buffer.concat([frame, part.value]);
+  if (frame.length >= 4 && frame.length >= frame.readUInt32BE(0) + 4) break;
+}
+await reader.cancel();
+const marker = Bun.file(${JSON.stringify(marker)});
+const first = action === "stop" && !(await marker.exists());
+if (action === "stop" && !(await Bun.file(${JSON.stringify(resolveLifecycleStatePath(project))}).exists())) process.exit(92);
+if (action === "stop") await Bun.write(marker, first ? "1" : "2");
+const child = Bun.spawn([${JSON.stringify(supervisorBinary)}, first ? "status" : action], {env:{},stdin:frame,stdout:"pipe",stderr:"ignore"});
+const bytes = Buffer.from(await new Response(child.stdout).arrayBuffer());
+const code = await child.exited;
+if (first && code === 0) {
+  const receipt = JSON.parse(bytes.subarray(4).toString());
+  receipt.outcome = ${JSON.stringify(outcome)};
+  receipt.unknownProcessNames = receipt.liveProcessNames;
+  receipt.liveProcessNames = [];
+  receipt.reason = "stop-incomplete";
+  const body = Buffer.from(JSON.stringify(receipt));
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(body.length);
+  await Bun.write(Bun.stdout, Buffer.concat([header, body]));
+  process.exit(${outcome === "unknown" ? 1 : 0});
+}
+await Bun.write(Bun.stdout, bytes);
+process.exit(code);
+`
+        );
+        const { chmod } = await import("node:fs/promises");
+        await chmod(wrapper, 0o700);
+        const saved = process.env.HACK_LIFECYCLE_SUPERVISOR_BINARY;
+        process.env.HACK_LIFECYCLE_SUPERVISOR_BINARY = wrapper;
+        try {
+          expect(await owner.abort()).toBeUndefined();
+          expect(await readFile(marker, "utf8")).toBe("2");
+          expect(await readLifecycleState(project)).toHaveLength(0);
+        } finally {
+          restoreEnv("HACK_LIFECYCLE_SUPERVISOR_BINARY", saved);
+        }
+      }),
+    30_000
+  );
+}
+
 nativeTest(
   "lost incremental reply publishes the verified late command before failure",
   () =>

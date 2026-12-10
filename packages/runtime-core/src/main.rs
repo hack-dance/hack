@@ -1,3 +1,4 @@
+mod direct_vmm_cli;
 mod graph_cli;
 mod interactive_exec_cli;
 mod log_follow_cli;
@@ -588,6 +589,11 @@ fn run() -> Result<(), CandidateError> {
                 other => other,
             };
             print_json(&answer?)?;
+        }
+        ["direct-vmm", arguments @ ..] => {
+            let candidate = discover_candidate(&requested)?;
+            let output = direct_vmm_cli::dispatch(&candidate, arguments)?;
+            print_json(&output)?;
         }
         ["node", "serve"] => {
             let candidate = discover_candidate(&requested)?;

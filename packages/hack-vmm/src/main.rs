@@ -14,10 +14,25 @@ use hack_vmm::{
         DEFAULT_STACK_HTTP_REQUESTS, DEFAULT_STACK_VSOCK_PORT, ErofsVerifySpec, LiveBootOptions,
         LiveBootRunner, LiveContainerOptions, run_vmm_worker, stage_minimal_rootfs,
     },
+    machine::{
+        DEFAULT_MACHINE_START_TIMEOUT, DEFAULT_MACHINE_STOP_TIMEOUT, DEFAULT_OVERLAY_GIB,
+        DEFAULT_STORAGE_GIB, ExposeSocketArg, MachineCreateRequest, MachineDeleteOptions,
+        MachineStartOptions, MachineStopOptions, MachineUpdateOptions, MountSocketArg, NetworkMode,
+        VolumeArg, create_machine, delete_machine, parse_expose_socket_arg, parse_label_arg,
+        parse_mount_socket_arg, parse_volume_arg, run_machine_worker, start_machine,
+        status_machine, stop_machine, update_machine,
+    },
     preflight::discover_libkrun,
+    stack_runner::{
+        DEFAULT_STACK_DOWN_TIMEOUT, DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES,
+        DEFAULT_STACK_EXEC_TIMEOUT_MS, DEFAULT_STACK_UP_TIMEOUT, StackDownOptions,
+        StackExecOptions, StackServiceToggleOptions, StackUpOptions, run_port_proxy,
+        run_stack_worker, stack_down, stack_exec, stack_freeze, stack_ps, stack_thaw, stack_up,
+    },
 };
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     env,
     fs::File,
     io::{self, Read},
@@ -93,11 +108,51 @@ enum Command {
         timeout_ms: Option<u64>,
         json: bool,
     },
+    Machine {
+        subcommand: MachineCommand,
+        json: bool,
+    },
+    Stack {
+        subcommand: StackCommand,
+        json: bool,
+    },
     InternalVmmWorker {
         config: PathBuf,
         libkrun: PathBuf,
         console_log: Option<PathBuf>,
     },
+    InternalVmmMachineWorker {
+        machine_dir: PathBuf,
+        libkrun: PathBuf,
+    },
+    InternalVmmStackWorker {
+        state_dir: PathBuf,
+        libkrun: PathBuf,
+    },
+    InternalVmmPortProxy {
+        spec: PathBuf,
+        ready: PathBuf,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MachineCommand {
+    Create(Box<MachineCreateRequest>),
+    Start(MachineStartOptions),
+    Stop(MachineStopOptions),
+    Delete(MachineDeleteOptions),
+    Update(MachineUpdateOptions),
+    Status { root: PathBuf, name: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StackCommand {
+    Up(StackUpOptions),
+    Ps { state_dir: PathBuf },
+    Exec(StackExecOptions),
+    Freeze(StackServiceToggleOptions),
+    Thaw(StackServiceToggleOptions),
+    Down(StackDownOptions),
 }
 
 #[derive(Debug, Serialize)]
@@ -368,6 +423,101 @@ where
         "probe-boot" => parse_boot_flags("probe-boot", true, iter),
         "run-container" => parse_run_container_flags(iter),
         "bench-stack" => parse_bench_stack_flags(iter),
+        "machine" => parse_machine_flags(iter),
+        "stack" => parse_stack_flags(iter),
+        "--internal-vmm-machine-worker" => {
+            let mut machine_dir: Option<PathBuf> = None;
+            let mut libkrun: Option<PathBuf> = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--machine-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--machine-dir'".to_owned())?;
+                        machine_dir = Some(PathBuf::from(val));
+                    }
+                    "--libkrun" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
+                        libkrun = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown flag for '--internal-vmm-machine-worker': {other}"
+                        ));
+                    }
+                }
+            }
+            let machine_dir = machine_dir
+                .ok_or_else(|| "required flag '--machine-dir <dir>' was not provided".to_owned())?;
+            let libkrun = libkrun
+                .ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+            Ok(Command::InternalVmmMachineWorker {
+                machine_dir,
+                libkrun,
+            })
+        }
+        "--internal-vmm-stack-worker" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut libkrun: Option<PathBuf> = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--libkrun" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
+                        libkrun = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown flag for '--internal-vmm-stack-worker': {other}"
+                        ));
+                    }
+                }
+            }
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            let libkrun = libkrun
+                .ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+            Ok(Command::InternalVmmStackWorker { state_dir, libkrun })
+        }
+        "--internal-vmm-port-proxy" => {
+            let mut spec: Option<PathBuf> = None;
+            let mut ready: Option<PathBuf> = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--spec" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--spec'".to_owned())?;
+                        spec = Some(PathBuf::from(val));
+                    }
+                    "--ready" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--ready'".to_owned())?;
+                        ready = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown flag for '--internal-vmm-port-proxy': {other}"
+                        ));
+                    }
+                }
+            }
+            let spec =
+                spec.ok_or_else(|| "required flag '--spec <path>' was not provided".to_owned())?;
+            let ready = ready
+                .ok_or_else(|| "required flag '--ready <path>' was not provided".to_owned())?;
+            Ok(Command::InternalVmmPortProxy { spec, ready })
+        }
         "--internal-vmm-worker" => {
             let mut config: Option<PathBuf> = None;
             let mut libkrun: Option<PathBuf> = None;
@@ -698,6 +848,713 @@ where
     })
 }
 
+fn parse_bool_flag_value(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{other}' for '{flag}'; expected true or false"
+        )),
+    }
+}
+
+fn parse_timeout_ms_flag(val: &str) -> Result<Duration, String> {
+    let parsed = val
+        .parse::<u64>()
+        .map_err(|_| format!("invalid '--timeout-ms' value: '{val}'"))?;
+    if parsed == 0 || parsed > 600_000 {
+        return Err("'--timeout-ms' must be in 1..=600000".to_owned());
+    }
+    Ok(Duration::from_millis(parsed))
+}
+
+fn parse_machine_flags<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(action) = iter.next() else {
+        return Err(
+            "missing machine subcommand; expected create, start, stop, delete, update, or status"
+                .to_owned(),
+        );
+    };
+
+    match action.as_str() {
+        "create" => {
+            let mut root: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut cpus: u8 = 2;
+            let mut memory_mib: u32 = 512;
+            let mut storage_disk: Option<PathBuf> = None;
+            let mut overlay_disk: Option<PathBuf> = None;
+            let mut storage_gib: u64 = DEFAULT_STORAGE_GIB;
+            let mut overlay_gib: u64 = DEFAULT_OVERLAY_GIB;
+            let mut rootfs: Option<PathBuf> = None;
+            let mut agent: Option<PathBuf> = None;
+            let mut data_dir: Option<PathBuf> = None;
+            let mut labels: BTreeMap<String, String> = BTreeMap::new();
+            let mut volumes: Vec<VolumeArg> = Vec::new();
+            let mut expose_sockets: Vec<ExposeSocketArg> = Vec::new();
+            let mut mount_sockets: Vec<MountSocketArg> = Vec::new();
+            let mut net_mode = NetworkMode::Isolated;
+            let mut allow_hosts: Vec<String> = Vec::new();
+            let mut allow_cidrs: Vec<String> = Vec::new();
+            let mut rosetta = false;
+            let mut json = false;
+
+            let mut peekable = iter.peekable();
+            while let Some(arg) = peekable.next() {
+                if let Some(val) = arg.strip_prefix("--rosetta=") {
+                    rosetta = parse_bool_flag_value("--rosetta", val)?;
+                    continue;
+                }
+                match arg.as_str() {
+                    "--root" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing directory after '--root'".to_owned())?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--name" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing machine name after '--name'".to_owned())?;
+                        name = Some(val);
+                    }
+                    "--cpus" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing vCPU count after '--cpus'".to_owned())?;
+                        cpus = val
+                            .parse::<u8>()
+                            .map_err(|_| format!("invalid '--cpus' value: '{val}'"))?;
+                    }
+                    "--mem" | "--memory-mib" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| format!("missing MiB count after '{arg}'"))?;
+                        memory_mib = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid '{arg}' value: '{val}'"))?;
+                    }
+                    "--storage-disk" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing path after '--storage-disk'".to_owned())?;
+                        storage_disk = Some(PathBuf::from(val));
+                    }
+                    "--overlay-disk" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing path after '--overlay-disk'".to_owned())?;
+                        overlay_disk = Some(PathBuf::from(val));
+                    }
+                    "--storage-gib" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing GiB count after '--storage-gib'".to_owned())?;
+                        storage_gib = val
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid '--storage-gib' value: '{val}'"))?;
+                    }
+                    "--overlay-gib" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing GiB count after '--overlay-gib'".to_owned())?;
+                        overlay_gib = val
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid '--overlay-gib' value: '{val}'"))?;
+                    }
+                    "--rootfs" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing directory after '--rootfs'".to_owned())?;
+                        rootfs = Some(PathBuf::from(val));
+                    }
+                    "--agent" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing path after '--agent'".to_owned())?;
+                        agent = Some(PathBuf::from(val));
+                    }
+                    "--data-dir" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing directory after '--data-dir'".to_owned())?;
+                        data_dir = Some(PathBuf::from(val));
+                    }
+                    "--label" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing KEY=VALUE after '--label'".to_owned())?;
+                        let (k, v) = parse_label_arg(&val).map_err(|e| e.to_string())?;
+                        labels.insert(k, v);
+                    }
+                    "--volume" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing spec after '--volume'".to_owned())?;
+                        volumes.push(parse_volume_arg(&val).map_err(|e| e.to_string())?);
+                    }
+                    "--expose-socket" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing spec after '--expose-socket'".to_owned())?;
+                        expose_sockets
+                            .push(parse_expose_socket_arg(&val).map_err(|e| e.to_string())?);
+                    }
+                    "--mount-socket" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing spec after '--mount-socket'".to_owned())?;
+                        mount_sockets
+                            .push(parse_mount_socket_arg(&val).map_err(|e| e.to_string())?);
+                    }
+                    "--net-mode" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing mode after '--net-mode'".to_owned())?;
+                        net_mode = NetworkMode::parse(&val).map_err(|e| e.to_string())?;
+                    }
+                    "--allow-host" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing hostname after '--allow-host'".to_owned())?;
+                        allow_hosts.push(val);
+                    }
+                    "--allow-cidr" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing CIDR after '--allow-cidr'".to_owned())?;
+                        allow_cidrs.push(val);
+                    }
+                    "--rosetta" => {
+                        if let Some(next_val) = peekable.peek()
+                            && matches!(next_val.as_str(), "true" | "false" | "1" | "0")
+                        {
+                            let raw = peekable.next().unwrap_or_default();
+                            rosetta = parse_bool_flag_value("--rosetta", &raw)?;
+                        } else {
+                            rosetta = true;
+                        }
+                    }
+                    "--no-rosetta" => rosetta = false,
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'machine create': {other}")),
+                }
+            }
+
+            let root =
+                root.ok_or_else(|| "required flag '--root <dir>' was not provided".to_owned())?;
+            let name =
+                name.ok_or_else(|| "required flag '--name <name>' was not provided".to_owned())?;
+
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Create(Box::new(MachineCreateRequest {
+                    root,
+                    name,
+                    cpus,
+                    memory_mib,
+                    storage_disk,
+                    overlay_disk,
+                    storage_gib,
+                    overlay_gib,
+                    rootfs,
+                    agent,
+                    data_dir,
+                    labels,
+                    volumes,
+                    expose_sockets,
+                    mount_sockets,
+                    net_mode,
+                    allow_hosts,
+                    allow_cidrs,
+                    rosetta,
+                })),
+                json,
+            })
+        }
+        "start" => {
+            let mut root: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut libkrun: Option<PathBuf> = None;
+            let mut data_dir: Option<PathBuf> = None;
+            let mut timeout = DEFAULT_MACHINE_START_TIMEOUT;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--root" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--root'".to_owned())?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--name" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing machine name after '--name'".to_owned())?;
+                        name = Some(val);
+                    }
+                    "--libkrun" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
+                        libkrun = Some(PathBuf::from(val));
+                    }
+                    "--data-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--data-dir'".to_owned())?;
+                        data_dir = Some(PathBuf::from(val));
+                    }
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        timeout = parse_timeout_ms_flag(&val)?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'machine start': {other}")),
+                }
+            }
+            let root =
+                root.ok_or_else(|| "required flag '--root <dir>' was not provided".to_owned())?;
+            let name =
+                name.ok_or_else(|| "required flag '--name <name>' was not provided".to_owned())?;
+            let libkrun_path = discover_libkrun(libkrun).ok_or_else(|| {
+                "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned()
+            })?;
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Start(MachineStartOptions {
+                    root,
+                    name,
+                    libkrun_path,
+                    data_dir,
+                    timeout,
+                }),
+                json,
+            })
+        }
+        "stop" => {
+            let mut root: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut timeout = DEFAULT_MACHINE_STOP_TIMEOUT;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--root" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--root'".to_owned())?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--name" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing machine name after '--name'".to_owned())?;
+                        name = Some(val);
+                    }
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        timeout = parse_timeout_ms_flag(&val)?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'machine stop': {other}")),
+                }
+            }
+            let root =
+                root.ok_or_else(|| "required flag '--root <dir>' was not provided".to_owned())?;
+            let name =
+                name.ok_or_else(|| "required flag '--name <name>' was not provided".to_owned())?;
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Stop(MachineStopOptions {
+                    root,
+                    name,
+                    timeout,
+                }),
+                json,
+            })
+        }
+        "delete" => {
+            let mut root: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut force = false;
+            let mut timeout = DEFAULT_MACHINE_STOP_TIMEOUT;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--root" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--root'".to_owned())?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--name" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing machine name after '--name'".to_owned())?;
+                        name = Some(val);
+                    }
+                    "--force" => force = true,
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        timeout = parse_timeout_ms_flag(&val)?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'machine delete': {other}")),
+                }
+            }
+            let root =
+                root.ok_or_else(|| "required flag '--root <dir>' was not provided".to_owned())?;
+            let name =
+                name.ok_or_else(|| "required flag '--name <name>' was not provided".to_owned())?;
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Delete(MachineDeleteOptions {
+                    root,
+                    name,
+                    force,
+                    timeout,
+                }),
+                json,
+            })
+        }
+        "update" => {
+            let mut root: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut rosetta: Option<bool> = None;
+            let mut json = false;
+            let mut peekable = iter.peekable();
+            while let Some(arg) = peekable.next() {
+                if let Some(val) = arg.strip_prefix("--rosetta=") {
+                    rosetta = Some(parse_bool_flag_value("--rosetta", val)?);
+                    continue;
+                }
+                match arg.as_str() {
+                    "--root" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing directory after '--root'".to_owned())?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--name" => {
+                        let val = peekable
+                            .next()
+                            .ok_or_else(|| "missing machine name after '--name'".to_owned())?;
+                        name = Some(val);
+                    }
+                    "--rosetta" => {
+                        if let Some(next_val) = peekable.peek()
+                            && matches!(next_val.as_str(), "true" | "false" | "1" | "0")
+                        {
+                            let raw = peekable.next().unwrap_or_default();
+                            rosetta = Some(parse_bool_flag_value("--rosetta", &raw)?);
+                        } else {
+                            rosetta = Some(true);
+                        }
+                    }
+                    "--no-rosetta" => rosetta = Some(false),
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'machine update': {other}")),
+                }
+            }
+            let root =
+                root.ok_or_else(|| "required flag '--root <dir>' was not provided".to_owned())?;
+            let name =
+                name.ok_or_else(|| "required flag '--name <name>' was not provided".to_owned())?;
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Update(MachineUpdateOptions {
+                    root,
+                    name,
+                    rosetta,
+                }),
+                json,
+            })
+        }
+        "status" => {
+            let mut root: Option<PathBuf> = None;
+            let mut name: Option<String> = None;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--root" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--root'".to_owned())?;
+                        root = Some(PathBuf::from(val));
+                    }
+                    "--name" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing machine name after '--name'".to_owned())?;
+                        name = Some(val);
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'machine status': {other}")),
+                }
+            }
+            let root =
+                root.ok_or_else(|| "required flag '--root <dir>' was not provided".to_owned())?;
+            let name =
+                name.ok_or_else(|| "required flag '--name <name>' was not provided".to_owned())?;
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Status { root, name },
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown machine subcommand '{other}'; expected create, start, stop, delete, update, or status"
+        )),
+    }
+}
+
+fn parse_stack_flags<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(action) = iter.next() else {
+        return Err(
+            "missing stack subcommand; expected up, ps, exec, freeze, thaw, or down".to_owned(),
+        );
+    };
+
+    match action.as_str() {
+        "up" => {
+            let mut manifest_path: Option<PathBuf> = None;
+            let mut state_dir: Option<PathBuf> = None;
+            let mut libkrun: Option<PathBuf> = None;
+            let mut timeout = DEFAULT_STACK_UP_TIMEOUT;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--manifest" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--manifest'".to_owned())?;
+                        manifest_path = Some(PathBuf::from(val));
+                    }
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--libkrun" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
+                        libkrun = Some(PathBuf::from(val));
+                    }
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        timeout = parse_timeout_ms_flag(&val)?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stack up': {other}")),
+                }
+            }
+            let manifest_path = manifest_path
+                .ok_or_else(|| "required flag '--manifest <path>' was not provided".to_owned())?;
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            let libkrun_path = discover_libkrun(libkrun).ok_or_else(|| {
+                "libkrun not found; use --libkrun <path> or HACK_LIBKRUN_PATH".to_owned()
+            })?;
+            Ok(Command::Stack {
+                subcommand: StackCommand::Up(StackUpOptions {
+                    manifest_path,
+                    state_dir,
+                    libkrun_path,
+                    timeout,
+                }),
+                json,
+            })
+        }
+        "ps" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stack ps': {other}")),
+                }
+            }
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            Ok(Command::Stack {
+                subcommand: StackCommand::Ps { state_dir },
+                json,
+            })
+        }
+        "exec" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut service: Option<String> = None;
+            let mut workdir = DEFAULT_CONTAINER_WORKDIR.to_owned();
+            let mut env: Vec<String> = Vec::new();
+            let mut timeout_ms = DEFAULT_STACK_EXEC_TIMEOUT_MS;
+            let mut max_output_bytes = DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES;
+            let mut json = false;
+            let mut argv: Vec<String> = Vec::new();
+
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--" => {
+                        argv.extend(iter);
+                        break;
+                    }
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--service" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing service id after '--service'".to_owned())?;
+                        service = Some(val);
+                    }
+                    "--workdir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--workdir'".to_owned())?;
+                        workdir = val;
+                    }
+                    "--env" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing KEY=VALUE after '--env'".to_owned())?;
+                        env.push(val);
+                    }
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        let parsed = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid '--timeout-ms' value: '{val}'"))?;
+                        if parsed == 0 || parsed > 600_000 {
+                            return Err("'--timeout-ms' must be in 1..=600000".to_owned());
+                        }
+                        timeout_ms = parsed;
+                    }
+                    "--max-output-bytes" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing byte count after '--max-output-bytes'".to_owned()
+                        })?;
+                        let parsed = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid '--max-output-bytes' value: '{val}'"))?;
+                        if parsed as usize > hack_vm_protocol::MAX_FRAME {
+                            return Err(format!(
+                                "'--max-output-bytes' must be <= {}",
+                                hack_vm_protocol::MAX_FRAME
+                            ));
+                        }
+                        max_output_bytes = parsed;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stack exec': {other}")),
+                }
+            }
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            let service = service
+                .ok_or_else(|| "required flag '--service <id>' was not provided".to_owned())?;
+            if argv.is_empty() {
+                return Err("missing exec command after '--'".to_owned());
+            }
+            Ok(Command::Stack {
+                subcommand: StackCommand::Exec(StackExecOptions {
+                    state_dir,
+                    service,
+                    argv,
+                    env,
+                    workdir,
+                    timeout_ms,
+                    max_output_bytes,
+                }),
+                json,
+            })
+        }
+        "freeze" | "thaw" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut service: Option<String> = None;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--service" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing service id after '--service'".to_owned())?;
+                        service = Some(val);
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stack {action}': {other}")),
+                }
+            }
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            let opts = StackServiceToggleOptions { state_dir, service };
+            let subcommand = if action == "freeze" {
+                StackCommand::Freeze(opts)
+            } else {
+                StackCommand::Thaw(opts)
+            };
+            Ok(Command::Stack { subcommand, json })
+        }
+        "down" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut timeout = DEFAULT_STACK_DOWN_TIMEOUT;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        timeout = parse_timeout_ms_flag(&val)?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stack down': {other}")),
+                }
+            }
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            Ok(Command::Stack {
+                subcommand: StackCommand::Down(StackDownOptions { state_dir, timeout }),
+                json,
+            })
+        }
+        other => Err(format!(
+            "unknown stack subcommand '{other}'; expected up, ps, exec, freeze, thaw, or down"
+        )),
+    }
+}
+
 fn read_bounded_file(path: &Path) -> Result<String, VmmError> {
     let file = File::open(path).map_err(|source| VmmError::Io {
         context: "opening config file",
@@ -742,6 +1599,9 @@ fn usage() -> &'static str {
      \x20 hack-vmm probe-boot --config <path> [--libkrun <path>] [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
      \x20 hack-vmm run-container --config <path> [--libkrun <path>] --erofs-device <dev>... [--workdir <path>] [--env <K=V>...] [--memory-max-mib <N>] [--warm-repeat <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--max-output-bytes <N>] [--json] -- <cmd...>\n\
      \x20 hack-vmm bench-stack --config <path> [--libkrun <path>] --erofs-device <dev>... [--vsock-port <port>] [--guest-port <port>] [--http-requests <N>] [--exec-probes <N>] [--memory-max-mib <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
+     \x20 hack-vmm machine create --root <dir> --name <name> [--cpus <N>] [--mem <MiB>] [--storage-disk <path>] [--overlay-disk <path>] [--storage-gib <N>] [--overlay-gib <N>] [--rootfs <dir>] [--agent <path>] [--data-dir <dir>] [--label <k=v>...] [--volume <host:guest[:ro]>...] [--expose-socket <guest[:host]>...] [--mount-socket <host:guest>...] [--net-mode <mode>] [--allow-host <host>...] [--allow-cidr <cidr>...] [--rosetta] [--json]\n\
+     \x20 hack-vmm machine <start|stop|delete|update|status> --root <dir> --name <name> [flags] [--json]\n\
+     \x20 hack-vmm stack <up|ps|exec|freeze|thaw|down> --state-dir <dir> [flags] [--json]\n\
      \n\
      When --libkrun is omitted, hack-vmm resolves HACK_LIBKRUN_PATH, loader library paths, then standard directories.\n"
 }
@@ -1127,6 +1987,8 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
             );
             Ok((out, ExitCode::SUCCESS))
         }
+        Command::Machine { subcommand, json } => run_machine_command(subcommand, json),
+        Command::Stack { subcommand, json } => run_stack_command(subcommand, json),
         Command::InternalVmmWorker {
             config,
             libkrun,
@@ -1134,6 +1996,254 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
         } => {
             run_vmm_worker(&config, &libkrun, console_log.as_deref())?;
             Ok((String::new(), ExitCode::SUCCESS))
+        }
+        Command::InternalVmmMachineWorker {
+            machine_dir,
+            libkrun,
+        } => {
+            run_machine_worker(&machine_dir, &libkrun)?;
+            Ok((String::new(), ExitCode::SUCCESS))
+        }
+        Command::InternalVmmStackWorker { state_dir, libkrun } => {
+            run_stack_worker(&state_dir, &libkrun)?;
+            Ok((String::new(), ExitCode::SUCCESS))
+        }
+        Command::InternalVmmPortProxy { spec, ready } => {
+            run_port_proxy(&spec, &ready)?;
+            Ok((String::new(), ExitCode::SUCCESS))
+        }
+    }
+}
+
+fn serialize_pretty_json<T: Serialize>(
+    value: &T,
+    context: &'static str,
+) -> Result<String, VmmError> {
+    let text = serde_json::to_string_pretty(value).map_err(|err| VmmError::Json {
+        context,
+        reason: err.to_string(),
+    })?;
+    Ok(format!("{text}\n"))
+}
+
+fn run_machine_command(cmd: MachineCommand, json: bool) -> Result<(String, ExitCode), VmmError> {
+    match cmd {
+        MachineCommand::Create(req) => {
+            let spec = create_machine(&req)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&spec, "serializing machine spec")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "created machine {} (cpus={}, mem={}MiB, storage={}GiB, overlay={}GiB, net_mode={})\n",
+                    spec.name,
+                    spec.cpus,
+                    spec.memory_mib,
+                    spec.storage_gib,
+                    spec.overlay_gib,
+                    spec.net_mode.as_str()
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+        MachineCommand::Start(opts) => {
+            let report = start_machine(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing machine start report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "started machine {} (pid={}, boot={}, agent_sock={})\n",
+                    report.name,
+                    report.pid,
+                    report.boot_uuid,
+                    report.agent_sock.display()
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+        MachineCommand::Stop(opts) => {
+            let report = stop_machine(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing machine stop report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "stopped machine {} (was_running={}, graceful={})\n",
+                    report.name, report.was_running, report.graceful
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+        MachineCommand::Delete(opts) => {
+            let report = delete_machine(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing machine delete report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "deleted machine {} (forced_stop={})\n",
+                    report.name, report.forced_stop
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+        MachineCommand::Update(opts) => {
+            let report = update_machine(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing machine update report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "updated machine {} (rosetta={}, running={}, live_applied={})\n",
+                    report.name, report.rosetta, report.running, report.live_applied
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+        MachineCommand::Status { root, name } => {
+            let report = status_machine(&root, &name)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing machine status report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "machine {} running={} pid={} agent_ready={}\n",
+                    report.name,
+                    report.running,
+                    report
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    report.agent_ready
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+    }
+}
+
+fn run_stack_command(cmd: StackCommand, json: bool) -> Result<(String, ExitCode), VmmError> {
+    match cmd {
+        StackCommand::Up(opts) => {
+            let report = stack_up(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack up report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "stack {} up (worker_pid={}, services={}, forwards={})\n",
+                    report.name,
+                    report.worker_pid,
+                    report.services.len(),
+                    report.forwards.len()
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+        StackCommand::Ps { state_dir } => {
+            let report = stack_ps(&state_dir)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack ps report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "stack {} running={} agent_ready={} containers={}\n",
+                    report.name.as_deref().unwrap_or("-"),
+                    report.running,
+                    report.agent_ready,
+                    report.containers.len()
+                ),
+                ExitCode::SUCCESS,
+            ))
+        }
+        StackCommand::Exec(opts) => {
+            let report = stack_exec(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack exec report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            let mut out = String::new();
+            out.push_str(&report.stdout);
+            if !report.stderr.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&report.stderr);
+            }
+            let code = u8::try_from(report.exit_code).map_or(ExitCode::FAILURE, ExitCode::from);
+            Ok((out, code))
+        }
+        StackCommand::Freeze(opts) => {
+            let report = stack_freeze(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack freeze report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!("froze {} service(s)\n", report.services.len()),
+                ExitCode::SUCCESS,
+            ))
+        }
+        StackCommand::Thaw(opts) => {
+            let report = stack_thaw(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack thaw report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!("thawed {} service(s)\n", report.services.len()),
+                ExitCode::SUCCESS,
+            ))
+        }
+        StackCommand::Down(opts) => {
+            let report = stack_down(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack down report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "stack {} down (was_running={}, graceful={}, containers_stopped={})\n",
+                    report.name.as_deref().unwrap_or("-"),
+                    report.was_running,
+                    report.graceful,
+                    report.containers_stopped.len()
+                ),
+                ExitCode::SUCCESS,
+            ))
         }
     }
 }
@@ -1814,6 +2924,400 @@ mod tests {
                 "/dev/vda".to_owned(),
                 "--http-requests".to_owned(),
                 "0".to_owned(),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_machine_cli_subcommands_and_rejects_bad_flags() {
+        let parsed = parse_args([
+            "machine".to_owned(),
+            "create".to_owned(),
+            "--root".to_owned(),
+            "/tmp/hroot".to_owned(),
+            "--name".to_owned(),
+            "dev1".to_owned(),
+            "--cpus".to_owned(),
+            "4".to_owned(),
+            "--mem".to_owned(),
+            "2048".to_owned(),
+            "--storage-disk".to_owned(),
+            "/tmp/storage.ext4".to_owned(),
+            "--overlay-disk".to_owned(),
+            "/tmp/overlay.ext4".to_owned(),
+            "--storage-gib".to_owned(),
+            "32".to_owned(),
+            "--overlay-gib".to_owned(),
+            "8".to_owned(),
+            "--rootfs".to_owned(),
+            "/tmp/rootfs".to_owned(),
+            "--agent".to_owned(),
+            "/tmp/hack-vm-agent".to_owned(),
+            "--data-dir".to_owned(),
+            "/tmp/hdata".to_owned(),
+            "--label".to_owned(),
+            "hack-local.owner=tok1".to_owned(),
+            "--volume".to_owned(),
+            "/tmp/src:/workspace:ro".to_owned(),
+            "--expose-socket".to_owned(),
+            "/run/docker.sock:/tmp/d.sock".to_owned(),
+            "--mount-socket".to_owned(),
+            "/tmp/h.sock:/run/h.sock".to_owned(),
+            "--net-mode".to_owned(),
+            "approved-hosts".to_owned(),
+            "--allow-host".to_owned(),
+            "registry.npmjs.org".to_owned(),
+            "--allow-cidr".to_owned(),
+            "10.0.0.0/8".to_owned(),
+            "--rosetta".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("machine create parses");
+        match parsed {
+            Command::Machine {
+                subcommand: MachineCommand::Create(req),
+                json,
+            } => {
+                assert!(json);
+                assert_eq!(req.name, "dev1");
+                assert_eq!(req.cpus, 4);
+                assert_eq!(req.memory_mib, 2048);
+                assert_eq!(req.storage_gib, 32);
+                assert_eq!(req.overlay_gib, 8);
+                assert_eq!(req.data_dir, Some(PathBuf::from("/tmp/hdata")));
+                assert!(req.rosetta);
+                assert_eq!(req.net_mode, NetworkMode::ApprovedHosts);
+                assert_eq!(req.volumes.len(), 1);
+                assert!(req.volumes[0].readonly);
+                assert_eq!(req.expose_sockets.len(), 1);
+                assert_eq!(req.mount_sockets.len(), 1);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        // Defaults for --storage-gib (20) and --overlay-gib (4).
+        let defaults = parse_args([
+            "machine".to_owned(),
+            "create".to_owned(),
+            "--root".to_owned(),
+            "/tmp/hroot".to_owned(),
+            "--name".to_owned(),
+            "dev2".to_owned(),
+        ])
+        .unwrap();
+        match defaults {
+            Command::Machine {
+                subcommand: MachineCommand::Create(req),
+                ..
+            } => {
+                assert_eq!(req.storage_gib, 20);
+                assert_eq!(req.overlay_gib, 4);
+                assert!(!req.rosetta);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        assert_eq!(
+            parse_args([
+                "machine".to_owned(),
+                "start".to_owned(),
+                "--root".to_owned(),
+                "/tmp/r".to_owned(),
+                "--name".to_owned(),
+                "dev1".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--data-dir".to_owned(),
+                "/tmp/d".to_owned(),
+                "--timeout-ms".to_owned(),
+                "15000".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Start(MachineStartOptions {
+                    root: PathBuf::from("/tmp/r"),
+                    name: "dev1".to_owned(),
+                    libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+                    data_dir: Some(PathBuf::from("/tmp/d")),
+                    timeout: Duration::from_millis(15_000),
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "machine".to_owned(),
+                "stop".to_owned(),
+                "--root".to_owned(),
+                "/tmp/r".to_owned(),
+                "--name".to_owned(),
+                "dev1".to_owned(),
+                "--timeout-ms".to_owned(),
+                "5000".to_owned(),
+            ]),
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Stop(MachineStopOptions {
+                    root: PathBuf::from("/tmp/r"),
+                    name: "dev1".to_owned(),
+                    timeout: Duration::from_millis(5_000),
+                }),
+                json: false,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "machine".to_owned(),
+                "delete".to_owned(),
+                "--root".to_owned(),
+                "/tmp/r".to_owned(),
+                "--name".to_owned(),
+                "dev1".to_owned(),
+                "--force".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Delete(MachineDeleteOptions {
+                    root: PathBuf::from("/tmp/r"),
+                    name: "dev1".to_owned(),
+                    force: true,
+                    timeout: DEFAULT_MACHINE_STOP_TIMEOUT,
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "machine".to_owned(),
+                "update".to_owned(),
+                "--root".to_owned(),
+                "/tmp/r".to_owned(),
+                "--name".to_owned(),
+                "dev1".to_owned(),
+                "--rosetta".to_owned(),
+                "true".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Update(MachineUpdateOptions {
+                    root: PathBuf::from("/tmp/r"),
+                    name: "dev1".to_owned(),
+                    rosetta: Some(true),
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "machine".to_owned(),
+                "status".to_owned(),
+                "--root".to_owned(),
+                "/tmp/r".to_owned(),
+                "--name".to_owned(),
+                "dev1".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Machine {
+                subcommand: MachineCommand::Status {
+                    root: PathBuf::from("/tmp/r"),
+                    name: "dev1".to_owned(),
+                },
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "--internal-vmm-machine-worker".to_owned(),
+                "--machine-dir".to_owned(),
+                "/tmp/m".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+            ]),
+            Ok(Command::InternalVmmMachineWorker {
+                machine_dir: PathBuf::from("/tmp/m"),
+                libkrun: PathBuf::from("/tmp/libkrun.dylib"),
+            })
+        );
+
+        assert!(parse_args(["machine".to_owned()]).is_err());
+        assert!(parse_args(["machine".to_owned(), "bogus".to_owned()]).is_err());
+        assert!(parse_args(["machine".to_owned(), "status".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parses_stack_cli_subcommands_and_rejects_bad_flags() {
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "up".to_owned(),
+                "--manifest".to_owned(),
+                "/tmp/stack.json".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--timeout-ms".to_owned(),
+                "20000".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Up(StackUpOptions {
+                    manifest_path: PathBuf::from("/tmp/stack.json"),
+                    state_dir: PathBuf::from("/tmp/st"),
+                    libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+                    timeout: Duration::from_millis(20_000),
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "ps".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Ps {
+                    state_dir: PathBuf::from("/tmp/st"),
+                },
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "exec".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--service".to_owned(),
+                "api".to_owned(),
+                "--workdir".to_owned(),
+                "/app".to_owned(),
+                "--env".to_owned(),
+                "A=B".to_owned(),
+                "--timeout-ms".to_owned(),
+                "5000".to_owned(),
+                "--json".to_owned(),
+                "--".to_owned(),
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "id".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Exec(StackExecOptions {
+                    state_dir: PathBuf::from("/tmp/st"),
+                    service: "api".to_owned(),
+                    argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "id".to_owned()],
+                    env: vec!["A=B".to_owned()],
+                    workdir: "/app".to_owned(),
+                    timeout_ms: 5_000,
+                    max_output_bytes: DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES,
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "freeze".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--service".to_owned(),
+                "api".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Freeze(StackServiceToggleOptions {
+                    state_dir: PathBuf::from("/tmp/st"),
+                    service: Some("api".to_owned()),
+                }),
+                json: false,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "thaw".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Thaw(StackServiceToggleOptions {
+                    state_dir: PathBuf::from("/tmp/st"),
+                    service: None,
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "down".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--timeout-ms".to_owned(),
+                "4000".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Down(StackDownOptions {
+                    state_dir: PathBuf::from("/tmp/st"),
+                    timeout: Duration::from_millis(4_000),
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "--internal-vmm-stack-worker".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+            ]),
+            Ok(Command::InternalVmmStackWorker {
+                state_dir: PathBuf::from("/tmp/st"),
+                libkrun: PathBuf::from("/tmp/libkrun.dylib"),
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "--internal-vmm-port-proxy".to_owned(),
+                "--spec".to_owned(),
+                "/tmp/st/proxy-spec.json".to_owned(),
+                "--ready".to_owned(),
+                "/tmp/st/proxy-ready.json".to_owned(),
+            ]),
+            Ok(Command::InternalVmmPortProxy {
+                spec: PathBuf::from("/tmp/st/proxy-spec.json"),
+                ready: PathBuf::from("/tmp/st/proxy-ready.json"),
+            })
+        );
+
+        assert!(parse_args(["stack".to_owned()]).is_err());
+        assert!(parse_args(["stack".to_owned(), "bogus".to_owned()]).is_err());
+        assert!(
+            parse_args([
+                "stack".to_owned(),
+                "exec".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--service".to_owned(),
+                "api".to_owned(),
             ])
             .is_err()
         );

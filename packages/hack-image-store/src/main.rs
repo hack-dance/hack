@@ -718,6 +718,15 @@ fn run_ingest(
     Ok(())
 }
 
+fn resolve_ingest_platform(platform: Option<String>) -> Result<String, String> {
+    match platform {
+        Some(platform) => Ok(platform),
+        None => hack_image_store::oci_manifest::OciPlatform::host_linux()
+            .ok_or_else(|| "unsupported host architecture; select --platform <os/arch>".to_owned())
+            .map(str::to_owned),
+    }
+}
+
 fn run_ingest_oci(
     layout_dir: &Path,
     store_dir: &Path,
@@ -729,12 +738,7 @@ fn run_ingest_oci(
 ) -> Result<(), String> {
     let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
     let mut options = OciIngestOptions::with_block_size(owner_ref, block_size);
-    options.platform = Some(match platform {
-        Some(platform) => platform,
-        None => hack_image_store::oci_manifest::OciPlatform::host_linux()
-            .ok_or_else(|| "unsupported host architecture; select --platform <os/arch>".to_owned())?
-            .to_owned(),
-    });
+    options.platform = Some(resolve_ingest_platform(platform)?);
     options.manifest_digest = manifest_digest;
 
     let ingested: IngestedOciImage =
@@ -754,7 +758,7 @@ fn run_ingest_oci_archive(
     let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
     let mut options = OciIngestOptions::with_block_size(image_ref.clone(), block_size);
     options.image_ref = Some(image_ref);
-    options.platform = platform;
+    options.platform = Some(resolve_ingest_platform(platform)?);
     options.manifest_digest = manifest_digest;
 
     let ingested: IngestedOciImage =

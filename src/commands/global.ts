@@ -128,6 +128,7 @@ import {
 import { describeProxyNetworkIssue } from "../lib/global-proxy-network.ts";
 import * as routeChecks from "../lib/global-route-checks.ts";
 import {
+  classifyHttps,
   classifyNslookup,
   lookHttps,
   type RouteProbeResult,
@@ -1224,27 +1225,26 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     useStaticIps,
     installBrewDeps,
   });
-  let routesOk = true;
-  if (hostBootstrap.dnsConfigured) {
-    const { error: routesError } = await globalRoutesNotReady({
-      paths,
-      login: false,
-    });
-    if (routesError) {
-      logger.error({
-        message: `${routesError.code}: ${routesError.message}`,
-      });
-      logger.error({
-        message: `Global install did not finish: the global proxy's DNS or HTTPS route check failed. Fix the problem above, then rerun: ${currentLauncherCommand(["global", "install"])}`,
-      });
-      routesOk = false;
-    }
-  } else {
+  if (!hostBootstrap.dnsConfigured) {
     logger.info({
       message:
-        "Skipping proxy DNS/HTTPS check because host DNS setup was not completed.",
+        "Host DNS was not configured in this run; verifying proxy routes without host-DNS lookup.",
     });
   }
+  const { error: routesError } = await globalRoutesNotReady({
+    paths,
+    login: false,
+    hostDnsConfigured: hostBootstrap.dnsConfigured,
+  });
+  if (routesError) {
+    logger.error({
+      message: `${routesError.code}: ${routesError.message}`,
+    });
+    logger.error({
+      message: `Global install did not finish: the global proxy's DNS or HTTPS route check failed. Fix the problem above, then rerun: ${currentLauncherCommand(["global", "install"])}`,
+    });
+  }
+  const routesOk = routesError === null;
   if (up.failedStage === "logging") {
     // Routing works, so DNS and trust were set up; the logs URL would not.
     logger.error({
@@ -2517,11 +2517,19 @@ const ROUTES_READY_TIMEOUT_MS = 15_000;
 async function globalRoutesNotReady(opts: {
   readonly paths: ReturnType<typeof getGlobalPaths>;
   readonly login: boolean;
+  /**
+   * False when `global install` did not configure host DNS in this run
+   * (e.g., macOS resolvers declined and absent, or Linux dynamic-IP/manual DNS).
+   * Still verifies CoreDNS and loopback HTTPS without logging a misleading
+   * host-DNS "not resolved yet" notice.
+   */
+  readonly hostDnsConfigured?: boolean;
 }): Promise<{
   readonly error: HackCliError | null;
   readonly routes: RouteProbeResult;
 }> {
   const { paths, login } = opts;
+  const useHostDns = opts.hostDnsConfigured !== false;
   const proxyCompose = (await readTextFile(paths.caddyCompose)) ?? "";
   const engine = `host:${await dockerEngineEndpoint()}`;
   let runtime = await routeChecks.readProxyRuntime();
@@ -2569,6 +2577,31 @@ async function globalRoutesNotReady(opts: {
               "the running proxy's CA could not be read, so HTTPS through the proxy was not checked",
             // Caddy has its root before its healthcheck passes; a CA that
             // cannot be read then is not one a few more looks would find.
+            retry: false,
+          };
+        }
+        if (!useHostDns) {
+          if ("skipped" in targets) {
+            return {
+              kind: "unknown",
+              detail: targets.skipped,
+              retry: false,
+            };
+          }
+          const look = classifyHttps(
+            await routeChecks.probeProxyHttpsAt({
+              addresses: targets.addresses,
+              caPem,
+              name,
+            }),
+            name
+          );
+          if (look.kind !== "refused") {
+            return look;
+          }
+          return {
+            kind: "unknown",
+            detail: `at the proxy's published loopback ${look.detail}, so HTTPS through the proxy was not checked`,
             retry: false,
           };
         }
@@ -5385,9 +5418,11 @@ async function maybeWriteResolver(opts: {
   readonly refuseForeign: boolean;
 }): Promise<boolean> {
   const resolverPath = `/etc/resolver/${opts.domain}`;
+  const existing = await readTextFile(resolverPath);
+  const alreadyConfigured =
+    existing !== null && existing.trim() === "nameserver 127.0.0.1";
   if (opts.refuseForeign) {
     await assertCustomResolverAvailable(opts.domain);
-    const existing = await readTextFile(resolverPath);
     if (existing !== null) {
       return true;
     }
@@ -5398,6 +5433,10 @@ async function maybeWriteResolver(opts: {
     nonInteractive: "decline",
   });
   if (!resolverOk) {
+    if (alreadyConfigured) {
+      logger.info({ message: `Kept existing ${resolverPath}` });
+      return true;
+    }
     logger.warn({
       message: `Skipping /etc/resolver setup for ${opts.domain}; *.${opts.domain} may not resolve.`,
     });

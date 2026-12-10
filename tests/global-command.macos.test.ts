@@ -63,6 +63,7 @@ let originalIsolatedEnv: Record<string, string | undefined> = {};
 let reachabilityByHost: Record<string, boolean> = {};
 let idUser = "mock-user";
 let pathExistsOverrides = new Map<string, boolean>();
+let readTextFileOverrides = new Map<string, string | null>();
 let statMetadataByPath = new Map<string, string>();
 let brewExecutablePath = "/opt/homebrew/bin/brew";
 let confirmResponder: (() => boolean) | null = null;
@@ -150,6 +151,9 @@ const fsMock = await registerScopedModuleMock({
       }
     },
     readTextFile: async (absolutePath: string) => {
+      if (readTextFileOverrides.has(absolutePath)) {
+        return readTextFileOverrides.get(absolutePath) ?? null;
+      }
       try {
         return await Bun.file(absolutePath).text();
       } catch {
@@ -301,6 +305,7 @@ beforeEach(async () => {
     ["/usr/local/libexec/hack-dns-recovery", false],
     ["/System/Library/Keychains/SystemRootCertificates.keychain", true],
   ]);
+  readTextFileOverrides = new Map();
   statMetadataByPath = new Map([
     ["/usr/local", "0:0:755"],
     ["/usr/local/libexec", "0:0:755"],
@@ -2113,19 +2118,118 @@ test("global install re-run batches older Hack-rendered files into one confirmat
   expect(firstNslookupIndex).toBeGreaterThan(restartIndex);
 });
 
-test("global install skips proxy DNS/HTTPS check with one line when macOS resolver setup is declined", async () => {
+test("global install logs one line and still verifies proxy routes without host-DNS lookup when resolvers are missing and declined", async () => {
   await prepareManagedTools(tempDir!);
   process.env.HACK_DAEMON_AUTOSTART_DISABLE = "1";
   pathExistsOverrides.set("/etc/sudoers.d/dance.hack-dns-recovery", true);
+  for (const domain of ["hack", "hack.local", "hack.gy"]) {
+    readTextFileOverrides.set(`/etc/resolver/${domain}`, null);
+  }
   reachabilityByHost = {
     [DEFAULT_CADDY_IP]: true,
     [DEFAULT_HOST_DNS_IP]: true,
   };
   confirmResponder = () => false;
 
-  const { runCli } = await import("../src/cli/run.ts");
-  expect(await runCli(["global", "install"])).toBe(0);
+  const timeline: string[] = [];
+  execMockResponder = (argv) => {
+    if (argv.includes("nslookup")) {
+      timeline.push("nslookup");
+    }
+    return null;
+  };
+  const previousRunResponder = runResponder;
+  runResponder = (argv) => {
+    if (argv[0] === "sudo" && argv.includes("dnsmasq")) {
+      timeline.push("dnsmasq-restart");
+    }
+    return previousRunResponder ? previousRunResponder(argv) : 0;
+  };
 
-  // No premature CoreDNS nslookup runs when resolver setup was declined.
-  expect(execCalls.filter((argv) => argv.includes("nslookup"))).toHaveLength(0);
+  let output = "";
+  const errSpy = spyOn(process.stderr, "write").mockImplementation((chunk) => {
+    output += typeof chunk === "string" ? chunk : chunk.toString();
+    return true;
+  });
+  const outSpy = spyOn(process.stdout, "write").mockImplementation((chunk) => {
+    output += typeof chunk === "string" ? chunk : chunk.toString();
+    return true;
+  });
+
+  try {
+    const { runCli } = await import("../src/cli/run.ts");
+    expect(await runCli(["global", "install"])).toBe(0);
+  } finally {
+    runResponder = previousRunResponder;
+    errSpy.mockRestore();
+    outSpy.mockRestore();
+  }
+
+  expect(output).toContain(
+    "Host DNS was not configured in this run; verifying proxy routes without host-DNS lookup."
+  );
+  expect(output).not.toContain("has no address on this machine yet");
+  const restartIndex = timeline.indexOf("dnsmasq-restart");
+  const firstNslookupIndex = timeline.indexOf("nslookup");
+  expect(restartIndex).toBeGreaterThanOrEqual(0);
+  expect(firstNslookupIndex).toBeGreaterThan(restartIndex);
+});
+
+test("non-interactive global install keeps existing /etc/resolver files and still runs full post-DNS route verification", async () => {
+  await prepareManagedTools(tempDir!);
+  process.env.HACK_DAEMON_AUTOSTART_DISABLE = "1";
+  process.env.HACK_NO_INTERACTIVE = "1";
+  resetNoInteractiveFlagForTests();
+  pathExistsOverrides.set("/etc/sudoers.d/dance.hack-dns-recovery", true);
+  for (const domain of ["hack", "hack.local", "hack.gy"]) {
+    readTextFileOverrides.set(
+      `/etc/resolver/${domain}`,
+      "nameserver 127.0.0.1\n"
+    );
+  }
+  reachabilityByHost = {
+    [DEFAULT_CADDY_IP]: true,
+    [DEFAULT_HOST_DNS_IP]: true,
+  };
+
+  const timeline: string[] = [];
+  execMockResponder = (argv) => {
+    if (argv.includes("nslookup")) {
+      timeline.push("nslookup");
+    }
+    return null;
+  };
+  const previousRunResponder = runResponder;
+  runResponder = (argv) => {
+    if (argv[0] === "sudo" && argv.includes("dnsmasq")) {
+      timeline.push("dnsmasq-restart");
+    }
+    return previousRunResponder ? previousRunResponder(argv) : 0;
+  };
+
+  let output = "";
+  const errSpy = spyOn(process.stderr, "write").mockImplementation((chunk) => {
+    output += typeof chunk === "string" ? chunk : chunk.toString();
+    return true;
+  });
+  const outSpy = spyOn(process.stdout, "write").mockImplementation((chunk) => {
+    output += typeof chunk === "string" ? chunk : chunk.toString();
+    return true;
+  });
+
+  try {
+    const { runCli } = await import("../src/cli/run.ts");
+    expect(await runCli(["global", "install"])).toBe(0);
+  } finally {
+    runResponder = previousRunResponder;
+    errSpy.mockRestore();
+    outSpy.mockRestore();
+  }
+
+  expect(output).toContain("Kept existing /etc/resolver/hack");
+  expect(output).not.toContain("Host DNS was not configured in this run");
+  const restartIndex = timeline.indexOf("dnsmasq-restart");
+  const firstNslookupIndex = timeline.indexOf("nslookup");
+  expect(restartIndex).toBeGreaterThanOrEqual(0);
+  expect(firstNslookupIndex).toBeGreaterThan(restartIndex);
 });

@@ -115,8 +115,11 @@ administrator password.
   files still prompt individually. Non-interactive runs keep existing managed
   files unchanged.
 - Proxy DNS and HTTPS readiness checks run after host DNS (`dnsmasq` and
-  `/etc/resolver/*` on macOS, or host DNS setup on Linux) completes, or are
-  skipped with one clear line if host DNS setup did not run.
+  `/etc/resolver/*` on macOS, or host DNS setup on Linux) completes. When host
+  DNS is not configured in that run (for example when `/etc/resolver/*` is
+  declined and absent, or on Linux dynamic-IP/manual DNS), Hack logs one line
+  and verifies proxy routes via CoreDNS and loopback HTTPS without host-DNS
+  lookups.
 - Log history (Loki, Alloy and Grafana) is opt-in. Add it any time with
   `hack global up --logging`.
 

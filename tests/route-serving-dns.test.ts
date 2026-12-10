@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { NativeProjectPsResult } from "../src/backends/native-project-observe.ts";
 import { __testOnlyProjectsCommand } from "../src/commands/projects.ts";
+import type { ProjectView } from "../src/lib/project-views.ts";
 import {
   buildRouteHint,
   createRouteDnsLookupPool,
@@ -1451,3 +1452,269 @@ mock.module(${JSON.stringify(NATIVE_AUTHORED_OPEN_MODULE)}, () => ({
   expect(stoppedHuman.stdout).toContain("dns: unconfigured");
   expect(stoppedHuman.stdout).toContain("hack doctor --fix");
 }, 90_000);
+
+function makeBaseProjectView(
+  overrides: Partial<ProjectView> = {}
+): ProjectView {
+  return {
+    name: "sample-app",
+    devHost: "sample-app.hack.local",
+    repoRoot: "/tmp/sample-app",
+    projectDir: "/tmp/sample-app/.hack",
+    ownership: null,
+    definedServices: ["web", "api"],
+    extensionsEnabled: null,
+    features: null,
+    serviceHosts: {
+      web: ["sample-app.hack.local"],
+      api: ["api.sample-app.hack.local"],
+    },
+    runtimeConfigured: true,
+    runtimeStatus: "stopped",
+    runtime: null,
+    branchRuntime: [],
+    sessions: [],
+    lifecycle: null,
+    worktrees: null,
+    kind: "registered",
+    status: "stopped",
+    ...overrides,
+  };
+}
+
+test("global status route inspection derives native serving from native observation even when Docker status is stopped", async () => {
+  const legacyOnNative = makeBaseProjectView({
+    engineSelection: { engine: "native", engine_source: "project" },
+    status: "stopped",
+    runtimeStatus: "stopped",
+    observation: {
+      backend: "native",
+      state: "running",
+      state_reason: null,
+      started_at: "2026-04-20T00:00:00.000Z",
+      services: [
+        {
+          name: "web",
+          state: "running",
+          ready: true,
+          completed: null,
+          health: null,
+          exit_code: null,
+          started_at: "2026-04-20T00:00:00.000Z",
+        },
+        {
+          name: "api",
+          state: "stopped",
+          ready: false,
+          completed: null,
+          health: null,
+          exit_code: 0,
+          started_at: null,
+        },
+      ],
+    },
+  });
+
+  const serviceRoutes =
+    await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view: legacyOnNative,
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(serviceRoutes).toEqual([
+    {
+      url: "https://sample-app.hack.local",
+      host: "sample-app.hack.local",
+      service: "web",
+      serving: true,
+      dns: "unconfigured",
+      dns_fix_command: "hack doctor --fix",
+    },
+    {
+      url: "https://api.sample-app.hack.local",
+      host: "api.sample-app.hack.local",
+      service: "api",
+      serving: false,
+      dns: "unconfigured",
+      dns_fix_command: "hack doctor --fix",
+    },
+  ]);
+
+  const fallbackRoutes =
+    await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view: {
+        ...legacyOnNative,
+        serviceHosts: null,
+        openUrl: { url: "https://sample-app.hack.local:18443", host: "dev" },
+      },
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(fallbackRoutes).toEqual([
+    {
+      url: "https://sample-app.hack.local:18443",
+      host: "sample-app.hack.local",
+      service: null,
+      serving: true,
+      dns: "unconfigured",
+      dns_fix_command: "hack doctor --fix",
+    },
+  ]);
+
+  const unknownNativeRoutes =
+    await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view: {
+        ...legacyOnNative,
+        observation: {
+          backend: "native",
+          state: "unknown",
+          state_reason: "native-observer-required",
+          started_at: null,
+          services: [],
+        },
+      },
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(unknownNativeRoutes.map((route) => route.serving)).toEqual([
+    "unknown",
+    "unknown",
+  ]);
+
+  const serializedNativeRoutes =
+    await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+      row: {
+        engine: "native",
+        backend: "native",
+        state: "running",
+        status: "stopped",
+        runtime_status: "stopped",
+        dev_host: "sample-app.hack.local",
+        service_hosts: {
+          web: ["sample-app.hack.local"],
+          api: ["api.sample-app.hack.local"],
+        },
+        services: [
+          { name: "web", state: "running" },
+          { name: "api", state: "stopped" },
+        ],
+      },
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(serializedNativeRoutes).toEqual(serviceRoutes);
+});
+
+test("global status route inspection selects Compose backend for native-format projects running on Compose", async () => {
+  const nativeFormatOnCompose = makeBaseProjectView({
+    projectFormat: "native",
+    engineSelection: { engine: "compose", engine_source: "default" },
+    status: "running",
+    runtimeStatus: "running",
+    serviceHosts: {
+      web: ["sample-app.hack.local"],
+    },
+    runtime: {
+      project: "sample-app",
+      workingDir: "/tmp/sample-app",
+      isGlobal: false,
+      services: new Map([
+        [
+          "web",
+          {
+            service: "web",
+            containers: [
+              {
+                id: "c1",
+                project: "sample-app",
+                service: "web",
+                image: "sample-web:latest",
+                state: "running",
+                status: "Up 2 minutes",
+                name: "sample-app-web-1",
+                ports: "127.0.0.1:4321->3000/tcp",
+                workingDir: "/tmp/sample-app",
+                mounts: [],
+                networks: [],
+                labels: {},
+              },
+            ],
+          },
+        ],
+      ]),
+    },
+    observation: {
+      backend: "compose",
+      state: "running",
+      state_reason: null,
+      started_at: "2026-04-20T00:00:00.000Z",
+      services: [
+        {
+          name: "web",
+          state: "running",
+          ready: true,
+          completed: null,
+          health: null,
+          exit_code: null,
+          started_at: "2026-04-20T00:00:00.000Z",
+        },
+      ],
+    },
+  });
+
+  const directRoutes = await __testOnlyProjectsCommand.inspectProjectViewRoutes(
+    {
+      view: nativeFormatOnCompose,
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    }
+  );
+  expect(directRoutes).toEqual([
+    {
+      url: "https://sample-app.hack.local",
+      host: "sample-app.hack.local",
+      service: "web",
+      serving: true,
+      dns: "unconfigured",
+      dns_fix_command: "hack global install",
+      loopback_url: "http://127.0.0.1:4321",
+    },
+  ]);
+
+  const serializedComposeRoutes =
+    await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+      row: {
+        engine: "compose",
+        backend: "compose",
+        state: "running",
+        status: "running",
+        runtime_status: "running",
+        dev_host: "sample-app.hack.local",
+        service_hosts: {
+          web: ["sample-app.hack.local"],
+        },
+        runtime: {
+          project: "sample-app",
+          services: [
+            {
+              service: "web",
+              containers: [
+                {
+                  id: "c1",
+                  state: "running",
+                  ports: "127.0.0.1:4321->3000/tcp",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(serializedComposeRoutes).toEqual(directRoutes);
+});

@@ -1642,6 +1642,40 @@ async function inspectNativeStatusRoutes(opts: {
   });
 }
 
+function resolveNativeObservedServiceServing(opts: {
+  readonly state: unknown;
+  readonly services: readonly {
+    readonly name: string;
+    readonly state: string;
+  }[];
+  readonly service: string;
+}): RouteServingState {
+  if (opts.state === "unknown") {
+    return "unknown";
+  }
+  const entry = opts.services.find((svc) => svc.name === opts.service);
+  if (entry?.state === "unknown") {
+    return "unknown";
+  }
+  return entry?.state === "running";
+}
+
+function resolveNativeObservedFallbackServing(opts: {
+  readonly state: unknown;
+  readonly services: readonly {
+    readonly name: string;
+    readonly state: string;
+  }[];
+}): RouteServingState {
+  if (opts.state === "unknown") {
+    return "unknown";
+  }
+  return (
+    opts.state === "running" ||
+    opts.services.some((svc) => svc.state === "running")
+  );
+}
+
 function resolveViewServiceServing(opts: {
   readonly view: ProjectView;
   readonly backend: "compose" | "native";
@@ -1653,14 +1687,12 @@ function resolveViewServiceServing(opts: {
 } {
   if (opts.backend === "native") {
     if (opts.view.observation?.backend === "native") {
-      if (opts.view.observation.state === "unknown") {
-        return { serving: "unknown", runningContainers: [] };
-      }
-      const running = opts.view.observation.services.some(
-        (entry) => entry.name === opts.service && entry.state === "running"
-      );
       return {
-        serving: opts.view.status === "running" && running,
+        serving: resolveNativeObservedServiceServing({
+          state: opts.view.observation.state,
+          services: opts.view.observation.services,
+          service: opts.service,
+        }),
         runningContainers: [],
       };
     }
@@ -1672,7 +1704,11 @@ function resolveViewServiceServing(opts: {
       runningContainers: [],
     };
   }
-  if (!opts.runtimeOk) {
+  if (
+    !opts.runtimeOk ||
+    opts.view.status === "unknown" ||
+    opts.view.runtimeStatus === "unknown"
+  ) {
     return { serving: "unknown", runningContainers: [] };
   }
   if (opts.view.status !== "running") {
@@ -1695,7 +1731,9 @@ async function inspectProjectViewRoutes(opts: {
 }): Promise<readonly RouteStatus[]> {
   const { view } = opts;
   const backend: "compose" | "native" =
-    view.engineSelection?.engine === "native" || view.projectFormat === "native"
+    view.engineSelection?.engine === "native" ||
+    (view.engineSelection === undefined &&
+      view.observation?.backend === "native")
       ? "native"
       : "compose";
   const projectRunning =
@@ -1751,22 +1789,33 @@ async function inspectProjectViewRoutes(opts: {
       view.openUrl?.url ??
       (view.devHost ? normalizeRouteUrl(view.devHost) : null);
     if (fallbackUrl) {
-      const runningContainers = projectRunning
-        ? [...(view.runtime?.services.values() ?? [])].flatMap((svc) =>
-            svc.containers.filter((container) => container.state === "running")
-          )
-        : [];
+      const runningContainers =
+        backend === "compose" && projectRunning
+          ? [...(view.runtime?.services.values() ?? [])].flatMap((svc) =>
+              svc.containers.filter(
+                (container) => container.state === "running"
+              )
+            )
+          : [];
       let serving: RouteServingState;
       if (backend === "native") {
-        serving =
-          view.observation?.backend === "native" &&
-          view.observation.state === "unknown"
-            ? "unknown"
-            : projectRunning;
-      } else if (opts.runtimeOk) {
-        serving = projectRunning && runningContainers.length > 0;
-      } else {
+        if (view.observation?.backend === "native") {
+          serving = resolveNativeObservedFallbackServing({
+            state: view.observation.state,
+            services: view.observation.services,
+          });
+        } else {
+          serving =
+            view.status === "unknown" ? "unknown" : view.status === "running";
+        }
+      } else if (
+        !opts.runtimeOk ||
+        view.status === "unknown" ||
+        view.runtimeStatus === "unknown"
+      ) {
         serving = "unknown";
+      } else {
+        serving = projectRunning && runningContainers.length > 0;
       }
       const fallbackPubs =
         serving === true
@@ -1830,16 +1879,44 @@ function collectSerializedRunningContainers(
   return { runningByService, allRunningContainers };
 }
 
+function extractSerializedObservedServices(
+  row: Readonly<Record<string, unknown>>
+): readonly { readonly name: string; readonly state: string }[] {
+  if (!Array.isArray(row.services)) {
+    return [];
+  }
+  const services: { readonly name: string; readonly state: string }[] = [];
+  for (const entry of row.services) {
+    if (
+      isRecord(entry) &&
+      typeof entry.name === "string" &&
+      typeof entry.state === "string"
+    ) {
+      services.push({ name: entry.name, state: entry.state });
+    }
+  }
+  return services;
+}
+
 async function inspectSerializedStatusRowRoutes(opts: {
   readonly row: Readonly<Record<string, unknown>>;
   readonly caddyIp: string | null;
   readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
 }): Promise<readonly RouteStatus[]> {
   const backend: "compose" | "native" =
-    opts.row.engine === "native" || opts.row.backend === "native"
+    opts.row.engine === "native" ||
+    (opts.row.engine === undefined && opts.row.backend === "native")
       ? "native"
       : "compose";
-  const statusUnknown = opts.row.status === "unknown";
+  const hasNativeObservation =
+    backend === "native" &&
+    opts.row.backend === "native" &&
+    typeof opts.row.state === "string";
+  const observedServices = hasNativeObservation
+    ? extractSerializedObservedServices(opts.row)
+    : [];
+  const statusUnknown =
+    opts.row.status === "unknown" || opts.row.runtime_status === "unknown";
   const projectRunning = opts.row.status === "running";
   const devHost =
     typeof opts.row.dev_host === "string" ? opts.row.dev_host : null;
@@ -1864,11 +1941,18 @@ async function inspectSerializedStatusRowRoutes(opts: {
       if (!Array.isArray(hostsRaw)) {
         continue;
       }
-      const runningContainers = projectRunning
-        ? (runningByService.get(service) ?? [])
-        : [];
+      const runningContainers =
+        backend === "compose" && projectRunning
+          ? (runningByService.get(service) ?? [])
+          : [];
       let serving: RouteServingState;
-      if (statusUnknown) {
+      if (hasNativeObservation) {
+        serving = resolveNativeObservedServiceServing({
+          state: opts.row.state,
+          services: observedServices,
+          service,
+        });
+      } else if (statusUnknown) {
         serving = "unknown";
       } else if (backend === "native") {
         serving = projectRunning;
@@ -1919,7 +2003,12 @@ async function inspectSerializedStatusRowRoutes(opts: {
     }
     if (fallbackUrl) {
       let serving: RouteServingState;
-      if (statusUnknown) {
+      if (hasNativeObservation) {
+        serving = resolveNativeObservedFallbackServing({
+          state: opts.row.state,
+          services: observedServices,
+        });
+      } else if (statusUnknown) {
         serving = "unknown";
       } else if (backend === "native") {
         serving = projectRunning;
@@ -1927,7 +2016,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
         serving = projectRunning && allRunningContainers.length > 0;
       }
       const fallbackPubs =
-        serving === true
+        backend === "compose" && serving === true
           ? allRunningContainers.flatMap((c) =>
               typeof c.ports === "string"
                 ? extractLoopbackPublicationsFromDockerPorts(c.ports)
@@ -2527,6 +2616,8 @@ export const __testOnlyProjectsCommand = {
   parseDaemonRuntimeRecoveryMeta,
   applyPrune,
   listedRunningCount,
+  inspectProjectViewRoutes,
+  inspectSerializedStatusRowRoutes,
 };
 
 /**

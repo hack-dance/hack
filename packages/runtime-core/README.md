@@ -1922,6 +1922,18 @@ waits for the scan and hot reload works; above it the boot does not wait and hot
   whatever the size; `off` drops them whatever the size. The CLI gives runtime subprocesses
   a closed environment, so it hands this setting to `runtime up` explicitly and refuses
   a mistyped value itself, before the runtime starts.
+- **Tuning the skip list.** `hack-vmm`'s host watcher skips VCS metadata, package dependency
+  trees and framework caches by default (`.git`, `node_modules`, `.next`, `.turbo`, `.vite`,
+  `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.cache`, `.bun`, `.DS_Store`, and editor swap
+  files), while keeping `build`, `dist` and `target` active. Projects can tune the list per
+  share via `.hack/hot-reload-ignore` (regular file, up to 64 KiB, opened without following
+  symlinks, one literal rule per line, `#` comments allowed) or pool-wide via
+  `HACK_NATIVE_HOT_RELOAD_SKIP` (comma-separated rules validated fail-closed at `runtime up`,
+  recorded on `owner.hot_reload_skip`, and forwarded to `hack-vmm` as `HACK_VMM_HOT_RELOAD_SKIP`).
+  A bare folder name matches at any depth (`target`), a leading `/` or `./` or internal `/`
+  anchors to the share root (`/build`, `apps/web/dist`), and a leading `!` re-enables hot
+  reload for matching paths (`!.cache/generated`). Last matching rule wins across defaults,
+  `.hack/hot-reload-ignore`, and `HACK_NATIVE_HOT_RELOAD_SKIP`.
 - **The record.** The choice is made at every boot and written to the owner receipt
   (`hot_reload`) only when it is not the plain default: off, or forced on over a large share.
   `lifecycle::command` sets the provider's switch on every invocation from that record.

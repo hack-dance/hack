@@ -1642,15 +1642,37 @@ async function inspectNativeStatusRoutes(opts: {
   });
 }
 
+function isNativeObservationUnobserved(opts: {
+  readonly state: unknown;
+  readonly stateReason?: unknown;
+  readonly services: readonly {
+    readonly name: string;
+    readonly state: string;
+  }[];
+}): boolean {
+  if (opts.state === "unknown") {
+    return true;
+  }
+  if (
+    opts.stateReason === "native-runtime-degraded" ||
+    opts.stateReason === "observation-unavailable" ||
+    opts.stateReason === "native-observer-required"
+  ) {
+    return true;
+  }
+  return opts.state === "degraded" && opts.services.length === 0;
+}
+
 function resolveNativeObservedServiceServing(opts: {
   readonly state: unknown;
+  readonly stateReason?: unknown;
   readonly services: readonly {
     readonly name: string;
     readonly state: string;
   }[];
   readonly service: string;
 }): RouteServingState {
-  if (opts.state === "unknown") {
+  if (isNativeObservationUnobserved(opts)) {
     return "unknown";
   }
   const entry = opts.services.find((svc) => svc.name === opts.service);
@@ -1662,12 +1684,13 @@ function resolveNativeObservedServiceServing(opts: {
 
 function resolveNativeObservedFallbackServing(opts: {
   readonly state: unknown;
+  readonly stateReason?: unknown;
   readonly services: readonly {
     readonly name: string;
     readonly state: string;
   }[];
 }): RouteServingState {
-  if (opts.state === "unknown") {
+  if (isNativeObservationUnobserved(opts)) {
     return "unknown";
   }
   return (
@@ -1690,6 +1713,7 @@ function resolveViewServiceServing(opts: {
       return {
         serving: resolveNativeObservedServiceServing({
           state: opts.view.observation.state,
+          stateReason: opts.view.observation.state_reason,
           services: opts.view.observation.services,
           service: opts.service,
         }),
@@ -1802,6 +1826,7 @@ async function inspectProjectViewRoutes(opts: {
         if (view.observation?.backend === "native") {
           serving = resolveNativeObservedFallbackServing({
             state: view.observation.state,
+            stateReason: view.observation.state_reason,
             services: view.observation.services,
           });
         } else {
@@ -1949,6 +1974,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
       if (hasNativeObservation) {
         serving = resolveNativeObservedServiceServing({
           state: opts.row.state,
+          stateReason: opts.row.state_reason,
           services: observedServices,
           service,
         });
@@ -2006,6 +2032,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
       if (hasNativeObservation) {
         serving = resolveNativeObservedFallbackServing({
           state: opts.row.state,
+          stateReason: opts.row.state_reason,
           services: observedServices,
         });
       } else if (statusUnknown) {

@@ -1606,6 +1606,127 @@ test("global status route inspection derives native serving from native observat
       lookup: async () => ({ state: "no-answer" }),
     });
   expect(serializedNativeRoutes).toEqual(serviceRoutes);
+
+  const degradedUnobservedView: ProjectView = {
+    ...legacyOnNative,
+    observation: {
+      backend: "native",
+      state: "degraded",
+      state_reason: "native-runtime-degraded",
+      started_at: null,
+      services: [],
+    },
+  };
+  const degradedServiceRoutes =
+    await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view: degradedUnobservedView,
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(degradedServiceRoutes.map((route) => route.serving)).toEqual([
+    "unknown",
+    "unknown",
+  ]);
+
+  const degradedFallbackRoutes =
+    await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view: {
+        ...degradedUnobservedView,
+        serviceHosts: null,
+        openUrl: { url: "https://sample-app.hack.local:18443", host: "dev" },
+      },
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(degradedFallbackRoutes.map((route) => route.serving)).toEqual([
+    "unknown",
+  ]);
+
+  const serializedDegradedRoutes =
+    await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+      row: {
+        engine: "native",
+        backend: "native",
+        state: "degraded",
+        state_reason: "native-runtime-degraded",
+        status: "stopped",
+        runtime_status: "stopped",
+        dev_host: "sample-app.hack.local",
+        service_hosts: {
+          web: ["sample-app.hack.local"],
+          api: ["api.sample-app.hack.local"],
+        },
+        services: [],
+      },
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(serializedDegradedRoutes.map((route) => route.serving)).toEqual([
+    "unknown",
+    "unknown",
+  ]);
+
+  const serializedDegradedFallback =
+    await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+      row: {
+        engine: "native",
+        backend: "native",
+        state: "degraded",
+        state_reason: "native-runtime-degraded",
+        status: "stopped",
+        runtime_status: "stopped",
+        dev_host: "sample-app.hack.local",
+        open_url: "https://sample-app.hack.local:18443",
+        services: [],
+      },
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(serializedDegradedFallback.map((route) => route.serving)).toEqual([
+    "unknown",
+  ]);
+
+  const observedPartialDegraded =
+    await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view: {
+        ...legacyOnNative,
+        observation: {
+          backend: "native",
+          state: "degraded",
+          state_reason: null,
+          started_at: "2026-04-20T00:00:00.000Z",
+          services: [
+            {
+              name: "web",
+              state: "running",
+              ready: true,
+              completed: null,
+              health: null,
+              exit_code: null,
+              started_at: "2026-04-20T00:00:00.000Z",
+            },
+            {
+              name: "api",
+              state: "failed",
+              ready: false,
+              completed: null,
+              health: null,
+              exit_code: 1,
+              started_at: null,
+            },
+          ],
+        },
+      },
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(observedPartialDegraded.map((route) => route.serving)).toEqual([
+    true,
+    false,
+  ]);
 });
 
 test("global status route inspection selects Compose backend for native-format projects running on Compose", async () => {

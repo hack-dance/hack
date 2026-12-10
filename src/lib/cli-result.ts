@@ -72,6 +72,8 @@ export const HACK_ERROR_CODES = [
   "E_STARTUP_TIMEOUT",
   "E_CANCELLED",
   "E_LIFECYCLE_FAILED",
+  // A lifecycle hook exited with the reserved human-action exit code (80) (HACK-3244).
+  "E_LIFECYCLE_HUMAN_REQUIRED",
   "E_ENV_KEY_MISSING",
   // A winning env entry is an external secret reference that this command
   // cannot resolve (HACK-2882).

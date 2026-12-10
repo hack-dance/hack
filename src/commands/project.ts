@@ -511,6 +511,16 @@ import { resolveInternalExtraHosts } from "../lib/internal-extra-hosts.ts";
 import { parseJsonLines } from "../lib/json-lines.ts";
 import { runLifecycleCommandChild } from "../lib/lifecycle-command-child.ts";
 import {
+  buildLifecycleHookErrorDetail,
+  buildLifecycleHookFailureInfo,
+  buildNativeLifecycleHookErrorPayload,
+  createLifecycleStderrTailBuffer,
+  formatLifecycleHookErrorMessage,
+  isHumanActionLifecycleExitCode,
+  type LifecycleHookFailureInfo,
+  lifecycleHookErrorCode,
+} from "../lib/lifecycle-hook-failure.ts";
+import {
   beginLifecycleProgress,
   closeLifecycleProgress,
   isLifecycleProgressRequested,
@@ -740,6 +750,10 @@ import {
   displayComposePs,
   parseComposeExitCode,
 } from "./compose-ps-display.ts";
+import {
+  runDetachedWorktreeComposePs,
+  runDetachedWorktreeNativeStatus,
+} from "./detached-worktree-status.ts";
 import { withActivity } from "./lifecycle-activity.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
 import { displayNativePs } from "./native-ps-display.ts";
@@ -3052,6 +3066,8 @@ function runLifecycleChild(opts: {
   readonly beforeOutput?: () => void;
   /** Each output line, for a bounded tail of a failed hook's output. */
   readonly onLine?: (line: string) => void;
+  /** Each stderr line, for a bounded stderr tail on hook failure. */
+  readonly onStderrLine?: (line: string) => void;
 }): Promise<number> {
   const { sink } = opts;
   return runLifecycleCommandChild({
@@ -3066,7 +3082,15 @@ function runLifecycleChild(opts: {
         output: source === "stdout" ? opts.output : "stderr",
         service: opts.service,
         sink,
-        onLine: opts.onLine,
+        onLine:
+          opts.onLine || (source === "stderr" && opts.onStderrLine)
+            ? (line) => {
+                opts.onLine?.(line);
+                if (source === "stderr") {
+                  opts.onStderrLine?.(line);
+                }
+              }
+            : undefined,
         beforeWrite: opts.beforeOutput,
       }),
   });
@@ -3090,6 +3114,7 @@ export async function runLifecycleCommands(opts: {
   readonly onHookStart?: HookStart;
   readonly onHookComplete?: HookCompletion;
   readonly summarizeFailure?: (name: string, reason?: string) => void;
+  readonly onFailureDetail?: (failure: LifecycleHookFailureInfo) => void;
   readonly onPersistentCommand?: (opts: {
     readonly command: ProjectLifecycleCommand;
     readonly index: number;
@@ -3195,12 +3220,14 @@ export async function runLifecycleCommands(opts: {
       message: `[start] ${opts.title}: ${label}`,
     });
     const tail = failedHookTail();
+    const stderrTail = createLifecycleStderrTailBuffer();
     const env = await mergeLifecycleCommandEnv(opts.env);
     const clear = opts.onHookStart?.(serviceName);
     const run = () =>
       runLifecycleChild({
         sink,
         onLine: tail.onLine,
+        onStderrLine: stderrTail.push,
         beforeOutput: clear,
         command: cmd.command,
         cwd,
@@ -3233,9 +3260,20 @@ export async function runLifecycleCommands(opts: {
     }
     if (exitCode !== 0) {
       if (exitCode !== 130 && exitCode !== 143) {
-        noteActivityErrorCode("E_LIFECYCLE_FAILED");
+        noteActivityErrorCode(lifecycleHookErrorCode(exitCode));
       }
-      const failure = `${opts.title} failed (exit ${exitCode}): ${label}`;
+      const failureInfo = buildLifecycleHookFailureInfo({
+        phaseTitle: opts.title,
+        hookName: serviceName,
+        exitCode,
+        stderrTail: stderrTail.lines(),
+      });
+      opts.onFailureDetail?.(failureInfo);
+      const shortFailure = `${opts.title} failed (exit ${exitCode}): ${label}`;
+      const failure = formatLifecycleHookErrorMessage({
+        fallbackMessage: shortFailure,
+        failure: failureInfo,
+      });
       if (opts.summarizeFailure) {
         opts.summarizeFailure(serviceName);
       } else {
@@ -3243,8 +3281,8 @@ export async function runLifecycleCommands(opts: {
       }
       nativeDetachedUpHookFailed({
         step: `${opts.title}: ${label}`,
-        output: tail.lines,
-        failure,
+        output: tail.lines.length > 0 ? tail.lines : failureInfo.stderrTail,
+        failure: shortFailure,
       });
       return exitCode;
     }
@@ -3286,6 +3324,7 @@ function failedHookTail(): {
 
 type LifecycleUpResult = {
   readonly code: number;
+  readonly hookFailure?: LifecycleHookFailureInfo;
   readonly sessionName: string | null;
   readonly cleanup: LifecycleOperationCleanup | null;
   readonly signalCleanup: { readonly dispose: () => void } | null;
@@ -3430,10 +3469,15 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
     env: opts.env,
     effectiveEnvName: opts.effectiveEnvName,
   });
+  let hookFailure: LifecycleHookFailureInfo | undefined;
+  const onFailureDetail = (failure: LifecycleHookFailureInfo) => {
+    hookFailure = failure;
+  };
   if (!hasPersistentLifecycleCommands(beforeCommands)) {
     const beforeCode = await runLifecycleCommands({
       title: opts.title,
       summarizeFailure: opts.summarizeFailure,
+      onFailureDetail,
       onHookStart: opts.onHookStart,
       onHookComplete: opts.onHookComplete,
       commands: beforeCommands,
@@ -3447,6 +3491,7 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
     if (beforeCode !== 0) {
       return {
         code: beforeCode,
+        hookFailure,
         sessionName: null,
         cleanup: null,
         signalCleanup: null,
@@ -3514,6 +3559,7 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
   const beforeCode = await runLifecycleCommands({
     title: opts.title,
     summarizeFailure: opts.summarizeFailure,
+    onFailureDetail,
     onHookStart: opts.onHookStart,
     onHookComplete: opts.onHookComplete,
     commands: beforeCommands,
@@ -3535,6 +3581,7 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
     await starter.abort();
     return {
       code: beforeCode,
+      hookFailure,
       sessionName: null,
       cleanup: null,
       signalCleanup: null,
@@ -8329,12 +8376,15 @@ async function handleNativeUp({
       const cleanup = adoptNativeLifecycleCleanup(lifecycle);
       if (lifecycle.code !== 0) {
         await cleanup();
-        // Compose reports the same failure as `Lifecycle (up before) failed
-        // (exit N)`; the hook's name and output were printed as it ran.
-        throw new HackCliError({
-          code: "E_LIFECYCLE_FAILED",
-          message: `Lifecycle (native up before) failed (exit ${lifecycle.code}); values omitted.`,
-        });
+        throw new HackCliError(
+          buildNativeLifecycleHookErrorPayload({
+            phase: "before",
+            phaseLabel: "Lifecycle (native up before)",
+            exitCode: lifecycle.code,
+            stderrTail: lifecycle.hookFailure?.stderrTail,
+            defaultFailedMessage: `Lifecycle (native up before) failed (exit ${lifecycle.code}); values omitted.`,
+          })
+        );
       }
       // Native declares these before review; a hook cannot change them now.
       // This re-reads hack.config.json, not the pre-hook `cfg` snapshot.
@@ -8371,6 +8421,7 @@ async function handleNativeUp({
             cleanup,
             servicesStarted: true,
           });
+          let afterFailure: LifecycleHookFailureInfo | undefined;
           const code = await runLifecycleCommands({
             title: "Lifecycle (native up after)",
             startupSignal: readySignal,
@@ -8379,16 +8430,24 @@ async function handleNativeUp({
             env: input.lifecycleHostEnvironment,
             projectDir: project.projectDir,
             composeProject,
+            onFailureDetail: (failure) => {
+              afterFailure = failure;
+            },
           });
           if (readySignal.aborted) {
             return;
           }
           if (code !== 0) {
-            throw new HackCliError({
-              code: "E_LIFECYCLE_FAILED",
-              message:
-                "Native up lifecycle readiness hook failed; values omitted.",
-            });
+            throw new HackCliError(
+              buildNativeLifecycleHookErrorPayload({
+                phase: "after",
+                phaseLabel: "Lifecycle (native up after)",
+                exitCode: code,
+                stderrTail: afterFailure?.stderrTail,
+                defaultFailedMessage:
+                  "Native up lifecycle readiness hook failed; values omitted.",
+              })
+            );
           }
 
           await recordEnvMigrationProjectRun({
@@ -10164,11 +10223,23 @@ async function runResolvedComposeUp({
           runAttachedHook,
         });
     if (lifecycleUp.code !== 0) {
+      const hookFailure = lifecycleUp.hookFailure;
       if (json) {
+        const humanRequired = isHumanActionLifecycleExitCode(lifecycleUp.code);
         return emitLifecycleResult({
           result: errorResult({
-            code: "E_LIFECYCLE_FAILED",
-            message: `Lifecycle (up before) failed (exit ${lifecycleUp.code})`,
+            code: lifecycleHookErrorCode(lifecycleUp.code),
+            message: humanRequired
+              ? formatLifecycleHookErrorMessage({
+                  fallbackMessage: `Lifecycle (up before) requires human action (exit ${lifecycleUp.code}).`,
+                  failure: hookFailure,
+                })
+              : `Lifecycle (up before) failed (exit ${lifecycleUp.code})`,
+            detail: buildLifecycleHookErrorDetail({
+              exitCode: lifecycleUp.code,
+              failure: hookFailure,
+              phase: "before",
+            }),
           }),
           exitCode: lifecycleUp.code,
         });
@@ -10178,7 +10249,8 @@ async function runResolvedComposeUp({
         lifecycleUp.code,
         failedHook,
         retryCommand,
-        failedHookReason
+        failedHookReason,
+        hookFailure
       );
       return lifecycleUp.code;
     }
@@ -10719,6 +10791,7 @@ async function runResolvedComposeUp({
       }
     }
     noteActivityPhase(null);
+    let afterFailure: LifecycleHookFailureInfo | undefined;
     if (!serviceScoped) {
       if (admission && cfg.lifecycle?.up?.after?.length) {
         releasedForAfterHook = true;
@@ -10729,6 +10802,9 @@ async function runResolvedComposeUp({
         onHookStart: progress?.afterStart,
         onHookComplete: progress?.after,
         summarizeFailure,
+        onFailureDetail: (failure) => {
+          afterFailure = failure;
+        },
         commands: cfg.lifecycle?.up?.after,
         projectRoot: project.projectRoot,
         env: envOverrides.lifecycleEnv,
@@ -10745,13 +10821,31 @@ async function runResolvedComposeUp({
       await engine.verify();
       await cleanupLifecycle();
       if (!json) {
-        writeUpHookBlocker("after", afterCode, failedHook, retryCommand);
+        writeUpHookBlocker(
+          "after",
+          afterCode,
+          failedHook,
+          retryCommand,
+          failedHookReason,
+          afterFailure
+        );
         return afterCode;
       }
+      const humanRequired = isHumanActionLifecycleExitCode(afterCode);
       return emitLifecycleResult({
         result: errorResult({
-          code: "E_LIFECYCLE_FAILED",
-          message: `Lifecycle (up after) failed (exit ${afterCode})`,
+          code: lifecycleHookErrorCode(afterCode),
+          message: humanRequired
+            ? formatLifecycleHookErrorMessage({
+                fallbackMessage: `Lifecycle (up after) requires human action (exit ${afterCode}).`,
+                failure: afterFailure,
+              })
+            : `Lifecycle (up after) failed (exit ${afterCode})`,
+          detail: buildLifecycleHookErrorDetail({
+            exitCode: afterCode,
+            failure: afterFailure,
+            phase: "after",
+          }),
         }),
         exitCode: afterCode,
       });
@@ -12738,6 +12832,7 @@ async function runDownCommand({
         action: "stop",
       })
     );
+  let beforeFailure: LifecycleHookFailureInfo | undefined;
   const beforeCode = await runLifecycleCommands({
     title: "Lifecycle (down before)",
     commands: cfg.lifecycle?.down?.before,
@@ -12746,6 +12841,9 @@ async function runDownCommand({
     projectDir: project.projectDir,
     composeProject: lifecycleComposeProject,
     routeStdoutToStderr: json,
+    onFailureDetail: (failure) => {
+      beforeFailure = failure;
+    },
     runAttachedHook: admission
       ? (run) =>
           runAttachedComposeHook({
@@ -12759,15 +12857,27 @@ async function runDownCommand({
       : undefined,
   });
   if (beforeCode !== 0) {
-    return json
-      ? emitLifecycleResult({
-          result: errorResult({
-            code: "E_LIFECYCLE_FAILED",
-            message: `Lifecycle (down before) failed (exit ${beforeCode})`,
-          }),
+    if (!json) {
+      return beforeCode;
+    }
+    const humanRequired = isHumanActionLifecycleExitCode(beforeCode);
+    return emitLifecycleResult({
+      result: errorResult({
+        code: lifecycleHookErrorCode(beforeCode),
+        message: humanRequired
+          ? formatLifecycleHookErrorMessage({
+              fallbackMessage: `Lifecycle (down before) requires human action (exit ${beforeCode}).`,
+              failure: beforeFailure,
+            })
+          : `Lifecycle (down before) failed (exit ${beforeCode})`,
+        detail: buildLifecycleHookErrorDetail({
           exitCode: beforeCode,
-        })
-      : beforeCode;
+          failure: beforeFailure,
+          phase: "before",
+        }),
+      }),
+      exitCode: beforeCode,
+    });
   }
   if (runsBeforeHook) {
     interruptionCheck = await checkOneShotInterruption({
@@ -12952,6 +13062,7 @@ async function runDownCommand({
     // All teardown effects are complete. An after-hook can start the copy.
     await admission?.leave();
   }
+  let afterFailure: LifecycleHookFailureInfo | undefined;
   const afterCode = await runLifecycleCommands({
     title: "Lifecycle (down after)",
     commands: cfg.lifecycle?.down?.after,
@@ -12960,6 +13071,9 @@ async function runDownCommand({
     projectDir: project.projectDir,
     composeProject: lifecycleComposeProject,
     routeStdoutToStderr: json,
+    onFailureDetail: (failure) => {
+      afterFailure = failure;
+    },
   });
 
   if (!json) {
@@ -12981,10 +13095,21 @@ async function runDownCommand({
   }
 
   if (afterCode !== 0) {
+    const humanRequired = isHumanActionLifecycleExitCode(afterCode);
     return emitLifecycleResult({
       result: errorResult({
-        code: "E_LIFECYCLE_FAILED",
-        message: `Lifecycle (down after) failed (exit ${afterCode})`,
+        code: lifecycleHookErrorCode(afterCode),
+        message: humanRequired
+          ? formatLifecycleHookErrorMessage({
+              fallbackMessage: `Lifecycle (down after) requires human action (exit ${afterCode}).`,
+              failure: afterFailure,
+            })
+          : `Lifecycle (down after) failed (exit ${afterCode})`,
+        detail: buildLifecycleHookErrorDetail({
+          exitCode: afterCode,
+          failure: afterFailure,
+          phase: "after",
+        }),
       }),
       exitCode: afterCode,
     });
@@ -13040,6 +13165,8 @@ async function runRestartDownPhase(opts: {
   readonly preserveComposeRuntime?: boolean;
 }): Promise<{
   readonly code: number;
+  readonly hookFailure?: LifecycleHookFailureInfo;
+  readonly hookPhase?: "before" | "after";
   /** Helpers whose release failed; the restart must stop. */
   readonly sharedHelperFailures?: readonly string[];
 }> {
@@ -13058,6 +13185,7 @@ async function runRestartDownPhase(opts: {
       composeProject: opts.lifecycleComposeProject,
       containers,
     });
+  let downBeforeFailure: LifecycleHookFailureInfo | undefined;
   const downBefore = await runLifecycleCommands({
     title: "Lifecycle (restart down before)",
     commands: opts.cfg.lifecycle?.down?.before,
@@ -13067,9 +13195,16 @@ async function runRestartDownPhase(opts: {
     composeProject: opts.lifecycleComposeProject,
     routeStdoutToStderr: opts.routeStdoutToStderr,
     runAttachedHook: opts.runAttachedHook,
+    onFailureDetail: (failure) => {
+      downBeforeFailure = failure;
+    },
   });
   if (downBefore !== 0) {
-    return { code: downBefore };
+    return {
+      code: downBefore,
+      hookFailure: downBeforeFailure,
+      hookPhase: "before",
+    };
   }
 
   await opts.assertEngine();
@@ -13132,6 +13267,7 @@ async function runRestartDownPhase(opts: {
     });
   }
 
+  let downAfterFailure: LifecycleHookFailureInfo | undefined;
   const downAfter = await runLifecycleCommands({
     title: "Lifecycle (restart down after)",
     commands: opts.cfg.lifecycle?.down?.after,
@@ -13141,8 +13277,16 @@ async function runRestartDownPhase(opts: {
     composeProject: opts.lifecycleComposeProject,
     routeStdoutToStderr: opts.routeStdoutToStderr,
     runAttachedHook: opts.runAttachedHook,
+    onFailureDetail: (failure) => {
+      downAfterFailure = failure;
+    },
   });
-  return { code: downAfter };
+  return {
+    code: downAfter,
+    ...(downAfter !== 0
+      ? { hookFailure: downAfterFailure, hookPhase: "after" as const }
+      : {}),
+  };
 }
 
 /** Native-path shared helper check: cleans up, then fails with a lifecycle error. */
@@ -13418,6 +13562,8 @@ async function runRestartUpPhase(opts: {
 }): Promise<{
   readonly code: number;
   readonly phase: "compose" | "lifecycle";
+  readonly hookFailure?: LifecycleHookFailureInfo;
+  readonly hookPhase?: "before" | "after";
   readonly composePhase?: ComposeStartupPhase;
   readonly inProgress?: readonly string[];
   readonly observationBudgetMs?: number;
@@ -13509,7 +13655,12 @@ async function runRestartUpPhase(opts: {
         }),
     });
     if (lifecycleUp.code !== 0) {
-      return { code: lifecycleUp.code, phase: "lifecycle" };
+      return {
+        code: lifecycleUp.code,
+        phase: "lifecycle",
+        hookFailure: lifecycleUp.hookFailure,
+        hookPhase: "before",
+      };
     }
     reportLifecycleSession(lifecycleUp.sessionName);
     lifecycleCleanup = lifecycleUp.cleanup;
@@ -13737,6 +13888,7 @@ async function runRestartUpPhase(opts: {
       releasedForAfterHook = true;
       await opts.admission.leave();
     }
+    let afterFailure: LifecycleHookFailureInfo | undefined;
     afterHooks = runLifecycleCommands({
       title: "Lifecycle (restart up after)",
       commands: opts.cfg.lifecycle?.up?.after,
@@ -13746,6 +13898,9 @@ async function runRestartUpPhase(opts: {
       composeProject: opts.lifecycleComposeProject,
       signal: cancellation.signal,
       inheritStdin: true,
+      onFailureDetail: (failure) => {
+        afterFailure = failure;
+      },
     });
     const upAfter = await afterHooks;
     cancellation.signal.throwIfAborted();
@@ -13764,6 +13919,9 @@ async function runRestartUpPhase(opts: {
     return {
       code: upAfter,
       phase: "lifecycle",
+      ...(upAfter !== 0
+        ? { hookFailure: afterFailure, hookPhase: "after" as const }
+        : {}),
       observationBudgetMs,
     };
   } catch (error: unknown) {
@@ -14603,6 +14761,29 @@ async function runLocalRestart({
   }
   if (downCode !== 0) {
     if (json) {
+      if (downPhase.hookPhase) {
+        const humanRequired = isHumanActionLifecycleExitCode(downCode);
+        return emitLifecycleResult({
+          result: errorResult({
+            code: lifecycleHookErrorCode(downCode),
+            message: humanRequired
+              ? formatLifecycleHookErrorMessage({
+                  fallbackMessage: `Restart down phase requires human action (exit ${downCode}).`,
+                  failure: downPhase.hookFailure,
+                })
+              : `Restart down phase failed (exit ${downCode})`,
+            detail: {
+              ...buildLifecycleHookErrorDetail({
+                exitCode: downCode,
+                failure: downPhase.hookFailure,
+                phase: "down",
+              }),
+              hookPhase: downPhase.hookPhase,
+            },
+          }),
+          exitCode: downCode,
+        });
+      }
       return emitLifecycleResult({
         result: errorResult({
           code: "E_COMPOSE_FAILED",
@@ -14707,19 +14888,53 @@ async function runLocalRestart({
 
   const upCode = upOutcome.code;
   if (upCode !== 0) {
-    const failure =
-      upOutcome.phase === "compose"
-        ? composeStartupFailure({
-            code: upCode,
-            action: "Restart up phase",
-            phase: upOutcome.composePhase ?? "start",
-            budgets,
-            inProgress: upOutcome.inProgress,
+    if (upOutcome.phase === "lifecycle") {
+      const humanRequired = isHumanActionLifecycleExitCode(upCode);
+      const code = lifecycleHookErrorCode(upCode);
+      const message = humanRequired
+        ? formatLifecycleHookErrorMessage({
+            fallbackMessage: `Restart lifecycle hook requires human action (exit ${upCode}).`,
+            failure: upOutcome.hookFailure,
           })
-        : {
-            code: "E_LIFECYCLE_FAILED" as const,
-            message: `Restart lifecycle hook failed (exit ${upCode})`,
-          };
+        : `Restart lifecycle hook failed (exit ${upCode})`;
+      if (!json) {
+        if (humanRequired && upOutcome.hookFailure) {
+          writeUpHookBlocker(
+            upOutcome.hookPhase ?? "before",
+            upCode,
+            upOutcome.hookFailure.hookName,
+            undefined,
+            undefined,
+            upOutcome.hookFailure
+          );
+        } else {
+          logger.error({ message });
+        }
+        return upCode;
+      }
+      return emitLifecycleResult({
+        result: errorResult({
+          code,
+          message,
+          detail: {
+            ...buildLifecycleHookErrorDetail({
+              exitCode: upCode,
+              failure: upOutcome.hookFailure,
+              phase: "up",
+            }),
+            ...(upOutcome.hookPhase ? { hookPhase: upOutcome.hookPhase } : {}),
+          },
+        }),
+        exitCode: upCode,
+      });
+    }
+    const failure = composeStartupFailure({
+      code: upCode,
+      action: "Restart up phase",
+      phase: upOutcome.composePhase ?? "start",
+      budgets,
+      inProgress: upOutcome.inProgress,
+    });
     if (!json) {
       logger.error({ message: failure.message });
       return upCode;
@@ -14729,9 +14944,7 @@ async function runLocalRestart({
         code: failure.code,
         message: failure.message,
         detail: {
-          ...("phase" in failure
-            ? composeStartupFailureDetail({ failure, exitCode: upCode })
-            : { exitCode: upCode }),
+          ...composeStartupFailureDetail({ failure, exitCode: upCode }),
           phase: "up",
         },
       }),
@@ -15537,13 +15750,77 @@ async function handlePsSelected({
     touchRegistration: false,
   });
   const json = args.options.json === true;
+  const cfg = await readProjectConfig(project);
+  const native = resolveNativeRuntimeSelection();
+  if (
+    args.options.branch === undefined &&
+    process.env.HACK_AUTOSTART_LOGIN !== "1"
+  ) {
+    const resolved = await resolveEffectiveBranch({
+      explicitBranch: null,
+      projectRoot: project.projectRoot,
+      autoBranchEnabled: resolveWorktreeAutoBranch(cfg),
+    });
+    if (resolved.source === "detached-worktree") {
+      const readAddresses = async (
+        branch: string | null,
+        target?: {
+          readonly project: typeof project;
+          readonly cfg?: typeof cfg;
+        }
+      ) => {
+        const targetProject = target?.project ?? project;
+        const targetCfg =
+          target?.cfg ??
+          (target?.project && target.project.projectDir !== project.projectDir
+            ? await readProjectConfig(target.project).catch(() => cfg)
+            : cfg);
+        return await readProjectServiceAddresses({
+          project: targetProject,
+          cfg: targetCfg,
+          branch,
+          native: native !== null,
+        }).catch(() => new Map<string, readonly string[]>());
+      };
+      if (native) {
+        if (args.options.profile) {
+          throw new CliUsageError(
+            "Native ps does not support profile filtering."
+          );
+        }
+        return await runDetachedWorktreeNativeStatus({
+          project,
+          native,
+          baseProjectName: cfg.name ?? basename(project.projectRoot),
+          json,
+          wide: args.options.wide === true,
+          readAddresses,
+        });
+      }
+      const profiles = parseCsvList(args.options.profile);
+      if (cfg.parseError) {
+        const configPath = cfg.configPath ?? project.configFile;
+        logger.warn({
+          message: `Failed to parse ${configPath}: ${cfg.parseError}`,
+        });
+      }
+      const baseProjectName = await resolveComposeProjectName({ project, cfg });
+      return await runDetachedWorktreeComposePs({
+        project,
+        cfg,
+        baseProjectName,
+        profiles,
+        wide: args.options.wide === true,
+        json,
+        readAddresses,
+      });
+    }
+  }
   const branch = await resolveEffectiveBranchForCommand({
     project,
     branchOption: args.options.branch,
     noticeToStderr: json,
   });
-  const cfg = await readProjectConfig(project);
-  const native = resolveNativeRuntimeSelection();
   let addressUnavailable = false;
   const addresses = json
     ? new Map<string, readonly string[]>()

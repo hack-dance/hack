@@ -229,8 +229,15 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
     readFirst: "`hack ps --json`",
   },
   E_LIFECYCLE_FAILED: {
-    meaning: "A lifecycle hook or host process failed.",
+    meaning:
+      "A lifecycle hook or host process failed. On Compose, `error.detail.stderrTail` copies the hook's last stderr lines verbatim without redaction (hooks should not print secrets on stderr); on the native engine, raw stderr is omitted.",
     readFirst: "`hack projects --details`",
+  },
+  E_LIFECYCLE_HUMAN_REQUIRED: {
+    meaning:
+      "A lifecycle hook (`up.before`, `up.after`, `down.before`, or `down.after`) exited with the reserved human-action code (`80`), meaning a person must act (for example renewing an expired SSO or cloud sign-in) before retrying. Do not retry automatically; on Compose `error.detail.hint` and verbatim `error.detail.stderrTail` carry the hook's instructions, and on the native engine `error.detail.hint` is populated when the hook emits an explicit `HACK_HINT:` line on stderr.",
+    readFirst:
+      "Surface `error.detail.hint` (or `error.detail.stderrTail` when present) to the user and wait until they complete the required step before retrying.",
   },
   E_ENV_KEY_MISSING: {
     meaning:

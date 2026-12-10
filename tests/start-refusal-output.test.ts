@@ -128,6 +128,71 @@ test("a persistent hook startup refusal keeps the reason in one blocker", () => 
   }
 });
 
+test("writeUpHookBlocker prints trailing stderr lines for failed hooks", () => {
+  const lines: string[] = [];
+  const stderr = spyOn(process.stderr, "write").mockImplementation((line) => {
+    lines.push(String(line));
+    return true;
+  });
+  try {
+    writeUpHookBlocker("before", 1, "check-auth", "hack up", undefined, {
+      phaseTitle: "Lifecycle (up before)",
+      hookName: "check-auth",
+      exitCode: 1,
+      humanActionRequired: false,
+      stderrTail: ["SSO token expired", "Run: aws sso login --profile dev"],
+      hint: "SSO token expired | Run: aws sso login --profile dev",
+    });
+    expect(lines.join("")).toBe(
+      [
+        "! lifecycle  hook failed (before, check-auth, exit 1)",
+        "  fix the failing hook and retry this start. run:",
+        "  hack up",
+        "  last stderr:",
+        "    SSO token expired",
+        "    Run: aws sso login --profile dev",
+        "",
+      ].join("\n")
+    );
+  } finally {
+    stderr.mockRestore();
+  }
+});
+
+test("writeUpHookBlocker reports human-action exit 80 with hint and no retry command", () => {
+  const lines: string[] = [];
+  const stderr = spyOn(process.stderr, "write").mockImplementation((line) => {
+    lines.push(String(line));
+    return true;
+  });
+  try {
+    writeUpHookBlocker("before", 80, "sso-check", "hack up", undefined, {
+      phaseTitle: "Lifecycle (up before)",
+      hookName: "sso-check",
+      exitCode: 80,
+      humanActionRequired: true,
+      stderrTail: [
+        "Token expired for dev profile",
+        "HACK_HINT: Run aws sso login --profile dev, then re-run hack up",
+      ],
+      hint: "Run aws sso login --profile dev, then re-run hack up",
+    });
+    const output = lines.join("");
+    expect(output).toContain(
+      "! lifecycle  human action required (before, sso-check, exit 80)"
+    );
+    expect(output).toContain(
+      "  do not retry automatically. Run aws sso login --profile dev, then re-run hack up"
+    );
+    expect(output).not.toContain("retry this start");
+    expect(output).toContain(
+      "  last stderr:\n    Token expired for dev profile"
+    );
+  } finally {
+    stderr.mockRestore();
+  }
+});
+
 test.each([
   "a'quote",
   "a\\backslash",

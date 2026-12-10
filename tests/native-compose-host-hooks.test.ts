@@ -335,3 +335,74 @@ test("wrong target report and unavailable endpoint owners refuse before value de
     })
   ).toThrow();
 });
+
+test("exit 80 forwards only an explicit HACK_HINT line and omits raw stderr", async () => {
+  const root = await fixture();
+
+  const withHint = await execute(root, [
+    hook("sso", {
+      shell:
+        'echo "private-token-canary" >&2; echo "HACK_HINT: Run sso login --profile dev" >&2; exit 80',
+    }),
+    hook("later", { shell: "touch later" }),
+  ]);
+  expect(withHint).toEqual({
+    outcome: "complete",
+    value: 80,
+    hint: "Run sso login --profile dev",
+  });
+  expect(await Bun.file(join(root, "later")).exists()).toBe(false);
+
+  const withoutHint = await execute(root, [
+    hook("sso-no-hint", {
+      shell: 'echo "private-token-canary" >&2; exit 80',
+    }),
+  ]);
+  expect(withoutHint).toEqual({ outcome: "complete", value: 80 });
+
+  const regularFailure = await execute(root, [
+    hook("regular-fail", {
+      shell: 'echo "HACK_HINT: should not leak on exit 1" >&2; exit 1',
+    }),
+  ]);
+  expect(regularFailure).toEqual({ outcome: "complete", value: 1 });
+});
+
+test("native compose hooks keep stdout inherited when json is false while still capturing HACK_HINT from stderr", async () => {
+  const root = await fixture();
+  const { fstatSync } = await import("node:fs");
+  const stdoutStat = fstatSync(1);
+  const hooks = [
+    hook("check-stdout", {
+      exec: [
+        process.execPath,
+        "-e",
+        [
+          'const { fstatSync } = await import("node:fs");',
+          "const s = fstatSync(1);",
+          'await Bun.write("stdout-ino", JSON.stringify({ dev: s.dev, ino: s.ino }));',
+          'console.error("HACK_HINT: Run sso login");',
+          "process.exit(80);",
+        ].join(" "),
+      ],
+    }),
+  ];
+  const result = await runNativeComposeBeforeHooks({
+    hooks,
+    projectRoot: root,
+    environmentPlan: environment(hooks),
+    resolveHostValues: () => Promise.resolve({}),
+    signal: new AbortController().signal,
+    timeoutMs: 5000,
+    json: false,
+  });
+  expect(result).toEqual({
+    outcome: "complete",
+    value: 80,
+    hint: "Run sso login",
+  });
+  const childStdout = JSON.parse(
+    await readFile(join(root, "stdout-ino"), "utf8")
+  ) as { readonly dev: number; readonly ino: number };
+  expect(childStdout).toEqual({ dev: stdoutStat.dev, ino: stdoutStat.ino });
+});

@@ -33,6 +33,8 @@ export async function runWithTerminalGroup(opts: {
     readonly stdout: ReadableStream<Uint8Array>;
     readonly stderr: ReadableStream<Uint8Array>;
   }) => void;
+  /** Pipe only stderr, keeping stdout inherited (or routed via `stdout`). */
+  readonly onStderr?: (stderr: ReadableStream<Uint8Array>) => void;
 }): Promise<number> {
   // Awaited supervisor setup must not retain mutable caller options or argv.
   const options = { ...opts, command: [...opts.command], env: { ...opts.env } };
@@ -84,7 +86,10 @@ export async function runWithTerminalGroup(opts: {
     env: childEnvironment(process.env),
     stdin: options.stdin ?? "inherit",
     stdout: options.onOutput ? "pipe" : stdout,
-    stderr: options.onOutput ? "pipe" : (options.stderr ?? "inherit"),
+    stderr:
+      options.onOutput || options.onStderr
+        ? "pipe"
+        : (options.stderr ?? "inherit"),
     ipc(message: unknown) {
       if (
         typeof message !== "object" ||
@@ -122,8 +127,15 @@ export async function runWithTerminalGroup(opts: {
       }
     },
   });
-  if (typeof child.stdout === "object" && child.stdout && child.stderr) {
-    options.onOutput?.({ stdout: child.stdout, stderr: child.stderr });
+  if (
+    options.onOutput &&
+    typeof child.stdout === "object" &&
+    child.stdout &&
+    child.stderr
+  ) {
+    options.onOutput({ stdout: child.stdout, stderr: child.stderr });
+  } else if (options.onStderr && child.stderr) {
+    options.onStderr(child.stderr);
   }
   function finishCommand(message: object): void {
     clearTimeout(timeout);

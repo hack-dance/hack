@@ -52,6 +52,12 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 
 ## Verification
 
+Direct `hack-vmm stack up` starts services in topological `depends_on` order.
+After each service starts, its TCP forwards are enabled and its optional
+`health_http_path` must pass before the next service starts. A failed probe aborts
+startup before dependents start. Services without a probe require only startup.
+Readiness waiting keeps the agent control session alive across its idle deadline.
+
 Tests never spawn a real VM or hypervisor process:
 
 ```bash

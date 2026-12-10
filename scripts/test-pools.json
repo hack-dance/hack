@@ -99,6 +99,7 @@
     "tests/compose-exec-run-probes-cli.test.ts",
     "tests/compose-external-ref-cli.test.ts",
     "tests/daemon-reconcile.test.ts",
+    "tests/detached-worktree-status.test.ts",
     "tests/dev-command.test.ts",
     "tests/dispatch-e2e.test.ts",
     "tests/e2e-docker-ownership.test.ts",

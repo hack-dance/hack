@@ -1,5 +1,7 @@
 # Native authored Compose overhead benchmark
 
+> Contributor reference: this page documents an internal CLI and configuration overhead benchmark harness for Hack contributors rather than end-user workflows.
+
 `scripts/benchmark-native-compose.py` compares native authored configuration with
 legacy Hack configuration and authored Compose, using the **same frozen CLI** and
 Docker engine. It is a bounded CLI/configuration experiment. It does not measure
@@ -203,7 +205,7 @@ exact project/random owner on containers, every selected default network and dat
 volume, and any same-name resource even when its project label differs. Unknown
 resources refuse before the CLI mutation. Known retained volume creation identity
 must still match. These observations do not atomically lock Docker; the exclusive
-test slot and the candidate's own effect-time proof remain prerequisites.
+test slot and the tested binary's own effect-time proof remain prerequisites.
 
 Cleanup verifies exact project and random owner labels before CLI stop/recovery,
 checks workload containers and fixture networks are absent, confirms live route

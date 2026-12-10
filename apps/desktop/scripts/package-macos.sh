@@ -41,6 +41,33 @@ PLIST
 plutil -lint "$contents/Info.plist"
 cp "$inputs"/{LICENSE,README.md,LICENSE-GHOSTTY,LICENSE-Hack} "$contents/Resources/"
 
+# Embed the native menu bar helper inside Contents/Library/LoginItems so
+# SMAppService and `hack desktop --menubar` resolve it cleanly from the signed app.
+menubar_app="$contents/Library/LoginItems/HackMenuBar.app"
+menubar_contents="$menubar_app/Contents"
+menubar_binary="$menubar_contents/MacOS/hack-menubar"
+mkdir -p "$menubar_contents/MacOS"
+install -m 755 "$inputs/hack-menubar" "$menubar_binary"
+test "$(lipo -archs "$menubar_binary")" = "$DESKTOP_ARCH"
+cat > "$menubar_contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIdentifier</key><string>dance.hack.menubar</string>
+  <key>CFBundleName</key><string>Hack Menu Bar</string>
+  <key>CFBundleDisplayName</key><string>Hack Menu Bar</string>
+  <key>CFBundleExecutable</key><string>hack-menubar</string>
+  <key>CFBundleShortVersionString</key><string>${RELEASE_VERSION%%-*}</string>
+  <key>CFBundleVersion</key><string>$GITHUB_RUN_NUMBER</string>
+  <key>HackReleaseVersion</key><string>$RELEASE_VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+plutil -lint "$menubar_contents/Info.plist"
+
 # Import the CI identity into a run-local keychain. Restrict selection to the
 # requested team's Developer ID Application identity in that keychain. The
 # export can hold more than one valid identity for the team (a renewed
@@ -74,11 +101,13 @@ notarize() {
   plutil -extract id raw "$work/notary.json"
 }
 
+codesign "${sign[@]}" --options runtime "$menubar_app"
 codesign "${sign[@]}" --options runtime "$app"
 ditto -c -k --keepParent "$app" "$work/app.zip"
 notarize "$work/app.zip"
 xcrun stapler staple "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
+codesign --verify --strict --verbose=2 "$menubar_app"
 spctl --assess --type execute --verbose=2 "$app"
 xcrun stapler validate "$app"
 # ditto preserves the stapled bundle's extended attributes for direct download.

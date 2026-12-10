@@ -14,7 +14,7 @@ terminal).
 - `hack dev` — the repository's [side-by-side development build](dev.md)
 - `hack open` — open/print the project URL
 - `hack logs` — tail logs (compose by default; Loki via `--loki`/`--query`; `--json` is the [logs JSON stream](reference/logs-json.md))
-- `hack ps` / `hack status` — project status
+- `hack ps` / `hack status` — project status (both accept `--branch <name>`, as does `hack projects --details`; in a detached linked worktree without `--branch`, `hack ps` and native `hack status` list the base instance and every branch instance and mark which one this checkout maps to, while Compose `hack status` lists registered projects and their branch instances)
 - `hack projects` — registry + running instances; `hack projects prune --project <name>` safely scopes stale registry/container cleanup to one project family (omit `--project` only for an intentional machine-wide prune)
 - `hack projects --json --observe` — read-only listing: no registration, `lastSeenAt` update, registry creation or write, daemon contact or engine contact. Works with `--summary`, `--project` and `--all`; rejects `--meta`. Add `--runtime` to query Docker explicitly; socket contact can start an on-demand engine. Ordinary listing retains discovery writes for compatibility.
 - `hack env` — env values and local secrets
@@ -891,6 +891,27 @@ On Linux a non-default `HACK_HOME` likewise disables management of the `hackd.se
 systemd user unit (opt in with `HACK_SYSTEMD_ALLOW_ISOLATED_HOME=1`), and
 `HACK_SYSTEMD_DISABLE=1` always disables it. See
 [Keeping hackd running](architecture.md#keeping-hackd-running).
+
+### Isolating test suites with `HACK_HOME`
+
+Automated tests, e2e harnesses, and local fixtures that invoke `hack` should set an
+isolated, absolute temporary `HACK_HOME` (and `HACK_GLOBAL_CONFIG_PATH` when testing
+global config mutations) before spawning the CLI:
+
+```bash
+export HACK_HOME="$(mktemp -d)/hack-home"
+export HACK_GLOBAL_CONFIG_PATH="$HACK_HOME/hack.config.json"
+```
+
+Setting an isolated `HACK_HOME` keeps fixture project registrations out of your real
+`~/.hack/projects.json`, prevents `project: null` activity log records and daemon state
+from leaking into `~/.hack`, and automatically disables host-wide launchd/systemd
+service management. Keep fixture `HACK_HOME` paths short enough for Unix domain socket
+limits (~104 bytes on macOS, ~108 bytes on Linux). If a temp-rooted project entry
+(under `/tmp`, `/var/tmp`, macOS `/var/folders`, or `os.tmpdir()`) still ends up in the
+registry and its directory is later deleted, `hack projects` and `hackd` startup drop
+that vanished entry automatically without prompting; checkouts outside temp roots are
+never auto-removed.
 
 ## Lifecycle
 

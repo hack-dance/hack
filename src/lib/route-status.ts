@@ -825,7 +825,11 @@ export async function inspectRouteStatus(opts: {
   readonly expectedAddresses?: readonly string[] | null;
   readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
 }): Promise<RouteStatus> {
-  const parsed = URL.parse(opts.route.url);
+  const parsed =
+    URL.parse(opts.route.url) ??
+    (opts.route.url.includes("://")
+      ? null
+      : URL.parse(`http://${opts.route.url}`));
   const host = parsed
     ? parsed.hostname.replace(BRACKET_EDGES, "")
     : opts.route.url;

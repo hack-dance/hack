@@ -106,7 +106,13 @@ import {
   NativeAuthoredAttemptLimitError,
   nativeStartOutcomeUnknown,
 } from "./native-up-refusals.ts";
-import { formatRouteStatusLines, inspectRoutesStatus } from "./route-status.ts";
+import {
+  formatRouteStatusLines,
+  type HostAddressLookupResult,
+  inspectRoutesStatus,
+  type RouteServingState,
+  type RouteStatus,
+} from "./route-status.ts";
 
 export const NATIVE_DETACHED_OWNER_ARGUMENT =
   "--internal-native-detached-owner";
@@ -1441,6 +1447,36 @@ function nativeReadyAddress(address: unknown): string | undefined {
     : undefined;
 }
 
+export async function inspectNativeDetachedReadyRoutes(opts: {
+  readonly readyUrl: string | undefined;
+  readonly started: readonly string[];
+  readonly readiness?: "warming" | "ready";
+  readonly warming?: readonly string[];
+  readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
+}): Promise<readonly RouteStatus[]> {
+  if (!opts.readyUrl) {
+    return [];
+  }
+  const routeUrl = LOOPBACK_ADDRESS.test(opts.readyUrl)
+    ? `http://${opts.readyUrl}`
+    : opts.readyUrl;
+  const serving: RouteServingState =
+    opts.readiness === "warming" || (opts.warming?.length ?? 0) > 0
+      ? "unknown"
+      : opts.started.length > 0;
+  return await inspectRoutesStatus({
+    routes: [
+      {
+        url: routeUrl,
+        service: null,
+        serving,
+      },
+    ],
+    backend: "native",
+    lookup: opts.lookup,
+  });
+}
+
 /**
  * Feed the owner's phase reports into the start's clocks and reject through
  * `expire` once one runs out (HACK-2351). Phase reports never resolve a start.
@@ -1798,18 +1834,12 @@ export async function startNativeDetachedUp(opts: {
     const resultTiming = beginUpTiming("cli.result.prepare");
     const durationMs = Date.now() - startedAt;
     const readyUrl = nativeReadyAddress(data.address);
-    const routes = readyUrl
-      ? await inspectRoutesStatus({
-          routes: [
-            {
-              url: readyUrl,
-              service: null,
-              serving: data.started.length > 0,
-            },
-          ],
-          backend: "native",
-        })
-      : [];
+    const routes = await inspectNativeDetachedReadyRoutes({
+      readyUrl,
+      started: data.started,
+      readiness: data.readiness,
+      warming: data.warming,
+    });
     if (opts.json) {
       const services = {
         started: [...data.started].sort(),

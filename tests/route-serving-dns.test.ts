@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { NativeProjectPsResult } from "../src/backends/native-project-observe.ts";
 import { __testOnlyProjectsCommand } from "../src/commands/projects.ts";
+import { inspectNativeDetachedReadyRoutes } from "../src/lib/native-detached-up.ts";
 import type { ProjectView } from "../src/lib/project-views.ts";
 import {
   buildRouteHint,
@@ -1838,4 +1839,71 @@ test("global status route inspection selects Compose backend for native-format p
       lookup: async () => ({ state: "no-answer" }),
     });
   expect(serializedComposeRoutes).toEqual(directRoutes);
+});
+
+test("detached native up route inspection preserves unknown serving when warming and normalizes published loopback endpoints", async () => {
+  const warmingRoutes = await inspectNativeDetachedReadyRoutes({
+    readyUrl: "https://web-postgres.hack.local:18443",
+    started: [],
+    readiness: "warming",
+    warming: ["web"],
+    lookup: async () => ({ state: "no-answer" }),
+  });
+  expect(warmingRoutes).toEqual([
+    {
+      url: "https://web-postgres.hack.local:18443",
+      host: "web-postgres.hack.local",
+      service: null,
+      serving: "unknown",
+      dns: "unconfigured",
+      dns_fix_command: "hack doctor --fix",
+    },
+  ]);
+  expect(buildRouteHint(warmingRoutes[0] as RouteStatus)).not.toContain(
+    "not serving"
+  );
+
+  let lookedUp = false;
+  const loopbackRoutes = await inspectNativeDetachedReadyRoutes({
+    readyUrl: "127.0.0.1:18080",
+    started: ["web"],
+    readiness: "ready",
+    warming: [],
+    lookup: async () => {
+      lookedUp = true;
+      return { state: "no-answer" };
+    },
+  });
+  expect(lookedUp).toBe(false);
+  expect(loopbackRoutes).toEqual([
+    {
+      url: "http://127.0.0.1:18080",
+      host: "127.0.0.1",
+      service: null,
+      serving: true,
+      dns: "resolves",
+    },
+  ]);
+
+  let bareLookedUp = false;
+  const bareDirect = await inspectRouteStatus({
+    route: {
+      url: "127.0.0.1:18080",
+      service: null,
+      serving: true,
+    },
+    backend: "native",
+    lookup: async () => {
+      bareLookedUp = true;
+      return { state: "no-answer" };
+    },
+  });
+  expect(bareLookedUp).toBe(false);
+  expect(bareDirect).toEqual({
+    url: "127.0.0.1:18080",
+    host: "127.0.0.1",
+    service: null,
+    serving: true,
+    dns: "resolves",
+  });
 });

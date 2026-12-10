@@ -2503,7 +2503,14 @@ fn verify_templates(
     lock: &state::Lock,
     stage: super::disk_template::Stage,
 ) -> Result<(), CandidateError> {
-    super::prepared_start::verify(candidate, owner, lock, stage)
+    let effective_stage = if stage == super::disk_template::Stage::AfterFirstStart
+        && backend::hack_vmm_cli::owns_blank_profile_disks(candidate, owner)
+    {
+        super::disk_template::Stage::BeforeUse
+    } else {
+        stage
+    };
+    super::prepared_start::verify(candidate, owner, lock, effective_stage)
 }
 
 fn verify_disk_allocation(
@@ -2974,13 +2981,37 @@ fn prepare_rootfs(
             ));
         }
         let agent_rootfs = artifact::resolve_agent_rootfs(candidate)?;
-        process::run(
-            process::clean_command(Path::new("/bin/cp"))
-                .args(["-RPp"])
-                .arg(&agent_rootfs)
-                .arg(&destination),
-            Duration::from_secs(60),
-        )?;
+        #[cfg(target_os = "macos")]
+        {
+            if process::run(
+                process::clean_command(Path::new("/bin/cp"))
+                    .args(["-cRPp"])
+                    .arg(&agent_rootfs)
+                    .arg(&destination),
+                Duration::from_secs(60),
+            )
+            .is_err()
+            {
+                let _ = fs::remove_dir_all(&destination);
+                process::run(
+                    process::clean_command(Path::new("/bin/cp"))
+                        .args(["-RPp"])
+                        .arg(&agent_rootfs)
+                        .arg(&destination),
+                    Duration::from_secs(60),
+                )?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            process::run(
+                process::clean_command(Path::new("/bin/cp"))
+                    .args(["-RPp"])
+                    .arg(&agent_rootfs)
+                    .arg(&destination),
+                Duration::from_secs(60),
+            )?;
+        }
         let source_hash = artifact::rootfs_digest(&agent_rootfs, None)?;
         if artifact::rootfs_digest(&destination, None)? != source_hash {
             return Err(CandidateError::new(

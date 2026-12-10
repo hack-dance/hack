@@ -2098,8 +2098,11 @@ the command's output.
 
 Exec is noninteractive: stdin is closed, no TTY is allocated, and arguments are passed
 literally without an implicit shell. The default wait is 30 seconds, configurable up
-to 120 with `--timeout-seconds`. Timeout or transport failure means completion is
-uncertain: the command may still run, and Hack does not replay it. An exec that delivers
+to 120 with `--timeout-seconds`. If creating the exec or opening its output stream fails
+before the start request is sent, the command cannot have run: Hack reports
+`graph_service_exec_not_run` and it is safe to retry. Once start has been sent, timeout
+or transport failure means completion is uncertain (`graph_service_exec_uncertain`): the
+command may still run, and Hack does not replay it. An exec that delivers
 fresh per-command values names the step that failed (`create`, `connect`, `start`, `hello`,
 `deliver`, `release`, `output` or `inspect`) and why (`deadline`, `closed`, `io` or
 `protocol`). A failure before the last value byte is sent cannot have run the command: it

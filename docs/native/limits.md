@@ -64,6 +64,15 @@ for other frontend operations.
   allows at most 300 seconds there: a larger value gives `E_CONFIG_INVALID`
   naming the cap, and `config validate` warns. Stop and recovery keep the
   host budget. The Compose backend does not apply it and says so.
+- If a start is cut off before the virtual machine is ready (for example the
+  terminal is closed or the process is killed), the next start stops the
+  half-started virtual machine process and starts a new one. It no longer
+  refuses because a machine looks like it is already running.
+- Hack stops a virtual machine process only when it can prove that it started
+  that process. A process left by an older prerelease may lack that proof. Stop
+  and recovery then ask it to shut down and wait, and refuse with "refusing
+  unverified kill" if it is still running. Wait a moment and run `hack down`
+  again. Do not end the process by hand or delete Hack's state.
 
 ## Not supported yet
 

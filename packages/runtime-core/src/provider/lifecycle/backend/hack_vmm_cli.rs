@@ -86,12 +86,20 @@ pub(in crate::provider::lifecycle) fn active_provider_binary_path(
     provider_binary_for_kind(candidate, VmBackendKind::HackVmm)
 }
 
-/// Return true if the active `hack-vmm` binary for this candidate is currently running.
+/// Return true if either the active `hack-vmm` binary or a retained pre-upgrade
+/// `smolvm-bin` binary for this candidate is currently running.
 pub(in crate::provider::lifecycle) fn any_provider_executable_running(
     candidate: &Candidate,
 ) -> Result<bool, CandidateError> {
     let active = active_provider_binary_path(candidate);
-    identity::executable_running(&active)
+    if identity::executable_running(&active)? {
+        return Ok(true);
+    }
+    let legacy = crate::provider::artifact::legacy_smolvm_root(candidate).join("smolvm-bin");
+    if legacy.try_exists().map_err(state::io)? {
+        return identity::executable_running(&legacy);
+    }
+    Ok(false)
 }
 
 /// Resolve the static `hack-vm-agent` binary staged alongside `hack-vmm` or in the provider tree.
@@ -649,8 +657,19 @@ fn sparse_copy_file(source: &Path, destination: &Path) -> Result<(), CandidateEr
     writer.finish()
 }
 
-impl VmBackend for HackVmmCli<'_> {
-    fn create(&self, spec: &MachineSpec, _fresh: FreshCreate) -> Result<(), CandidateError> {
+impl HackVmmCli<'_> {
+    /// Materialize `run/smolvm/hack-vmm/machines/<name>/machine.json` from a verified
+    /// pre-upgrade `next.36` pool whose disks (`storage.raw`/`overlay.raw`) already exist.
+    /// Calls `hack-vmm machine create`, which writes only `machine.json` and never alters
+    /// existing disks.
+    pub(in crate::provider::lifecycle) fn migrate_from_legacy(
+        &self,
+        spec: &MachineSpec,
+    ) -> Result<(), CandidateError> {
+        self.create_machine_record(spec)
+    }
+
+    fn create_machine_record(&self, spec: &MachineSpec) -> Result<(), CandidateError> {
         let socket_data_dir = self.owner.data_dir();
         let disk_data_dir = self.owner.real_data_dir(self.candidate)?;
         let agent_bin = resolve_agent_binary(self.candidate, self.backend.binary());
@@ -665,6 +684,12 @@ impl VmBackend for HackVmmCli<'_> {
             spec,
         )?;
         self.invoke(&args).map(drop)
+    }
+}
+
+impl VmBackend for HackVmmCli<'_> {
+    fn create(&self, spec: &MachineSpec, _fresh: FreshCreate) -> Result<(), CandidateError> {
+        self.create_machine_record(spec)
     }
 
     fn start(&self, _permit: StartPermit) -> Result<(), CandidateError> {

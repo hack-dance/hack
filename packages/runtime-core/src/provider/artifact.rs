@@ -107,13 +107,40 @@ pub fn rootfs_digest(root: &Path, marker: Option<&str>) -> Result<String, Candid
 
 pub const VMM_PROVIDER_VERSION: &str = "0.1.0";
 
+/// Retained provider directory written by pre-Phase-3 (`v5.0.0-next.36`) installs.
+/// Read-only fallback so upgrading a `next.36` home can stop a running legacy
+/// `smolvm-bin` pool and reuse its pinned `libkrun`, `agent-rootfs`, and disk
+/// templates without forcing a destructive reset.
+pub const LEGACY_SMOLVM_DIR: &str = "smolvm-1.35.4-darwin-arm64";
+
+/// Compressed disk template digests shipped by `v5.0.0-next.36` (`provider-smolvm-1.35.4-hack.1`).
+const LEGACY_SMOLVM_TEMPLATES: [(&str, &str); 2] = [
+    (
+        "storage-template.ext4.zst",
+        "2444c7d310c21de3dcee067d47c2fbc03bae992f3bb988e0d2a5e2fb3e21fe69",
+    ),
+    (
+        "overlay-template.ext4.zst",
+        "25d60ee209b22bf371f5e53c132c0cd92ad050e06a74b905ff03fefe76d9a5e0",
+    ),
+];
+
 /// Directory holding the prepared `hack-vmm` provider tree (`lib/`, `bin/`, `agent-rootfs/`).
 pub fn vmm_root(candidate: &Candidate) -> PathBuf {
     candidate.state_root.join("providers/hack-vmm")
 }
 
-/// Resolve the guest `agent-rootfs` directory from the prepared `hack-vmm` provider tree
-/// or staged beside the resolved `hack-vmm` binary. Refuses symlinks or non-directories.
+/// Directory holding a retained pre-Phase-3 (`next.36`) SmolVM provider tree, if present.
+pub fn legacy_smolvm_root(candidate: &Candidate) -> PathBuf {
+    candidate
+        .state_root
+        .join("providers")
+        .join(LEGACY_SMOLVM_DIR)
+}
+
+/// Resolve the guest `agent-rootfs` directory from the prepared `hack-vmm` provider tree,
+/// staged beside the resolved `hack-vmm` binary, or retained from a pre-Phase-3 (`next.36`)
+/// home. Refuses symlinks or non-directories.
 pub fn resolve_agent_rootfs(candidate: &Candidate) -> Result<PathBuf, CandidateError> {
     let mut candidates = vec![vmm_root(candidate).join("agent-rootfs")];
     if let Ok(backend) = super::vm_backend::HackVmmBackend::resolve(candidate)
@@ -124,6 +151,7 @@ pub fn resolve_agent_rootfs(candidate: &Candidate) -> Result<PathBuf, CandidateE
             candidates.push(parent.join("agent-rootfs"));
         }
     }
+    candidates.push(legacy_smolvm_root(candidate).join("agent-rootfs"));
     for path in candidates {
         match fs::symlink_metadata(&path) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => return Ok(path),
@@ -142,16 +170,14 @@ pub fn resolve_agent_rootfs(candidate: &Candidate) -> Result<PathBuf, CandidateE
     }
     Err(CandidateError::new(
         "hack_vmm_agent_rootfs_missing",
-        "Guest agent-rootfs was not found in providers/hack-vmm/agent-rootfs or beside hack-vmm; refusing incomplete setup or boot.",
+        "Guest agent-rootfs was not found in providers/hack-vmm/agent-rootfs, beside hack-vmm, or in a retained legacy provider tree; refusing incomplete setup or boot.",
     ))
 }
 
-/// Resolve an optional compressed guest disk template (`storage-template.ext4.zst` or
-/// `overlay-template.ext4.zst`) from the prepared `hack-vmm` provider tree or staged beside
-/// the resolved `hack-vmm` binary (or its parent `assets/` directory).
-///
-/// Refuses symlinks or non-regular files with `artifact_invalid`. Returns `Ok(None)` when
-/// absent everywhere so template-free blank-disk creation remains supported.
+/// Resolve a compressed guest disk template (`storage-template.ext4.zst` or
+/// `overlay-template.ext4.zst`) from `providers/hack-vmm/`, staged beside the resolved
+/// `hack-vmm` binary, or retained from a pre-Phase-3 (`next.36`) home. Refuses symlinks
+/// or non-regular files.
 pub fn resolve_guest_template(
     candidate: &Candidate,
     name: &str,
@@ -165,6 +191,7 @@ pub fn resolve_guest_template(
             candidates.push(parent.join(name));
         }
     }
+    candidates.push(legacy_smolvm_root(candidate).join(name));
     for path in candidates {
         match fs::symlink_metadata(&path) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => return Ok(Some(path)),
@@ -184,13 +211,65 @@ pub fn resolve_guest_template(
     Ok(None)
 }
 
-/// Verify the `hack-vmm` backend is resolved and passes preflight.
-pub fn verify_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
-    verify_for_stop(candidate)
+/// Returns `true` when `digest_hex` matches a verified pre-Phase-3 (`next.36`) compressed
+/// disk template (either the pinned `next.36` release template digest or the retained
+/// `providers/smolvm-1.35.4-darwin-arm64/<name>` regular file). Used so upgrading a `next.36`
+/// home never fails with `artifact_digest_mismatch` when a newer provider ships rebuilt
+/// templates, while tampered templates are still rejected.
+pub(super) fn matches_legacy_guest_template(
+    candidate: &Candidate,
+    name: &str,
+    digest_hex: &str,
+) -> Result<bool, CandidateError> {
+    if LEGACY_SMOLVM_TEMPLATES
+        .iter()
+        .any(|(template, pinned)| *template == name && *pinned == digest_hex)
+    {
+        return Ok(true);
+    }
+    let legacy = legacy_smolvm_root(candidate).join(name);
+    match fs::symlink_metadata(&legacy) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            Ok(digest(&legacy)? == digest_hex)
+        }
+        Ok(_) => Err(CandidateError::new(
+            "artifact_invalid",
+            format!(
+                "Legacy guest disk template at {} must be a regular non-symlink file.",
+                legacy.display()
+            ),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io(error)),
+    }
 }
 
-/// Verify the `hack-vmm` backend before stopping a provider that is already running.
-pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, CandidateError> {
+/// If `owner` records a running pre-Phase-3 (`next.36`) `smolvm-bin` executable inside this
+/// candidate's `providers/` tree, return that executable path.
+fn legacy_smolvm_owner_binary(candidate: &Candidate, owner: &state::Owner) -> Option<PathBuf> {
+    let providers_root = candidate.state_root.join("providers");
+    let proc_id = owner.process.as_ref()?;
+    if proc_id
+        .executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("smolvm-bin")
+        && proc_id.executable.starts_with(&providers_root)
+        && !proc_id
+            .executable
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Some(proc_id.executable.clone());
+    }
+    None
+}
+/// Verify the `hack-vmm` backend is resolved and passes preflight.
+pub fn verify_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
+    verify_hack_vmm(candidate)
+}
+
+fn verify_hack_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
     use super::vm_backend::VmBackend as _;
     let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
     let report = backend.preflight()?;
@@ -207,6 +286,47 @@ pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, Candida
         archive_sha256: String::new(),
         tree_sha256: String::new(),
     })
+}
+
+/// Verify the provider backend before stopping a pool that is already running.
+///
+/// When stopping a pre-upgrade `next.36` pool whose recorded process is a legacy
+/// `smolvm-bin` under `providers/`, verify that legacy executable directly instead of
+/// requiring `hack-vmm` preflight (so `runtime down` can cleanly stop an already-running
+/// legacy pool during upgrade).
+pub(super) fn verify_for_stop(
+    candidate: &Candidate,
+    owner: &state::Owner,
+) -> Result<Artifact, CandidateError> {
+    if let Some(legacy_bin) = legacy_smolvm_owner_binary(candidate, owner) {
+        let Some(parent) = legacy_bin.parent() else {
+            return Err(CandidateError::new(
+                "artifact_invalid",
+                "Legacy SmolVM binary path has no parent directory.",
+            ));
+        };
+        reject_aliased_state(parent)?;
+        let meta = fs::symlink_metadata(&legacy_bin).map_err(io)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o111 == 0
+        {
+            return Err(CandidateError::new(
+                "artifact_invalid",
+                format!(
+                    "Legacy SmolVM binary at {} must be an owned regular executable.",
+                    legacy_bin.display()
+                ),
+            ));
+        }
+        return Ok(Artifact {
+            version: LEGACY_SMOLVM_DIR.to_owned(),
+            archive_sha256: String::new(),
+            tree_sha256: String::new(),
+        });
+    }
+    verify_hack_vmm(candidate)
 }
 
 /// Verify a prepared tree against its record before anything executes from it.
@@ -2417,6 +2537,136 @@ mod tests {
         std::os::unix::fs::symlink(&sibling_rootfs, &prepared_rootfs).unwrap();
         let symlink_err = resolve_agent_rootfs(&candidate).unwrap_err();
         assert_eq!(symlink_err.code, "artifact_invalid");
+
+        // Retained legacy providers/smolvm-1.35.4-darwin-arm64/agent-rootfs is accepted when
+        // neither prepared hack-vmm nor bundle sibling exist.
+        fs::remove_file(&prepared_rootfs).unwrap();
+        fs::remove_dir_all(&sibling_rootfs).unwrap();
+        let legacy_rootfs = legacy_smolvm_root(&candidate).join("agent-rootfs");
+        fs::create_dir_all(&legacy_rootfs).unwrap();
+        assert_eq!(resolve_agent_rootfs(&candidate).unwrap(), legacy_rootfs);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_guest_template_checks_prepared_sibling_and_legacy_and_refuses_symlinks() {
+        let root = fixture();
+        let mut candidate = Candidate::discover(&root).unwrap();
+        let bundle = root.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        candidate.executable = bundle.join("hack-runtime");
+        fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let vmm = bundle.join("hack-vmm");
+        fs::write(&vmm, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&vmm, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            None
+        );
+
+        let legacy_tpl = legacy_smolvm_root(&candidate).join("storage-template.ext4.zst");
+        fs::create_dir_all(legacy_tpl.parent().unwrap()).unwrap();
+        fs::write(&legacy_tpl, b"legacy").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(legacy_tpl.clone())
+        );
+
+        let sibling_tpl = bundle.join("storage-template.ext4.zst");
+        fs::write(&sibling_tpl, b"sibling").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(sibling_tpl.clone())
+        );
+
+        let prepared_tpl = vmm_root(&candidate).join("storage-template.ext4.zst");
+        fs::create_dir_all(prepared_tpl.parent().unwrap()).unwrap();
+        fs::write(&prepared_tpl, b"prepared").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(prepared_tpl.clone())
+        );
+
+        fs::remove_file(&prepared_tpl).unwrap();
+        std::os::unix::fs::symlink(&sibling_tpl, &prepared_tpl).unwrap();
+        let err = resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap_err();
+        assert_eq!(err.code, "artifact_invalid");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verify_for_stop_accepts_running_legacy_smolvm_bin_without_hack_vmm() {
+        let root = fixture();
+        let mut candidate = Candidate::discover(&root).unwrap();
+        let empty_bin = root.join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        candidate.executable = empty_bin.join("hack-runtime");
+        fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let legacy_bin = legacy_smolvm_root(&candidate).join("smolvm-bin");
+        fs::create_dir_all(legacy_bin.parent().unwrap()).unwrap();
+        fs::write(&legacy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let legacy_owner: state::Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "running",
+            "process": {
+                "pid": 12345,
+                "start_micros": 1_000_000,
+                "uid": unsafe { libc::geteuid() },
+                "executable": legacy_bin
+            },
+            "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+
+        // Even with no hack-vmm binary anywhere, stopping a running legacy smolvm-bin pool passes.
+        let verified = verify_for_stop(&candidate, &legacy_owner).unwrap();
+        assert_eq!(verified.version, LEGACY_SMOLVM_DIR);
+
+        // Non-executable legacy binary is refused.
+        fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            verify_for_stop(&candidate, &legacy_owner).unwrap_err().code,
+            "artifact_invalid"
+        );
+
+        // Symlink legacy binary is refused.
+        let target = root.join("other-bin");
+        fs::write(&target, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&legacy_bin).unwrap();
+        std::os::unix::fs::symlink(&target, &legacy_bin).unwrap();
+        assert!(verify_for_stop(&candidate, &legacy_owner).is_err());
+
+        // Ambient smolvm-bin outside providers/ is never treated as a legacy owner and falls
+        // through to hack-vmm verification (which fails when hack-vmm is absent).
+        let ambient_owner: state::Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "running",
+            "process": {
+                "pid": 12345,
+                "start_micros": 1_000_000,
+                "uid": unsafe { libc::geteuid() },
+                "executable": "/tmp/untrusted/smolvm-bin"
+            },
+            "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+        assert_eq!(
+            verify_for_stop(&candidate, &ambient_owner)
+                .unwrap_err()
+                .code,
+            "hack_vmm_unavailable"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

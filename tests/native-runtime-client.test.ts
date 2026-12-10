@@ -3561,9 +3561,12 @@ bunTest(
     await chmod(socketPath, 0o600);
 
     const cliFallback = join(home, "fake-cli.sh");
+    // The fallback drains stdin like the real CLI. A child that exits 0 without
+    // reading the private input fails delivery by design (EPIPE is rethrown), so a
+    // fake that ignores stdin makes the fallback steps race.
     await writeFile(
       cliFallback,
-      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nif [ "$4" = ensure-images ]; then /bin/cat >/dev/null; fi\nif [ -n "$HACK_NATIVE_VMM" ]; then printf '{"via":"cli","vmm":"%s"}\\n' "$HACK_NATIVE_VMM"; else echo '{"via":"cli"}'; fi\n`,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ncat >/dev/null\nif [ -n "$HACK_NATIVE_VMM" ]; then printf '{"via":"cli","vmm":"%s"}\\n' "$HACK_NATIVE_VMM"; else echo '{"via":"cli"}'; fi\n`,
       {
         mode: 0o700,
       }
@@ -3847,9 +3850,10 @@ bunTest(
 
     const cliInvokedMarker = join(home, "cli-invoked");
     const cliBinary = join(home, "cli-marker.sh");
+    // Drains stdin like the real CLI so a private-input fallback cannot race EPIPE.
     await writeFile(
       cliBinary,
-      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\necho '{"via":"cli"}'\n`,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\ncat >/dev/null\necho '{"via":"cli"}'\n`,
       { mode: 0o700 }
     );
     await chmod(cliBinary, 0o700);

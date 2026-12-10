@@ -1,5 +1,7 @@
 # Pull-request CI evidence
 
+> Contributor reference: this page documents Hack's internal pull-request CI selection policy for contributors rather than end-user CLI documentation.
+
 A PR uses a light tier by default: typecheck, lint/privacy, secret scan, docs
 checks when relevant, and selected Linux unit files on four Linux shards. It runs
 no macOS jobs, Docker E2E shards or state-model job. Ready PRs changing CLI
@@ -21,7 +23,7 @@ whose base is not `main`, including missing diffs or unavailable base policy.
 One exception keeps a macOS leg without a label: a ready PR that changes a
 non-Markdown file under `packages/hack-vmm/`, `packages/hack-image-store/` or
 `packages/hack-vm-protocol/` runs the guest-protocol job on both Ubuntu and
-macOS (the `guest_macos` output; HACK-3131). Only that job widens; the macOS
+macOS (the `guest_macos` output). Only that job widens; the macOS
 unit pool, native compiler hosts and Candidate core stay deferred, and drafts
 stay light. The required `test` fan-in is unchanged.
 Ready PRs targeting `main` retain the full tier, including the Intel compiler.

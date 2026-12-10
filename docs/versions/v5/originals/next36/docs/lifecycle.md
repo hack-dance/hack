@@ -21,8 +21,7 @@ returns successfully. Container readiness does not release that wait, so a
 long-running foreground session does not run `up.after` while attached. Ctrl-C
 returns 130 and skips it. Ctrl-C also does not dispatch `lifecycle.down.before`
 or `down.after`; use explicit `hack down` or `hack restart` for those hooks.
-This ordering is inherited from v4.3.0. The native backend has its own documented
-hook contract.
+The native backend has its own documented hook contract.
 
 On tmux foreground cleanup, Hack captures the owned lifecycle process groups before
 stopping their mux session. The recorded pane PID and UTC start time must match
@@ -113,9 +112,9 @@ keeps the record even after its wrapper exits. Matching wrapper identity plus
 descendant lineage also keeps the record. Older records without that identity do not
 grant signal authority or make an unrelated live group count as retained work.
 
-Zellij is removed in v5. If a project has lifecycle state saved by a zellij session,
-v5 `up`, `restart` and `down` refuse. Stop the project with the v4 CLI first; see
-[the zellij stop procedure](versions/v5/guides/upgrade-from-v4.md#breaking-change-zellij-workspaces-removed).
+Hack supports tmux only. If a project has lifecycle state saved by a zellij session
+(from v4), `up`, `restart` and `down` refuse. Stop the project with the v4 CLI first; see
+[the zellij stop procedure](versions/v5/upgrade.md#1-prepare-while-still-on-v4).
 
 If the launch missed a pane start time, foreground cleanup re-reads the current
 pane in the recorded window while checking the session's ownership token before
@@ -466,7 +465,7 @@ Behavior:
 
 ## Visibility
 
-Lifecycle output is now surfaced across CLI/runtime views:
+Lifecycle output appears in these views:
 
 - `hack logs` includes lifecycle hook/process output alongside compose logs.
 - `hack logs <service>` supports lifecycle service names, including persistent process names.
@@ -643,7 +642,7 @@ who asked. See the [activity log reference](./reference/activity-log.md).
 
 ## Sessions backend
 
-Lifecycle processes run in a tmux session, using the same selection rules as `hack session`. tmux is the only multiplexer in v5; `zellij` is refused with a message that says to install tmux.
+Lifecycle processes run in a tmux session, using the same selection rules as `hack session`. tmux is the only multiplexer; `zellij` is refused with a message that says to install tmux.
 
 Config:
 - Project: `.hack/hack.config.json` → `sessions.mux = auto|tmux|none` (`auto` detects tmux only)

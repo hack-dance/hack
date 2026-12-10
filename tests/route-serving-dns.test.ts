@@ -1906,4 +1906,211 @@ test("detached native up route inspection preserves unknown serving when warming
     serving: true,
     dns: "resolves",
   });
+
+  let localhostLookedUp = false;
+  const bareLocalhost = await inspectRouteStatus({
+    route: {
+      url: "localhost:3000",
+      service: null,
+      serving: true,
+    },
+    backend: "native",
+    lookup: async () => {
+      localhostLookedUp = true;
+      return { state: "no-answer" };
+    },
+  });
+  expect(localhostLookedUp).toBe(false);
+  expect(bareLocalhost).toEqual({
+    url: "localhost:3000",
+    host: "localhost",
+    service: null,
+    serving: true,
+    dns: "resolves",
+  });
+});
+
+test("native DNS validation requires the native HTTPS frontend bind address 127.0.0.1", async () => {
+  const ipv6OnlyNative = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local:18443",
+      service: "web",
+      serving: true,
+      directLoopback: { host: "127.0.0.1", port: 3456 },
+    },
+    backend: "native",
+    lookup: async () => ({ state: "resolved", addresses: ["::1"] }),
+  });
+  expect(ipv6OnlyNative).toEqual({
+    url: "https://app.hack.local:18443",
+    host: "app.hack.local",
+    service: "web",
+    serving: true,
+    dns: "wrong_address",
+    resolved_addresses: ["::1"],
+    dns_fix_command: "hack doctor --fix",
+    loopback_url: "http://127.0.0.1:3456",
+  });
+
+  const altLoopbackNative = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local:18443",
+      service: "web",
+      serving: true,
+    },
+    backend: "native",
+    lookup: async () => ({ state: "resolved", addresses: ["127.0.0.2"] }),
+  });
+  expect(altLoopbackNative.dns).toBe("wrong_address");
+  expect(altLoopbackNative.resolved_addresses).toEqual(["127.0.0.2"]);
+  expect(altLoopbackNative.dns_fix_command).toBe("hack doctor --fix");
+
+  const ipv4Native = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local:18443",
+      service: "web",
+      serving: true,
+    },
+    backend: "native",
+    lookup: async () => ({ state: "resolved", addresses: ["127.0.0.1"] }),
+  });
+  expect(ipv4Native.dns).toBe("resolves");
+  expect(ipv4Native.dns_fix_command).toBeUndefined();
+
+  const ipv6Compose = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local",
+      service: "web",
+      serving: true,
+    },
+    backend: "compose",
+    lookup: async () => ({ state: "resolved", addresses: ["::1"] }),
+  });
+  expect(ipv6Compose.dns).toBe("resolves");
+});
+
+test("global status route discovery includes numbered Caddy site labels on both direct and serialized paths", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-numbered-caddy-"));
+  tempRoots.push(root);
+  const projectDir = join(root, ".hack");
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(
+    join(projectDir, "docker-compose.yml"),
+    `services:
+  web:
+    image: nginx:alpine
+    labels:
+      caddy: app.hack.local
+      caddy.reverse_proxy: "{{upstreams 3000}}"
+      caddy_1: admin.app.hack.local
+      caddy_1.reverse_proxy: "{{upstreams 4000}}"
+`
+  );
+
+  const view = makeBaseProjectView({
+    name: "numbered-app",
+    devHost: "app.hack.local",
+    repoRoot: root,
+    projectDir,
+    definedServices: ["web"],
+    serviceHosts: {
+      web: ["app.hack.local"],
+    },
+    status: "running",
+    runtimeStatus: "running",
+    runtime: {
+      project: "numbered-app",
+      workingDir: root,
+      isGlobal: false,
+      services: new Map([
+        [
+          "web",
+          {
+            service: "web",
+            containers: [
+              {
+                id: "c-web",
+                project: "numbered-app",
+                service: "web",
+                image: "nginx:alpine",
+                state: "running",
+                status: "Up 1 minute",
+                name: "numbered-app-web-1",
+                ports: "127.0.0.1:13000->3000/tcp, 127.0.0.1:14000->4000/tcp",
+                workingDir: root,
+                mounts: [],
+                networks: [],
+                labels: {},
+              },
+            ],
+          },
+        ],
+      ]),
+    },
+  });
+
+  const expected: readonly RouteStatus[] = [
+    {
+      url: "https://app.hack.local",
+      host: "app.hack.local",
+      service: "web",
+      serving: true,
+      dns: "unconfigured",
+      dns_fix_command: "hack global install",
+      loopback_url: "http://127.0.0.1:13000",
+    },
+    {
+      url: "https://admin.app.hack.local",
+      host: "admin.app.hack.local",
+      service: "web",
+      serving: true,
+      dns: "unconfigured",
+      dns_fix_command: "hack global install",
+      loopback_url: "http://127.0.0.1:14000",
+    },
+  ];
+
+  const directRoutes = await __testOnlyProjectsCommand.inspectProjectViewRoutes(
+    {
+      view,
+      runtimeOk: true,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    }
+  );
+  expect(directRoutes).toEqual(expected);
+
+  const serializedRoutes =
+    await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+      row: {
+        engine: "compose",
+        backend: "compose",
+        state: "running",
+        status: "running",
+        runtime_status: "running",
+        dev_host: "app.hack.local",
+        project_dir: projectDir,
+        service_hosts: {
+          web: ["app.hack.local"],
+        },
+        runtime: {
+          project: "numbered-app",
+          services: [
+            {
+              service: "web",
+              containers: [
+                {
+                  id: "c-web",
+                  state: "running",
+                  ports: "127.0.0.1:13000->3000/tcp, 127.0.0.1:14000->4000/tcp",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+  expect(serializedRoutes).toEqual(expected);
 });

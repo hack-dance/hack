@@ -242,14 +242,18 @@ function isExpectedRouteAddress(opts: {
   readonly backend: "compose" | "native";
   readonly expectedAddresses?: readonly string[] | null;
 }): boolean {
+  if (opts.backend === "native") {
+    if (opts.expectedAddresses && opts.expectedAddresses.length > 0) {
+      return opts.expectedAddresses.includes(opts.address);
+    }
+    // Native HTTPS frontend binds exclusively to 127.0.0.1 (native-project-https.ts).
+    return opts.address === "127.0.0.1";
+  }
   if (isLoopbackAddress(opts.address)) {
     return true;
   }
   if (opts.expectedAddresses && opts.expectedAddresses.length > 0) {
     return opts.expectedAddresses.includes(opts.address);
-  }
-  if (opts.backend === "native") {
-    return false;
   }
   return isPrivateContainerAddress(opts.address);
 }
@@ -825,11 +829,9 @@ export async function inspectRouteStatus(opts: {
   readonly expectedAddresses?: readonly string[] | null;
   readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
 }): Promise<RouteStatus> {
-  const parsed =
-    URL.parse(opts.route.url) ??
-    (opts.route.url.includes("://")
-      ? null
-      : URL.parse(`http://${opts.route.url}`));
+  const parsed = opts.route.url.includes("://")
+    ? URL.parse(opts.route.url)
+    : URL.parse(`http://${opts.route.url}`);
   const host = parsed
     ? parsed.hostname.replace(BRACKET_EDGES, "")
     : opts.route.url;

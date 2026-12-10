@@ -1166,16 +1166,38 @@ fn enable_amd64_emulation(
     Ok(())
 }
 
-/// HACK-3388: recover an interrupted first create (`phase == "creating"`, `created == false`,
-/// no provider process and no disks), including a pre-Phase-3 (`next.36`) home left with a
-/// verified `smolvm.db` record before `owner.created` was persisted, so the next `up`
-/// transitions to `initializing` and proceeds straight into fresh creation with no manual cleanup.
+/// Returns `true` strictly for a pre-Phase-3 (`next.36`) home left in an interrupted first create:
+/// `phase == "creating"`, `created == false`, no provider process, no `hack-vmm` `machine.json`,
+/// and a legacy `smolvm.db` regular file present. Non-legacy `hack-vmm` interrupted creates keep
+/// the modelled `recovery_required` gate until explicit `runtime recover`.
+fn is_legacy_interrupted_create(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> Result<bool, CandidateError> {
+    if owner.phase != "creating" || owner.created || owner.process.is_some() {
+        return Ok(false);
+    }
+    let has_vmm_machine = super::config_audit::hack_vmm_machine_path(candidate, &owner.machine)
+        .try_exists()
+        .map_err(io)?;
+    if has_vmm_machine {
+        return Ok(false);
+    }
+    let db = smolvm_database_path(candidate);
+    Ok(fs::symlink_metadata(&db).is_ok_and(|meta| meta.is_file()))
+}
+
+/// HACK-3388: recover a pre-Phase-3 (`next.36`) home left in an interrupted first create
+/// (`phase == "creating"`, `created == false`, no provider process, no `hack-vmm` machine.json,
+/// and a legacy `smolvm.db` present) so the next `up` clears the verified legacy record,
+/// transitions to `initializing`, and proceeds into fresh creation with no manual cleanup.
+/// Non-legacy `hack-vmm` interrupted creates are untouched and still require `runtime recover`.
 fn recover_interrupted_create_for_up(
     candidate: &Candidate,
     owner: &mut Owner,
     lock: &state::Lock,
 ) -> Result<(), CandidateError> {
-    if owner.phase == "creating" && !owner.created && owner.process.is_none() {
+    if is_legacy_interrupted_create(candidate, owner)? {
         interrupted::recover(candidate, owner, lock)?;
     }
     Ok(())
@@ -3532,15 +3554,16 @@ fn down_observed(
         pool_users::refuse_live_runs(&candidate.state_root)?;
     }
     memory_return::cancel_scheduled(&root(candidate));
-    // HACK-3388: recover an interrupted first create (`phase == "creating"`, `created == false`,
-    // no provider process and no disks) on `down`, clearing any verified legacy `smolvm.db` or
-    // `hack-vmm` machine record before returning the pool to `initializing`.
-    let interrupted_create = owner.phase == "creating" && !owner.created && owner.process.is_none();
-    if interrupted_create {
+    // HACK-3388: recover strictly a legacy pre-Phase-3 (`next.36`) interrupted first create
+    // (`phase == "creating"`, `created == false`, no provider process, no `hack-vmm` machine.json,
+    // and a legacy `smolvm.db` present) on `down`, clearing the verified legacy record before
+    // returning the pool to `initializing`. Non-legacy `hack-vmm` creates keep `recovery_required`.
+    let legacy_interrupted_create = is_legacy_interrupted_create(candidate, &owner)?;
+    if legacy_interrupted_create {
         interrupted::recover(candidate, &mut owner, &lock)?;
     }
     let stopped = stopped
-        || interrupted_create
+        || legacy_interrupted_create
         || (owner.phase == "initializing" && !owner.created && owner.process.is_none());
     // When there is a pool to stop, one host sample is taken beside the stop, on its own
     // thread, so a start that follows soon need not wait out its admission window

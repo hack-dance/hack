@@ -1179,6 +1179,47 @@ mod tests {
             Owner::load(&foreign_pool.candidate).unwrap().phase,
             "creating"
         );
+
+        // 5. Non-legacy (`hack-vmm`) interrupted creates (no `smolvm.db`) are NOT auto-recovered
+        //    by `up` or `down`, preserving the modelled `recovery_required` gate until explicit
+        //    `runtime recover`.
+        let non_legacy_pool = Pool::new("non-legacy-creating");
+        let mut non_legacy_owner = Owner::create_with_project_share(
+            &non_legacy_pool.candidate,
+            super::super::super::Profile::Development,
+            None,
+            super::super::super::NetworkIntent::Isolated,
+            None,
+            None,
+        )
+        .unwrap();
+        let _non_legacy_cleanup = ShortHomeCleanup(non_legacy_owner.short_home.clone());
+        non_legacy_owner.phase = "creating".into();
+        non_legacy_owner.created = false;
+        non_legacy_owner.process = None;
+        {
+            let lock = state::Lock::acquire(&root(&non_legacy_pool.candidate)).unwrap();
+            non_legacy_owner.save(&non_legacy_pool.candidate).unwrap();
+            super::super::recover_interrupted_create_for_up(
+                &non_legacy_pool.candidate,
+                &mut non_legacy_owner,
+                &lock,
+            )
+            .unwrap();
+        }
+        assert_eq!(non_legacy_owner.phase, "creating");
+        assert_eq!(
+            Owner::load(&non_legacy_pool.candidate).unwrap().phase,
+            "creating"
+        );
+        let down_err =
+            super::super::down(&non_legacy_pool.candidate, super::super::LiveRuns::Refuse)
+                .unwrap_err();
+        assert_ne!(down_err.code, "unaudited_provider_config");
+        assert_eq!(
+            Owner::load(&non_legacy_pool.candidate).unwrap().phase,
+            "creating"
+        );
     }
 
     #[test]

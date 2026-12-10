@@ -1,14 +1,27 @@
 import { expect, test } from "bun:test";
 import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  emitProjectHotReloadIgnoreWarnings,
+  inspectProjectHotReloadIgnore,
   NATIVE_HOT_RELOAD_FORCED_COST,
   NATIVE_HOT_RELOAD_SETTING,
   NATIVE_HOT_RELOAD_SKIP_SETTING,
   nativeHotReloadEnvironment,
   nativeHotReloadNoticeFromPool,
+  PROJECT_HOT_RELOAD_IGNORE_REL,
   parseNativeHotReloadNotice,
   parseNativeHotReloadSkip,
   renderNativeHotReloadNotice,
 } from "../src/backends/native-hot-reload-notice.ts";
+import { checkNativeSourceSize } from "../src/lib/doctor-native-source.ts";
 
 test("HACK-2409: the pool's plain default yields no hot-reload notice", () => {
   expect(
@@ -119,7 +132,150 @@ test("HACK-3322: HACK_NATIVE_HOT_RELOAD_SKIP validates literal rules and forward
     "foo?.ts",
     "a\\b",
     "a\nb",
+    "dist # comment",
+    "#comment",
   ]) {
     expect(() => parseNativeHotReloadSkip(refused)).toThrow();
+  }
+});
+
+test("HACK-3391: inspectProjectHotReloadIgnore handles BOM + inline comments and warns on bad ignore files", () => {
+  const root = mkdtempSync(join(tmpdir(), "hack-ignore-inspect-"));
+  try {
+    // 1. Missing file -> silent.
+    expect(inspectProjectHotReloadIgnore(root)).toEqual([]);
+
+    // 2. Valid file with UTF-8 BOM and inline `#` comments -> silent.
+    const valid = join(root, "valid");
+    mkdirSync(join(valid, ".hack"), { recursive: true });
+    writeFileSync(
+      join(valid, PROJECT_HOT_RELOAD_IGNORE_REL),
+      "\uFEFF# full-line comment\n\ndist # build output\n!apps/web/dist # dev server\n"
+    );
+    expect(inspectProjectHotReloadIgnore(valid)).toEqual([]);
+
+    // 3. Oversized (> 64 KiB) -> warning.
+    const oversized = join(root, "oversized");
+    mkdirSync(join(oversized, ".hack"), { recursive: true });
+    writeFileSync(
+      join(oversized, PROJECT_HOT_RELOAD_IGNORE_REL),
+      `${"a".repeat(64 * 1024 + 16)}\n`
+    );
+    expect(inspectProjectHotReloadIgnore(oversized)).toEqual([
+      ".hack/hot-reload-ignore was ignored because it exceeds the 64 KiB size limit.",
+    ]);
+
+    // 4. Non-UTF-8 -> warning.
+    const badUtf8 = join(root, "bad-utf8");
+    mkdirSync(join(badUtf8, ".hack"), { recursive: true });
+    writeFileSync(
+      join(badUtf8, PROJECT_HOT_RELOAD_IGNORE_REL),
+      Buffer.from([0xff, 0xfe, 0x64, 0x69, 0x73, 0x74, 0x0a])
+    );
+    expect(inspectProjectHotReloadIgnore(badUtf8)).toEqual([
+      ".hack/hot-reload-ignore was ignored because it is not valid UTF-8.",
+    ]);
+
+    // 5. Symlinked file and symlinked `.hack` -> warnings.
+    const outside = join(root, "outside");
+    writeFileSync(outside, "dist\n");
+    const symFile = join(root, "sym-file");
+    mkdirSync(join(symFile, ".hack"), { recursive: true });
+    symlinkSync(outside, join(symFile, PROJECT_HOT_RELOAD_IGNORE_REL));
+    expect(inspectProjectHotReloadIgnore(symFile)).toEqual([
+      ".hack/hot-reload-ignore was ignored because it is a symlink or not a regular file.",
+    ]);
+
+    const symDir = join(root, "sym-dir");
+    mkdirSync(symDir, { recursive: true });
+    symlinkSync(join(valid, ".hack"), join(symDir, ".hack"));
+    expect(inspectProjectHotReloadIgnore(symDir)).toEqual([
+      ".hack/hot-reload-ignore was ignored because .hack is a symlink.",
+    ]);
+
+    // 6. Non-regular directory at `.hack/hot-reload-ignore` -> warning.
+    const nonReg = join(root, "non-reg");
+    mkdirSync(join(nonReg, PROJECT_HOT_RELOAD_IGNORE_REL), { recursive: true });
+    expect(inspectProjectHotReloadIgnore(nonReg)).toEqual([
+      ".hack/hot-reload-ignore was ignored because it is a symlink or not a regular file.",
+    ]);
+
+    // 7. Invalid lines + >64 rules -> both reported via warn sink.
+    const badLinesAndCap = join(root, "bad-and-cap");
+    mkdirSync(join(badLinesAndCap, ".hack"), { recursive: true });
+    const lines = [
+      "*.log",
+      "../escape",
+      ...Array.from({ length: 66 }, (_, i) => `dir-${i}`),
+    ];
+    writeFileSync(
+      join(badLinesAndCap, PROJECT_HOT_RELOAD_IGNORE_REL),
+      `${lines.join("\n")}\n`
+    );
+    const emitted: string[] = [];
+    emitProjectHotReloadIgnoreWarnings(badLinesAndCap, (msg) =>
+      emitted.push(msg)
+    );
+    expect(emitted).toHaveLength(2);
+    expect(emitted[0]).toContain("2 invalid rule(s)");
+    expect(emitted[0]).toContain("line(s) 1, 2");
+    expect(emitted[1]).toContain("2 extra rule(s)");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("HACK-3391: hack doctor native source check surfaces .hack/hot-reload-ignore warnings", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hack-doctor-ignore-"));
+  const home = join(root, "native-home");
+  const project = join(root, "project");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(project, ".hack"), { recursive: true });
+  const stubRuntime = {
+    binary: "/usr/bin/true",
+    home,
+    source: "env" as const,
+  };
+  const stubInvoke = async () => ({
+    schema_version: 1,
+    kind: "native_source_size",
+    total_bytes: 1024,
+    file_count: 2,
+    limit_bytes: 128 * 1024 * 1024,
+    maximum_limit_bytes: 512 * 1024 * 1024,
+    limit_origin: "default",
+    within_limit: true,
+    largest_directories: [],
+    largest_files: [],
+  });
+  try {
+    // Clean ignore file -> doctor check stays "ok".
+    writeFileSync(
+      join(project, PROJECT_HOT_RELOAD_IGNORE_REL),
+      "\uFEFFdist # build output\n"
+    );
+    const clean = await checkNativeSourceSize({
+      runtime: stubRuntime,
+      projectRoot: project,
+      invoke: stubInvoke as never,
+    });
+    expect(clean.status).toBe("ok");
+    expect(clean.message).not.toContain("hot-reload-ignore");
+
+    // Malformed ignore file -> doctor check becomes "warn" with the warning.
+    writeFileSync(
+      join(project, PROJECT_HOT_RELOAD_IGNORE_REL),
+      "*.log\n../escape\n"
+    );
+    const warned = await checkNativeSourceSize({
+      runtime: stubRuntime,
+      projectRoot: project,
+      invoke: stubInvoke as never,
+    });
+    expect(warned.status).toBe("warn");
+    expect(warned.message).toContain(".hack/hot-reload-ignore");
+    expect(warned.message).toContain("2 invalid rule(s)");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

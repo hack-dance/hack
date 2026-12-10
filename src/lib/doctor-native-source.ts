@@ -1,3 +1,4 @@
+import { inspectProjectHotReloadIgnore } from "../backends/native-hot-reload-notice.ts";
 import {
   describeNativeSourceSize,
   type NativeSourceSize,
@@ -37,12 +38,14 @@ export async function checkNativeSourceSize(opts: {
   readonly message: string;
   readonly nativeSource?: NativeSourceReport;
 }> {
+  const ignoreWarnings = inspectProjectHotReloadIgnore(opts.projectRoot);
+  const ignoreSuffix =
+    ignoreWarnings.length > 0 ? ` ${ignoreWarnings.join(" ")}` : "";
   if (!(await nativeRuntimeIsSetUp(opts.runtime.home))) {
     return {
       name: NATIVE_SOURCE_CHECK,
       status: "warn",
-      message:
-        "The native runtime is not set up yet, so native source size was not measured. Run hack native setup, then hack doctor again.",
+      message: `The native runtime is not set up yet, so native source size was not measured. Run hack native setup, then hack doctor again.${ignoreSuffix}`,
     };
   }
   let size: NativeSourceSize;
@@ -58,21 +61,21 @@ export async function checkNativeSourceSize(opts: {
     return {
       name: NATIVE_SOURCE_CHECK,
       status: "warn",
-      message: `Native source size could not be measured, so native up refuses before startup when a service bind-mounts project source or declares a dependency cache. ${detail}`,
+      message: `Native source size could not be measured, so native up refuses before startup when a service bind-mounts project source or declares a dependency cache. ${detail}${ignoreSuffix}`,
     };
   }
   if (size.withinLimit) {
     return {
       name: NATIVE_SOURCE_CHECK,
-      status: "ok",
-      message: describeNativeSourceSize(size),
+      status: ignoreWarnings.length > 0 ? "warn" : "ok",
+      message: `${describeNativeSourceSize(size)}${ignoreSuffix}`,
       nativeSource: size,
     };
   }
   return {
     name: NATIVE_SOURCE_CHECK,
     status: "warn",
-    message: `${describeNativeSourceSize(size)} Native up and restart refuse source over the limit when a service bind-mounts project source or declares a dependency cache; image-only projects are not limited.${nativeSourceSizeRemedy(size)}`,
+    message: `${describeNativeSourceSize(size)} Native up and restart refuse source over the limit when a service bind-mounts project source or declares a dependency cache; image-only projects are not limited.${nativeSourceSizeRemedy(size)}${ignoreSuffix}`,
     nativeSource: size,
   };
 }

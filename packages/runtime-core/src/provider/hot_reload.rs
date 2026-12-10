@@ -111,7 +111,14 @@ impl SkipSetting {
             return false;
         }
         if rest.bytes().any(|b| {
-            b == 0 || b == b'\\' || b == b'*' || b == b'?' || b == b',' || b < 0x20 || b == 0x7f
+            b == 0
+                || b == b'\\'
+                || b == b'*'
+                || b == b'?'
+                || b == b','
+                || b == b'#'
+                || b < 0x20
+                || b == 0x7f
         }) {
             return false;
         }
@@ -539,6 +546,8 @@ mod tests {
             "a\\b",
             "a\nb",
             "a/ b",
+            "dist # comment",
+            "#comment",
         ] {
             let error = SkipSetting::parse(Some(refused)).unwrap_err();
             assert_eq!(error.code, "hot_reload_setting", "{refused:?}");

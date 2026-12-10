@@ -976,6 +976,7 @@ fn resolve_libkrun_library(
         }
     }
     search_dirs.push(candidate.state_root.join("providers/hack-vmm/lib"));
+    search_dirs.push(super::artifact::legacy_smolvm_root(candidate).join("lib"));
 
     for dir in search_dirs {
         for name in libkrun_library_names() {
@@ -1820,5 +1821,36 @@ esac
             elapsed < Duration::from_secs(1),
             "trickling control exchange took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn resolve_libkrun_library_falls_back_to_legacy_smolvm_tree() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-vmm-legacy-libkrun-{}-{}",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let candidate = Candidate::discover(&root).unwrap();
+        let binary = root.join("bin/hack-vmm");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"bin").unwrap();
+
+        assert_eq!(
+            resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+            None
+        );
+
+        let legacy_lib = super::super::artifact::legacy_smolvm_root(&candidate)
+            .join("lib")
+            .join(libkrun_library_names()[0]);
+        fs::create_dir_all(legacy_lib.parent().unwrap()).unwrap();
+        fs::write(&legacy_lib, b"fake-libkrun").unwrap();
+
+        assert_eq!(
+            resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+            Some(legacy_lib)
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

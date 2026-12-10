@@ -49,6 +49,11 @@ in use. Images already loaded in the pool stay loaded.
 
 ## Native startup limits
 
+The direct `hack-vmm stack up` path waits for each service's configured
+`health_http_path` before starting the next service in dependency order. Without a health probe,
+`depends_on` guarantees start order only. These rules apply to the direct stack
+runner; the default project startup path has its own readiness checks.
+
 See the [native startup settings and refusal codes](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#native-startup-limits)
 for the detached start budget and ceiling, the Compose-backed graph readiness
 limit and the authored native startup limit.

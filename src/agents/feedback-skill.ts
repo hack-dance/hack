@@ -208,8 +208,8 @@ export const FEEDBACK_EXAMPLE_DRAFT: FeedbackDraftInput = {
     note: "Two of three attempts timed out; the third started normally.",
   },
   environment: {
-    hackVersion: "5.0.0-next.4",
-    channel: "next",
+    hackVersion: "5.0.0",
+    channel: "stable",
     platform: "macOS 15, arm64",
     command: "hack up --branch <name> --json",
   },

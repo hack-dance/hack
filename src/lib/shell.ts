@@ -270,6 +270,11 @@ export interface RunOptions {
    * holds them. Works with and without a terminal group.
    */
   readonly outputSink?: OutputSink;
+  /**
+   * Like `outputSink`, but pipes only stderr so stdout stays inherited (or
+   * routed to fd 2 via `stdout: "stderr"`). Ignored when `outputSink` is set.
+   */
+  readonly stderrSink?: OutputSink;
   /** Non-TTY owner-supplied descriptors. The caller holds them through settlement;
    * run captures numbers synchronously and never reopens names or closes the FDs. */
   readonly privateIo?: {
@@ -371,7 +376,7 @@ export async function run(
     (process.stdin.isTTY || hasControllingTerminal())
   ) {
     const { runWithTerminalGroup } = await import("./tty-run.ts");
-    const output = sinkPump(options.outputSink);
+    const output = sinkPump(options.outputSink, options.stderrSink);
     try {
       return await runWithTerminalGroup({
         command,
@@ -391,7 +396,11 @@ export async function run(
         onSpawn,
         onExit,
         // The supervisor's pipes, which the command it starts inherits.
-        onOutput: output.attach,
+        onOutput: options.outputSink ? output.attach : undefined,
+        onStderr:
+          !options.outputSink && options.stderrSink
+            ? (stderr) => output.attach?.({ stdout: null, stderr })
+            : undefined,
       });
     } finally {
       await output.settle();
@@ -413,7 +422,7 @@ export async function run(
     detached: ownsProcessGroup,
   });
   // Read from the first moment, so a chatty child never fills its pipe.
-  const output = sinkPump(options.outputSink);
+  const output = sinkPump(options.outputSink, options.stderrSink);
   output.attach?.(proc);
   const observeCpu = beginNativeCpuChild(
     proc,
@@ -501,10 +510,17 @@ function childOutput(options: RunOptions): {
       stderr: options.privateIo?.stderr ?? "pipe",
     };
   }
+  const stdout =
+    options.privateIo?.stdout ??
+    (options.stdout === "stderr" ? 2 : (options.stdout ?? "inherit"));
+  if (options.stderrSink) {
+    return {
+      stdout,
+      stderr: options.privateIo?.stderr ?? "pipe",
+    };
+  }
   return {
-    stdout:
-      options.privateIo?.stdout ??
-      (options.stdout === "stderr" ? 2 : (options.stdout ?? "inherit")),
+    stdout,
     stderr: options.privateIo?.stderr ?? options.stderr ?? "inherit",
   };
 }
@@ -513,23 +529,30 @@ function childOutput(options: RunOptions): {
  * Feeds a child's piped streams into `sink` once attached; `settle` waits for
  * them as pumpOutput describes. Without a sink, nothing attaches.
  */
-function sinkPump(sink: OutputSink | undefined): {
+function sinkPump(
+  outputSink: OutputSink | undefined,
+  stderrSink?: OutputSink | undefined
+): {
   readonly attach?: (streams: {
     readonly stdout: unknown;
     readonly stderr: unknown;
   }) => void;
   settle(): Promise<void>;
 } {
+  const sink = outputSink ?? stderrSink;
   if (!sink) {
     return { settle: async () => undefined };
   }
+  const stderrOnly = outputSink === undefined;
   let pump: ReturnType<typeof pumpOutput> | undefined;
   return {
     attach: ({ stdout, stderr }) => {
-      if (
-        stdout instanceof ReadableStream &&
-        stderr instanceof ReadableStream
-      ) {
+      if (!(stderr instanceof ReadableStream)) {
+        return;
+      }
+      if (stderrOnly) {
+        pump = pumpOutput({ stderr, sink });
+      } else if (stdout instanceof ReadableStream) {
         pump = pumpOutput({ stdout, stderr, sink });
       }
     },

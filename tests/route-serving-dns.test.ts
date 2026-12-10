@@ -2295,3 +2295,171 @@ test("global status keeps Compose caddyIp out of native DNS validation and prese
     }
   }
 });
+
+test("global status filters wildcard and interpolated Caddy labels before merging routes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-global-concrete-sites-"));
+  tempRoots.push(root);
+  const projectDir = join(root, ".hack");
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(
+    join(projectDir, "docker-compose.yml"),
+    `services:
+  web:
+    image: nginx:alpine
+    labels:
+      caddy: "*.app.hack.local, \${APP_HOST}, {{ .Host }}, :80, app.hack.local"
+      caddy_1: "admin.app.hack.local *.admin.app.hack.local"
+  wildcard_only:
+    image: nginx:alpine
+    labels:
+      caddy: "*.wild.hack.local, \${WILD_HOST}"
+`
+  );
+
+  const webContainer = {
+    id: "c-web",
+    project: "concrete-sites",
+    service: "web",
+    workingDir: projectDir,
+    image: "nginx:alpine",
+    state: "running",
+    status: "Up 1 minute",
+    name: "concrete-web-1",
+    ports: "",
+    mounts: [],
+    networks: [],
+    labels: {},
+  };
+  const wildContainer = {
+    id: "c-wild",
+    project: "concrete-sites",
+    service: "wildcard_only",
+    workingDir: projectDir,
+    image: "nginx:alpine",
+    state: "running",
+    status: "Up 1 minute",
+    name: "concrete-wildcard_only-1",
+    ports: "",
+    mounts: [],
+    networks: [],
+    labels: {},
+  };
+
+  const lookedUpHosts: string[] = [];
+  const lookup = async (hostname: string) => {
+    lookedUpHosts.push(hostname);
+    return { state: "resolved" as const, addresses: ["172.30.0.2"] };
+  };
+
+  const view = makeBaseProjectView({
+    name: "concrete-sites",
+    devHost: null,
+    repoRoot: root,
+    projectDir,
+    definedServices: ["web", "wildcard_only"],
+    serviceHosts: {
+      web: [
+        "*.app.hack.local",
+        "${APP_HOST}",
+        "{{ .Host }}",
+        ":80",
+        "app.hack.local",
+      ],
+      wildcard_only: ["*.wild.hack.local", "${WILD_HOST}"],
+    },
+    status: "running",
+    runtimeStatus: "running",
+    runtime: {
+      project: "concrete-sites",
+      workingDir: projectDir,
+      isGlobal: false,
+      services: new Map([
+        ["web", { service: "web", containers: [webContainer] }],
+        [
+          "wildcard_only",
+          { service: "wildcard_only", containers: [wildContainer] },
+        ],
+      ]),
+    },
+  });
+
+  const directRoutes = await __testOnlyProjectsCommand.inspectProjectViewRoutes(
+    {
+      view,
+      runtimeOk: true,
+      caddyIp: "172.30.0.2",
+      lookup,
+    }
+  );
+  const expected = [
+    {
+      url: "https://app.hack.local",
+      host: "app.hack.local",
+      service: "web",
+      serving: true,
+      dns: "resolves" as const,
+    },
+    {
+      url: "https://admin.app.hack.local",
+      host: "admin.app.hack.local",
+      service: "web",
+      serving: true,
+      dns: "resolves" as const,
+    },
+  ];
+  expect(directRoutes).toEqual(expected);
+  expect(lookedUpHosts).toEqual(["app.hack.local", "admin.app.hack.local"]);
+
+  lookedUpHosts.length = 0;
+  const serializedRoutes =
+    await __testOnlyProjectsCommand.inspectSerializedStatusRowRoutes({
+      row: {
+        name: "concrete-sites",
+        status: "running",
+        runtime_status: "running",
+        dev_host: null,
+        repo_root: root,
+        project_dir: projectDir,
+        service_hosts: {
+          web: [
+            "*.app.hack.local",
+            "${APP_HOST}",
+            "{{ .Host }}",
+            ":80",
+            "app.hack.local",
+          ],
+          wildcard_only: ["*.wild.hack.local", "${WILD_HOST}"],
+        },
+        runtime: {
+          project: "concrete-sites",
+          services: [
+            { service: "web", containers: [webContainer] },
+            { service: "wildcard_only", containers: [wildContainer] },
+          ],
+        },
+      },
+      caddyIp: "172.30.0.2",
+      lookup,
+    });
+  expect(serializedRoutes).toEqual(expected);
+  expect(lookedUpHosts).toEqual(["app.hack.local", "admin.app.hack.local"]);
+
+  // A project with only wildcard/template service labels and no concrete fallback emits no routes.
+  lookedUpHosts.length = 0;
+  const wildcardOnlyRoutes =
+    await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view: {
+        ...view,
+        projectDir: null,
+        devHost: "*.wild.hack.local",
+        serviceHosts: {
+          wildcard_only: ["*.wild.hack.local", "${WILD_HOST}"],
+        },
+      },
+      runtimeOk: true,
+      caddyIp: "172.30.0.2",
+      lookup,
+    });
+  expect(wildcardOnlyRoutes).toEqual([]);
+  expect(lookedUpHosts).toEqual([]);
+});

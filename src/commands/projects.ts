@@ -100,7 +100,10 @@ import {
   activeEngineLabel,
   activeRuntimeEngine,
 } from "../lib/runtime-engine.ts";
-import { composeServiceAddresses } from "../lib/runtime-host-metadata.ts";
+import {
+  composeServiceAddresses,
+  concreteCaddySiteUrls,
+} from "../lib/runtime-host-metadata.ts";
 import type {
   RuntimeContainer,
   RuntimeProject,
@@ -1528,20 +1531,11 @@ async function renderProjectRoutes(opts: {
   }
 }
 
-function normalizeRouteUrl(raw: string, httpsPort?: number | null): string {
-  const trimmed = raw.trim();
-  const withScheme = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
-  if (!httpsPort || httpsPort === 443) {
-    return withScheme;
-  }
-  const parsed = URL.parse(withScheme);
-  if (!parsed || parsed.protocol !== "https:" || parsed.port) {
-    return withScheme;
-  }
-  parsed.port = String(httpsPort);
-  return parsed.pathname === "/" && !parsed.search && !parsed.hash
-    ? parsed.origin
-    : parsed.href;
+function normalizeRouteUrl(
+  raw: string,
+  httpsPort?: number | null
+): string | null {
+  return concreteCaddySiteUrls({ label: raw, httpsPort })[0] ?? null;
 }
 
 function isNativeStatusDefinitelyStopped(
@@ -1612,15 +1606,20 @@ function mergeServiceRouteUrls(opts: {
   readonly httpsPort?: number | null;
 }): readonly (readonly [string, readonly string[]])[] {
   const merged = new Map<string, string[]>();
-  const addUrl = (service: string, url: string) => {
-    const existing = merged.get(service);
-    if (existing) {
-      if (!existing.includes(url)) {
-        existing.push(url);
+  const addLabel = (service: string, rawLabel: string) => {
+    for (const url of concreteCaddySiteUrls({
+      label: rawLabel,
+      httpsPort: opts.httpsPort,
+    })) {
+      const existing = merged.get(service);
+      if (existing) {
+        if (!existing.includes(url)) {
+          existing.push(url);
+        }
+        continue;
       }
-      return;
+      merged.set(service, [url]);
     }
-    merged.set(service, [url]);
   };
   if (opts.serviceHosts) {
     for (const [service, hosts] of Object.entries(opts.serviceHosts)) {
@@ -1629,14 +1628,14 @@ function mergeServiceRouteUrls(opts: {
       }
       for (const host of hosts) {
         if (typeof host === "string") {
-          addUrl(service, normalizeRouteUrl(host, opts.httpsPort));
+          addLabel(service, host);
         }
       }
     }
   }
   for (const [service, urls] of opts.composeServiceUrls.entries()) {
     for (const url of urls) {
-      addUrl(service, normalizeRouteUrl(url, opts.httpsPort));
+      addLabel(service, url);
     }
   }
   return [...merged.entries()];

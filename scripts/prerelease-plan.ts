@@ -844,9 +844,9 @@ function configCompilerPayload(entries: readonly string[]) {
 
 function vmmPayload(entries: readonly string[]) {
   const present = VMM_PAYLOAD.filter((name) => entries.includes(name));
-  if (present.length !== 0 && present.length !== VMM_PAYLOAD.length) {
+  if (present.length !== VMM_PAYLOAD.length) {
     throw new Error(
-      "Native VMM payload must include all VMM binaries, libraries, templates, and agent-rootfs.tar.gz together"
+      "Native darwin-arm64 prerelease bundle requires the complete VMM payload (hack-vmm, hack-image-store, hack-vm-agent, libkrun.dylib, libkrunfw.5.dylib, storage-template.ext4.zst, overlay-template.ext4.zst, agent-rootfs.tar.gz)"
     );
   }
   return present;

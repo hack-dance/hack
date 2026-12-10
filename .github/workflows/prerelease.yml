@@ -306,6 +306,7 @@ jobs:
           env -u DYLD_LIBRARY_PATH \
             "$HACK_PRERELEASE_BUNDLE/hack-vmm" inspect-abi --libkrun "$HACK_PRERELEASE_BUNDLE/libkrun.dylib" |
             jq -e '.all_required_present == true and .krunfw_loadable == true'
+          bash scripts/check-pinned-agent-rootfs.sh "$HACK_PRERELEASE_BUNDLE/agent-rootfs.tar.gz"
           (
             cd "$HACK_PRERELEASE_BUNDLE"
             shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-v5 provider-pins.json README.md prerelease.json > SHA256SUMS

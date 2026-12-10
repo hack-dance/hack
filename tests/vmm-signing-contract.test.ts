@@ -265,6 +265,20 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     );
     expect(buildSyntax.stderr.toString()).toBe("");
     expect(buildSyntax.exitCode).toBe(0);
+
+    const pinnedRootfsSyntax = spawnSyncBounded(
+      ["bash", "-n", join(repoRoot, "scripts/check-pinned-agent-rootfs.sh")],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    expect(pinnedRootfsSyntax.stderr.toString()).toBe("");
+    expect(pinnedRootfsSyntax.exitCode).toBe(0);
+
+    const stableArchiveSyntax = spawnSyncBounded(
+      ["bash", "-n", join(repoRoot, "scripts/check-stable-native-archive.sh")],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    expect(stableArchiveSyntax.stderr.toString()).toBe("");
+    expect(stableArchiveSyntax.exitCode).toBe(0);
   });
 
   test("build-native-candidate.sh stages hack-vmm, hack-image-store, and hack-vm-agent by default with compatible opt-out", async () => {
@@ -681,5 +695,87 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     expect(prereleaseYml).toContain(
       "shasum -a 256 hack-vmm hack-image-store hack-vm-agent libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz >> SHA256SUMS"
     );
+    expect(releaseYml).toContain("scripts/check-pinned-agent-rootfs.sh");
+    expect(prereleaseYml).toContain("scripts/check-pinned-agent-rootfs.sh");
+  });
+
+  test("check-pinned-agent-rootfs.sh verifies agent-rootfs.tar.gz against PINNED_AGENT_ROOTFS_ARCHIVE_SHA256 and rejects mismatches or symlinks", async () => {
+    const root = await mkdtemp(join(tmpdir(), "hack-pinned-rootfs-check-"));
+    try {
+      const archive = join(root, "agent-rootfs.tar.gz");
+      const contents = "synthetic-agent-rootfs-archive\n";
+      await writeFile(archive, contents);
+      const hasher = new Bun.CryptoHasher("sha256");
+      hasher.update(contents);
+      const digestHex = hasher.digest("hex");
+
+      const artifactRs = join(root, "artifact.rs");
+      await writeFile(
+        artifactRs,
+        `pub const PINNED_AGENT_ROOTFS_ARCHIVE_SHA256: &str =\n    "${digestHex}";\n`
+      );
+
+      const ok = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          archive,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(ok.stderr.toString()).toBe("");
+      expect(ok.exitCode).toBe(0);
+
+      // Single-line constant format must also parse.
+      await writeFile(
+        artifactRs,
+        `pub const PINNED_AGENT_ROOTFS_ARCHIVE_SHA256: &str = "${digestHex}";\n`
+      );
+      const okSingleLine = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          archive,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(okSingleLine.stderr.toString()).toBe("");
+      expect(okSingleLine.exitCode).toBe(0);
+
+      // Digest mismatch must fail closed.
+      await writeFile(archive, "tampered-agent-rootfs-archive\n");
+      const mismatch = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          archive,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(mismatch.exitCode).not.toBe(0);
+      expect(mismatch.stderr.toString()).toContain(
+        "agent-rootfs.tar.gz SHA-256 mismatch"
+      );
+
+      // Symlinked archive must be refused.
+      const linkPath = join(root, "link-rootfs.tar.gz");
+      await symlink(archive, linkPath);
+      const symlinked = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          linkPath,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(symlinked.exitCode).not.toBe(0);
+      expect(symlinked.stderr.toString()).toContain("non-symlink");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

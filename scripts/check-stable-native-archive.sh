@@ -27,6 +27,9 @@ test -s "$release/assets/native/libkrunfw.5.dylib"
 test -s "$release/assets/native/storage-template.ext4.zst"
 test -s "$release/assets/native/overlay-template.ext4.zst"
 test -s "$release/assets/native/agent-rootfs.tar.gz"
+if [ -f packages/runtime-core/src/provider/artifact.rs ]; then
+  bash scripts/check-pinned-agent-rootfs.sh "$release/assets/native/agent-rootfs.tar.gz"
+fi
 
 export HOME="$work/home"
 export HACK_HOME="$HOME/.hack"

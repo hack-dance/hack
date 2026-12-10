@@ -206,6 +206,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: |
           bun -e 'import { finalizeStableNativeArchive } from "./scripts/build-release.ts"; await finalizeStableNativeArchive("dist/release", process.env.RELEASE_VERSION)'
+          bash scripts/check-pinned-agent-rootfs.sh "dist/release/hack-$RELEASE_VERSION-release/assets/native/agent-rootfs.tar.gz"
           bash scripts/check-stable-native-archive.sh "dist/release/hack-$RELEASE_VERSION-darwin-arm64.tar.gz"
       - name: Build release artifacts
         if: ${{ matrix.os != 'macos-15' && !matrix.skip_tests }}

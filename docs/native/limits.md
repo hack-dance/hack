@@ -167,7 +167,14 @@ Details and the exact checks:
   `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.cache` and `.bun`. Editor swap
   files and `.DS_Store` are skipped too. The files still reach services after a
   short delay, but a file watcher inside a service does not see the change.
-  Source and output folders named `build`, `dist` and `target` are not skipped.
+  Source and output folders named `build`, `dist` and `target` are not skipped
+  by default. To tune the list per project, add literal rules (one per line, `#`
+  comments allowed) to `.hack/hot-reload-ignore` in the project root, or pass a
+  comma-separated list in `HACK_NATIVE_HOT_RELOAD_SKIP` (applied on top of
+  project files at `hack up`). A bare name matches at any depth (`target`), a
+  path with `/` matches only from the share root (`/build`, `apps/web/dist`),
+  and a leading `!` re-enables hot reload for a matching path (`!.cache/generated`).
+  Changes apply on the next virtual machine start.
 - **The wait before the virtual machine starts.** Before native starts the
   virtual machine it checks the Mac's resources twice, at least one second
   apart. When a check that passed is on record from the last 60 seconds (a

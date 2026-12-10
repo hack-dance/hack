@@ -92,12 +92,92 @@ export function renderNativeHotReloadNotice(
 /** The setting the runtime reads at `runtime up`: `auto` (the default), `on` or `off`. */
 export const NATIVE_HOT_RELOAD_SETTING = "HACK_NATIVE_HOT_RELOAD";
 
+/** Optional comma-separated hot-reload skip/include rules forwarded at `runtime up`. */
+export const NATIVE_HOT_RELOAD_SKIP_SETTING = "HACK_NATIVE_HOT_RELOAD_SKIP";
+
+const MAX_SKIP_RULES = 64;
+const MAX_SKIP_RULE_BYTES = 256;
+
+function isValidHotReloadSkipRule(trimmed: string): boolean {
+  if (
+    trimmed.length === 0 ||
+    Buffer.byteLength(trimmed, "utf8") > MAX_SKIP_RULE_BYTES
+  ) {
+    return false;
+  }
+  const rest = trimmed.startsWith("!") ? trimmed.slice(1) : trimmed;
+  if (rest.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < rest.length; i += 1) {
+    const code = rest.charCodeAt(i);
+    if (
+      code === 0 ||
+      code === 0x5c || // '\'
+      code === 0x2a || // '*'
+      code === 0x3f || // '?'
+      code === 0x2c || // ','
+      code < 0x20 ||
+      code === 0x7f
+    ) {
+      return false;
+    }
+  }
+  let afterLead = rest;
+  if (afterLead.startsWith("/")) {
+    afterLead = afterLead.slice(1);
+  } else if (afterLead.startsWith("./")) {
+    afterLead = afterLead.slice(2);
+  }
+  const cleaned = afterLead.endsWith("/") ? afterLead.slice(0, -1) : afterLead;
+  if (cleaned.length === 0) {
+    return false;
+  }
+  return cleaned
+    .split("/")
+    .every(
+      (seg) =>
+        seg.length > 0 && seg !== "." && seg !== ".." && seg.trim() === seg
+    );
+}
+
+/**
+ * Validates and canonicalizes `HACK_NATIVE_HOT_RELOAD_SKIP`.
+ * Undefined or empty string returns null; any invalid entry throws `E_CONFIG_INVALID`.
+ */
+export function parseNativeHotReloadSkip(
+  value: string | undefined
+): string | null {
+  if (value === undefined || value === "") {
+    return null;
+  }
+  const parts = value.split(",");
+  if (parts.length > MAX_SKIP_RULES) {
+    throw new HackCliError({
+      code: "E_CONFIG_INVALID",
+      message: `${NATIVE_HOT_RELOAD_SKIP_SETTING} must contain at most ${MAX_SKIP_RULES} rules.`,
+    });
+  }
+  const normalized: string[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!isValidHotReloadSkipRule(trimmed)) {
+      throw new HackCliError({
+        code: "E_CONFIG_INVALID",
+        message: `${NATIVE_HOT_RELOAD_SKIP_SETTING} must be a comma-separated list of literal folder names or share-relative paths (optional leading ! to negate, no wildcards or ..).`,
+      });
+    }
+    normalized.push(trimmed);
+  }
+  return normalized.join(",");
+}
+
 /**
  * The environment addition for one runtime request. Runtime subprocesses get
- * a closed system environment, so the setting is handed to `runtime up`, the
- * one command that reads it, and to nothing else. A value that is not one of
- * the three words is refused here, before the subprocess starts, instead of
- * quietly becoming the default.
+ * a closed system environment, so the hot-reload settings are handed to
+ * `runtime up`, the one command that reads them, and to nothing else. Invalid
+ * values are refused here, before the subprocess starts, instead of quietly
+ * becoming defaults.
  */
 export function nativeHotReloadEnvironment(
   args: readonly string[],
@@ -106,15 +186,20 @@ export function nativeHotReloadEnvironment(
   if (!(args[0] === "runtime" && args[1] === "up")) {
     return {};
   }
+  const result: Record<string, string> = {};
   const value = env[NATIVE_HOT_RELOAD_SETTING];
-  if (value === undefined || value === "") {
-    return {};
+  if (value !== undefined && value !== "") {
+    if (!(value === "auto" || value === "on" || value === "off")) {
+      throw new HackCliError({
+        code: "E_CONFIG_INVALID",
+        message: `${NATIVE_HOT_RELOAD_SETTING} must be auto, on or off.`,
+      });
+    }
+    result[NATIVE_HOT_RELOAD_SETTING] = value;
   }
-  if (!(value === "auto" || value === "on" || value === "off")) {
-    throw new HackCliError({
-      code: "E_CONFIG_INVALID",
-      message: `${NATIVE_HOT_RELOAD_SETTING} must be auto, on or off.`,
-    });
+  const skip = parseNativeHotReloadSkip(env[NATIVE_HOT_RELOAD_SKIP_SETTING]);
+  if (skip !== null) {
+    result[NATIVE_HOT_RELOAD_SKIP_SETTING] = skip;
   }
-  return { [NATIVE_HOT_RELOAD_SETTING]: value };
+  return result;
 }

@@ -1,11 +1,13 @@
 # V5 release path and staged qualification
 
+> Contributor reference: this page documents internal release-readiness gates for Hack contributors rather than end-user CLI workflows.
+
 Qualify **Compose as the default backend for v5 stable** on both macOS and
 Linux, including the upgrade from v4 with existing volumes and worktrees.
 Native is an opt-in preview on macOS arm64 through the separate `hack-next`
 channel. Record native VM results against that bundle and its provider pin. See
 [native preview installation](candidate-install.md),
-[native project qualification](v5-dogfooding.md) and the [native candidate contract](native-candidate.md).
+[native project qualification](v5-dogfooding.md) and the [native preview contract](native-candidate.md).
 
 ## Version, channel and exact source
 
@@ -29,7 +31,7 @@ into the stable default or switch active projects to create a readiness claim.
 
 | Stage | Required evidence | Stop condition |
 | --- | --- | --- |
-| Reconcile the backlog | Existing Linear owners/status, current PR heads/reviews, source/test presence and remaining acceptance for every open unit | A historical component completion, merged PR or green fixture does not close application acceptance. Preserve deferred/unsupported scope. |
+| Reconcile open work | Current PR heads/reviews, source/test presence and remaining acceptance for every open gate | A historical component completion, merged PR or green fixture does not close application acceptance. Preserve deferred/unsupported scope. |
 | Resolve local safety/test gates | Reviewed ownership, settlement, deadline, env/storage and fixture corrections on an exact candidate | Unknown identity/group/data state stays retained. Do not weaken a deadline, bypass a hook or discard failed evidence. |
 | Prepare an integration candidate | Reviewed changes based on protected next, with approved integration actions and an immutable SHA | Held candidates are not authorized to merge merely because they pass local checks. |
 | Run required source/CI gates | Pinned Bun/Rust checks, full sharded CLI tests, native plan/config compiler checks, platform core tests, secrets/privacy, model positive/negative controls | No cache/skip/fixture pass replaces an unavailable required gate. Release preparation must use the required bounded CI contract, not hide a stalled serial suite. |
@@ -37,16 +39,11 @@ into the stable default or switch active projects to create a readiness claim.
 | Build and verify the package | Exact-version artifact, all bundled executable identities/manifests, signature/checksum/provenance validation, official-download equality | A build, install or version string is not application acceptance. |
 | Qualify fresh setup and existing-project upgrade | Fresh private candidate installation; reviewed project adaptation/import; env/secret delivery; supported routing/TLS, services/jobs/logs/exec/run; ownership-safe stop/recovery and retained data | No new credentials, provider/security settings or data migration inferred from software installation. |
 | Qualify agent integration | Fresh supported Codex plugin and MCP sessions, actual client loading, full useful workflows, cancellation and duplicate-server behavior | Documentation or generated plugin files do not prove client integration; measure the actual selected bundle. |
-| Qualify rollback and dogfood | Retained working software selection, explicit project/data compatibility, staged reversible project opt-in and measured acceptance | Software rollback is not data rollback. Refusal by an older candidate is not a successful rollback. |
+| Qualify rollback and staged rollout | Retained working software selection, explicit project/data compatibility, staged reversible project opt-in and measured acceptance | Software rollback is not data rollback. Refusal by an older candidate is not a successful rollback. |
 | Publish or promote | Exact version/channel/SHA/artifact plus remaining checks and explicit approval | No blanket waiver, active-project switch or DNS/deployment authority. |
 
-Track canonical acceptance under the v5 program (HACK-1112),
-distribution (HACK-1124),
-agent integration (HACK-1130),
-plugin guidance (HACK-1132),
-MCP workflows (HACK-1133) and
-agent cost (HACK-1141).
-Linear is canonical; this document supplies the reproducible gate structure.
+This document supplies the reproducible gate structure for v5 distribution,
+agent integration, plugin guidance, MCP workflows, and agent cost checks.
 
 ## Qualify Compose data retention
 

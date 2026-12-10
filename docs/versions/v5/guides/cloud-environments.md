@@ -14,7 +14,7 @@ Docker Compose v2.
 
 ## Until 5.0 is stable: the pages install the v5 prerelease
 
-These pages install the v5 prerelease `5.0.0-next.34` with its own installer,
+These pages install the v5 prerelease (`5.0.0-next.34`) with its own installer,
 `hack-next-install.sh`. It needs `curl` and no sudo, installs the command
 `hack-next` under `~/.hack-next`, and does not change PATH or your shell
 profile. Every command on these pages is therefore `hack-next`, run as
@@ -49,7 +49,8 @@ A pinned `hack-next` install needs HTTPS to `github.com`,
 `release-assets.githubusercontent.com` (release downloads redirect there) and
 `api.github.com` (the installer's manager looks up the release). Add all three
 to the install phase's outbound allowlist. If the provider's GitHub preset
-omits `api.github.com`, add it explicitly. Without it, the installer can stop with
+omits `api.github.com`, add it explicitly. Behind a proxy that blocks `github.com`,
+downloads fail with HTTP 403; without `api.github.com`, the installer stops with
 `hack-next: Network unavailable or interrupted; installation unchanged.`
 Allow Docker's network access to `registry-1.docker.io`, `auth.docker.io`, and
 `production.cloudfront.docker.com` when `global install` pulls the proxy images
@@ -61,18 +62,17 @@ What each release publishes for Linux:
 | Release | Linux archives | Checksums |
 | --- | --- | --- |
 | `4.3.1` (current `latest`) | `hack-4.3.1-linux-x86_64.tar.gz` only | none outside the archive |
-| `5.0.0-next.34`, `5.0.0-next.35` | `hack-<version>-linux-x86_64-compose.tar.gz` and `-linux-arm64-compose.tar.gz`, through `hack-next-install.sh` | `SHA256SUMS-linux`, `INSTALLER-SHA256SUMS` |
+| v5 prereleases (`5.0.0-next.N`) | `hack-<version>-linux-x86_64-compose.tar.gz` and `-linux-arm64-compose.tar.gz`, through `hack-next-install.sh` | `SHA256SUMS-linux`, `INSTALLER-SHA256SUMS` |
 
 ## Agent guidance in cloud sessions
 
-A Hack plugin or skill installed on your own machine is not there in a cloud
-session: Codex says personal skills are not synced, and Claude Code loads only
+A Hack plugin or skill installed on your own machine is not available in a cloud
+session: Codex does not sync personal skills, and Claude Code loads only
 the repository's `CLAUDE.md`, `.claude/` skills and settings. Commit the
 guidance with the code: `hack-next setup codex` writes Hack's Codex skills into
 the repository (`.codex/skills/`), and each page below gives the session hook,
 start script or `AGENTS.md` section to commit. Keep setup scripts in the
-repository too, and have the environment's form only call them. Whether each service loads
-those skills was not tested.
+repository too, and have the environment's form only call them.
 
 ## Container images and Dev Container Feature
 
@@ -87,33 +87,26 @@ releases:
 
 Until `v5.0.0` ships on `main`, `:latest` still points to the legacy v4 remote
 image. Use `:next` / `:next-slim` (or pin a specific `5.0.0-next.N` tag) for v5
-prereleases.
-These tags publish with the next prerelease; on 2026-12-04 none of them
-resolved yet, so the runs on these pages install `hack-next` instead. Where an
-environment builds from a Dockerfile, an image avoids that page's run-time
-install step, because it ships `hack` itself rather than a `hack-next` channel.
+prereleases. Where an environment builds from a Dockerfile, using a runtime image
+avoids the run-time install step because it ships `hack` directly rather than a
+`hack-next` channel.
 
 ## Pick your environment
 
-Each page says at the top what was run, when, with which version, and where:
-in the service itself, or in a local container that reproduces the
-environment as its provider documents it.
-
-| Environment | Status | Page |
+| Environment | Verification scope | Page |
 | --- | --- | --- |
-| Any Linux machine with Docker | Run 2026-12-04 with `5.0.0-next.34`, in a local Ubuntu 24.04 container | [Any Linux machine with Docker](cloud-linux-docker.md) |
-| Dev containers (local) | Run 2026-12-04 with `5.0.0-next.34`, Dev Container CLI 0.91.0; the Hack Dev Container Feature was tested separately with its own feature tests 2026-12-04 | [Codespaces and dev containers](cloud-dev-containers.md) |
-| GitHub Codespaces | Not run in the service | [Codespaces and dev containers](cloud-dev-containers.md) |
-| Claude Code on the web | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Claude Code on the web](cloud-claude-code.md) |
-| Cursor cloud agents | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Cursor cloud agents](cloud-cursor.md) |
-| OpenAI Codex cloud | Install script and env-only tier run 2026-12-04 with `5.0.0-next.34`, in the `codex-universal` image; a reachable Docker daemon reported from a real environment (Dec 4 2026); not run in the service by us | [Codex cloud](cloud-codex.md) |
-| boat.dev | Not run; page checked against the provider's documentation | [boat.dev](cloud-boat.md) |
-| Daytona | Not run; page checked against the provider's documentation | [Daytona](cloud-daytona.md) |
+| Any Linux machine with Docker | Verified in an Ubuntu 24.04 container with Docker Engine and Compose v2 | [Any Linux machine with Docker](cloud-linux-docker.md) |
+| Dev containers (local) | Verified with the Dev Container CLI and the Hack Dev Container Feature | [Codespaces and dev containers](cloud-dev-containers.md) |
+| GitHub Codespaces | Uses the same `devcontainer.json`; not verified live in Codespaces | [Codespaces and dev containers](cloud-dev-containers.md) |
+| Claude Code on the web | Verified in a local Ubuntu 24.04 container matching the documented environment | [Claude Code on the web](cloud-claude-code.md) |
+| Cursor cloud agents | Verified in a local privileged Ubuntu 24.04 container matching the documented setup | [Cursor cloud agents](cloud-cursor.md) |
+| OpenAI Codex cloud | Env-only setup verified in `codex-universal`; full stack requires Docker when available | [Codex cloud](cloud-codex.md) |
+| boat.dev | Based on provider documentation; reuses the Linux Docker setup script | [boat.dev](cloud-boat.md) |
+| Daytona | Based on provider documentation; reuses the root Docker start flow | [Daytona](cloud-daytona.md) |
 
-Not covered: Google Jules (read-only since 2026-11-11, closing 2026-12-31) and
-Cube Computer (closing 2026-12-20). Other sandboxes that document a Docker
-daemon include E2B, Modal (VM runtime), Vercel Sandbox, Cloudflare Sandbox and
-Coder. They have no page yet.
+Other sandboxes that provide a Docker daemon (such as E2B, Modal, Vercel
+Sandbox, Cloudflare Sandbox and Coder) can use the [Linux machine with Docker](cloud-linux-docker.md)
+guide as a starting point.
 
 ## What is the same everywhere
 
@@ -211,5 +204,5 @@ When something is missing, it stops with one line that says what and what to do
 | `E_DOCKER_UNAVAILABLE` "The Docker engine is not reachable…" | The CLI is there, but no engine answers (not started, or `DOCKER_HOST` points elsewhere). | Start the engine (in a container sandbox, `dockerd` must already run or be started by the environment's setup), then retry. |
 | `E_DOCKER_UNAVAILABLE` "…Hack needs the Docker Compose v2 plugin" | `docker compose version` fails. | Install the Compose plugin (`docker-compose-v2` or `docker-compose-plugin` on Ubuntu and Debian). |
 | `E_GLOBAL_INFRA_DOWN` "This project joins Hack's shared network hack-dev…" | A service that this `up` starts joins Hack's shared network, and `hack global install` has not run on this Docker engine yet. | Run `hack global install` once. Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped. |
-| `E_GLOBAL_INFRA_DOWN` "Global proxy is stopped (caddy, coredns)…" | Hack's proxy containers exist but are stopped, as after a sandbox restart or snapshot restore. Releases after `5.0.0-next.35` refuse here; `5.0.0-next.34` and `5.0.0-next.35` start the project anyway, and nothing answers on ports 80 and 443. | Run `hack global up`, then retry and check the route. |
+| `E_GLOBAL_INFRA_DOWN` "Global proxy is stopped (caddy, coredns)…" | Hack's proxy containers exist but are stopped, as after a sandbox restart or snapshot restore. `5.0.0-next.34` (which these pages install) and `5.0.0-next.35` do not refuse here: they start the project anyway, and nothing answers on ports 80 and 443. Later releases refuse. | Run `hack global up`, then retry and check the route. |
 | `E_ENV_KEY_MISSING` "Missing project env key at …" | The project has encrypted values and this checkout has no key. | Provide the same key as `HACK_ENV_SECRET_KEY` through the environment's secret settings, or copy `.hack.secret.key` from a checkout that has it. A new key cannot decrypt existing values. |

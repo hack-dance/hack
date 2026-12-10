@@ -34,6 +34,10 @@ pub enum Observation {
         code: i64,
     },
     Dead,
+    /// Container processes are frozen via cgroup freezer (`State.Paused == true`).
+    /// Reported distinctly from `Running` so `ps` and wake verification never
+    /// conflate a paused or partially paused project with running services.
+    Paused,
     /// The engine will start a new incarnation under an admitted restart policy.
     /// It satisfies no readiness goal and is not a failure: an exhausted policy
     /// is observed later as an ordinary exit.
@@ -583,6 +587,15 @@ fn run_with_clock_seeded(
     let all_ready = timings::start(Step::ServicesReady, None);
     let mut started = existing.clone();
     let mut seen = Seen::default();
+    // Ramp quickly on fresh waves (15ms -> 35ms -> 50ms = 100ms total), then
+    // settle on 100ms ticks so cumulative waits stay aligned to 100ms boundaries.
+    const POLL_BACKOFF_STEPS: &[Duration] = &[
+        Duration::from_millis(15),
+        Duration::from_millis(35),
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    ];
+    let mut poll_step: usize = 0;
     let parallel_waves = driver.supports_parallel_waves();
     let result = (|| loop {
         before_deadline(deadline, now())?;
@@ -598,6 +611,7 @@ fn run_with_clock_seeded(
             deadline,
             now: &mut now,
         };
+        let mut started_any = false;
         // Every started service is observed on every pass, so its own goal is
         // reported while siblings are still starting.
         if parallel_waves {
@@ -710,7 +724,13 @@ fn run_with_clock_seeded(
                 for &service in &wave {
                     started.insert(service.to_owned());
                 }
-                observe_wave_started(driver, &wave, graph, &mut ctx)?;
+                started_any = true;
+                // Only observe intermediate waves immediately (so dependents in the same pass
+                // can dispatch). Once every service is started, the post-loop check below
+                // observes all targets in one batch without a duplicate round-trip.
+                if started.len() < graph.services.len() {
+                    observe_wave_started(driver, &wave, graph, &mut ctx)?;
+                }
             }
         } else {
             for name in &order {
@@ -733,6 +753,7 @@ fn run_with_clock_seeded(
                 }
                 driver.record(Event::Started { service: name })?;
                 started.insert(name.clone());
+                started_any = true;
                 observe_started(driver, name, service.ready, &mut ctx)?;
             }
         }
@@ -746,7 +767,11 @@ fn run_with_clock_seeded(
                     .filter(|name| !existing.contains(*name))
                     .map(String::as_str)
                     .collect();
-                observe_wave_started(driver, &targets, graph, &mut ctx)?;
+                // If no wave started during this pass, the pass-opening observation above
+                // already refreshed every target in `ctx.pass`.
+                if started_any {
+                    observe_wave_started(driver, &targets, graph, &mut ctx)?;
+                }
                 for name in targets {
                     let state = ctx.pass[name];
                     ready &= state.satisfies(graph.services[name].ready);
@@ -783,7 +808,12 @@ fn run_with_clock_seeded(
                 return Ok(());
             }
         }
-        wait(Duration::from_millis(100).min(deadline.saturating_duration_since(now())));
+        if started_any {
+            poll_step = 0;
+        }
+        let poll_delay = POLL_BACKOFF_STEPS[poll_step];
+        wait(poll_delay.min(deadline.saturating_duration_since(now())));
+        poll_step = (poll_step + 1).min(POLL_BACKOFF_STEPS.len() - 1);
     })();
     let Err(failure) = result else {
         return Ok(());
@@ -1616,7 +1646,7 @@ mod tests {
         };
         let mut waits = 0;
         run_with_wait(&graph(), &mut driver, Duration::from_secs(1), |duration| {
-            assert_eq!(duration, Duration::from_millis(100));
+            assert_eq!(duration, Duration::from_millis(15));
             waits += 1;
             released.set(true);
         })
@@ -2038,6 +2068,7 @@ mod parallel_wave_gate_tests {
         sequences: BTreeMap<String, VecDeque<Observation>>,
         started_waves: Rc<RefCell<Vec<Vec<String>>>>,
         intent_waves: Rc<RefCell<Vec<Vec<String>>>>,
+        observed_waves: Vec<Vec<String>>,
         outcomes_recorded: usize,
         fail_start_wave_with: Option<CandidateError>,
     }
@@ -2048,6 +2079,7 @@ mod parallel_wave_gate_tests {
                 sequences,
                 started_waves: Rc::new(RefCell::new(Vec::new())),
                 intent_waves: Rc::new(RefCell::new(Vec::new())),
+                observed_waves: Vec::new(),
                 outcomes_recorded: 0,
                 fail_start_wave_with: None,
             }
@@ -2096,6 +2128,11 @@ mod parallel_wave_gate_tests {
             } else {
                 queue[0]
             })
+        }
+        fn observe_wave(&mut self, services: &[&str]) -> Result<Vec<Observation>, CandidateError> {
+            self.observed_waves
+                .push(services.iter().map(|s| (*s).to_owned()).collect());
+            services.iter().map(|s| self.observe(s)).collect()
         }
     }
 
@@ -2226,6 +2263,127 @@ mod parallel_wave_gate_tests {
         assert_eq!(
             driver.outcomes_recorded, 0,
             "record_start_wave_outcomes must not run and mask a start_wave durability error"
+        );
+    }
+
+    #[test]
+    fn readiness_poll_backs_off_exponentially_and_resets_after_wave_progress() {
+        const STARTING: Observation = Observation::Running {
+            health: Health::Starting,
+        };
+        let graph = Graph::from_services(BTreeMap::from([
+            (
+                "db".into(),
+                Service {
+                    dependencies: BTreeMap::new(),
+                    ready: Condition::Healthy,
+                },
+            ),
+            (
+                "web".into(),
+                Service {
+                    dependencies: BTreeMap::from([("db".into(), Condition::Healthy)]),
+                    ready: Condition::Healthy,
+                },
+            ),
+        ]))
+        .unwrap();
+        let mut driver = ScriptedParallelDriver::new(BTreeMap::from([
+            (
+                "db".into(),
+                VecDeque::from([
+                    STARTING, // pass 1 post-start
+                    STARTING, // pass 2 opening
+                    STARTING, // pass 3 opening
+                    STARTING, // pass 4 opening
+                    STARTING, // pass 5 opening
+                    HEALTHY,  // pass 6 opening -> allows `web` wave to start
+                    HEALTHY,  // `web` dependency edge check
+                    HEALTHY,  // `web` dispatch edge check
+                    HEALTHY,  // pass 6 final target observe
+                    HEALTHY,  // pass 7 opening
+                ]),
+            ),
+            (
+                "web".into(),
+                VecDeque::from([
+                    STARTING, // pass 6 final target observe (after `web` starts)
+                    HEALTHY,  // pass 7 opening
+                ]),
+            ),
+        ]));
+        let mut waits = Vec::new();
+        run_with_wait(&graph, &mut driver, Duration::from_secs(5), |duration| {
+            waits.push(duration);
+        })
+        .unwrap();
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_millis(15),
+                Duration::from_millis(35),
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                Duration::from_millis(15),
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_wave_avoids_duplicate_observe_on_final_wave_and_stalled_passes() {
+        const STARTING: Observation = Observation::Running {
+            health: Health::Starting,
+        };
+        let independent = Graph::from_services(BTreeMap::from([
+            (
+                "api".into(),
+                Service {
+                    dependencies: BTreeMap::new(),
+                    ready: Condition::Healthy,
+                },
+            ),
+            (
+                "web".into(),
+                Service {
+                    dependencies: BTreeMap::new(),
+                    ready: Condition::Healthy,
+                },
+            ),
+        ]))
+        .unwrap();
+
+        // Case 1: Single-wave graph immediately ready on pass 1 -> exactly 1 observe_wave call.
+        let mut fast = ScriptedParallelDriver::new(BTreeMap::from([
+            ("api".into(), VecDeque::from([HEALTHY])),
+            ("web".into(), VecDeque::from([HEALTHY])),
+        ]));
+        run_with_wait(&independent, &mut fast, Duration::from_secs(5), |_| {
+            panic!("immediately ready wave must not sleep");
+        })
+        .unwrap();
+        assert_eq!(
+            fast.observed_waves,
+            vec![vec!["api".to_owned(), "web".to_owned()]]
+        );
+
+        // Case 2: Stalled on pass 1, ready on pass 2 -> exactly 1 observe_wave call per pass.
+        let mut stalled = ScriptedParallelDriver::new(BTreeMap::from([
+            ("api".into(), VecDeque::from([STARTING, HEALTHY])),
+            ("web".into(), VecDeque::from([HEALTHY, HEALTHY])),
+        ]));
+        let mut waits = Vec::new();
+        run_with_wait(&independent, &mut stalled, Duration::from_secs(5), |d| {
+            waits.push(d);
+        })
+        .unwrap();
+        assert_eq!(waits, vec![Duration::from_millis(15)]);
+        assert_eq!(
+            stalled.observed_waves,
+            vec![
+                vec!["api".to_owned(), "web".to_owned()],
+                vec!["api".to_owned(), "web".to_owned()],
+            ]
         );
     }
 }

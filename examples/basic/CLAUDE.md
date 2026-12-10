@@ -25,13 +25,13 @@ Operating rules:
 - If runtime state looks wrong, inspect with `hack doctor`; apply `hack doctor --fix` only for repairs covered by the request. Warnings do not authorize broader changes.
 
 Core objects:
-- Project: a repo with a `.hack/` folder, in one of two formats. Compose format: `.hack/docker-compose.yml` plus a settings-only `.hack/hack.config.json`. Native format: one `.hack/hack.config.json` with a top-level `schema_version` key that also declares the services. A `hack.config.json` without `schema_version` is the legacy settings file and keeps working.
+- Project: a repo with a `.hack/` folder, in one of two formats. Native format (default for `hack init`): one `.hack/hack.config.json` with a top-level `schema_version` key that also declares the services. Compose format (`hack init --compose`, legacy): `.hack/docker-compose.yml` plus a settings-only `.hack/hack.config.json`. A `hack.config.json` without `schema_version` is the legacy settings file and keeps working.
 - Service: one workload of the project (e.g. api, web, worker), declared as a Compose service or in the native-format file.
 - Engine: what runs the services, `compose` or `native` (setting `runtime.engine`). The file format and the engine are separate choices.
 - Instance: a running project; branch instances are separate copies started with `--branch`.
 
 Config + schema:
-- Project config: `.hack/hack.config.json`. With a top-level `schema_version` it is the native-format project file; without one it is the legacy settings file beside `.hack/docker-compose.yml`. `.hack/hack.project.json` is the earlier name of the native-format file and is still read.
+- Project config: `.hack/hack.config.json`. With a top-level `schema_version` it is the native-format project file (written by `hack init` by default); without one it is the legacy settings file beside `.hack/docker-compose.yml` (`hack init --compose`). `.hack/hack.project.json` is the earlier name of the native-format file and is still read.
 - Global config: `~/.hack/hack.config.json`
 - Schema URL of a settings file without `schema_version`: `https://schemas.hack.local/hack.config.schema.json` (older projects keep `https://schemas.hack/...`).
 - Check either format without starting anything: `hack config validate` (add `--json`).
@@ -58,7 +58,7 @@ Project files (managed vs generated):
 - Source-of-truth files: `.hack/hack.config.json`, `.hack/docker-compose.yml` in a Compose-format project (a native-format project has none), `.hack/hack.env.default.yaml`, and optional `.hack/hack.env.<overlay>.yaml`.
 - Worktree-local env override files: `.hack/hack.env.local.yaml` and `.hack/hack.env.<overlay>.local.yaml`.
 - Local-only files: `.hack.secret.key`, optional `.hack/.env` compatibility output, `.hack/.env.state.json`, and `.hack/.internal/` (runtime/local machine state; keep gitignored).
-- Generated (do not hand-edit): `.hack/.internal/compose.override.yml`, `.hack/.internal/compose.env.override.yml`, `.hack/.internal/compose.runtime.override.yml`, `.hack/.branch/compose.<branch>.override.yml`, `.hack/.branch/compose.<branch>.runtime.override.yml`.
+- Generated (do not hand-edit or read; use `hack env explain` for env diagnostics): `.hack/.internal/compose.override.yml`, `.hack/.internal/compose.env.override.yml`, `.hack/.internal/compose.runtime.override.yml`, `.hack/.branch/compose.<branch>.override.yml`, `.hack/.branch/compose.<branch>.runtime.override.yml`.
 - Use `hack use` to inspect Compose remote selections and save a stopped checkout preference. For projects with remotes, start the whole project with `hack up`.
 - Managed via CLI: `.hack/.internal/extra-hosts.json` (use `hack internal extra-hosts ...` commands).
 - Lifecycle runtime files: `.hack/.internal/lifecycle/state.json`, `.hack/.internal/lifecycle/*.log`.
@@ -78,7 +78,7 @@ Advanced networking (extra_hosts + local proxies/tunnels):
 - After mapping changes or proxy IP churn: `hack restart` and then `hack doctor`.
 
 Standard workflow:
-- If `.hack/` is missing: `hack init`
+- If `.hack/` is missing: `hack init` (writes the native-format `.hack/hack.config.json`; pass `--compose` for the legacy Compose layout)
 - Start services: `hack up --detach` (or `hack up -d`)
 - On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs detached mode (`--detach`, or `--json`, which implies it). `hack exec` and `hack run` wait for ready on their own.
 - Check status: `hack ps` or `hack status`. `hack ps --wide` adds container, exit code and port details; `hack ps --copies` lists every checkout and branch instance of the project.
@@ -139,6 +139,7 @@ Env composition:
 - `hack env list` hides every value by default, including plaintext values migrated from a v4 `.hack/.env`; JSON contains metadata without values too. Prefer this inventory or `hack env explain` when checking configuration without exposing values.
 - Omit `--env` to use the configured default overlay; `--env base` (or `default`/`none`) selects base layers only, the same on every command. An overlay name grants no production authority and no network or instance isolation.
 - Use `hack env explain <KEY> --env <overlay> --service <service>` for provenance without the value; `hack env get <KEY>` and `hack secrets get <name>` print plaintext. Use them only when the value itself is explicitly needed, and treat their output as secret.
+- Generated env and override files (such as `.hack/.env` and `.hack/.internal/compose.env.override.yml`) may hold decrypted or runtime values — do not read them; use `hack env explain` instead.
 - Store a secret by piping it: `<secret-source> | hack env add <KEY> --service <service> --secret --value-stdin` (or the hidden prompt in a terminal); never pass secret values as command arguments, where shell history and process listings expose them.
 - Running containers keep the env they were created with; after an env change, refresh with `hack env apply --service <service>` or `hack restart`.
 - Accepted flags, injection timing and refresh path per command: the command and delivery matrix in Hack's env guide, `https://hack.foo/docs/v5/env`.
@@ -174,7 +175,7 @@ Agent integration maintenance:
 Explicit agent tools:
 - Agent tools are explicit opt-ins: install the native hack plugin through the selected client, then invoke its skills. The plugin ships skills only, with no automatic hooks, rules or MCP server.
 - For an explicitly selected standalone Codex skill, use hack setup codex with the intended scope. MCP is separate: select hack-mcp or hack mcp install with an explicit client and scope; preserve verified executable and candidate bundle selection. MCP installation never injects AGENTS.md or CLAUDE.md.
-- Agent-assisted onboarding: `hack init --with claude|codex` (new repos) or `hack agent onboard` (existing projects) print/hand off the full setup prompt; the `/hack-init` skill and the `hack-init` MCP prompt return the same content. No-shell clients pass `repoRoot` (the repository root path) to the `hack-init` MCP prompt to include Hack's repo inventory.
+- Agent-assisted onboarding (Compose format): `hack init --compose --with claude|codex` (new repos) or `hack agent onboard` (existing Compose projects) print/hand off the full setup prompt; the `/hack-init` skill and the `hack-init` MCP prompt return the same content. No-shell clients pass `repoRoot` (the repository root path) to the `hack-init` MCP prompt to include Hack's repo inventory.
 - Init prompt: `hack agent init` (use --client cursor|claude|codex to open)
 - Init patterns: `hack agent patterns`
 <!-- hack:agent-docs:end -->

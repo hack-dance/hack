@@ -104,6 +104,9 @@ test("native exec preserves literal argv, binary output and nonzero completion",
       }
       expect(request.args.slice(-4)).toEqual(["--", ...argv]);
       expect(request.args).toContain("/app");
+      expect(request.args).toContain("--expect-plan");
+      expect(request.args).toContain("--expect-container");
+      expect(request.args).toContain("--expect-generation");
       return {
         exit_code: 23,
         stdout_base64: Buffer.from([0, 255, 10]).toString("base64"),
@@ -112,7 +115,8 @@ test("native exec preserves literal argv, binary output and nonzero completion",
       };
     },
   });
-  // One lease-free status read first: is the run still warming (PR B)?
+  // Ready-wait status, refresh-dependencies, fresh post-refresh status, exec,
+  // and post-exec status verification.
   expect(count).toBe(5);
   expect(result).toEqual({
     exitCode: 23,
@@ -305,16 +309,6 @@ async function freshFixture(values: Record<string, string>) {
   );
   return { ...opts, composeFile };
 }
-function selection() {
-  return {
-    ...run,
-    plan: run.planId,
-    service: "web",
-    container: id,
-    generation: "f".repeat(64),
-    boot: "fixture-boot",
-  };
-}
 test("fresh exec sends environment only through private stdin and clears its buffer", async () => {
   const opts = await freshFixture({ FIXTURE: "private-fixture-value" });
   let payload: Uint8Array | undefined;
@@ -333,11 +327,12 @@ test("fresh exec sends environment only through private stdin and clears its buf
       if (request.args[1] === "status") {
         return snapshot();
       }
-      if (request.args[1] === "exec-selection") {
-        return selection();
-      }
       executions++;
       expect(request.args).toContain("--environment-stdin");
+      expect(request.args).toContain("--expect-generation");
+      expect(
+        request.args[request.args.indexOf("--expect-generation") + 1]
+      ).toBe(refreshed().generation);
       expect(request.args.join(" ")).not.toContain("private-fixture-value");
       payload = request.privateInput;
       expect(JSON.parse(Buffer.from(payload!).toString()).services).toEqual({
@@ -353,11 +348,12 @@ test("fresh exec sends environment only through private stdin and clears its buf
   });
   expect(result.exitCode).toBe(7);
   expect(executions).toBe(1);
+  // changed_slots: [0, 3] triggers a post-refresh status re-read, while
+  // refresh-dependencies' generation removes the separate exec-selection call.
   expect(calls).toEqual([
     "status",
     "refresh-dependencies",
     "status",
-    "exec-selection",
     "exec",
     "status",
   ]);
@@ -376,11 +372,14 @@ test("empty managed environment uses ordinary exec without a private launcher", 
       if (request.args[1] === "status") {
         return snapshot();
       }
-      if (request.args[1] === "exec-selection") {
-        return selection();
-      }
       expect(request.privateInput).toBeUndefined();
       expect(request.args).not.toContain("--environment-stdin");
+      expect(request.args).toContain("--expect-plan");
+      expect(request.args).toContain("--expect-container");
+      expect(request.args).toContain("--expect-generation");
+      expect(request.args[request.args.indexOf("--expect-container") + 1]).toBe(
+        id
+      );
       return {
         exit_code: 0,
         stdout_base64: "",
@@ -407,9 +406,6 @@ test("fresh exec clears private input on transport failure and never retries", a
         if (request.args[1] === "status") {
           return snapshot();
         }
-        if (request.args[1] === "exec-selection") {
-          return selection();
-        }
         executions++;
         payload = request.privateInput;
         throw new Error("transport failure");
@@ -423,6 +419,7 @@ test("fresh exec clears private input on transport failure and never retries", a
 test("changed exec selection refuses before private environment delivery", async () => {
   const opts = await freshFixture({ FIXTURE: "private-fixture-value" });
   let executions = 0;
+  let statusCalls = 0;
   await expectClosedRefusal(
     nativeProjectExec({
       ...opts,
@@ -430,13 +427,17 @@ test("changed exec selection refuses before private environment delivery", async
       argv: ["/bin/true"],
       invoke: async (request) => {
         if (request.args[1] === "refresh-dependencies") {
-          return refreshed();
+          return { ...refreshed(), changed_slots: [0] };
         }
         if (request.args[1] === "status") {
-          return snapshot();
-        }
-        if (request.args[1] === "exec-selection") {
-          return { ...selection(), container: "0".repeat(64) };
+          statusCalls += 1;
+          const value = snapshot();
+          // After rebind, container is no longer running: refuse before
+          // reading or sending any private environment.
+          if (statusCalls > 1) {
+            value.observations["container:web"].state = "exited";
+          }
+          return value;
         }
         executions++;
         throw new Error("unexpected execution");
@@ -651,9 +652,6 @@ test("HACK-2729 review: fresh exec values outlive the whole lease wait", async (
       if (request.args[1] === "status") {
         return snapshot();
       }
-      if (request.args[1] === "exec-selection") {
-        return selection();
-      }
       // Read before the frontend zeroes the buffer.
       lifetime = JSON.parse(
         Buffer.from(request.privateInput!).toString()
@@ -721,6 +719,95 @@ test("HACK-2729 review: an exec that did not run releases a background command's
         },
       })
     ).rejects.toThrow("nothing ran.");
+    expect(await lstat(marker).catch(() => null)).not.toBeNull();
+  } finally {
+    restoreEnv(NATIVE_EXIT_CONFIRMED_ENV, previous);
+  }
+});
+
+test("ordinary exec observes and pins a same-run container replacement completing during refresh with empty changed_slots", async () => {
+  const opts = await freshFixture({});
+  const replacementContainer = "9".repeat(64);
+  let activeContainer = id;
+  let execContainerArg: string | undefined;
+  let execPlanArg: string | undefined;
+  let execGenerationArg: string | undefined;
+
+  const result = await nativeProjectExec({
+    ...opts,
+    service: "web",
+    argv: ["/bin/echo", "ok"],
+    invoke: async (request) => {
+      if (request.args[1] === "refresh-dependencies") {
+        // Retained restart completes during dependency refresh, replacing the
+        // container within the same run/mapping while reporting no changed slots.
+        activeContainer = replacementContainer;
+        return { ...refreshed(), changed_slots: [] };
+      }
+      if (request.args[1] === "status") {
+        const value = snapshot();
+        value.receipt.resources["container:web"].id = activeContainer;
+        return value;
+      }
+      expect(request.args[1]).toBe("exec");
+      expect(request.privateInput).toBeUndefined();
+      expect(request.args).not.toContain("--environment-stdin");
+      execPlanArg = request.args[request.args.indexOf("--expect-plan") + 1];
+      execContainerArg =
+        request.args[request.args.indexOf("--expect-container") + 1];
+      execGenerationArg =
+        request.args[request.args.indexOf("--expect-generation") + 1];
+      return {
+        exit_code: 17,
+        stdout_base64: Buffer.from("from-replacement\n").toString("base64"),
+        stderr_base64: "",
+        truncated: false,
+      };
+    },
+  });
+
+  expect(execPlanArg).toBe(run.planId);
+  expect(execContainerArg).toBe(replacementContainer);
+  expect(execGenerationArg).toBe(refreshed().generation);
+  expect(result).toEqual({
+    exitCode: 17,
+    stdout: Buffer.from("from-replacement\n"),
+    stderr: Buffer.alloc(0),
+    truncated: false,
+  });
+});
+
+test("HACK-3262: graph_service_exec_not_run releases a background command slot and is retryable", async () => {
+  const marker = join(
+    await realpath(await mkdtemp(join(tmpdir(), "native-exec-not-run-"))),
+    "exit-confirmed"
+  );
+  roots.push(join(marker, ".."));
+  const previous = process.env[NATIVE_EXIT_CONFIRMED_ENV];
+  process.env[NATIVE_EXIT_CONFIRMED_ENV] = marker;
+  try {
+    const opts = await fixture();
+    await expect(
+      nativeProjectExec({
+        ...opts,
+        service: "web",
+        argv: ["true"],
+        onLeaseWait: () => undefined,
+        invoke: async (request) => {
+          if (request.args[1] === "status") {
+            return snapshot();
+          }
+          if (request.args[1] === "refresh-dependencies") {
+            return refreshed();
+          }
+          throw new NativeRuntimeRequestError({
+            message:
+              "Service exec stopped before the command ran: creating the exec instance failed. No request was replayed; it is safe to retry.",
+            nativeCode: "graph_service_exec_not_run",
+          });
+        },
+      })
+    ).rejects.toThrow("safe to retry");
     expect(await lstat(marker).catch(() => null)).not.toBeNull();
   } finally {
     restoreEnv(NATIVE_EXIT_CONFIRMED_ENV, previous);

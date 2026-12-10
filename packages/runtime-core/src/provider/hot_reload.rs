@@ -27,8 +27,20 @@ use std::path::{Path, PathBuf};
 /// The environment setting: `auto` (the default), `on` or `off`.
 pub const SETTING: &str = "HACK_NATIVE_HOT_RELOAD";
 
+/// Optional comma-separated hot-reload skip/include rules for the host watcher.
+pub const SKIP_SETTING: &str = "HACK_NATIVE_HOT_RELOAD_SKIP";
+
 /// The provider's own switch. Its presence, with any value, turns the notifications off.
 pub const PROVIDER_SWITCH: &str = "SMOL_NO_HOT_RELOAD";
+
+/// The `hack-vmm` environment variable receiving validated skip/include rules.
+pub const PROVIDER_SKIP_SWITCH: &str = "HACK_VMM_HOT_RELOAD_SKIP";
+
+/// Maximum comma-separated rules accepted in [`SKIP_SETTING`].
+pub const MAX_SKIP_RULES: usize = 64;
+
+/// Maximum byte length of a single skip/include rule.
+pub const MAX_SKIP_RULE_BYTES: usize = 256;
 
 /// Entries (files, directories and links together) a pool's shared project directories may
 /// hold before `auto` starts the provider with notifications off.
@@ -73,6 +85,75 @@ impl Setting {
             Ok(value) => Self::parse(Some(&value)),
             Err(std::env::VarError::NotPresent) => Self::parse(None),
             Err(std::env::VarError::NotUnicode(_)) => Self::parse(Some("\u{fffd}")),
+        }
+    }
+}
+
+/// Validated comma-separated hot-reload skip/include rules from [`SKIP_SETTING`].
+pub struct SkipSetting;
+
+impl SkipSetting {
+    fn invalid() -> CandidateError {
+        CandidateError::new(
+            "hot_reload_setting",
+            "HACK_NATIVE_HOT_RELOAD_SKIP must be a comma-separated list of up to 64 literal \
+             folder names or share-relative paths (optional leading ! to negate, no wildcards \
+             or ..).",
+        )
+    }
+
+    fn is_valid_rule(trimmed: &str) -> bool {
+        if trimmed.is_empty() || trimmed.len() > MAX_SKIP_RULE_BYTES {
+            return false;
+        }
+        let rest = trimmed.strip_prefix('!').unwrap_or(trimmed);
+        if rest.is_empty() {
+            return false;
+        }
+        if rest.bytes().any(|b| {
+            b == 0 || b == b'\\' || b == b'*' || b == b'?' || b == b',' || b < 0x20 || b == 0x7f
+        }) {
+            return false;
+        }
+        let after_lead = rest
+            .strip_prefix('/')
+            .or_else(|| rest.strip_prefix("./"))
+            .unwrap_or(rest);
+        let cleaned = after_lead.strip_suffix('/').unwrap_or(after_lead);
+        if cleaned.is_empty() {
+            return false;
+        }
+        cleaned
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg.trim() == seg)
+    }
+
+    /// `None` and the empty string yield `Ok(None)`. Any non-empty value must contain 1..=64
+    /// valid literal rules separated by commas; invalid values are refused fail-closed.
+    pub fn parse(value: Option<&str>) -> Result<Option<String>, CandidateError> {
+        let Some(raw) = value else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let mut normalized = Vec::new();
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if normalized.len() >= MAX_SKIP_RULES || !Self::is_valid_rule(trimmed) {
+                return Err(Self::invalid());
+            }
+            normalized.push(trimmed);
+        }
+        Ok(Some(normalized.join(",")))
+    }
+
+    /// Reads [`SKIP_SETTING`] from this process's environment.
+    pub fn from_environment() -> Result<Option<String>, CandidateError> {
+        match std::env::var(SKIP_SETTING) {
+            Ok(value) => Self::parse(Some(&value)),
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(Self::invalid()),
         }
     }
 }
@@ -428,6 +509,47 @@ mod tests {
         assert!(
             serde_json::from_str::<Choice>(r#"{"enabled":false,"reason":"other","limit":1}"#)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn skip_setting_accepts_literal_rules_and_refuses_invalid_values() {
+        assert_eq!(SkipSetting::parse(None).unwrap(), None);
+        assert_eq!(SkipSetting::parse(Some("")).unwrap(), None);
+        assert_eq!(
+            SkipSetting::parse(Some(" /build , dist, !apps/web/dist , !.cache/generated/ "))
+                .unwrap(),
+            Some("/build,dist,!apps/web/dist,!.cache/generated/".to_owned())
+        );
+        for refused in [
+            " ",
+            ",",
+            "dist,",
+            ",dist",
+            "dist,,build",
+            "!",
+            "/",
+            "./",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "*.log",
+            "foo?.ts",
+            "a\\b",
+            "a\nb",
+            "a/ b",
+        ] {
+            let error = SkipSetting::parse(Some(refused)).unwrap_err();
+            assert_eq!(error.code, "hot_reload_setting", "{refused:?}");
+        }
+        let too_many = (0..=MAX_SKIP_RULES)
+            .map(|idx| format!("dir{idx}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            SkipSetting::parse(Some(&too_many)).unwrap_err().code,
+            "hot_reload_setting"
         );
     }
 }

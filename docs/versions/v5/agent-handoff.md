@@ -22,8 +22,9 @@ agent policy, hooks, rules or skills as a side effect.
 ```
 
 Agents with shell access can use the CLI directly. `hack agent onboard` prints a
-project onboarding prompt for an existing repository; `hack init --with claude|codex`
-hands first setup to an agent. Neither writes instruction files into your repository.
+project onboarding prompt for an existing Compose repository;
+`hack init --compose --with claude|codex` hands first Compose-format setup to an
+agent. Neither writes instruction files into your repository.
 
 [Agent integrations](../integrations.md) describes the optional `hack` plugin,
 whose skills give Codex, Claude Code and Cursor Hack guidance, and the separate

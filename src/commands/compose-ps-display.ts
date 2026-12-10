@@ -22,6 +22,7 @@ export function displayComposePs(opts: {
   readonly waiting: Readonly<Record<string, readonly string[]>>;
   readonly wide: boolean;
   readonly remotes: readonly ProjectRemoteStatus[];
+  readonly hintWhenEmpty?: boolean;
 }): void {
   const rows: PsRow[] = opts.entries.map((entry) => {
     const service = getString(entry, "Service") ?? "-";
@@ -67,7 +68,7 @@ export function displayComposePs(opts: {
   renderPs({
     wide: opts.wide,
     hasRemotes: opts.remotes.length > 0,
-    hintWhenEmpty: true,
+    hintWhenEmpty: opts.hintWhenEmpty ?? true,
     rows,
   });
 }

@@ -2455,3 +2455,46 @@ test(
   },
   SPAWN_TIMEOUT_MS
 );
+
+test(
+  "HACK-3262: missing_healthcheck preflight blocker names the unhealthy dependency service",
+  async () => {
+    const f = await fixture({
+      services: {
+        db: { image: IMAGE },
+        api: {
+          image: IMAGE,
+          depends_on: { db: { condition: "service_healthy" } },
+        },
+      },
+    });
+    await f.review(
+      [
+        {
+          severity: "error",
+          code: "missing_healthcheck",
+          field: "services.db.healthcheck",
+          message:
+            "A healthy dependency needs an explicit enabled healthcheck; image health defaults are not assumed.",
+        },
+      ],
+      { services: { db: { active: true }, api: { active: true } } }
+    );
+    const result = await preflight(f, { ...f.native, ...GRANT });
+    const blocker = result.report.blockers.find(
+      (found) => found.code === "missing_healthcheck"
+    );
+    expect(blocker).toMatchObject({
+      code: "missing_healthcheck",
+      service: "db",
+      field: "services.db.healthcheck",
+    });
+    const text = await cli(f, ["doctor", "--native-preflight"], {
+      ...f.native,
+      ...GRANT,
+    });
+    expect(text.output).toContain("service db, services.db.healthcheck");
+    expect(text.output).not.toContain("service api, services.api");
+  },
+  SPAWN_TIMEOUT_MS
+);

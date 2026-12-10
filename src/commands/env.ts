@@ -222,7 +222,7 @@ const optAllowSecretArgv = defineOption({
   type: "boolean",
   long: "--allow-secret-argv",
   description:
-    "Unsafe compatibility: allow secret values in process arguments and shell history",
+    "Accept a secret value passed as an argument without the shell-history warning",
 } as const);
 
 const optValueStdin = defineOption({
@@ -2562,7 +2562,7 @@ const handleEnvAdd: CommandHandlerFor<typeof addSpec> = async ({
         keyOrPath: keyArg ?? "",
         scopeOverride: args.options.service,
       });
-  assertSecretArgvAllowed({
+  warnSecretArgv({
     secret: args.options.secret === true,
     hasPositionalValue:
       valueArg !== undefined || keyArg?.includes("=") === true,
@@ -2763,7 +2763,7 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
       hasPositionalValue: valueFromSpec !== null,
     });
   }
-  assertSecretArgvAllowed({
+  warnSecretArgv({
     secret: args.options.secret === true,
     hasPositionalValue: valueFromSpec !== null,
     allow: args.options.allowSecretArgv === true,
@@ -3597,15 +3597,22 @@ async function resolveEnvKey(opts: { readonly key: string }): Promise<string> {
   return key.trim();
 }
 
-function assertSecretArgvAllowed(opts: {
+/**
+ * A secret typed as an argument is accepted, with a value-free warning: the
+ * value stays in shell history and is briefly visible to other local processes.
+ * The hidden prompt (omit the value) and `--value-stdin` avoid both.
+ * `--allow-secret-argv` silences the warning for scripts that chose argv.
+ */
+function warnSecretArgv(opts: {
   readonly secret: boolean;
   readonly hasPositionalValue: boolean;
   readonly allow: boolean;
 }): void {
   if (opts.secret && opts.hasPositionalValue && !opts.allow) {
-    throw new CliUsageError(
-      "Secret values cannot be passed as command arguments. Pipe the value with --value-stdin: <secret-source> | hack env add KEY --secret --value-stdin, or omit the value in a terminal for the hidden prompt."
-    );
+    logger.warn({
+      message:
+        "The secret value was passed as an argument, so it is in your shell history. Next time, omit the value for a hidden prompt, or pipe it with --value-stdin.",
+    });
   }
 }
 

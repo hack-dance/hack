@@ -2426,6 +2426,10 @@ const contracts: readonly ModelContract[] = [
           "sigAt = 0",
           "elapsed = 1",
         ],
+        // With two workers TLC may report a longer violation first (the signal
+        // at elapsed 1, held to elapsed 2; hosted CI, PR #1563). One worker
+        // reports this control's own shortest trace.
+        workers: 1,
       },
       {
         // Without the check, a signal that arrived during the wait could
@@ -4647,6 +4651,33 @@ const contracts: readonly ModelContract[] = [
         invariant: "NoRestartOverLiveRun",
         fields: ["stoppedLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
       },
+      // PR #1378: after `hack down` leaves the pool idle, a detached worker waits
+      // 15 s before reclaiming guest memory (`sync`, `drop_caches=1`,
+      // `compact_memory=1`). Dispatch and guest completion are modeled as separate
+      // steps: rechecking idleness and boot identity under the host provider lease
+      // before dispatch, plus persisting a boot-bound `dispatched` fence that
+      // blocks same-boot admission until confirmed settlement or boot end, keeps
+      // reclaim from executing underneath a live run.
+      { name: "delayed-reclaim", negative: false, states: 471 },
+      {
+        name: "delayed-reclaim-no-recheck",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: ["reclaimedLive = TRUE", 'pool = "running"', 'run = "ready"'],
+      },
+      {
+        name: "delayed-reclaim-no-fence",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: [
+          "reclaimedLive = TRUE",
+          'reclaim = "dispatched"',
+          'pool = "running"',
+          'run = "ready"',
+        ],
+      },
       // HACK-2477: a plain `runtime down` refuses while a run is live; only
       // `--force` stops the pool under it. Without the refusal the plain down
       // stops the pool under a ready run.
@@ -6022,6 +6053,121 @@ const contracts: readonly ModelContract[] = [
           pairOf("report", me, '"unknown"', '"none"'),
           pairOf("world", me, '"started"', '"none"'),
         ]),
+      },
+    ],
+  },
+  {
+    // Opt-in Compose project sleep/wake and cleanup thaw protocol
+    // (provider/graph/sleep.rs and provider/graph/startup/runtime.rs).
+    name: "native-project-sleep",
+    module: "ProjectSleep",
+    states: 226,
+    invariant: "NoStopWhilePaused",
+    negativeWorkers: 1,
+    fields: [
+      'phase = "stopped"',
+      'container = "absent"',
+      "lockedOut = FALSE",
+      "thawed = FALSE",
+      "stoppedWhilePaused = TRUE",
+    ],
+    additionalControls: [
+      {
+        // Wake commits ready-observed without settling sleep_pending first.
+        name: "no-pending-fence",
+        negative: true,
+        workers: 1,
+        invariant: "ReadyImpliesNotPaused",
+        fields: [
+          'phase = "ready-observed"',
+          "sleepPending = TRUE",
+          "wokeOnce = TRUE",
+        ],
+      },
+      {
+        // Clearing settled sleep_pending in cleanup-intent before
+        // verify_none_paused, then crashing while the container is still
+        // paused, lets the next retry skip thaw_for_cleanup and stop it.
+        name: "early-cleanup-clear",
+        negative: true,
+        workers: 1,
+        invariant: "NoStopWhilePaused",
+        fields: [
+          'phase = "stopped"',
+          "lockedOut = TRUE",
+          "sleepPending = FALSE",
+          "thawed = FALSE",
+          "stoppedWhilePaused = TRUE",
+        ],
+      },
+      {
+        // Cleanup overrides ambiguous pending without committing
+        // reconciled-cleanup-only, letting sleep/wake resume later.
+        name: "no-ambiguous-lockout",
+        negative: true,
+        workers: 1,
+        invariant: "CleanupOnlyLocksOutSleepWake",
+        fields: [
+          'phase = "wake-intent"',
+          "lockedOut = TRUE",
+          "unsafeLockoutReuse = TRUE",
+        ],
+      },
+      {
+        // Sleep/wake allowed after the foreground owner exited.
+        name: "dead-owner-wake",
+        negative: true,
+        workers: 1,
+        invariant: "DeadOwnerBlocksSleepWake",
+        fields: [
+          'owner = "dead"',
+          'phase = "sleep-intent"',
+          "unsafeDeadOwnerOp = TRUE",
+        ],
+      },
+      {
+        // Reachability: full sleep -> wake cycle returns to ready-observed.
+        name: "reach-sleep-wake",
+        negative: true,
+        workers: 1,
+        invariant: "NeverSleptAndWoke",
+        fields: [
+          'phase = "ready-observed"',
+          'container = "running"',
+          "sleptOnce = TRUE",
+          "wokeOnce = TRUE",
+          "thawed = FALSE",
+        ],
+      },
+      {
+        // Reachability: crash-ambiguous sleep-intent recovers cleanly via
+        // reconciled-cleanup-only -> cleanup-intent -> stopped.
+        name: "reach-ambiguous-cleanup",
+        negative: true,
+        workers: 1,
+        invariant: "NeverRecoveredAmbiguousCleanup",
+        fields: [
+          'phase = "stopped"',
+          "lockedOut = TRUE",
+          "recoveredAmbiguous = TRUE",
+          "stoppedWhilePaused = FALSE",
+        ],
+      },
+      {
+        // Reachability: sleeping run whose VM boot ended settles pending
+        // markers and reaches stopped on the replacement boot.
+        name: "reach-cross-boot-cleanup",
+        negative: true,
+        workers: 1,
+        invariant: "NeverCrossBootCleaned",
+        fields: [
+          "boot = 2",
+          'owner = "dead"',
+          'phase = "stopped"',
+          "sleptOnce = TRUE",
+          "sleepPending = FALSE",
+          "wakePending = FALSE",
+        ],
       },
     ],
   },

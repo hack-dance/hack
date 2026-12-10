@@ -241,6 +241,7 @@ pinned corpus published for that version.
 | Change | Existing loop and required observation |
 | --- | --- |
 | CLI flags/output/config | Closest `tests/*.test.ts`, then current-source CLI invocation; assert exit, stdout/stderr and rejection |
+| Doctor installation diagnostics/IDs | Closest CLI checks plus `tests/doctor-desktop-check-ids.test.ts` and CLI typecheck; reuse an existing installation diagnostic row when it fits, rather than expanding the retained Desktop taxonomy |
 | Local CLI workflows | `bun run test:e2e:local`; [harness](../../../tests/e2e/harness.ts) provides isolated `HACK_HOME`, temp roots, timeout and cleanup |
 | Docker workflows | `bun run test:e2e:local:docker`; use `HACK_E2E_REQUIRE_DOCKER=1` and `HACK_E2E_REQUIRE_TMUX=1` when their availability is acceptance, so missing prerequisites cannot become green skips |
 | Env/worktrees | Overlay/target/primary/linked-worktree tests, secret-key inheritance and local overrides |
@@ -253,12 +254,24 @@ pinned corpus published for that version.
 | Resource/performance claims | [performance skill](../hack-repo-performance/SKILL.md), matched workload and measured boundaries |
 | Bun runtime crashes | Read-only history: `bun run ci:bun-crash-census -- --since <UTC> --until <UTC>` (failed test-suite job logs: every `test shard i/n` job, or the `test` job of a run from before the split, since `test` is now the logless fan-in; `--scan-passing` for all; `--job NAME` selects by exact name or a `*` pattern such as `"test shard *"`; a `warning:` line means no job matched or a selected job ran no Bun, so its zero is not evidence). Matched reproduction: the gated [experiment](../../../.github/workflows/bun-crash-experiment.yml), which spends hosted macOS minutes and needs an explicit go-ahead; never loop on a shared host. Its default `focused` mode loops `tests/native-https-owner.test.ts` (where both original segfaults happened); `full` needs a budget of at least 40 minutes because one full suite takes 30-35. A run never starts unless its estimate fits the remaining budget, so read `summary.json` for the verdict and per-mode crash, failure and skipped-for-budget counts. Both share [the classifier](../../../scripts/lib/bun-crash-classify.ts) |
 
+Recovery tests that inject `recoverHttps` do not prove shared HTTPS owner release. Use a killed-frontend regression
+spanning project recovery and the real owner socket with fake runtime dependencies; assert lease release, completed
+recovery and subsequent startup, then qualify that routed recovery scenario on Apple Silicon.
+
+For readiness waits on a persistent guest control session, keep a dependency unhealthy past the peer idle deadline
+(11 seconds for a 10-second deadline); verify periodic `Facts` exchanges preserve the session and a probe-less
+dependent connects during initialization. A shorter readiness test cannot establish this.
+
 Read [CI](../../../.github/workflows/ci.yml) for current hosted gates. A local pass
 does not mean CI ran.
 
 When a new PR job is meant to block merges, inspect the target branch's effective
 rules and trace the job into a required check. Verify that the check rejects
 failure, cancellation and missing evidence for a selected job.
+
+A required-check success notification or empty/successful `statusCheckRollup` does not prove full CI completion.
+Match the `pull_request` CI workflow's `headSha` to the PR head and require `status: completed`, `conclusion: success`,
+alongside every visible check and review thread; a queued or absent workflow leaves exact-head CI unverified.
 
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
 light PRs run only the four Linux shards and report selected macOS paths as
@@ -288,6 +301,10 @@ the selected run's latest attempt, including every shard and compiler host.
 by the durations in `scripts/test-shard-durations.json`. A file with no recorded
 duration is planned at 5 s. Each shard runs each of its files in its own
 `bun test ./<file>` process and prints a start line and a result line per file.
+In the pooled layout, portable fixtures can stay on Linux when they match the
+macOS pattern only in synthetic diagnostic text, such as the native refusal
+CLI suite. Verify its Linux assignment and the full pool coverage after moving
+a file.
 It stops a file after 12 min (temporarily 20 min for storage activation command,
 run first in its shard), and stops the shard at 30 min or on cancellation.
 When it stops early it names the running file, the files not started and the

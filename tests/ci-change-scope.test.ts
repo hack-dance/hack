@@ -78,6 +78,8 @@ describe("change scope classification", () => {
       ["packages/relay-guest/src/main.zig", "runtime-core"],
       ["packages/hack-vm-protocol/src/lib.rs", "runtime-core"],
       ["packages/hack-vm-agent/src/main.rs", "runtime-core"],
+      ["packages/hack-vmm/src/lib.rs", "runtime-core"],
+      ["packages/hack-image-store/src/lib.rs", "runtime-core"],
       ["tests/models/tla/guest-execution/positive.cfg", "runtime-core"],
       ["scripts/build-hack-local.sh", "runtime-core"],
       // The checkout launcher: local_contract.rs copies it, CI runs it.
@@ -476,10 +478,16 @@ describe("CI workflow wiring", () => {
       include: "${{ fromJSON(needs.changes.outputs.guest_hosts) }}",
     });
     expect(jobs.changes?.outputs?.guest_hosts).toBe(
-      '${{ steps.scope.outputs.defer_macos == \'true\' && \'[{"os":"ubuntu-latest"}]\' || \'[{"os":"ubuntu-latest"},{"os":"macos-latest"}]\' }}'
+      '${{ (steps.scope.outputs.defer_macos == \'true\' && steps.scope.outputs.guest_macos != \'true\') && \'[{"os":"ubuntu-latest"}]\' || \'[{"os":"ubuntu-latest"},{"os":"macos-latest"}]\' }}'
     );
     expect(
       guest?.steps?.some((step) => step.name === "Test bounded guest protocol")
+    ).toBe(true);
+    expect(
+      guest?.steps?.some((step) => step.name === "Test hack-vmm crate")
+    ).toBe(true);
+    expect(
+      guest?.steps?.some((step) => step.name === "Test hack-image-store crate")
     ).toBe(true);
     for (const name of [
       "runtime-images",

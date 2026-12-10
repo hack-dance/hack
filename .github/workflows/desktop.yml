@@ -139,6 +139,13 @@ jobs:
         run: |
           cargo nextest run --locked -p hack-desktop-term --features screenshots \
             --build-jobs 2 --config-file ../../.config/nextest.toml --profile ci --no-fail-fast
+      - name: Menu bar helper tests and build (macOS)
+        working-directory: apps/desktop/menubar
+        env:
+          HACK_DAEMON_AUTOSTART_DISABLE: "1"
+        run: |
+          xcrun swift test
+          xcrun swift build
 
   # The terminal surface's libghostty-vt feature (HACK-2252). The provision
   # step is the only one that fetches libghostty-vt, Zig or the symbols font, and it verifies

@@ -130,6 +130,8 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
     "4777dd43a2a2f18738440fab", // next: native up returns at started; --wait keeps ready
     "6bb415ff977dfbcc8b3c37b0", // next: native up returns at started, merged with next ac4e3fca1
     "d6808d631741a42e53b5f4d4", // HACK-2914: two engines, two project formats, v5 commands
+    "0704067ed4cf7d5ff152039c", // HACK-3074: hack init writes native format by default; --compose legacy
+    "517b14897a2130d0ef589e12", // HACK-3259: do not read generated env/override files; use hack env explain
   ]),
   "hack-init-skill": new Set([
     "cd15fb6d8ed8e25071d05e75", // v3.1.0..v4.0.3
@@ -182,6 +184,8 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
     "18576b6709ec2c4dc6478daa", // next: native up returns at started; --wait keeps ready
     "8c9c67ab161e04a8e14c984c", // next: native up returns at started, merged with next ac4e3fca1
     "5876995e1dea99b9e370ccdd", // HACK-2914: two engines, two project formats, v5 commands
+    "6d2bfd66fe611c562d07bf9a", // HACK-3074: hack init writes native format by default; --compose legacy
+    "b2f0c7e285048899b6d10516", // HACK-3259: do not read generated env/override files; use hack env explain
   ]),
 };
 

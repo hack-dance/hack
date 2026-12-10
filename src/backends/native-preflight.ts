@@ -396,8 +396,8 @@ const RUNTIME_FINDINGS: Readonly<Record<string, Explanation>> = {
   },
   missing_healthcheck: {
     message:
-      "A dependency waits for service_healthy, but that service has no healthcheck.",
-    fix: "Add a healthcheck to the dependency.",
+      "Another service waits for service_healthy on this service, but it has no enabled healthcheck.",
+    fix: "Add an enabled healthcheck to this service, or change depends_on to condition: service_started.",
   },
   dependency_cycle: {
     message: "depends_on forms a cycle.",

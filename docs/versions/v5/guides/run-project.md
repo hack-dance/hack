@@ -18,19 +18,26 @@ hooks or implicit dependencies. Check the app after a restart.
 
 ### Route serving and DNS status
 
-`hack up`, `hack status`, and `hack open` report whether each route is currently
-serving (`serving` / `not serving`) and whether its hostname resolves locally
-(`resolves`, `unconfigured`, or `wrong address`).
+`hack up`, `hack status`, and `hack open` report whether each project route is
+currently serving (`serving`, `not serving`, or `serving unknown` when runtime
+observation is unavailable) and whether its hostname resolves locally
+(`resolves`, `unconfigured`, `wrong address`, or `unknown` when a lookup fails
+or times out).
 
 - When DNS is `unconfigured` or `wrong address`, output includes the single
   command to repair it (`hack global install` on Compose, `hack doctor --fix`
   for built-in native domains, or `hack global dns activate --domain <suffix>`
   for custom native domains) and, when a serving container publishes a direct
-  loopback TCP port, a working `http://127.0.0.1:<port>` loopback URL.
+  loopback TCP binding matching the route's upstream port, a working loopback
+  URL preserving the published bind address (for example `http://127.0.0.1:<port>`
+  or `http://[::1]:<port>`).
+- Failed or timed-out lookups report `dns: "unknown"` with no repair command.
 - Stopped projects never mark routes as serving and omit loopback URLs.
-  `hack open` warns without launching a browser when the target route is not
-  serving; in headless environments, `hack open` still writes only the URL to
-  stdout and prints route notes to stderr.
+  `hack open` warns without launching a browser only when a project route is
+  positively observed as stopped (`serving: false`); when serving is `true` or
+  `"unknown"`, or for explicit external URLs outside the project, the URL is
+  still opened or printed. In headless environments, `hack open` still writes
+  only the URL to stdout and prints route notes to stderr.
 - `--json` includes structured `routes` entries on `up` and `status` and
   route fields (`serving`, `dns`, and when applicable `resolved_addresses`,
   `dns_fix_command`, `loopback_url`, `hint`) on `open`.

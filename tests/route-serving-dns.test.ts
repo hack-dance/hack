@@ -13,13 +13,17 @@ import type { NativeProjectPsResult } from "../src/backends/native-project-obser
 import { __testOnlyProjectsCommand } from "../src/commands/projects.ts";
 import {
   buildRouteHint,
-  extractComposeServiceLoopbackPorts,
-  extractLoopbackPortFromDockerPorts,
+  createRouteDnsLookupPool,
+  extractComposeServiceLoopbackPublications,
+  extractComposeServiceRouteUpstreams,
+  extractLoopbackPublicationsFromDockerPorts,
   formatRouteDnsState,
   formatRouteStatusLines,
   inspectRouteStatus,
   inspectRoutesStatus,
   type RouteStatus,
+  resolveRouteUpstreamPort,
+  selectDirectLoopbackEndpoint,
 } from "../src/lib/route-status.ts";
 
 const CLI = resolve(import.meta.dir, "../index.ts");
@@ -32,13 +36,13 @@ afterEach(async () => {
   }
 });
 
-test("route-status classifies resolves, unconfigured, and wrong_address across compose and native", async () => {
+test("route-status classifies resolves, unconfigured, wrong_address, and unknown across compose and native", async () => {
   const resolving = await inspectRouteStatus({
     route: {
       url: "https://app.hack.local",
       service: "web",
       serving: true,
-      directLoopbackPort: 3000,
+      directLoopback: { host: "127.0.0.1", port: 3000 },
     },
     backend: "compose",
     lookup: async () => ({ state: "resolved", addresses: ["127.0.0.1"] }),
@@ -57,7 +61,7 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
       url: "https://app.hack.local",
       service: "web",
       serving: true,
-      directLoopbackPort: 3000,
+      directLoopback: { host: "127.0.0.1", port: 3000 },
     },
     backend: "compose",
     lookup: async () => ({ state: "no-answer" }),
@@ -89,7 +93,7 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
       url: "https://app.hack.local",
       service: "web",
       serving: false,
-      directLoopbackPort: 3000,
+      directLoopback: { host: "127.0.0.1", port: 3000 },
     },
     backend: "compose",
     lookup: async () => ({ state: "no-answer" }),
@@ -99,12 +103,51 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
   expect(unconfiguredStopped.dns_fix_command).toBe("hack global install");
   expect(unconfiguredStopped.loopback_url).toBeUndefined();
 
+  const unknownDns = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local",
+      service: "web",
+      serving: true,
+      directLoopback: { host: "127.0.0.1", port: 3000 },
+    },
+    backend: "compose",
+    lookup: async () => ({ state: "unknown" }),
+  });
+  expect(unknownDns).toEqual({
+    url: "https://app.hack.local",
+    host: "app.hack.local",
+    service: "web",
+    serving: true,
+    dns: "unknown",
+  });
+  expect(buildRouteHint(unknownDns)).toBeNull();
+
+  const unknownServing = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local",
+      service: "web",
+      serving: "unknown",
+      directLoopback: { host: "127.0.0.1", port: 3000 },
+    },
+    backend: "compose",
+    lookup: async () => ({ state: "no-answer" }),
+  });
+  expect(unknownServing.serving).toBe("unknown");
+  expect(unknownServing.loopback_url).toBeUndefined();
+  expect(unknownServing.dns_fix_command).toBe("hack global install");
+  const unknownServingHint = buildRouteHint(unknownServing);
+  expect(unknownServingHint).not.toContain("not serving");
+  expect(unknownServingHint).toContain("hack global install");
+  expect(formatRouteStatusLines([unknownServing])[0]).toContain(
+    "serving unknown · dns: unconfigured"
+  );
+
   const wrongAddressNative = await inspectRouteStatus({
     route: {
       url: "https://app.hack.local:18443",
       service: "web",
       serving: true,
-      directLoopbackPort: 3456,
+      directLoopback: { host: "127.0.0.1", port: 3456 },
     },
     backend: "native",
     lookup: async () => ({
@@ -130,53 +173,136 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
 
   const customNative = await inspectRouteStatus({
     route: {
-      url: "https://app.v5.hack.gy:18443",
-      service: "web",
+      url: "https://api.feat.myapp.test:18443",
+      service: "api",
       serving: true,
+      devHost: "myapp.test",
     },
     backend: "native",
     lookup: async () => ({ state: "no-answer" }),
   });
   expect(customNative.dns_fix_command).toBe(
-    "hack global dns activate --domain v5.hack.gy"
+    "hack global dns activate --domain test"
   );
   expect(customNative.loopback_url).toBeUndefined();
+
+  const ipv6Loopback = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local/dashboard?tab=1",
+      service: "web",
+      serving: true,
+      directLoopback: { host: "::1", port: 8080 },
+    },
+    backend: "compose",
+    lookup: async () => ({ state: "no-answer" }),
+  });
+  expect(ipv6Loopback.loopback_url).toBe("http://[::1]:8080/dashboard?tab=1");
+
+  const altLoopback = await inspectRouteStatus({
+    route: {
+      url: "https://app.hack.local",
+      service: "web",
+      serving: true,
+      directLoopback: { host: "127.0.0.2", port: 8080 },
+    },
+    backend: "compose",
+    lookup: async () => ({ state: "no-answer" }),
+  });
+  expect(altLoopback.loopback_url).toBe("http://127.0.0.2:8080");
 });
 
-test("route-status extracts loopback TCP ports from docker Ports and compose YAML", () => {
+test("route-status preserves loopback bind addresses and matches published TCP ports to route upstreams", () => {
   expect(
-    extractLoopbackPortFromDockerPorts(
-      "0.0.0.0:3456->3000/tcp, [::]:3456->3000/tcp"
+    extractLoopbackPublicationsFromDockerPorts(
+      "[::1]:8080->80/tcp, 127.0.0.2:8081->81/tcp, 10.0.0.2:9000->9000/tcp, 53/udp"
     )
-  ).toBe(3456);
-  expect(
-    extractLoopbackPortFromDockerPorts("10.0.0.2:8080->80/tcp, 53/udp")
-  ).toBeNull();
-  expect(extractLoopbackPortFromDockerPorts("127.0.0.1:4100->4000/tcp")).toBe(
-    4100
-  );
+  ).toEqual([
+    { host: "::1", port: 8080, targetPort: 80 },
+    { host: "127.0.0.2", port: 8081, targetPort: 81 },
+  ]);
 
-  const composePorts = extractComposeServiceLoopbackPorts(`
+  const multiPortDocker = extractLoopbackPublicationsFromDockerPorts(
+    "127.0.0.1:9229->9229/tcp, 0.0.0.0:3456->3000/tcp"
+  );
+  expect(
+    selectDirectLoopbackEndpoint({
+      publications: multiPortDocker,
+      upstreamPort: 3000,
+    })
+  ).toEqual({ host: "127.0.0.1", port: 3456 });
+  expect(
+    selectDirectLoopbackEndpoint({
+      publications: multiPortDocker,
+      upstreamPort: 4000,
+    })
+  ).toBeNull();
+  expect(
+    selectDirectLoopbackEndpoint({
+      publications: multiPortDocker,
+      upstreamPort: null,
+    })
+  ).toBeNull();
+
+  const composeYaml = `
 services:
   web:
     ports:
-      - "127.0.0.1:3456:3000"
+      - "127.0.0.1:9229:9229"
+      - "[::1]:3456:3000"
+    labels:
+      caddy: app.hack.local
+      caddy.reverse_proxy: "{{upstreams 3000}}"
+      caddy_1: admin.app.hack.local
+      caddy_1.reverse_proxy: "{{upstreams 4000}}"
   api:
     ports:
       - target: 8080
         published: 8444
-        host_ip: 0.0.0.0
+        host_ip: 127.0.0.2
         protocol: tcp
   udp_only:
     ports:
       - "5353:5353/udp"
-`);
-  expect(composePorts.get("web")).toBe(3456);
-  expect(composePorts.get("api")).toBe(8444);
+`;
+  const composePorts = extractComposeServiceLoopbackPublications(composeYaml);
+  expect(composePorts.get("web")).toEqual([
+    { host: "127.0.0.1", port: 9229, targetPort: 9229 },
+    { host: "::1", port: 3456, targetPort: 3000 },
+  ]);
+  expect(composePorts.get("api")).toEqual([
+    { host: "127.0.0.2", port: 8444, targetPort: 8080 },
+  ]);
   expect(composePorts.has("udp_only")).toBe(false);
+
+  const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
+  const webUpstream = resolveRouteUpstreamPort({
+    upstreams,
+    service: "web",
+    url: "https://app.hack.local",
+  });
+  expect(webUpstream).toBe(3000);
+  expect(
+    selectDirectLoopbackEndpoint({
+      publications: composePorts.get("web") ?? [],
+      upstreamPort: webUpstream,
+    })
+  ).toEqual({ host: "::1", port: 3456 });
+
+  const adminUpstream = resolveRouteUpstreamPort({
+    upstreams,
+    service: "web",
+    url: "https://admin.app.hack.local",
+  });
+  expect(adminUpstream).toBe(4000);
+  expect(
+    selectDirectLoopbackEndpoint({
+      publications: composePorts.get("web") ?? [],
+      upstreamPort: adminUpstream,
+    })
+  ).toBeNull();
 });
 
-test("inspectRoutesStatus caches DNS lookups per hostname", async () => {
+test("inspectRoutesStatus and createRouteDnsLookupPool cache lookups and bound concurrency", async () => {
   let lookups = 0;
   const routes = await inspectRoutesStatus({
     routes: [
@@ -191,6 +317,30 @@ test("inspectRoutesStatus caches DNS lookups per hostname", async () => {
   });
   expect(lookups).toBe(1);
   expect(routes).toHaveLength(2);
+
+  let active = 0;
+  let maxActive = 0;
+  let calls = 0;
+  const pool = createRouteDnsLookupPool({
+    concurrency: 2,
+    lookup: async () => {
+      calls += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Bun.sleep(15);
+      active -= 1;
+      return { state: "no-answer" };
+    },
+  });
+  await Promise.all([
+    pool("a.hack.local"),
+    pool("b.hack.local"),
+    pool("c.hack.local"),
+    pool("d.hack.local"),
+    pool("A.hack.local"),
+  ]);
+  expect(calls).toBe(4);
+  expect(maxActive).toBeLessThanOrEqual(2);
 });
 
 type FixtureDnsMode = "unconfigured" | "wrong_address" | "resolves";
@@ -409,6 +559,21 @@ test("HACK-3261: with the project stopped, status and open never show any route 
   expect(openParsed.dns).toBe("unconfigured");
   expect(openParsed.dns_fix_command).toBe("hack global install");
   expect(openParsed.loopback_url).toBeUndefined();
+
+  const externalOpen = await fixture.runCli([
+    "open",
+    "https://example.com",
+    "--json",
+  ]);
+  expect(externalOpen.code, externalOpen.stderr).toBe(0);
+  const externalParsed = JSON.parse(externalOpen.stdout) as Record<
+    string,
+    unknown
+  >;
+  expect(externalParsed.url).toBe("https://example.com");
+  expect(externalParsed.serving).toBeUndefined();
+  expect(externalParsed.dns_fix_command).toBeUndefined();
+  expect(externalParsed.loopback_url).toBeUndefined();
 }, 90_000);
 
 test("HACK-3261: with DNS unconfigured on a running project, up, status, and open include DNS state, fix command, and loopback URL", async () => {
@@ -527,6 +692,16 @@ test("HACK-3261: wrong DNS address reports resolved_addresses, fix command, and 
   expect(wrongStatusText.stdout).toContain("wrong address");
   expect(wrongStatusText.stdout).toContain("http://127.0.0.1:3456");
   expect(wrongStatusText.stdout).toContain("hack global install");
+
+  const externalOpen = await wrongFixture.runCli([
+    "open",
+    "https://example.com",
+    "--json",
+  ]);
+  expect(externalOpen.code, externalOpen.stderr).toBe(0);
+  expect(JSON.parse(externalOpen.stdout)).toEqual({
+    url: "https://example.com",
+  });
 }, 90_000);
 
 test("HACK-3261: resolving DNS reports clean routes across up and open without fix commands or loopback fallback", async () => {
@@ -607,9 +782,14 @@ test("HACK-3261: native status routes preserve the configured native HTTPS port"
     ports: [
       {
         service: "web",
-        container: "1".repeat(64),
-        protocol: "tcp",
+        port: 9229,
+        target: 9229,
+        state: "observed",
+      },
+      {
+        service: "web",
         port: 3456,
+        target: 3000,
         state: "observed",
       },
     ],

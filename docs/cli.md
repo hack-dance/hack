@@ -56,20 +56,28 @@ direct-container DNS alternative preserves browser fallback; doctor still warns 
 individual failed bindings. An unavailable runtime CA remains a doctor warning rather than
 proof that a listener is foreign.
 
-`hack open` also says when DNS for the selected host looks wrong. The URL is still printed
-or opened, because it is the right URL; text output adds one warning, and `--json` keeps
-`url` and adds `dns` and a `hint`:
+`hack open`, `hack up`, and `hack status` separate whether a project route is serving
+from whether its hostname resolves locally. For a project route, `hack open --json` keeps
+`url` and adds `serving` (`true`, `false`, or `"unknown"` when the runtime could not be
+observed) and `dns`:
 
-- `"dns": "unresolved"`: the system resolver definitely has no address for the host.
-- `"dns": "unconfigured"` (macOS): the lookup did not answer in time and the host is under
-  a suffix Hack installs DNS for, but this Mac has no resolver file for that suffix, so
-  the URL may not open.
+- `"dns": "resolves"`: the host resolves to loopback (or, on Compose, the proxy address).
+- `"dns": "unconfigured"`: the system resolver confirmed no address for the host.
+- `"dns": "wrong_address"`: the host resolves to an unexpected address (`resolved_addresses`
+  lists the returned addresses).
+- `"dns": "unknown"`: the lookup failed or timed out. A lookup that fails or times out is
+  never reported as `unconfigured`, and no repair command is suggested.
 
-Either is the usual sign of a machine set up by an earlier version that only resolves the
-older suffix: run `hack global install`, or give the project a host under a suffix that
-already resolves with `hack config set dev_host <name>.<suffix>`. A lookup that fails or
-times out is never reported as unresolved. The macOS `unconfigured` hint applies only
-to Hack-managed suffixes; an unknown result for another host is left alone.
+When `dns` is `"unconfigured"` or `"wrong_address"`, output adds `dns_fix_command`
+(`hack global install` on Compose, `hack doctor --fix` for built-in native domains, or
+`hack global dns activate --domain <suffix>` for custom native domains), a `hint`, and—when
+the backing service is confirmed serving and publishes a loopback TCP binding matching the
+route's upstream port—a working `loopback_url` (preserving the published loopback bind
+address). When a project route is positively observed as stopped (`serving: false`),
+`hack open` warns without launching a browser; when serving is `true` or `"unknown"`, or
+for explicit external URLs outside the project, the URL is still printed or opened.
+In headless environments without a URL opener, `hack open` still writes only the URL to
+stdout and sends route notes to stderr.
 
 Saved native origins retain their own routing behavior: opening them does not invoke
 the Compose proxy's system resolver, Docker inspections or CA-pinned TLS probe.

@@ -2060,6 +2060,7 @@ hack status [options]
 | Option | Description |
 | --- | --- |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--branch <name>` | Target a specific branch instance (implies --details) |
 | `--include-global` | Include global infra projects under ~/.hack (e.g. logging stack) |
 | `--all` | Include unregistered docker compose projects (best-effort) |
 | `--meta` | Include git/worktree/session/env metadata (implies --details) |
@@ -2118,6 +2119,7 @@ hack projects <subcommand> [options]
 | Option | Description |
 | --- | --- |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--branch <name>` | Target a specific branch instance (implies --details) |
 | `--details` | Show per-project service tables |
 | `--summary` | Return compact project counts with --json; load details with --project |
 | `--timings` | Write numeric listing phase timings to stderr (requires --json) |

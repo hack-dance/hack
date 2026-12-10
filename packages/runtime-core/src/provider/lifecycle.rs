@@ -1867,6 +1867,7 @@ fn start_pool_observed(
     // A mistyped setting is refused before any effect.
     let mut vmm_backend = super::vm_backend::VmBackendKind::from_environment()?;
     let hot_reload = super::hot_reload::Setting::from_environment()?;
+    let hot_reload_skip = super::hot_reload::SkipSetting::from_environment()?;
     let admission_reuse = admission::opening::Reuse::from_environment()?;
     let requested = bridge_request.initial();
     let dependencies = dependency_request.initial();
@@ -2374,6 +2375,7 @@ fn start_pool_observed(
         let roots: Vec<&Path> = shares.iter().map(|share| share.project.as_path()).collect();
         super::hot_reload::decide(hot_reload, &roots)
     };
+    owner.hot_reload_skip = hot_reload_skip;
     // The previous provider was proven dead above. Until this start records its own provider,
     // the receipt names none, so recovery identifies it (`interrupted`) instead of trusting the
     // old identity.

@@ -112,7 +112,11 @@ administrator password.
 - When re-running `hack global install` after a Hack upgrade, older
   Hack-rendered global config and schema files are grouped into one confirmation
   prompt (with `.bak-<UTC>` backups written before replacing), while hand-edited
-  files still prompt individually.
+  files still prompt individually. Non-interactive runs keep existing managed
+  files unchanged.
+- Proxy DNS and HTTPS readiness checks run after host DNS (`dnsmasq` and
+  `/etc/resolver/*` on macOS, or host DNS setup on Linux) completes, or are
+  skipped with one clear line if host DNS setup did not run.
 - Log history (Loki, Alloy and Grafana) is opt-in. Add it any time with
   `hack global up --logging`.
 

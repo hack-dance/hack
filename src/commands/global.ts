@@ -1220,10 +1220,31 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     });
     return up.exit;
   }
-  const hostBootstrapOk = await completeGlobalInstallHostBootstrap({
+  const hostBootstrap = await completeGlobalInstallHostBootstrap({
     useStaticIps,
     installBrewDeps,
   });
+  let routesOk = true;
+  if (hostBootstrap.dnsConfigured) {
+    const { error: routesError } = await globalRoutesNotReady({
+      paths,
+      login: false,
+    });
+    if (routesError) {
+      logger.error({
+        message: `${routesError.code}: ${routesError.message}`,
+      });
+      logger.error({
+        message: `Global install did not finish: the global proxy's DNS or HTTPS route check failed. Fix the problem above, then rerun: ${currentLauncherCommand(["global", "install"])}`,
+      });
+      routesOk = false;
+    }
+  } else {
+    logger.info({
+      message:
+        "Skipping proxy DNS/HTTPS check because host DNS setup was not completed.",
+    });
+  }
   if (up.failedStage === "logging") {
     // Routing works, so DNS and trust were set up; the logs URL would not.
     logger.error({
@@ -1231,15 +1252,18 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     });
     return up.exit;
   }
+  if (!routesOk) {
+    return 1;
+  }
   note(
     globalInstallNextSteps({ loggingEnabled: logging.enabled }),
     "Global install"
   );
 
-  if (hostBootstrapOk) {
+  if (hostBootstrap.ok) {
     await recordGlobalInstallVersion(paths.root);
   }
-  return hostBootstrapOk ? 0 : 1;
+  return hostBootstrap.ok ? 0 : 1;
 }
 
 async function ensureOptionalInstallDependencies(opts: {
@@ -1684,17 +1708,17 @@ async function writeGlobalLoggingAssets(opts: {
 async function completeGlobalInstallHostBootstrap(opts: {
   readonly installBrewDeps: boolean;
   readonly useStaticIps: boolean;
-}): Promise<boolean> {
+}): Promise<{ readonly ok: boolean; readonly dnsConfigured: boolean }> {
   if (isMac()) {
-    await bootstrapMacGlobalInstall(opts.installBrewDeps);
-    return true;
+    const mac = await bootstrapMacGlobalInstall(opts.installBrewDeps);
+    return { ok: true, dnsConfigured: mac.dnsConfigured };
   }
   if (isLinux()) {
     const dns = await bootstrapLinuxGlobalDns({
       useStaticIps: opts.useStaticIps,
     });
     logger.info({ message: `Linux DNS result: ${dns}` });
-    return dns !== "failed";
+    return { ok: dns !== "failed", dnsConfigured: dns === "configured" };
   }
 
   logger.warn({
@@ -1707,14 +1731,17 @@ async function completeGlobalInstallHostBootstrap(opts: {
     ].join("\n"),
     "DNS setup"
   );
-  return true;
+  return { ok: true, dnsConfigured: false };
 }
 
 async function bootstrapMacGlobalInstall(
   installBrewDeps: boolean
-): Promise<void> {
+): Promise<{ readonly dnsConfigured: boolean }> {
   const hostDnsTarget = await resolvePreferredMacHostDnsTarget();
-  await ensureMacHackDns({ targetIp: hostDnsTarget, installBrewDeps });
+  const dnsResult = await ensureMacHackDns({
+    targetIp: hostDnsTarget,
+    installBrewDeps,
+  });
   const certPath = await exportCaddyLocalCaCert();
   if (certPath) {
     const trustReady = await ensureMacTrustCaddyLocalCa({ certPath });
@@ -1730,6 +1757,7 @@ async function bootstrapMacGlobalInstall(
     }
   }
   await maybeOfferMacRecoverySetup();
+  return { dnsConfigured: dnsResult === "configured" };
 }
 
 /**
@@ -2905,12 +2933,21 @@ async function runGlobalUpChange(opts: UpOptions): Promise<GlobalUpResult> {
   if (stackError) {
     return { exit: 1, failedStage: "routing", error: stackError };
   }
-  const { error: routesError, routes } = await globalRoutesNotReady({
-    paths,
-    login,
-  });
-  if (routesError) {
-    return { exit: 1, failedStage: "routing", error: routesError, routes };
+  let routes: RouteProbeResult | undefined;
+  if (!opts.deferHostDns) {
+    const routeCheck = await globalRoutesNotReady({
+      paths,
+      login,
+    });
+    if (routeCheck.error) {
+      return {
+        exit: 1,
+        failedStage: "routing",
+        error: routeCheck.error,
+        routes: routeCheck.routes,
+      };
+    }
+    routes = routeCheck.routes;
   }
   await reconcileGlobalRoutingBridge({ enabled: !login });
 
@@ -5086,7 +5123,7 @@ async function hasMkcertLocalCa({
 async function ensureMacHackDns(opts: {
   readonly installBrewDeps: boolean;
   readonly targetIp: string;
-}): Promise<void> {
+}): Promise<"configured" | "skipped"> {
   const domains = managedLocalDomains(await resolveDefaultDomain());
   const customDomain = domains.at(-1);
   if (domains.length > 3 && customDomain) {
@@ -5094,12 +5131,12 @@ async function ensureMacHackDns(opts: {
   }
   const brewOk = await ensureBrewForDnsmasq();
   if (!brewOk) {
-    return;
+    return "skipped";
   }
 
   const dnsmasqOk = await ensureDnsmasqInstalled(opts.installBrewDeps, domains);
   if (!dnsmasqOk) {
-    return;
+    return "skipped";
   }
 
   const brewPrefix = await resolveBrewPrefix();
@@ -5109,10 +5146,11 @@ async function ensureMacHackDns(opts: {
     targetIp: opts.targetIp,
     domains,
   });
-  await ensureMacResolverFiles(domains);
+  const resolversConfigured = await ensureMacResolverFiles(domains);
   await restartMacDnsmasq();
   await flushMacDnsCachePrivileged();
   noteDnsConfigured({ dnsmasqConf, targetIp: opts.targetIp, domains });
+  return resolversConfigured ? "configured" : "skipped";
 }
 
 async function preflightCustomDomainDnsClaim(): Promise<void> {
@@ -5313,18 +5351,23 @@ function buildDnsmasqConf(opts: {
 
 async function ensureMacResolverFiles(
   domains: readonly string[]
-): Promise<void> {
+): Promise<boolean> {
   const builtInDomains: ReadonlySet<string> = new Set([
     DEFAULT_PROJECT_TLD,
     DEFAULT_NEW_PROJECT_TLD,
     DEFAULT_OAUTH_ALIAS_ROOT,
   ]);
+  let allConfigured = true;
   for (const domain of domains) {
-    await maybeWriteResolver({
+    const written = await maybeWriteResolver({
       domain,
       refuseForeign: !builtInDomains.has(domain),
     });
+    if (!written) {
+      allConfigured = false;
+    }
   }
+  return allConfigured;
 }
 
 async function assertCustomResolverAvailable(domain: string): Promise<void> {
@@ -5340,13 +5383,13 @@ async function assertCustomResolverAvailable(domain: string): Promise<void> {
 async function maybeWriteResolver(opts: {
   readonly domain: string;
   readonly refuseForeign: boolean;
-}): Promise<void> {
+}): Promise<boolean> {
   const resolverPath = `/etc/resolver/${opts.domain}`;
   if (opts.refuseForeign) {
     await assertCustomResolverAvailable(opts.domain);
     const existing = await readTextFile(resolverPath);
     if (existing !== null) {
-      return;
+      return true;
     }
   }
   const resolverOk = await confirmSafe({
@@ -5358,11 +5401,15 @@ async function maybeWriteResolver(opts: {
     logger.warn({
       message: `Skipping /etc/resolver setup for ${opts.domain}; *.${opts.domain} may not resolve.`,
     });
-    return;
+    return false;
   }
 
-  await run(macResolverArgv(opts.domain));
+  const exitCode = await run(macResolverArgv(opts.domain));
+  if (exitCode !== 0) {
+    return false;
+  }
   logger.success({ message: `Wrote ${resolverPath}` });
+  return true;
 }
 
 function noteDnsConfigured(opts: {

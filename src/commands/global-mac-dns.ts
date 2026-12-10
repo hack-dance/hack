@@ -195,6 +195,31 @@ async function collectCellarDnsmasqRootPaths(opts: {
   return found;
 }
 
+async function isSharedRootOwnedHomebrewInstall(opts: {
+  readonly brewPrefix: string;
+  readonly lstatFn: (path: string) => Promise<OwnershipStat>;
+}): Promise<boolean> {
+  // On Intel Macs `/usr/local` is `root:wheel` by design while Homebrew's own
+  // directories (`Cellar`, `var/homebrew`) are user-owned. Inspect those
+  // Homebrew-owned directories rather than the prefix root itself.
+  const cellarRootStat = await safeLstat(
+    opts.lstatFn,
+    resolve(opts.brewPrefix, "Cellar")
+  );
+  if (cellarRootStat) {
+    return cellarRootStat.uid === 0;
+  }
+  const varHomebrewStat = await safeLstat(
+    opts.lstatFn,
+    resolve(opts.brewPrefix, "var", "homebrew")
+  );
+  if (varHomebrewStat) {
+    return varHomebrewStat.uid === 0;
+  }
+  const prefixStat = await safeLstat(opts.lstatFn, opts.brewPrefix);
+  return prefixStat !== null && prefixStat.uid === 0;
+}
+
 /**
  * Checks whether `sudo brew services restart dnsmasq` left Homebrew's
  * dnsmasq symlinks or Cellar files owned by root, which breaks later
@@ -217,12 +242,16 @@ export async function checkMacDnsmasqBrewOwnership(opts?: {
   const lstatFn = opts?.lstat ?? lstat;
   const readdirFn = opts?.readdir ?? readdir;
 
-  const prefixStat = await safeLstat(lstatFn, brewPrefix);
-  if (prefixStat && prefixStat.uid === 0) {
+  if (
+    await isSharedRootOwnedHomebrewInstall({
+      brewPrefix,
+      lstatFn,
+    })
+  ) {
     return {
       name: DNSMASQ_BREW_OWNERSHIP_CHECK,
       status: "ok",
-      message: `${brewPrefix} is root-owned; skipped`,
+      message: `Homebrew installation under ${brewPrefix} is root-owned; skipped`,
     };
   }
 
@@ -283,7 +312,7 @@ export async function checkMacDnsmasqBrewOwnership(opts?: {
   return {
     name: DNSMASQ_BREW_OWNERSHIP_CHECK,
     status: "warn",
-    message: `Root-owned Homebrew dnsmasq paths (${rootOwned.join(", ")}) from \`sudo brew services\` can block \`brew upgrade\`/\`reinstall\`/\`uninstall\`. Recover: sudo brew services stop dnsmasq && sudo chown -hR "$(id -un):admin" ${quotedTargets} && brew upgrade dnsmasq && sudo brew services start dnsmasq`,
+    message: `Root-owned Homebrew dnsmasq paths (${rootOwned.join(", ")}) from \`sudo brew services\` (expected after a Hack-managed Homebrew restart) can block \`brew upgrade\`/\`reinstall\`/\`uninstall\`. Before upgrading dnsmasq, recover: sudo brew services stop dnsmasq && sudo chown -hR "$(id -un):admin" ${quotedTargets} && (brew upgrade dnsmasq; sudo brew services start dnsmasq)`,
   };
 }
 

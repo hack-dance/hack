@@ -2041,11 +2041,22 @@ test("global install re-run batches older Hack-rendered files into one confirmat
     pathExistsOverrides.set(`/etc/resolver/${domain}`, true);
   }
   pathExistsOverrides.set("/etc/sudoers.d/dance.hack-dns-recovery", true);
+  const timeline: string[] = [];
   execMockResponder = (argv) => {
     if (argv[0] === "brew" && argv[1] === "services" && argv[2] === "list") {
       return { exitCode: 0, stdout: "dnsmasq stopped root\n", stderr: "" };
     }
+    if (argv.includes("nslookup")) {
+      timeline.push("nslookup");
+    }
     return null;
+  };
+  const previousRunResponder = runResponder;
+  runResponder = (argv) => {
+    if (argv[0] === "sudo" && argv.includes("dnsmasq")) {
+      timeline.push("dnsmasq-restart");
+    }
+    return previousRunResponder ? previousRunResponder(argv) : 0;
   };
   reachabilityByHost = {
     [DEFAULT_CADDY_IP]: true,
@@ -2053,8 +2064,12 @@ test("global install re-run batches older Hack-rendered files into one confirmat
   };
   confirmResponder = () => true;
 
-  const { runCli } = await import("../src/cli/run.ts");
-  expect(await runCli(["global", "install"])).toBe(0);
+  try {
+    const { runCli } = await import("../src/cli/run.ts");
+    expect(await runCli(["global", "install"])).toBe(0);
+  } finally {
+    runResponder = previousRunResponder;
+  }
 
   // All three older Hack files are updated, backed up, and covered by 1 batched prompt
   // (plus the 3 built-in resolver prompts, rather than 3 separate per-file prompts).
@@ -2085,9 +2100,32 @@ test("global install re-run batches older Hack-rendered files into one confirmat
   // (would have been 6 with per-file prompts).
   expect(confirmCalls).toBe(4);
 
-  // dnsmasq restart runs once (one passwordless sudo -n call succeeding with 0), not twice.
+  // dnsmasq restart runs once across the whole install flow, not twice.
   const dnsmasqRestartCalls = runCalls.filter(
     (argv) => argv[0] === "sudo" && argv.includes("dnsmasq")
   );
   expect(dnsmasqRestartCalls).toHaveLength(1);
+
+  // The proxy DNS check runs strictly after dnsmasq is restarted, never before.
+  const restartIndex = timeline.indexOf("dnsmasq-restart");
+  const firstNslookupIndex = timeline.indexOf("nslookup");
+  expect(restartIndex).toBeGreaterThanOrEqual(0);
+  expect(firstNslookupIndex).toBeGreaterThan(restartIndex);
+});
+
+test("global install skips proxy DNS/HTTPS check with one line when macOS resolver setup is declined", async () => {
+  await prepareManagedTools(tempDir!);
+  process.env.HACK_DAEMON_AUTOSTART_DISABLE = "1";
+  pathExistsOverrides.set("/etc/sudoers.d/dance.hack-dns-recovery", true);
+  reachabilityByHost = {
+    [DEFAULT_CADDY_IP]: true,
+    [DEFAULT_HOST_DNS_IP]: true,
+  };
+  confirmResponder = () => false;
+
+  const { runCli } = await import("../src/cli/run.ts");
+  expect(await runCli(["global", "install"])).toBe(0);
+
+  // No premature CoreDNS nslookup runs when resolver setup was declined.
+  expect(execCalls.filter((argv) => argv.includes("nslookup"))).toHaveLength(0);
 });

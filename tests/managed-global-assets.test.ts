@@ -148,6 +148,14 @@ test("classifyGlobalManagedAsset distinguishes missing, unchanged, older-hack, a
   expect(
     classifyGlobalManagedAsset({
       kind: "corefile",
+      existing: NEWER_STATIC_COREFILE.replaceAll("\n", "\r\n"),
+      content: NEWER_STATIC_COREFILE,
+    })
+  ).toBe("unchanged");
+
+  expect(
+    classifyGlobalManagedAsset({
+      kind: "corefile",
       existing: OLDER_STATIC_COREFILE,
       content: NEWER_STATIC_COREFILE,
     })
@@ -157,6 +165,25 @@ test("classifyGlobalManagedAsset distinguishes missing, unchanged, older-hack, a
     classifyGlobalManagedAsset({
       kind: "corefile",
       existing: CUSTOM_COREFILE,
+      content: NEWER_STATIC_COREFILE,
+    })
+  ).toBe("hand-edited");
+
+  // Changing the static proxy IP or match regex must classify as hand-edited.
+  expect(
+    classifyGlobalManagedAsset({
+      kind: "corefile",
+      existing: OLDER_STATIC_COREFILE.replace("172.30.0.2", "10.0.0.5"),
+      content: NEWER_STATIC_COREFILE,
+    })
+  ).toBe("hand-edited");
+  expect(
+    classifyGlobalManagedAsset({
+      kind: "corefile",
+      existing: OLDER_STATIC_COREFILE.replace(
+        "(^|.*\\.)hack\\.?$",
+        "(^|.*\\.)evil\\.hack\\.?$"
+      ),
       content: NEWER_STATIC_COREFILE,
     })
   ).toBe("hand-edited");
@@ -225,6 +252,28 @@ test("classifyGlobalManagedAsset distinguishes missing, unchanged, older-hack, a
     classifyGlobalManagedAsset({
       kind: "config-schema",
       existing: customSchema,
+      content: renderProjectConfigSchemaJson(),
+    })
+  ).toBe("hand-edited");
+
+  const editedPropertySchema = `${JSON.stringify(
+    {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      title: "hack.config.json",
+      type: "object",
+      additionalProperties: true,
+      properties: {
+        name: { type: "string", pattern: "^my-org-" },
+        dev_host: { type: "integer" },
+      },
+    },
+    null,
+    2
+  )}\n`;
+  expect(
+    classifyGlobalManagedAsset({
+      kind: "config-schema",
+      existing: editedPropertySchema,
       content: renderProjectConfigSchemaJson(),
     })
   ).toBe("hand-edited");

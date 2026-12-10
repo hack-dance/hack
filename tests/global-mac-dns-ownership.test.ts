@@ -63,7 +63,32 @@ test("checkMacDnsmasqBrewOwnership warns with exact recovery command when opt, l
     `${prefix}/Cellar/dnsmasq/2.90/sbin/dnsmasq`
   );
   expect(result.message).toContain(
-    `sudo brew services stop dnsmasq && sudo chown -hR "$(id -un):admin" ${prefix}/opt/dnsmasq ${prefix}/var/homebrew/linked/dnsmasq ${prefix}/Cellar/dnsmasq && brew upgrade dnsmasq && sudo brew services start dnsmasq`
+    `sudo brew services stop dnsmasq && sudo chown -hR "$(id -un):admin" ${prefix}/opt/dnsmasq ${prefix}/var/homebrew/linked/dnsmasq ${prefix}/Cellar/dnsmasq && (brew upgrade dnsmasq; sudo brew services start dnsmasq)`
+  );
+});
+
+test("checkMacDnsmasqBrewOwnership warns on Intel Mac layout where /usr/local is root-owned but Cellar is user-owned", async () => {
+  const prefix = "/usr/local";
+  const fs = makeFakeFs({
+    [prefix]: { uid: 0, isDir: true },
+    [`${prefix}/Cellar`]: { uid: 501, isDir: true },
+    [`${prefix}/opt/dnsmasq`]: { uid: 0 },
+    [`${prefix}/Cellar/dnsmasq`]: { uid: 501, isDir: true },
+    [`${prefix}/Cellar/dnsmasq/2.90/sbin/dnsmasq`]: { uid: 0 },
+  });
+
+  const result = await checkMacDnsmasqBrewOwnership({
+    brewPrefix: async () => prefix,
+    ...fs,
+  });
+
+  expect(result.status).toBe("warn");
+  expect(result.message).toContain(`${prefix}/opt/dnsmasq`);
+  expect(result.message).toContain(
+    `${prefix}/Cellar/dnsmasq/2.90/sbin/dnsmasq`
+  );
+  expect(result.message).toContain(
+    `sudo brew services stop dnsmasq && sudo chown -hR "$(id -un):admin" ${prefix}/opt/dnsmasq ${prefix}/Cellar/dnsmasq && (brew upgrade dnsmasq; sudo brew services start dnsmasq)`
   );
 });
 
@@ -71,6 +96,7 @@ test("checkMacDnsmasqBrewOwnership shell-quotes Homebrew prefixes containing spa
   const prefix = "/opt/My Brew";
   const fs = makeFakeFs({
     [prefix]: { uid: 501, isDir: true },
+    [`${prefix}/Cellar`]: { uid: 501, isDir: true },
     [`${prefix}/opt/dnsmasq`]: { uid: 0 },
   });
 
@@ -83,11 +109,12 @@ test("checkMacDnsmasqBrewOwnership shell-quotes Homebrew prefixes containing spa
   expect(result.message).toContain(`'${prefix}/opt/dnsmasq'`);
 });
 
-test("checkMacDnsmasqBrewOwnership returns ok when paths are user-owned, absent, or prefix is root-owned", async () => {
+test("checkMacDnsmasqBrewOwnership returns ok when paths are user-owned, absent, or Homebrew install is root-owned", async () => {
   const userOwned = await checkMacDnsmasqBrewOwnership({
     brewPrefix: async () => "/opt/homebrew",
     ...makeFakeFs({
       "/opt/homebrew": { uid: 501, isDir: true },
+      "/opt/homebrew/Cellar": { uid: 501, isDir: true },
       "/opt/homebrew/opt/dnsmasq": { uid: 501 },
       "/opt/homebrew/var/homebrew/linked/dnsmasq": { uid: 501 },
       "/opt/homebrew/Cellar/dnsmasq": { uid: 501, isDir: true },
@@ -104,20 +131,22 @@ test("checkMacDnsmasqBrewOwnership returns ok when paths are user-owned, absent,
   expect(noBrew.status).toBe("ok");
   expect(noBrew.message).toContain("skipped");
 
-  const rootPrefix = await checkMacDnsmasqBrewOwnership({
+  const rootCellar = await checkMacDnsmasqBrewOwnership({
     brewPrefix: async () => "/opt/homebrew",
     ...makeFakeFs({
       "/opt/homebrew": { uid: 0, isDir: true },
+      "/opt/homebrew/Cellar": { uid: 0, isDir: true },
       "/opt/homebrew/opt/dnsmasq": { uid: 0 },
     }),
   });
-  expect(rootPrefix.status).toBe("ok");
-  expect(rootPrefix.message).toContain("root-owned");
+  expect(rootCellar.status).toBe("ok");
+  expect(rootCellar.message).toContain("root-owned");
 
   const notInstalled = await checkMacDnsmasqBrewOwnership({
     brewPrefix: async () => "/opt/homebrew",
     ...makeFakeFs({
       "/opt/homebrew": { uid: 501, isDir: true },
+      "/opt/homebrew/Cellar": { uid: 501, isDir: true },
     }),
   });
   expect(notInstalled.status).toBe("ok");

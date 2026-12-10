@@ -8,7 +8,7 @@
  * Files that appear hand-edited still ask individually (defaulting to keep)
  * and are also backed up before replacement if confirmed.
  */
-import { isIP } from "node:net";
+import { DEFAULT_CADDY_IP } from "../constants.ts";
 import {
   renderGlobalAlloyConfig,
   renderGlobalLokiConfigYaml,
@@ -74,9 +74,17 @@ const RETIRED_CONFIG_SCHEMA_PROPERTIES: ReadonlySet<string> = new Set([
 ]);
 
 const COREFILE_ANSWER_PATTERN =
-  /^answer\s+"\{\{\s*\.Name\s*\}\}\s+\d+\s+IN\s+A\s+([0-9.]+)"$/;
+  /^answer\s+"\{\{\s*\.Name\s*\}\}\s+(?:30|60)\s+IN\s+A\s+([0-9.]+)"$/;
 const COREFILE_REWRITE_PATTERN = /^rewrite\s+name\s+regex\s+(\S+)\s+caddy$/;
 const COREFILE_MATCH_PATTERN = /^match\s+(\S+)$/;
+const EXACT_HACK_COREFILE_PATTERNS: ReadonlySet<string> = new Set([
+  "(.*)\\.hack(\\..*)?\\.?$",
+  "(.*)\\.hack\\.?$",
+  "(^|.*\\.)hack\\.?$",
+  "((^|.*\\.)hack\\.?$|(^|.*\\.)hack\\.local\\.?$)",
+]);
+const CUSTOM_DOMAIN_COREFILE_PATTERN =
+  /^\(\?:\(\.\*\)\\\.hack\(\\\.\.\*\)\?\\\.\?\|\(\.\*\)\\\.[a-z0-9-]+(?:\\\.[a-z0-9-]+)*\\\.\?\)\$$/;
 
 const LEGACY_ALLOY_V1 = [
   'discovery.docker "local" {',
@@ -168,7 +176,10 @@ function isHackCorefileMatchPattern(pattern: string | undefined): boolean {
   if (!pattern) {
     return false;
   }
-  return pattern.includes("\\.hack") || pattern.includes("\\.)hack");
+  return (
+    EXACT_HACK_COREFILE_PATTERNS.has(pattern) ||
+    CUSTOM_DOMAIN_COREFILE_PATTERN.test(pattern)
+  );
 }
 
 function consumeCorefileDirective(
@@ -207,7 +218,8 @@ function consumeCorefileDirective(
 /**
  * Matches only Hack's own CoreDNS Corefile templates (static-IP with or without
  * the AAAA NODATA block, or dynamic-IP rewrite to `caddy`, with Hack's forwarder
- * and cache settings). Any custom directive or upstream classifies as hand-edited.
+ * and cache settings). Any custom directive, IP, domain regex, or upstream
+ * classifies as hand-edited.
  */
 function isOlderHackCorefile(existing: string): boolean {
   const lines = existing
@@ -257,7 +269,7 @@ function parseTemplateABlock(
       continue;
     }
     const answerLine = COREFILE_ANSWER_PATTERN.exec(line);
-    if (answerLine && isIP(answerLine[1] ?? "") === 4) {
+    if (answerLine && answerLine[1] === DEFAULT_CADDY_IP) {
       sawAnswer = true;
       continue;
     }
@@ -325,19 +337,271 @@ function isOlderHackLokiConfig(existing: string): boolean {
   );
 }
 
+const ALLOWED_SCHEMA_NODE_KEYS: ReadonlySet<string> = new Set([
+  "$schema",
+  "$defs",
+  "$ref",
+  "title",
+  "description",
+  "type",
+  "const",
+  "enum",
+  "properties",
+  "required",
+  "additionalProperties",
+  "items",
+  "minItems",
+  "minimum",
+  "maximum",
+  "minLength",
+  "pattern",
+  "anyOf",
+  "oneOf",
+  "patternProperties",
+  "default",
+  "examples",
+]);
+
+const EXACT_SCHEMA_SCALAR_KEYS = [
+  "type",
+  "const",
+  "minimum",
+  "maximum",
+  "minLength",
+  "minItems",
+  "pattern",
+] as const;
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function isSubsetEnum(existing: unknown, current: unknown): boolean {
+  if (!(Array.isArray(existing) && Array.isArray(current))) {
+    return false;
+  }
+  return existing.every((item) =>
+    current.some((candidate) => jsonValuesEqual(item, candidate))
+  );
+}
+
+function isValidRequiredList(opts: {
+  readonly required: unknown;
+  readonly currentProps: Record<string, unknown> | null;
+  readonly retiredKeys: ReadonlySet<string>;
+}): boolean {
+  if (!Array.isArray(opts.required)) {
+    return false;
+  }
+  return opts.required.every(
+    (entry) =>
+      typeof entry === "string" &&
+      (opts.retiredKeys.has(entry) ||
+        (opts.currentProps !== null && Object.hasOwn(opts.currentProps, entry)))
+  );
+}
+
+function getSchemaBranches(current: Record<string, unknown>): unknown[] | null {
+  if (Array.isArray(current.anyOf)) {
+    return current.anyOf;
+  }
+  if (Array.isArray(current.oneOf)) {
+    return current.oneOf;
+  }
+  return null;
+}
+
+function matchesAnyCurrentBranch(
+  existing: Record<string, unknown>,
+  current: Record<string, unknown>,
+  retiredKeys: ReadonlySet<string>
+): boolean {
+  const branches = getSchemaBranches(current);
+  if (!branches) {
+    return false;
+  }
+  return branches.some(
+    (branch) =>
+      isPlainRecord(branch) && isOlderSchemaNode(existing, branch, retiredKeys)
+  );
+}
+
+function validateSchemaAdditionalProperties(
+  existing: unknown,
+  current: unknown
+): boolean {
+  if (typeof existing === "boolean") {
+    return current === undefined || typeof current === "boolean";
+  }
+  if (isPlainRecord(existing) && isPlainRecord(current)) {
+    return isOlderSchemaNode(existing, current, new Set());
+  }
+  return false;
+}
+
+function validateSchemaPropertiesMap(opts: {
+  readonly existingProps: Record<string, unknown>;
+  readonly currentProps: Record<string, unknown>;
+  readonly retiredKeys: ReadonlySet<string>;
+}): boolean {
+  for (const [key, value] of Object.entries(opts.existingProps)) {
+    if (opts.retiredKeys.has(key)) {
+      if (!isPlainRecord(value)) {
+        return false;
+      }
+      continue;
+    }
+    const currentChild = opts.currentProps[key];
+    if (!(isPlainRecord(value) && isPlainRecord(currentChild))) {
+      return false;
+    }
+    if (!isOlderSchemaNode(value, currentChild, new Set())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateSchemaBranchArray(
+  existing: unknown,
+  current: Record<string, unknown>
+): boolean {
+  if (!Array.isArray(existing)) {
+    return false;
+  }
+  return existing.every(
+    (branch) =>
+      isPlainRecord(branch) &&
+      (isOlderSchemaNode(branch, current, new Set()) ||
+        matchesAnyCurrentBranch(branch, current, new Set()))
+  );
+}
+
+function validateSchemaScalarConstraints(
+  existing: Record<string, unknown>,
+  current: Record<string, unknown>
+): boolean {
+  for (const key of EXACT_SCHEMA_SCALAR_KEYS) {
+    if (
+      existing[key] !== undefined &&
+      !jsonValuesEqual(existing[key], current[key])
+    ) {
+      return false;
+    }
+  }
+  if (
+    existing.enum !== undefined &&
+    !isSubsetEnum(existing.enum, current.enum)
+  ) {
+    return false;
+  }
+  if (
+    existing.additionalProperties !== undefined &&
+    !validateSchemaAdditionalProperties(
+      existing.additionalProperties,
+      current.additionalProperties
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function validateSchemaNestedStructures(
+  existing: Record<string, unknown>,
+  current: Record<string, unknown>,
+  retiredKeys: ReadonlySet<string>
+): boolean {
+  const currentProps = isPlainRecord(current.properties)
+    ? current.properties
+    : null;
+  if (
+    existing.required !== undefined &&
+    !isValidRequiredList({
+      required: existing.required,
+      currentProps,
+      retiredKeys,
+    })
+  ) {
+    return false;
+  }
+  if (existing.properties !== undefined) {
+    if (!(isPlainRecord(existing.properties) && currentProps !== null)) {
+      return false;
+    }
+    if (
+      !validateSchemaPropertiesMap({
+        existingProps: existing.properties,
+        currentProps,
+        retiredKeys,
+      })
+    ) {
+      return false;
+    }
+  }
+  if (existing.items !== undefined) {
+    if (!(isPlainRecord(existing.items) && isPlainRecord(current.items))) {
+      return false;
+    }
+    if (!isOlderSchemaNode(existing.items, current.items, new Set())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isOlderSchemaNode(
+  existing: Record<string, unknown>,
+  current: Record<string, unknown>,
+  retiredKeys: ReadonlySet<string>
+): boolean {
+  for (const key of Object.keys(existing)) {
+    if (!ALLOWED_SCHEMA_NODE_KEYS.has(key)) {
+      return false;
+    }
+  }
+
+  const currentHasBranches = getSchemaBranches(current) !== null;
+  const existingHasBranches = getSchemaBranches(existing) !== null;
+  if (currentHasBranches && !existingHasBranches) {
+    return matchesAnyCurrentBranch(existing, current, retiredKeys);
+  }
+
+  if (!validateSchemaScalarConstraints(existing, current)) {
+    return false;
+  }
+  if (!validateSchemaNestedStructures(existing, current, retiredKeys)) {
+    return false;
+  }
+  if (
+    existing.anyOf !== undefined &&
+    !validateSchemaBranchArray(existing.anyOf, current)
+  ) {
+    return false;
+  }
+  if (
+    existing.oneOf !== undefined &&
+    !validateSchemaBranchArray(existing.oneOf, current)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function expectedSchemaInfo(kind: GlobalManagedAssetKind): {
   readonly title: string;
-  readonly allowedProperties: ReadonlySet<string>;
+  readonly current: Record<string, unknown>;
+  readonly retiredKeys: ReadonlySet<string>;
 } | null {
   let rendered: string;
   let title: string;
-  let extra: ReadonlySet<string> = new Set();
+  let retiredKeys: ReadonlySet<string> = new Set();
 
   switch (kind) {
     case "config-schema":
       rendered = renderProjectConfigSchemaJson();
       title = "hack.config.json";
-      extra = RETIRED_CONFIG_SCHEMA_PROPERTIES;
+      retiredKeys = RETIRED_CONFIG_SCHEMA_PROPERTIES;
       break;
     case "env-schema":
       rendered = renderProjectEnvSchemaJson();
@@ -356,13 +620,13 @@ function expectedSchemaInfo(kind: GlobalManagedAssetKind): {
   }
 
   const parsed: unknown = JSON.parse(rendered);
-  const props =
-    isPlainRecord(parsed) && isPlainRecord(parsed.properties)
-      ? Object.keys(parsed.properties)
-      : [];
+  if (!isPlainRecord(parsed)) {
+    return null;
+  }
   return {
     title,
-    allowedProperties: new Set([...props, ...extra]),
+    current: parsed,
+    retiredKeys,
   };
 }
 
@@ -399,10 +663,8 @@ function isOlderHackSchema(
       return false;
     }
   }
-  for (const propKey of Object.keys(parsed.properties)) {
-    if (!expected.allowedProperties.has(propKey)) {
-      return false;
-    }
+  if (!isOlderSchemaNode(parsed, expected.current, expected.retiredKeys)) {
+    return false;
   }
 
   return normalizeTrailingNewline(existing) === JSON.stringify(parsed, null, 2);
@@ -444,7 +706,10 @@ export function classifyGlobalManagedAsset(opts: {
   if (opts.existing === null) {
     return "missing";
   }
-  if (opts.existing === opts.content) {
+  if (
+    normalizeTrailingNewline(opts.existing) ===
+    normalizeTrailingNewline(opts.content)
+  ) {
     return "unchanged";
   }
   return isOlderHackManagedAsset({

@@ -59,6 +59,7 @@ export const PINNED_VMM_PROVIDER_SOURCE = {
 
 const DOWNLOAD_ATTEMPTS = 4;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
+const DOWNLOAD_RETRY_BASE_DELAY_MS = 5000;
 
 function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -96,31 +97,44 @@ function assertRegularFile(path: string, label: string): void {
   }
 }
 
-async function downloadVerifiedSourceArchive(opts: {
+export async function downloadVerifiedSourceArchive(opts: {
   readonly destination: string;
   readonly url: string;
   readonly expectedSha256: string;
+  readonly timeoutMs?: number;
+  readonly attempts?: number;
+  readonly retryBaseDelayMs?: number;
 }): Promise<string> {
+  const attempts = opts.attempts ?? DOWNLOAD_ATTEMPTS;
+  const timeoutMs = opts.timeoutMs ?? DOWNLOAD_TIMEOUT_MS;
+  const retryBaseDelayMs =
+    opts.retryBaseDelayMs ?? DOWNLOAD_RETRY_BASE_DELAY_MS;
   const tmpPath = `${opts.destination}.part-${process.pid}-${Date.now()}`;
   let lastError: unknown = null;
 
-  for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(
+        new Error(`Download timed out after ${timeoutMs}ms: ${opts.url}`)
+      );
+    }, timeoutMs);
+    let response: Response | null = null;
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
-      let response: Response;
+      let bytes: Uint8Array;
       try {
         response = await fetch(opts.url, {
           redirect: "follow",
           signal: controller.signal,
         });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new Error(`HTTP ${response.status} downloading ${opts.url}`);
+        }
+        bytes = new Uint8Array(await response.arrayBuffer());
       } finally {
         clearTimeout(timer);
       }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} downloading ${opts.url}`);
-      }
-      const bytes = new Uint8Array(await response.arrayBuffer());
       const actualSha = createHash("sha256").update(bytes).digest("hex");
       if (actualSha !== opts.expectedSha256) {
         throw new Error(
@@ -131,20 +145,23 @@ async function downloadVerifiedSourceArchive(opts: {
       renameSync(tmpPath, opts.destination);
       return opts.destination;
     } catch (error) {
+      await response?.body?.cancel().catch(() => undefined);
       rmSync(tmpPath, { force: true });
       lastError = error;
-      if (attempt < DOWNLOAD_ATTEMPTS) {
-        const delayMs = attempt * 5000;
+      if (attempt < attempts) {
+        const delayMs = attempt * retryBaseDelayMs;
         process.stderr.write(
-          `Provider base archive download attempt ${attempt}/${DOWNLOAD_ATTEMPTS} failed (${String(error)}); retrying in ${delayMs / 1000}s\n`
+          `Provider base archive download attempt ${attempt}/${attempts} failed (${String(error)}); retrying in ${delayMs / 1000}s\n`
         );
-        await Bun.sleep(delayMs);
+        if (delayMs > 0) {
+          await Bun.sleep(delayMs);
+        }
       }
     }
   }
 
   throw new Error(
-    `Unable to acquire verified provider base archive after ${DOWNLOAD_ATTEMPTS} attempts: ${String(lastError)}`
+    `Unable to acquire verified provider base archive after ${attempts} attempts: ${String(lastError)}`
   );
 }
 

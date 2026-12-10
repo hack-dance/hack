@@ -1166,6 +1166,21 @@ fn enable_amd64_emulation(
     Ok(())
 }
 
+/// HACK-3388: recover an interrupted first create (`phase == "creating"`, `created == false`,
+/// no provider process and no disks), including a pre-Phase-3 (`next.36`) home left with a
+/// verified `smolvm.db` record before `owner.created` was persisted, so the next `up`
+/// transitions to `initializing` and proceeds straight into fresh creation with no manual cleanup.
+fn recover_interrupted_create_for_up(
+    candidate: &Candidate,
+    owner: &mut Owner,
+    lock: &state::Lock,
+) -> Result<(), CandidateError> {
+    if owner.phase == "creating" && !owner.created && owner.process.is_none() {
+        interrupted::recover(candidate, owner, lock)?;
+    }
+    Ok(())
+}
+
 /// Migrate a stopped pre-Phase-3 (`next.36`) pool's verified `smolvm.db` machine record
 /// into `run/smolvm/hack-vmm/machines/<name>/machine.json` before `hack-vmm machine start`.
 /// Leaves existing `storage.raw` and `overlay.raw` untouched.
@@ -2247,6 +2262,7 @@ fn start_pool_observed(
     }
     // Only a clean stopped selection continues, as a restart of its verified retained disks.
     let mut restart = admission_pool::restart_only(candidate, settled, &owner, &lock)?;
+    recover_interrupted_create_for_up(candidate, &mut owner, &lock)?;
     if ![
         "initializing",
         "stopped",
@@ -3507,7 +3523,10 @@ fn down_observed(
         idle()?;
     }
     let mut owner = Owner::load(candidate)?;
-    let stopped = provider_stopped(&owner.phase, initial.process_alive);
+    let interrupted_create = owner.phase == "creating" && !owner.created && owner.process.is_none();
+    let uncreated_initializing =
+        owner.phase == "initializing" && !owner.created && owner.process.is_none();
+    let stopped = provider_stopped(&owner.phase, initial.process_alive) || uncreated_initializing;
     // Liveness is observed again under the lease: a start that booted the pool after
     // the lease-free `status` above has finished by now and may have left a live run.
     if refuses_live_runs(on_live, &owner.phase, || provider_running(&owner))? {
@@ -3519,7 +3538,7 @@ fn down_observed(
     // (`admission::opening`). It is taken on the unowned basis, which claims nothing about
     // this pool. The stop never waits for it and cannot fail on it: it is settled after the
     // stop, under this lease, if it is back by then.
-    let stop_sample = if stopped {
+    let stop_sample = if stopped || interrupted_create {
         admission::opening::StopSample::NotTaken
     } else {
         let checkout = candidate.checkout.clone();
@@ -3529,16 +3548,25 @@ fn down_observed(
             || admission::opening::Host::now(&admission::opening::System),
         )
     };
+    let release = |owner: &Owner| -> Result<(), CandidateError> {
+        super::hostname_authority::managed::stop(candidate, owner)?;
+        super::publication::release(candidate, &owner.token, None)
+    };
+    // HACK-3388: recover an interrupted first create (`phase == "creating"`, `created == false`,
+    // no provider process and no disks) on `down`, clearing any verified legacy `smolvm.db` or
+    // `hack-vmm` machine record before returning the pool to `initializing`.
+    if interrupted_create {
+        interrupted::recover(candidate, &mut owner, &lock)?;
+        release(&owner)?;
+        memory_return::clear_after_boot_ended(&root(candidate));
+        return status(candidate);
+    }
     // Only stopping a provider reaches the prepared tree. A stopped pool's down executes
     // nothing from it, so a tree changed outside Hack cannot block quiescence; any later
     // start still verifies the tree (see `repair_provider_trees`).
     if !stopped {
         artifact::verify_for_stop(candidate, &owner)?;
     }
-    let release = |owner: &Owner| -> Result<(), CandidateError> {
-        super::hostname_authority::managed::stop(candidate, owner)?;
-        super::publication::release(candidate, &owner.token, None)
-    };
     if stopped {
         release(&owner)?;
         memory_return::clear_after_boot_ended(&root(candidate));

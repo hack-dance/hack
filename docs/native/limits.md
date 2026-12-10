@@ -64,6 +64,15 @@ for other frontend operations.
   allows at most 300 seconds there: a larger value gives `E_CONFIG_INVALID`
   naming the cap, and `config validate` warns. Stop and recovery keep the
   host budget. The Compose backend does not apply it and says so.
+- If a start is cut off before the virtual machine is ready (for example the
+  terminal is closed or the process is killed), the next start stops the
+  half-started virtual machine process and starts a new one. It no longer
+  refuses because a machine looks like it is already running.
+- Hack stops a virtual machine process only when it can prove that it started
+  that process. A process left by an older prerelease may lack that proof. Stop
+  and recovery then ask it to shut down and wait, and refuse with "refusing
+  unverified kill" if it is still running. Wait a moment and run `hack down`
+  again. Do not end the process by hand or delete Hack's state.
 
 ## Not supported yet
 
@@ -152,6 +161,20 @@ Details and the exact checks:
   installed copy lives on the virtual machine's disk) to bring hot reload back,
   or set `HACK_NATIVE_HOT_RELOAD=on` to force it on and accept a slower start
   that may fail; `off` turns it off for any size.
+- **Hot reload skips build caches and dependencies.** Edits on the Mac to any path
+  with one of these folder names in it do not send change notifications into
+  the virtual machine: `.git`, `node_modules`, `.next`, `.turbo`, `.vite`,
+  `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.cache` and `.bun`. Editor swap
+  files and `.DS_Store` are skipped too. The files still reach services after a
+  short delay, but a file watcher inside a service does not see the change.
+  Source and output folders named `build`, `dist` and `target` are not skipped
+  by default. To tune the list per project, add literal rules (one per line, `#`
+  comments allowed) to `.hack/hot-reload-ignore` in the project root, or pass a
+  comma-separated list in `HACK_NATIVE_HOT_RELOAD_SKIP` (applied on top of
+  project files at `hack up`). A bare name matches at any depth (`target`), a
+  path with `/` matches only from the share root (`/build`, `apps/web/dist`),
+  and a leading `!` re-enables hot reload for a matching path (`!.cache/generated`).
+  Changes apply on the next virtual machine start.
 - **The wait before the virtual machine starts.** Before native starts the
   virtual machine it checks the Mac's resources twice, at least one second
   apart. When a check that passed is on record from the last 60 seconds (a

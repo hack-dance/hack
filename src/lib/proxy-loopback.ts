@@ -628,7 +628,7 @@ export function linuxDnsFix(opts: {
 }
 
 /** How the rendered proxy Compose file publishes ports, or null when absent. */
-export async function renderedProxyBind(): Promise<ProxyBindScope | null> {
+async function renderedProxyBind(): Promise<ProxyBindScope | null> {
   const text = await readTextFile(
     resolvePath(
       resolveGlobalHackDir(),

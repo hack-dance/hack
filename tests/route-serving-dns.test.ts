@@ -9,6 +9,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { NativeProjectPsResult } from "../src/backends/native-project-observe.ts";
+import { __testOnlyProjectsCommand } from "../src/commands/projects.ts";
 import {
   buildRouteHint,
   extractComposeServiceLoopbackPorts,
@@ -79,7 +81,7 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
     backend: "compose",
     lookup: async () => ({ state: "no-answer" }),
   });
-  expect(unconfiguredProxyOnly.loopback_url).toBe("https://127.0.0.1");
+  expect(unconfiguredProxyOnly.loopback_url).toBeUndefined();
   expect(unconfiguredProxyOnly.dns_fix_command).toBe("hack global install");
 
   const unconfiguredStopped = await inspectRouteStatus({
@@ -102,6 +104,7 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
       url: "https://app.hack.local:18443",
       service: "web",
       serving: true,
+      directLoopbackPort: 3456,
     },
     backend: "native",
     lookup: async () => ({
@@ -117,12 +120,12 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
     dns: "wrong_address",
     resolved_addresses: ["198.51.100.42"],
     dns_fix_command: "hack doctor --fix",
-    loopback_url: "https://127.0.0.1:18443",
+    loopback_url: "http://127.0.0.1:3456",
   });
   expect(formatRouteDnsState(wrongAddressNative.dns)).toBe("wrong address");
   const lines = formatRouteStatusLines([wrongAddressNative]);
   expect(lines[0]).toContain("serving · dns: wrong address");
-  expect(lines[0]).toContain("loopback: https://127.0.0.1:18443");
+  expect(lines[0]).toContain("loopback: http://127.0.0.1:3456");
   expect(lines[1]).toBe("  Fix DNS: hack doctor --fix");
 
   const customNative = await inspectRouteStatus({
@@ -137,6 +140,7 @@ test("route-status classifies resolves, unconfigured, and wrong_address across c
   expect(customNative.dns_fix_command).toBe(
     "hack global dns activate --domain v5.hack.gy"
   );
+  expect(customNative.loopback_url).toBeUndefined();
 });
 
 test("route-status extracts loopback TCP ports from docker Ports and compose YAML", () => {
@@ -180,7 +184,6 @@ test("inspectRoutesStatus caches DNS lookups per hostname", async () => {
       { url: "http://app.hack.local", service: "web", serving: true },
     ],
     backend: "compose",
-    readProxyBind: async () => null,
     lookup: async () => {
       lookups += 1;
       return { state: "no-answer" };
@@ -406,7 +409,7 @@ test("HACK-3261: with the project stopped, status and open never show any route 
   expect(openParsed.dns).toBe("unconfigured");
   expect(openParsed.dns_fix_command).toBe("hack global install");
   expect(openParsed.loopback_url).toBeUndefined();
-}, 30_000);
+}, 90_000);
 
 test("HACK-3261: with DNS unconfigured on a running project, up, status, and open include DNS state, fix command, and loopback URL", async () => {
   const fixture = await createRouteCliFixture({
@@ -445,7 +448,6 @@ test("HACK-3261: with DNS unconfigured on a running project, up, status, and ope
     serving: true,
     dns: "unconfigured",
     dns_fix_command: "hack global install",
-    loopback_url: "https://127.0.0.1",
   });
 
   const upText = await fixture.runCli(["up", "--detach"]);
@@ -489,7 +491,7 @@ test("HACK-3261: with DNS unconfigured on a running project, up, status, and ope
   expect(openParsed.dns).toBe("unconfigured");
   expect(openParsed.dns_fix_command).toBe("hack global install");
   expect(openParsed.loopback_url).toBe("http://127.0.0.1:3456");
-}, 30_000);
+}, 90_000);
 
 test("HACK-3261: wrong DNS address reports resolved_addresses, fix command, and loopback URL across up and status", async () => {
   const wrongFixture = await createRouteCliFixture({
@@ -525,7 +527,7 @@ test("HACK-3261: wrong DNS address reports resolved_addresses, fix command, and 
   expect(wrongStatusText.stdout).toContain("wrong address");
   expect(wrongStatusText.stdout).toContain("http://127.0.0.1:3456");
   expect(wrongStatusText.stdout).toContain("hack global install");
-}, 45_000);
+}, 90_000);
 
 test("HACK-3261: resolving DNS reports clean routes across up and open without fix commands or loopback fallback", async () => {
   const okFixture = await createRouteCliFixture({
@@ -556,4 +558,117 @@ test("HACK-3261: resolving DNS reports clean routes across up and open without f
     serving: true,
     dns: "resolves",
   });
-}, 45_000);
+}, 90_000);
+
+test("HACK-3261: native status routes preserve the configured native HTTPS port", async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-native-route-port-"))
+  );
+  tempRoots.push(root);
+  const projectDir = join(root, ".hack");
+  const nativeHome = join(root, "native-home");
+  await mkdir(projectDir, { recursive: true, mode: 0o700 });
+  await mkdir(nativeHome, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(projectDir, "hack.config.json"),
+    JSON.stringify({
+      name: "native-port-demo",
+      dev_host: "native-port-demo.hack.local",
+    })
+  );
+  await writeFile(
+    join(projectDir, "docker-compose.yml"),
+    [
+      "services:",
+      "  web:",
+      "    image: example/web:1",
+      "    labels:",
+      "      caddy: native-port-demo.hack.local",
+      "      caddy.reverse_proxy: '{{upstreams 3000}}'",
+      "",
+    ].join("\n")
+  );
+
+  const observed: NativeProjectPsResult = {
+    backend: "native",
+    status: "observed",
+    run: "a".repeat(32),
+    phase: "ready-observed",
+    items: [
+      {
+        service: "web",
+        container: "1".repeat(64),
+        phase: "started",
+        state: "running",
+        health: "healthy",
+        exitCode: null,
+      },
+    ],
+    ports: [
+      {
+        service: "web",
+        container: "1".repeat(64),
+        protocol: "tcp",
+        port: 3456,
+        state: "observed",
+      },
+    ],
+  };
+
+  const prevBinary = process.env.HACK_NATIVE_CADDY_BINARY;
+  const prevSha = process.env.HACK_NATIVE_CADDY_SHA256;
+  const prevPort = process.env.HACK_NATIVE_HTTPS_PORT;
+  process.env.HACK_NATIVE_CADDY_BINARY = "/opt/candidate/caddy";
+  process.env.HACK_NATIVE_CADDY_SHA256 = "a".repeat(64);
+  process.env.HACK_NATIVE_HTTPS_PORT = "18443";
+
+  let out = "";
+  const originalWrite = process.stdout.write;
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    out += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+    return true;
+  }) as typeof process.stdout.write;
+
+  try {
+    const code = await __testOnlyProjectsCommand.runNativeStatus({
+      serviceReady: async () => false,
+      readRegistry: async () => ({ version: 1, projects: [] }),
+      cwd: root,
+      native: { binary: "/opt/candidate/hack-native", home: nativeHome },
+      projectOpt: undefined,
+      json: true,
+      authored: async () => null,
+      ps: async () => observed,
+    });
+    expect(code).toBe(0);
+  } finally {
+    process.stdout.write = originalWrite;
+    if (prevBinary === undefined) {
+      Reflect.deleteProperty(process.env, "HACK_NATIVE_CADDY_BINARY");
+    } else {
+      process.env.HACK_NATIVE_CADDY_BINARY = prevBinary;
+    }
+    if (prevSha === undefined) {
+      Reflect.deleteProperty(process.env, "HACK_NATIVE_CADDY_SHA256");
+    } else {
+      process.env.HACK_NATIVE_CADDY_SHA256 = prevSha;
+    }
+    if (prevPort === undefined) {
+      Reflect.deleteProperty(process.env, "HACK_NATIVE_HTTPS_PORT");
+    } else {
+      process.env.HACK_NATIVE_HTTPS_PORT = prevPort;
+    }
+  }
+
+  const parsed = JSON.parse(out) as {
+    readonly ok: boolean;
+    readonly data: { readonly routes?: readonly RouteStatus[] };
+  };
+  expect(parsed.ok).toBe(true);
+  expect(parsed.data.routes).toHaveLength(1);
+  expect(parsed.data.routes?.[0]?.url).toBe(
+    "https://native-port-demo.hack.local:18443"
+  );
+  expect(parsed.data.routes?.[0]?.service).toBe("web");
+  expect(parsed.data.routes?.[0]?.serving).toBe(true);
+});

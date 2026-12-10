@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
+import { resolveNativeStatusHttpsPort } from "../backends/native-project-settings.ts";
 import {
   type NativeRuntimeSelection,
   resolveNativeRuntimeSelection,
@@ -32,6 +33,7 @@ import {
   resolveGlobalCaddyIp,
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
+import { resolveComposeProjectName } from "../lib/compose-project-name.ts";
 import { readComposeProvider } from "../lib/compose-provider.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
@@ -1511,14 +1513,26 @@ async function inspectNativeStatusRoutes(opts: {
   const composeYaml = await Bun.file(opts.project.composeFile)
     .text()
     .catch(() => "");
-  const devHost = await readProjectDevHost(opts.project);
+  const [devHost, cfg] = await Promise.all([
+    readProjectDevHost(opts.project),
+    readProjectConfig(opts.project).catch(() => null),
+  ]);
+  const projectName = await resolveComposeProjectName({
+    project: opts.project,
+    cfg: cfg ?? undefined,
+  });
+  const httpsPort = await resolveNativeStatusHttpsPort({
+    env: process.env,
+    projectName,
+    projectRoot: opts.project.projectRoot,
+  }).catch(() => null);
   const addresses = composeServiceAddresses({
     composeYaml,
     branch: opts.branch,
     baseHosts: devHost
       ? resolveProjectRouteBaseHosts({ devHost, aliasHost: null })
       : [],
-    httpsPort: null,
+    httpsPort,
   });
   const candidates: RouteCandidate[] = [];
   const seenUrls = new Set<string>();

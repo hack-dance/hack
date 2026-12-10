@@ -6,12 +6,7 @@ import {
   DEFAULT_PROJECT_TLD,
 } from "../constants.ts";
 import { isRecord } from "./guards.ts";
-import type { ProxyBindScope } from "./managed-proxy-compose.ts";
-import {
-  isLoopbackAddress,
-  proxyConnectAddress,
-  renderedProxyBind,
-} from "./proxy-loopback.ts";
+import { isLoopbackAddress } from "./proxy-loopback.ts";
 import { exec } from "./shell.ts";
 
 const WHITESPACE = /\s+/;
@@ -318,14 +313,14 @@ function isLocalHostname(hostname: string): boolean {
 }
 
 /**
- * Build a loopback URL that works right now without DNS: prefers a direct
- * published host loopback port (`http://127.0.0.1:<port>`) when known, else
- * the local proxy/frontend loopback endpoint (`https://127.0.0.1[:<port>]`).
+ * Build a direct loopback URL that works right now without DNS when a serving
+ * container publishes a host loopback TCP port (`http://127.0.0.1:<port>`).
+ * Returns `null` for proxy-only routes because a bare proxy IP loses the TLS
+ * SNI and HTTP Host needed to select the routed application.
  */
 export function buildLoopbackAlternativeUrl(opts: {
   readonly url: string;
   readonly directLoopbackPort?: number | null;
-  readonly proxyConnectHost?: string | null;
 }): string | null {
   const parsed = URL.parse(opts.url);
   if (!(parsed && ["http:", "https:"].includes(parsed.protocol))) {
@@ -335,21 +330,19 @@ export function buildLoopbackAlternativeUrl(opts: {
   if (isLocalHostname(hostname)) {
     return null;
   }
+  if (
+    typeof opts.directLoopbackPort !== "number" ||
+    !Number.isInteger(opts.directLoopbackPort) ||
+    opts.directLoopbackPort < 1 ||
+    opts.directLoopbackPort > 65_535
+  ) {
+    return null;
+  }
   const pathSuffix =
     parsed.pathname === "/" && !parsed.search && !parsed.hash
       ? ""
       : `${parsed.pathname}${parsed.search}${parsed.hash}`;
-  if (
-    typeof opts.directLoopbackPort === "number" &&
-    Number.isInteger(opts.directLoopbackPort) &&
-    opts.directLoopbackPort >= 1 &&
-    opts.directLoopbackPort <= 65_535
-  ) {
-    return `http://127.0.0.1:${opts.directLoopbackPort}${pathSuffix}`;
-  }
-  const host = opts.proxyConnectHost ?? "127.0.0.1";
-  const portSuffix = parsed.port ? `:${parsed.port}` : "";
-  return `${parsed.protocol}//${host}${portSuffix}${pathSuffix}`;
+  return `http://127.0.0.1:${opts.directLoopbackPort}${pathSuffix}`;
 }
 
 async function classifyRouteDns(opts: {
@@ -389,7 +382,6 @@ export async function inspectRouteStatus(opts: {
   readonly route: RouteCandidate;
   readonly backend: "compose" | "native";
   readonly expectedAddresses?: readonly string[] | null;
-  readonly proxyBind?: ProxyBindScope | null;
   readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
 }): Promise<RouteStatus> {
   const parsed = URL.parse(opts.route.url);
@@ -409,16 +401,11 @@ export async function inspectRouteStatus(opts: {
   const fixCommand = dnsNeedsFix
     ? dnsFixCommandForRoute({ hostname: host, backend: opts.backend })
     : undefined;
-  const proxyConnectHost =
-    opts.backend === "compose"
-      ? proxyConnectAddress(opts.proxyBind ?? null)
-      : "127.0.0.1";
   const loopbackUrl =
     dnsNeedsFix && opts.route.serving
       ? (buildLoopbackAlternativeUrl({
           url: opts.route.url,
           directLoopbackPort: opts.route.directLoopbackPort,
-          proxyConnectHost,
         }) ?? undefined)
       : undefined;
 
@@ -437,14 +424,12 @@ export async function inspectRouteStatus(opts: {
 }
 
 /**
- * Inspect a batch of routes, caching DNS lookups per hostname and reading the
- * rendered proxy bind file at most once.
+ * Inspect a batch of routes, caching DNS lookups per hostname.
  */
 export async function inspectRoutesStatus(opts: {
   readonly routes: readonly RouteCandidate[];
   readonly backend: "compose" | "native";
   readonly expectedAddresses?: readonly string[] | null;
-  readonly readProxyBind?: () => Promise<ProxyBindScope | null>;
   readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
 }): Promise<readonly RouteStatus[]> {
   if (opts.routes.length === 0) {
@@ -464,10 +449,6 @@ export async function inspectRoutesStatus(opts: {
     cache.set(key, pending);
     return pending;
   };
-  const proxyBind =
-    opts.backend === "compose"
-      ? await (opts.readProxyBind ?? renderedProxyBind)().catch(() => null)
-      : null;
 
   return await Promise.all(
     opts.routes.map((route) =>
@@ -475,7 +456,6 @@ export async function inspectRoutesStatus(opts: {
         route,
         backend: opts.backend,
         expectedAddresses: opts.expectedAddresses,
-        proxyBind,
         lookup: cachedLookup,
       })
     )

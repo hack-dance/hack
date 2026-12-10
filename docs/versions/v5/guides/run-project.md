@@ -16,6 +16,25 @@ Replace `web` with a declared service. Restarting one service skips the project
 lifecycle; read the [command reference](../../reference/cli.md) before relying on
 hooks or implicit dependencies. Check the app after a restart.
 
+### Route serving and DNS status
+
+`hack up`, `hack status`, and `hack open` report whether each route is currently
+serving (`serving` / `not serving`) and whether its hostname resolves locally
+(`resolves`, `unconfigured`, or `wrong address`).
+
+- When DNS is `unconfigured` or `wrong address`, output includes the single
+  command to repair it (`hack global install` on Compose, `hack doctor --fix`
+  for built-in native domains, or `hack global dns activate --domain <suffix>`
+  for custom native domains) and, when a serving container publishes a direct
+  loopback TCP port, a working `http://127.0.0.1:<port>` loopback URL.
+- Stopped projects never mark routes as serving and omit loopback URLs.
+  `hack open` warns without launching a browser when the target route is not
+  serving; in headless environments, `hack open` still writes only the URL to
+  stdout and prints route notes to stderr.
+- `--json` includes structured `routes` entries on `up` and `status` and
+  route fields (`serving`, `dns`, and when applicable `resolved_addresses`,
+  `dns_fix_command`, `loopback_url`, `hint`) on `open`.
+
 ## Read logs
 
 ```sh

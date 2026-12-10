@@ -180,6 +180,7 @@ function cellarVersionFromPath(path: string): string | null {
 export type HackVersionProber = (opts: {
   readonly path: string;
   readonly realpath: string;
+  readonly pathEnv?: string;
 }) => Promise<string | null>;
 
 async function isSafeToProbeBinary(
@@ -251,16 +252,31 @@ async function resolveBinaryVersion(opts: {
   readonly currentVersion: string;
   readonly cache: Map<string, string | null>;
   readonly probe: HackVersionProber;
+  readonly pathEnv?: string;
+  readonly defaultPathEnv?: string;
 }): Promise<string | null> {
-  if (opts.currentCliRealpath && opts.realpath === opts.currentCliRealpath) {
-    opts.cache.set(opts.realpath, opts.currentVersion);
+  const hasDistinctPath =
+    opts.pathEnv !== undefined && opts.pathEnv !== opts.defaultPathEnv;
+  const cacheKey = hasDistinctPath
+    ? `${opts.realpath}\0PATH=${opts.pathEnv}`
+    : opts.realpath;
+  if (
+    !hasDistinctPath &&
+    opts.currentCliRealpath &&
+    opts.realpath === opts.currentCliRealpath
+  ) {
+    opts.cache.set(cacheKey, opts.currentVersion);
     return opts.currentVersion;
   }
-  if (opts.cache.has(opts.realpath)) {
-    return opts.cache.get(opts.realpath) ?? null;
+  if (opts.cache.has(cacheKey)) {
+    return opts.cache.get(cacheKey) ?? null;
   }
-  const probed = await opts.probe({ path: opts.path, realpath: opts.realpath });
-  opts.cache.set(opts.realpath, probed);
+  const probed = await opts.probe({
+    path: opts.path,
+    realpath: opts.realpath,
+    ...(opts.pathEnv !== undefined ? { pathEnv: opts.pathEnv } : {}),
+  });
+  opts.cache.set(cacheKey, probed);
   return probed;
 }
 
@@ -863,7 +879,7 @@ function extractCommandFromServerEntry(
       );
     }
   }
-  return { command, bare: false };
+  return buildExtractedMcpCommand(command, envPath);
 }
 
 function extractClaudeProjectCommand(opts: {
@@ -937,12 +953,13 @@ async function resolveMcpBinaryVersion(opts: {
   readonly allowProbe: boolean;
   readonly path: string;
   readonly resolved: string;
+  readonly pathOverride?: string;
   readonly binaries: HackBinariesInspection;
   readonly cache: Map<string, string | null>;
   readonly probe: HackVersionProber;
 }): Promise<string | null> {
   // Never execute binaries specified by repository-controlled project configs;
-  // reuse cached PATH/hack-home versions or pure Cellar path parsing only.
+  // reuse cached PATH/hack-home versions (only when PATH matches) or pure Cellar path parsing.
   if (opts.allowProbe) {
     return await resolveBinaryVersion({
       path: opts.path,
@@ -951,9 +968,16 @@ async function resolveMcpBinaryVersion(opts: {
       currentVersion: opts.binaries.currentVersion,
       cache: opts.cache,
       probe: opts.probe,
+      ...(opts.pathOverride !== undefined
+        ? { pathEnv: opts.pathOverride }
+        : {}),
+      defaultPathEnv: opts.binaries.pathEnv,
     });
   }
-  if (opts.cache.has(opts.resolved)) {
+  const hasDistinctPath =
+    opts.pathOverride !== undefined &&
+    opts.pathOverride !== opts.binaries.pathEnv;
+  if (!hasDistinctPath && opts.cache.has(opts.resolved)) {
     return opts.cache.get(opts.resolved) ?? null;
   }
   return cellarVersionFromPath(opts.resolved);
@@ -998,6 +1022,7 @@ async function resolveFirstHackOnOverridePath(opts: {
       allowProbe: opts.allowProbe,
       path: candidate,
       resolved,
+      pathOverride: opts.pathOverride,
       binaries: opts.binaries,
       cache: opts.cache,
       probe: opts.probe,
@@ -1137,6 +1162,9 @@ async function evaluateMcpCommandEntry(opts: {
     allowProbe: opts.target.allowProbe,
     path: expanded,
     resolved,
+    ...(opts.extracted.pathOverride !== undefined
+      ? { pathOverride: opts.extracted.pathOverride }
+      : {}),
     binaries: opts.binaries,
     cache: opts.cache,
     probe: opts.probe,
@@ -1345,7 +1373,7 @@ export async function checkMcpHackConfigs(opts: {
     ((probeOpts) =>
       defaultProbeHackVersion({
         ...probeOpts,
-        pathEnv: opts.binaries.pathEnv,
+        pathEnv: probeOpts.pathEnv ?? opts.binaries.pathEnv,
         userHome: opts.binaries.userHome,
       }));
 

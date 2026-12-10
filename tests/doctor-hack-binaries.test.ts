@@ -810,3 +810,90 @@ test("checkMcpHackConfigs warns on directory or non-executable MCP targets witho
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("checkMcpHackConfigs probes wrapper executables with the MCP PATH override instead of reusing ambient PATH cache", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-mcp-probe-path-"));
+  try {
+    const userHome = join(root, "home");
+    const wrapperDir = join(root, "wrapper-bin");
+    const currentHelperDir = join(root, "current-helper");
+    const olderHelperDir = join(root, "older-helper");
+
+    await mkdir(wrapperDir, { recursive: true });
+    await mkdir(currentHelperDir, { recursive: true });
+    await mkdir(olderHelperDir, { recursive: true });
+    await mkdir(join(userHome, ".cursor"), { recursive: true });
+    await mkdir(join(userHome, ".codex"), { recursive: true });
+
+    await writeFile(
+      join(currentHelperDir, "hack-helper"),
+      "#!/bin/sh\nprintf 'hack 0.5.0\\n'\n",
+      { mode: 0o755 }
+    );
+    await writeFile(
+      join(olderHelperDir, "hack-helper"),
+      "#!/bin/sh\nprintf 'hack 0.4.0\\n'\n",
+      { mode: 0o755 }
+    );
+    const wrapperPath = join(wrapperDir, "hack");
+    await writeFile(wrapperPath, '#!/bin/sh\nexec hack-helper "$@"\n', {
+      mode: 0o755,
+    });
+
+    const ambientPath = [wrapperDir, currentHelperDir, "/usr/bin", "/bin"].join(
+      delimiter
+    );
+    const overridePath = [wrapperDir, olderHelperDir, "/usr/bin", "/bin"].join(
+      delimiter
+    );
+
+    // Bare hack with env.PATH override selects the same wrapper file, which resolves older hack-helper via PATH.
+    await writeFile(
+      join(userHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          hack: {
+            command: "hack",
+            args: ["mcp", "serve"],
+            env: { PATH: overridePath },
+          },
+        },
+      })
+    );
+    // Explicit wrapper path with env.PATH override also must run with overridePath.
+    await writeFile(
+      join(userHome, ".codex", "config.toml"),
+      [
+        "[mcp_servers.hack]",
+        `command = ${JSON.stringify(wrapperPath)}`,
+        'args = ["mcp", "serve"]',
+        "[mcp_servers.hack.env]",
+        `PATH = ${JSON.stringify(overridePath)}`,
+        "",
+      ].join("\n")
+    );
+
+    const binaries = await inspectHackBinaries({
+      path: ambientPath,
+      hackHome: join(root, "hack-home"),
+      userHome,
+      currentVersion: "0.5.0",
+      currentCliPath: join(root, "other-current-cli"),
+    });
+    expect(binaries.check.status).toBe("ok");
+    expect(binaries.report.pathBinaries[0]?.version).toBe("0.5.0");
+
+    // Use the real default prober (no mock probeVersion) so PATH propagation is verified end to end.
+    const mcpResult = await checkMcpHackConfigs({ binaries });
+    expect(mcpResult.status).toBe("warn");
+    expect(mcpResult.message).toContain("MCP config points to older hack:");
+    expect(mcpResult.message).toContain("0.4.0");
+    expect(mcpResult.mcpConfig.entries).toHaveLength(2);
+    for (const entry of mcpResult.mcpConfig.entries) {
+      expect(entry.resolvedVersion).toBe("0.4.0");
+      expect(entry.older).toBe(true);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -733,3 +733,80 @@ test("checkMcpHackConfigs honors MCP server env.PATH and env-arg PATH overrides 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("checkMcpHackConfigs warns on directory or non-executable MCP targets without probing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-doctor-mcp-nonexec-"));
+  try {
+    const userHome = join(root, "home");
+    const projectRoot = join(root, "repo");
+    const currentBinDir = join(root, "current-bin");
+    const targetDir = join(root, "some-dir");
+    const userNonExec = join(root, "user-nonexec-hack");
+    const repoNonExec = join(root, "repo-nonexec-hack");
+
+    const currentBin = await writeFakeHackBinary({
+      dir: currentBinDir,
+      version: "0.5.0",
+    });
+    await mkdir(targetDir, { recursive: true });
+    await writeFile(userNonExec, "#!/bin/sh\necho 0.5.0\n", { mode: 0o644 });
+    await writeFile(repoNonExec, "#!/bin/sh\necho 0.5.0\n", { mode: 0o644 });
+    await mkdir(join(userHome, ".cursor"), { recursive: true });
+    await mkdir(join(userHome, ".codex"), { recursive: true });
+    await mkdir(projectRoot, { recursive: true });
+
+    await writeFile(
+      join(userHome, ".cursor", "mcp.json"),
+      JSON.stringify({
+        mcpServers: { hack: { command: targetDir, args: ["mcp", "serve"] } },
+      })
+    );
+    await writeFile(
+      join(userHome, ".codex", "config.toml"),
+      [
+        "[mcp_servers.hack]",
+        `command = ${JSON.stringify(userNonExec)}`,
+        'args = ["mcp", "serve"]',
+        "",
+      ].join("\n")
+    );
+    await writeFile(
+      join(projectRoot, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: { hack: { command: repoNonExec, args: ["mcp", "serve"] } },
+      })
+    );
+
+    const probedPaths: string[] = [];
+    const binaries = await inspectHackBinaries({
+      path: currentBinDir,
+      hackHome: join(root, "hack-home"),
+      userHome,
+      currentVersion: "0.5.0",
+      currentCliPath: currentBin,
+    });
+    expect(binaries.check.status).toBe("ok");
+
+    const mcpResult = await checkMcpHackConfigs({
+      binaries,
+      projectRoot,
+      probeVersion: async (probeOpts) => {
+        probedPaths.push(probeOpts.realpath);
+        return "0.5.0";
+      },
+    });
+
+    expect(mcpResult.status).toBe("warn");
+    expect(mcpResult.message).toContain(
+      "MCP config points to a non-executable hack target:"
+    );
+    expect(probedPaths).toEqual([]);
+    expect(mcpResult.mcpConfig.entries).toHaveLength(3);
+    for (const entry of mcpResult.mcpConfig.entries) {
+      expect(entry.notExecutable).toBe(true);
+      expect(entry.missing).toBeUndefined();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

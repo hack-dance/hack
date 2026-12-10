@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, open, realpath, stat } from "node:fs/promises";
+import { access, lstat, open, realpath, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { resolveExecutingCliPath } from "../daemon/executing-cli.ts";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
@@ -42,6 +42,7 @@ export type McpConfigEntryCheck = {
   readonly resolvedVersion?: string | null;
   readonly older?: boolean;
   readonly missing?: boolean;
+  readonly notExecutable?: boolean;
 };
 
 export type McpConfigReport = {
@@ -958,6 +959,19 @@ async function resolveMcpBinaryVersion(opts: {
   return cellarVersionFromPath(opts.resolved);
 }
 
+async function isExecutableRegularFile(targetPath: string): Promise<boolean> {
+  const info = await stat(targetPath).catch(() => null);
+  if (!info?.isFile() || (info.mode & 0o111) === 0) {
+    return false;
+  }
+  try {
+    await access(targetPath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveFirstHackOnOverridePath(opts: {
   readonly pathOverride: string;
   readonly allowProbe: boolean;
@@ -973,8 +987,7 @@ async function resolveFirstHackOnOverridePath(opts: {
   const directories = opts.pathOverride.split(delimiter).filter(isAbsolute);
   for (const dir of directories) {
     const candidate = join(dir, "hack");
-    const info = await stat(candidate).catch(() => null);
-    if (!info?.isFile() || (info.mode & 0o111) === 0) {
+    if (!(await isExecutableRegularFile(candidate))) {
       continue;
     }
     const resolved = await realpath(candidate).catch(() => null);
@@ -1102,6 +1115,24 @@ async function evaluateMcpCommandEntry(opts: {
       },
     };
   }
+  if (!(await isExecutableRegularFile(resolved))) {
+    return {
+      hasPathOverride: false,
+      entry: {
+        client: opts.target.client,
+        scope: opts.extracted.scope,
+        path: displayConfigPath,
+        command: formatDoctorBinaryPath(expanded, userHome, userHomeRealpath),
+        bare: false,
+        resolvedPath: formatDoctorBinaryPath(
+          resolved,
+          userHome,
+          userHomeRealpath
+        ),
+        notExecutable: true,
+      },
+    };
+  }
   const version = await resolveMcpBinaryVersion({
     allowProbe: opts.target.allowProbe,
     path: expanded,
@@ -1175,6 +1206,9 @@ function formatMcpConfigCheckOutcome(opts: {
     .filter((entry) => entry.older === true)
     .map((entry) => entry.path);
   const missingEntries = entries.filter((entry) => entry.missing === true);
+  const notExecutableEntries = entries.filter(
+    (entry) => entry.notExecutable === true
+  );
 
   const report: McpConfigReport = {
     entries,
@@ -1216,6 +1250,14 @@ function formatMcpConfigCheckOutcome(opts: {
       .map((entry) => `${entry.path} -> ${entry.command}`)
       .join(", ");
     warnings.push(`MCP config points to a missing hack binary: ${desc}.`);
+  }
+  if (notExecutableEntries.length > 0) {
+    const desc = notExecutableEntries
+      .map((entry) => `${entry.path} -> ${entry.command}`)
+      .join(", ");
+    warnings.push(
+      `MCP config points to a non-executable hack target: ${desc}.`
+    );
   }
 
   const firstPathBinary = opts.binaries.pathBinaries[0];

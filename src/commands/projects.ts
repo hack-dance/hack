@@ -73,6 +73,7 @@ import {
   findMissingWorktreeRecords,
   getDefaultAutostartGlobal,
   type MissingWorktreeRecord,
+  pruneMissingTempRootProjects,
   type RegisteredProject,
   readProjectsRegistry,
   removeProjectsById,
@@ -901,7 +902,11 @@ async function runProjects(opts: {
       autoRegisterRuntimeHackProjects({ runtime: runtime.runtime })
     );
   }
-  const registry = await profiler.measure("registry_ms", readProjectsRegistry);
+  const registry = await profiler.measure("registry_ms", async () =>
+    opts.observe
+      ? await readProjectsRegistry()
+      : (await pruneMissingTempRootProjects()).registry
+  );
   const cwdProjectFilter =
     branch && !filter && opts.cwd
       ? await resolveCwdProjectFilter({

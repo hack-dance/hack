@@ -387,7 +387,7 @@ impl BootstrapOps for OsBootstrap {
         let target = CString::new(guest_path.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let fstype = CString::new("virtiofs").expect("static string contains no NUL");
-        let flags: libc::c_ulong = if readonly { libc::MS_RDONLY } else { 0 };
+        let flags: libc::c_ulong = virtiofs_mount_flags(readonly);
         // SAFETY: `source`, `target`, and `fstype` are valid NUL-terminated C strings for the
         // duration of `mount(2)`, and `data` is null (virtiofs accepts no extra mount data).
         let rc = unsafe {
@@ -442,10 +442,16 @@ impl BootstrapOps for OsBootstrap {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let fs_cstr =
             CString::new(fstype).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let flags: libc::c_ulong = if readonly { libc::MS_RDONLY } else { 0 };
+        if fstype == "ext4"
+            && !readonly
+            && matches!(guest_path.to_str(), Some("/storage" | "/overlay"))
+        {
+            maybe_grow_unmounted_ext4(device);
+        }
+        let flags: libc::c_ulong = disk_mount_flags(fstype, guest_path, readonly);
         // SAFETY: `source`, `target`, and `fs_cstr` are valid NUL-terminated C strings for the
         // duration of `mount(2)`, and `data` is null.
-        let rc = unsafe {
+        let mut rc = unsafe {
             libc::mount(
                 source.as_ptr(),
                 target.as_ptr(),
@@ -454,7 +460,47 @@ impl BootstrapOps for OsBootstrap {
                 std::ptr::null(),
             )
         };
+        if rc != 0 && fstype == "ext4" && !readonly {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                // Fresh sparse disk image with no ext4 superblock yet (e.g. Research 4 GiB disk):
+                // format it once with `mkfs.ext4`, preserving the overlay label when mounting `/overlay`.
+                let mkfs = select_existing_tool(MKFS_EXT4_PATHS).unwrap_or("/sbin/mkfs.ext4");
+                let mut cmd = std::process::Command::new(mkfs);
+                cmd.arg("-F").arg("-q");
+                if guest_path == Path::new("/overlay") {
+                    cmd.arg("-L").arg("smolvm-overlay");
+                }
+                cmd.arg(device);
+                if cmd.status().is_ok_and(|s| s.success()) {
+                    // SAFETY: `sync(2)` takes no pointer arguments and flushes the new superblock.
+                    unsafe {
+                        libc::sync();
+                    }
+                    // SAFETY: pointers remain valid C strings for `mount(2)`.
+                    rc = unsafe {
+                        libc::mount(
+                            source.as_ptr(),
+                            target.as_ptr(),
+                            fs_cstr.as_ptr(),
+                            flags,
+                            std::ptr::null(),
+                        )
+                    };
+                }
+            }
+        }
         if rc == 0 {
+            if fstype == "ext4" && !readonly {
+                if guest_path == Path::new("/overlay") {
+                    let _ = fs::create_dir_all(guest_path.join("upper"));
+                    let _ = fs::create_dir_all(guest_path.join("work"));
+                }
+                // SAFETY: `sync(2)` flushes superblock/directory metadata to host disk image.
+                unsafe {
+                    libc::sync();
+                }
+            }
             return Ok(());
         }
         let err = io::Error::last_os_error();
@@ -530,6 +576,9 @@ impl BootstrapOps for OsBootstrap {
     fn register_rosetta(&self, binfmt_path: &Path) -> io::Result<()> {
         use std::ffi::CString;
 
+        if !binfmt_path.exists() && binfmt_path.starts_with("/mnt/rosetta") {
+            let _ = self.mount_virtiofs("rosetta", Path::new("/mnt/rosetta"), true);
+        }
         let meta = fs::metadata(binfmt_path)?;
         if !meta.is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -586,6 +635,154 @@ impl BootstrapOps for OsBootstrap {
             Path::new(DEFAULT_OWNER_TOKEN_PATH),
             Path::new(INITRAMFS_OWNER_TOKEN_PATH),
         )
+    }
+}
+
+/// Candidate guest paths for `mkfs.ext4` (Alpine installs it under `/sbin`, Debian/merged-usr under `/usr/sbin`).
+#[cfg(target_os = "linux")]
+const MKFS_EXT4_PATHS: &[&str] = &["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4"];
+/// Candidate guest paths for `e2fsck`.
+#[cfg(target_os = "linux")]
+const E2FSCK_PATHS: &[&str] = &["/sbin/e2fsck", "/usr/sbin/e2fsck"];
+/// Candidate guest paths for `resize2fs` (Alpine `e2fsprogs-extra` installs it under `/usr/sbin`).
+#[cfg(target_os = "linux")]
+const RESIZE2FS_PATHS: &[&str] = &["/usr/sbin/resize2fs", "/sbin/resize2fs"];
+
+#[cfg(target_os = "linux")]
+type MountFlags = libc::c_ulong;
+#[cfg(all(not(target_os = "linux"), test))]
+type MountFlags = u64;
+
+#[cfg(target_os = "linux")]
+const LINUX_MS_RDONLY: MountFlags = libc::MS_RDONLY;
+#[cfg(all(not(target_os = "linux"), test))]
+const LINUX_MS_RDONLY: MountFlags = 1;
+
+#[cfg(target_os = "linux")]
+const LINUX_MS_NOATIME: MountFlags = libc::MS_NOATIME;
+#[cfg(all(not(target_os = "linux"), test))]
+const LINUX_MS_NOATIME: MountFlags = 1024;
+
+#[cfg(target_os = "linux")]
+const LINUX_MS_NODIRATIME: MountFlags = libc::MS_NODIRATIME;
+#[cfg(all(not(target_os = "linux"), test))]
+const LINUX_MS_NODIRATIME: MountFlags = 2048;
+
+/// Compute Linux `mount(2)` flags for virtiofs shares.
+///
+/// Always enables `MS_NOATIME | MS_NODIRATIME` to suppress redundant FUSE `SETATTR`
+/// atime writes on read-heavy workloads (`bun install`, file scans), plus `MS_RDONLY`
+/// when the share is read-only.
+#[cfg(any(target_os = "linux", test))]
+const fn virtiofs_mount_flags(readonly: bool) -> MountFlags {
+    let mut flags = LINUX_MS_NOATIME | LINUX_MS_NODIRATIME;
+    if readonly {
+        flags |= LINUX_MS_RDONLY;
+    }
+    flags
+}
+
+/// Compute Linux `mount(2)` flags for block-device mounts.
+///
+/// Adds `MS_NOATIME` for writable ext4 `/storage` and `/overlay` volumes to avoid
+/// unnecessary journal/inode metadata writes on reads.
+#[cfg(any(target_os = "linux", test))]
+fn disk_mount_flags(fstype: &str, guest_path: &Path, readonly: bool) -> MountFlags {
+    let mut flags: MountFlags = if readonly { LINUX_MS_RDONLY } else { 0 };
+    if fstype == "ext4" && !readonly && matches!(guest_path.to_str(), Some("/storage" | "/overlay"))
+    {
+        flags |= LINUX_MS_NOATIME;
+    }
+    flags
+}
+
+/// Return the first candidate tool path that exists on disk as a file or symlink to a file.
+#[cfg(any(target_os = "linux", test))]
+fn select_existing_tool<'a>(candidates: &'a [&'a str]) -> Option<&'a str> {
+    candidates.iter().copied().find(|p| Path::new(p).is_file())
+}
+
+/// Return true when a filesystem's total size is more than 5% smaller than its backing
+/// block device (for example, a 512 MiB template superblock on a 10 GiB or 32 GiB raw image).
+#[cfg(any(target_os = "linux", test))]
+const fn filesystem_needs_growth(fs_total_bytes: u64, dev_bytes: u64) -> bool {
+    dev_bytes > 0 && fs_total_bytes < dev_bytes.saturating_sub(dev_bytes / 20)
+}
+
+/// Parse total ext4 filesystem bytes from a 1024-byte superblock slice (device offset 1024).
+///
+/// Returns `None` if the superblock magic (`0xEF53`) does not match or the block size shift is invalid.
+#[cfg(any(target_os = "linux", test))]
+fn parse_ext4_superblock_bytes(sb: &[u8; 1024]) -> Option<u64> {
+    const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+    const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+
+    let magic = u16::from_le_bytes([sb[0x38], sb[0x39]]);
+    if magic != EXT4_SUPER_MAGIC {
+        return None;
+    }
+    let blocks_lo = u32::from_le_bytes([sb[0x04], sb[0x05], sb[0x06], sb[0x07]]);
+    let log_block_size = u32::from_le_bytes([sb[0x18], sb[0x19], sb[0x1a], sb[0x1b]]);
+    if log_block_size > 6 {
+        return None;
+    }
+    let block_size = 1024u64 << log_block_size;
+    let feature_incompat = u32::from_le_bytes([sb[0x60], sb[0x61], sb[0x62], sb[0x63]]);
+    let blocks_hi = if (feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0 {
+        u32::from_le_bytes([sb[0x150], sb[0x151], sb[0x152], sb[0x153]])
+    } else {
+        0
+    };
+    let total_blocks = ((blocks_hi as u64) << 32) | (blocks_lo as u64);
+    total_blocks.checked_mul(block_size)
+}
+
+#[cfg(target_os = "linux")]
+fn read_ext4_superblock_bytes(device: &Path) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(device).ok()?;
+    file.seek(SeekFrom::Start(1024)).ok()?;
+    let mut sb = [0u8; 1024];
+    file.read_exact(&mut sb).ok()?;
+    parse_ext4_superblock_bytes(&sb)
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_grow_unmounted_ext4(device: &Path) {
+    let Some(fs_bytes) = read_ext4_superblock_bytes(device) else {
+        return;
+    };
+    let Some(dev_name) = device.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let sys_size_path = Path::new("/sys/block").join(dev_name).join("size");
+    let Ok(raw_sectors) = read_bounded(&sys_size_path, 64) else {
+        return;
+    };
+    let Ok(sectors) = raw_sectors.trim().parse::<u64>() else {
+        return;
+    };
+    let dev_bytes = sectors.saturating_mul(512);
+    if !filesystem_needs_growth(fs_bytes, dev_bytes) {
+        return;
+    }
+    let Some(resize2fs) = select_existing_tool(RESIZE2FS_PATHS) else {
+        return;
+    };
+    if let Some(e2fsck) = select_existing_tool(E2FSCK_PATHS) {
+        // Offline resize2fs requires a clean filesystem; -p repairs journal/orphans non-interactively.
+        let _ = std::process::Command::new(e2fsck)
+            .arg("-p")
+            .arg(device)
+            .status();
+    }
+    let _ = std::process::Command::new(resize2fs)
+        .arg("-f")
+        .arg(device)
+        .status();
+    // SAFETY: `sync(2)` flushes updated ext4 superblock/GDT to the host disk image.
+    unsafe {
+        libc::sync();
     }
 }
 
@@ -831,5 +1028,84 @@ space\\040tag /mnt/my\\040share virtiofs rw 0 0
         assert_eq!(INITRAMFS_OWNER_TOKEN_PATH, "/etc/hack-owner");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext4_growth_detection_and_tool_lookup_handle_template_and_resized_disks() {
+        let mib = 1024 * 1024;
+        let gib = 1024 * mib;
+        // 512 MiB template on 32 GiB storage / 10 GiB overlay must grow.
+        assert!(filesystem_needs_growth(512 * mib, 32 * gib));
+        assert!(filesystem_needs_growth(512 * mib, 10 * gib));
+        // 20 GiB filesystem grown to 32 GiB must grow.
+        assert!(filesystem_needs_growth(20 * gib, 32 * gib));
+        // Already-resized ext4 (~98% usable after metadata overhead) must skip resize2fs.
+        assert!(!filesystem_needs_growth(31 * gib + 400 * mib, 32 * gib));
+        assert!(!filesystem_needs_growth(9 * gib + 700 * mib, 10 * gib));
+        assert!(!filesystem_needs_growth(0, 0));
+
+        let dir = std::env::temp_dir().join(format!(
+            "hack-vm-agent-tool-lookup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("resize2fs");
+        let missing = dir.join("missing");
+        fs::write(&existing, b"").unwrap();
+        let missing_str = missing.to_str().unwrap();
+        let existing_str = existing.to_str().unwrap();
+        assert_eq!(
+            select_existing_tool(&[missing_str, existing_str]),
+            Some(existing_str)
+        );
+        assert_eq!(select_existing_tool(&[missing_str]), None);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Superblock parser: invalid magic returns None; 512 MiB (131072 * 4 KiB) parses cleanly.
+        let mut sb = [0u8; 1024];
+        assert_eq!(parse_ext4_superblock_bytes(&sb), None);
+        sb[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[0x04..0x08].copy_from_slice(&131_072u32.to_le_bytes());
+        sb[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes()); // 1024 << 2 = 4096
+        assert_eq!(parse_ext4_superblock_bytes(&sb), Some(512 * mib));
+        // 64-bit feature enables high 32-bit block count.
+        sb[0x60..0x64].copy_from_slice(&0x0080u32.to_le_bytes());
+        sb[0x150..0x154].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_ext4_superblock_bytes(&sb),
+            Some(((1u64 << 32) | 131_072u64) * 4096)
+        );
+    }
+
+    #[test]
+    fn mount_flags_include_noatime_for_virtiofs_and_ext4_storage_overlay() {
+        assert_eq!(
+            virtiofs_mount_flags(false),
+            LINUX_MS_NOATIME | LINUX_MS_NODIRATIME
+        );
+        assert_eq!(
+            virtiofs_mount_flags(true),
+            LINUX_MS_NOATIME | LINUX_MS_NODIRATIME | LINUX_MS_RDONLY
+        );
+
+        assert_eq!(
+            disk_mount_flags("ext4", Path::new("/storage"), false),
+            LINUX_MS_NOATIME
+        );
+        assert_eq!(
+            disk_mount_flags("ext4", Path::new("/overlay"), false),
+            LINUX_MS_NOATIME
+        );
+        assert_eq!(
+            disk_mount_flags("ext4", Path::new("/storage"), true),
+            LINUX_MS_RDONLY
+        );
+        assert_eq!(disk_mount_flags("ext4", Path::new("/mnt/other"), false), 0);
+        assert_eq!(
+            disk_mount_flags("erofs", Path::new("/mnt/erofs"), true),
+            LINUX_MS_RDONLY
+        );
     }
 }

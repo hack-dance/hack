@@ -71,6 +71,10 @@ impl DiskFormat {
     }
 }
 
+/// Flag bit for `krun_add_vsock`: enable TSI (Transparent Socket Impersonation)
+/// hijacking for `AF_INET` TCP/UDP sockets so the guest has outbound networking.
+pub const KRUN_TSI_HIJACK_INET: u32 = 1 << 0;
+
 /// Flag bit for `krun_set_live_resize`: enable live vCPU hotplug growth (up to 16 vCPUs).
 ///
 /// Exported by Hack's patched `smol-machines/libkrun` (`int32_t krun_set_live_resize(uint32_t ctx_id, uint32_t flags)`).
@@ -142,8 +146,10 @@ pub const OPTIONAL_SYMBOLS: &[&str] = &[
     "krun_set_root_disk_remount",
     "krun_add_disk2",
     "krun_add_virtiofs2",
+    "krun_add_virtiofs3",
     "krun_add_vsock",
     "krun_add_vsock_port",
+    "krun_set_egress_policy",
     "krun_set_env",
     "krun_get_max_vcpus",
     "krun_get_shutdown_eventfd",
@@ -377,6 +383,30 @@ pub trait KrunApi: Send + Sync {
         false
     }
 
+    /// Return true when the loaded `libkrun` library exports `krun_add_virtiofs3`.
+    fn supports_add_virtiofs3(&self) -> bool {
+        false
+    }
+
+    /// Attach a virtio-fs host directory share with explicit DAX window size
+    /// (`shm_size`, pass `0` on arm64) and hypervisor-enforced `read_only`
+    /// (`krun_add_virtiofs3`).
+    ///
+    /// Exact C ABI in `libkrun.h`:
+    /// `int32_t krun_add_virtiofs3(uint32_t ctx_id, const char *c_tag, const char *c_path, uint64_t shm_size, bool read_only);`
+    fn add_virtiofs3(
+        &self,
+        _ctx_id: u32,
+        _tag: &str,
+        _path: &str,
+        _shm_size: u64,
+        _read_only: bool,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_virtiofs3",
+        })
+    }
+
     /// Return true when the loaded `libkrun` library exports `krun_add_vsock`.
     fn supports_add_vsock(&self) -> bool {
         false
@@ -388,6 +418,24 @@ pub trait KrunApi: Send + Sync {
     fn add_vsock(&self, _ctx_id: u32, _tsi_features: u32) -> Result<(), VmmError> {
         Err(VmmError::UnsupportedSymbol {
             symbol: "krun_add_vsock",
+        })
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_set_egress_policy`.
+    fn supports_egress_policy(&self) -> bool {
+        false
+    }
+
+    /// Configure TSI outbound egress filtering (`krun_set_egress_policy`).
+    fn set_egress_policy(
+        &self,
+        _ctx_id: u32,
+        _cidrs: Option<&[String]>,
+        _egress_hosts: Option<&[String]>,
+        _dns_resolvers: Option<&[String]>,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_egress_policy",
         })
     }
 
@@ -670,6 +718,7 @@ type KrunSetRootFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
 type KrunSetRootDiskFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
 type KrunAddDiskFn = unsafe extern "C" fn(u32, *const c_char, *const c_char, bool) -> i32;
 type KrunAddVirtiofsFn = unsafe extern "C" fn(u32, *const c_char, *const c_char) -> i32;
+type KrunAddVirtiofs3Fn = unsafe extern "C" fn(u32, *const c_char, *const c_char, u64, bool) -> i32;
 type KrunAddVsockPort2Fn = unsafe extern "C" fn(u32, u32, *const c_char, bool) -> i32;
 type KrunSetExecFn =
     unsafe extern "C" fn(u32, *const c_char, *const *const c_char, *const *const c_char) -> i32;
@@ -694,6 +743,12 @@ type KrunAddVirtioConsoleDefaultFn =
     unsafe extern "C" fn(u32, libc::c_int, libc::c_int, libc::c_int) -> i32;
 type KrunGetLastErrorFn = unsafe extern "C" fn() -> *const c_char;
 type KrunAddVsockFn = unsafe extern "C" fn(u32, u32) -> i32;
+type KrunSetEgressPolicyFn = unsafe extern "C" fn(
+    u32,
+    *const *const c_char,
+    *const *const c_char,
+    *const *const c_char,
+) -> i32;
 
 fn path_to_c_string(field: &'static str, path: &Path) -> Result<CString, VmmError> {
     let path_str = path
@@ -760,7 +815,9 @@ pub struct DlopenKrunApi {
     f_add_disk2: Option<KrunAddDisk2Fn>,
     f_set_root_disk_remount: Option<KrunSetRootDiskRemountFn>,
     f_add_virtiofs: KrunAddVirtiofsFn,
+    f_add_virtiofs3: Option<KrunAddVirtiofs3Fn>,
     f_add_vsock: Option<KrunAddVsockFn>,
+    f_set_egress_policy: Option<KrunSetEgressPolicyFn>,
     f_add_vsock_port2: KrunAddVsockPort2Fn,
     f_set_exec: KrunSetExecFn,
     f_set_kernel: KrunSetKernelFn,
@@ -803,7 +860,9 @@ impl DlopenKrunApi {
             f_add_disk2,
             f_set_root_disk_remount,
             f_add_virtiofs,
+            f_add_virtiofs3,
             f_add_vsock,
+            f_set_egress_policy,
             f_add_vsock_port2,
             f_set_exec,
             f_set_kernel,
@@ -826,7 +885,9 @@ impl DlopenKrunApi {
                     "krun_set_root_disk_remount",
                 )?,
                 resolve_required::<KrunAddVirtiofsFn>(&handle, "krun_add_virtiofs")?,
+                resolve_optional::<KrunAddVirtiofs3Fn>(&handle, "krun_add_virtiofs3")?,
                 resolve_optional::<KrunAddVsockFn>(&handle, "krun_add_vsock")?,
+                resolve_optional::<KrunSetEgressPolicyFn>(&handle, "krun_set_egress_policy")?,
                 resolve_required::<KrunAddVsockPort2Fn>(&handle, "krun_add_vsock_port2")?,
                 resolve_required::<KrunSetExecFn>(&handle, "krun_set_exec")?,
                 resolve_required::<KrunSetKernelFn>(&handle, "krun_set_kernel")?,
@@ -885,7 +946,9 @@ impl DlopenKrunApi {
             f_add_disk2,
             f_set_root_disk_remount,
             f_add_virtiofs,
+            f_add_virtiofs3,
             f_add_vsock,
+            f_set_egress_policy,
             f_add_vsock_port2,
             f_set_exec,
             f_set_kernel,
@@ -1409,6 +1472,29 @@ impl KrunApi for DlopenKrunApi {
         Ok(())
     }
 
+    fn supports_add_virtiofs3(&self) -> bool {
+        self.f_add_virtiofs3.is_some()
+    }
+
+    fn add_virtiofs3(
+        &self,
+        ctx_id: u32,
+        tag: &str,
+        path: &str,
+        shm_size: u64,
+        read_only: bool,
+    ) -> Result<(), VmmError> {
+        let f = self.f_add_virtiofs3.ok_or(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_virtiofs3",
+        })?;
+        let c_tag = to_c_string("tag", tag)?;
+        let c_path = to_c_string("path", path)?;
+        // SAFETY: `f` matches `int32_t krun_add_virtiofs3(uint32_t, const char *, const char *, uint64_t, bool)`
+        // and `c_tag`/`c_path` are valid NUL-terminated strings living across the call.
+        let rc = unsafe { f(ctx_id, c_tag.as_ptr(), c_path.as_ptr(), shm_size, read_only) };
+        check_krun_rc("krun_add_virtiofs3", rc)
+    }
+
     fn supports_add_vsock(&self) -> bool {
         self.f_add_vsock.is_some()
     }
@@ -1420,6 +1506,42 @@ impl KrunApi for DlopenKrunApi {
         // SAFETY: `f` matches `int32_t krun_add_vsock(uint32_t, uint32_t)`.
         let rc = unsafe { f(ctx_id, tsi_features) };
         check_krun_rc("krun_add_vsock", rc)
+    }
+
+    fn supports_egress_policy(&self) -> bool {
+        self.f_set_egress_policy.is_some()
+    }
+
+    fn set_egress_policy(
+        &self,
+        ctx_id: u32,
+        cidrs: Option<&[String]>,
+        egress_hosts: Option<&[String]>,
+        dns_resolvers: Option<&[String]>,
+    ) -> Result<(), VmmError> {
+        let f = self
+            .f_set_egress_policy
+            .ok_or(VmmError::UnsupportedSymbol {
+                symbol: "krun_set_egress_policy",
+            })?;
+        let c_cidrs = cidrs
+            .map(|items| CStringArray::from_slices("egress_policy.cidrs", items))
+            .transpose()?;
+        let c_hosts = egress_hosts
+            .map(|items| CStringArray::from_slices("egress_policy.egress_hosts", items))
+            .transpose()?;
+        let c_resolvers = dns_resolvers
+            .map(|items| CStringArray::from_slices("egress_policy.dns_resolvers", items))
+            .transpose()?;
+        let cidrs_ptr = c_cidrs.as_ref().map_or(ptr::null(), CStringArray::as_ptr);
+        let hosts_ptr = c_hosts.as_ref().map_or(ptr::null(), CStringArray::as_ptr);
+        let resolvers_ptr = c_resolvers
+            .as_ref()
+            .map_or(ptr::null(), CStringArray::as_ptr);
+        // SAFETY: All non-null string pointer tables remain alive and NULL-terminated
+        // for the duration of the FFI call; NULL is accepted for omitted arrays.
+        let rc = unsafe { f(ctx_id, cidrs_ptr, hosts_ptr, resolvers_ptr) };
+        check_krun_rc("krun_set_egress_policy", rc)
     }
 
     fn get_last_error(&self) -> Option<String> {
@@ -1481,6 +1603,23 @@ pub enum KrunCallRecord {
         ctx_id: u32,
         tag: String,
         path: String,
+    },
+    AddVirtiofs3 {
+        ctx_id: u32,
+        tag: String,
+        path: String,
+        shm_size: u64,
+        read_only: bool,
+    },
+    AddVsock {
+        ctx_id: u32,
+        tsi_features: u32,
+    },
+    SetEgressPolicy {
+        ctx_id: u32,
+        cidrs: Option<Vec<String>>,
+        egress_hosts: Option<Vec<String>>,
+        dns_resolvers: Option<Vec<String>>,
     },
     AddVsockPort2 {
         ctx_id: u32,
@@ -2262,6 +2401,92 @@ impl KrunApi for MockKrunApi {
         Ok(())
     }
 
+    fn supports_add_virtiofs3(&self) -> bool {
+        self.is_symbol_supported("krun_add_virtiofs3")
+    }
+
+    fn add_virtiofs3(
+        &self,
+        ctx_id: u32,
+        tag: &str,
+        path: &str,
+        shm_size: u64,
+        read_only: bool,
+    ) -> Result<(), VmmError> {
+        let _ = to_c_string("tag", tag)?;
+        let _ = to_c_string("path", path)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_add_virtiofs3")?;
+        Self::check_injected(&state, "krun_add_virtiofs3")?;
+        Self::require_live_ctx(&state, "krun_add_virtiofs3", ctx_id)?;
+        state.calls.push(KrunCallRecord::AddVirtiofs3 {
+            ctx_id,
+            tag: tag.to_owned(),
+            path: path.to_owned(),
+            shm_size,
+            read_only,
+        });
+        Ok(())
+    }
+
+    fn supports_add_vsock(&self) -> bool {
+        self.is_symbol_supported("krun_add_vsock")
+    }
+
+    fn add_vsock(&self, ctx_id: u32, tsi_features: u32) -> Result<(), VmmError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_add_vsock")?;
+        Self::check_injected(&state, "krun_add_vsock")?;
+        Self::require_live_ctx(&state, "krun_add_vsock", ctx_id)?;
+        state.calls.push(KrunCallRecord::AddVsock {
+            ctx_id,
+            tsi_features,
+        });
+        Ok(())
+    }
+
+    fn supports_egress_policy(&self) -> bool {
+        self.is_symbol_supported("krun_set_egress_policy")
+    }
+
+    fn set_egress_policy(
+        &self,
+        ctx_id: u32,
+        cidrs: Option<&[String]>,
+        egress_hosts: Option<&[String]>,
+        dns_resolvers: Option<&[String]>,
+    ) -> Result<(), VmmError> {
+        if let Some(items) = cidrs {
+            let _ = CStringArray::from_slices("egress_policy.cidrs", items)?;
+        }
+        if let Some(items) = egress_hosts {
+            let _ = CStringArray::from_slices("egress_policy.egress_hosts", items)?;
+        }
+        if let Some(items) = dns_resolvers {
+            let _ = CStringArray::from_slices("egress_policy.dns_resolvers", items)?;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_egress_policy")?;
+        Self::check_injected(&state, "krun_set_egress_policy")?;
+        Self::require_live_ctx(&state, "krun_set_egress_policy", ctx_id)?;
+        state.calls.push(KrunCallRecord::SetEgressPolicy {
+            ctx_id,
+            cidrs: cidrs.map(<[String]>::to_vec),
+            egress_hosts: egress_hosts.map(<[String]>::to_vec),
+            dns_resolvers: dns_resolvers.map(<[String]>::to_vec),
+        });
+        Ok(())
+    }
+
     fn get_last_error(&self) -> Option<String> {
         let state = self
             .state
@@ -2640,5 +2865,39 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EBADF)
         );
+    }
+
+    #[test]
+    fn mock_krun_api_supports_optional_add_virtiofs3() {
+        let mock = MockKrunApi::new();
+        assert!(OPTIONAL_SYMBOLS.contains(&"krun_add_virtiofs3"));
+        assert!(mock.supports_add_virtiofs3());
+
+        let ctx = mock.krun_create_ctx().unwrap();
+        mock.add_virtiofs3(ctx, "rosetta", "/mnt/rosetta", 0, true)
+            .expect("add_virtiofs3 succeeds when supported");
+        assert!(mock.calls().contains(&KrunCallRecord::AddVirtiofs3 {
+            ctx_id: ctx,
+            tag: "rosetta".to_owned(),
+            path: "/mnt/rosetta".to_owned(),
+            shm_size: 0,
+            read_only: true,
+        }));
+
+        // Interior NUL is rejected before touching FFI.
+        assert!(matches!(
+            mock.add_virtiofs3(ctx, "bad\0tag", "/mnt/rosetta", 0, true),
+            Err(VmmError::InteriorNul { field: "tag" })
+        ));
+
+        mock.disable_optional_symbol("krun_add_virtiofs3");
+        assert!(!mock.supports_add_virtiofs3());
+        assert!(matches!(
+            mock.add_virtiofs3(ctx, "rosetta", "/mnt/rosetta", 0, true),
+            Err(VmmError::UnsupportedSymbol {
+                symbol: "krun_add_virtiofs3"
+            })
+        ));
+        mock.krun_free_ctx(ctx).unwrap();
     }
 }

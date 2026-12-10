@@ -14,6 +14,21 @@ fn failure(message: impl Into<crate::ErrorMessage>) -> CandidateError {
 }
 
 pub fn request(path: &Path, body: Value, timeout: Duration) -> Result<Value, CandidateError> {
+    if use_v2_protocol(path) {
+        return match body["method"].as_str() {
+            Some("shutdown") => {
+                super::agent_v2::shutdown(path, true, timeout)?;
+                Ok(json!({"status": "ok", "data": {"shutdown": true}}))
+            }
+            Some("ping") => {
+                super::agent_v2::ping(path, timeout)?;
+                Ok(json!({"status": "pong", "version": 2}))
+            }
+            _ => Err(failure(
+                "Unsupported JSON agent method on hack-vm-protocol v2 socket.",
+            )),
+        };
+    }
     let bytes = encode(&body)?;
     let mut stream = UnixStream::connect(path)
         .map_err(|_| failure("Cannot connect to the owned guest socket; no automatic start."))?;
@@ -117,6 +132,9 @@ fn exchange(
 /// silence; any reply byte, even of an unexpected response, is an answer. Only a stop of
 /// a guest that stopped responding relies on this.
 pub(super) fn answers_ping(path: &Path, timeout: Duration) -> bool {
+    if use_v2_protocol(path) {
+        return super::agent_v2::ping(path, timeout).is_ok();
+    }
     answers_ping_with(|| UnixStream::connect(path), timeout, Instant::now)
 }
 
@@ -178,7 +196,27 @@ pub(super) fn answers_ping_with(
 /// `provider-pins.json`.
 pub(super) const PROTOCOL_VERSION: u64 = 1;
 
+/// Returns true when the guest socket directory advertises Hack's native `hack-vm-protocol` v2
+/// (`agent.protocol` contains `v2`, written atomically by `hack-vmm machine start`) or when
+/// `HACK_AGENT_PROTOCOL=v2` is set explicitly.
+pub(super) fn use_v2_protocol(socket_path: &Path) -> bool {
+    if std::env::var("HACK_AGENT_PROTOCOL")
+        .map(|v| v.trim().eq_ignore_ascii_case("v2"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    socket_path
+        .parent()
+        .and_then(|dir| std::fs::read_to_string(dir.join("agent.protocol")).ok())
+        .map(|s| s.trim() == "v2")
+        .unwrap_or(false)
+}
+
 pub fn ping(path: &Path) -> Result<(), CandidateError> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::ping(path, Duration::from_secs(3));
+    }
     let response = request(path, json!({"method":"ping"}), Duration::from_secs(3))?;
     if response["status"] != "pong" || response["version"] != PROTOCOL_VERSION {
         return Err(failure("Pinned guest protocol version mismatch."));
@@ -335,6 +373,9 @@ pub(super) fn exec_input_until(
     input: Option<&str>,
     deadline: Instant,
 ) -> Result<String, CandidateError> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::exec_input_until(path, script, arguments, false, input, deadline);
+    }
     let mut stream = connect_until(path, deadline)?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
@@ -389,6 +430,9 @@ pub(super) fn exec_settled_until(
     arguments: &[&str],
     deadline: Instant,
 ) -> SettledExec {
+    if use_v2_protocol(path) {
+        return super::agent_v2::exec_settled_until(path, script, arguments, deadline);
+    }
     let Ok(mut stream) = connect_until(path, deadline) else {
         return SettledExec::NotSent;
     };
@@ -476,6 +520,12 @@ pub fn exec_input(
     background: bool,
     input: Option<&str>,
 ) -> Result<String, CandidateError> {
+    if use_v2_protocol(path) {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        return super::agent_v2::exec_input_until(
+            path, script, arguments, background, input, deadline,
+        );
+    }
     let mut command = vec!["/bin/sh", "-c", script, "hack-local"];
     command.extend_from_slice(arguments);
     let response = request(
@@ -496,6 +546,9 @@ pub(super) fn release_guest_cache(
     owner: &str,
     boot: &str,
 ) -> Result<(), CandidateError> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::release_guest_cache(path, owner, boot);
+    }
     let script = r#"set -eu; test "$(cat /storage/.hack-local-owner)" = "$1"; test "$(cat /proc/sys/kernel/random/boot_id)" = "$2"; sync; printf 3 > /proc/sys/vm/drop_caches; printf 'cache-release-v1\n'"#;
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut stream = connect_until(path, deadline)?;
@@ -516,30 +569,65 @@ pub(super) fn release_guest_cache(
 // Keep this effect's connect and response inside one deadline, including a full
 // agent backlog. No thread or detached request outlives the caller.
 pub(super) fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream, CandidateError> {
+    // On macOS, a burst of concurrent AF_UNIX `connect(2)` calls against libkrun's
+    // host vsock listener can transiently return `ECONNREFUSED` (errno 61) when the
+    // listener backlog saturates. Retry strictly before connection establishment,
+    // bounded by `deadline`.
+    const CONNECT_BACKOFFS: [Duration; 4] = [
+        Duration::from_millis(5),
+        Duration::from_millis(15),
+        Duration::from_millis(35),
+        Duration::from_millis(75),
+    ];
+    let mut attempt = 0usize;
+    loop {
+        match connect_once_until(path, deadline) {
+            Ok(stream) => return Ok(stream),
+            Err((err, true)) => {
+                if let Some(&backoff) = CONNECT_BACKOFFS.get(attempt)
+                    && deadline
+                        .checked_duration_since(Instant::now())
+                        .is_some_and(|rem| rem > backoff)
+                {
+                    attempt += 1;
+                    std::thread::sleep(backoff);
+                    continue;
+                }
+                return Err(err);
+            }
+            Err((err, false)) => return Err(err),
+        }
+    }
+}
+
+fn connect_once_until(
+    path: &Path,
+    deadline: Instant,
+) -> Result<UnixStream, (CandidateError, bool)> {
     if Instant::now() >= deadline {
-        return Err(failure("Guest connect deadline expired."));
+        return Err((failure("Guest connect deadline expired."), false));
     }
     use std::os::fd::FromRawFd;
     // SAFETY: socket returns a fresh descriptor, adopted once below.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
-        return Err(failure("Cannot create guest connection."));
+        return Err((failure("Cannot create guest connection."), false));
     }
     // SAFETY: fd is newly owned and valid.
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     // SAFETY: the live owned descriptor is the only argument; no pointers retained.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(failure("Cannot secure guest connection."));
+        return Err((failure("Cannot secure guest connection."), false));
     }
     stream
         .set_nonblocking(true)
-        .map_err(|_| failure("Cannot bound guest connection."))?;
+        .map_err(|_| (failure("Cannot bound guest connection."), false))?;
     // SAFETY: sockaddr_un is plain zero-initialized C storage populated below.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as _;
     let bytes = path.as_os_str().as_encoded_bytes();
     if bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
-        return Err(failure("Invalid guest socket path."));
+        return Err((failure("Invalid guest socket path."), false));
     }
     for (to, from) in address.sun_path.iter_mut().zip(bytes) {
         *to = *from as _;
@@ -553,12 +641,17 @@ pub(super) fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream
         )
     };
     if status < 0 {
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINPROGRESS) {
-            return Err(failure("Guest connection unavailable."));
+        let os_err = std::io::Error::last_os_error();
+        if os_err.raw_os_error() != Some(libc::EINPROGRESS) {
+            let transient = matches!(
+                os_err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
+            );
+            return Err((failure("Guest connection unavailable."), transient));
         }
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| failure("Guest connect deadline expired."))?;
+            .ok_or_else(|| (failure("Guest connect deadline expired."), false))?;
         let mut poll = libc::pollfd {
             fd,
             events: libc::POLLOUT,
@@ -572,17 +665,23 @@ pub(super) fn connect_until(path: &Path, deadline: Instant) -> Result<UnixStream
                 remaining.as_millis().min(i32::MAX as u128) as i32,
             )
         } <= 0
-            || stream
-                .take_error()
-                .map_err(|_| failure("Guest connection uncertain."))?
-                .is_some()
         {
-            return Err(failure("Guest connection uncertain."));
+            return Err((failure("Guest connection uncertain."), false));
+        }
+        if let Some(err) = stream
+            .take_error()
+            .map_err(|_| (failure("Guest connection uncertain."), false))?
+        {
+            let transient = matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
+            );
+            return Err((failure("Guest connection uncertain."), transient));
         }
     }
     stream
         .set_nonblocking(false)
-        .map_err(|_| failure("Cannot configure guest connection."))?;
+        .map_err(|_| (failure("Cannot configure guest connection."), false))?;
     Ok(stream)
 }
 

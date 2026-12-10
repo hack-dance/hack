@@ -111,6 +111,13 @@ administrator password.
 If something looks wrong, run `hack doctor`. Then continue to
 [First project](getting-started.md).
 
+## Desktop app
+
+Hack Desktop is a preview app for macOS and Linux. It is a window over the
+`hack` CLI and `hackd` you installed above, so install the CLI first.
+[Install Hack Desktop](guides/install-desktop.md) shows which download to pick,
+how to install it and how to check it.
+
 ## Update
 
 Compose is the default backend on every platform. Updates keep your projects,

@@ -60,31 +60,31 @@ pub const MIN_HACK_VMM_PROTOCOL_VERSION: u16 = 2;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VmBackendKind {
-    /// Default pinned SmolVM provider (`smolvm-bin`).
+    /// Hack-owned `libkrun` VMM binary (`assets/native/hack-vmm`, Phase 2 default).
     #[default]
-    SmolVm,
-    /// Hack-owned `libkrun` VMM binary (`assets/native/hack-vmm`).
     HackVmm,
+    /// Legacy pinned SmolVM provider (`smolvm-bin`, explicit opt-in via `HACK_NATIVE_VMM=smolvm`).
+    SmolVm,
 }
 
 impl VmBackendKind {
     /// Canonical lowercase CLI/environment string for this backend.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::SmolVm => "smolvm",
             Self::HackVmm => "hack-vmm",
+            Self::SmolVm => "smolvm",
         }
     }
 
     /// Parse an optional `HACK_NATIVE_VMM` value strictly.
     ///
-    /// `None`, `Some("")`, and `Some("smolvm")` select [`Self::SmolVm`].
-    /// `Some("hack-vmm")` selects [`Self::HackVmm`]. Any other value is refused
+    /// `None`, `Some("")`, and `Some("hack-vmm")` select [`Self::HackVmm`] (default).
+    /// `Some("smolvm")` selects [`Self::SmolVm`]. Any other value is refused
     /// with `invalid_vmm_backend` so a typo never silently falls back.
     pub fn parse(value: Option<&str>) -> Result<Self, CandidateError> {
         match value {
-            None | Some("") | Some("smolvm") => Ok(Self::SmolVm),
-            Some("hack-vmm") => Ok(Self::HackVmm),
+            None | Some("") | Some("hack-vmm") => Ok(Self::HackVmm),
+            Some("smolvm") => Ok(Self::SmolVm),
             Some(_) => Err(CandidateError::new(
                 "invalid_vmm_backend",
                 "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.",
@@ -1093,6 +1093,7 @@ fn resolve_hack_vmm_binary(
         }
     }
     candidates.push(candidate.checkout.join("assets/native/hack-vmm"));
+    candidates.push(candidate.state_root.join("providers/hack-vmm/bin/hack-vmm"));
 
     for path in &candidates {
         if let Ok(meta) = fs::symlink_metadata(path) {
@@ -1117,7 +1118,7 @@ fn resolve_hack_vmm_binary(
 
     Err(CandidateError::new(
         "hack_vmm_unavailable",
-        "hack-vmm binary was not found in <bundle>.vmm/assets/native/hack-vmm, assets/native/hack-vmm, or beside hack-native. Build with `scripts/build-native-candidate.sh ... --with-vmm` or set HACK_VMM_BINARY.",
+        "hack-vmm binary was not found in <bundle>.vmm/assets/native/hack-vmm, assets/native/hack-vmm, providers/hack-vmm/bin/hack-vmm, or beside hack-native. Build with `scripts/build-native-candidate.sh` or set HACK_VMM_BINARY.",
     ))
 }
 
@@ -1158,7 +1159,11 @@ fn resolve_libkrun_library(
     if let Some(bin_dir) = binary.parent() {
         search_dirs.push(bin_dir.join("lib"));
         search_dirs.push(bin_dir.to_path_buf());
+        if let Some(parent) = bin_dir.parent() {
+            search_dirs.push(parent.join("lib"));
+        }
     }
+    search_dirs.push(candidate.state_root.join("providers/hack-vmm/lib"));
     search_dirs.push(artifact::root(candidate).join("lib"));
 
     for dir in search_dirs {
@@ -1523,18 +1528,19 @@ mod tests {
 
     #[test]
     fn vmm_backend_kind_parses_valid_values_and_rejects_invalid_ones() {
-        assert_eq!(VmBackendKind::parse(None).unwrap(), VmBackendKind::SmolVm);
+        assert_eq!(VmBackendKind::default(), VmBackendKind::HackVmm);
+        assert_eq!(VmBackendKind::parse(None).unwrap(), VmBackendKind::HackVmm);
         assert_eq!(
             VmBackendKind::parse(Some("")).unwrap(),
-            VmBackendKind::SmolVm
-        );
-        assert_eq!(
-            VmBackendKind::parse(Some("smolvm")).unwrap(),
-            VmBackendKind::SmolVm
+            VmBackendKind::HackVmm
         );
         assert_eq!(
             VmBackendKind::parse(Some("hack-vmm")).unwrap(),
             VmBackendKind::HackVmm
+        );
+        assert_eq!(
+            VmBackendKind::parse(Some("smolvm")).unwrap(),
+            VmBackendKind::SmolVm
         );
         assert_eq!(VmBackendKind::SmolVm.as_str(), "smolvm");
         assert_eq!(VmBackendKind::HackVmm.as_str(), "hack-vmm");

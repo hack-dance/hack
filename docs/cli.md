@@ -892,6 +892,27 @@ systemd user unit (opt in with `HACK_SYSTEMD_ALLOW_ISOLATED_HOME=1`), and
 `HACK_SYSTEMD_DISABLE=1` always disables it. See
 [Keeping hackd running](architecture.md#keeping-hackd-running).
 
+### Isolating test suites with `HACK_HOME`
+
+Automated tests, e2e harnesses, and local fixtures that invoke `hack` should set an
+isolated, absolute temporary `HACK_HOME` (and `HACK_GLOBAL_CONFIG_PATH` when testing
+global config mutations) before spawning the CLI:
+
+```bash
+export HACK_HOME="$(mktemp -d)/hack-home"
+export HACK_GLOBAL_CONFIG_PATH="$HACK_HOME/hack.config.json"
+```
+
+Setting an isolated `HACK_HOME` keeps fixture project registrations out of your real
+`~/.hack/projects.json`, prevents `project: null` activity log records and daemon state
+from leaking into `~/.hack`, and automatically disables host-wide launchd/systemd
+service management. Keep fixture `HACK_HOME` paths short enough for Unix domain socket
+limits (~104 bytes on macOS, ~108 bytes on Linux). If a temp-rooted project entry
+(under `/tmp`, `/var/tmp`, macOS `/var/folders`, or `os.tmpdir()`) still ends up in the
+registry and its directory is later deleted, `hack projects` and `hackd` startup drop
+that vanished entry automatically without prompting; checkouts outside temp roots are
+never auto-removed.
+
 ## Lifecycle
 
 Use `.hack/hack.config.json` `lifecycle` or `startup` for host-side setup instead of ad-hoc

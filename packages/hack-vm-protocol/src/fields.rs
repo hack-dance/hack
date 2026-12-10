@@ -64,16 +64,20 @@ fn write_bytes(w: &mut Vec<u8>, v: &[u8], limit: usize) -> Result<(), Error> {
     put(w, v)
 }
 
-pub struct Bytes;
-impl Field for Bytes {
+pub struct ByteString<const LIMIT: usize>;
+impl<const LIMIT: usize> Field for ByteString<LIMIT> {
     type Value = Vec<u8>;
     fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
-        Ok(bytes(r, 32768)?.to_vec())
+        Ok(bytes(r, LIMIT)?.to_vec())
     }
     fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
-        write_bytes(w, v, 32768)
+        write_bytes(w, v, LIMIT)
     }
 }
+
+pub type Bytes = ByteString<32768>;
+// Start can use the rest of the enclosing frame. Retain the u16 wire length.
+pub type StartStdin = ByteString<{ u16::MAX as usize }>;
 
 pub struct Text<const N: usize>;
 impl<const N: usize> Field for Text<N> {

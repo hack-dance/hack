@@ -21,7 +21,10 @@ const failedUp = {
   branch: null,
   action: "up",
   origin: "cli",
+  backend: "native",
   outcome: "failed",
+  error_code: "E_NATIVE_PROJECT_UNSUPPORTED",
+  phase: null,
   failed_services: [],
   duration_ms: 1,
 };
@@ -70,9 +73,12 @@ test("planning rejects an activity write before lifecycle attempts", async () =>
   await expect(assertNativePlanHome({ home, failedUps: 0 })).rejects.toThrow();
 });
 
+const { backend: _b, error_code: _e, phase: _p, ...legacyFailedUp } = failedUp;
+
 for (const records of [
   [],
   [failedUp, failedUp],
+  [legacyFailedUp],
   [{ ...failedUp, outcome: "ok" }],
   [{ ...failedUp, action: "down" }],
   [{ ...failedUp, project: "registered" }],

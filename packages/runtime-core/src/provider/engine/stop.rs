@@ -223,7 +223,7 @@ fn stop_budget(stops: &[(String, u64)]) -> Duration {
 /// its descriptor limit in lingering engine connections (HACK-1302).
 /// [`stop_budget`] already covers fully serialized grace periods, so bounded
 /// dispatch still fits the budget when every stop takes its full grace.
-const STOP_CONCURRENCY: usize = 4;
+const STOP_CONCURRENCY: usize = 8;
 /// A connect that failed or timed out sent no request bytes, so another attempt
 /// is not a replay. Retries stay inside the batch deadline and inside this window
 /// from a stop's first connect failure, which covers observed descriptor drain.

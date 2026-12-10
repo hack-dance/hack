@@ -1,6 +1,8 @@
 # AX task catalog contract (provisional)
 
-Status: **provisional decision record** (HACK-1157, WU26-CATALOG). Every
+> Contributor reference: this provisional decision record documents the internal task-catalog contract for Hack contributors rather than a stable end-user interface.
+
+Status: **provisional decision record**. Every
 command name, tool name, file name, field, reason and vocabulary value on this
 page can still change in the agent-experience (AX) compatibility review. It is
 not a stable interface promise.
@@ -9,15 +11,15 @@ The task catalog lets an agent discover a small set of reviewed recipes for
 scripts that already exist in a repository: what to run (exact argv and
 Compose service), with which env scope, what it needs, what it changes, how
 to check it and how to clean up. Discovery is read-only. **The catalog has no
-execution path.** Running a recipe stays under WU26's execution policy, which
-is not implemented here.
+execution path.** Running a recipe stays under the separate task-execution policy,
+which is not implemented here.
 
 ## Decisions
 
 1. **Source of truth: `.hack/tasks.json`.** Recipes live in one checked-in
    file in the project directory, reviewed through normal code review. It is
    a separate file, not a `hack.config.json` key, so the published config
-   schema and the WU31 config generation stay unchanged, and so a recipe can
+   schema and the target-contract config generation stay unchanged, and so a recipe can
    pin other files without pinning itself. The catalog digest is reported
    separately (`catalog.sha256`).
 2. **Recipes point at existing scripts.** A recipe names a Compose service and
@@ -156,7 +158,7 @@ is not implemented here.
 6. **No fallback.** Ambiguous, stale, untrusted, out-of-scope or
    capability-missing recipes are refused. Nothing falls back to a broader
    runner, env scope or host process.
-7. **Targets use the WU31 schema.** Each result embeds the full
+7. **Targets use the target-contract schema.** Each result embeds the full
    [`hack.target.v0`](./ax-target-result-contract.md) target, and target
    refusals pass through unchanged. Recipes are judged against that target's
    env selection and Compose services; if the config generation changes
@@ -210,7 +212,7 @@ envelope. `data` is `null` when the output does not match this contract.
           { "path": ".hack/toolchain/run.sh", "sha256": "<sha256 of the file>" },
           { "path": "package.json", "pointer": "/scripts/check", "sha256": "<sha256 of the canonical JSON value>" }
         ],
-        "review": "HACK-1157"
+        "review": "Reviewed with the repository check script."
       }
     }
   ]
@@ -416,7 +418,7 @@ until its recipes are re-reviewed.
 
 - **Execution.** There is none. Running a reviewed recipe, injecting managed
   env, enforcing mounts, network and resource limits, timeouts, cleanup and
-  output policy all remain WU26 gates.
+  output policy all remain separate execution-policy gates.
 - **Review authority.** `reviewed` means pins match. It does not prove who
   reviewed the recipe: anyone who can edit the repository can edit pins.
   Execution must not treat `reviewed` as authorization.
@@ -436,7 +438,7 @@ until its recipes are re-reviewed.
   not know that evaluates an argument (for example `chroot` or `nsenter`
   with no command, `make` variable values such as `X=${shell id}`, or a
   reviewed script that evaluates its arguments) is not detected; the
-  reviewer must check argv, and WU26 execution must not rely on this check
+  reviewer must check argv, and task execution must not rely on this check
   as a sandbox. For a known program it is fail-closed, so it can also refuse
   an ordinary argument that looks like an inline flag (`script.sh -c`,
   `git clean -x`, `git -C dir status`, `git log -S clone -u`,

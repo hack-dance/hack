@@ -555,10 +555,61 @@ fn run_configured_worker(
     Ok(())
 }
 
+/// Preferred host soft `RLIMIT_NOFILE` target for the dedicated VMM worker
+/// process so `libkrun`'s virtio-fs host file-descriptor table does not hit
+/// macOS's low default soft limit (`256`) during `bun install` / `node_modules`
+/// bursts.
+const WORKER_NOFILE_TARGET: libc::rlim_t = 65_536;
+
+/// Fallback soft `RLIMIT_NOFILE` (`OPEN_MAX`) if `setrlimit(65_536)` fails with
+/// `EINVAL` on a host with a lower `kern.maxfilesperproc` ceiling.
+const WORKER_NOFILE_FALLBACK: libc::rlim_t = 10_240;
+
+/// Compute ordered soft `RLIMIT_NOFILE` candidates to attempt given current
+/// `(rlim_cur, rlim_max)`. Never lowers an already-higher soft limit and never
+/// exceeds `rlim_max`.
+fn nofile_limit_candidates(cur: libc::rlim_t, max: libc::rlim_t) -> Vec<libc::rlim_t> {
+    let mut out = Vec::with_capacity(2);
+    for desired in [WORKER_NOFILE_TARGET, WORKER_NOFILE_FALLBACK] {
+        let clamped = desired.min(max);
+        if clamped > cur && !out.contains(&clamped) {
+            out.push(clamped);
+        }
+    }
+    out
+}
+
+/// Best-effort raise of the dedicated VMM worker's soft `RLIMIT_NOFILE` before
+/// entering `krun_start_enter`. Never lowers an existing soft limit, never
+/// modifies `rlim_max`, and never fails worker startup on restricted hosts.
+fn raise_worker_nofile_limit() -> Option<libc::rlim_t> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid writable `libc::rlimit` for `getrlimit(2)`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    for candidate in nofile_limit_candidates(limit.rlim_cur, limit.rlim_max) {
+        let next = libc::rlimit {
+            rlim_cur: candidate,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: `next` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`;
+        // `run_vmm_worker` runs in a dedicated single-VM worker process before
+        // `krun_start_enter`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) } == 0 {
+            return Some(candidate);
+        }
+    }
+    Some(limit.rlim_cur)
+}
+
 /// Execute the dedicated single-VM worker process: load and validate `libkrun`,
-/// exclusively claim the worker's Unix socket namespace, configure an
-/// RAII-guarded context, optionally bind a guest console log file, and enter
-/// `krun_start_enter`.
+/// exclusively claim the worker's Unix socket namespace, raise host
+/// `RLIMIT_NOFILE` for virtio-fs workloads, configure an RAII-guarded context,
+/// optionally bind a guest console log file, and enter `krun_start_enter`.
 pub fn run_vmm_worker(
     config_path: &Path,
     libkrun_path: &Path,
@@ -591,6 +642,7 @@ pub fn run_vmm_worker(
     // `krun_start_enter` for the entire lifetime of the worker.
     let _socket_claims = claim_worker_sockets(&cfg)?;
     let _umask = UmaskGuard::apply(cfg.share_umask);
+    let _ = raise_worker_nofile_limit();
     run_configured_worker(&api, &cfg, console_log_override)
 }
 
@@ -3737,9 +3789,58 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_cloexec_unix_socket(nonblocking: bool) -> std::os::fd::OwnedFd {
+        #[cfg(not(target_os = "linux"))]
+        use std::os::fd::AsRawFd;
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        #[cfg(target_os = "linux")]
+        let sock_type = libc::SOCK_STREAM
+            | libc::SOCK_CLOEXEC
+            | if nonblocking { libc::SOCK_NONBLOCK } else { 0 };
+        #[cfg(not(target_os = "linux"))]
+        let sock_type = libc::SOCK_STREAM;
+
+        // SAFETY: creates an AF_UNIX stream socket with standard POSIX arguments.
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+        assert!(
+            raw_fd >= 0,
+            "socket() failed: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: freshly created unique socket fd.
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+            assert!(fd_flags >= 0, "F_GETFD failed");
+            assert!(
+                unsafe {
+                    libc::fcntl(
+                        owned.as_raw_fd(),
+                        libc::F_SETFD,
+                        fd_flags | libc::FD_CLOEXEC,
+                    )
+                } >= 0,
+                "F_SETFD(FD_CLOEXEC) failed"
+            );
+            if nonblocking {
+                let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+                assert!(flags >= 0, "F_GETFL failed");
+                assert!(
+                    unsafe {
+                        libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                    } >= 0,
+                    "F_SETFL(O_NONBLOCK) failed"
+                );
+            }
+        }
+        owned
+    }
+
     #[test]
     fn claim_unix_socket_preserves_saturated_and_replacement_listeners() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::fd::OwnedFd;
 
         let dir = temp_test_dir("hack-vmm-saturated-sock");
         let sock_path = dir.join("saturated.sock");
@@ -3747,9 +3848,7 @@ mod tests {
         // Helper that binds a raw AF_UNIX listener with backlog = 1 and saturates
         // its accept queue so connect() hits ECONNREFUSED (macOS) or EAGAIN (Linux).
         let bind_and_saturate = |path: &Path| -> (OwnedFd, Vec<OwnedFd>) {
-            let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-            assert!(raw_fd >= 0, "socket() failed");
-            let listener_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let listener_fd = test_cloexec_unix_socket(false);
             let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
             addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
             let path_bytes = path.as_os_str().as_encoded_bytes();
@@ -3779,11 +3878,7 @@ mod tests {
 
             let mut fillers = Vec::new();
             for _ in 0..32 {
-                let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-                assert!(cfd >= 0);
-                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
-                assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
-                let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let sock = test_cloexec_unix_socket(true);
                 let rc = unsafe {
                     libc::connect(
                         sock.as_raw_fd(),
@@ -4045,8 +4140,6 @@ mod tests {
     #[test]
     #[ignore = "helper subprocess invoked by competing_listener_replacement_is_never_unlinked_across_worker_claims"]
     fn competing_listener_helper_child() {
-        use std::os::fd::{FromRawFd, OwnedFd};
-
         let Ok(sock_path) = std::env::var("HACK_VMM_TEST_COMPETING_SOCK") else {
             return;
         };
@@ -4054,9 +4147,7 @@ mod tests {
             return;
         };
         let path = PathBuf::from(sock_path);
-        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-        assert!(raw_fd >= 0, "socket() failed");
-        let listener_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let listener_fd = test_cloexec_unix_socket(false);
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
         let path_bytes = path.as_os_str().as_encoded_bytes();
@@ -4089,11 +4180,7 @@ mod tests {
         let mut fillers = Vec::new();
         if saturate {
             for _ in 0..32 {
-                let cfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-                assert!(cfd >= 0);
-                let flags = unsafe { libc::fcntl(cfd, libc::F_GETFL) };
-                assert!(unsafe { libc::fcntl(cfd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
-                let sock = unsafe { OwnedFd::from_raw_fd(cfd) };
+                let sock = test_cloexec_unix_socket(true);
                 let rc = unsafe {
                     libc::connect(
                         sock.as_raw_fd(),
@@ -5066,5 +5153,23 @@ mod tests {
         assert!(json.contains("\"ps_after_stop_count\":0"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nofile_limit_candidates_respect_current_and_hard_limits() {
+        // macOS default cur=256, max=RLIM_INFINITY -> tries 65536 then 10240.
+        assert_eq!(
+            nofile_limit_candidates(256, libc::RLIM_INFINITY),
+            vec![65_536, 10_240]
+        );
+        // Hard limit below 65536 clamps both and deduplicates.
+        assert_eq!(nofile_limit_candidates(256, 4_096), vec![4_096]);
+        // Hard limit between fallback and target tries max then fallback.
+        assert_eq!(nofile_limit_candidates(256, 20_000), vec![20_000, 10_240]);
+        // Already at or above target -> never lowers cur.
+        assert!(nofile_limit_candidates(65_536, libc::RLIM_INFINITY).is_empty());
+        assert!(nofile_limit_candidates(131_072, libc::RLIM_INFINITY).is_empty());
+        // Already above fallback but below target -> only tries target.
+        assert_eq!(nofile_limit_candidates(16_384, 65_536), vec![65_536]);
     }
 }

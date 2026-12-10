@@ -6,7 +6,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -488,17 +487,40 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       expect(checkInner.stderr.toString()).toBe("");
       expect(checkInner.exitCode).toBe(0);
 
-      // Stage into candidate.vmm/assets/native: templates live flat in assets/native,
-      // while agent-rootfs lives at sibling assets/agent-rootfs.
+      // Stage into candidate.vmm/assets/native under umask 077 (matching build-native-candidate.sh):
+      // all dylibs, compressed disk templates, and agent-rootfs.tar.gz stay flat regular files
+      // with explicit 0o644 permissions and zero symlinks in assets/.
       const nativeDir = join(root, "candidate.vmm/assets/native");
       mkdirSync(nativeDir, { recursive: true });
-      stageVmmLibraries({
-        archive: first.archivePath,
-        sha256: first.archiveSha256,
-        destination: nativeDir,
-      });
+      const previousUmask = process.umask(0o077);
+      try {
+        stageVmmLibraries({
+          archive: first.archivePath,
+          sha256: first.archiveSha256,
+          destination: nativeDir,
+        });
+      } finally {
+        process.umask(previousUmask);
+      }
 
       expect(existsSync(join(nativeDir, "agent-rootfs"))).toBe(false);
+      expect(existsSync(join(root, "candidate.vmm/assets/agent-rootfs"))).toBe(
+        false
+      );
+      for (const stagedFile of [
+        "libkrun.dylib",
+        "libkrunfw.5.dylib",
+        "libkrunfw.dylib",
+        "storage-template.ext4.zst",
+        "overlay-template.ext4.zst",
+        "agent-rootfs.tar.gz",
+      ]) {
+        const fullPath = join(nativeDir, stagedFile);
+        const info = lstatSync(fullPath);
+        expect(info.isFile()).toBe(true);
+        expect(info.isSymbolicLink()).toBe(false);
+        expect(info.mode & 0o777).toBe(0o644);
+      }
       expect(
         readFileSync(join(nativeDir, "storage-template.ext4.zst"))
       ).toEqual(readFileSync(storageTemplatePath));
@@ -506,23 +528,44 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         readFileSync(join(nativeDir, "overlay-template.ext4.zst"))
       ).toEqual(readFileSync(overlayTemplatePath));
 
-      const stagedRootfs = join(root, "candidate.vmm/assets/agent-rootfs");
-      expect(lstatSync(stagedRootfs).isDirectory()).toBe(true);
-      expect(readFileSync(join(stagedRootfs, "bin/busybox"), "utf8")).toBe(
-        "elf-bytes\n"
+      // Verify agent-rootfs.tar.gz is deterministic and preserves modes, empty files, and guest symlinks.
+      const stagedTarEntries = readTar(
+        gunzip(
+          new Uint8Array(readFileSync(join(nativeDir, "agent-rootfs.tar.gz")))
+        )
       );
-      expect(statSync(join(stagedRootfs, "bin/busybox")).mode & 0o777).toBe(
-        0o755
+      const busyboxEntry = stagedTarEntries.find(
+        (entry) => entry.path === "agent-rootfs/bin/busybox"
       );
-      expect(statSync(join(stagedRootfs, "lib/apk/db/lock")).size).toBe(0);
-      expect(readlinkSync(join(stagedRootfs, "bin/sh"))).toBe("/bin/busybox");
-      expect(lstatSync(join(stagedRootfs, "var/empty")).mode & 0o777).toBe(
-        0o500
+      expect(busyboxEntry?.type).toBe("file");
+      if (busyboxEntry?.type === "file") {
+        expect(Buffer.from(busyboxEntry.data).toString("utf8")).toBe(
+          "elf-bytes\n"
+        );
+        expect(busyboxEntry.mode & 0o777).toBe(0o755);
+      }
+      const lockEntry = stagedTarEntries.find(
+        (entry) => entry.path === "agent-rootfs/lib/apk/db/lock"
       );
+      expect(lockEntry?.type).toBe("file");
+      if (lockEntry?.type === "file") {
+        expect(lockEntry.data.length).toBe(0);
+      }
+      const shEntry = stagedTarEntries.find(
+        (entry) => entry.path === "agent-rootfs/bin/sh"
+      );
+      expect(shEntry?.type).toBe("symlink");
+      if (shEntry?.type === "symlink") {
+        expect(shEntry.linkname).toBe("/bin/busybox");
+      }
+      const emptyDirEntry = stagedTarEntries.find(
+        (entry) => entry.path === "agent-rootfs/var/empty"
+      );
+      expect(emptyDirEntry?.type).toBe("directory");
+      expect((emptyDirEntry?.mode ?? 0) & 0o777).toBe(0o500);
 
       // Restore writable bit so cleanup succeeds cleanly on all platforms.
       chmodSync(join(agentRootfsPath, "var/empty"), 0o700);
-      chmodSync(join(stagedRootfs, "var/empty"), 0o700);
       chmodSync(
         join(
           extractDir,
@@ -530,6 +573,40 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         ),
         0o700
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("prepare-vmm-provider-archive pins exact source SHA-256 and refuses tampered local source archives", async () => {
+    const { PINNED_VMM_PROVIDER_SOURCE, prepareVmmProviderArchive } =
+      await import("../scripts/prepare-vmm-provider-archive.ts");
+    expect(PINNED_VMM_PROVIDER_SOURCE.url).toStartWith(
+      "https://github.com/hack-dance/hack/releases/download/"
+    );
+    expect(PINNED_VMM_PROVIDER_SOURCE.sha256).toMatch(/^[a-f0-9]{64}$/);
+    for (const member of [
+      PINNED_VMM_PROVIDER_SOURCE.members.libkrun,
+      PINNED_VMM_PROVIDER_SOURCE.members.libkrunfw,
+      PINNED_VMM_PROVIDER_SOURCE.members.storageTemplate,
+      PINNED_VMM_PROVIDER_SOURCE.members.overlayTemplate,
+    ]) {
+      expect(member.sha256).toMatch(/^[a-f0-9]{64}$/);
+    }
+
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-prep-neg-"));
+    try {
+      const fakeSource = join(root, "tampered.tar.gz");
+      const fakeAgent = join(root, "hack-vm-agent");
+      writeFileSync(fakeSource, "not-the-pinned-archive\n");
+      writeFileSync(fakeAgent, "fake-agent\n");
+      await expect(
+        prepareVmmProviderArchive({
+          agentPath: fakeAgent,
+          outDir: join(root, "out"),
+          sourceArchive: fakeSource,
+        })
+      ).rejects.toThrow("SHA-256 mismatch");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

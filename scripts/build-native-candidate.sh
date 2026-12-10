@@ -169,7 +169,7 @@ cp packages/runtime-core/provider-pins.json "$out/provider-pins.json"
 /usr/bin/codesign --verify --strict "$out/hack-native"
 bun scripts/check-native-authored-artifact.ts "$out/hack-native"
 if [ "$with_vmm" = true ]; then
-  for path in .hack-local/native-vmm-target .hack-local/native-vmm-target/release .hack-local/native-vmm-target/release/hack-vmm .hack-local/native-image-store-target .hack-local/native-image-store-target/release .hack-local/native-image-store-target/release/hack-image-store .hack-local/native-vm-agent-target .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent; do
+  for path in .hack-local/native-vmm-target .hack-local/native-vmm-target/release .hack-local/native-vmm-target/release/hack-vmm .hack-local/native-image-store-target .hack-local/native-image-store-target/release .hack-local/native-image-store-target/release/hack-image-store .hack-local/native-vm-agent-target .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent .hack-local/vmm-provider-cache; do
     if [ -L "$path" ]; then
       echo "Refusing aliased VMM candidate build directories" >&2
       exit 73
@@ -194,25 +194,45 @@ if [ "$with_vmm" = true ]; then
   cp .hack-local/native-vmm-target/release/hack-vmm "$vmm_stage/hack-vmm"
   cp .hack-local/native-image-store-target/release/hack-image-store "$vmm_stage/hack-image-store"
   cp .hack-local/native-vm-agent-target/aarch64-unknown-linux-musl/release/hack-vm-agent "$vmm_stage/hack-vm-agent"
-  # HACK-3170 prototype: opt in with a local archive and independently reviewed
-  # digest. No release URL or production pin has been qualified yet.
   if [ -n "${HACK_VMM_PROVIDER_ARCHIVE:-}${HACK_VMM_PROVIDER_SHA256:-}" ]; then
     bun scripts/stage-vmm-libraries.ts "${HACK_VMM_PROVIDER_ARCHIVE:-}" "${HACK_VMM_PROVIDER_SHA256:-}" "$vmm_stage"
+  else
+    vmm_provider_work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/hack-vmm-provider.XXXXXX")
+    chmod 700 "$vmm_provider_work"
+    vmm_provider_cache="${HACK_VMM_PROVIDER_CACHE_DIR:-$repo/.hack-local/vmm-provider-cache}"
+    vmm_provider_out="$vmm_provider_work/archive"
+    if bun scripts/prepare-vmm-provider-archive.ts \
+      --agent "$vmm_stage/hack-vm-agent" \
+      --out-dir "$vmm_provider_out" \
+      --cache-dir "$vmm_provider_cache" >/dev/null; then
+      vmm_provider_archive="$vmm_provider_out/hack-vmm-provider-0.1.0-darwin-arm64.tar.gz"
+      vmm_provider_sha=$(awk '{print $1}' "$vmm_provider_archive.sha256")
+      bun scripts/stage-vmm-libraries.ts "$vmm_provider_archive" "$vmm_provider_sha" "$vmm_stage"
+      rm -rf "$vmm_provider_work"
+    else
+      rm -rf "$vmm_provider_work"
+      exit 1
+    fi
   fi
   chmod 755 "$vmm_stage/hack-vmm" "$vmm_stage/hack-image-store" "$vmm_stage/hack-vm-agent"
   /usr/bin/codesign --force --sign - --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"
   /usr/bin/codesign --verify --strict "$vmm_stage/hack-vmm"
   /usr/bin/codesign --force --sign - "$vmm_stage/hack-image-store"
   /usr/bin/codesign --verify --strict "$vmm_stage/hack-image-store"
+  for dylib in libkrun.dylib libkrunfw.5.dylib libkrunfw.dylib; do
+    if [ -f "$vmm_stage/$dylib" ]; then
+      /usr/bin/codesign --verify --strict "$vmm_stage/$dylib"
+    fi
+  done
   (
     cd "$vmm_root"
     shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent > SHA256SUMS
     if [ -f assets/native/libkrun.dylib ]; then
       shasum -a 256 assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib assets/native/libkrunfw.dylib >> SHA256SUMS
     fi
-    for template in storage-template.ext4.zst overlay-template.ext4.zst; do
-      if [ -f "assets/native/$template" ]; then
-        shasum -a 256 "assets/native/$template" >> SHA256SUMS
+    for guest_asset in storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
+      if [ -f "assets/native/$guest_asset" ]; then
+        shasum -a 256 "assets/native/$guest_asset" >> SHA256SUMS
       fi
     done
   )

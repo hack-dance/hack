@@ -24,6 +24,12 @@ const NATIVE_RELEASE_EXECUTABLES = [
 const NATIVE_RELEASE_DATA = [
   "native-storage-tool.json",
   "provider-pins.json",
+  "libkrun.dylib",
+  "libkrunfw.5.dylib",
+  "libkrunfw.dylib",
+  "storage-template.ext4.zst",
+  "overlay-template.ext4.zst",
+  "agent-rootfs.tar.gz",
 ] as const;
 
 interface BuildArgs {
@@ -348,6 +354,8 @@ async function stageNativeRelease(opts: {
       (NATIVE_RELEASE_EXECUTABLES as readonly string[]).includes(name)
     ) {
       await chmodExecutable({ path: to });
+    } else {
+      await chmod(to, 0o644);
     }
   }
 }

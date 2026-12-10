@@ -266,6 +266,12 @@ jobs:
           test -x "$vmm_bundle/assets/native/hack-vmm"
           test -x "$vmm_bundle/assets/native/hack-image-store"
           test -x "$vmm_bundle/assets/native/hack-vm-agent"
+          test -s "$vmm_bundle/assets/native/libkrun.dylib"
+          test -s "$vmm_bundle/assets/native/libkrunfw.5.dylib"
+          test -s "$vmm_bundle/assets/native/libkrunfw.dylib"
+          test -s "$vmm_bundle/assets/native/storage-template.ext4.zst"
+          test -s "$vmm_bundle/assets/native/overlay-template.ext4.zst"
+          test -s "$vmm_bundle/assets/native/agent-rootfs.tar.gz"
           sign_stage=$(mktemp -d "$RUNNER_TEMP/native-sign-stage.XXXXXX")
           trap 'rm -rf "$sign_stage"' EXIT
           chmod 700 "$sign_stage"
@@ -276,6 +282,9 @@ jobs:
           cp -p "$HACK_PRERELEASE_BUNDLE/hack-lifecycle-supervisor" "$sign_stage/hack-lifecycle-supervisor"
           cp -p "$vmm_bundle/assets/native/hack-vmm" "$sign_stage/assets/native/hack-vmm"
           cp -p "$vmm_bundle/assets/native/hack-image-store" "$sign_stage/assets/native/hack-image-store"
+          cp -p "$vmm_bundle/assets/native/libkrun.dylib" "$sign_stage/assets/native/libkrun.dylib"
+          cp -p "$vmm_bundle/assets/native/libkrunfw.5.dylib" "$sign_stage/assets/native/libkrunfw.5.dylib"
+          cp -p "$vmm_bundle/assets/native/libkrunfw.dylib" "$sign_stage/assets/native/libkrunfw.dylib"
           bash scripts/sign-stable-native.sh "$sign_stage"
           cp -p "$sign_stage/hack-cli" "$HACK_PRERELEASE_BUNDLE/hack-cli"
           cp -p "$sign_stage/hack-native" "$HACK_PRERELEASE_BUNDLE/hack-native"
@@ -283,6 +292,9 @@ jobs:
           cp -p "$sign_stage/hack-lifecycle-supervisor" "$HACK_PRERELEASE_BUNDLE/hack-lifecycle-supervisor"
           cp -p "$sign_stage/assets/native/hack-vmm" "$vmm_bundle/assets/native/hack-vmm"
           cp -p "$sign_stage/assets/native/hack-image-store" "$vmm_bundle/assets/native/hack-image-store"
+          cp -p "$sign_stage/assets/native/libkrun.dylib" "$vmm_bundle/assets/native/libkrun.dylib"
+          cp -p "$sign_stage/assets/native/libkrunfw.5.dylib" "$vmm_bundle/assets/native/libkrunfw.5.dylib"
+          cp -p "$sign_stage/assets/native/libkrunfw.dylib" "$vmm_bundle/assets/native/libkrunfw.dylib"
           cp -p "$sign_stage/notarization.json" "$vmm_bundle/notarization.json"
           cp -p "$sign_stage/notarized-binaries.sha256" "$vmm_bundle/notarized-binaries.sha256"
           (
@@ -293,7 +305,18 @@ jobs:
           )
           (
             cd "$vmm_bundle"
-            shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent notarization.json notarized-binaries.sha256 > SHA256SUMS
+            shasum -a 256 \
+              assets/native/hack-vmm \
+              assets/native/hack-image-store \
+              assets/native/hack-vm-agent \
+              assets/native/libkrun.dylib \
+              assets/native/libkrunfw.5.dylib \
+              assets/native/libkrunfw.dylib \
+              assets/native/storage-template.ext4.zst \
+              assets/native/overlay-template.ext4.zst \
+              assets/native/agent-rootfs.tar.gz \
+              notarization.json \
+              notarized-binaries.sha256 > SHA256SUMS
           )
       # HACK-2263: with a fake stable `hack` first on PATH and a temp HOME,
       # the bundle's launcher must start the bundle's own hackd, and the CLI

@@ -182,9 +182,9 @@ jobs:
           zig_dir=$(MISE_OFFLINE=1 mise where zig)
           export PATH="$zig_dir/bin:$PATH"
           scripts/build-native-candidate.sh "$RUNNER_TEMP/stable-native" --runtime-only --with-vmm
-          cp "$RUNNER_TEMP/stable-native.vmm/assets/native/hack-vmm" "$RUNNER_TEMP/stable-native/hack-vmm"
-          cp "$RUNNER_TEMP/stable-native.vmm/assets/native/hack-image-store" "$RUNNER_TEMP/stable-native/hack-image-store"
-          cp "$RUNNER_TEMP/stable-native.vmm/assets/native/hack-vm-agent" "$RUNNER_TEMP/stable-native/hack-vm-agent"
+          for vmm_file in hack-vmm hack-image-store hack-vm-agent libkrun.dylib libkrunfw.5.dylib libkrunfw.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
+            cp "$RUNNER_TEMP/stable-native.vmm/assets/native/$vmm_file" "$RUNNER_TEMP/stable-native/$vmm_file"
+          done
       - name: Build the Apple Silicon release with the native runtime
         if: matrix.os == 'macos-15'
         env:

@@ -1,80 +1,65 @@
 #!/usr/bin/env bun
-import {
-  chmodSync,
-  mkdirSync,
-  readFileSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import {
   loadVmmRecipe,
   verifyVmmProviderArchive,
 } from "./build-vmm-provider-archive.ts";
-import type { TarEntry } from "./lib/deterministic-tar.ts";
+import {
+  deterministicGzip,
+  type TarEntry,
+  writeTar,
+} from "./lib/deterministic-tar.ts";
 
-function stageAgentRootfs(opts: {
+function buildAgentRootfsArchive(opts: {
   readonly entries: readonly TarEntry[];
   readonly archivePrefix: string;
-  readonly targetRoot: string;
-}): void {
+  readonly mtime: number;
+}): Uint8Array | null {
   const prefixWithSlash = `${opts.archivePrefix}/`;
-  const hasRoot = opts.entries.some(
+  const rootEntry = opts.entries.find(
     (entry) => entry.path === opts.archivePrefix && entry.type === "directory"
   );
-  if (!hasRoot) {
-    return;
+  if (!rootEntry) {
+    return null;
   }
 
-  mkdirSync(opts.targetRoot, { mode: 0o755 });
-  const children = opts.entries.filter((entry) =>
-    entry.path.startsWith(prefixWithSlash)
-  );
-  const dirsToRestore: { readonly path: string; readonly mode: number }[] = [];
-
-  for (const entry of children) {
-    if (entry.type !== "directory") {
+  const rootName = basename(opts.archivePrefix);
+  const rewritten: TarEntry[] = [
+    {
+      ...rootEntry,
+      path: rootName,
+    },
+  ];
+  for (const entry of opts.entries) {
+    if (!entry.path.startsWith(prefixWithSlash)) {
       continue;
     }
     const rel = entry.path.slice(prefixWithSlash.length);
-    const full = join(opts.targetRoot, rel);
-    mkdirSync(full, { mode: (entry.mode & 0o7777) | 0o700 });
-    dirsToRestore.push({ path: full, mode: entry.mode & 0o7777 });
+    rewritten.push({
+      ...entry,
+      path: `${rootName}/${rel}`,
+    });
   }
+  return deterministicGzip(writeTar(rewritten, opts.mtime));
+}
 
-  for (const entry of children) {
-    const rel = entry.path.slice(prefixWithSlash.length);
-    const full = join(opts.targetRoot, rel);
-    if (entry.type === "file") {
-      writeFileSync(full, entry.data, {
-        flag: "wx",
-        mode: entry.mode & 0o7777,
-      });
-    } else if (entry.type === "symlink") {
-      symlinkSync(entry.linkname, full);
-    }
-  }
-
-  // Restore exact directory permissions deepest-first so read-only directories
-  // (such as var/empty with 0o500) do not block staging their descendants.
-  dirsToRestore.sort(
-    (a, b) => b.path.split("/").length - a.path.split("/").length
-  );
-  for (const dir of dirsToRestore) {
-    chmodSync(dir.path, dir.mode);
-  }
+function writeStagedFile(path: string, data: Uint8Array, mode: number): void {
+  writeFileSync(path, data, { flag: "wx", mode });
+  // Explicitly enforce mode after creation so a strict process umask (e.g. umask 077
+  // in build-native-candidate.sh) cannot strip group/other read permissions.
+  chmodSync(path, mode);
 }
 
 /**
- * Prototype build-time input, not a runtime download. The digest must come from
- * a separately reviewed build receipt; an archive's own checksums prove only
- * consistency. Production workflows still need a committed, qualified pin.
- * Materialize the firmware alias so the existing flat native installer can copy
- * regular files. The destination is the build's new assets/native directory;
- * when the archive includes guest inputs, compressed disk templates are staged
- * as flat regular files in `destination` and `agent-rootfs/` is staged beside
- * `destination` (`dirname(destination)/agent-rootfs`) so `assets/native` stays
- * flat for the release installer while `artifact::resolve_agent_rootfs` finds it.
+ * Verify a standalone `hack-vmm` provider archive against an independently
+ * supplied SHA-256 digest and stage all VMM runtime libraries and guest inputs
+ * as flat regular files inside `destination` (`assets/native`):
+ * - `libkrun.dylib`, `libkrunfw.5.dylib`, `libkrunfw.dylib`
+ * - `storage-template.ext4.zst`, `overlay-template.ext4.zst` (when present)
+ * - `agent-rootfs.tar.gz` (deterministic flat archive of `agent-rootfs/`, when
+ *   present) so the release tarball and installed `assets/` tree stay 100%
+ *   symlink-free for installed v4/v5 self-updaters and atomic reinstalls.
  */
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 
@@ -104,10 +89,7 @@ export function stageVmmLibraries(opts: {
     if (entry?.type !== "file") {
       throw new Error(`Missing verified library: ${source}`);
     }
-    writeFileSync(join(opts.destination, name), entry.data, {
-      flag: "wx",
-      mode: 0o644,
-    });
+    writeStagedFile(join(opts.destination, name), entry.data, 0o644);
   }
 
   const guest = recipe.guest_contents;
@@ -117,17 +99,25 @@ export function stageVmmLibraries(opts: {
         (item) => item.path === `${recipe.directory}/${source}`
       );
       if (entry?.type === "file") {
-        writeFileSync(join(opts.destination, basename(source)), entry.data, {
-          flag: "wx",
-          mode: 0o644,
-        });
+        writeStagedFile(
+          join(opts.destination, basename(source)),
+          entry.data,
+          0o644
+        );
       }
     }
-    stageAgentRootfs({
+    const agentRootfsTarGz = buildAgentRootfsArchive({
       entries: verified.entries,
       archivePrefix: `${recipe.directory}/${guest.agent_rootfs}`,
-      targetRoot: join(dirname(opts.destination), basename(guest.agent_rootfs)),
+      mtime: recipe.mtime,
     });
+    if (agentRootfsTarGz) {
+      writeStagedFile(
+        join(opts.destination, `${basename(guest.agent_rootfs)}.tar.gz`),
+        agentRootfsTarGz,
+        0o644
+      );
+    }
   }
 }
 

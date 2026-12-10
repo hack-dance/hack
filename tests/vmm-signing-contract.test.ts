@@ -37,10 +37,17 @@ async function createSigningFixture(opts: {
   readonly layout: "stable" | "prerelease";
   readonly withVmm?: boolean;
   readonly withImageStore?: boolean;
+  readonly withDylibs?: boolean | readonly string[];
   readonly leakHypervisorOn?: HypervisorLeakTarget;
 }) {
   const withVmm = opts.withVmm ?? true;
   const withImageStore = opts.withImageStore ?? true;
+  const dylibNames =
+    opts.withDylibs === true
+      ? ["libkrun.dylib", "libkrunfw.5.dylib", "libkrunfw.dylib"]
+      : Array.isArray(opts.withDylibs)
+        ? opts.withDylibs
+        : [];
   const root = await mkdtemp(join(tmpdir(), "hack-vmm-sign-test-"));
   const release = join(root, "release");
   const stubBin = join(root, "stub-bin");
@@ -71,6 +78,12 @@ async function createSigningFixture(opts: {
     await writeFile(
       join(release, "assets/native/hack-image-store"),
       "fake-image-store-bytes\n"
+    );
+  }
+  for (const dylib of dylibNames) {
+    await writeFile(
+      join(release, "assets/native", dylib),
+      `fake-${dylib}-bytes\n`
     );
   }
 
@@ -566,4 +579,104 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
       }
     }
   }, 15_000);
+
+  test("sign-stable-native.sh signs and notarizes libkrun dylibs when present and refuses incomplete or symlinked dylib sets", async () => {
+    if (!existsSync(PLIST_BUDDY_PATH)) {
+      return;
+    }
+
+    const fullFixture = await createSigningFixture({
+      layout: "stable",
+      withDylibs: true,
+    });
+    try {
+      const result = runSignScript(fullFixture);
+      expect(result.stderr.toString()).toBe("");
+      expect(result.exitCode).toBe(0);
+
+      const codesignLog = await Bun.file(fullFixture.logFile).text();
+      const shaFile = await Bun.file(
+        join(fullFixture.release, "notarized-binaries.sha256")
+      ).text();
+      for (const dylib of [
+        "assets/native/libkrun.dylib",
+        "assets/native/libkrunfw.5.dylib",
+        "assets/native/libkrunfw.dylib",
+      ]) {
+        const dylibPath = join(fullFixture.release, dylib);
+        const signLines = codesignLog
+          .split("\n")
+          .filter(
+            (line) =>
+              line.includes("--force --timestamp --sign") &&
+              line.includes(dylibPath)
+          );
+        expect(signLines.length).toBe(1);
+        expect(signLines[0]).not.toContain("--entitlements");
+        expect(shaFile).toContain(`  ${dylib}\n`);
+      }
+
+      const verifySha = spawnSyncBounded(
+        ["shasum", "-a", "256", "--check", "notarized-binaries.sha256"],
+        { cwd: fullFixture.release, stdout: "pipe", stderr: "pipe" }
+      );
+      expect(verifySha.exitCode).toBe(0);
+    } finally {
+      await rm(fullFixture.root, { recursive: true, force: true });
+    }
+
+    // Missing one dylib must fail before signing any binary.
+    const partial = await createSigningFixture({
+      layout: "stable",
+      withDylibs: ["libkrun.dylib", "libkrunfw.5.dylib"],
+    });
+    try {
+      const result = runSignScript(partial);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr.toString()).toContain(
+        "Missing regular file VMM dylib libkrunfw.dylib"
+      );
+      expect(existsSync(partial.logFile)).toBe(false);
+    } finally {
+      await rm(partial.root, { recursive: true, force: true });
+    }
+
+    // Dylibs without hack-vmm must fail before signing any binary.
+    const dylibsOnly = await createSigningFixture({
+      layout: "stable",
+      withVmm: false,
+      withImageStore: false,
+      withDylibs: true,
+    });
+    try {
+      const result = runSignScript(dylibsOnly);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr.toString()).toContain(
+        "Refusing libkrun dylibs without hack-vmm"
+      );
+      expect(existsSync(dylibsOnly.logFile)).toBe(false);
+    } finally {
+      await rm(dylibsOnly.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("release.yml and prerelease.yml stage libkrun dylibs, disk templates, and agent-rootfs.tar.gz automatically", async () => {
+    const releaseYml = await Bun.file(
+      join(repoRoot, ".github/workflows/release.yml")
+    ).text();
+    const prereleaseYml = await Bun.file(
+      join(repoRoot, ".github/workflows/prerelease.yml")
+    ).text();
+    for (const asset of [
+      "libkrun.dylib",
+      "libkrunfw.5.dylib",
+      "libkrunfw.dylib",
+      "storage-template.ext4.zst",
+      "overlay-template.ext4.zst",
+      "agent-rootfs.tar.gz",
+    ]) {
+      expect(releaseYml).toContain(asset);
+      expect(prereleaseYml).toContain(asset);
+    }
+  });
 });

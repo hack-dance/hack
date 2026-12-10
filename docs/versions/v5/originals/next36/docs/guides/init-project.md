@@ -16,11 +16,11 @@ Notes:
   domain suffix you control, such as `dev.example.com`), then run
   `hack global install` to configure local DNS. This is wildcard DNS for the
   entire suffix, so do not select a domain used by unrelated sites.
-  The global installer configures the Docker-backed host stack. An explicitly
-  selected native candidate refuses it to preserve the installed v4 stack.
-  On macOS, use `hack global dns preview --domain <suffix>` and then the
+  The global installer configures the Docker-backed host stack. The native
+  preview (`hack-next` on Apple Silicon) refuses `hack global install`.
+  On native, use `hack global dns preview --domain <suffix>` and then the
   separately confirmed `hack global dns activate --domain <suffix>` for a
-  dedicated custom native suffix. This leaves the v4 wildcard rules untouched.
+  dedicated custom native suffix. This leaves the Compose wildcard rules untouched.
   To point the default `*.hack.local` root at the native relay, run
   `hack doctor --fix`; after confirmation it rewrites only the Hack-managed
   `.hack.local` dnsmasq line, and `hack global dns deactivate --domain hack.local`
@@ -141,7 +141,6 @@ review the proposed global setup changes rather than removing existing resolver 
 so generated configuration alone does not establish host or browser reachability.
 On macOS, browsers other than Safari need a one-time Local Network grant for
 `.local` names; see [macOS browser connectivity](macos-browser-network.md).
-Live DNS, route and TLS qualification remains a prerelease acceptance gate.
 
 ## What discovery checks (and what it can't)
 

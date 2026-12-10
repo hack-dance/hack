@@ -1,16 +1,16 @@
-# Install a native prerelease alongside stable Hack
+# Install a Hack prerelease (hack-next)
 
-The native backend is a beta for Apple Silicon macOS. It is not part of stable
-`hack`: the `hack-next` channel installs it, and neither the stable release archives
-nor the Homebrew formula contain it. Its current limits are listed under
-[candidate capability limits](prereleases.md#candidate-capability-limits).
+Use the `hack-next` channel to test a specific `next.N` build alongside stable
+Hack. The standard stable Apple Silicon install also includes the native engine
+as a preview. See [turn on the native engine](../versions/v5/install.md#turn-on-the-native-engine-preview)
+for the stable install and engine setting.
 
 On Linux the candidate runs the Compose backend only; see
 [Linux: the Compose-only candidate](#linux-the-compose-only-candidate). The rest
 of this guide describes the macOS bundle unless it says otherwise.
 
-v5 prereleases are opt-in bundles identified by `5.0.0-next.N`,
-with a positive number and no leading zero. After a stable v5 release, candidates
+`hack-next` releases are opt-in bundles identified by `5.0.0-next.N`,
+with a positive number and no leading zero. After a stable release, candidates
 move to the next line, such as `5.1.0-next.N`; see
 [versions and artifacts](prereleases.md#versions-and-artifacts). Each release ships
 a shell bootstrap, `hack-next-install.sh`, that installs a standalone manager and
@@ -19,7 +19,7 @@ exact release tag over HTTPS, review it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.24/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -34,9 +34,10 @@ requires each group to be complete or absent and verifies every macOS binary's
 signature before selecting the bundle.
 
 Installation creates a private, current-user-owned `~/.hack-next` directory. Each
-immutable version directory holds a complete bundle, its own `native-home` and its
-own `cli-home`, bound by an installation receipt. Stable Homebrew `hack`, its links
-and `~/.hack` are untouched; no shell profile or PATH entry is edited. Only an
+version directory holds a complete bundle. On macOS the first install creates
+a private `native-home` and `cli-home`. A manager with shared-home support binds
+each upgrade to the same directories by path, device and inode. Your stable `hack`
+(Homebrew or `~/.hack/bin/hack`) and `~/.hack` are untouched; no shell profile or PATH entry is edited. Only an
 explicit [Compose test](#test-both-backends) uses your own Hack home.
 
 Run the candidate explicitly:
@@ -48,7 +49,7 @@ Run the candidate explicitly:
 ```
 
 Compose is the default for stable v5. On Apple Silicon macOS, opting into
-`hack-next` selects native with the selected version's private
+`hack-next` selects native with the selected installation's receipt-owned
 native and CLI homes, overriding inherited selectors such as `HACK_NATIVE_BINARY`,
 `HACK_NATIVE_HOME`, `HACK_HOME` and `HACK_GLOBAL_CONFIG_PATH`. To run the same
 verified candidate on Compose, set `HACK_RUNTIME_BACKEND=compose`. The macOS
@@ -85,9 +86,15 @@ edit PATH, and ends with:
 Installed the Compose backend. The native backend is Apple Silicon macOS only.
 ```
 
+Install at run time, not during a container image build. The channel root
+records its directory's identity, and a root built into an image layer, copied,
+or restored from a filesystem snapshot has a new one; the manager then refuses
+it and says so. In a Dockerfile-based environment, run the installer in the
+environment's setup or start step instead.
+
 Running projects needs a Docker-compatible engine and Docker Compose, as on any
-Compose install. Then continue with
-[Select v5 on Compose](../versions/v5/install.md#select-v5-on-compose).
+Compose install. For everyday Linux use, install stable `hack` instead; see
+[Install](../versions/v5/install.md).
 
 What differs from the macOS bundle:
 
@@ -134,7 +141,7 @@ bundled `hack-cli` directly or create a private `HACK_HOME` to test Compose.
 
 | Backend | Command | Hack home | Routing, DNS and TLS |
 | --- | --- | --- | --- |
-| Native (Apple Silicon macOS default) | `"$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The version's private `cli-home` and `native-home` | The candidate's native routing, set up through [native candidate preparation](native-candidate.md) |
+| Native (Apple Silicon macOS default) | `"$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The receipt-owned `cli-home` and `native-home` | The candidate's native routing, set up through [native candidate preparation](native-candidate.md) |
 | Compose | `HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | Your own `HACK_HOME` (default `~/.hack`) and `HACK_GLOBAL_CONFIG_PATH` | Your existing global Caddy, CoreDNS and local CA |
 
 Projects and linked worktrees the native pool was started with can run together
@@ -153,9 +160,8 @@ Compose startup budget; a cold image build can need a larger
 Compose testing shares state with stable Hack:
 
 - The candidate reads and writes the same project registry, global configuration
-  and project `.hack/` files as stable `hack`. Stable v4 uses an older registry
-  lock protocol, so do not run stable `hack` and the candidate against the same
-  home at the same time. Stop one before you start the other, including the
+  and project `.hack/` files as stable `hack`. Do not run stable `hack` and the
+  candidate against the same home at the same time. Stop one before you start the other, including the
   stable `hackd` daemon; see
   [Stop stable hackd before a Compose run](#stop-stable-hackd-before-a-compose-run).
 - `hack-next` does not set up the shared global services for you. Install or
@@ -211,7 +217,7 @@ startup still verifies prepared content before executing it.
 
 Diagram [source](native-first-use.mmd); rendered with Pele 1.9.0.
 
-Managed `hack-next` keeps its version's receipt-owned `native-home` so upgrades
+Managed `hack-next` keeps its receipt-owned `native-home` so upgrades
 can find and stop its runtime. It refuses a differing `HACK_NATIVE_HOME` rather
 than silently ignoring it. Use that version's bundle `hack-v5` launcher for a
 custom home; the refusal prints its path,
@@ -243,11 +249,11 @@ old home still refuses an upgrade; do not remove its receipts to bypass the chec
 
 A Compose candidate run uses the same `~/.hack` as stable Hack, so the stable
 `hackd` daemon must not run while the candidate does. Stopping it once is not
-enough: stable `hack global up` (v4.2.0) starts `hackd` again whenever it is
-stopped, because the stable `daemon.autoStart` setting is on by default. Stable
-`hack doctor --fix` (v4.2.0) also starts a stopped `hackd`: it asks first in a
+enough: stable `hack global up` starts `hackd` again whenever it is
+stopped, because the `daemon.autoStart` setting is on by default. Stable
+`hack doctor --fix` also starts a stopped `hackd`: it asks first in a
 terminal, and starts it without asking in a non-interactive run. Other
-stable commands that talk to `hackd` can also start it again. Newer candidate
+stable commands that talk to `hackd` can also start it again. Candidate
 builds turn off daemon autostart in `hack-next` and the bundled `hack-v5`
 entrypoint, so the candidate does not start the stable `hackd` on its own, not
 even from a candidate `global up`, `global install` or `doctor --fix`. A
@@ -255,8 +261,7 @@ candidate `hack doctor --fix` skips its `hackd` repair without asking, in a
 terminal or not, and prints the reason and the command to run yourself, such as
 `hack daemon start`. In a candidate run, `daemon start` starts the candidate's own
 `hackd` through the bundle's `hack-v5` launcher, never the stable `hack` on PATH,
-and it refuses rather than replace a running stable `hackd`; see
-[A candidate's own daemon](../versions/v5/upgrade.md#a-candidates-own-daemon).
+and it refuses rather than replace a running stable `hackd`.
 Bundles up to 5.0.0-next.18 start the `hack` first on PATH, which is the stable
 CLI, so do not run their `daemon start` during a Compose candidate run. Older
 candidate bundles can start `hackd`, so use this order with every bundle.
@@ -313,10 +318,10 @@ See [ignore rules](../env.md#ignore-rules-committed-hackgitignore).
 
 ### Printed commands name your launcher
 
-Stable v4 stays `hack` on your PATH, so a prerelease never tells you to run a
-bare `hack`. Commands it prints, such as the next steps of `upgrade check` and
-`upgrade apply`, the `native setup` fix and the Compose-backend hint, name the
-launcher the command ran through:
+Stable `hack` stays on your PATH, so a candidate never tells you to run a
+bare `hack`. Commands it prints, such as the next steps of `init`,
+`global install`, `upgrade check` and `upgrade apply`, the `native setup` fix and
+the Compose-backend hint, name the launcher the command ran through:
 
 | You ran | Printed commands start with |
 | --- | --- |
@@ -355,19 +360,25 @@ selects any installed version, newer ones included.
 
 Stop every retained version's graphs and runtime first. Version changes take the
 channel's exclusive lock, refuse active launchers and apply quiescence checks to
-every retained version. `upgrade` installs and selects a newer bundle while keeping
-the previous one; `rollback` selects a retained older bundle. Each version keeps its
-own homes, so switching software does not migrate application data, and an older
-candidate that refuses state written by a newer one is not a successful rollback.
+the affected homes. `upgrade` installs and selects a newer bundle while keeping
+the previous one; `rollback` selects a retained older bundle. With the shared-home manager,
+`upgrade` keeps the original native volumes, CLI state and project mapping.
+`--manager status` reports the selected `native_home` on macOS. Keep the
+version directory that owns it. Installations created with the old manager
+keep their separate homes. Before upgrading, select the version with your data
+and replace the old manager using the procedure below. Rollback selects the
+earlier executable against its recorded home. It cannot reverse a provider or
+application data format change.
 `stable` deselects the candidate: `hack-next` then reports that no candidate is
 selected, all bundles and homes are retained, and your stable `hack` is unchanged.
 
 If a recorded version folder is missing, the manager names it on stderr. When the
-selected folder is intact, the launcher, status and upgrade still work. Status
+selected folder and its data owner are intact, the launcher, status and upgrade still work. Status
 omits the missing version, and the next selection write drops its record.
 If the selected folder is missing, run the printed `--manager install --version`
 command to reinstall that version, or `--manager rollback` if the previous version
-is available. Reinstalling creates fresh version-owned homes on macOS.
+is available. Reinstalling an upgraded bundle uses its recorded home. If the directory
+that owns shared data is missing, restore that original directory first.
 An incomplete or altered folder still fails verification. If an older manager
 stops at `ENOENT`, use the standalone manager replacement procedure below with
 a release that includes this fix.
@@ -380,7 +391,7 @@ lifecycle supervisor that `5.0.0-next.18` added. The installed manager cannot fe
 a newer one: `upgrade-manager` installs the executable it is run from. Download the
 standalone manager from the release you are upgrading to, verify it against that
 release's `INSTALLER-SHA256SUMS`, then run that file against your channel root.
-The example names `v5.0.0-next.24`; use the release you are upgrading to in both
+The example names `v5.0.0-next.34`; use the release you are upgrading to in both
 URLs and replace `NEWER` with its number. For a channel that a compiled manager
 installed (`5.0.0-next.6` to `next.17`) that is `5.0.0-next.19` or later: the
 `5.0.0-next.18` manager does not recognize earlier managers. The takeover works only
@@ -390,10 +401,10 @@ on a channel the newer manager can validate. A channel from the `5.0.0-next.1` t
 ```sh
 dir=$(mktemp -d) && cd "$dir" &&
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.24/hack-next-manager-darwin-arm64 \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-manager-darwin-arm64 \
   --output hack-next-manager-darwin-arm64 &&
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.24/INSTALLER-SHA256SUMS \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/INSTALLER-SHA256SUMS \
   --output INSTALLER-SHA256SUMS &&
 grep '[ *]hack-next-manager-darwin-arm64$' INSTALLER-SHA256SUMS > manager.sha256 &&
 shasum -a 256 --check manager.sha256 &&

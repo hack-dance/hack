@@ -469,10 +469,12 @@ export async function prepareRemoteStartup(opts: {
     ".internal",
     `compose.remote.override.${identity}.${revision}.yml`
   );
-  await ensureDir(dirname(path));
+  await ensureDir(dirname(path), 0o700);
   await writeTextFileAtomicIfChanged(path, text, {
     createMode: 0o600,
+    tightenExisting: true,
     noFollowTarget: true,
+    staging: "sibling",
   });
   return {
     path,

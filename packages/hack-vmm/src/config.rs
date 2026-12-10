@@ -247,6 +247,11 @@ pub struct VmConfig {
     /// VirtioFS host directory shares exposed to the microVM.
     #[serde(default)]
     pub shares: Vec<ShareSpec>,
+    /// Subset of `shares` tags that should be exposed read-only at the
+    /// hypervisor virtio-fs layer via `krun_add_virtiofs3(..., shm_size=0, read_only=true)`
+    /// whenever the loaded `libkrun` exports `krun_add_virtiofs3`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only_share_tags: Vec<String>,
     /// Process umask applied for VirtioFS shares and vsock sockets (default `0o077`).
     #[serde(default = "default_share_umask")]
     pub share_umask: u32,
@@ -304,6 +309,7 @@ impl Default for VmConfig {
             kernel: None,
             disks: Vec::new(),
             shares: Vec::new(),
+            read_only_share_tags: Vec::new(),
             share_umask: DEFAULT_SHARE_UMASK,
             vsock_bridges: Vec::new(),
             tsi_features: 0,
@@ -451,6 +457,28 @@ impl VmConfig {
                 ));
             }
         }
+        if self.read_only_share_tags.len() > MAX_SHARES {
+            return Err(VmmError::invalid_input(
+                "read_only_share_tags",
+                format!("exceeds maximum of {MAX_SHARES} read-only share tags"),
+            ));
+        }
+        let mut seen_ro_tags = BTreeSet::new();
+        for tag in &self.read_only_share_tags {
+            validate_non_empty_str("read_only_share_tags", tag)?;
+            if !share_tags.contains(tag.as_str()) {
+                return Err(VmmError::invalid_input(
+                    "read_only_share_tags",
+                    format!("read-only share tag '{tag}' does not match any configured share"),
+                ));
+            }
+            if !seen_ro_tags.insert(tag.as_str()) {
+                return Err(VmmError::invalid_input(
+                    "read_only_share_tags",
+                    format!("duplicate read-only share tag '{tag}'"),
+                ));
+            }
+        }
 
         if self.vsock_bridges.len() > MAX_VSOCK_BRIDGES {
             return Err(VmmError::invalid_input(
@@ -489,6 +517,12 @@ impl VmConfig {
         }
 
         if let Some(policy) = &self.egress_policy {
+            if policy.cidrs.is_empty() && policy.egress_hosts.is_empty() {
+                return Err(VmmError::invalid_input(
+                    "egress_policy",
+                    "egress_policy requires at least one CIDR or egress_host",
+                ));
+            }
             for cidr in &policy.cidrs {
                 validate_non_empty_str("egress_policy.cidrs", cidr)?;
             }
@@ -704,6 +738,23 @@ impl VmmBuilder {
             tag: tag.into(),
             host_path: host_path.into(),
         });
+        self
+    }
+
+    /// Attach a read-only VirtioFS host directory share (uses
+    /// `krun_add_virtiofs3(..., shm_size=0, read_only=true)` when exported by
+    /// `libkrun`, falling back cleanly to `krun_add_virtiofs` otherwise).
+    pub fn add_readonly_share(
+        mut self,
+        tag: impl Into<String>,
+        host_path: impl Into<PathBuf>,
+    ) -> Self {
+        let tag = tag.into();
+        self.config.shares.push(ShareSpec {
+            tag: tag.clone(),
+            host_path: host_path.into(),
+        });
+        self.config.read_only_share_tags.push(tag);
         self
     }
 
@@ -965,17 +1016,21 @@ impl VmmLauncher {
 
         for share in &cfg.shares {
             let share_str = validate_non_empty_path("shares.host_path", &share.host_path)?;
-            api.krun_add_virtiofs(guard.ctx_id(), &share.tag, share_str)?;
+            let is_read_only = cfg.read_only_share_tags.iter().any(|tag| tag == &share.tag);
+            if is_read_only && api.supports_add_virtiofs3() {
+                api.add_virtiofs3(guard.ctx_id(), &share.tag, share_str, 0, true)?;
+            } else {
+                api.krun_add_virtiofs(guard.ctx_id(), &share.tag, share_str)?;
+            }
         }
 
-        if (!cfg.vsock_bridges.is_empty() || cfg.tsi_features != 0) && api.supports_add_vsock() {
+        if cfg.tsi_features != 0 {
             api.add_vsock(guard.ctx_id(), cfg.tsi_features)?;
+        } else if !cfg.vsock_bridges.is_empty() && api.supports_add_vsock() {
+            api.add_vsock(guard.ctx_id(), 0)?;
         }
 
-        if let Some(policy) = &cfg.egress_policy
-            && (!policy.cidrs.is_empty() || !policy.egress_hosts.is_empty())
-            && api.supports_egress_policy()
-        {
+        if let Some(policy) = &cfg.egress_policy {
             let cidrs = (!policy.cidrs.is_empty()).then_some(policy.cidrs.as_slice());
             let hosts = (!policy.egress_hosts.is_empty()).then_some(policy.egress_hosts.as_slice());
             let resolvers =
@@ -1091,7 +1146,7 @@ pub fn evaluate_boot_readiness(
     };
     let has_non_raw_disk = cfg.disks.iter().any(|disk| disk.format != DiskFormat::Raw);
 
-    let feature_specs: [(&str, &str, bool); 7] = [
+    let feature_specs: [(&str, &str, bool); 9] = [
         ("live_resize", "krun_set_live_resize", cfg.live_resize),
         (
             "control_socket",
@@ -1111,6 +1166,12 @@ pub fn evaluate_boot_readiness(
             cfg.disable_implicit_init,
         ),
         ("non_raw_disk_format", "krun_add_disk2", has_non_raw_disk),
+        ("tsi_networking", "krun_add_vsock", cfg.tsi_features != 0),
+        (
+            "egress_policy",
+            "krun_set_egress_policy",
+            cfg.egress_policy.is_some(),
+        ),
     ];
 
     let features: Vec<BootFeatureCheck> = feature_specs
@@ -1587,5 +1648,185 @@ mod tests {
         assert!(root_check.enabled);
         assert!(root_check.available);
         assert!(root_check.satisfied);
+    }
+
+    #[test]
+    fn readonly_shares_use_krun_add_virtiofs3_when_available_and_fall_back_otherwise() {
+        let cfg = VmmBuilder::new()
+            .add_share("workspace", "/tmp/work")
+            .add_readonly_share("rosetta", "/mnt/rosetta")
+            .build()
+            .expect("valid config with rw and ro shares");
+
+        // JSON roundtrip preserves read_only_share_tags.
+        let json = serde_json::to_string(&cfg).expect("serialize VmConfig");
+        assert!(json.contains("\"read_only_share_tags\":[\"rosetta\"]"));
+        let decoded: VmConfig = serde_json::from_str(&json).expect("deserialize VmConfig");
+        assert_eq!(decoded, cfg);
+
+        // When krun_add_virtiofs3 is supported, read-only share uses it with shm_size=0, read_only=true.
+        let mock = MockKrunApi::new();
+        let launcher = VmmLauncher::new();
+        let ctx_id = launcher.configure(&mock, &cfg).expect("configure succeeds");
+        let calls = mock.calls();
+        assert!(calls.contains(&KrunCallRecord::AddVirtiofs {
+            ctx_id,
+            tag: "workspace".to_owned(),
+            path: "/tmp/work".to_owned(),
+        }));
+        assert!(calls.contains(&KrunCallRecord::AddVirtiofs3 {
+            ctx_id,
+            tag: "rosetta".to_owned(),
+            path: "/mnt/rosetta".to_owned(),
+            shm_size: 0,
+            read_only: true,
+        }));
+
+        // When krun_add_virtiofs3 is absent, falls back cleanly to krun_add_virtiofs.
+        let mock_fallback = MockKrunApi::new();
+        mock_fallback.disable_optional_symbol("krun_add_virtiofs3");
+        let ctx2 = launcher
+            .configure(&mock_fallback, &cfg)
+            .expect("configure falls back cleanly");
+        let fallback_calls = mock_fallback.calls();
+        assert!(fallback_calls.contains(&KrunCallRecord::AddVirtiofs {
+            ctx_id: ctx2,
+            tag: "rosetta".to_owned(),
+            path: "/mnt/rosetta".to_owned(),
+        }));
+        assert!(
+            !fallback_calls
+                .iter()
+                .any(|c| matches!(c, KrunCallRecord::AddVirtiofs3 { .. }))
+        );
+    }
+
+    #[test]
+    fn validation_rejects_unknown_or_duplicate_readonly_share_tags() {
+        let mut unknown = VmmBuilder::new()
+            .add_share("workspace", "/tmp/work")
+            .build()
+            .unwrap();
+        unknown.read_only_share_tags.push("missing".to_owned());
+        assert!(matches!(
+            unknown.validate(),
+            Err(VmmError::InvalidInput {
+                field: "read_only_share_tags",
+                ..
+            })
+        ));
+
+        let mut duplicate = VmmBuilder::new()
+            .add_readonly_share("rosetta", "/mnt/rosetta")
+            .build()
+            .unwrap();
+        duplicate.read_only_share_tags.push("rosetta".to_owned());
+        assert!(matches!(
+            duplicate.validate(),
+            Err(VmmError::InvalidInput {
+                field: "read_only_share_tags",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn egress_policy_and_tsi_networking_fail_closed_when_symbols_missing() {
+        use crate::krun::{AbiSymbolStatus, OPTIONAL_SYMBOLS, REQUIRED_SYMBOLS};
+
+        // 1. Empty egress_policy is rejected during validation.
+        let empty_policy_cfg = VmConfig {
+            tsi_features: KRUN_TSI_HIJACK_INET,
+            egress_policy: Some(EgressPolicySpec {
+                cidrs: Vec::new(),
+                egress_hosts: Vec::new(),
+                dns_resolvers: Vec::new(),
+            }),
+            ..VmConfig::default()
+        };
+        assert!(matches!(
+            empty_policy_cfg.validate(),
+            Err(VmmError::InvalidInput {
+                field: "egress_policy",
+                ..
+            })
+        ));
+
+        // 2. Non-empty egress_policy fails closed during configure_context when krun_set_egress_policy is absent.
+        let policy_cfg = VmConfig {
+            tsi_features: KRUN_TSI_HIJACK_INET,
+            egress_policy: Some(EgressPolicySpec {
+                cidrs: vec!["100.96.0.1/32".to_owned()],
+                egress_hosts: Vec::new(),
+                dns_resolvers: Vec::new(),
+            }),
+            ..VmConfig::default()
+        };
+        let api_no_egress = MockKrunApi::new();
+        api_no_egress.disable_optional_symbol("krun_set_egress_policy");
+        let err = VmmLauncher::new()
+            .configure(&api_no_egress, &policy_cfg)
+            .expect_err(
+                "must refuse booting with egress_policy when krun_set_egress_policy is missing",
+            );
+        assert!(
+            err.to_string().contains("krun_set_egress_policy"),
+            "unexpected error: {err}"
+        );
+        assert!(api_no_egress.live_contexts().is_empty());
+
+        // 3. Non-zero tsi_features fails closed when krun_add_vsock is absent.
+        let net_cfg = VmConfig {
+            tsi_features: KRUN_TSI_HIJACK_INET,
+            ..VmConfig::default()
+        };
+        let api_no_vsock = MockKrunApi::new();
+        api_no_vsock.disable_optional_symbol("krun_add_vsock");
+        let err = VmmLauncher::new()
+            .configure(&api_no_vsock, &net_cfg)
+            .expect_err("must refuse booting with tsi_features when krun_add_vsock is missing");
+        assert!(
+            err.to_string().contains("krun_add_vsock"),
+            "unexpected error: {err}"
+        );
+        assert!(api_no_vsock.live_contexts().is_empty());
+
+        // 4. Dry-run boot readiness reports ready=false when egress_policy symbol is missing.
+        let mut symbols: Vec<AbiSymbolStatus> = REQUIRED_SYMBOLS
+            .iter()
+            .map(|&name| AbiSymbolStatus {
+                name: name.to_owned(),
+                required: true,
+                present: true,
+            })
+            .collect();
+        for &name in OPTIONAL_SYMBOLS {
+            symbols.push(AbiSymbolStatus {
+                name: name.to_owned(),
+                required: false,
+                present: name != "krun_set_egress_policy",
+            });
+        }
+        let inspection = AbiInspection {
+            library_path: "/opt/hack/libkrun.dylib".to_owned(),
+            required_present: REQUIRED_SYMBOLS.len(),
+            required_total: REQUIRED_SYMBOLS.len(),
+            optional_present: OPTIONAL_SYMBOLS.len() - 1,
+            optional_total: OPTIONAL_SYMBOLS.len(),
+            all_required_present: true,
+            symbols,
+        };
+        let report =
+            evaluate_boot_readiness(&policy_cfg, &inspection, Path::new("/tmp/vm.json"), true)
+                .expect("readiness evaluation succeeds");
+        assert!(!report.ready);
+        let egress_check = report
+            .features
+            .iter()
+            .find(|f| f.feature == "egress_policy")
+            .expect("egress_policy feature check present");
+        assert!(egress_check.enabled);
+        assert!(!egress_check.available);
+        assert!(!egress_check.satisfied);
     }
 }

@@ -49,7 +49,7 @@ which runs the same project in a Linux VM without a Docker app.
 - [Breaking changes from v4](guides/breaking-changes.md): one list, with the reason for each.
 - [Set up a Linux host](../guides/linux-setup.md): local DNS, trust and the daemon.
 - [Configure Linux certificate trust](../guides/linux-certificate-trust.md): distribution and browser trust stores.
-- [Desktop app (preview)](guides/desktop-app.md): what the window shows, how it finds the CLI, and what it never does.
+- [Desktop app (preview)](guides/desktop-app.md): open or install with `hack desktop`, use the macOS menu bar helper (`hack desktop --menubar`), and see what it shows and never does.
 
 ## Recipes
 

@@ -14,6 +14,7 @@ The user-facing page is
 | `app` (`hack-desktop`) | The window, built with [gpui-kit](https://gpui-kit.com/) `=0.9.1`. |
 | `ui` (`hack-desktop-ui`) | Design v1 tokens and components, and the `hack-desktop-gallery` fixture gallery. Spec and renders: [DESIGN-V1.md](DESIGN-V1.md). |
 | `term` (`hack-desktop-term`) | The terminal panel, on libghostty-vt. See [term/DECISION.md](term/DECISION.md). |
+| `menubar` (`HackMenuBar`) | Standalone macOS Swift status-item helper bundled inside `Hack Desktop.app/Contents/Library/LoginItems/HackMenuBar.app`. Build & test with `xcrun swift test --package-path menubar`. |
 
 This is its own Cargo workspace with its own lockfile and target directory. It
 does not touch `packages/runtime-core` or `packages/config-compiler`.

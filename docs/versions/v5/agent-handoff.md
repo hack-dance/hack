@@ -29,8 +29,11 @@ starting cold, then poll `hack ps --json` (native engine: `data.phase` reaches
 `ready-observed` once startup completes, with live per-item `state`/`health` in
 [Command contracts](reference/command-contracts.md); Compose engine: per-service
 status/health in `data.services[]` for native-format projects or `items[]` in
-[Machine-readable output](guides/machine-output.md)) and verify the service's
-own health endpoint on a bounded deadline. `hack agent onboard` prints a project
+[Machine-readable output](guides/machine-output.md)) and verify the long-running service's
+own health endpoint on a bounded deadline. Require running/healthy status for
+expected long-running services; dependency installers, migrations and other
+expected one-shot services must complete successfully with exit code 0.
+`hack agent onboard` prints a project
 onboarding prompt for an existing Compose repository;
 `hack init --compose --with claude|codex` hands first Compose-format setup to an
 agent. Neither writes instruction files into your repository.

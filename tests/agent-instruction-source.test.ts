@@ -439,6 +439,12 @@ test("guidance recommends detached hack up -d plus a bounded readiness wait", ()
     expect(rendered, `surface "${surface}"`).toContain("`data.services[]`");
     expect(rendered, `surface "${surface}"`).toContain("`items[]`");
     expect(rendered, `surface "${surface}"`).toContain(
+      "for expected long-running services"
+    );
+    expect(rendered, `surface "${surface}"`).toContain(
+      "expected one-shot services, such as dependency installers or migrations, must complete successfully with exit code 0 instead of remaining running"
+    );
+    expect(rendered, `surface "${surface}"`).toContain(
       "use `hack up --wait` only when your tool timeout covers the full start"
     );
   }

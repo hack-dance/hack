@@ -387,7 +387,7 @@ impl BootstrapOps for OsBootstrap {
         let target = CString::new(guest_path.as_os_str().as_encoded_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let fstype = CString::new("virtiofs").expect("static string contains no NUL");
-        let flags: libc::c_ulong = if readonly { libc::MS_RDONLY } else { 0 };
+        let flags: libc::c_ulong = virtiofs_mount_flags(readonly);
         // SAFETY: `source`, `target`, and `fstype` are valid NUL-terminated C strings for the
         // duration of `mount(2)`, and `data` is null (virtiofs accepts no extra mount data).
         let rc = unsafe {
@@ -448,7 +448,7 @@ impl BootstrapOps for OsBootstrap {
         {
             maybe_grow_unmounted_ext4(device);
         }
-        let flags: libc::c_ulong = if readonly { libc::MS_RDONLY } else { 0 };
+        let flags: libc::c_ulong = disk_mount_flags(fstype, guest_path, readonly);
         // SAFETY: `source`, `target`, and `fs_cstr` are valid NUL-terminated C strings for the
         // duration of `mount(2)`, and `data` is null.
         let mut rc = unsafe {
@@ -647,6 +647,54 @@ const E2FSCK_PATHS: &[&str] = &["/sbin/e2fsck", "/usr/sbin/e2fsck"];
 /// Candidate guest paths for `resize2fs` (Alpine `e2fsprogs-extra` installs it under `/usr/sbin`).
 #[cfg(target_os = "linux")]
 const RESIZE2FS_PATHS: &[&str] = &["/usr/sbin/resize2fs", "/sbin/resize2fs"];
+
+#[cfg(target_os = "linux")]
+type MountFlags = libc::c_ulong;
+#[cfg(all(not(target_os = "linux"), test))]
+type MountFlags = u64;
+
+#[cfg(target_os = "linux")]
+const LINUX_MS_RDONLY: MountFlags = libc::MS_RDONLY;
+#[cfg(all(not(target_os = "linux"), test))]
+const LINUX_MS_RDONLY: MountFlags = 1;
+
+#[cfg(target_os = "linux")]
+const LINUX_MS_NOATIME: MountFlags = libc::MS_NOATIME;
+#[cfg(all(not(target_os = "linux"), test))]
+const LINUX_MS_NOATIME: MountFlags = 1024;
+
+#[cfg(target_os = "linux")]
+const LINUX_MS_NODIRATIME: MountFlags = libc::MS_NODIRATIME;
+#[cfg(all(not(target_os = "linux"), test))]
+const LINUX_MS_NODIRATIME: MountFlags = 2048;
+
+/// Compute Linux `mount(2)` flags for virtiofs shares.
+///
+/// Always enables `MS_NOATIME | MS_NODIRATIME` to suppress redundant FUSE `SETATTR`
+/// atime writes on read-heavy workloads (`bun install`, file scans), plus `MS_RDONLY`
+/// when the share is read-only.
+#[cfg(any(target_os = "linux", test))]
+const fn virtiofs_mount_flags(readonly: bool) -> MountFlags {
+    let mut flags = LINUX_MS_NOATIME | LINUX_MS_NODIRATIME;
+    if readonly {
+        flags |= LINUX_MS_RDONLY;
+    }
+    flags
+}
+
+/// Compute Linux `mount(2)` flags for block-device mounts.
+///
+/// Adds `MS_NOATIME` for writable ext4 `/storage` and `/overlay` volumes to avoid
+/// unnecessary journal/inode metadata writes on reads.
+#[cfg(any(target_os = "linux", test))]
+fn disk_mount_flags(fstype: &str, guest_path: &Path, readonly: bool) -> MountFlags {
+    let mut flags: MountFlags = if readonly { LINUX_MS_RDONLY } else { 0 };
+    if fstype == "ext4" && !readonly && matches!(guest_path.to_str(), Some("/storage" | "/overlay"))
+    {
+        flags |= LINUX_MS_NOATIME;
+    }
+    flags
+}
 
 /// Return the first candidate tool path that exists on disk as a file or symlink to a file.
 #[cfg(any(target_os = "linux", test))]
@@ -1028,6 +1076,36 @@ space\\040tag /mnt/my\\040share virtiofs rw 0 0
         assert_eq!(
             parse_ext4_superblock_bytes(&sb),
             Some(((1u64 << 32) | 131_072u64) * 4096)
+        );
+    }
+
+    #[test]
+    fn mount_flags_include_noatime_for_virtiofs_and_ext4_storage_overlay() {
+        assert_eq!(
+            virtiofs_mount_flags(false),
+            LINUX_MS_NOATIME | LINUX_MS_NODIRATIME
+        );
+        assert_eq!(
+            virtiofs_mount_flags(true),
+            LINUX_MS_NOATIME | LINUX_MS_NODIRATIME | LINUX_MS_RDONLY
+        );
+
+        assert_eq!(
+            disk_mount_flags("ext4", Path::new("/storage"), false),
+            LINUX_MS_NOATIME
+        );
+        assert_eq!(
+            disk_mount_flags("ext4", Path::new("/overlay"), false),
+            LINUX_MS_NOATIME
+        );
+        assert_eq!(
+            disk_mount_flags("ext4", Path::new("/storage"), true),
+            LINUX_MS_RDONLY
+        );
+        assert_eq!(disk_mount_flags("ext4", Path::new("/mnt/other"), false), 0);
+        assert_eq!(
+            disk_mount_flags("erofs", Path::new("/mnt/erofs"), true),
+            LINUX_MS_RDONLY
         );
     }
 }

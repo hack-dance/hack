@@ -684,8 +684,9 @@ import {
 import {
   buildRouteHint,
   type DirectLoopbackEndpoint,
-  extractComposeServiceLoopbackPublications,
+  type DirectLoopbackPublication,
   extractComposeServiceRouteUpstreams,
+  extractLoopbackPublicationsFromComposePsEntry,
   extractLoopbackPublicationsFromDockerPorts,
   formatRouteStatusLines,
   inspectRouteStatus,
@@ -1779,6 +1780,8 @@ async function readComposeServiceStates(opts: {
       service: getString(entry, "Service") ?? "",
       state: (getString(entry, "State") ?? "").toLowerCase(),
       exitCode: parseComposeExitCode(entry.ExitCode),
+      loopbackPublications:
+        extractLoopbackPublicationsFromComposePsEntry(entry),
     }))
     .filter(
       (entry) =>
@@ -10844,6 +10847,7 @@ async function runResolvedComposeUp({
           composeFile: project.composeFile,
           addresses,
           running: startup.running,
+          states,
         });
         writeComposeStarted({
           addresses,
@@ -10875,6 +10879,7 @@ async function runResolvedComposeUp({
       composeFile: project.composeFile,
       addresses,
       running: startup.running,
+      states,
     });
     return emitLifecycleResult({
       result: okResult({
@@ -17897,6 +17902,7 @@ async function inspectComposeUpRoutes(opts: {
   readonly composeFile: string;
   readonly addresses: ReadonlyMap<string, readonly string[]>;
   readonly running: readonly string[];
+  readonly states: readonly ComposeServiceState[];
 }): Promise<readonly RouteStatus[]> {
   if (opts.addresses.size === 0 || opts.running.length === 0) {
     return [];
@@ -17908,7 +17914,15 @@ async function inspectComposeUpRoutes(opts: {
       .catch(() => ""),
     resolveGlobalCaddyIp().catch(() => null),
   ]);
-  const composePorts = extractComposeServiceLoopbackPublications(composeYaml);
+  const observedPorts = new Map<string, DirectLoopbackPublication[]>();
+  for (const state of opts.states) {
+    if (state.state !== "running" || !state.loopbackPublications?.length) {
+      continue;
+    }
+    const existing = observedPorts.get(state.service) ?? [];
+    existing.push(...state.loopbackPublications);
+    observedPorts.set(state.service, existing);
+  }
   const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
   const seenUrls = new Set<string>();
   const candidates: RouteCandidate[] = [];
@@ -17916,7 +17930,7 @@ async function inspectComposeUpRoutes(opts: {
     if (!runningSet.has(service)) {
       continue;
     }
-    const publications = composePorts.get(service) ?? [];
+    const publications = observedPorts.get(service) ?? [];
     for (const url of urls) {
       if (seenUrls.has(url)) {
         continue;
@@ -18296,13 +18310,8 @@ async function inspectOpenRoute(opts: {
     const dockerPubs = runningContainers.flatMap((container) =>
       extractLoopbackPublicationsFromDockerPorts(container.ports)
     );
-    const composePubs = matchedService
-      ? (extractComposeServiceLoopbackPublications(composeYaml).get(
-          matchedService
-        ) ?? [])
-      : [];
     directLoopback = selectDirectLoopbackEndpoint({
-      publications: dockerPubs.length > 0 ? dockerPubs : composePubs,
+      publications: dockerPubs,
       upstream,
     });
   }

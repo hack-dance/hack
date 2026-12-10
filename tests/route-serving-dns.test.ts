@@ -16,6 +16,7 @@ import {
   createRouteDnsLookupPool,
   extractComposeServiceLoopbackPublications,
   extractComposeServiceRouteUpstreams,
+  extractLoopbackPublicationsFromComposePsEntry,
   extractLoopbackPublicationsFromDockerPorts,
   formatRouteDnsState,
   formatRouteStatusLines,
@@ -413,6 +414,7 @@ async function createRouteCliFixture(opts: {
   readonly dnsMode: FixtureDnsMode;
   readonly composeYaml?: string;
   readonly nativePs?: NativeProjectPsResult;
+  readonly webPublishedPorts?: boolean;
 }) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "hack-route-dns-")));
   tempRoots.push(root);
@@ -478,6 +480,8 @@ async function createRouteCliFixture(opts: {
     )
   );
 
+  const webPortsValue =
+    opts.webPublishedPorts === false ? "" : "127.0.0.1:3456->3000/tcp";
   const dockerStub = `#!/bin/sh
 if [ "$1" = "info" ]; then
   printf 'docker-desktop\\n'
@@ -486,7 +490,7 @@ fi
 if [ "$1" = "ps" ]; then
   ${
     opts.running
-      ? `printf '%s\\n' '{"ID":"cid-web","Names":"route-demo-web-1","Image":"example/web:1","State":"running","Status":"Up 2 minutes","Ports":"127.0.0.1:3456->3000/tcp","Labels":"com.docker.compose.project=route-demo,com.docker.compose.service=web,com.docker.compose.project.working_dir=${projectDir},caddy=route-demo.hack.local"}'
+      ? `printf '%s\\n' '{"ID":"cid-web","Names":"route-demo-web-1","Image":"example/web:1","State":"running","Status":"Up 2 minutes","Ports":"${webPortsValue}","Labels":"com.docker.compose.project=route-demo,com.docker.compose.service=web,com.docker.compose.project.working_dir=${projectDir},caddy=route-demo.hack.local"}'
   printf '%s\\n' '{"ID":"cid-api","Names":"route-demo-api-1","Image":"example/api:1","State":"running","Status":"Up 2 minutes","Ports":"","Labels":"com.docker.compose.project=route-demo,com.docker.compose.service=api,com.docker.compose.project.working_dir=${projectDir},caddy=api.route-demo.hack.local"}'`
       : ":"
   }
@@ -504,7 +508,7 @@ if [ "$1" = "compose" ]; then
     *" ps "*" --format "*)
       ${
         opts.running
-          ? `printf '%s\\n' '{"ID":"cid-web","Service":"web","Name":"route-demo-web-1","State":"running","Health":"healthy","Status":"Up 2 minutes","ExitCode":0,"Ports":"127.0.0.1:3456->3000/tcp","Labels":"com.docker.compose.project=route-demo,com.docker.compose.project.working_dir=${projectDir}"}'
+          ? `printf '%s\\n' '{"ID":"cid-web","Service":"web","Name":"route-demo-web-1","State":"running","Health":"healthy","Status":"Up 2 minutes","ExitCode":0,"Ports":"${webPortsValue}","Labels":"com.docker.compose.project=route-demo,com.docker.compose.project.working_dir=${projectDir}"}'
       printf '%s\\n' '{"ID":"cid-api","Service":"api","Name":"route-demo-api-1","State":"running","Health":"healthy","Status":"Up 2 minutes","ExitCode":0,"Ports":"","Labels":"com.docker.compose.project=route-demo,com.docker.compose.project.working_dir=${projectDir}"}'`
           : ":"
       }
@@ -1007,4 +1011,71 @@ test("HACK-3261: hack open inspects explicit project URLs with the native backen
   expect(parsed.dns).toBe("unconfigured");
   expect(parsed.dns_fix_command).toBe("hack doctor --fix");
   expect(parsed.loopback_url).toBe("http://127.0.0.1:3456");
+}, 90_000);
+
+test("HACK-3261: loopback_url requires an observed runtime publication and never falls back to unapplied Compose YAML ports", async () => {
+  expect(
+    extractLoopbackPublicationsFromComposePsEntry({
+      Publishers: [
+        { URL: "::1", TargetPort: 3000, PublishedPort: 3456, Protocol: "tcp" },
+        {
+          URL: "10.0.0.2",
+          TargetPort: 80,
+          PublishedPort: 8080,
+          Protocol: "tcp",
+        },
+        {
+          URL: "127.0.0.1",
+          TargetPort: 53,
+          PublishedPort: 5353,
+          Protocol: "udp",
+        },
+      ],
+    })
+  ).toEqual([{ host: "::1", port: 3456, targetPort: 3000 }]);
+
+  const fixture = await createRouteCliFixture({
+    running: true,
+    dnsMode: "unconfigured",
+    webPublishedPorts: false,
+  });
+
+  const upJson = await fixture.runCli(["up", "--json"]);
+  expect(upJson.code, upJson.stderr).toBe(0);
+  const upParsed = JSON.parse(upJson.stdout) as {
+    readonly data: { readonly routes?: readonly RouteStatus[] };
+  };
+  const upWeb = upParsed.data.routes?.find(
+    (route) => route.url === "https://route-demo.hack.local"
+  );
+  expect(upWeb?.serving).toBe(true);
+  expect(upWeb?.dns).toBe("unconfigured");
+  expect(upWeb?.loopback_url).toBeUndefined();
+
+  const statusJson = await fixture.runCli([
+    "status",
+    "--project",
+    "route-demo",
+    "--json",
+  ]);
+  expect(statusJson.code, statusJson.stderr).toBe(0);
+  const statusParsed = JSON.parse(statusJson.stdout) as {
+    readonly projects: readonly {
+      readonly name: string;
+      readonly routes?: readonly RouteStatus[];
+    }[];
+  };
+  const statusWeb = statusParsed.projects
+    .find((entry) => entry.name === "route-demo")
+    ?.routes?.find((route) => route.url === "https://route-demo.hack.local");
+  expect(statusWeb?.serving).toBe(true);
+  expect(statusWeb?.dns).toBe("unconfigured");
+  expect(statusWeb?.loopback_url).toBeUndefined();
+
+  const openJson = await fixture.runCli(["open", "--json"]);
+  expect(openJson.code, openJson.stderr).toBe(0);
+  const openParsed = JSON.parse(openJson.stdout) as Record<string, unknown>;
+  expect(openParsed.serving).toBe(true);
+  expect(openParsed.dns).toBe("unconfigured");
+  expect(openParsed.loopback_url).toBeUndefined();
 }, 90_000);

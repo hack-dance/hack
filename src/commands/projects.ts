@@ -84,7 +84,6 @@ import {
 } from "../lib/projects-registry.ts";
 import {
   createRouteDnsLookupPool,
-  extractComposeServiceLoopbackPublications,
   extractComposeServiceRouteUpstreams,
   extractLoopbackPublicationsFromDockerPorts,
   formatRouteDnsState,
@@ -1547,16 +1546,13 @@ function isNativeStatusDefinitelyStopped(
   );
 }
 
-async function readComposeRouteMetadata(composeFile: string | null) {
+async function readComposeRouteUpstreams(composeFile: string | null) {
   const composeYaml = composeFile
     ? await Bun.file(composeFile)
         .text()
         .catch(() => "")
     : "";
-  return {
-    composePorts: extractComposeServiceLoopbackPublications(composeYaml),
-    upstreams: extractComposeServiceRouteUpstreams(composeYaml),
-  };
+  return extractComposeServiceRouteUpstreams(composeYaml);
 }
 
 async function inspectNativeStatusRoutes(opts: {
@@ -1704,15 +1700,12 @@ async function inspectProjectViewRoutes(opts: {
       : "compose";
   const projectRunning =
     view.status === "running" && (backend === "native" || opts.runtimeOk);
-  const { composePorts, upstreams } =
+  const upstreams =
     projectRunning && backend === "compose" && view.projectDir
-      ? await readComposeRouteMetadata(
+      ? await readComposeRouteUpstreams(
           resolve(view.projectDir, PROJECT_COMPOSE_FILENAME)
         )
-      : {
-          composePorts: new Map(),
-          upstreams: new Map(),
-        };
+      : new Map();
 
   const candidates: RouteCandidate[] = [];
   const seenUrls = new Set<string>();
@@ -1723,15 +1716,12 @@ async function inspectProjectViewRoutes(opts: {
       runtimeOk: opts.runtimeOk,
       service,
     });
-    const dockerPubs =
+    const publications =
       serving === true
         ? runningContainers.flatMap((container) =>
             extractLoopbackPublicationsFromDockerPorts(container.ports)
           )
         : [];
-    const fallbackPubs =
-      serving === true ? (composePorts.get(service) ?? []) : [];
-    const publications = dockerPubs.length > 0 ? dockerPubs : fallbackPubs;
     for (const host of hosts) {
       const url = normalizeRouteUrl(host);
       if (seenUrls.has(url)) {
@@ -1857,15 +1847,12 @@ async function inspectSerializedStatusRowRoutes(opts: {
     collectSerializedRunningContainers(opts.row);
   const projectDir =
     typeof opts.row.project_dir === "string" ? opts.row.project_dir : null;
-  const { composePorts, upstreams } =
+  const upstreams =
     projectRunning && backend === "compose" && projectDir
-      ? await readComposeRouteMetadata(
+      ? await readComposeRouteUpstreams(
           resolve(projectDir, PROJECT_COMPOSE_FILENAME)
         )
-      : {
-          composePorts: new Map(),
-          upstreams: new Map(),
-        };
+      : new Map();
 
   const candidates: RouteCandidate[] = [];
   const seenUrls = new Set<string>();
@@ -1888,7 +1875,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
       } else {
         serving = projectRunning && runningContainers.length > 0;
       }
-      const dockerPubs =
+      const publications =
         serving === true
           ? runningContainers.flatMap((c) =>
               typeof c.ports === "string"
@@ -1896,9 +1883,6 @@ async function inspectSerializedStatusRowRoutes(opts: {
                 : []
             )
           : [];
-      const fallbackPubs =
-        serving === true ? (composePorts.get(service) ?? []) : [];
-      const publications = dockerPubs.length > 0 ? dockerPubs : fallbackPubs;
       for (const host of hostsRaw) {
         if (typeof host !== "string") {
           continue;

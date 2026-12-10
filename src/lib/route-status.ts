@@ -367,6 +367,63 @@ export function extractLoopbackPublicationsFromDockerPorts(
   return results;
 }
 
+function parseComposePsPublisher(
+  publisher: unknown
+): DirectLoopbackPublication | null {
+  if (!isRecord(publisher)) {
+    return null;
+  }
+  const proto =
+    typeof publisher.Protocol === "string"
+      ? publisher.Protocol.toLowerCase()
+      : "tcp";
+  if (proto !== "tcp") {
+    return null;
+  }
+  const host = normalizeLoopbackBindHost(
+    typeof publisher.URL === "string" ? publisher.URL : undefined
+  );
+  const port = parseValidPort(
+    typeof publisher.PublishedPort === "number" ||
+      typeof publisher.PublishedPort === "string"
+      ? publisher.PublishedPort
+      : undefined
+  );
+  const targetPort = parseValidPort(
+    typeof publisher.TargetPort === "number" ||
+      typeof publisher.TargetPort === "string"
+      ? publisher.TargetPort
+      : undefined
+  );
+  return host && port !== null && targetPort !== null
+    ? { host, port, targetPort }
+    : null;
+}
+
+/**
+ * Extract observed loopback-reachable published TCP host bindings from one
+ * `docker compose ps --format json` entry (`Publishers` array or `Ports` text).
+ */
+export function extractLoopbackPublicationsFromComposePsEntry(
+  entry: Readonly<Record<string, unknown>>
+): readonly DirectLoopbackPublication[] {
+  if (Array.isArray(entry.Publishers)) {
+    const results: DirectLoopbackPublication[] = [];
+    for (const publisher of entry.Publishers) {
+      const parsed = parseComposePsPublisher(publisher);
+      if (parsed) {
+        results.push(parsed);
+      }
+    }
+    if (results.length > 0) {
+      return results;
+    }
+  }
+  return typeof entry.Ports === "string"
+    ? extractLoopbackPublicationsFromDockerPorts(entry.Ports)
+    : [];
+}
+
 function parseComposePortPublication(
   entry: unknown
 ): DirectLoopbackPublication | null {

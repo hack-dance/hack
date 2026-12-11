@@ -1369,6 +1369,30 @@ mod tests {
     }
 
     #[test]
+    fn fresh_home_resolves_bundled_libkrun_without_prepared_provider() {
+        let root = TempRoot::new("vmm-bundled-libkrun");
+        let candidate = test_candidate(root.path());
+        assert!(!candidate.state_root.join("providers").exists());
+        for relative in ["bin.vmm/assets/native", "assets/native"] {
+            let native = root.path().join(relative);
+            let binary = native.join("hack-vmm");
+            write_executable(&binary, "#!/bin/sh\nexit 0\n");
+            // Negative control: an executable-only bundle is still incomplete.
+            assert_eq!(
+                resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+                None
+            );
+            let library = native.join(libkrun_library_names()[0]);
+            fs::write(&library, b"fixture-library-not-loadable").unwrap();
+            assert_eq!(
+                resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+                Some(library)
+            );
+        }
+        assert!(!candidate.state_root.join("providers").exists());
+    }
+
+    #[test]
     fn hack_vmm_binary_resolution_prefers_override_then_staged_paths() {
         let root = TempRoot::new("vmm-resolve");
         let candidate = test_candidate(root.path());

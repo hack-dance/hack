@@ -9,7 +9,7 @@ test "${#archives[@]}" = 1
 release=${archives[0]}
 (cd "$release" && shasum -a 256 --check notarized-binaries.sha256)
 test "$(plutil -extract status raw "$release/notarization.json")" = Accepted
-for name in hack assets/native/hack-native assets/native/hack-vmm assets/native/hack-image-store hack-config-compiler hack-lifecycle-supervisor; do
+for name in hack assets/native/hack-native assets/native/hack-vmm assets/native/hack-image-store assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib hack-config-compiler hack-lifecycle-supervisor; do
   codesign --verify --strict "$release/$name"
 done
 codesign --display --entitlements - --xml "$release/assets/native/hack-vmm" > "$work/vmm-entitlements.plist"
@@ -22,6 +22,14 @@ test -x "$release/assets/native/hack-image-store"
 test -x "$release/assets/native/hack-vm-agent"
 test -s "$release/assets/native/native-storage-tool.json"
 test -s "$release/assets/native/provider-pins.json"
+test -s "$release/assets/native/libkrun.dylib"
+test -s "$release/assets/native/libkrunfw.5.dylib"
+test -s "$release/assets/native/storage-template.ext4.zst"
+test -s "$release/assets/native/overlay-template.ext4.zst"
+test -s "$release/assets/native/agent-rootfs.tar.gz"
+if [ -f packages/runtime-core/src/provider/artifact.rs ]; then
+  bash scripts/check-pinned-agent-rootfs.sh "$release/assets/native/agent-rootfs.tar.gz"
+fi
 
 export HOME="$work/home"
 export HACK_HOME="$HOME/.hack"
@@ -37,12 +45,17 @@ bash "$release/install-codex-slim.sh"
 # Install a second time: a reinstall must replace the installed files, including
 # the witness that has no owner write permission, and keep bytes and modes.
 bash "$release/install-codex-slim.sh"
-for name in hack-native hack-relay-guest hack-storage-root-witness hack-vmm hack-image-store hack-vm-agent native-storage-tool.json provider-pins.json; do
+for name in hack-native hack-relay-guest hack-storage-root-witness hack-vmm hack-image-store hack-vm-agent native-storage-tool.json provider-pins.json libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
   cmp "$release/assets/native/$name" "$HACK_INSTALL_ASSETS/native/$name"
   test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native/$name")" = "$(stat -f %Lp "$release/assets/native/$name")"
 done
-test "$(find "$HACK_INSTALL_ASSETS/native" -mindepth 1 | wc -l | tr -d ' ')" = 8
+test "$(find "$HACK_INSTALL_ASSETS/native" -mindepth 1 | wc -l | tr -d ' ')" = 13
 test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native")" = 700
+# Verify the hardened-runtime signed hack-vmm loads both libkrun and libkrunfw.5.dylib
+# without DYLD_LIBRARY_PATH (which macOS hardened runtime ignores).
+env -u DYLD_LIBRARY_PATH \
+  "$HACK_INSTALL_ASSETS/native/hack-vmm" inspect-abi --libkrun "$HACK_INSTALL_ASSETS/native/libkrun.dylib" |
+  jq -e '.all_required_present == true and .krunfw_loadable == true'
 bun -e '
   import { join } from "node:path";
   import { resolveNativeAuthoredStorageTool } from "./src/backends/native-authored-storage-tool.ts";

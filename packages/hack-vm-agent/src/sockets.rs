@@ -446,6 +446,23 @@ impl<T: Send + 'static> RelayPool<T> {
     }
 
     #[cfg(test)]
+    fn wait_for_idle_worker(&self) -> std::sync::MutexGuard<'_, RelayPoolState<T>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = self.inner.0.lock().unwrap();
+            if state.idle == 1 && state.active_jobs == 0 && state.queue.is_empty() {
+                return state;
+            }
+            drop(state);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker never went idle"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
     fn worker_count(&self) -> usize {
         self.inner
             .0
@@ -1052,19 +1069,11 @@ mod tests {
         assert!(pool.submit(warm_job));
         let worker = starts.recv_timeout(timeout).unwrap();
         drop(warm);
-        let deadline = std::time::Instant::now() + timeout;
-        while pool.inner.0.lock().unwrap().idle != 1 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "worker never went idle"
-            );
-            thread::yield_now();
-        }
 
         let (first, first_job) = mpsc::channel();
         let (second, second_job) = mpsc::channel();
         {
-            let mut state = pool.inner.0.lock().unwrap();
+            let mut state = pool.wait_for_idle_worker();
             assert!(pool.submit_locked(&mut state, first_job, RelayPool::spawn_worker));
             assert!(pool.submit_locked(&mut state, second_job, RelayPool::spawn_worker));
         }
@@ -1097,36 +1106,40 @@ mod tests {
         assert_eq!(RELAY_WORKER_IDLE_TIMEOUT, Duration::from_secs(5));
         // 1. Sequential bursts reuse one warm worker and its exact buffer allocation.
         let (tx, rx) = mpsc::channel::<(thread::ThreadId, usize)>();
-        let pool = RelayPool::new(4, Duration::from_millis(80), move |seq: usize, bufs| {
+        let pool = RelayPool::new(4, RELAY_WORKER_IDLE_TIMEOUT, move |seq: usize, bufs| {
             assert_eq!(bufs.a_to_b.len(), RELAY_BUF_SIZE);
             assert_eq!(bufs.b_to_a.len(), RELAY_BUF_SIZE);
             bufs.a_to_b[0] = (seq & 0xff) as u8;
             tx.send((thread::current().id(), bufs.a_to_b.as_ptr() as usize))
                 .unwrap();
         });
-        let mut first = None;
-        for seq in 0..8 {
-            assert!(pool.submit(seq));
-            let res = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            if let Some(expected) = first {
-                assert_eq!(
-                    res, expected,
-                    "sequential jobs should reuse worker + buffers"
-                );
-            } else {
-                first = Some(res);
+        assert!(pool.submit(0));
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        for seq in 1..8 {
+            {
+                let mut state = pool.wait_for_idle_worker();
+                assert!(pool.submit_locked(&mut state, seq, RelayPool::spawn_worker));
             }
+            let res = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(res, first, "sequential jobs should reuse worker + buffers");
         }
-        assert_eq!(pool.worker_count(), 1);
-
-        // 2. Idle workers expire cleanly after idle_timeout so idle overhead returns to 0.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while pool.worker_count() > 0 && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(pool.worker_count(), 0);
+        assert_eq!(pool.wait_for_idle_worker().workers, 1);
         pool.shutdown();
         assert!(!pool.submit(99));
+
+        // 2. Idle workers expire cleanly after idle_timeout so idle overhead returns to 0.
+        let expiring = RelayPool::new(1, Duration::from_millis(80), |(), _| {});
+        {
+            let mut state = expiring.inner.0.lock().unwrap();
+            assert!(expiring.submit_locked(&mut state, (), RelayPool::spawn_worker));
+            assert_eq!(state.workers, 1);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while expiring.worker_count() > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(expiring.worker_count(), 0);
+        expiring.shutdown();
 
         // 3. Concurrency cap rejects excess jobs when max_workers slots are occupied.
         let (entered_tx, entered_rx) = mpsc::channel::<()>();

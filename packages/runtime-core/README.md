@@ -1796,12 +1796,17 @@ memory-reclamation policy.
 
 ### Memory reclamation
 
-Every `hack-vmm` launch configures virtio-balloon idle reclamation from the pool's
-recorded reclamation policy: by default `state::IDLE_RECLAIM_MINUTES` (2), the
-minutes of provider CPU idleness before the VMM pulses the balloon to hand an idle
-guest's page cache back to the host. A disabled policy passes `0`. Idle footprint
-measurements should sample at 0, 3, and 10 minutes before changing reclamation
-defaults.
+Managed pools set `SMOLVM_IDLE_RECLAIM=0` even for old receipts with an idle
+threshold. The VMM also refuses to start its CPU-idle monitor on machines labeled
+`hack-local.owner`. Quiet CPU does not prove the absence of a live run, session,
+or pending start. The provider's post-down memory-return worker checks those
+conditions under its lease and honors start cancellation.
+
+Only standalone, unlabeled `hack-vmm` machines can opt in to the unleased monitor.
+It is off by default. `SMOLVM_IDLE_RECLAIM` is measured in whole minutes (`2` is
+120 seconds); `HACK_VMM_IDLE_RECLAIM_SECS` overrides it in seconds. A zero
+threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. It can drop caches
+and compact memory during quiet workloads, so use it only in isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's

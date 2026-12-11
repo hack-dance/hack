@@ -218,6 +218,10 @@ impl Job {
             job.status = Response::Running {};
             if !input.is_empty() {
                 job.input = Some((Arc::new(writer), input, 0));
+                // Eagerly write small stdin payloads into the kernel pipe before returning from
+                // Start so the child observes data + EOF immediately without waiting for a
+                // supervisor poll wakeup cycle.
+                job.refresh();
             }
         } else {
             job.stdout.reader = None;
@@ -439,6 +443,40 @@ mod tests {
         assert_eq!(job.inspect(), Response::Unknown {});
         assert!(job.leader.is_none() && job.finished());
         assert_eq!(job.signal(Signal::Kill), Response::Unknown {});
+        job.release().unwrap();
+    }
+
+    #[test]
+    fn start_eagerly_drains_small_stdin_before_returning() {
+        let cat_bin = if std::path::Path::new("/bin/cat").exists() {
+            "/bin/cat"
+        } else {
+            "/usr/bin/cat"
+        };
+        let mut job = Job::start(
+            vec![cat_bin.into()],
+            vec![],
+            "/".into(),
+            b"eager-stdin\n".to_vec(),
+        );
+        // Small payload fits in the OS pipe buffer and is written + closed synchronously in start.
+        assert!(job.input.is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !job.finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            job.refresh();
+        }
+        job.refresh();
+        assert_eq!(job.inspect(), Response::Exited { code: 0 });
+        assert_eq!(
+            job.output(Stream::Stdout, 0),
+            Response::Output {
+                start_offset: 0,
+                bytes: b"eager-stdin\n".to_vec(),
+                eof: true,
+                truncated: false,
+            }
+        );
         job.release().unwrap();
     }
 }

@@ -35,7 +35,9 @@ use super::{
     state::{self, Owner, io},
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
-pub use memory_return::run_memory_return_worker;
+pub use memory_return::{
+    StartHold, cancel_for_start as cancel_memory_return_for_start, run_memory_return_worker,
+};
 pub use prepared_boot::{
     Built as PreparedBaseBuilt, build_prepared_base, prepared_base_status, remove_prepared_base,
     verify_prepared_base,

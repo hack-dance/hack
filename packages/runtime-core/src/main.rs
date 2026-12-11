@@ -140,6 +140,7 @@ Usage:
   hack-local runtime up --profile development --internet --json
   hack-local runtime network extend --allow-host <hostname> [--allow-host <hostname>] --json
   hack-local runtime up|status|down|recover [--json]
+  hack-local runtime status --json --start-hold
   hack-local runtime down --force [--json]
   hack-local runtime temp-aliases [--fix [--include-unverified-volumes]] --json
   hack-local runtime repair-provider-tree [--json]
@@ -1607,6 +1608,16 @@ fn run() -> Result<(), CandidateError> {
                 &discover_candidate(&requested)?,
                 hash,
             )?)?;
+        }
+        // HACK-3457: a native-authored start's first status read. Before reading, it
+        // cancels a pending post-down memory return that the worker could not yet see
+        // the start over; it never waits for the lease and never fails the read.
+        ["runtime", "status", "--json", "--start-hold"] => {
+            let candidate = discover_candidate(&requested)?;
+            hack_runtime_core::provider::cancel_memory_return_for_start(&candidate);
+            let result = hack_runtime_core::provider::status(&candidate)?;
+            report_interrupted_runs(&candidate, &result);
+            print_json(&result)?;
         }
         ["runtime", "repair-provider-tree"] | ["runtime", "repair-provider-tree", "--json"] => {
             print_json(&hack_runtime_core::provider::repair_provider_trees(

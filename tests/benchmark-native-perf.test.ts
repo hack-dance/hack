@@ -187,7 +187,7 @@ describe("native-perf matched benchmark helpers", () => {
         "--shape",
         "all",
       ],
-      { cwd: REPO_ROOT }
+      { cwd: REPO_ROOT, timeout: 30_000 }
     );
     expect(result.exitCode).toBe(0);
     const plan = JSON.parse(result.stdout.toString()) as {

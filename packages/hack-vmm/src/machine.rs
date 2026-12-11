@@ -2754,6 +2754,40 @@ fn clone_rootfs_tree(src: &Path, dst: &Path) -> Result<(), VmmError> {
     copy_dir_tree_preserving_links(src, dst)
 }
 
+fn sweep_retired_rootfs(machine_dir: &Path, retiring: &Path, source: &Path) {
+    let (Ok(entries), Ok(source)) = (fs::read_dir(machine_dir), source.canonicalize()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, seq)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".rootfs.old."))
+            .and_then(|suffix| suffix.split_once('.'))
+        else {
+            continue;
+        };
+        if !pid
+            .parse::<std::num::NonZeroU32>()
+            .is_ok_and(|id| id.to_string() == pid)
+            || !seq
+                .parse::<std::num::NonZeroU64>()
+                .is_ok_and(|id| id.to_string() == seq)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path != retiring
+            && path
+                .canonicalize()
+                .is_ok_and(|old| !source.starts_with(old))
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// Prepare a private per-machine rootfs at `<machine_dir>/rootfs` without mutating
 /// `spec.rootfs`, returning the staged rootfs path and an optional retired previous
 /// rootfs directory that the caller can unlink in parallel while the VM boots.
@@ -2800,6 +2834,7 @@ fn prepare_machine_rootfs_with_deferred_cleanup(
                 let _ = fs::remove_dir_all(&retiring);
             }
             clone_res?;
+            sweep_retired_rootfs(machine_dir, &retiring, source_rootfs);
             Ok((staged, retired.then_some(retiring)))
         }
         (None, Some(agent)) => {
@@ -3114,10 +3149,7 @@ impl IdleReclaimPolicy {
             if minutes == 0 {
                 return None;
             }
-            // Scale cleanly so `SMOLVM_IDLE_RECLAIM=2` (the default from `runtime-core`)
-            // trims after 40 s of quiet CPU — after the 15 s post-down debounce and before
-            // the 60 s idle settle and 70 s guest compaction cycle.
-            minutes.saturating_mul(20).clamp(30, 120)
+            minutes.checked_mul(60)?
         };
         let quiet_duration = Duration::from_secs(quiet_secs);
         let poll_interval = IDLE_RECLAIM_POLL_INTERVAL.min(quiet_duration);
@@ -3241,8 +3273,15 @@ impl Drop for IdleReclaimGuard {
     }
 }
 
-fn spawn_idle_reclaim_monitor(agent_sock: PathBuf) -> Option<IdleReclaimGuard> {
-    let policy = IdleReclaimPolicy::from_env()?;
+fn spawn_idle_reclaim_monitor(
+    spec: &MachineSpec,
+    agent_sock: PathBuf,
+    policy: Option<IdleReclaimPolicy>,
+) -> Option<IdleReclaimGuard> {
+    if spec.labels.contains_key(OWNER_TOKEN_LABEL) {
+        return None;
+    }
+    let policy = policy?;
     let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
     let shutdown_worker = Arc::clone(&shutdown);
     let thread = thread::Builder::new()
@@ -3312,7 +3351,8 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
         .collect();
     let agent_sock = data_dir.join("agent.sock");
     let _fs_watcher = crate::fs_watch::spawn_share_watcher(watched_shares, agent_sock.clone());
-    let _idle_reclaim = spawn_idle_reclaim_monitor(agent_sock);
+    let _idle_reclaim =
+        spawn_idle_reclaim_monitor(&spec, agent_sock, IdleReclaimPolicy::from_env());
     let vm_config_path = machine_dir.join("vm-config.json");
     run_vmm_worker(&vm_config_path, libkrun_path, None)
 }
@@ -5052,9 +5092,36 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        fs::remove_dir_all(&retired_dir).unwrap();
+        let unrelated = machine_dir.join(".rootfs.old.1.backup");
+        fs::create_dir(&unrelated).unwrap();
+        let link = machine_dir.join(".rootfs.old.123.456");
+        std::os::unix::fs::symlink(&src_rootfs, &link).unwrap();
+        let (_, next_retired) =
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"))
+                .unwrap();
+        assert!(!retired_dir.exists());
+        assert!(next_retired.unwrap().is_dir());
+        assert!(unrelated.is_dir());
+        assert!(link.is_symlink());
+        assert!(src_rootfs.join("etc/marker").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_reclaim_monitor_refuses_provider_machines_during_start_and_afterward() {
+        let root = short_temp_dir("hvm-idle");
+        let mut spec = create_machine(&base_create_req(&root, "idle")).unwrap();
+        let socket = root.join("agent.sock");
+        let policy = IdleReclaimPolicy::from_values(Some("1"), Some("2"), Some("1"));
+        let start = acquire_machine_lifecycle_lock(&root, "idle").unwrap();
+        assert!(spawn_idle_reclaim_monitor(&spec, socket.clone(), policy).is_none());
+        drop(start);
+        assert!(spawn_idle_reclaim_monitor(&spec, socket.clone(), policy).is_none());
+        spec.labels.remove(OWNER_TOKEN_LABEL);
+        assert!(spawn_idle_reclaim_monitor(&spec, socket.clone(), None).is_none());
+        assert!(spawn_idle_reclaim_monitor(&spec, socket, policy).is_some());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -5079,7 +5146,7 @@ mod tests {
 
         let default_two_min =
             IdleReclaimPolicy::from_values(Some("1"), Some("2"), None).expect("enabled");
-        assert_eq!(default_two_min.quiet_duration, Duration::from_secs(40));
+        assert_eq!(default_two_min.quiet_duration, Duration::from_secs(120));
         assert_eq!(default_two_min.poll_interval, Duration::from_secs(10));
 
         let custom_secs =

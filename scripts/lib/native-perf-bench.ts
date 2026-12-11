@@ -30,6 +30,7 @@ export type CommandSample = {
   readonly exitCode: number;
   readonly wallSeconds: number;
   readonly first200Seconds?: number | null;
+  readonly applicationVerified?: boolean;
   readonly cliCpuSeconds: number | null;
   readonly loadBefore: number;
   readonly loadAfter: number;

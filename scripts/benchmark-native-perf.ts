@@ -493,7 +493,10 @@ async function verifyMarker(
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
       signal: AbortSignal.timeout(5000),
     });
-    if (!response.ok) {
+    if (
+      response.status !== 200 ||
+      response.headers.get("x-bench-identity") !== responderIdentity(port)
+    ) {
       return false;
     }
     const body = await response.text();
@@ -950,6 +953,7 @@ function makeSample(opts: {
     ...(opts.first200Seconds === undefined
       ? {}
       : {
+          applicationVerified: opts.ok && opts.first200Seconds !== null,
           first200Seconds:
             opts.first200Seconds === null
               ? null
@@ -1109,7 +1113,16 @@ async function runNativePairArm(opts: {
       ok: rstRes.exitCode === 0,
       loadBefore: rstLoad0,
       loadAfter: load1(),
-      first200Seconds: rst200,
+      first200Seconds:
+        !spec.markerPath ||
+        (opts.activeMarker !== null &&
+          (await verifyMarker(
+            spec.nativePort,
+            spec.markerPath,
+            opts.activeMarker
+          )))
+          ? rst200
+          : null,
     })
   );
 
@@ -1246,7 +1259,16 @@ async function runComposePairArm(opts: {
       ok: rstRes.exitCode === 0,
       loadBefore: rstLoad0,
       loadAfter: load1(),
-      first200Seconds: rst200,
+      first200Seconds:
+        !spec.markerPath ||
+        (opts.activeMarker !== null &&
+          (await verifyMarker(
+            spec.composePort,
+            spec.markerPath,
+            opts.activeMarker
+          )))
+          ? rst200
+          : null,
     })
   );
 

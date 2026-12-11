@@ -238,6 +238,21 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "native-upgrade-home",
+    module: "UpgradeHome",
+    states: 92,
+    invariant: "RetainsMapping",
+    fields: ["selected = 3", "pending = 0"],
+    alternativeWitnesses: [["selected = 4", "pending = 0"]],
+  },
+  {
+    name: "native-pool-layout",
+    module: "PoolLayout",
+    states: 38,
+    invariant: "LayoutPreserved",
+    fields: ['owner = "legacy"', 'initial = "compact"', "refused = TRUE"],
+  },
+  {
     name: "interrupted-pool-create",
     module: "InterruptedCreate",
     states: 8164,
@@ -305,21 +320,6 @@ const contracts: readonly ModelContract[] = [
         workers: 1,
       },
     ],
-  },
-  {
-    name: "native-upgrade-home",
-    module: "UpgradeHome",
-    states: 92,
-    invariant: "RetainsMapping",
-    fields: ["selected = 3", "pending = 0"],
-    alternativeWitnesses: [["selected = 4", "pending = 0"]],
-  },
-  {
-    name: "native-pool-layout",
-    module: "PoolLayout",
-    states: 38,
-    invariant: "LayoutPreserved",
-    fields: ['owner = "legacy"', 'initial = "compact"', "refused = TRUE"],
   },
   {
     name: "project-remote-selection",

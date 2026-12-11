@@ -100,7 +100,9 @@ pub(crate) use test_executable::{ISOLATED_HANG_GUARD, run_isolated};
 mod test_socket;
 pub use image_load::{load as load_image, load_with as load_image_with};
 mod lifecycle;
-pub use lifecycle::{host_filesystem, run_memory_return_worker};
+pub use lifecycle::{
+    StartHold, cancel_memory_return_for_start, host_filesystem, run_memory_return_worker,
+};
 mod network_intent;
 mod network_update;
 pub use network_update::{enable_internet, extend_network};

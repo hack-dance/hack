@@ -79,6 +79,7 @@ import {
   portIsClosed,
   startWithProbe,
   verifiedResponder,
+  verifiedSleep,
 } from "./lib/native-perf-probes.ts";
 
 type Env = Record<string, string>;
@@ -1341,12 +1342,31 @@ async function runSleepWakeCycles(
     if (!requiredBoot) {
       throw new Error("wake baseline is unverified");
     }
+    const beforeSleep = await hk(
+      ["ps", "--path", nativeProject, "--json"],
+      undefined,
+      60
+    );
     const slLoad0 = load1();
     const slRes = await hk(
       ["down", "--path", nativeProject],
       { HACK_NATIVE_SLEEP: "1" },
       180
     );
+    const afterSleep = await hk(
+      ["ps", "--path", nativeProject, "--json"],
+      undefined,
+      60
+    );
+    const slept =
+      slRes.exitCode === 0 &&
+      beforeSleep.exitCode === 0 &&
+      afterSleep.exitCode === 0 &&
+      verifiedSleep({
+        before: beforeSleep.stdout,
+        after: afterSleep.stdout,
+        services: spec.services,
+      });
     samples.push(
       makeSample({
         pair: i,
@@ -1377,10 +1397,10 @@ async function runSleepWakeCycles(
         engine: "native",
         command: "wake",
         result: wkRes,
-        ok: wkRes.exitCode === 0 && wk200 !== null,
+        ok: slept && wkRes.exitCode === 0 && wk200 !== null,
         loadBefore: wkLoad0,
         loadAfter: load1(),
-        first200Seconds: wk200,
+        first200Seconds: slept ? wk200 : null,
       })
     );
     log(

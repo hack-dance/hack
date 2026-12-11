@@ -24,9 +24,53 @@ import {
   portIsClosed,
   startWithProbe,
   verifiedResponder,
+  verifiedSleep,
 } from "../scripts/lib/native-perf-probes.ts";
 
 describe("benchmark ownership and evidence", () => {
+  test("wake evidence requires an observed running-to-paused transition on the same run and containers", () => {
+    const snapshot = (
+      phase: string,
+      state: string,
+      run = "owned-run",
+      container = "owned-container"
+    ) =>
+      JSON.stringify({
+        ok: true,
+        data: {
+          backend: "native",
+          status: "observed",
+          phase,
+          run,
+          items: [{ service: "web", state, container }],
+        },
+      });
+    const before = snapshot("ready-observed", "running");
+    expect(
+      verifiedSleep({
+        before,
+        after: snapshot("sleeping", "paused"),
+        services: ["web"],
+      })
+    ).toBe(true);
+    for (const after of [
+      snapshot("ready-observed", "running"),
+      snapshot("sleeping", "running"),
+      snapshot("sleeping", "paused", "other-run"),
+      snapshot("sleeping", "paused", "owned-run", "other-container"),
+      "{}",
+      "timeout",
+    ]) {
+      expect(verifiedSleep({ before, after, services: ["web"] })).toBe(false);
+    }
+    expect(
+      verifiedSleep({
+        before,
+        after: snapshot("sleeping", "paused"),
+        services: ["web", "db"],
+      })
+    ).toBe(false);
+  });
   test("wake accepts its retained publisher only with the same verified boot", async () => {
     const boot = {
       status: 200,
@@ -209,13 +253,18 @@ if (args.includes("inspect")) process.exit(1);
 `
       );
       chmodSync(docker, 0o700);
-      const reservation = Bun.serve({
-        port: 0,
-        fetch: () => new Response("fixture"),
-      });
-      const base = reservation.port;
-      await reservation.stop(true);
-      if (!base || base > 65_532 || !(await portIsClosed(base + 1))) {
+      let base = 0;
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        const candidate = 20_000 + Math.floor(Math.random() * 10_000);
+        const closed = await Promise.all(
+          [0, 1, 2, 3].map((offset) => portIsClosed(candidate + offset))
+        );
+        if (closed.every(Boolean)) {
+          base = candidate;
+          break;
+        }
+      }
+      if (base === 0) {
         throw new Error("unable to allocate isolated fixture ports");
       }
       const child = Bun.spawn(

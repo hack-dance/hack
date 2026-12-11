@@ -4770,7 +4770,7 @@ bunTest(
 );
 
 bunTest(
-  "hack-runtime-service routes runtime.probe, graph.run_selection, graph.exec (including >128 KiB replies and processGroup=own), keeps graph.refresh_dependencies and >16 KiB argv on direct CLI, and refuses replay on disconnect",
+  "hack-runtime-service routes runtime.probe, graph.refresh_dependencies, graph.run_selection, graph.exec (including >128 KiB replies and processGroup=own), keeps >16 KiB argv on direct CLI, and refuses replay on disconnect",
   async () => {
     const { access, mkdir, rm, writeFile } = await import("node:fs/promises");
     const { createServer } = await import("node:net");
@@ -4832,6 +4832,7 @@ bunTest(
                     { name: "hello", versions: [1] },
                     { name: "runtime.probe", versions: [1] },
                     { name: "graph.inspect", versions: [1] },
+                    { name: "graph.refresh_dependencies", versions: [1] },
                     { name: "graph.run_selection", versions: [1] },
                     { name: "graph.exec", versions: [1] },
                   ],
@@ -5014,10 +5015,10 @@ bunTest(
       );
       await expect(access(cliInvokedMarker)).rejects.toThrow();
 
-      // 6. graph refresh-dependencies stays on direct CLI subprocess path
-      //    (preserves owner-socket disconnect cancellation).
+      // 6. graph refresh-dependencies routes through hack-runtime-service with
+      //    report_lease_wait and refuses replay on post-write disconnect.
       disconnectOp = null;
-      const recordedBeforeDirect = recorded.length;
+      const recordedBeforeRefresh = recorded.length;
       expect(
         await invokeNativeRuntime({
           runtime,
@@ -5025,12 +5026,36 @@ bunTest(
           args: ["graph", "refresh-dependencies", "--run-id", runId, "--json"],
           onLeaseWait: () => undefined,
         })
-      ).toEqual({ via: "cli" });
-      await expect(access(cliInvokedMarker)).resolves.toBeNull();
-      expect(recorded.length).toBe(recordedBeforeDirect);
+      ).toEqual({
+        via: "service",
+        op: "graph.refresh_dependencies",
+        args: { run_id: runId, report_lease_wait: true },
+      });
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+      expect(recorded.length).toBe(recordedBeforeRefresh + 1);
+      expect(recorded.at(-1)).toEqual({
+        op: "graph.refresh_dependencies",
+        args: { run_id: runId, report_lease_wait: true },
+      });
+
+      disconnectOp = "graph.refresh_dependencies";
+      const refreshDisconnectErr = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["graph", "refresh-dependencies", "--run-id", runId, "--json"],
+        onLeaseWait: () => undefined,
+      }).catch((failure: unknown) => failure);
+      expect(refreshDisconnectErr).toBeInstanceOf(NativeRuntimeRequestError);
+      expect(
+        (refreshDisconnectErr as NativeRuntimeRequestError).nativeCode
+      ).toBe("service_reply_uncertain");
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+      expect(recorded.length).toBe(recordedBeforeRefresh + 2);
 
       // 7. graph exec with a single argv item >16 KiB stays on direct CLI
       //    (aligned with Rust's 16 KiB per-arg limit).
+      disconnectOp = null;
+      const recordedBeforeDirect = recorded.length;
       await rm(cliInvokedMarker, { force: true });
       expect(
         await invokeNativeRuntime({

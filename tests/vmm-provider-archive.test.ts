@@ -1,16 +1,20 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -609,6 +613,106 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         })
       ).rejects.toThrow("SHA-256 mismatch");
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("HACK-3389: download timeout stays active while reading response body and triggers retries on stalled bodies", async () => {
+    const { downloadVerifiedSourceArchive } = await import(
+      "../scripts/prepare-vmm-provider-archive.ts"
+    );
+
+    const openResponses = new Set<ServerResponse>();
+    let stallRequests = 0;
+    let flakyRequests = 0;
+    const validPayload = Buffer.from("verified-archive-payload\n");
+    const validSha = createHash("sha256").update(validPayload).digest("hex");
+
+    const server = createServer((req, res) => {
+      if (req.url === "/stall") {
+        stallRequests += 1;
+        openResponses.add(res);
+        res.on("close", () => openResponses.delete(res));
+        // Send headers and partial body promptly, then stall indefinitely.
+        res.writeHead(200, {
+          "Content-Type": "application/gzip",
+          "Content-Length": "4096",
+        });
+        res.flushHeaders();
+        res.write("partial-");
+        return;
+      }
+      if (req.url === "/flaky") {
+        flakyRequests += 1;
+        if (flakyRequests === 1) {
+          openResponses.add(res);
+          res.on("close", () => openResponses.delete(res));
+          res.writeHead(200, {
+            "Content-Type": "application/gzip",
+            "Content-Length": String(validPayload.length + 1024),
+          });
+          res.flushHeaders();
+          res.write("stalled-first-attempt");
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/gzip",
+          "Content-Length": String(validPayload.length),
+        });
+        res.end(validPayload);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolveListen) => {
+      server.listen(0, "127.0.0.1", () => resolveListen());
+    });
+    const address = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-dl-timeout-"));
+
+    try {
+      // 1. Stalled body after headers must abort within the deadline and exhaust retries cleanly.
+      const stalledDest = join(root, "stalled.tar.gz");
+      const started = Date.now();
+      await expect(
+        downloadVerifiedSourceArchive({
+          destination: stalledDest,
+          url: `${baseUrl}/stall`,
+          expectedSha256: validSha,
+          timeoutMs: 150,
+          attempts: 2,
+          retryBaseDelayMs: 20,
+        })
+      ).rejects.toThrow("after 2 attempts");
+      const elapsedMs = Date.now() - started;
+      expect(stallRequests).toBe(2);
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(existsSync(stalledDest)).toBe(false);
+      expect(readdirSync(root)).toEqual([]);
+
+      // 2. Stalled first attempt must abort and recover on the retry attempt.
+      const flakyDest = join(root, "flaky.tar.gz");
+      const downloaded = await downloadVerifiedSourceArchive({
+        destination: flakyDest,
+        url: `${baseUrl}/flaky`,
+        expectedSha256: validSha,
+        timeoutMs: 150,
+        attempts: 2,
+        retryBaseDelayMs: 20,
+      });
+      expect(downloaded).toBe(flakyDest);
+      expect(flakyRequests).toBe(2);
+      expect(readFileSync(flakyDest)).toEqual(validPayload);
+    } finally {
+      for (const res of openResponses) {
+        res.destroy();
+      }
+      await new Promise<void>((resolveClose) =>
+        server.close(() => resolveClose())
+      );
       rmSync(root, { recursive: true, force: true });
     }
   });

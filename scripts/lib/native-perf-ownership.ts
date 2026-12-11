@@ -44,7 +44,15 @@ export function createRunRoot(parent: string) {
 /** Hold the exact created file open until all work and teardown have settled. */
 export function acquireRunLock(path: string) {
   mkdirSync(dirname(path), { recursive: true });
-  const fd = openSync(path, "wx", 0o600);
+  let fd: number;
+  try {
+    fd = openSync(path, "wx", 0o600);
+  } catch (error) {
+    throw new Error(
+      "benchmark lock unavailable; inspect retained state before recovery",
+      { cause: error }
+    );
+  }
   const identity = fstatSync(fd);
   const token = `${randomUUID()}\npid: ${process.pid}\n`;
   writeFileSync(fd, token);

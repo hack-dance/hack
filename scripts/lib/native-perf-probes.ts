@@ -1,5 +1,30 @@
 import { connect } from "node:net";
 
+/** Wake keeps its publisher open. Other starts require proven closure first. */
+export async function startWithProbe<T>(opts: {
+  readonly requiredBoot?: string;
+  readonly closed: () => Promise<boolean>;
+  readonly poll: (signal: AbortSignal) => Promise<number | null>;
+  readonly start: () => Promise<T>;
+  readonly succeeded: (result: T) => boolean;
+}) {
+  if (!(opts.requiredBoot || (await opts.closed()))) {
+    throw new Error("endpoint already listening or closure uncertain");
+  }
+  const controller = new AbortController();
+  const poll = opts.poll(controller.signal).catch(() => null);
+  try {
+    const res = await opts.start();
+    if (!opts.succeeded(res)) {
+      controller.abort();
+    }
+    return { res, first200: await poll };
+  } finally {
+    controller.abort();
+    await poll;
+  }
+}
+
 /** Only an explicit TCP refusal proves closure. Timeout and other errors are unknown. */
 export function portIsClosed(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -23,11 +48,13 @@ export function verifiedResponder(opts: {
   readonly expected: string;
   readonly boot: string | null;
   readonly previousBoot?: string;
+  readonly requiredBoot?: string;
 }): boolean {
   return (
     opts.status === 200 &&
     opts.identity === opts.expected &&
     Boolean(opts.boot) &&
-    opts.boot !== opts.previousBoot
+    opts.boot !== opts.previousBoot &&
+    (opts.requiredBoot === undefined || opts.boot === opts.requiredBoot)
   );
 }

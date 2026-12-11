@@ -22,10 +22,32 @@ import {
 } from "../scripts/lib/native-perf-ownership.ts";
 import {
   portIsClosed,
+  startWithProbe,
   verifiedResponder,
 } from "../scripts/lib/native-perf-probes.ts";
 
 describe("benchmark ownership and evidence", () => {
+  test("wake accepts its retained publisher only with the same verified boot", async () => {
+    const boot = {
+      status: 200,
+      identity: "owned",
+      expected: "owned",
+      boot: "sleeping-app",
+      requiredBoot: "sleeping-app",
+    };
+    const opts = {
+      closed: async () => false,
+      poll: async () => (verifiedResponder(boot) ? 0.01 : null),
+      start: async () => 0,
+      succeeded: (result: number) => result === 0,
+    };
+    await expect(startWithProbe(opts)).rejects.toThrow("already listening");
+    expect(
+      (await startWithProbe({ ...opts, requiredBoot: "sleeping-app" })).first200
+    ).toBe(0.01);
+    expect(verifiedResponder({ ...boot, boot: "restarted-app" })).toBe(false);
+    expect(verifiedResponder({ ...boot, identity: "foreign" })).toBe(false);
+  });
   test("flagged and missing readiness samples never become successful timing fallbacks", () => {
     const sample: CommandSample = {
       pair: 1,
@@ -187,6 +209,15 @@ if (args.includes("inspect")) process.exit(1);
 `
       );
       chmodSync(docker, 0o700);
+      const reservation = Bun.serve({
+        port: 0,
+        fetch: () => new Response("fixture"),
+      });
+      const base = reservation.port;
+      await reservation.stop(true);
+      if (!base || base > 65_532 || !(await portIsClosed(base + 1))) {
+        throw new Error("unable to allocate isolated fixture ports");
+      }
       const child = Bun.spawn(
         [
           process.execPath,
@@ -204,6 +235,8 @@ if (args.includes("inspect")) process.exit(1);
           "--allow-existing-vm",
           "--shape",
           "web-postgres",
+          "--port-base",
+          String(base),
           "--max-load",
           "100000",
         ],

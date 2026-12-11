@@ -75,7 +75,11 @@ import {
   createRunRoot,
   settleRun,
 } from "./lib/native-perf-ownership.ts";
-import { portIsClosed, verifiedResponder } from "./lib/native-perf-probes.ts";
+import {
+  portIsClosed,
+  startWithProbe,
+  verifiedResponder,
+} from "./lib/native-perf-probes.ts";
 
 type Env = Record<string, string>;
 
@@ -118,6 +122,7 @@ const { values } = parseArgs({
     out: { type: "string" },
     shape: { type: "string", default: "all" },
     pairs: { type: "string", default: "5" },
+    "port-base": { type: "string", default: "18441" },
     "stopped-runs": { type: "string", default: "3" },
     "sleep-runs": { type: "string", default: "3" },
     "max-load": { type: "string", default: "30" },
@@ -187,6 +192,10 @@ if (composeMode !== "docker-compose" && composeMode !== "hack-compose") {
 }
 
 const pairs = parsePositiveInt("pairs", 1);
+const portBase = parsePositiveInt("port-base", 1024);
+if (portBase > 65_532) {
+  fail("--port-base must leave room for four ports");
+}
 const stoppedRuns = parsePositiveInt("stopped-runs", 0);
 const sleepRuns = parsePositiveInt("sleep-runs", 0);
 const maxLoad = parsePositiveNumber("max-load");
@@ -263,8 +272,8 @@ const ALL_SHAPES: Record<ShapeId, ShapeSpec> = {
     id: "web-postgres",
     label: "web-postgres (2 services + deps)",
     sourceDir: join(REPO_ROOT, "examples/configs/web-postgres"),
-    nativePort: 18_441,
-    composePort: 18_442,
+    nativePort: portBase,
+    composePort: portBase + 1,
     services: ["db", "web"],
     execService: "web",
     hasBuild: false,
@@ -275,8 +284,8 @@ const ALL_SHAPES: Record<ShapeId, ShapeSpec> = {
     id: "multi-service",
     label: "multi-service (6 services, Dockerfile build, 1,800+ files)",
     sourceDir: join(REPO_ROOT, "scripts/fixtures/perf-multiservice"),
-    nativePort: 18_443,
-    composePort: 18_444,
+    nativePort: portBase + 2,
+    composePort: portBase + 3,
     services: ["db", "cache", "api", "worker", "web"],
     execService: "web",
     hasBuild: true,
@@ -361,11 +370,23 @@ async function runCmd(opts: {
     stderr: "pipe",
     timeout: (opts.timeoutSeconds ?? 300) * 1000,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
+  const [outcomeOut, outcomeErr, outcomeExit] = await Promise.allSettled([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
     child.exited,
   ]);
+  if (
+    outcomeOut.status !== "fulfilled" ||
+    outcomeErr.status !== "fulfilled" ||
+    outcomeExit.status !== "fulfilled"
+  ) {
+    throw new Error(
+      "command stream or exit observation failed after settlement"
+    );
+  }
+  const stdout = outcomeOut.value;
+  const stderr = outcomeErr.value;
+  const exitCode = outcomeExit.value;
   const wallSeconds = (performance.now() - started) / 1000;
   const usage = child.resourceUsage();
   const cpuSeconds = usage
@@ -406,6 +427,7 @@ async function pollHttp200(opts: {
   readonly timeoutSeconds?: number;
   readonly signal?: AbortSignal;
   readonly previousBoot?: string;
+  readonly requiredBoot?: string;
 }): Promise<number | null> {
   const deadline = performance.now() + (opts.timeoutSeconds ?? 180) * 1000;
   const url = `http://127.0.0.1:${opts.port}/`;
@@ -421,6 +443,7 @@ async function pollHttp200(opts: {
           expected: responderIdentity(opts.port),
           boot,
           previousBoot: opts.previousBoot,
+          requiredBoot: opts.requiredBoot,
         })
       ) {
         responderBoots.set(opts.port, boot ?? "");
@@ -437,33 +460,26 @@ async function pollHttp200(opts: {
   return null;
 }
 
-async function runUpAndPoll200(opts: {
+function runUpAndPoll200(opts: {
   readonly port: number;
   readonly timeoutSeconds?: number;
   readonly runUp: () => Promise<RunResult>;
+  readonly requiredBoot?: string;
 }): Promise<{ readonly res: RunResult; readonly first200: number | null }> {
-  if (!(await verifyPortClosed(opts.port))) {
-    throw new Error("endpoint already listening or closure uncertain");
-  }
-  const startedMs = performance.now();
-  const controller = new AbortController();
-  const poll = pollHttp200({
-    port: opts.port,
-    startedMs,
-    timeoutSeconds: opts.timeoutSeconds ?? 180,
-    signal: controller.signal,
-  }).catch(() => null);
-  try {
-    const res = await opts.runUp();
-    if (res.exitCode !== 0) {
-      controller.abort();
-    }
-    const first200 = await poll;
-    return { res, first200 };
-  } finally {
-    controller.abort();
-    await poll;
-  }
+  return startWithProbe({
+    requiredBoot: opts.requiredBoot,
+    closed: () => verifyPortClosed(opts.port),
+    poll: (signal) =>
+      pollHttp200({
+        port: opts.port,
+        startedMs: performance.now(),
+        timeoutSeconds: opts.timeoutSeconds ?? 180,
+        signal,
+        requiredBoot: opts.requiredBoot,
+      }),
+    start: opts.runUp,
+    succeeded: (res) => res.exitCode === 0,
+  });
 }
 
 const verifyPortClosed = portIsClosed;
@@ -807,6 +823,14 @@ function prepareProjectCopy(opts: {
   );
   let originalServer = readFileSync(serverPath, "utf8");
   if (opts.spec.id === "multi-service") {
+    if (
+      originalServer.split("Bun.serve({").length !== 2 ||
+      originalServer.split("\n});").length !== 2
+    ) {
+      throw new Error(
+        "benchmark fixture server shape changed; instrumentation is inconclusive"
+      );
+    }
     originalServer = originalServer
       .replace("Bun.serve({", "export default {")
       .replace("\n});", "\n};");
@@ -1303,10 +1327,20 @@ async function runSleepWakeCycles(
     return;
   }
   const { spec, nativeProject, hk } = runners;
-  await hk(["up", "-d", "--path", nativeProject], undefined, 300);
+  const initial = await runUpAndPoll200({
+    port: spec.nativePort,
+    runUp: () => hk(["up", "-d", "--path", nativeProject], undefined, 300),
+  });
+  if (initial.first200 === null) {
+    throw new Error("sleep baseline application boot is unverified");
+  }
   await pause(2000);
   for (let i = 1; i <= sleepRuns; i += 1) {
     await waitForLoadGate(`${spec.id} sleep/wake ${i}`);
+    const requiredBoot = responderBoots.get(spec.nativePort);
+    if (!requiredBoot) {
+      throw new Error("wake baseline is unverified");
+    }
     const slLoad0 = load1();
     const slRes = await hk(
       ["down", "--path", nativeProject],
@@ -1319,7 +1353,7 @@ async function runSleepWakeCycles(
         engine: "native",
         command: "sleep",
         result: slRes,
-        ok: slRes.exitCode === 0 && (await verifyPortClosed(spec.nativePort)),
+        ok: slRes.exitCode === 0,
         loadBefore: slLoad0,
         loadAfter: load1(),
       })
@@ -1328,6 +1362,7 @@ async function runSleepWakeCycles(
     const wkLoad0 = load1();
     const { res: wkRes, first200: wk200 } = await runUpAndPoll200({
       port: spec.nativePort,
+      requiredBoot,
       timeoutSeconds: 300,
       runUp: () =>
         hk(
@@ -1444,7 +1479,7 @@ function buildShapeComparisonRows(opts: {
     timeRow("`restart` -> verified new application boot", "restart", true),
     timeRow("`down`", "down"),
     {
-      metric: "Sleep / Wake -> HTTP 200 (native)",
+      metric: "Sleep command return / Wake -> same application boot (native)",
       nativeText: `${formatSeconds(med("native", "sleep"))} / ${formatSeconds(med("native", "wake", true))}`,
       composeText: "n/a",
       nativeValue: null,
@@ -1995,6 +2030,7 @@ async function main(): Promise<void> {
     config: {
       shapes: selectedShapes,
       pairs,
+      portBase,
       stoppedRuns,
       sleepRuns,
       maxLoad,

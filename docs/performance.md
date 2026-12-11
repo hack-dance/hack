@@ -66,7 +66,9 @@ Docker image tags and build caches are retained, even after an inspect failure.
 
 Readiness requires HTTP 200 from the identity installed in the isolated fixture.
 Restart command return is separate from a verified response from a new application
-boot. Missing marker readback, old responders, timeouts and load-gate failures
+boot. Sleep records command return; wake keeps the publisher open and requires the
+same application boot observed before sleep. `--port-base` selects four consecutive
+loopback ports (default 18441). Missing marker readback, old responders, timeouts and load-gate failures
 cannot qualify a successful readiness sample. Flagged samples are never used as
 a fallback. JSON keeps the `hack-native-perf-matched/1` schema and raw samples;
 missing readiness stays null. Shared Compose VM disk, CPU and memory observations

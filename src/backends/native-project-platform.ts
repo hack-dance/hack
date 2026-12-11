@@ -35,7 +35,7 @@ export type NativeEmulationPolicy = Exclude<NativePlatformMode, "native">;
 /** The reviewed Compose service field the runtime reads as the opt-in. */
 export const AMD64_EMULATION_FIELD = "x-hack-amd64-emulation";
 
-/** The host Rosetta 2 Linux runtime SmolVM shares into the guest. */
+/** The host Rosetta 2 Linux runtime hack-vmm shares into the guest. */
 export const HOST_ROSETTA_RUNTIME =
   "/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta";
 

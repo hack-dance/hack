@@ -6,8 +6,7 @@ use backend::hack_vmm_cli::{active_provider_binary_path, active_provider_binary_
 pub(super) use backend::hack_vmm_cli::{
     pool_backend_kind, provider_binary_for_owner, smolvm_database_path,
 };
-use backend::smolvm_cli::root;
-use backend::{MachineSpec, VmBackend};
+use backend::{MachineSpec, VmBackend, root};
 mod admission_pool;
 mod backend;
 mod disk_handles;
@@ -281,9 +280,6 @@ pub(super) fn verify_live(candidate: &Candidate, owner: &Owner) -> Result<(), Ca
         )
     })?;
     let expected_binary = provider_binary_for_owner(candidate, owner);
-    if recorded.executable != expected_binary {
-        artifact::check_process_pin(candidate, &recorded.executable)?;
-    }
     if recorded_process(candidate, owner)? != *recorded {
         return Err(CandidateError::new(
             "process_identity_mismatch",
@@ -1175,6 +1171,32 @@ fn enable_amd64_emulation(
     Ok(())
 }
 
+/// Migrate a stopped pre-Phase-3 (`next.36`) pool's verified `smolvm.db` machine record
+/// into `run/smolvm/hack-vmm/machines/<name>/machine.json` before `hack-vmm machine start`.
+/// Leaves existing `storage.raw` and `overlay.raw` untouched.
+fn migrate_legacy_machine_if_needed(
+    candidate: &Candidate,
+    owner: &Owner,
+    profile: super::Profile,
+) -> Result<(), CandidateError> {
+    if !owner.created {
+        return Ok(());
+    }
+    let machine_path = super::config_audit::hack_vmm_machine_path(candidate, &owner.machine);
+    if machine_path.try_exists().map_err(io)? {
+        return Ok(());
+    }
+    if !smolvm_database_path(candidate).try_exists().map_err(io)? {
+        return Ok(());
+    }
+    super::config_audit::verify_before_translation_repair(candidate, owner)?;
+    let legacy_rosetta = super::config_audit::recorded_amd64_emulation(candidate, owner)?;
+    let mut spec = pool_spec(candidate, owner, profile);
+    spec.amd64_translation = legacy_rosetta;
+    backend::hack_vmm_cli::HackVmmCli::resolve(candidate, owner)?.migrate_from_legacy(&spec)?;
+    super::config_audit::verify_before_translation_repair(candidate, owner)
+}
+
 fn audit_boot(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateError> {
     audit_boot_after(candidate, owner, Vec::new())
 }
@@ -2039,10 +2061,6 @@ fn start_pool_observed(
                         ));
                     }
                 }
-                super::vm_backend::VmBackendKind::SmolVm => {
-                    let smolvm = artifact::verify_witnessed(candidate, &artifact::SMOLVM)?;
-                    trees.insert(super::tree_witness::SMOLVM.to_owned(), smolvm);
-                }
             }
             let engine = artifact::verify_witnessed(candidate, &artifact::ENGINE)?;
             trees.insert(super::tree_witness::ENGINE.to_owned(), engine);
@@ -2263,6 +2281,7 @@ fn start_pool_observed(
     memory_return::clear_after_boot_ended(&root(candidate));
     // The provider mounts every share at boot: each must still be its exact approved root.
     super::project_share::check_boot(&owner.project_shares())?;
+    migrate_legacy_machine_if_needed(candidate, &owner, profile)?;
     enable_amd64_emulation(
         candidate,
         &mut owner,
@@ -2678,25 +2697,14 @@ fn adopt_boot(
     super::prepared_start::after_adoption(candidate, owner, lock);
     agent::ping(&socket(candidate, owner, "agent.sock")?)?;
     phase(candidate, owner, "provisioning")?;
-    let (agent_digest, guest_agent_path) = if pool_backend_kind(candidate, owner)?
-        == super::vm_backend::VmBackendKind::HackVmm
-    {
-        let vmm_bin = provider_binary_for_owner(candidate, owner);
-        let agent_bin = resolve_agent_binary(candidate, &vmm_bin).ok_or_else(|| {
-                CandidateError::new(
-                    "hack_vmm_agent_missing",
-                    "hack-vm-agent binary was not found beside hack-vmm or in providers/hack-vmm/bin/hack-vm-agent.",
-                )
-            })?;
-        (artifact::digest(&agent_bin)?, "/init")
-    } else {
-        (
-            artifact::digest(
-                &artifact::root(candidate).join("agent-rootfs/usr/local/bin/smolvm-agent"),
-            )?,
-            "/usr/local/bin/smolvm-agent",
+    let vmm_bin = provider_binary_for_owner(candidate, owner);
+    let agent_bin = resolve_agent_binary(candidate, &vmm_bin).ok_or_else(|| {
+        CandidateError::new(
+            "hack_vmm_agent_missing",
+            "hack-vm-agent binary was not found beside hack-vmm or in providers/hack-vmm/bin/hack-vm-agent.",
         )
-    };
+    })?;
+    let (agent_digest, guest_agent_path) = (artifact::digest(&agent_bin)?, "/init");
     let boot = guest(
         candidate,
         owner,
@@ -2971,8 +2979,10 @@ fn prepare_rootfs(
     let templates = root(candidate).join("home/.smolvm");
     state::private_directory(&templates)?;
     for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
+        let Some(source) = artifact::resolve_guest_template(candidate, name)? else {
+            continue;
+        };
         let target = templates.join(name);
-        let source = artifact::root(candidate).join(name);
         if !target.try_exists().map_err(io)? {
             let mut input = File::open(&source).map_err(io)?;
             let mut output = OpenOptions::new()
@@ -2984,16 +2994,48 @@ fn prepare_rootfs(
             std::io::copy(&mut input, &mut output).map_err(io)?;
             output.sync_all().map_err(io)?;
         }
-        if fs::symlink_metadata(&target)
-            .map_err(io)?
-            .file_type()
-            .is_symlink()
-            || artifact::digest(&target)? != artifact::digest(&source)?
+        let target_meta = fs::symlink_metadata(&target).map_err(io)?;
+        if target_meta.file_type().is_symlink()
+            || !target_meta.is_file()
+            || target_meta.nlink() != 1
+            || target_meta.uid() != unsafe { libc::geteuid() }
         {
             return Err(CandidateError::new(
                 "artifact_digest_mismatch",
                 "Private compressed disk template changed.",
             ));
+        }
+        let source_digest = artifact::digest(&source)?;
+        let target_digest = artifact::digest(&target)?;
+        if target_digest != source_digest {
+            if artifact::matches_legacy_guest_template(candidate, name, &target_digest)? {
+                let pending = templates.join(format!("{name}.upgrade.pending"));
+                let _ = fs::remove_file(&pending);
+                let mut input = File::open(&source).map_err(io)?;
+                let mut output = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&pending)
+                    .map_err(io)?;
+                std::io::copy(&mut input, &mut output).map_err(io)?;
+                output.sync_all().map_err(io)?;
+                fs::rename(&pending, &target).map_err(io)?;
+                if let Ok(dir) = File::open(&templates) {
+                    let _ = dir.sync_all();
+                }
+                if artifact::digest(&target)? != source_digest {
+                    return Err(CandidateError::new(
+                        "artifact_digest_mismatch",
+                        "Private compressed disk template changed.",
+                    ));
+                }
+            } else {
+                return Err(CandidateError::new(
+                    "artifact_digest_mismatch",
+                    "Private compressed disk template changed.",
+                ));
+            }
         }
     }
     let destination = root(candidate).join("rootfs");
@@ -3006,13 +3048,13 @@ fn prepare_rootfs(
                 "Unclaimed runtime rootfs exists; refusing adoption.",
             ));
         }
-        let source_rootfs = artifact::root(candidate).join("agent-rootfs");
+        let agent_rootfs = artifact::resolve_agent_rootfs(candidate)?;
         #[cfg(target_os = "macos")]
         {
             if process::run(
                 process::clean_command(Path::new("/bin/cp"))
                     .args(["-cRPp"])
-                    .arg(&source_rootfs)
+                    .arg(&agent_rootfs)
                     .arg(&destination),
                 Duration::from_secs(60),
             )
@@ -3022,7 +3064,7 @@ fn prepare_rootfs(
                 process::run(
                     process::clean_command(Path::new("/bin/cp"))
                         .args(["-RPp"])
-                        .arg(&source_rootfs)
+                        .arg(&agent_rootfs)
                         .arg(&destination),
                     Duration::from_secs(60),
                 )?;
@@ -3033,12 +3075,12 @@ fn prepare_rootfs(
             process::run(
                 process::clean_command(Path::new("/bin/cp"))
                     .args(["-RPp"])
-                    .arg(&source_rootfs)
+                    .arg(&agent_rootfs)
                     .arg(&destination),
                 Duration::from_secs(60),
             )?;
         }
-        let source_hash = artifact::rootfs_digest(&source_rootfs, None)?;
+        let source_hash = artifact::rootfs_digest(&agent_rootfs, None)?;
         if artifact::rootfs_digest(&destination, None)? != source_hash {
             return Err(CandidateError::new(
                 "artifact_digest_mismatch",
@@ -3058,12 +3100,11 @@ fn prepare_rootfs(
 
 /// The provider's per-machine readiness marker in the shared guest rootfs, which every
 /// rootfs proof excludes.
-/// Whether the witnessed trees (the SmolVM tree, the engine tree and the pool's rootfs copy)
+/// Whether the witnessed trees (the engine tree and the pool's rootfs copy)
 /// are all on a filesystem qualified for the metadata check. A witness is accepted only when
 /// they are; otherwise every start proves them by content.
 pub(super) fn witness_qualified(candidate: &Candidate) -> bool {
     super::tree_witness::qualified(&[
-        &artifact::tree_root(candidate, &artifact::SMOLVM),
         &artifact::tree_root(candidate, &artifact::ENGINE),
         &root(candidate).join("rootfs"),
     ])
@@ -3117,12 +3158,24 @@ pub(super) fn verify_retained_rootfs(
     let templates = root(candidate).join("home/.smolvm");
     state::check_private_directory(&templates)?;
     for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
+        let Some(source) = artifact::resolve_guest_template(candidate, name)? else {
+            continue;
+        };
         let path = templates.join(name);
         let metadata = fs::symlink_metadata(&path).map_err(io)?;
         if !metadata.is_file()
             || metadata.nlink() != 1
             || metadata.uid() != unsafe { libc::geteuid() }
-            || artifact::digest(&path)? != artifact::digest(&artifact::root(candidate).join(name))?
+        {
+            return Err(CandidateError::new(
+                "artifact_digest_mismatch",
+                "Retained disk template changed or is missing.",
+            ));
+        }
+        let target_digest = artifact::digest(&path)?;
+        let source_digest = artifact::digest(&source)?;
+        if target_digest != source_digest
+            && !artifact::matches_legacy_guest_template(candidate, name, &target_digest)?
         {
             return Err(CandidateError::new(
                 "artifact_digest_mismatch",
@@ -3138,10 +3191,7 @@ pub(super) fn verify_retained_rootfs(
     // content. Read-only: nothing is recorded here.
     if owner.phase == "running"
         && let Some(process) = &owner.process
-        && super::tree_witness::qualified(&[
-            &artifact::tree_root(candidate, &artifact::SMOLVM),
-            &artifact::tree_root(candidate, &artifact::ENGINE),
-        ])
+        && super::tree_witness::qualified(&[&artifact::tree_root(candidate, &artifact::ENGINE)])
         && let Some(metadata) = super::tree_witness::qualified_digest(&destination, Some(&marker))?
         && super::tree_witness::matches(
             candidate,
@@ -3492,7 +3542,7 @@ fn down_observed(
     // nothing from it, so a tree changed outside Hack cannot block quiescence; any later
     // start still verifies the tree (see `repair_provider_trees`).
     if !stopped {
-        artifact::verify_for_stop(candidate)?;
+        artifact::verify_for_stop(candidate, &owner)?;
     }
     let release = |owner: &Owner| -> Result<(), CandidateError> {
         super::hostname_authority::managed::stop(candidate, owner)?;
@@ -3618,7 +3668,7 @@ pub struct ProviderRepair {
 /// `artifact::repair_tree`. Runtime state, disks and volumes are untouched. Until a
 /// repair succeeds, every start keeps refusing the changed tree.
 pub fn repair_provider_trees(candidate: &Candidate) -> Result<ProviderRepair, CandidateError> {
-    repair_trees(candidate, &[artifact::SMOLVM, artifact::ENGINE])
+    repair_trees(candidate, &[artifact::ENGINE])
 }
 
 fn repair_trees(
@@ -3667,7 +3717,7 @@ pub struct ProviderUpgrade {
     pub runtime: RuntimeStatus,
 }
 
-/// Upgrade a home prepared with a predecessor of this executor's SmolVM pin (see
+/// Upgrade a home prepared with a predecessor of this executor's engine pin (see
 /// `artifact::Predecessor`) from the pinned `archive`, in place.
 ///
 /// A pool that still runs the previous build is stopped first when nothing uses it
@@ -3705,7 +3755,7 @@ pub fn upgrade_provider_tree(
         ));
     }
     lock.verify_path(&root(candidate))?;
-    let tree = artifact::upgrade_tree(candidate, &artifact::SMOLVM, archive, &lock)?;
+    let tree = artifact::upgrade_tree(candidate, &artifact::ENGINE, archive, &lock)?;
     Ok(ProviderUpgrade {
         tree,
         stopped_idle_pool,
@@ -6161,6 +6211,38 @@ printf 'status=%s%s\n' "$status" "$left"
     }
 
     #[test]
+    fn template_free_unadopted_pool_passes_template_verification() {
+        let checkout = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-template-free-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir(&checkout).unwrap();
+        let candidate = Candidate::discover(&checkout).unwrap();
+        let templates = root(&candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        let fresh: Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": false, "phase": "creating",
+            "process": null, "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+        let lock = state::Lock::acquire(&root(&candidate)).unwrap();
+        for stage in [
+            super::super::disk_template::Stage::BeforeUse,
+            super::super::disk_template::Stage::AfterFirstStart,
+        ] {
+            verify_templates(&candidate, &fresh, &lock, stage).unwrap();
+        }
+        fs::remove_dir_all(&checkout).unwrap();
+    }
+
+    #[test]
     fn disk_template_fallback_cannot_exceed_the_declared_profile() {
         let disk = |gib: u64| identity::DiskIdentity {
             device: 1,
@@ -6189,5 +6271,103 @@ printf 'status=%s%s\n' "$status" "$left"
         assert!(!engine_was_not_started("provisioning", Some("boot"), None));
         assert!(!engine_was_not_started("running", Some("boot"), Some(42)));
         assert!(!engine_was_not_started("unknown", None, None));
+    }
+
+    #[test]
+    fn legacy_next36_retained_templates_upgrade_without_digest_mismatch_while_tampered_refuses() {
+        let checkout = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-template-upgrade-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir(&checkout).unwrap();
+        let candidate = Candidate::discover(&checkout).unwrap();
+        let templates = root(&candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        let rootfs = root(&candidate).join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::write(rootfs.join("marker.txt"), b"rootfs").unwrap();
+        let rootfs_hash = artifact::rootfs_digest(&rootfs, None).unwrap();
+
+        // Simulate a next.36 home whose retained template came from providers/smolvm-1.35.4-darwin-arm64
+        // while the upgraded providers/hack-vmm ships a rebuilt template.
+        let legacy_dir = artifact::legacy_smolvm_root(&candidate);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("storage-template.ext4.zst"),
+            b"legacy-storage",
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join("overlay-template.ext4.zst"),
+            b"legacy-overlay",
+        )
+        .unwrap();
+        fs::write(
+            templates.join("storage-template.ext4.zst"),
+            b"legacy-storage",
+        )
+        .unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"legacy-overlay",
+        )
+        .unwrap();
+
+        let new_dir = artifact::vmm_root(&candidate);
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(
+            new_dir.join("storage-template.ext4.zst"),
+            b"rebuilt-storage",
+        )
+        .unwrap();
+        fs::write(
+            new_dir.join("overlay-template.ext4.zst"),
+            b"rebuilt-overlay",
+        )
+        .unwrap();
+
+        let mut owner: Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "stopped",
+            "process": null, "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": rootfs_hash
+        }))
+        .unwrap();
+
+        // Read-only retained verification accepts the verified legacy template.
+        #[cfg(target_os = "macos")]
+        verify_retained_rootfs(&candidate, &owner).unwrap();
+
+        // prepare_rootfs atomically refreshes the retained legacy templates to the new bundled ones.
+        prepare_rootfs(&candidate, &mut owner, None).unwrap();
+        assert_eq!(
+            fs::read(templates.join("storage-template.ext4.zst")).unwrap(),
+            b"rebuilt-storage"
+        );
+        assert_eq!(
+            fs::read(templates.join("overlay-template.ext4.zst")).unwrap(),
+            b"rebuilt-overlay"
+        );
+
+        // Tampering with a retained template is still refused by both paths.
+        fs::write(templates.join("storage-template.ext4.zst"), b"tampered").unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            verify_retained_rootfs(&candidate, &owner).unwrap_err().code,
+            "artifact_digest_mismatch"
+        );
+        assert_eq!(
+            prepare_rootfs(&candidate, &mut owner, None)
+                .unwrap_err()
+                .code,
+            "artifact_digest_mismatch"
+        );
+
+        fs::remove_dir_all(&checkout).unwrap();
     }
 }

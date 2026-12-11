@@ -15,14 +15,14 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 member=usr/local/bin/hack-vm-agent
 check_layout() {
   tree=$1
-  for dir in usr usr/local usr/local/bin; do
+  for dir in sbin usr usr/local usr/local/bin; do
     if [ ! -d "$tree/$dir" ] || [ -L "$tree/$dir" ]; then
       echo 'unexpected guest bin directory' >&2
       exit 1
     fi
   done
-  if [ ! -f "$tree/usr/local/bin/smolvm-agent" ] || [ -L "$tree/usr/local/bin/smolvm-agent" ]; then
-    echo 'provider agent missing or symlinked' >&2
+  if [ ! -f "$tree/sbin/init" ] || [ -L "$tree/sbin/init" ]; then
+    echo 'guest init missing or symlinked' >&2
     exit 1
   fi
   if [ -e "$tree/$member" ] || [ -L "$tree/$member" ]; then
@@ -39,7 +39,7 @@ mkdir "$stage/rootfs"
 cp -a "$base/." "$stage/rootfs/"
 check_layout "$stage/rootfs"
 install -m 755 "$2" "$stage/rootfs/$member"
-python3 "$here/verify-native-relay.py" "$stage/rootfs/$member" --guest-agent "$3" "$stage/rootfs/usr/local/bin/smolvm-agent" >&2
+python3 "$here/verify-native-relay.py" "$stage/rootfs/$member" --guest-agent "$3" "$stage/rootfs/sbin/init" >&2
 cmp "$2" "$stage/rootfs/$member"
 printf '%s\n' "$stage/rootfs"
 trap - EXIT

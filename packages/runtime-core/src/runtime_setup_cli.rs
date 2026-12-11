@@ -170,31 +170,28 @@ fn truthy_env(value: Option<&str>) -> bool {
 struct Options<'a> {
     accept: bool,
     no_interactive: bool,
-    /// Provider archive, engine archive, guest package directory, and the optional
-    /// image builder file.
-    offline: Option<(&'a str, &'a str, &'a str, Option<&'a str>)>,
+    /// Engine archive, guest package directory, and the optional image builder file.
+    offline: Option<(&'a str, &'a str, Option<&'a str>)>,
 }
 impl<'a> Options<'a> {
     fn offline_inputs(&self) -> Option<setup::OfflineInputs<'a>> {
-        self.offline.map(
-            |(archive, engine, packages, builder)| setup::OfflineInputs {
-                archive: Path::new(archive),
+        self.offline
+            .map(|(engine, packages, builder)| setup::OfflineInputs {
                 engine_archive: Path::new(engine),
                 network_tools: Path::new(packages),
                 builder: builder.map(Path::new),
-            },
-        )
+            })
     }
 }
 fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, CandidateError> {
     let invalid = || {
         CandidateError::new(
             "invalid_arguments",
-            "runtime setup accepts --accept-downloads, --no-interactive, --json; offline setup needs --archive, --engine-archive and --network-tools-directory together, and may add --builder.",
+            "runtime setup accepts --accept-downloads, --no-interactive, --json; offline setup needs --engine-archive and --network-tools-directory together, and may add --builder.",
         )
     };
     let mut options = Options::default();
-    let (mut archive, mut engine, mut packages, mut builder) = (None, None, None, None);
+    let (mut engine, mut packages, mut builder) = (None, None, None);
     let mut seen = std::collections::BTreeSet::new();
     let mut args = arguments.iter();
     while let Some(flag) = args.next() {
@@ -205,7 +202,6 @@ fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, CandidateError> {
             "--accept-downloads" => options.accept = true,
             "--no-interactive" => options.no_interactive = true,
             "--json" => {}
-            "--archive" => archive = args.next().copied(),
             "--engine-archive" => engine = args.next().copied(),
             "--network-tools-directory" => packages = args.next().copied(),
             "--builder" => builder = args.next().copied(),
@@ -213,8 +209,8 @@ fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, CandidateError> {
         }
         if matches!(
             *flag,
-            "--archive" | "--engine-archive" | "--network-tools-directory" | "--builder"
-        ) && [archive, engine, packages, builder]
+            "--engine-archive" | "--network-tools-directory" | "--builder"
+        ) && [engine, packages, builder]
             .into_iter()
             .flatten()
             .any(|v| v.starts_with("--"))
@@ -226,16 +222,15 @@ fn parse<'a>(arguments: &[&'a str]) -> Result<Options<'a>, CandidateError> {
     if seen.contains("--builder") && builder.is_none() {
         return Err(invalid());
     }
-    options.offline = match (archive, engine, packages) {
-        (None, None, None)
-            if !seen.contains("--archive")
-                && !seen.contains("--engine-archive")
+    options.offline = match (engine, packages) {
+        (None, None)
+            if !seen.contains("--engine-archive")
                 && !seen.contains("--network-tools-directory")
                 && !seen.contains("--builder") =>
         {
             None
         }
-        (Some(a), Some(e), Some(p)) if !options.accept => Some((a, e, p, builder)),
+        (Some(e), Some(p)) if !options.accept => Some((e, p, builder)),
         _ => return Err(invalid()),
     };
     Ok(options)
@@ -315,8 +310,6 @@ mod tests {
         );
         assert!(
             parse(&[
-                "--archive",
-                "/input/provider",
                 "--engine-archive",
                 "/input/engine",
                 "--network-tools-directory",
@@ -327,18 +320,16 @@ mod tests {
             .is_some()
         );
         for args in [
-            vec!["--archive"],
-            vec!["--archive", "--json"],
+            vec!["--engine-archive"],
+            vec!["--engine-archive", "--json"],
             vec!["--json", "--json"],
             vec!["--unknown"],
-            vec!["--archive", "/input/provider"],
+            vec!["--engine-archive", "/input/engine"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
     }
-    const OFFLINE: [&str; 6] = [
-        "--archive",
-        "/input/provider",
+    const OFFLINE: [&str; 4] = [
         "--engine-archive",
         "/input/engine",
         "--network-tools-directory",
@@ -355,7 +346,7 @@ mod tests {
         ));
         let with_builder = [&OFFLINE[..], &["--builder", "/input/builder"]].concat();
         let inputs = parse(&with_builder).unwrap().offline_inputs().unwrap();
-        assert_eq!(inputs.archive, Path::new("/input/provider"));
+        assert_eq!(inputs.engine_archive, Path::new("/input/engine"));
         assert_eq!(inputs.builder, Some(Path::new("/input/builder")));
         assert!(matches!(
             setup::BuilderSource::select(Some(inputs), false),
@@ -439,8 +430,6 @@ mod output_tests {
             &[
                 "--json",
                 "--no-interactive",
-                "--archive",
-                "/input/provider",
                 "--engine-archive",
                 "/input/engine",
                 "--network-tools-directory",
@@ -450,7 +439,6 @@ mod output_tests {
             |_, inputs, accepted| {
                 assert!(!accepted);
                 let inputs = inputs.unwrap();
-                assert_eq!(inputs.archive, Path::new("/input/provider"));
                 assert_eq!(inputs.engine_archive, Path::new("/input/engine"));
                 assert_eq!(inputs.network_tools, Path::new("/input/packages"));
                 assert!(inputs.builder.is_none());

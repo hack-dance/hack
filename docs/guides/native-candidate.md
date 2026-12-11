@@ -180,10 +180,11 @@ adopting an unrelated branch or project.
 
 ### Command output truncation on earlier provider builds
 
-Current releases pin Hack's patched provider build `1.35.4-hack.1`, which drains
-queued output before closing the stream. An existing native home moves to it on
-its first `hack up` or `hack native setup`, after the usual download consent
-(see "In-place provider upgrades" under the provider pins below).
+Current releases run on Hack's `hack-vmm` engine backed by a patched `libkrun`
+that drains queued output before closing the stream. An existing native home
+moves to it on its first `hack up` or `hack native setup`, after the usual
+download consent (see "In-place provider upgrades" under the provider pins
+below).
 
 On earlier pinned provider builds, the stream that carries a command's output
 could close before the output ended, affecting large `hack exec` and `hack run`
@@ -1582,7 +1583,7 @@ surrounding whitespace) refuses with `E_INTERACTIVE_REQUIRED` unless
 `--accept-downloads` explicitly consents. Interactive `up` can offer setup with
 the same explicit consent; noninteractive `up` refuses until setup is complete.
 The installer and probe never download provider files.
-Setup lists the pinned SmolVM, Docker engine, four Alpine guest packages and the
+Setup lists the pinned VM provider, Docker engine, four Alpine guest packages and the
 BuildKit client (the image builder),
 including exact compressed sizes, hosts, hashes, private cache and destinations.
 
@@ -1638,26 +1639,13 @@ filename and publishes no provider. A corrupt complete cache file is preserved
 and reports `setup_cache_invalid` with its filename and recovery instructions;
 setup error messages omit full local paths. `setup_pin_unavailable` means a pinned
 URL returned 404 or 410: upstream no longer serves this pinned file; update Hack
-or use the offline form. Alpine repositories can retire package revisions. The
-weekly provider pin watch checks every pinned URL with bounded HEAD requests and
-compares successful replies' `Content-Length` with `size_bytes`. Only 404 and 410
-mean a file is no longer served. Timeouts, other HTTP errors (403, 429 or 5xx),
-and a missing `Content-Length` are transient failures
-and never reopen a closed issue by themselves. Size mismatches and policy
-refusals are reported separately. A size disagreement must be confirmed by a
-one-byte GET from the original pinned URL before it can reopen an issue. The
-confirmation requests `Range: bytes=0-0` with identity encoding, asks for cache revalidation and shares the
-first request's deadline. It requires a valid one-byte Content-Range, one byte and
-EOF. An ignored range, inconsistent length or failed confirmation is transient.
-A range total matching the pin reports the file as available. The watch never changes pins or mirrors files;
-availability checks do not verify archive contents.
+or use the offline form. Alpine repositories can retire package revisions.
 The current pins do not record external signature/checksum files: the repository
-hashes decide acceptance, and the existing SmolVM prepare step also checks its
-code signature. The qualification script's optional upstream checksum comparison
-remains a separate check.
+hashes decide acceptance, and the VM provider prepare step also checks its
+code signature.
 
 Successful `runtime setup --json` output includes `status`, `builder`, `probe` and a `files`
-array. `status` and the archive entries describe the provider set (SmolVM, engine
+array. `status` and the archive entries describe the provider set (VM provider, engine
 and guest packages). `builder` describes the image builder: `installed` when this
 run prepared it, `reused` when it was already prepared and verified,
 `not_prepared` when the home has none and this run had neither download consent
@@ -1713,27 +1701,25 @@ verified downloads stay cached.
 
 ![Native setup decisions](../diagrams/native-setup.svg)
 
-For offline setup, supply every input together; this form never constructs a
-network client:
+For offline setup, supply both inputs together (`hack-vmm` binaries ship with the
+Hack bundle); this form never constructs a network client:
 
 ```sh
 ./hack-native --candidate-root /absolute/private/candidate-home runtime setup \
-  --archive /absolute/smolvm-archive.tar.gz \
   --engine-archive /absolute/docker-archive.tgz \
   --network-tools-directory /absolute/private/pinned-apks
 ```
 
 Add `--builder /absolute/docker-buildx` (the pinned `buildx` release file) to
 prepare the image builder in the same run. It is optional and accepted only with
-the three inputs above; without it, offline setup works as before and reports
+the inputs above; without it, offline setup works as before and reports
 `builder: "not_prepared"`. On a home whose provider set is already installed, the
-three archive inputs are not read again.
+archive inputs are not read again.
 
 Or obtain the exact archives identified in `provider-pins.json` and run the
-unchanged individual manual commands (also supported by earlier prereleases):
+unchanged individual manual commands:
 
 ```sh
-./hack-native --candidate-root /absolute/private/candidate-home runtime prepare --archive /absolute/smolvm-archive.tar.gz
 ./hack-native --candidate-root /absolute/private/candidate-home runtime prepare-engine --archive /absolute/docker-archive.tgz
 ./hack-native --candidate-root /absolute/private/candidate-home runtime prepare-network-tools --directory /absolute/private/pinned-apks
 ./hack-native --candidate-root /absolute/private/candidate-home runtime probe --profile development --json
@@ -1748,38 +1734,30 @@ profile unless you pass `--profile development`; the research profile can report
 hashes are listed in `provider-pins.json` and under
 [network tool packages](#network-tool-packages).
 
-The current SmolVM pin is Hack's build 1.35.4-hack.1
-(`smolvm-1.35.4-hack.1-darwin-arm64.tar.gz`, a prerelease asset of this repository under
-the `provider-smolvm-1.35.4-hack.1` tag). It is the official SmolVM 1.35.4 archive
-(SHA-256 `4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e`, the value
-upstream publishes in the release's `checksums.sha256`) with `lib/libkrun.dylib` rebuilt
-from the libkrun commit 1.35.4 ships plus Hack's patches; every other file is the upstream
-file, and the archive still extracts to `smolvm-1.35.4-darwin-arm64`. How it is built,
-reproduced and published is in
+The VM provider is Hack's `hack-vmm` engine, backed by patched `libkrun`,
+`libkrunfw`, `hack-vm-agent`, and `hack-image-store`. Its provider archive is
+built deterministically by `scripts/build-vmm-provider-archive.ts` from the recipe
+in `packages/runtime-core/provider-patches/hack-vmm.json`; see
 [`packages/runtime-core/provider-patches`](../../packages/runtime-core/provider-patches/README.md).
 `provider-pins.json` is the source of truth; the executor refuses any other archive.
 
-**In-place provider upgrades.** A build of the same upstream release that changes only
-host-side files (as 1.35.4-hack.1 changes only `lib/libkrun.dylib`) upgrades an existing
-home in place. A home prepared with the official 1.35.4 archive is reported as
-`upgrade_available` by `runtime setup inspect`, and `hack up` and `hack native setup` ask
-for download consent as for a first setup. `runtime setup` then downloads only the SmolVM
-archive, stops the native pool if it still runs the official build and nothing uses it, and
-replaces the prepared SmolVM tree after checking that the new tree's guest inputs (agent root
-filesystem and disk templates) equal the prepared tree's. The result's `status` is
-`upgraded` and its `upgrade` field names the versions and whether an idle pool was stopped.
-The engine, guest packages, image builder, runtime state, disks and volumes are kept, and
-the previous tree is removed. A pool with a live project run, a pending recovery or an open
-session is left running and the upgrade refuses with
+**In-place provider upgrades.** When a newer `hack-vmm` provider build changes only
+compatible host-side libraries and lists the previous pin as an in-place predecessor,
+`runtime setup inspect` reports `upgrade_available`, and `hack up` and `hack native setup`
+ask for download consent as for a first setup. `runtime setup` then updates only the
+VM provider archive, stops an idle native pool if nothing uses it, and replaces the
+prepared provider tree after checking that its guest inputs are unchanged. The result's
+`status` is `upgraded` and its `upgrade` field names the versions and whether an idle
+pool was stopped. The engine, guest packages, image builder, runtime state, disks and
+volumes are kept, and the previous tree is removed. A pool with a live project run, a
+pending recovery or an open session is left running and the upgrade refuses with
 `provider_upgrade_requires_stopped_runtime`; run `hack down` in each native project, then
-`runtime down --json` (this executor can stop a pool the official build started), and run
-setup again.
+`runtime down --json`, and run setup again.
 Until the upgrade, starts in that home refuse with `provider_pin_changed` and name the setup
-command. Prepared bases (`runtime prepared-base`) record the upstream release, so bases built
-before the upgrade stay usable.
+command.
 
 **Other provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
-disks and provider database are made by the SmolVM release it was prepared with. When
+disks and VM state are created by the VM provider release it was prepared with. When
 an executor pins a different release, every start and `runtime prepare` in that home
 refuses with `provider_pin_changed` and names both versions. Nothing in the home is
 changed: its volumes and prepared tree stay in place, and a build that pins the
@@ -1821,7 +1799,7 @@ changed PID file. Recovery across provider versions is not supported.
 Prepare a new candidate home with the pinned
 archives instead; there is no in-place provider upgrade.
 
-Preparation keeps each archive it extracted (`providers/smolvm-installing/release.tar.gz`
+Preparation keeps each archive it extracted (`providers/vmm-installing/release.tar.gz`
 and `providers/docker-installing/release.tgz`). If something outside Hack changes a
 prepared tree, for example a cleanup or backup tool that prunes empty directories,
 every start refuses with `artifact_digest_mismatch` and the message names the repair.
@@ -1837,7 +1815,7 @@ The repair holds the provider lock and requires a stopped (or uninitialized) run
 It requires the preparation record to match this executor's pins and the kept archive
 to be an owned regular file with the pinned SHA-256. Group- or other-writable
 archives and staging directories are refused. New preparations create both with
-owner-only permissions. The repair then copies and hashes the archive again, extracts it, checks the code signature (SmolVM), and requires the fresh
+owner-only permissions. The repair then copies and hashes the archive again, extracts it, checks the code signature (VM provider), and requires the fresh
 tree to match the digest recorded at preparation. Only then does it rename the changed
 tree aside as `providers/<tree>-changed-<id>` and put the fresh tree in its place. It
 keeps the changed tree for inspection and never deletes it; remove it yourself once
@@ -1997,7 +1975,7 @@ the command never downloads packages or accepts substitute versions.
 
 The pinned files come from the Alpine **v3.24** `main` repository for `aarch64`
 (`https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/`), matching the Alpine
-3.24 guest in the pinned SmolVM release. Other Alpine releases publish packages with
+3.24 guest in the pinned VM provider release. Other Alpine releases publish packages with
 the same file names but different bytes; those fail the hash check below. A home
 prepared with the earlier v3.19 files is refused by the new provider pin (see the
 provider pin note above), so prepare the new files in a fresh candidate home.
@@ -2022,7 +2000,7 @@ reused without overwriting files. Corrupt installs or interrupted
 The executor bundle includes no APKs; prepare them explicitly before `runtime up`.
 This command changes only host candidate artifacts and does not boot or modify a VM.
 
-Preparation verifies the pinned archive hashes before extraction; SmolVM also
+Preparation verifies the pinned archive hashes before extraction; the VM provider also
 requires its existing signature verification. No fallback to global providers or
 Compose-backend state is enabled. Runtime startup is a further explicit operation subject to
 host resource admission. Read `--help` for the native command surface.
@@ -3040,13 +3018,12 @@ notices that its provider's process is gone and ends as for an ended boot, and
 with the recorded provider proven gone by its identity), say so in one line, and
 continue as after any pool stop.
 
-The full provider pin qualification checks database contents after a VM crash. Its
-PostgreSQL fixture inserts a unique row into the named volume with `fsync` and
-`synchronous_commit` enabled. As soon as PostgreSQL acknowledges the commit, the
-test verifies and kills the fixture's provider process. After pool recovery,
-`down --recover` and `up -d`, it requires a different guest boot, the same machine
-disks, and both the original and freshly committed rows. The host stays running
-throughout this test. See step 11 in `scripts/qualify-provider-pin.ts`.
+Native VM crash-recovery qualification also checks database durability after a VM
+crash: a PostgreSQL fixture inserts a unique row into a named volume with `fsync`
+and `synchronous_commit` enabled, kills the fixture's provider process once
+committed, and then verifies that pool recovery, `down --recover`, and `up -d`
+boot a new guest with the same machine disks and both the original and freshly
+committed rows intact while the host stays running.
 
 This also covers a run that `hack down` had already stopped with its data kept
 while the pool kept running, when the provider dies afterwards: killed, crashed, or
@@ -4517,8 +4494,8 @@ exact `linux/amd64` platform is emulated; microarchitecture variants such as `v3
 other platforms are never selected.
 
 When any service opts in, native `up` requests a pool with translation
-(`runtime up --amd64-emulation`). A fresh pool is created with SmolVM's `--rosetta`;
-a stopped pool is updated with `machine update --rosetta` before it starts; a running
+(`runtime up --amd64-emulation`). A fresh pool is created with Rosetta translation
+enabled; a stopped pool is updated to enable translation before it starts; a running
 pool without translation refuses with `amd64_emulation_restart_required` and nothing is
 stopped. Stop every native project that uses the pool (`hack down` in each), stop the pool
 (`runtime down --json` on the native home), then start again. A pool recorded as running
@@ -5655,7 +5632,7 @@ and cannot block them, so `doctor` lists such services as information only.
 
 ### Approved-host DNS on pool restart
 
-The pinned Smol provider re-resolves approved hosts at each boot and appends the
+The VM provider re-resolves approved hosts at each boot and appends the
 results to its retained runtime CIDRs. The native runtime accepts at most 512 runtime
 entries, including duplicates, only when all original pinned addresses remain
 present and every entry is a canonical public IPv4 `/32` or IPv6 `/128` address.

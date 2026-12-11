@@ -718,7 +718,6 @@ class Trial:
         self.home.mkdir(mode=0o700)
         (self.dir / "projects").mkdir(mode=0o700)
         for name, argv in (
-            ("prepare", ["runtime", "prepare", "--archive", self.args.provider_archive]),
             ("prepare_engine", ["runtime", "prepare-engine", "--archive", self.args.engine_archive]),
             ("prepare_network_tools", ["runtime", "prepare-network-tools", "--directory", self.args.network_tools]),
         ):
@@ -773,8 +772,8 @@ class Trial:
         }
 
     def disks(self):
-        # The pool's provider HOME holds each machine's disks under SmolVM's cache directory.
-        vms = self.home.joinpath(".hack-local", "run", "smolvm", "home", "Library", "Caches", "smolvm", "vms")
+        # The pool's provider root holds each machine's disks under hack-vmm's machines directory.
+        vms = self.home.joinpath(".hack-local", "run", "vmm", "hack-vmm", "machines")
         disks = sorted(vms.glob("*/*.raw"))
         # macOS-only; loaded only when there are disks to measure.
         libc = Libc() if disks else None
@@ -1458,7 +1457,6 @@ def main():
     parser.add_argument("--bundle", help="absolute hack-native executable")
     parser.add_argument("--root", help="absolute private (0700) directory for trial homes")
     parser.add_argument("--store", help="absolute store holding a verified base for these pins")
-    parser.add_argument("--provider-archive")
     parser.add_argument("--engine-archive")
     parser.add_argument("--network-tools", help="directory of pinned network-tool packages")
     parser.add_argument("--image", help="pinned image reference (repository@sha256:...)")
@@ -1496,7 +1494,7 @@ def main():
     modes = args.mode or ["pairs", "cohort", "concurrent"]
     if not args.image:
         parser.error("--image is required")
-    for name in ("bundle", "root", "store", "provider_archive", "engine_archive", "network_tools"):
+    for name in ("bundle", "root", "store", "engine_archive", "network_tools"):
         if not getattr(args, name) or not os.path.isabs(getattr(args, name)):
             parser.error(f"--{name.replace('_', '-')} must be absolute")
     sizes = [int(s) for s in args.cohorts.split(",") if s]

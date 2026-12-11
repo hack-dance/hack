@@ -54,29 +54,6 @@ impl NetworkIntent {
         }
         Ok(())
     }
-    pub(super) fn arguments(&self) -> Vec<String> {
-        match self {
-            Self::Isolated => Vec::new(),
-            Self::Internet => ["--net", "--net-backend", "virtio-net"]
-                .map(str::to_owned)
-                .to_vec(),
-            Self::HostGateway => [
-                "--net-backend",
-                "virtio-net",
-                "--allow-cidr",
-                "100.96.0.1/32",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-            Self::ApprovedHosts { hosts, .. } => {
-                let mut args = vec!["--net-backend".into(), "virtio-net".into()];
-                for host in hosts {
-                    args.extend(["--allow-host".into(), host.clone()]);
-                }
-                args
-            }
-        }
-    }
     pub(super) fn same_request(&self, requested: &Self) -> bool {
         match (self, requested) {
             (Self::ApprovedHosts { hosts: a, .. }, Self::ApprovedHosts { hosts: b, .. }) => a == b,
@@ -230,7 +207,6 @@ mod tests {
     #[test]
     fn internet_is_exact_unfiltered_nat_not_an_empty_allowlist() {
         let mode = NetworkIntent::Internet;
-        assert_eq!(mode.arguments(), ["--net", "--net-backend", "virtio-net"]);
         let record = json!({"network":true,"network_backend":"virtio-net","allowed_cidrs":null,"dns_filter_hosts":null});
         mode.verify(&record).unwrap();
         mode.verify_resources(&record).unwrap();

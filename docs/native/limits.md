@@ -22,7 +22,7 @@ service, have their own codes.
 | Command | Supported on native | Refusal for unsupported forms | What a Compose project can use that native lacks |
 | --- | --- | --- | --- |
 | `hack up` | Whole project or selected services from a Compose file, in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for `--target`; authored native projects still refuse service selection | See the configuration gaps below. |
-| `hack restart` | Whole project in the foreground. Detached restart through `--json` on Compose-backed projects and, on macOS, on authored projects (HACK-2927). | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms. The parser rejects `--detach` on either backend. | Restart selected services. |
+| `hack restart` | Whole project in the foreground. Detached restart through `--json` on Compose-backed projects and, on macOS, on authored projects. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms. The parser rejects `--detach` on either backend. | Restart selected services. |
 | `hack down`, `hack down --recover` | Whole-project stop and explicit recovery for an interrupted native run, plain or with `--json`. For an authored project the JSON result adds `data.outcome` ([JSON forms](../reference/native-authored-commands.md)) | `E_NATIVE_PROJECT_UNSUPPORTED` for authored env/profile overrides | Native recovery applies to native owners. |
 | `hack ps` | Status and `--json` | `E_NATIVE_PROJECT_UNSUPPORTED` for an authored `ps --profile` | Select Compose profiles when listing services. |
 | `hack logs` | Finite snapshots and live follow under verification. Compose-backed projects accept a service name or all services. Authored projects require one service. | `E_USAGE` for `--loki`, `--services`, `--query`, `--until` and `--pretty`. Authored projects without a service return `E_NATIVE_PROJECT_UNSUPPORTED`. | Query Loki history, choose several services with `--services`, and use Compose log formatting and line-size controls. |
@@ -137,16 +137,15 @@ Details and the exact checks:
   `hack down --recover` if it reports the owner is gone; do not delete state.
 - **Removing folders on shared source.** Inside a service, `rm -rf` of a folder with
   many entries on shared source can stop with "Directory not empty" and leave files
-  behind. This is a fault in the virtual machine's file share and is still present in
-  the pinned SmolVM 1.35.4. Run the command again, remove the folder from the Mac, or
-  keep that folder on a named volume.
-- **Large command output (5.0.0-next.29 and earlier).** Native `hack exec` can lose
-  the end of its output, from a few hundred KB upward, in about 1 in 4 runs, and
-  `hack run` can lose it when the Mac reads its output slowly. This was a fault in
-  the pinned virtual machine provider. The first prerelease after 5.0.0-next.29 pins
-  Hack's provider build with the fix, and an existing native home moves to it on its
-  first `hack up` or `hack native setup`. On earlier releases, redirect large output
-  to a file in the container and copy the file out with `docker cp`. See
+  behind. This is a limitation of the virtual machine's file share. Run the command
+  again, remove the folder from the Mac, or keep that folder on a named volume.
+- **Large command output (5.0.0-next.29 and earlier).** In those earlier prereleases,
+  native `hack exec` could lose the end of its output, from a few hundred KB upward,
+  in about 1 in 4 runs, and `hack run` could lose it when the Mac read its output
+  slowly. Current releases run on Hack's `hack-vmm` engine with a patched `libkrun`
+  that fixes this, and an existing native home moves to it on its first `hack up` or
+  `hack native setup`. On earlier releases, redirect large output to a file in the
+  container and copy the file out with `docker cp`. See
   [known issues](../guides/native-candidate.md#known-issues).
 - **Hot reload with a large checkout.** Normally an edit made on the Mac reaches
   services within about a tenth of a second and file watchers inside them fire.

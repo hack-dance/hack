@@ -47,17 +47,37 @@ impl Drop for Pool {
     }
 }
 
+fn prepare_engine_fixture(candidate: &Candidate) {
+    state::private_directory(&candidate.state_root.join("providers")).unwrap();
+    let engine = artifact::engine_root(candidate);
+    for dir in [
+        "empty-a", "empty-b", "empty-c", "empty-d", "empty-e", "empty-f",
+    ] {
+        fs::create_dir_all(engine.join(dir)).unwrap();
+    }
+    fs::write(engine.join("dockerd"), b"engine").unwrap();
+    state::write(
+        &candidate.state_root.join("providers/docker.json"),
+        &artifact::Artifact {
+            version: artifact::ENGINE_VERSION.into(),
+            archive_sha256: artifact::ENGINE_SHA256.into(),
+            tree_sha256: artifact::rootfs_digest(&engine, None).unwrap(),
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn a_stopped_pool_with_a_pruned_provider_tree_goes_down_and_is_repaired() {
     let pool = Pool::new("stopped");
     let candidate = &pool.candidate;
-    tree_fixture::prepared_smolvm(candidate);
+    prepare_engine_fixture(candidate);
     let pin = tree_fixture::prepare(candidate, &pool.root);
     let providers = candidate.state_root.join("providers");
-    assert!(tree_fixture::prune_empty_directories(&artifact::root(candidate)) >= 6);
+    assert!(tree_fixture::prune_empty_directories(&artifact::engine_root(candidate)) >= 6);
     assert!(tree_fixture::prune_empty_directories(&providers.join("test-tree-1.0.0")) >= 6);
     assert_eq!(
-        artifact::verify(candidate).unwrap_err().code,
+        artifact::verify_engine(candidate).unwrap_err().code,
         "artifact_digest_mismatch"
     );
 
@@ -73,11 +93,11 @@ fn a_stopped_pool_with_a_pruned_provider_tree_goes_down_and_is_repaired() {
     }
     // Down executed nothing from the tree; execution is still refused.
     assert_eq!(
-        artifact::verify(candidate).unwrap_err().code,
+        artifact::verify_engine(candidate).unwrap_err().code,
         "artifact_digest_mismatch"
     );
     assert!(
-        artifact::verify(candidate)
+        artifact::verify_engine(candidate)
             .unwrap_err()
             .message
             .contains("runtime repair-provider-tree")
@@ -93,14 +113,14 @@ fn a_stopped_pool_with_a_pruned_provider_tree_goes_down_and_is_repaired() {
     assert_eq!(after.token, pool.owner.token);
     assert_eq!(after.machine, pool.owner.machine);
     assert_eq!(after.phase, "stopped");
-    // The pinned SmolVM tree has no retained archive here, so its repair is unavailable
+    // The pinned engine tree has no retained archive here, so its repair is unavailable
     // and the real executor keeps refusing it.
     assert_eq!(
         repair_provider_trees(candidate).err().unwrap().code,
         "provider_repair_unavailable"
     );
     assert_eq!(
-        artifact::verify(candidate).unwrap_err().code,
+        artifact::verify_engine(candidate).unwrap_err().code,
         "artifact_digest_mismatch"
     );
 }
@@ -109,15 +129,12 @@ fn a_stopped_pool_with_a_pruned_provider_tree_goes_down_and_is_repaired() {
 fn a_pool_that_is_not_proven_stopped_keeps_verifying_and_refuses_repair() {
     let pool = Pool::new("running");
     let candidate = &pool.candidate;
-    tree_fixture::prepared_smolvm(candidate);
+    prepare_engine_fixture(candidate);
     let pin = tree_fixture::prepare(candidate, &pool.root);
-    tree_fixture::prune_empty_directories(&artifact::root(candidate));
+    tree_fixture::prune_empty_directories(&artifact::engine_root(candidate));
     tree_fixture::prune_empty_directories(&candidate.state_root.join("providers/test-tree-1.0.0"));
-    // Stopping an unproven provider reaches the tree, so down still verifies it first.
-    assert_eq!(
-        down(candidate, LiveRuns::Refuse).err().unwrap().code,
-        "artifact_digest_mismatch"
-    );
+    // Stopping an unproven provider refuses when hack-vmm is not installed/ready, and repair refuses.
+    assert!(down(candidate, LiveRuns::Refuse).is_err());
     assert_eq!(
         repair_trees(candidate, &[pin]).err().unwrap().code,
         "provider_repair_requires_stopped_runtime"

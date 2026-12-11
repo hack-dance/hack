@@ -162,11 +162,6 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@1.97.1
-      - name: Verify the pinned VM provider
-        if: matrix.os == 'macos-15'
-        run: |
-          mkdir "$RUNNER_TEMP/stable-provider"
-          bash scripts/stage-stable-native-provider.sh "$RUNNER_TEMP/stable-provider"
       - name: Install native guest toolchain
         if: matrix.os == 'macos-15'
         run: rustup target add aarch64-unknown-linux-musl
@@ -186,8 +181,10 @@ jobs:
           sh scripts/mise-install-retry.sh zig
           zig_dir=$(MISE_OFFLINE=1 mise where zig)
           export PATH="$zig_dir/bin:$PATH"
-          scripts/build-native-candidate.sh "$RUNNER_TEMP/stable-native" --runtime-only
-          mv "$RUNNER_TEMP/stable-provider/native-provider.tar.gz" "$RUNNER_TEMP/stable-native/"
+          scripts/build-native-candidate.sh "$RUNNER_TEMP/stable-native" --runtime-only --with-vmm
+          cp "$RUNNER_TEMP/stable-native.vmm/assets/native/hack-vmm" "$RUNNER_TEMP/stable-native/hack-vmm"
+          cp "$RUNNER_TEMP/stable-native.vmm/assets/native/hack-image-store" "$RUNNER_TEMP/stable-native/hack-image-store"
+          cp "$RUNNER_TEMP/stable-native.vmm/assets/native/hack-vm-agent" "$RUNNER_TEMP/stable-native/hack-vm-agent"
       - name: Build the Apple Silicon release with the native runtime
         if: matrix.os == 'macos-15'
         env:

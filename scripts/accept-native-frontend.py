@@ -268,7 +268,6 @@ class Acceptance:
     def prepare(self):
         self.home.mkdir(mode=0o700)
         self.store.mkdir(mode=0o700)
-        self.runtime("prepare", "runtime", "prepare", "--archive", self.args.provider_archive)
         self.runtime("prepare-engine", "runtime", "prepare-engine", "--archive", self.args.engine_archive)
         self.runtime("prepare-network-tools", "runtime", "prepare-network-tools", "--directory", self.args.network_tools)
         built = self.runtime("base-build", "runtime", "prepared-base", "build", "--profile", "development",
@@ -528,7 +527,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bundle", required=True, help="absolute candidate bundle directory (hack-v5, hack-native)")
     parser.add_argument("--root", required=True, help="absolute private (0700) empty directory owned by this user")
-    parser.add_argument("--provider-archive", required=True)
     parser.add_argument("--engine-archive", required=True)
     parser.add_argument("--network-tools", required=True, help="directory of pinned network-tool packages")
     parser.add_argument("--image", required=True, help="pinned image reference (repository@sha256:...)")
@@ -539,7 +537,7 @@ def main():
                         help="also verify legacy/OAuth aliases, retained migration and rollback in the linked worktree")
     parser.add_argument("--run", action="store_true", help="execute; without it only the plan is printed")
     args = parser.parse_args()
-    for name in ("bundle", "root", "provider_archive", "engine_archive", "network_tools", "caddy"):
+    for name in ("bundle", "root", "engine_archive", "network_tools", "caddy"):
         if not os.path.isabs(getattr(args, name)):
             parser.error(f"--{name.replace('_', '-')} must be absolute")
     if "@sha256:" not in args.image:

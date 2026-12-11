@@ -1342,6 +1342,71 @@ impl Session<'_, '_> {
             &self.below_goal,
         );
     }
+    fn observe_service(
+        engine: &Engine<'_>,
+        receipt: &Receipt,
+        configs: &BTreeMap<String, Value>,
+        expected_environment: &BTreeMap<String, image_environment::Expected>,
+        service: &str,
+    ) -> Result<(Observation, Option<crate::ProbeFinding>), CandidateError> {
+        let resource = &receipt.resources[&format!("container:{service}")];
+        if !engine.is_fixture_active()
+            && receipt
+                .probes
+                .get(service)
+                .is_some_and(|probe| probe.exec_id.is_some())
+            && let Some(container_id) = resource.id.as_deref()
+        {
+            // Overlap the three independent read-only Docker HTTP fetches (container inspect,
+            // probe exec inspect, and probe status archive) into one concurrent round-trip,
+            // while still checking container existence, config, state, and exec identity in
+            // strict fail-closed order before reading the sample.
+            let (container_res, exec_res, sample_res) = std::thread::scope(|scope| {
+                let exec_handle = scope.spawn(|| probes::exec(engine, receipt, service));
+                let sample_handle = scope.spawn(|| engine.probe_status(container_id));
+                let container_res = inspect_resource(engine, receipt, resource);
+                let exec_res = exec_handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_probe_identity",
+                        "Probe exec observation worker terminated unexpectedly.",
+                    ))
+                });
+                let sample_res = sample_handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_probe_identity",
+                        "Probe status observation worker terminated unexpectedly.",
+                    ))
+                });
+                (container_res, exec_res, sample_res)
+            });
+            let value = container_res?
+                .ok_or_else(|| error("graph_resource_missing", "Owned service disappeared."))?;
+            if let Some(config) = configs.get(service) {
+                Self::verify_config(
+                    receipt,
+                    service,
+                    config,
+                    &expected_environment[service],
+                    &value,
+                )?;
+            }
+            return probes::observe_prefetched_finding(
+                receipt, service, &value, exec_res, sample_res,
+            );
+        }
+        let value = inspect_resource(engine, receipt, resource)?
+            .ok_or_else(|| error("graph_resource_missing", "Owned service disappeared."))?;
+        if let Some(config) = configs.get(service) {
+            Self::verify_config(
+                receipt,
+                service,
+                config,
+                &expected_environment[service],
+                &value,
+            )?;
+        }
+        probes::observe_finding(engine, receipt, service, &value)
+    }
     // Pure create/inspect gate: explicit compiled inputs keep it testable without
     // constructing a provider lease or a live guest engine.
     fn verify_config(
@@ -2523,8 +2588,9 @@ impl Driver for Session<'_, '_> {
                 return Ok(out);
             }
         }
-        // Phase 1c: stage managed environments & attach relay mounts (serial on main thread),
-        // then create, inspect, and verify every fresh container concurrently.
+        // Phase 1c: stage managed environments (concurrently across siblings when multiple
+        // services in the wave carry managed environments), attach relay mounts, then
+        // create, inspect, and verify every fresh container concurrently.
         let fresh_indices: Vec<usize> = modes
             .iter()
             .enumerate()
@@ -2532,63 +2598,141 @@ impl Driver for Session<'_, '_> {
             .collect();
         let mut created_ids: Vec<Option<String>> = vec![None; services.len()];
         if !fresh_indices.is_empty() {
-            let mut stamped_bodies: Vec<Value> = Vec::with_capacity(fresh_indices.len());
+            let mut pending_envs = Vec::new();
             for &idx in &fresh_indices {
                 let service = services[idx];
-                let key = format!("container:{service}");
-                let resource_name = self.receipt.resources[&key].name.clone();
                 if let Some(pending) = self.environments.remove(service) {
-                    if !self.receipt.environment_attached {
-                        self.receipt.environment_attached = true;
-                        crate::timings::measure_candidate(
-                            crate::timings::Step::StartWaveRecord,
-                            None,
-                            |_| self.save(),
-                        )?;
-                    }
                     let (uid, gid) = match launcher::identity(&self.configs[service]) {
                         Ok(id) => id,
                         Err(err) => return abort_single(services.len(), idx, err),
                     };
-                    let staged = crate::timings::measure_candidate(
-                        crate::timings::Step::EnvStage,
+                    let key = format!("container:{service}");
+                    let resource_name = self.receipt.resources[&key].name.clone();
+                    pending_envs.push((
+                        idx,
+                        service,
+                        resource_name,
+                        pending.with_identity(uid, gid),
+                    ));
+                }
+            }
+            if !pending_envs.is_empty() {
+                if !self.receipt.environment_attached {
+                    self.receipt.environment_attached = true;
+                    crate::timings::measure_candidate(
+                        crate::timings::Step::StartWaveRecord,
                         None,
-                        |_| {
-                            let lease = pending.with_identity(uid, gid).stage_bound(
-                                self.engine.guest(),
-                                Some(super::environment_recovery::GraphBinding {
-                                    run: self.receipt.run.clone(),
-                                    container: resource_name.clone(),
-                                }),
-                            )?;
-                            #[cfg(test)]
-                            self.fault_pause("after-environment-stage")?;
-                            let path =
-                                lease.verified_path_with_guest(self.engine.guest(), service)?;
-                            Ok((lease, path))
-                        },
-                    );
-                    let (lease, path) = match staged {
-                        Ok(pair) => pair,
-                        Err(err) => return abort_single(services.len(), idx, err),
+                        |_| self.save(),
+                    )?;
+                }
+                let guest = self.engine.guest();
+                let run_id = self.receipt.run.clone();
+                #[cfg(test)]
+                let root = &self.root;
+                type StagedEnvOutcome =
+                    Result<(super::environment::EnvironmentLease, String), CandidateError>;
+                let stage_one = |service: &str,
+                                 resource_name: String,
+                                 pending: super::environment::PendingEnvironment|
+                 -> StagedEnvOutcome {
+                    crate::timings::measure_candidate(crate::timings::Step::EnvStage, None, |_| {
+                        let lease = pending.stage_bound(
+                            guest,
+                            Some(super::environment_recovery::GraphBinding {
+                                run: run_id.clone(),
+                                container: resource_name,
+                            }),
+                        )?;
+                        #[cfg(test)]
+                        fault_pause(root, &run_id, "after-environment-stage")?;
+                        let path = lease.verified_path_with_guest(guest, service)?;
+                        Ok((lease, path))
+                    })
+                };
+                let staged_results: Vec<(usize, &str, StagedEnvOutcome)> =
+                    if pending_envs.len() <= 1 || self.engine.is_thread_local_fixture() {
+                        pending_envs
+                            .into_iter()
+                            .map(|(idx, service, resource_name, pending)| {
+                                (idx, service, stage_one(service, resource_name, pending))
+                            })
+                            .collect()
+                    } else {
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = pending_envs
+                                .into_iter()
+                                .map(|(idx, service, resource_name, pending)| {
+                                    let handle = std::thread::Builder::new()
+                                        .name("stage_env_wave".into())
+                                        .spawn_scoped(scope, move || {
+                                            stage_one(service, resource_name, pending)
+                                        });
+                                    (idx, service, handle)
+                                })
+                                .collect();
+                            handles
+                            .into_iter()
+                            .map(|(idx, service, handle)| {
+                                let outcome = match handle {
+                                    Ok(join) => join.join().unwrap_or_else(|_| {
+                                        Err(error(
+                                            "graph_state",
+                                            "Managed environment staging worker panicked.",
+                                        ))
+                                    }),
+                                    Err(err) => Err(error(
+                                        "graph_state",
+                                        format!(
+                                            "Managed environment staging worker spawn failed: {err}"
+                                        ),
+                                    )),
+                                };
+                                (idx, service, outcome)
+                            })
+                            .collect()
+                        })
                     };
-                    let files = lease.file_mounts();
-                    let wraps = lease.wraps_process();
-                    self.leases.insert(service.into(), lease);
-                    let config = self.configs.get_mut(service).expect("service");
-                    if wraps {
-                        if let Err(err) = launcher::attach(
-                            config,
-                            &path,
-                            self.launcher.as_deref().expect("prepared launcher"),
-                        ) {
-                            return abort_single(services.len(), idx, err);
+                let mut first_err: Option<(usize, CandidateError)> = None;
+                for (idx, service, outcome) in staged_results {
+                    match outcome {
+                        Ok((lease, path)) => {
+                            let files = lease.file_mounts();
+                            let wraps = lease.wraps_process();
+                            // Always retain every staged lease so rollback cleans up all slots
+                            // even if a sibling failed concurrently.
+                            self.leases.insert(service.into(), lease);
+                            if first_err.is_none() {
+                                let config = self.configs.get_mut(service).expect("service");
+                                if wraps
+                                    && let Err(err) = launcher::attach(
+                                        config,
+                                        &path,
+                                        self.launcher.as_deref().expect("prepared launcher"),
+                                    )
+                                {
+                                    first_err = Some((idx, err));
+                                }
+                                if first_err.is_none()
+                                    && let Err(err) = launcher::attach_files(config, &files)
+                                {
+                                    first_err = Some((idx, err));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some((idx, err));
+                            }
                         }
                     }
-                    if let Err(err) = launcher::attach_files(config, &files) {
-                        return abort_single(services.len(), idx, err);
-                    }
                 }
+                if let Some((idx, err)) = first_err {
+                    return abort_single(services.len(), idx, err);
+                }
+            }
+            let mut stamped_bodies: Vec<Value> = Vec::with_capacity(fresh_indices.len());
+            for &idx in &fresh_indices {
+                let service = services[idx];
                 if let Some(startup) = &self.receipt.relay_startup {
                     if let Some(selected) = startup.services.get(service) {
                         if let Err(err) = startup::attach(
@@ -3127,22 +3271,13 @@ impl Driver for Session<'_, '_> {
             return services
                 .iter()
                 .map(|service| {
-                    let resource = &self.receipt.resources[&format!("container:{service}")];
-                    let value = inspect_resource(&self.engine, &self.receipt, resource)?
-                        .ok_or_else(|| {
-                            error("graph_resource_missing", "Owned service disappeared.")
-                        })?;
-                    if let Some(config) = self.configs.get(*service) {
-                        Self::verify_config(
-                            &self.receipt,
-                            service,
-                            config,
-                            &self.expected_environment[*service],
-                            &value,
-                        )?;
-                    }
-                    let (observation, found) =
-                        probes::observe_finding(&self.engine, &self.receipt, service, &value)?;
+                    let (observation, found) = Self::observe_service(
+                        &self.engine,
+                        &self.receipt,
+                        &self.configs,
+                        &self.expected_environment,
+                        service,
+                    )?;
                     match found {
                         Some(found) => {
                             self.probe_findings.insert((*service).into(), found);
@@ -3171,20 +3306,7 @@ impl Driver for Session<'_, '_> {
                 },
                 || Err(error("graph_state", "Service observation worker panicked.")),
                 |&service| {
-                    let resource = &receipt.resources[&format!("container:{service}")];
-                    let value = inspect_resource(engine, receipt, resource)?.ok_or_else(|| {
-                        error("graph_resource_missing", "Owned service disappeared.")
-                    })?;
-                    if let Some(config) = configs.get(service) {
-                        Self::verify_config(
-                            receipt,
-                            service,
-                            config,
-                            &expected_environment[service],
-                            &value,
-                        )?;
-                    }
-                    probes::observe_finding(engine, receipt, service, &value)
+                    Self::observe_service(engine, receipt, configs, expected_environment, service)
                 },
             );
         let mut observations = Vec::with_capacity(services.len());
@@ -3206,20 +3328,13 @@ impl Driver for Session<'_, '_> {
         if let Some(startup) = self.startup.as_mut() {
             startup.verify(&self.engine, &mut self.receipt, &self.root)?;
         }
-        let resource = &self.receipt.resources[&format!("container:{service}")];
-        let value = inspect_resource(&self.engine, &self.receipt, resource)?
-            .ok_or_else(|| error("graph_resource_missing", "Owned service disappeared."))?;
-        if let Some(config) = self.configs.get(service) {
-            Self::verify_config(
-                &self.receipt,
-                service,
-                config,
-                &self.expected_environment[service],
-                &value,
-            )?;
-        }
-        let (observation, found) =
-            probes::observe_finding(&self.engine, &self.receipt, service, &value)?;
+        let (observation, found) = Self::observe_service(
+            &self.engine,
+            &self.receipt,
+            &self.configs,
+            &self.expected_environment,
+            service,
+        )?;
         match found {
             Some(found) => {
                 self.probe_findings.insert(service.into(), found);

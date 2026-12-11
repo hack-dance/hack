@@ -60,6 +60,9 @@ use std::time::{Duration, Instant};
 pub struct RuntimeStatus {
     pub network: Option<super::NetworkIntent>,
     pub project_share: Option<super::ProjectShareIntent>,
+    /// Additional project roots shared into the same pool beyond `project_share`, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_project_shares: Vec<super::ProjectShareIntent>,
     pub application_bridge: Option<super::BridgeIntent>,
     pub dependency_sockets: Option<super::DependencySocketIntent>,
     pub dependency_socket_observations: Vec<super::DependencySocketObservation>,
@@ -1412,6 +1415,7 @@ pub fn status(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
         return Ok(RuntimeStatus {
             network: None,
             project_share: None,
+            additional_project_shares: Vec::new(),
             application_bridge: None,
             dependency_sockets: None,
             dependency_socket_observations: Vec::new(),
@@ -1488,6 +1492,7 @@ pub fn status(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
     Ok(RuntimeStatus {
         network: Some(owner.network.clone()),
         project_share: owner.project_share.clone(),
+        additional_project_shares: owner.additional_project_shares.clone(),
         dependency_sockets: owner.dependency_sockets,
         dependency_socket_observations: super::dependency_socket::observe(candidate, &owner)?,
         provider_resources: resources,

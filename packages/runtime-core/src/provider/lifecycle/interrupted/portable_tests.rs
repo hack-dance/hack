@@ -447,7 +447,7 @@ esac
 #[test]
 fn incomplete_create_directory_recovery_removes_only_empty_owned_directory() {
     use std::os::unix::fs::symlink;
-    for kind in ["empty", "partial", "symlink"] {
+    for kind in ["empty", "partial", "symlink", "foreign-row"] {
         let pool = Pool::new(kind);
         let mut owner = Owner::create_with_project_share(
             &pool.candidate,
@@ -465,6 +465,17 @@ fn incomplete_create_directory_recovery_removes_only_empty_owned_directory() {
             }
         }
         let _alias = Alias(owner.short_home.clone());
+        if kind == "foreign-row" {
+            let database = super::super::smolvm_database_path(&pool.candidate);
+            fs::create_dir_all(database.parent().unwrap()).unwrap();
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL);
+                 INSERT INTO vms VALUES ('foreign-machine', X'7b7d');",
+                )
+                .unwrap();
+        }
         owner.phase = "creating".into();
         owner.save(&pool.candidate).unwrap();
         let machine_dir = config_audit::hack_vmm_machine_path(&pool.candidate, &owner.machine)
@@ -497,7 +508,9 @@ fn incomplete_create_directory_recovery_removes_only_empty_owned_directory() {
         } else {
             assert_eq!(
                 result.unwrap_err().code,
-                if kind == "partial" {
+                if kind == "foreign-row" {
+                    "unaudited_provider_config"
+                } else if kind == "partial" {
                     "recovery_required"
                 } else {
                     "provider_config_invalid"
@@ -507,7 +520,12 @@ fn incomplete_create_directory_recovery_removes_only_empty_owned_directory() {
                 fs::read(root(&pool.candidate).join("owner.json")).unwrap(),
                 before
             );
-            assert_eq!(fs::read(machine_dir.join("sentinel")).unwrap(), b"preserve");
+            if kind == "foreign-row" {
+                assert!(machine_dir.is_dir());
+                assert_eq!(fs::read_dir(&machine_dir).unwrap().count(), 0);
+            } else {
+                assert_eq!(fs::read(machine_dir.join("sentinel")).unwrap(), b"preserve");
+            }
         }
         assert_eq!(fs::read(foreign.join("sentinel")).unwrap(), b"preserve");
     }

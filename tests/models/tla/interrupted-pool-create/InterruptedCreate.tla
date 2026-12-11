@@ -31,13 +31,13 @@ CensusAccepts == CensusSafe
     \/ (Fault = "legacy-census-gated" /\ ~legacyBinary /\ proc = "legacy")
 Allowed(command) ==
     /\ phase = "creating" /\ ~created /\ ~recorded /\ ~json /\ ~disks
-    /\ row # "foreign" /\ CensusAccepts
+    /\ (row # "foreign" \/ Fault = "cleanup-before-foreign-check") /\ CensusAccepts
     /\ command = "recover" \/ Legacy \/ Fault = "auto-recover-non-legacy"
 
 \* The operation lease covers checks and effects. Admission and tree proofs on up
 \* have already succeeded. Refusal is an outcome, never evidence of absence.
 Begin(command) ==
-    /\ pc = "idle" /\ request' = command
+    /\ pc = "idle" /\ phase = "creating" /\ request' = command
     /\ pc' = IF Allowed(command) THEN "checked" ELSE "refused"
     /\ automatic' = (command # "recover" /\ Allowed(command))
     /\ UNCHANGED <<phase, created, recorded, row, json, directory, disks, proc,
@@ -46,7 +46,8 @@ Begin(command) ==
 
 CleanDirectory ==
     /\ pc = "checked"
-    /\ pc' = IF directory \in {"absent", "empty"}
+    /\ pc' = IF row = "foreign" THEN "refused"
+              ELSE IF directory \in {"absent", "empty"}
                      \/ Fault \in {"recover-ignores-machine-dir", "delete-forced-nonempty"}
                THEN "directory-clean" ELSE "refused"
     /\ directory' = IF (directory = "empty" /\ Fault # "recover-ignores-machine-dir")
@@ -78,10 +79,26 @@ Crash ==
                    activeBinary, legacyBinary, originalRow, originalDirectory, recovered>>
 
 Create ==
-    /\ pc = "committed" /\ directory = "absent"
+    /\ pc = "committed" /\ request = "up" /\ directory = "absent"
     /\ pc' = "create" /\ phase' = "creating"
     /\ UNCHANGED <<created, recorded, row, json, directory, disks, proc,
                    activeBinary, legacyBinary, request, originalRow, originalDirectory,
+                   recovered, automatic, crashes>>
+
+\* Explicit recovery and automatic down finish their request without starting.
+FinishRecovery ==
+    /\ pc = "committed" /\ request \in {"recover", "down"}
+    /\ pc' = "idle" /\ request' = "none"
+    /\ UNCHANGED <<phase, created, recorded, row, json, directory, disks, proc,
+                   activeBinary, legacyBinary, originalRow, originalDirectory,
+                   recovered, automatic, crashes>>
+
+FreshUp ==
+    /\ pc = "idle" /\ phase = "initializing" /\ ~created /\ ~recorded
+    /\ directory = "absent" /\ pc' = "create" /\ phase' = "creating"
+    /\ request' = "up"
+    /\ UNCHANGED <<created, recorded, row, json, directory, disks, proc,
+                   activeBinary, legacyBinary, originalRow, originalDirectory,
                    recovered, automatic, crashes>>
 
 DownStopped ==
@@ -93,13 +110,20 @@ DownStopped ==
 
 Next == (\E command \in {"up", "down", "recover"}: Begin(command))
         \/ CleanDirectory \/ DeleteRow \/ Commit \/ Crash \/ Create \/ DownStopped
+        \/ FinishRecovery \/ FreshUp
         \* Completed/refused requests are quiescent, not protocol deadlocks.
         \/ (pc \in {"refused", "stopped", "create"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 NoRecoverUnderProcess == recovered => proc = "absent"
 NoAutoRecoverNonLegacy == recovered /\ automatic => originalRow = "own"
 NoForeignDelete == originalRow = "foreign" => row = "foreign"
+NoForeignCleanup == originalRow = "foreign" => directory = originalDirectory
+NoStoppedProcess == pc = "stopped" => proc = "absent"
 NoDataLoss == originalDirectory \in {"partial", "symlink"} => directory = originalDirectory
 NoDeadEnd == pc = "committed" => directory = "absent"
-Safety == NoRecoverUnderProcess /\ NoAutoRecoverNonLegacy /\ NoForeignDelete /\ NoDataLoss /\ NoDeadEnd
+Safety == NoRecoverUnderProcess /\ NoAutoRecoverNonLegacy /\ NoForeignDelete
+          /\ NoForeignCleanup /\ NoStoppedProcess /\ NoDataLoss /\ NoDeadEnd
+\* These two controls intentionally fail to establish positive-path reachability.
+NoRecoveredDown == ~(recovered /\ pc = "stopped")
+NoFreshCreate == ~(~recovered /\ pc = "create" /\ originalRow = "none")
 =============================================================================

@@ -240,11 +240,36 @@ const contracts: readonly ModelContract[] = [
   {
     name: "interrupted-pool-create",
     module: "InterruptedCreate",
-    states: 8092,
+    states: 8164,
     invariant: "NoRecoverUnderProcess",
     fields: ["recovered = TRUE", "activeBinary = FALSE"],
     negativeWorkers: 1,
     additionalControls: [
+      {
+        name: "cleanup-before-foreign-check",
+        negative: true,
+        invariant: "NoForeignCleanup",
+        fields: [
+          'originalRow = "foreign"',
+          'originalDirectory = "empty"',
+          'directory = "absent"',
+        ],
+        workers: 1,
+      },
+      {
+        name: "recovered-down-reachable",
+        negative: true,
+        invariant: "NoRecoveredDown",
+        fields: ['pc = "stopped"', "recovered = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "fresh-up-reachable",
+        negative: true,
+        invariant: "NoFreshCreate",
+        fields: ['pc = "create"', "recovered = FALSE", 'originalRow = "none"'],
+        workers: 1,
+      },
       {
         name: "legacy-census-gated",
         negative: true,

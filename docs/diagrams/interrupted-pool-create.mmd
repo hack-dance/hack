@@ -12,6 +12,8 @@ stateDiagram-v2
     idle --> checked : Begin [Allowed]
     idle --> refused : Begin [not Allowed]
     idle --> stopped : DownStopped
+    idle --> create : FreshUp
+    committed --> idle : FinishRecovery
     checked --> directory_clean : CleanDirectory [safe]
     checked --> refused : CleanDirectory [unsafe]
     directory_clean --> row_deleted : DeleteRow
@@ -38,6 +40,9 @@ stateDiagram-v2
         refuse with content retained.
         INV NoDataLoss
         INV NoForeignDelete
+        INV NoForeignCleanup
+        Foreign rows refuse before
+        any directory is removed.
     end note
     note right of idle
         A crash after DeleteRow leaves
@@ -54,6 +59,7 @@ stateDiagram-v2
         Create is not a running VM.
     end note
     note left of stopped
+        INV NoStoppedProcess
         DownStopped: initializing,
         not created, no recorded
         process; provider verify

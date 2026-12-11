@@ -138,10 +138,13 @@ fn recover_create(candidate: &Candidate, owner: &mut Owner) -> Result<(), Candid
     let has_vmm_machine = config_audit::hack_vmm_machine_path(candidate, &owner.machine)
         .try_exists()
         .map_err(io)?;
+    // Validate all provider records before removing even an empty owned directory.
+    // A foreign-state refusal promises that nothing was adopted or removed.
+    let recorded = config_audit::machine_recorded(candidate, owner)?;
     if !has_vmm_machine {
         super::backend::hack_vmm_cli::remove_incomplete_machine_directory(candidate, owner)?;
     }
-    if config_audit::machine_recorded(candidate, owner)? {
+    if recorded {
         if has_vmm_machine {
             SelectedLifecycleBackend::resolve(candidate, owner)?.delete_forced()?;
         } else {

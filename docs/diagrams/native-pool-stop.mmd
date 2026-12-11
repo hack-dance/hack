@@ -118,9 +118,10 @@ stateDiagram-v2
         creating keeps recovery_required
         until runtime recover, and
         runtime down treats an uncreated
-        initializing pool without a PID
-        as stopped. Missing binaries
-        still require a process census.
+        initializing pool with no
+        recorded process as stopped.
+        Recovery needs a process census
+        even when binaries are missing.
         Empty incomplete directories
         are removed; partial content
         is retained and refused.

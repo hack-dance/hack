@@ -635,6 +635,9 @@ test("the released compiled managers are reviewed predecessors", () => {
     "82854183ef4fa41ad4c56c563c16bb111a8c20bf9d0cd8fe7237801ec36fe74b", // next.37
     "8f8a6d8403fc502dc8582a176ae1975709fd2bcc2af7055ec1d2a3c1c1f3d8d8", // next.37 linux-x86_64
     "314aa3ba57505f37f0d836246000b2ba8706ef85e1486ced1ed211483b83e67c", // next.37 linux-arm64
+    "8b1d0398d5c93152e5920e278b11f367149ef9c0a88eeb6c21f89932a74b8dfb", // next.38
+    "c7ee706ece6768f50279ce5737fb75309ad1906a0364fd3071bee6ed0a63827e", // next.38 linux-x86_64
+    "fa4add6117cde2369f7d9ec2801c310bc7ceecdca1524c6293578dd00900e4b7", // next.38 linux-arm64
   ]);
 });
 
@@ -809,6 +812,12 @@ test("the gate runs a previous release only from its own reviewed pins", () => {
         "82854183ef4fa41ad4c56c563c16bb111a8c20bf9d0cd8fe7237801ec36fe74b",
       archive:
         "c4aa227e9f0b84b5d62066792e8cd715657752800e48f82f0a43afba94a4dff5",
+    },
+    "5.0.0-next.38": {
+      manager:
+        "8b1d0398d5c93152e5920e278b11f367149ef9c0a88eeb6c21f89932a74b8dfb",
+      archive:
+        "7d4b0d3ca1761cf347c4e5088a39da77f662013ba3e0802ea9f416d77f050b7f",
     },
   });
   for (const { manager } of Object.values(PUBLISHED_RELEASES)) {

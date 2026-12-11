@@ -181,7 +181,7 @@ impl<'a> HackVmmCli<'a> {
     }
 }
 
-fn build_command(
+pub(in crate::provider::lifecycle) fn build_command(
     candidate: &Candidate,
     owner: &Owner,
     binary: &Path,
@@ -211,10 +211,7 @@ fn build_command(
             "SMOLVM_BALLOON_RECLAIM",
             if policy.enabled { "1" } else { "0" },
         )
-        .env(
-            "SMOLVM_IDLE_RECLAIM",
-            policy.idle_minutes.unwrap_or(0).to_string(),
-        );
+        .env("SMOLVM_IDLE_RECLAIM", "0");
     if crate::provider::hot_reload::Choice::off(owner.hot_reload) {
         command.env("HACK_VMM_NO_HOT_RELOAD", "1");
     }
@@ -1232,10 +1229,9 @@ mod tests {
                 env[std::ffi::OsStr::new("SMOLVM_BALLOON_RECLAIM")],
                 Some(std::ffi::OsStr::new(if policy.enabled { "1" } else { "0" }))
             );
-            let expected_idle = policy.idle_minutes.unwrap_or(0).to_string();
             assert_eq!(
                 env[std::ffi::OsStr::new("SMOLVM_IDLE_RECLAIM")],
-                Some(std::ffi::OsStr::new(expected_idle.as_str()))
+                Some(std::ffi::OsStr::new("0"))
             );
             assert!(
                 !env.contains_key(std::ffi::OsStr::new(

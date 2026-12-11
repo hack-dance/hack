@@ -32,7 +32,9 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -51,6 +53,8 @@ const DEFAULT_RECIPE_PATH = join(PATCHES_DIR, "hack-vmm.json");
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 const GIT_SHA_HEX = /^[a-f0-9]{40}$/;
 const CHECKSUM_LINE = /^([a-f0-9]{64}) {2}(\S+)$/;
+const TRAILING_SLASHES = /\/+$/;
+const ADHOC_SIGNATURE = /Signature=adhoc/;
 
 export const FORBIDDEN_LEGACY_NAMES = [
   "legacy-vm",
@@ -66,6 +70,12 @@ export interface VmmProviderContents {
   readonly checksums: string;
 }
 
+export interface VmmProviderGuestContents {
+  readonly agent_rootfs: string;
+  readonly storage_template: string;
+  readonly overlay_template: string;
+}
+
 export interface VmmProviderRecipe {
   readonly schema: "hack.vmm-provider-build/v1";
   readonly version: string;
@@ -75,6 +85,7 @@ export interface VmmProviderRecipe {
   readonly release_tag: string;
   readonly mtime: number;
   readonly contents: VmmProviderContents;
+  readonly guest_contents?: VmmProviderGuestContents;
   readonly forbidden_entries: readonly string[];
   readonly libkrun: {
     readonly repository: string;
@@ -102,6 +113,9 @@ export interface BuildVmmProviderArchiveOptions {
   readonly libkrunPath?: string;
   readonly libkrunfwPath: string;
   readonly agentPath?: string;
+  readonly agentRootfsPath?: string;
+  readonly storageTemplatePath?: string;
+  readonly overlayTemplatePath?: string;
   readonly libkrunRepository?: string;
   readonly mtime?: number;
 }
@@ -322,6 +336,39 @@ export function loadVmmRecipe(
     ),
   };
 
+  let guestContents: VmmProviderGuestContents | undefined;
+  if ("guest_contents" in parsed && parsed.guest_contents !== undefined) {
+    if (!isRecord(parsed.guest_contents)) {
+      fail("recipe.guest_contents must be an object.");
+    }
+    guestContents = {
+      agent_rootfs: requireSafeRelativePath(
+        requireString(
+          parsed.guest_contents,
+          "agent_rootfs",
+          "recipe.guest_contents"
+        ),
+        "recipe.guest_contents.agent_rootfs"
+      ),
+      storage_template: requireSafeRelativePath(
+        requireString(
+          parsed.guest_contents,
+          "storage_template",
+          "recipe.guest_contents"
+        ),
+        "recipe.guest_contents.storage_template"
+      ),
+      overlay_template: requireSafeRelativePath(
+        requireString(
+          parsed.guest_contents,
+          "overlay_template",
+          "recipe.guest_contents"
+        ),
+        "recipe.guest_contents.overlay_template"
+      ),
+    };
+  }
+
   const forbiddenEntries = requireStringArray(
     parsed,
     "forbidden_entries",
@@ -399,6 +446,7 @@ export function loadVmmRecipe(
     release_tag: releaseTag,
     mtime,
     contents,
+    ...(guestContents ? { guest_contents: guestContents } : {}),
     forbidden_entries: forbiddenEntries,
     libkrun,
     agent,
@@ -410,7 +458,7 @@ function isForbiddenLegacyPath(
   entryPath: string,
   recipe: VmmProviderRecipe
 ): boolean {
-  const normalized = entryPath.replace(/\/+$/, "");
+  const normalized = entryPath.replace(TRAILING_SLASHES, "");
   const segments = normalized.split("/");
   const base = segments.at(-1)?.toLowerCase() ?? "";
   for (const forbidden of FORBIDDEN_LEGACY_NAMES) {
@@ -616,7 +664,7 @@ function buildLibkrunFromSource(
     env,
     encoding: "utf8",
   });
-  if (!/Signature=adhoc/.test(signature.stderr ?? "")) {
+  if (!ADHOC_SIGNATURE.test(signature.stderr ?? "")) {
     fail("Rebuilt libkrun.dylib is not ad-hoc signed.");
   }
   const contents = readFileSync(library);
@@ -753,62 +801,133 @@ function assertSortedUniformEntries(entries: readonly TarEntry[]): number {
   return firstMtime;
 }
 
+function assertRequiredEntry(
+  byPath: ReadonlyMap<string, TarEntry>,
+  spec: {
+    readonly path: string;
+    readonly type: TarEntry["type"];
+    readonly linkname?: string;
+  }
+): void {
+  const actual = byPath.get(spec.path);
+  if (!actual) {
+    fail(`Archive inventory mismatch.\nMissing required entry: ${spec.path}.`);
+  }
+  if (actual.type !== spec.type) {
+    fail(
+      `Archive entry ${spec.path} has type ${actual.type}, expected ${spec.type}.`
+    );
+  }
+  if (spec.type === "symlink" && actual.linkname !== spec.linkname) {
+    fail(
+      `Symlink ${spec.path} points to ${JSON.stringify(actual.linkname)}, expected ${JSON.stringify(spec.linkname)}.`
+    );
+  }
+  if (spec.type === "file" && actual.data.length === 0) {
+    fail(`Archive file ${spec.path} must not be empty.`);
+  }
+}
+
+function validateOptionalGuestEntry(opts: {
+  readonly entry: TarEntry;
+  readonly allowedTemplates: ReadonlySet<string>;
+  readonly rootfsDir: string | undefined;
+  readonly rootfsPrefix: string | undefined;
+}): boolean {
+  const { entry, allowedTemplates, rootfsDir, rootfsPrefix } = opts;
+  if (allowedTemplates.has(entry.path)) {
+    if (entry.type !== "file" || entry.data.length === 0) {
+      fail(
+        `Archive template entry ${entry.path} must be a non-empty regular file.`
+      );
+    }
+    return false;
+  }
+  if (rootfsDir && entry.path === rootfsDir) {
+    if (entry.type !== "directory") {
+      fail(
+        `Archive entry ${entry.path} has type ${entry.type}, expected directory.`
+      );
+    }
+    return false;
+  }
+  if (rootfsPrefix && entry.path.startsWith(rootfsPrefix)) {
+    return true;
+  }
+  fail(`Archive inventory mismatch.\nUnexpected entry: ${entry.path}.`);
+}
+
+function assertOptionalGuestEntries(opts: {
+  readonly entries: readonly TarEntry[];
+  readonly byPath: ReadonlyMap<string, TarEntry>;
+  readonly requiredPaths: ReadonlySet<string>;
+  readonly recipe: VmmProviderRecipe;
+}): void {
+  const dir = opts.recipe.directory;
+  const guest = opts.recipe.guest_contents;
+  const allowedTemplates = guest
+    ? new Set([
+        `${dir}/${guest.storage_template}`,
+        `${dir}/${guest.overlay_template}`,
+      ])
+    : new Set<string>();
+  const rootfsDir = guest ? `${dir}/${guest.agent_rootfs}` : undefined;
+  const rootfsPrefix = rootfsDir ? `${rootfsDir}/` : undefined;
+  let hasRootfsChild = false;
+
+  for (const entry of opts.entries) {
+    if (opts.requiredPaths.has(entry.path)) {
+      continue;
+    }
+    if (
+      validateOptionalGuestEntry({
+        entry,
+        allowedTemplates,
+        rootfsDir,
+        rootfsPrefix,
+      })
+    ) {
+      hasRootfsChild = true;
+    }
+  }
+
+  if (hasRootfsChild && rootfsDir && !opts.byPath.has(rootfsDir)) {
+    fail(
+      `Archive inventory mismatch.\nMissing guest rootfs directory: ${rootfsDir}.`
+    );
+  }
+}
+
 function assertExactInventory(
   entries: readonly TarEntry[],
   recipe: VmmProviderRecipe
 ): Map<string, TarEntry> {
   const dir = recipe.directory;
-  const expectedSpecs: {
-    readonly path: string;
-    readonly type: TarEntry["type"];
-    readonly linkname?: string;
-  }[] = [
-    { path: dir, type: "directory" },
-    { path: `${dir}/bin`, type: "directory" },
-    { path: `${dir}/${recipe.contents.agent}`, type: "file" },
-    { path: `${dir}/${recipe.contents.checksums}`, type: "file" },
-    { path: `${dir}/lib`, type: "directory" },
-    { path: `${dir}/${recipe.contents.libkrun}`, type: "file" },
-    { path: `${dir}/${recipe.contents.libkrunfw}`, type: "file" },
+  const requiredSpecs = [
+    { path: dir, type: "directory" as const },
+    { path: `${dir}/bin`, type: "directory" as const },
+    { path: `${dir}/${recipe.contents.agent}`, type: "file" as const },
+    { path: `${dir}/${recipe.contents.checksums}`, type: "file" as const },
+    { path: `${dir}/lib`, type: "directory" as const },
+    { path: `${dir}/${recipe.contents.libkrun}`, type: "file" as const },
+    { path: `${dir}/${recipe.contents.libkrunfw}`, type: "file" as const },
     {
       path: `${dir}/${recipe.contents.libkrunfw_symlink}`,
-      type: "symlink",
+      type: "symlink" as const,
       linkname: expectedLinkTarget(recipe),
     },
   ];
-  const expectedEntries = expectedSpecs.sort((a, b) =>
-    Buffer.compare(Buffer.from(a.path), Buffer.from(b.path))
-  );
 
   const byPath = new Map(entries.map((entry) => [entry.path, entry]));
   if (byPath.size !== entries.length) {
     fail("Archive contains duplicate entry paths.");
   }
 
-  const actualPaths = entries.map((entry) => entry.path);
-  const expectedPaths = expectedEntries.map((entry) => entry.path);
-  if (JSON.stringify(actualPaths) !== JSON.stringify(expectedPaths)) {
-    fail(
-      `Archive inventory mismatch.\nExpected: ${expectedPaths.join(", ")}\nActual:   ${actualPaths.join(", ")}`
-    );
+  const requiredPaths = new Set(requiredSpecs.map((spec) => spec.path));
+  for (const spec of requiredSpecs) {
+    assertRequiredEntry(byPath, spec);
   }
-
-  for (const spec of expectedEntries) {
-    const actual = byPath.get(spec.path);
-    if (!actual || actual.type !== spec.type) {
-      fail(
-        `Archive entry ${spec.path} has type ${actual?.type ?? "missing"}, expected ${spec.type}.`
-      );
-    }
-    if (spec.type === "symlink" && actual.linkname !== spec.linkname) {
-      fail(
-        `Symlink ${spec.path} points to ${JSON.stringify(actual.linkname)}, expected ${JSON.stringify(spec.linkname)}.`
-      );
-    }
-    if (spec.type === "file" && actual.data.length === 0) {
-      fail(`Archive file ${spec.path} must not be empty.`);
-    }
-  }
+  assertOptionalGuestEntries({ entries, byPath, requiredPaths, recipe });
   return byPath;
 }
 
@@ -817,34 +936,39 @@ function assertArchiveChecksums(
   recipe: VmmProviderRecipe
 ): Record<string, string> {
   const dir = recipe.directory;
-  const checksumsEntry = byPath.get(`${dir}/${recipe.contents.checksums}`);
+  const checksumsPath = `${dir}/${recipe.contents.checksums}`;
+  const checksumsEntry = byPath.get(checksumsPath);
   if (checksumsEntry?.type !== "file") {
     fail("Archive is missing checksums.txt.");
   }
   const parsedChecksums = parseChecksums(
     textDecoder.decode(checksumsEntry.data)
   );
+  const regularFileRelPaths: string[] = [];
+  for (const [fullPath, entry] of byPath) {
+    if (entry.type !== "file" || fullPath === checksumsPath) {
+      continue;
+    }
+    if (!fullPath.startsWith(`${dir}/`)) {
+      fail(`Archive entry outside recipe directory: ${fullPath}.`);
+    }
+    regularFileRelPaths.push(fullPath.slice(dir.length + 1));
+  }
   const expectedChecksumKeys = [
-    recipe.contents.agent,
-    recipe.contents.libkrun,
-    recipe.contents.libkrunfw,
+    ...regularFileRelPaths,
     recipe.contents.libkrunfw_symlink,
   ].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
 
-  if (
-    JSON.stringify(Object.keys(parsedChecksums).sort()) !==
-    JSON.stringify(expectedChecksumKeys)
-  ) {
+  const parsedKeys = Object.keys(parsedChecksums).sort((a, b) =>
+    Buffer.compare(Buffer.from(a), Buffer.from(b))
+  );
+  if (JSON.stringify(parsedKeys) !== JSON.stringify(expectedChecksumKeys)) {
     fail(
-      `checksums.txt keys mismatch. Expected ${expectedChecksumKeys.join(", ")}.`
+      `checksums.txt keys mismatch. Expected ${expectedChecksumKeys.length} entries, got ${parsedKeys.length}.`
     );
   }
 
-  for (const relPath of [
-    recipe.contents.agent,
-    recipe.contents.libkrun,
-    recipe.contents.libkrunfw,
-  ]) {
+  for (const relPath of regularFileRelPaths) {
     const entry = byPath.get(`${dir}/${relPath}`);
     if (entry?.type !== "file") {
       fail(`Missing archive file for checksum: ${relPath}.`);
@@ -901,6 +1025,152 @@ export function verifyVmmProviderArchive(
     entries,
     checksums: parsedChecksums,
   };
+}
+
+function collectAgentRootfsEntries(opts: {
+  readonly rootfsPath: string;
+  readonly archiveRoot: string;
+  readonly relPrefix: string;
+  readonly mtime: number;
+  readonly recipe: VmmProviderRecipe;
+  readonly checksums: Record<string, string>;
+}): TarEntry[] {
+  const resolved = resolve(opts.rootfsPath);
+  if (!existsSync(resolved)) {
+    fail(`Missing agent-rootfs input directory: ${resolved}.`);
+  }
+  const rootStat = lstatSync(resolved);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    fail(
+      `agent-rootfs input must be a regular non-symlink directory: ${resolved}.`
+    );
+  }
+  const collected: TarEntry[] = [
+    {
+      path: `${opts.archiveRoot}/${opts.relPrefix}`,
+      type: "directory",
+      mode: 0o755,
+      mtime: opts.mtime,
+      linkname: "",
+      data: new Uint8Array(),
+    },
+  ];
+
+  const walk = (hostDir: string, relDir: string): void => {
+    const names = readdirSync(hostDir).sort((a, b) =>
+      Buffer.compare(Buffer.from(a), Buffer.from(b))
+    );
+    for (const name of names) {
+      const hostPath = join(hostDir, name);
+      const relPath = `${relDir}/${name}`;
+      const archivePath = `${opts.archiveRoot}/${relPath}`;
+      if (isForbiddenLegacyPath(archivePath, opts.recipe)) {
+        fail(`Refusing forbidden legacy entry in agent-rootfs: ${relPath}.`);
+      }
+      const st = lstatSync(hostPath);
+      const mode = st.mode & 0o7777;
+      if (st.isSymbolicLink()) {
+        const linkname = readlinkSync(hostPath);
+        if (isForbiddenLegacyPath(linkname, opts.recipe)) {
+          fail(
+            `Refusing forbidden legacy symlink target in agent-rootfs: ${relPath} -> ${linkname}.`
+          );
+        }
+        collected.push({
+          path: archivePath,
+          type: "symlink",
+          mode: 0o777,
+          mtime: opts.mtime,
+          linkname,
+          data: new Uint8Array(),
+        });
+      } else if (st.isDirectory()) {
+        collected.push({
+          path: archivePath,
+          type: "directory",
+          mode,
+          mtime: opts.mtime,
+          linkname: "",
+          data: new Uint8Array(),
+        });
+        walk(hostPath, relPath);
+      } else if (st.isFile()) {
+        const data = new Uint8Array(readFileSync(hostPath));
+        opts.checksums[relPath] = sha256(data);
+        collected.push({
+          path: archivePath,
+          type: "file",
+          mode,
+          mtime: opts.mtime,
+          linkname: "",
+          data,
+        });
+      } else {
+        fail(
+          `Unsupported special file in agent-rootfs (only regular files, directories, and symlinks are allowed): ${relPath}.`
+        );
+      }
+    }
+  };
+
+  walk(resolved, opts.relPrefix);
+  return collected;
+}
+
+function collectOptionalGuestEntries(opts: {
+  readonly options: BuildVmmProviderArchiveOptions;
+  readonly recipe: VmmProviderRecipe;
+  readonly mtime: number;
+  readonly checksums: Record<string, string>;
+}): TarEntry[] {
+  const { options, recipe, mtime, checksums } = opts;
+  if (
+    !(
+      options.agentRootfsPath ||
+      options.storageTemplatePath ||
+      options.overlayTemplatePath
+    )
+  ) {
+    return [];
+  }
+  const guest = recipe.guest_contents;
+  if (!guest) {
+    fail("Recipe does not declare guest_contents for optional guest inputs.");
+  }
+  const dir = recipe.directory;
+  const guestEntries: TarEntry[] = [];
+  const templateInputs: readonly [string | undefined, string, string][] = [
+    [options.storageTemplatePath, "storage-template", guest.storage_template],
+    [options.overlayTemplatePath, "overlay-template", guest.overlay_template],
+  ];
+  for (const [inputPath, label, relPath] of templateInputs) {
+    if (!inputPath) {
+      continue;
+    }
+    const bytes = readInputFile(inputPath, label, recipe);
+    checksums[relPath] = sha256(bytes);
+    guestEntries.push({
+      path: `${dir}/${relPath}`,
+      type: "file",
+      mode: 0o644,
+      mtime,
+      linkname: "",
+      data: bytes,
+    });
+  }
+  if (options.agentRootfsPath) {
+    guestEntries.push(
+      ...collectAgentRootfsEntries({
+        rootfsPath: options.agentRootfsPath,
+        archiveRoot: dir,
+        relPrefix: guest.agent_rootfs,
+        mtime,
+        recipe,
+        checksums,
+      })
+    );
+  }
+  return guestEntries;
 }
 
 /**
@@ -976,10 +1246,18 @@ export function buildVmmProviderArchive(
     [recipe.contents.libkrunfw]: libkrunfwSha,
     [recipe.contents.libkrunfw_symlink]: libkrunfwSha,
   };
+
+  const dir = recipe.directory;
+  const guestEntries = collectOptionalGuestEntries({
+    options,
+    recipe,
+    mtime,
+    checksums,
+  });
+
   const checksumsText = formatChecksums(checksums);
   const checksumsBytes = textEncoder.encode(checksumsText);
 
-  const dir = recipe.directory;
   const entries: TarEntry[] = [
     {
       path: dir,
@@ -1045,6 +1323,7 @@ export function buildVmmProviderArchive(
       linkname: expectedLinkTarget(recipe),
       data: new Uint8Array(),
     },
+    ...guestEntries,
   ];
 
   assertNoForbiddenEntries(entries, recipe);
@@ -1109,6 +1388,13 @@ export function buildVmmProviderArchive(
     resolve(resolvedLibkrunPath),
     resolve(options.libkrunfwPath),
     resolve(resolvedAgentPath),
+    options.agentRootfsPath ? resolve(options.agentRootfsPath) : undefined,
+    options.storageTemplatePath
+      ? resolve(options.storageTemplatePath)
+      : undefined,
+    options.overlayTemplatePath
+      ? resolve(options.overlayTemplatePath)
+      : undefined,
   ]);
   writeFileSync(buildInfoPath, buildInfoJson, { mode: 0o644 });
 
@@ -1129,6 +1415,9 @@ interface CliArgs {
   readonly libkrun?: string;
   readonly libkrunfw?: string;
   readonly agent?: string;
+  readonly agentRootfs?: string;
+  readonly storageTemplate?: string;
+  readonly overlayTemplate?: string;
   readonly libkrunRepository?: string;
   readonly recipe?: string;
   readonly mtime?: number;
@@ -1141,6 +1430,9 @@ const PATH_FLAGS: Readonly<Record<string, keyof CliArgs>> = {
   "--libkrun": "libkrun",
   "--libkrunfw": "libkrunfw",
   "--agent": "agent",
+  "--agent-rootfs": "agentRootfs",
+  "--storage-template": "storageTemplate",
+  "--overlay-template": "overlayTemplate",
   "--recipe": "recipe",
   "--verify": "verify",
 };
@@ -1211,6 +1503,9 @@ function main(argv: readonly string[]): number {
     libkrunPath: args.libkrun,
     libkrunfwPath: args.libkrunfw,
     agentPath: args.agent,
+    agentRootfsPath: args.agentRootfs,
+    storageTemplatePath: args.storageTemplate,
+    overlayTemplatePath: args.overlayTemplate,
     libkrunRepository: args.libkrunRepository,
     mtime: args.mtime,
   });

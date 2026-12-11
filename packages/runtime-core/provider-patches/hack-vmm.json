@@ -13,6 +13,11 @@
     "agent": "bin/hack-vm-agent",
     "checksums": "checksums.txt"
   },
+  "guest_contents": {
+    "agent_rootfs": "agent-rootfs",
+    "storage_template": "storage-template.ext4.zst",
+    "overlay_template": "overlay-template.ext4.zst"
+  },
   "forbidden_entries": [
     "legacy-vm",
     "legacy-vm-bin",

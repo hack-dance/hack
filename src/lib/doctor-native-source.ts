@@ -1,4 +1,4 @@
-import { inspectProjectHotReloadIgnore } from "../backends/native-hot-reload-notice.ts";
+import { inspectPoolHotReloadIgnores } from "../backends/native-hot-reload-notice.ts";
 import {
   describeNativeSourceSize,
   type NativeSourceSize,
@@ -31,6 +31,8 @@ export type NativeSourceReport = NativeSourceSize;
 export async function checkNativeSourceSize(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly projectRoot: string;
+  /** Additional pool share roots (when known) whose `.hack/hot-reload-ignore` files should also be checked. */
+  readonly shareRoots?: readonly string[];
   readonly invoke?: typeof invokeNativeRuntime;
 }): Promise<{
   readonly name: typeof NATIVE_SOURCE_CHECK;
@@ -38,7 +40,14 @@ export async function checkNativeSourceSize(opts: {
   readonly message: string;
   readonly nativeSource?: NativeSourceReport;
 }> {
-  const ignoreWarnings = inspectProjectHotReloadIgnore(opts.projectRoot);
+  const rootsToCheck =
+    opts.shareRoots && opts.shareRoots.length > 0
+      ? [...opts.shareRoots, opts.projectRoot]
+      : [opts.projectRoot];
+  const ignoreWarnings = inspectPoolHotReloadIgnores(
+    rootsToCheck,
+    opts.projectRoot
+  );
   const ignoreSuffix =
     ignoreWarnings.length > 0 ? ` ${ignoreWarnings.join(" ")}` : "";
   if (!(await nativeRuntimeIsSetUp(opts.runtime.home))) {

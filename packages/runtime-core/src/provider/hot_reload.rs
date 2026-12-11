@@ -111,14 +111,7 @@ impl SkipSetting {
             return false;
         }
         if rest.bytes().any(|b| {
-            b == 0
-                || b == b'\\'
-                || b == b'*'
-                || b == b'?'
-                || b == b','
-                || b == b'#'
-                || b < 0x20
-                || b == 0x7f
+            b == 0 || b == b'\\' || b == b'*' || b == b'?' || b == b',' || b < 0x20 || b == 0x7f
         }) {
             return false;
         }
@@ -524,9 +517,11 @@ mod tests {
         assert_eq!(SkipSetting::parse(None).unwrap(), None);
         assert_eq!(SkipSetting::parse(Some("")).unwrap(), None);
         assert_eq!(
-            SkipSetting::parse(Some(" /build , dist, !apps/web/dist , !.cache/generated/ "))
-                .unwrap(),
-            Some("/build,dist,!apps/web/dist,!.cache/generated/".to_owned())
+            SkipSetting::parse(Some(
+                " /build , dist, !apps/web/dist , !.cache/generated/ , c# , /#cache "
+            ))
+            .unwrap(),
+            Some("/build,dist,!apps/web/dist,!.cache/generated/,c#,/#cache".to_owned())
         );
         for refused in [
             " ",
@@ -546,8 +541,6 @@ mod tests {
             "a\\b",
             "a\nb",
             "a/ b",
-            "dist # comment",
-            "#comment",
         ] {
             let error = SkipSetting::parse(Some(refused)).unwrap_err();
             assert_eq!(error.code, "hot_reload_setting", "{refused:?}");

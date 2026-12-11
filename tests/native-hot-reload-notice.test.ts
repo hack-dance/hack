@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  emitPoolHotReloadIgnoreWarnings,
   emitProjectHotReloadIgnoreWarnings,
   inspectProjectHotReloadIgnore,
   NATIVE_HOT_RELOAD_FORCED_COST,
@@ -19,6 +20,7 @@ import {
   PROJECT_HOT_RELOAD_IGNORE_REL,
   parseNativeHotReloadNotice,
   parseNativeHotReloadSkip,
+  poolProjectShareRoots,
   renderNativeHotReloadNotice,
 } from "../src/backends/native-hot-reload-notice.ts";
 import { checkNativeSourceSize } from "../src/lib/doctor-native-source.ts";
@@ -97,9 +99,9 @@ test("HACK-3322: HACK_NATIVE_HOT_RELOAD_SKIP validates literal rules and forward
   expect(parseNativeHotReloadSkip("")).toBeNull();
   expect(
     parseNativeHotReloadSkip(
-      " /build , dist, !apps/web/dist , !.cache/generated/ "
+      " /build , dist, !apps/web/dist , !.cache/generated/ , c# , /#cache "
     )
-  ).toBe("/build,dist,!apps/web/dist,!.cache/generated/");
+  ).toBe("/build,dist,!apps/web/dist,!.cache/generated/,c#,/#cache");
 
   expect(
     nativeHotReloadEnvironment(["runtime", "up"], {
@@ -132,25 +134,24 @@ test("HACK-3322: HACK_NATIVE_HOT_RELOAD_SKIP validates literal rules and forward
     "foo?.ts",
     "a\\b",
     "a\nb",
-    "dist # comment",
-    "#comment",
   ]) {
     expect(() => parseNativeHotReloadSkip(refused)).toThrow();
   }
 });
 
-test("HACK-3391: inspectProjectHotReloadIgnore handles BOM + inline comments and warns on bad ignore files", () => {
+test("HACK-3391: inspectProjectHotReloadIgnore handles BOM, # folder names, inline comments, dead negations, and bad ignore files", () => {
   const root = mkdtempSync(join(tmpdir(), "hack-ignore-inspect-"));
   try {
     // 1. Missing file -> silent.
     expect(inspectProjectHotReloadIgnore(root)).toEqual([]);
 
-    // 2. Valid file with UTF-8 BOM and inline `#` comments -> silent.
+    // 2. Valid file with UTF-8 BOM, full-line `#` comments, `#` in folder names, and
+    //    reachable negations -> silent.
     const valid = join(root, "valid");
     mkdirSync(join(valid, ".hack"), { recursive: true });
     writeFileSync(
       join(valid, PROJECT_HOT_RELOAD_IGNORE_REL),
-      "\uFEFF# full-line comment\n\ndist # build output\n!apps/web/dist # dev server\n"
+      "\uFEFF# full-line comment\n\ndist\n!apps/web/dist\nc#\n/#cache\n!.cache\n!.cache/generated\n"
     );
     expect(inspectProjectHotReloadIgnore(valid)).toEqual([]);
 
@@ -200,13 +201,15 @@ test("HACK-3391: inspectProjectHotReloadIgnore handles BOM + inline comments and
       ".hack/hot-reload-ignore was ignored because it is a symlink or not a regular file.",
     ]);
 
-    // 7. Invalid lines + >64 rules -> both reported via warn sink.
+    // 7. Inline `#` comments + invalid lines + >64 rules + unreachable negations -> all reported.
     const badLinesAndCap = join(root, "bad-and-cap");
     mkdirSync(join(badLinesAndCap, ".hack"), { recursive: true });
     const lines = [
+      "dist # inline comment",
       "*.log",
       "../escape",
-      ...Array.from({ length: 66 }, (_, i) => `dir-${i}`),
+      "!.cache/generated",
+      ...Array.from({ length: 65 }, (_, i) => `dir-${i}`),
     ];
     writeFileSync(
       join(badLinesAndCap, PROJECT_HOT_RELOAD_IGNORE_REL),
@@ -216,21 +219,27 @@ test("HACK-3391: inspectProjectHotReloadIgnore handles BOM + inline comments and
     emitProjectHotReloadIgnoreWarnings(badLinesAndCap, (msg) =>
       emitted.push(msg)
     );
-    expect(emitted).toHaveLength(2);
-    expect(emitted[0]).toContain("2 invalid rule(s)");
-    expect(emitted[0]).toContain("line(s) 1, 2");
-    expect(emitted[1]).toContain("2 extra rule(s)");
+    expect(emitted).toHaveLength(4);
+    expect(emitted[0]).toContain("inline # comments");
+    expect(emitted[0]).toContain("line(s) 1");
+    expect(emitted[1]).toContain("2 invalid rule(s)");
+    expect(emitted[1]).toContain("line(s) 2, 3");
+    expect(emitted[2]).toContain("2 extra rule(s)");
+    expect(emitted[3]).toContain('line 4 ("!.cache/generated")');
+    expect(emitted[3]).toContain('parent directory ".cache" is ignored');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("HACK-3391: hack doctor native source check surfaces .hack/hot-reload-ignore warnings", async () => {
+test("HACK-3391: hack up and hack doctor inspect .hack/hot-reload-ignore across all pool share roots", async () => {
   const root = mkdtempSync(join(tmpdir(), "hack-doctor-ignore-"));
   const home = join(root, "native-home");
-  const project = join(root, "project");
+  const projectA = join(root, "project-a");
+  const projectB = join(root, "project-b");
   mkdirSync(home, { recursive: true });
-  mkdirSync(join(project, ".hack"), { recursive: true });
+  mkdirSync(join(projectA, ".hack"), { recursive: true });
+  mkdirSync(join(projectB, ".hack"), { recursive: true });
   const stubRuntime = {
     binary: "/usr/bin/true",
     home,
@@ -249,32 +258,50 @@ test("HACK-3391: hack doctor native source check surfaces .hack/hot-reload-ignor
     largest_files: [],
   });
   try {
-    // Clean ignore file -> doctor check stays "ok".
+    // Clean ignore file in project A, broken ignore file in secondary pool share B.
     writeFileSync(
-      join(project, PROJECT_HOT_RELOAD_IGNORE_REL),
-      "\uFEFFdist # build output\n"
+      join(projectA, PROJECT_HOT_RELOAD_IGNORE_REL),
+      "\uFEFFdist\nc#\n"
     );
+    writeFileSync(
+      join(projectB, PROJECT_HOT_RELOAD_IGNORE_REL),
+      "!.cache/generated\n"
+    );
+
+    const pool = {
+      project_share: { project: projectA },
+      additional_project_shares: [{ project: projectB }],
+    };
+    expect(poolProjectShareRoots(pool, projectA)).toEqual([projectA, projectB]);
+
+    // `hack up` warning helper checks every share root in the pool and labels other shares.
+    const upWarnings: string[] = [];
+    emitPoolHotReloadIgnoreWarnings(pool, projectA, (msg) =>
+      upWarnings.push(msg)
+    );
+    expect(upWarnings).toHaveLength(1);
+    expect(upWarnings[0]).toContain(`[${projectB}]`);
+    expect(upWarnings[0]).toContain("!.cache/generated");
+
+    // `hack doctor` with only clean project A stays "ok".
     const clean = await checkNativeSourceSize({
       runtime: stubRuntime,
-      projectRoot: project,
+      projectRoot: projectA,
       invoke: stubInvoke as never,
     });
     expect(clean.status).toBe("ok");
     expect(clean.message).not.toContain("hot-reload-ignore");
 
-    // Malformed ignore file -> doctor check becomes "warn" with the warning.
-    writeFileSync(
-      join(project, PROJECT_HOT_RELOAD_IGNORE_REL),
-      "*.log\n../escape\n"
-    );
-    const warned = await checkNativeSourceSize({
+    // `hack doctor` with pool share roots warns about secondary share B too.
+    const multiShare = await checkNativeSourceSize({
       runtime: stubRuntime,
-      projectRoot: project,
+      projectRoot: projectA,
+      shareRoots: poolProjectShareRoots(pool, projectA),
       invoke: stubInvoke as never,
     });
-    expect(warned.status).toBe("warn");
-    expect(warned.message).toContain(".hack/hot-reload-ignore");
-    expect(warned.message).toContain("2 invalid rule(s)");
+    expect(multiShare.status).toBe("warn");
+    expect(multiShare.message).toContain(`[${projectB}]`);
+    expect(multiShare.message).toContain("!.cache/generated");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

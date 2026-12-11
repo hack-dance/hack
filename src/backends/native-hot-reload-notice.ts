@@ -111,17 +111,45 @@ const MAX_SKIP_RULES = 64;
 const MAX_SKIP_RULE_BYTES = 256;
 const MAX_SKIP_FILE_BYTES = 64 * 1024;
 const LINE_SPLIT_REGEX = /\r?\n/;
+const INLINE_HASH_COMMENT_REGEX = /\s#/;
 
-function isValidHotReloadSkipRule(trimmed: string): boolean {
+const DEFAULT_IGNORED_PATH_SEGMENTS = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  ".turbo",
+  ".vite",
+  ".nuxt",
+  ".svelte-kit",
+  ".parcel-cache",
+  ".cache",
+  ".bun",
+  ".DS_Store",
+]);
+
+type ParsedSkipRule =
+  | {
+      readonly negated: boolean;
+      readonly kind: "segment";
+      readonly value: string;
+    }
+  | {
+      readonly negated: boolean;
+      readonly kind: "prefix";
+      readonly segments: readonly string[];
+    };
+
+function parseSkipRuleStruct(trimmed: string): ParsedSkipRule | null {
   if (
     trimmed.length === 0 ||
     Buffer.byteLength(trimmed, "utf8") > MAX_SKIP_RULE_BYTES
   ) {
-    return false;
+    return null;
   }
-  const rest = trimmed.startsWith("!") ? trimmed.slice(1) : trimmed;
+  const negated = trimmed.startsWith("!");
+  const rest = negated ? trimmed.slice(1) : trimmed;
   if (rest.length === 0) {
-    return false;
+    return null;
   }
   for (let i = 0; i < rest.length; i += 1) {
     const code = rest.charCodeAt(i);
@@ -131,29 +159,42 @@ function isValidHotReloadSkipRule(trimmed: string): boolean {
       code === 0x2a || // '*'
       code === 0x3f || // '?'
       code === 0x2c || // ','
-      code === 0x23 || // '#'
       code < 0x20 ||
       code === 0x7f
     ) {
-      return false;
+      return null;
     }
   }
+  let anchored = false;
   let afterLead = rest;
   if (afterLead.startsWith("/")) {
+    anchored = true;
     afterLead = afterLead.slice(1);
   } else if (afterLead.startsWith("./")) {
+    anchored = true;
     afterLead = afterLead.slice(2);
   }
   const cleaned = afterLead.endsWith("/") ? afterLead.slice(0, -1) : afterLead;
   if (cleaned.length === 0) {
-    return false;
+    return null;
   }
-  return cleaned
-    .split("/")
-    .every(
+  const segments = cleaned.split("/");
+  if (
+    !segments.every(
       (seg) =>
         seg.length > 0 && seg !== "." && seg !== ".." && seg.trim() === seg
-    );
+    )
+  ) {
+    return null;
+  }
+  if (anchored || segments.length > 1) {
+    return { negated, kind: "prefix", segments };
+  }
+  return { negated, kind: "segment", value: segments[0] ?? "" };
+}
+
+function isValidHotReloadSkipRule(trimmed: string): boolean {
+  return parseSkipRuleStruct(trimmed) !== null;
 }
 
 /**
@@ -269,23 +310,79 @@ function readBoundedRegularNoFollow(
   }
 }
 
+function formatLinePreview(lines: readonly number[]): string {
+  return lines.length <= 5
+    ? lines.join(", ")
+    : `${lines.slice(0, 5).join(", ")}, ...`;
+}
+
+function skipRuleMatchesExact(
+  rule: ParsedSkipRule,
+  prefix: readonly string[]
+): boolean {
+  const leaf = prefix.at(-1);
+  if (leaf === undefined) {
+    return false;
+  }
+  if (rule.kind === "segment") {
+    return leaf === rule.value;
+  }
+  return (
+    prefix.length === rule.segments.length &&
+    rule.segments.every((expected, idx) => expected === prefix[idx])
+  );
+}
+
+function blockedAncestorForNegation(
+  rules: readonly ParsedSkipRule[],
+  rule: ParsedSkipRule
+): string | null {
+  if (!rule.negated || rule.kind !== "prefix" || rule.segments.length < 2) {
+    return null;
+  }
+  for (let depth = 1; depth < rule.segments.length; depth += 1) {
+    const ancestor = rule.segments.slice(0, depth);
+    const leaf = ancestor[depth - 1] ?? "";
+    let ignored = DEFAULT_IGNORED_PATH_SEGMENTS.has(leaf);
+    for (const candidate of rules) {
+      if (skipRuleMatchesExact(candidate, ancestor)) {
+        ignored = !candidate.negated;
+      }
+    }
+    if (ignored) {
+      return ancestor.join("/");
+    }
+  }
+  return null;
+}
+
 function parseProjectHotReloadIgnoreWarnings(content: string): string[] {
   const body = content.startsWith("\uFEFF") ? content.slice(1) : content;
   const lines = body.split(LINE_SPLIT_REGEX);
   const invalidLines: number[] = [];
-  let accepted = 0;
+  const inlineCommentLines: number[] = [];
+  const accepted: ParsedSkipRule[] = [];
+  const acceptedMeta: Array<{
+    readonly lineNo: number;
+    readonly raw: string;
+    readonly rule: ParsedSkipRule;
+  }> = [];
   let droppedExtra = 0;
+
   for (let i = 0; i < lines.length; i += 1) {
-    const rawLine = lines[i] ?? "";
-    const hashIdx = rawLine.indexOf("#");
-    const withoutComment = hashIdx >= 0 ? rawLine.slice(0, hashIdx) : rawLine;
-    const trimmed = withoutComment.trim();
-    if (trimmed.length === 0) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
       continue;
     }
-    if (isValidHotReloadSkipRule(trimmed)) {
-      if (accepted < MAX_SKIP_RULES) {
-        accepted += 1;
+    if (INLINE_HASH_COMMENT_REGEX.test(trimmed)) {
+      inlineCommentLines.push(i + 1);
+      continue;
+    }
+    const parsed = parseSkipRuleStruct(trimmed);
+    if (parsed !== null) {
+      if (accepted.length < MAX_SKIP_RULES) {
+        accepted.push(parsed);
+        acceptedMeta.push({ lineNo: i + 1, raw: trimmed, rule: parsed });
       } else {
         droppedExtra += 1;
       }
@@ -293,20 +390,34 @@ function parseProjectHotReloadIgnoreWarnings(content: string): string[] {
       invalidLines.push(i + 1);
     }
   }
+
   const warnings: string[] = [];
-  if (invalidLines.length > 0) {
-    const preview =
-      invalidLines.length <= 5
-        ? invalidLines.join(", ")
-        : `${invalidLines.slice(0, 5).join(", ")}, ...`;
+  if (inlineCommentLines.length > 0) {
     warnings.push(
-      `${PROJECT_HOT_RELOAD_IGNORE_REL} skipped ${invalidLines.length} invalid rule(s) (line(s) ${preview}; use literal folder names or share-relative paths with optional leading ! and no wildcards or ..).`
+      `${PROJECT_HOT_RELOAD_IGNORE_REL} skipped ${inlineCommentLines.length} line(s) with inline # comments (line(s) ${formatLinePreview(inlineCommentLines)}; put # comments on their own line).`
+    );
+  }
+  if (invalidLines.length > 0) {
+    warnings.push(
+      `${PROJECT_HOT_RELOAD_IGNORE_REL} skipped ${invalidLines.length} invalid rule(s) (line(s) ${formatLinePreview(invalidLines)}; use literal folder names or share-relative paths with optional leading ! and no wildcards or ..).`
     );
   }
   if (droppedExtra > 0) {
     warnings.push(
       `${PROJECT_HOT_RELOAD_IGNORE_REL} has more than ${MAX_SKIP_RULES} rules; ${droppedExtra} extra rule(s) after the first ${MAX_SKIP_RULES} were ignored.`
     );
+  }
+  for (const { lineNo, raw, rule } of acceptedMeta) {
+    const ancestor = blockedAncestorForNegation(accepted, rule);
+    if (ancestor !== null) {
+      const negateExample =
+        ancestor.includes("/") || DEFAULT_IGNORED_PATH_SEGMENTS.has(ancestor)
+          ? `!${ancestor}`
+          : `!/${ancestor}`;
+      warnings.push(
+        `${PROJECT_HOT_RELOAD_IGNORE_REL} line ${lineNo} ("${raw}") has no effect because parent directory "${ancestor}" is ignored; negate the parent first (for example "${negateExample}").`
+      );
+    }
   }
   return warnings;
 }
@@ -362,6 +473,85 @@ export function inspectProjectHotReloadIgnore(projectRoot: string): string[] {
     ];
   }
   return parseProjectHotReloadIgnoreWarnings(content);
+}
+
+/**
+ * Extracts all unique host project share roots from a `runtime up` or `runtime status`
+ * pool receipt (`project_share` + `additional_project_shares`), ensuring `fallbackRoot`
+ * is always included when provided.
+ */
+export function poolProjectShareRoots(
+  pool: unknown,
+  fallbackRoot?: string
+): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: unknown) => {
+    if (typeof candidate !== "string" || candidate.length === 0) {
+      return;
+    }
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      roots.push(candidate);
+    }
+  };
+  if (isRecord(pool)) {
+    if (isRecord(pool.project_share)) {
+      add(pool.project_share.project);
+    }
+    if (Array.isArray(pool.additional_project_shares)) {
+      for (const share of pool.additional_project_shares) {
+        if (isRecord(share)) {
+          add(share.project);
+        }
+      }
+    }
+  }
+  add(fallbackRoot);
+  return roots;
+}
+
+/**
+ * Inspects `.hack/hot-reload-ignore` in every share root mounted by the pool,
+ * prefixing warnings from non-current share roots with `[<root>] ` so multi-project
+ * pools identify which share root has the issue.
+ */
+export function inspectPoolHotReloadIgnores(
+  shareRoots: readonly string[],
+  currentProjectRoot?: string
+): string[] {
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  for (const root of shareRoots) {
+    if (root.length === 0 || seen.has(root)) {
+      continue;
+    }
+    seen.add(root);
+    const rootWarnings = inspectProjectHotReloadIgnore(root);
+    const prefix =
+      currentProjectRoot !== undefined && root !== currentProjectRoot
+        ? `[${root}] `
+        : "";
+    for (const warning of rootWarnings) {
+      warnings.push(`${prefix}${warning}`);
+    }
+  }
+  return warnings;
+}
+
+/** Emits any `.hack/hot-reload-ignore` warnings across all pool share roots. */
+export function emitPoolHotReloadIgnoreWarnings(
+  pool: unknown,
+  currentProjectRoot: string,
+  warn: (message: string) => void
+): void {
+  const roots = poolProjectShareRoots(pool, currentProjectRoot);
+  for (const warning of inspectPoolHotReloadIgnores(
+    roots,
+    currentProjectRoot
+  )) {
+    warn(warning);
+  }
 }
 
 /** Emits any `.hack/hot-reload-ignore` warnings through the caller's warning sink. */

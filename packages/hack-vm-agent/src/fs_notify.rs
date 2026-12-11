@@ -15,13 +15,10 @@
 //!   macOS APFS (which would emit a second FSEvent echo storm and clobber `mtime` backwards
 //!   during active guest writes). `utimensat` is used only as a fallback when
 //!   `/proc/smolvm-fsnotify` is absent or returns an error.
-//! - `posix_fadvise(POSIX_FADV_DONTNEED)` runs only for regular files within
-//!   [`MAX_PAGE_CACHE_EVICT_BYTES`] (16 MiB) whose host-synced `statx(AT_STATX_FORCE_SYNC)`
-//!   metadata differs from the guest's pre-sync `statx(AT_STATX_DONT_SYNC)` cached inode stamp
-//!   (or when the pre-sync probe was unavailable). This preserves hot-reload freshness for
-//!   host-originated edits while avoiding page-cache thrashing on guest-originated writes
-//!   echoed back through macOS FSEvents (e.g. `cargo build` under `target/` or SQLite writes)
-//!   and on large files (> 16 MiB).
+//! - `posix_fadvise(POSIX_FADV_DONTNEED)` runs for every host-notified regular file so
+//!   host-side edits never serve stale bytes from the VirtioFS/FUSE page cache (regardless of
+//!   file size or prior guest metadata lookups). Non-regular files (directories/symlinks) skip
+//!   `posix_fadvise`.
 use crate::bootstrap::find_virtiofs_mount;
 use hack_vm_protocol::Response;
 use std::{
@@ -70,63 +67,14 @@ pub fn is_safe_relative_path(path: &str) -> bool {
         && path.split('/').all(|seg| seg != "..")
 }
 
-/// Maximum regular-file size (16 MiB) eligible for explicit `posix_fadvise(POSIX_FADV_DONTNEED)`
-/// after `statx(AT_STATX_FORCE_SYNC)`. Covers normal hot-reloaded source files while protecting
-/// large SQLite databases and binary build outputs from full-file page-cache eviction.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) const MAX_PAGE_CACHE_EVICT_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Comparable inode metadata snapshot used to distinguish host-originated edits from
-/// guest-originated write echoes.
-///
-/// When a guest process writes a file through VirtioFS (e.g. a build under `target/` or a
-/// SQLite database), the guest kernel's own FUSE write path updates the cached inode's
-/// `(ino, size, mtime, ctime)` synchronously before the host FSEvent echoes `InvalidatePaths`
-/// back into the guest. Reading `statx(AT_STATX_DONT_SYNC)` before `statx(AT_STATX_FORCE_SYNC)`
-/// then sees an identical stamp, whereas an out-of-band host edit updates the host file so the
-/// synced stamp differs from the cached one.
-#[cfg(any(target_os = "linux", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CachedInodeStamp {
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_sec: i64,
-    pub mtime_nsec: u32,
-    pub ctime_sec: i64,
-    pub ctime_nsec: u32,
-}
-
-#[cfg(target_os = "linux")]
-impl CachedInodeStamp {
-    const fn from_statx(stx: &libc::statx) -> Self {
-        Self {
-            ino: stx.stx_ino,
-            size: stx.stx_size,
-            mtime_sec: stx.stx_mtime.tv_sec,
-            mtime_nsec: stx.stx_mtime.tv_nsec,
-            ctime_sec: stx.stx_ctime.tv_sec,
-            ctime_nsec: stx.stx_ctime.tv_nsec,
-        }
-    }
-}
-
 /// Returns true when explicit `posix_fadvise(POSIX_FADV_DONTNEED)` should run for a path.
 ///
-/// Evicts clean cached pages only for regular files up to [`MAX_PAGE_CACHE_EVICT_BYTES`] whose
-/// synced host metadata differs from the pre-sync cached guest metadata, skipping both
-/// guest-originated write echoes (where the guest already holds the latest pages hot in cache)
-/// and oversized files.
+/// Evicts clean cached pages for every host-notified regular file regardless of size so
+/// host edits are never served stale from the VirtioFS/FUSE page cache. Non-regular files
+/// (directories/symlinks) skip `posix_fadvise`.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn should_evict_page_cache(
-    is_regular: bool,
-    file_size: u64,
-    cached_before_sync: Option<CachedInodeStamp>,
-    synced: CachedInodeStamp,
-) -> bool {
-    if !is_regular || file_size > MAX_PAGE_CACHE_EVICT_BYTES {
-        return false;
-    }
-    cached_before_sync != Some(synced)
+pub(crate) const fn should_evict_page_cache(is_regular: bool) -> bool {
+    is_regular
 }
 
 /// Returns true when `utimensat` fallback is needed because `/proc/smolvm-fsnotify` was
@@ -288,7 +236,7 @@ impl OsFsNotify {
     }
 
     #[cfg(target_os = "linux")]
-    fn statx_with_flags(path: &Path, sync_flag: libc::c_int) -> io::Result<libc::statx> {
+    fn statx_force_sync(path: &Path) -> io::Result<libc::statx> {
         use std::ffi::CString;
 
         let c_path = CString::new(path.as_os_str().as_encoded_bytes())
@@ -300,7 +248,7 @@ impl OsFsNotify {
             libc::statx(
                 libc::AT_FDCWD,
                 c_path.as_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW | sync_flag,
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC,
                 libc::STATX_BASIC_STATS,
                 &mut stx,
             )
@@ -310,18 +258,6 @@ impl OsFsNotify {
         } else {
             Err(io::Error::last_os_error())
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn statx_force_sync(path: &Path) -> io::Result<libc::statx> {
-        Self::statx_with_flags(path, libc::AT_STATX_FORCE_SYNC)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn statx_cached_stamp(path: &Path) -> Option<CachedInodeStamp> {
-        Self::statx_with_flags(path, libc::AT_STATX_DONT_SYNC)
-            .ok()
-            .map(|stx| CachedInodeStamp::from_statx(&stx))
     }
 
     #[cfg(target_os = "linux")]
@@ -335,7 +271,6 @@ impl OsFsNotify {
             let _ = Self::statx_force_sync(parent);
         }
 
-        let cached_before_sync = Self::statx_cached_stamp(full_path);
         let stx = match Self::statx_force_sync(full_path) {
             Ok(stx) => stx,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -353,18 +288,11 @@ impl OsFsNotify {
         };
 
         let is_regular = (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFREG;
-        let synced_stamp = CachedInodeStamp::from_statx(&stx);
-        let c_path = if should_evict_page_cache(
-            is_regular,
-            stx.stx_size,
-            cached_before_sync,
-            synced_stamp,
-        ) {
+        let c_path = if should_evict_page_cache(is_regular) {
             let c_path = CString::new(full_path.as_os_str().as_encoded_bytes())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             // Drop clean cached pages BEFORE injecting fsnotify so host-side edits are never
-            // served stale from the VirtioFS/FUSE page cache, while skipping guest-originated
-            // write echoes and >16 MiB files.
+            // served stale from the VirtioFS/FUSE page cache.
             // SAFETY: `c_path` is a valid NUL-terminated C string.
             let fd = unsafe {
                 libc::open(
@@ -730,73 +658,11 @@ mod tests {
 
     #[test]
     fn page_cache_eviction_and_utimensat_fallback_policies() {
-        let before = CachedInodeStamp {
-            ino: 100,
-            size: 4096,
-            mtime_sec: 1_700_000_000,
-            mtime_nsec: 10,
-            ctime_sec: 1_700_000_000,
-            ctime_nsec: 10,
-        };
-        let host_edited = CachedInodeStamp {
-            mtime_nsec: 20,
-            ..before
-        };
-        let host_replaced = CachedInodeStamp { ino: 101, ..before };
-
-        // Host-originated edits (cached stamp differs or absent) up to 16 MiB evict page cache.
-        assert!(should_evict_page_cache(
-            true,
-            4096,
-            Some(before),
-            host_edited
-        ));
-        assert!(should_evict_page_cache(
-            true,
-            4096,
-            Some(before),
-            host_replaced
-        ));
-        assert!(should_evict_page_cache(true, 4096, None, host_edited));
-        assert!(should_evict_page_cache(
-            true,
-            MAX_PAGE_CACHE_EVICT_BYTES,
-            Some(before),
-            host_edited
-        ));
-
-        // Guest-originated write echoes (e.g. `target/` builds or SQLite files where the guest's
-        // cached inode already matches the host-synced stamp) skip eviction to preserve hot cache.
-        assert!(!should_evict_page_cache(true, 4096, Some(before), before));
-        assert!(!should_evict_page_cache(
-            true,
-            4 * 1024 * 1024,
-            Some(host_edited),
-            host_edited
-        ));
-
-        // Files above the 16 MiB guard skip explicit `fadvise` eviction even on host edits.
-        assert!(!should_evict_page_cache(
-            true,
-            MAX_PAGE_CACHE_EVICT_BYTES + 1,
-            Some(before),
-            host_edited
-        ));
-        assert!(!should_evict_page_cache(
-            true,
-            512 * 1024 * 1024,
-            None,
-            host_edited
-        ));
-
+        // Every host-notified regular file evicts clean page cache so host edits never serve stale
+        // bytes regardless of file size or prior guest metadata reads.
+        assert!(should_evict_page_cache(true));
         // Non-regular files (directories/symlinks) never call fadvise.
-        assert!(!should_evict_page_cache(
-            false,
-            0,
-            Some(before),
-            host_edited
-        ));
-        assert!(!should_evict_page_cache(false, 4096, None, host_edited));
+        assert!(!should_evict_page_cache(false));
 
         // When /proc/smolvm-fsnotify succeeds, skip utimensat completely.
         assert!(!should_fallback_to_utimensat(&Ok(true)));

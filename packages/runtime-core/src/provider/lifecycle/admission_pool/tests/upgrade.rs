@@ -1,0 +1,302 @@
+//! A real child and sparse disks, without a VM. The installer keeps the home in
+//! the first version even when a later version launched the running provider.
+use super::*;
+use crate::provider::lifecycle::{provider_binary_for_owner, running_start, stop_silent_guest};
+use serde_json::json;
+use std::os::unix::fs::MetadataExt;
+
+const FIRST: &str = "5.0.0-next.38";
+const SECOND: &str = "5.0.0-next.39";
+
+fn installed_pool(launch: &str) -> Pool {
+    let root = private_directory();
+    let versions = root.join("versions");
+    let home = versions.join(FIRST).join("native-home");
+    state::private_directory(&home).unwrap();
+    let mut candidate = Candidate::discover_installed(&home).unwrap();
+    let active = versions.join("5.0.0-next.40/bundle");
+    state::private_directory(&active).unwrap();
+    candidate.executable = active.join("hack-native");
+    fs::copy("/usr/bin/true", active.join("hack-vmm")).unwrap();
+    let pool = Pool::launch(
+        root.clone(),
+        candidate,
+        versions.join(launch).join("bundle"),
+    );
+    let channel = root.metadata().unwrap();
+    state::write(
+        &root.join(".channel.json"),
+        &json!({
+            "schema":"hack.prerelease-install/v2", "root":root, "uid":channel.uid(),
+            "device":channel.dev(), "inode":channel.ino()
+        }),
+    )
+    .unwrap();
+    let home = home.metadata().unwrap();
+    let mut installed = json!({});
+    for version in [FIRST, SECOND] {
+        let directory = versions.join(version);
+        state::private_directory(&directory.join("bundle")).unwrap();
+        let binary = directory.join("bundle/hack-vmm");
+        if version != launch {
+            fs::copy("/usr/bin/true", &binary).unwrap();
+        }
+        let mut receipt = json!({
+            "schema":"hack.prerelease-version/v1",
+            "metadata":{"schema":"hack.prerelease/v1","version":version,
+                        "tag":format!("v{version}"),"platform":"darwin-arm64"},
+            "checksums":{"hack-vmm":artifact::digest(&binary).unwrap()},
+            "homes":{"native-home":{"device":home.dev(), "inode":home.ino()}}
+        });
+        if version != FIRST {
+            receipt["schema"] = json!("hack.prerelease-version/v2");
+            receipt["home_owner"] = json!(FIRST);
+        }
+        let path = directory.join(".receipt.json");
+        state::write(&path, &receipt).unwrap();
+        let hash = artifact::digest(&path).unwrap();
+        installed[version] = if version == FIRST {
+            json!(hash)
+        } else {
+            json!({"sha256":hash,"home_owner":FIRST})
+        };
+    }
+    state::write(
+        &root.join(".selection.json"),
+        &json!({
+            "schema":"hack.prerelease-selection/v2","installed":installed,
+            "selected":SECOND,"previous":FIRST
+        }),
+    )
+    .unwrap();
+    pool
+}
+
+#[test]
+fn retained_vmm_rejoins_and_stops_without_replacing_disks() {
+    isolated("upgrade::stop_child");
+}
+
+#[test]
+#[ignore = "isolated disk release check launched by retained_vmm_rejoins_and_stops_without_replacing_disks"]
+fn stop_child() {
+    for launch in [FIRST, SECOND] {
+        let mut pool = installed_pool(launch);
+        let candidate = &pool.candidate;
+        let data = pool.data();
+        fs::File::create(data.join("vm.lock")).unwrap();
+        let storage = data.join("storage.raw");
+        let mut file = OpenOptions::new().write(true).open(&storage).unwrap();
+        file.write_all(b"retained").unwrap();
+        drop(file);
+        let receipt = root(candidate).join("owner.json");
+        let before = fs::read(&receipt).unwrap();
+        if launch == SECOND {
+            state::private_directory(&candidate.state_root.join("run/graphs").join("a".repeat(32)))
+                .unwrap();
+        }
+        let status = crate::provider::lifecycle::status(candidate).unwrap();
+        assert_eq!(status.process_alive, Some(true));
+        assert_eq!(status.pool_idle, Some(launch == FIRST));
+        assert_ne!(
+            crate::provider::lifecycle::provider_binary_for_offline_recovery(
+                candidate,
+                &pool.owner
+            ),
+            pool.owner.process.as_ref().unwrap().executable
+        );
+        assert!(
+            running_start::select(candidate, Profile::Development)
+                .unwrap()
+                .is_some()
+        );
+        let selected = select(candidate, Profile::Development)
+            .unwrap()
+            .into_selection()
+            .unwrap();
+        selected.reverify(candidate).unwrap();
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        let mut next = pool.owner.clone();
+        next.process = None;
+        assert_eq!(
+            provider_binary_for_owner(candidate, &next),
+            candidate.executable.with_file_name("hack-vmm")
+        );
+        // The real provider is reaped by its parent while the stop waits for absence.
+        std::thread::scope(|scope| {
+            let child = pool.cleanup.child.as_mut().unwrap();
+            let reaper = scope.spawn(|| {
+                for _ in 0..120 {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        return status;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                panic!("provider was not stopped");
+            });
+            stop_silent_guest(candidate, &mut pool.owner).unwrap();
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGTERM));
+        });
+        assert_eq!(Owner::load(candidate).unwrap().phase, "recovered-unclean");
+        verify_disks(candidate, &pool.owner).unwrap();
+        let mut marker = [0; 8];
+        std::io::Read::read_exact(&mut fs::File::open(storage).unwrap(), &mut marker).unwrap();
+        assert_eq!(&marker, b"retained");
+    }
+}
+
+/// A refusal during admission or at the stop boundary leaves the process,
+/// owner and both disks alone.
+fn refused(pool: &mut Pool) {
+    let candidate = &pool.candidate;
+    let receipt = root(candidate).join("owner.json");
+    let before = fs::read(&receipt).unwrap();
+    assert!(running_start::select(candidate, Profile::Development).is_err());
+    assert!(select(candidate, Profile::Development).is_err());
+    assert!(stop_silent_guest(candidate, &mut pool.owner).is_err());
+    assert!(
+        pool.cleanup
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(receipt).unwrap(), before);
+    verify_disks(candidate, &pool.owner).unwrap();
+}
+
+#[test]
+fn retained_vmm_requires_current_pid_start_uid_and_exact_path() {
+    let mut pool = installed_pool(FIRST);
+    let pid = pool.data().join("agent.pid");
+    let original = fs::read(&pid).unwrap();
+    let observed = pool.owner.process.clone().unwrap();
+    fs::write(
+        &pid,
+        format!("{}\n{}\n", std::process::id(), observed.start_micros),
+    )
+    .unwrap();
+    refused(&mut pool);
+    let stale = format!("{}\n{}\n", observed.pid, observed.start_micros + 1);
+    fs::write(&pid, &stale).unwrap();
+    refused(&mut pool);
+    // Even a matching owner and PID file cannot replace the kernel observation.
+    pool.owner.process.as_mut().unwrap().start_micros += 1;
+    pool.save();
+    refused(&mut pool);
+    fs::write(
+        &pid,
+        format!("{}\n{}\nextra\n", observed.pid, observed.start_micros),
+    )
+    .unwrap();
+    pool.owner.process = Some(observed.clone());
+    pool.save();
+    refused(&mut pool);
+    fs::write(&pid, original).unwrap();
+    pool.owner.process.as_mut().unwrap().uid += 1;
+    pool.save();
+    refused(&mut pool);
+    for path in [
+        pool.cleanup.directory.join("other/bundle/hack-vmm"),
+        observed.executable.with_file_name("../bundle/hack-vmm"),
+        observed.executable.with_file_name("./hack-vmm"),
+    ] {
+        pool.owner.process = Some(identity::ProcessIdentity {
+            executable: path,
+            ..observed.clone()
+        });
+        pool.save();
+        refused(&mut pool);
+    }
+    pool.owner.process = Some(observed);
+    pool.save();
+    verify_live(&pool.candidate, &pool.owner).unwrap();
+}
+
+#[test]
+fn retained_vmm_rechecks_pins_home_and_binary_after_selection() {
+    use std::os::unix::fs::symlink;
+    let mut pool = installed_pool(SECOND);
+    let selection = select(&pool.candidate, Profile::Development)
+        .unwrap()
+        .into_selection()
+        .unwrap();
+    let channel = pool.cleanup.directory.clone();
+    let index = channel.join(".selection.json");
+    let version = channel.join("versions").join(SECOND);
+    let path = version.join(".receipt.json");
+    let pin = fs::read(&index).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let binary = version.join("bundle/hack-vmm");
+    let saved = version.join("saved");
+
+    fs::rename(&index, &saved).unwrap();
+    refused(&mut pool);
+    fs::rename(&saved, &index).unwrap();
+    let duplicate = format!(
+        r#"{{"installed":{{}},{}"#,
+        &std::str::from_utf8(&pin).unwrap()[1..]
+    );
+    fs::write(&index, duplicate).unwrap();
+    refused(&mut pool);
+    fs::write(&index, &pin).unwrap();
+    fs::write(&path, [bytes.as_slice(), b" "].concat()).unwrap();
+    refused(&mut pool);
+    let mut receipt: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut installed: Value = serde_json::from_slice(&pin).unwrap();
+    installed["installed"][SECOND]["home_owner"] = json!(SECOND);
+    state::write(&index, &installed).unwrap();
+    refused(&mut pool);
+    installed["installed"][SECOND]["home_owner"] = json!(FIRST);
+    let mut forged = receipt.clone();
+    forged["checksums"]["hack-vmm"] = json!("0".repeat(64));
+    state::write(&path, &forged).unwrap();
+    installed["installed"][SECOND]["sha256"] = json!(artifact::digest(&path).unwrap());
+    state::write(&index, &installed).unwrap();
+    refused(&mut pool);
+    receipt["homes"]["native-home"]["inode"] = json!(0);
+    state::write(&path, &receipt).unwrap();
+    installed["installed"][SECOND]["sha256"] = json!(artifact::digest(&path).unwrap());
+    state::write(&index, &installed).unwrap();
+    refused(&mut pool);
+    fs::write(&path, bytes).unwrap();
+    fs::write(&index, pin).unwrap();
+    selection.reverify(&pool.candidate).unwrap();
+
+    for target in [&path, &version.join("bundle"), &binary] {
+        fs::rename(target, &saved).unwrap();
+        symlink(&saved, target).unwrap();
+        refused(&mut pool);
+        fs::remove_file(target).unwrap();
+        fs::rename(&saved, target).unwrap();
+    }
+    fs::hard_link(&binary, &saved).unwrap();
+    refused(&mut pool);
+    fs::remove_file(&saved).unwrap();
+    selection.reverify(&pool.candidate).unwrap();
+    fs::rename(&binary, &saved).unwrap();
+    refused(&mut pool);
+    fs::copy("/usr/bin/true", &binary).unwrap();
+    assert!(selection.reverify(&pool.candidate).is_err());
+    refused(&mut pool);
+}
+
+#[test]
+fn retained_vmm_clean_stop_reserve_requires_the_same_proof() {
+    let pool = stop_pool(installed_pool(FIRST));
+    let selected = select(&pool.candidate, Profile::Development)
+        .unwrap()
+        .into_selection()
+        .unwrap();
+    assert!(selected.is_stopped());
+    selected.reverify(&pool.candidate).unwrap();
+    fs::remove_file(pool.cleanup.directory.join(".channel.json")).unwrap();
+    assert!(selected.reverify(&pool.candidate).is_err());
+    assert_eq!(
+        stopped(&pool.candidate, &pool.owner),
+        Err(StoppedRefusal::Foreign)
+    );
+}

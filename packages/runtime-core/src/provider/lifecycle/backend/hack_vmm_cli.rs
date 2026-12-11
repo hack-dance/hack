@@ -64,12 +64,28 @@ pub(in crate::provider) fn provider_binary_for_owner(
     candidate: &Candidate,
     owner: &Owner,
 ) -> PathBuf {
-    if let Some(legacy_bin) =
-        crate::provider::artifact::legacy_smolvm_owner_binary(candidate, owner)
+    let active = provider_binary_for_offline_recovery(candidate, owner);
+    // An upgrade changes the launch target, not the running process. An
+    // unproven alternate path must still mismatch the active expectation.
+    if let Some(process) = &owner.process
+        && process.executable != active
+        && owner.checkout == candidate.checkout
+        && let Some(retained) =
+            crate::provider::artifact::retained_vmm::resolve(candidate, &process.executable)
     {
-        return legacy_bin;
+        return retained;
     }
-    active_provider_binary_path(candidate)
+    active
+}
+
+/// Offline repairs rely on absence scans covering the active and legacy
+/// executables only. A retained bundle must not widen their authority.
+pub(in crate::provider) fn provider_binary_for_offline_recovery(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> PathBuf {
+    crate::provider::artifact::legacy_smolvm_owner_binary(candidate, owner)
+        .unwrap_or_else(|| active_provider_binary_path(candidate))
 }
 
 /// Deterministic provider binary path for read-only identity inspection when no `Owner`

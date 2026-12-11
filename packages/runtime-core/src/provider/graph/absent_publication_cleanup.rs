@@ -291,7 +291,7 @@ fn current_owner(
     identity::verify(
         old_process,
         old_process,
-        &lifecycle::provider_binary_for_owner(candidate, old),
+        &lifecycle::provider_binary_for_offline_recovery(candidate, old),
         unsafe { libc::geteuid() },
     )
     .map_err(|_| refused())?;

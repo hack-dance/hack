@@ -990,6 +990,16 @@ see [`provider-patches/README.md`](provider-patches/README.md).
 
 ## Provider owner receipt compatibility
 
+An installed executor can [verify a running provider from a retained bundle](../../docs/diagrams/retained-provider.svg).
+The installer pins the version receipt in the channel's selection record.
+The receipt must bind the exact native home by device and inode and pin the
+SHA-256 of that version's `bundle/hack-vmm`. A shared version must also name
+the original home owner in both records. The runtime checks these private
+records independently of which version the launcher currently selects.
+The live PID, native start time, UID, executable, machine and disks must still
+match. The same bundle proof applies to clean-stop reserve admission. A new
+boot clears the old process identity and uses the active provider.
+
 The provider owner receipt is `<state root>/run/smolvm/owner.json`, the `Owner`
 struct in [`src/provider/state.rs`](src/provider/state.rs). This section describes
 what the code does today. There is no migration step, schema negotiation or

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-flowchart" viewBox="0 0 745 1494" width="745" height="1494" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_tw:var(--pele-title-weight,bold);--_fm:var(--pele-font-mono,Geist Mono);font:15px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,Geist)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="flowchart" data-theme="light"><style><![CDATA[
+.pele {
+  --pele-font: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --pele-font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, monospace;
+  --pele-bg: #F3EFE3;
+  --pele-fg: #1D1D1B;
+  --pele-muted: #3D3C37;
+  --pele-line: #3D3C37;
+  --pele-surface: #FBF9F1;
+  --pele-surface-alt: #E8E4D8;
+  --pele-border: #66625A;
+  --pele-accent: #1D1D1B;
+  --pele-critical: #C2461F;
+  --pele-error: #C2461F;
+  --pele-radius: 8px;
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: #5b3df5; --pele-series-2: #0e9f8a; --pele-series-3: #e08a00; --pele-series-4: #d6345a;
+  --pele-series-5: #2f7de1; --pele-series-6: #8a5cf6; --pele-series-7: #4f9d2d; --pele-series-8: #a0674b;
+
+  --hd-live: #4B4790;  --hd-live-bg: #E6E4F0;
+  --hd-wait: #34506E;  --hd-wait-bg: #D3DBE5;
+  --hd-ok:   #3A7A2E;  --hd-ok-bg:   #E2EBD9;
+  --hd-fail: #C2461F;  --hd-fail-bg: #F5E0D6;
+  --hd-idle: #8A8576;  --hd-idle-bg: #E8E4D8;
+  background: var(--pele-bg);
+}
+.pele[data-theme="dark"], [data-theme="dark"] .pele {
+  --pele-bg: #11100E;
+  --pele-fg: #EDE8D9;
+  --pele-muted: #C9C3B2;
+  --pele-line: #C9C3B2;
+  --pele-surface: #191815;
+  --pele-surface-alt: #1B1A17;
+  --pele-border: #8F897A;
+  --pele-accent: #EDE8D9;
+  --pele-critical: #FF7A52;
+  --pele-error: #FF7A52;
+  --pele-series-1: #9a86ff; --pele-series-2: #3fd1b8; --pele-series-3: #ffb547; --pele-series-4: #ff6b8b;
+  --pele-series-5: #6aa8ff; --pele-series-6: #c4a5ff; --pele-series-7: #8fd16a; --pele-series-8: #d29b7f;
+  --hd-live: #A39CE0;  --hd-live-bg: #24223A;
+  --hd-wait: #9DB4CF;  --hd-wait-bg: #22303D;
+  --hd-ok:   #7CC25E;  --hd-ok-bg:   #1C2A17;
+  --hd-fail: #FF7A52;  --hd-fail-bg: #33190F;
+  --hd-idle: #7A7466;  --hd-idle-bg: #1B1A17;
+}
+
+.pele .pele-edge path { stroke-width: 1.4px; stroke-linecap: round; }
+.pele .pele-edge-label rect { fill: var(--pele-bg); }
+.pele .pele-edge-label text { fill: var(--pele-muted); }
+.pele .pele-cluster-label, .pele .pele-title { letter-spacing: .01em; }
+.pele .pele-node > rect, .pele .pele-node > path, .pele .pele-node > polygon, .pele .pele-node > circle, .pele .pele-node > ellipse { stroke-width: 1.2px; }
+
+.pele .live > rect, .pele .live > path, .pele .live > polygon, .pele .live > circle, .pele .live > ellipse { fill: var(--hd-live-bg) !important; stroke: var(--hd-live) !important; }
+.pele .wait > rect, .pele .wait > path, .pele .wait > polygon, .pele .wait > circle, .pele .wait > ellipse { fill: var(--hd-wait-bg) !important; stroke: var(--hd-wait) !important; }
+.pele .ok   > rect, .pele .ok   > path, .pele .ok   > polygon, .pele .ok > circle, .pele .ok > ellipse { fill: var(--hd-ok-bg)   !important; stroke: var(--hd-ok)   !important; }
+.pele .fail > rect, .pele .fail > path, .pele .fail > polygon, .pele .fail > circle, .pele .fail > ellipse { fill: var(--hd-fail-bg) !important; stroke: var(--hd-fail) !important; }
+.pele .idle > rect, .pele .idle > path, .pele .idle > polygon, .pele .idle > circle, .pele .idle > ellipse { fill: var(--hd-idle-bg) !important; stroke: var(--hd-idle) !important; stroke-dasharray: 4 3; }
+.pele .live .pele-label { fill: var(--hd-live); font-weight: 600; }
+.pele .wait .pele-label { fill: var(--hd-wait); font-weight: 600; }
+.pele .ok   .pele-label { fill: var(--hd-ok);   font-weight: 600; }
+.pele .fail .pele-label { fill: var(--hd-fail); font-weight: 600; }
+.pele .idle .pele-label { fill: var(--hd-idle); }
+]]></style><text class="pele-title" font-weight="var(--_tw)" text-anchor="middle" xml:space="preserve"><tspan x="372.5" y="40.75">A live pool after upgrade</tspan></text><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge" data-id="L_owner_active_0"><path d="M469.52,106L469.52,147"/><path class="pele-marker" d="M469.52,154L466.16,146L472.88,146Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_active_live_0"><path d="M454.83,258.76C454.83,299.35 237.23,299.35 237.23,339.94L237.23,990.65"/><path class="pele-marker" d="M237.23,997.65L233.87,989.65L240.59,989.65Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_active_channel_0"><path d="M484.21,258.76C484.21,273.6 602.72,273.6 602.72,288.44L602.72,332.94"/><path class="pele-marker" d="M602.72,339.94L599.36,331.94L606.08,331.94Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_channel_home_0"><path d="M577.01,460.75C577.01,479.03 522.35,479.03 522.35,497.32L522.35,541.82"/><path class="pele-marker" d="M522.35,548.82L518.99,540.82L525.71,540.82Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_home_digest_0"><path d="M490.13,679.13C490.13,699.44 446.05,699.44 446.05,719.76L446.05,764.26"/><path class="pele-marker" d="M446.05,771.26L442.69,763.26L449.41,763.26Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_digest_live_0"><path d="M438.05,915.65L438.05,965.15C438.05,979.97 269.43,979.97 269.43,994.78L269.43,1000.78"/><path class="pele-marker" d="M269.43,1007.78L266.07,999.78L272.79,999.78Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_live_disks_0"><path d="M221.04,1111.28C221.04,1129.09 145.59,1129.09 145.59,1146.9L145.59,1191.4"/><path class="pele-marker" d="M145.59,1198.4L142.23,1190.4L148.95,1190.4Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_disks_verified_0"><path d="M104.13,1324.47L104.13,1415.38"/><path class="pele-marker" d="M104.13,1422.38L100.77,1414.38L107.49,1414.38Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_channel_refused_0"><path d="M628.42,460.75C628.42,504.78 670.7,504.78 670.7,548.82L670.7,1350.38C670.7,1379.88 535.25,1379.88 535.25,1409.38L535.25,1415.38"/><path class="pele-marker" d="M535.25,1422.38L531.89,1414.38L538.61,1414.38Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_home_refused_0"><path d="M593.56,654.75L593.56,1350.38C593.56,1379.88 519.25,1379.88 519.25,1409.38L519.25,1415.38"/><path class="pele-marker" d="M519.25,1422.38L515.89,1414.38L522.61,1414.38Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_digest_refused_0"><path d="M463.25,909.9L463.25,1350.38C463.25,1379.88 486.09,1379.88 486.09,1409.38L486.09,1415.38"/><path class="pele-marker" d="M486.09,1422.38L482.73,1414.38L489.45,1414.38Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_live_refused_0"><path d="M269.43,1111.28C269.43,1154.84 344.88,1154.84 344.88,1198.4L344.88,1350.38C344.88,1379.88 470.09,1379.88 470.09,1409.38L470.09,1415.38"/><path class="pele-marker" d="M470.09,1422.38L466.73,1414.38L473.45,1414.38Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge" data-id="L_disks_refused_0"><path d="M187.04,1324.47L187.04,1394.88C187.04,1398.73 454.09,1406.41 454.09,1410.26L454.09,1415.38"/><path class="pele-marker" d="M454.09,1422.38L450.73,1414.38L457.45,1414.38Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="13"><g class="pele-edge-label" data-id="L_active_live_0"><rect x="222.03" y="614.04" width="30.4" height="20" rx="3" fill="var(--_bg)"/><text x="237.23" y="628.59" text-anchor="middle">Yes</text></g><g class="pele-edge-label" data-id="L_active_channel_0"><rect x="590.41" y="290.44" width="24.61" height="20" rx="3" fill="var(--_bg)"/><text x="602.72" y="304.99" text-anchor="middle">No</text></g><g class="pele-edge-label" data-id="L_channel_home_0"><rect x="507.15" y="499.32" width="30.4" height="20" rx="3" fill="var(--_bg)"/><text x="522.35" y="513.87" text-anchor="middle">Yes</text></g><g class="pele-edge-label" data-id="L_home_digest_0"><rect x="430.85" y="721.76" width="30.4" height="20" rx="3" fill="var(--_bg)"/><text x="446.05" y="736.31" text-anchor="middle">Yes</text></g><g class="pele-edge-label" data-id="L_digest_live_0"><rect x="422.85" y="943.15" width="30.4" height="20" rx="3" fill="var(--_bg)"/><text x="438.05" y="957.7" text-anchor="middle">Yes</text></g><g class="pele-edge-label" data-id="L_live_disks_0"><rect x="130.39" y="1148.9" width="30.4" height="20" rx="3" fill="var(--_bg)"/><text x="145.59" y="1163.45" text-anchor="middle">Yes</text></g><g class="pele-edge-label" data-id="L_disks_verified_0"><rect x="88.93" y="1372.88" width="30.4" height="20" rx="3" fill="var(--_bg)"/><text x="104.13" y="1387.43" text-anchor="middle">Yes</text></g><g class="pele-edge-label" data-id="L_channel_refused_0"><rect x="622.99" y="835.96" width="95.43" height="20" rx="3" fill="var(--_bg)"/><text x="670.7" y="850.51" text-anchor="middle">No or unknown</text></g><g class="pele-edge-label" data-id="L_home_refused_0"><rect x="545.85" y="1049.53" width="95.43" height="20" rx="3" fill="var(--_bg)"/><text x="593.56" y="1064.08" text-anchor="middle">No or unknown</text></g><g class="pele-edge-label" data-id="L_digest_refused_0"><rect x="415.54" y="1049.53" width="95.43" height="20" rx="3" fill="var(--_bg)"/><text x="463.25" y="1064.08" text-anchor="middle">No or unknown</text></g><g class="pele-edge-label" data-id="L_live_refused_0"><rect x="297.17" y="1264.39" width="95.43" height="20" rx="3" fill="var(--_bg)"/><text x="344.88" y="1278.94" text-anchor="middle">No or unknown</text></g><g class="pele-edge-label" data-id="L_disks_refused_0"><rect x="139.33" y="1372.88" width="95.43" height="20" rx="3" fill="var(--_bg)"/><text x="187.04" y="1387.43" text-anchor="middle">No or unknown</text></g></g><g class="pele-nodes"><g class="pele-node pele-shape-rect" data-id="owner" transform="translate(469.52,82.5)"><rect x="-87.18" y="-23.5" width="174.36" height="47" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Recorded hack-vmm</text></g><g class="pele-node pele-shape-diam" data-id="active" transform="translate(469.52,210.97)"><polygon points="0,-56.97 91.15,0 0,56.97 -91.15,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Current provider?</text></g><g class="pele-node pele-shape-diam" data-id="live" transform="translate(245.23,1059.53)"><polygon points="0,-66.87 107,0 0,66.87 -107,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Live identity matches?</text></g><g class="pele-node pele-shape-diam" data-id="channel" transform="translate(602.72,408.38)"><polygon points="0,-68.44 109.5,0 0,68.44 -109.5,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Same private channel?</text></g><g class="pele-node pele-shape-diam" data-id="home" transform="translate(522.35,624.04)"><polygon points="0,-75.22 120.36,0 0,75.22 -120.35,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Pinned home and bundle?</text></g><g class="pele-node pele-shape-diam" data-id="digest" transform="translate(446.05,845.96)"><polygon points="0,-74.7 119.52,0 0,74.7 -119.51,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Exact path and SHA-256?</text></g><g class="pele-node pele-shape-diam" data-id="disks" transform="translate(145.59,1274.39)"><polygon points="0,-75.99 121.59,0 0,75.99 -121.58,0" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Machine and disks match?</text></g><g class="pele-node pele-shape-rect ok" data-id="verified" transform="translate(104.13,1445.88)"><rect x="-72.18" y="-23.5" width="144.36" height="47" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r);stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Provider verified</text></g><g class="pele-node pele-shape-rect fail" data-id="refused" transform="translate(500.38,1445.88)"><rect x="-78.87" y="-23.5" width="157.74" height="47" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r);stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">Refuse, keep data</text></g></g></svg>

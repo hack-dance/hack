@@ -1,0 +1,174 @@
+//! Read the installer's ownership chain for an already recorded process.
+//! The launcher's current selection can change between boots. Only the channel
+//! containing this native home can vouch for another version of its provider.
+//! See Channel.validate and verifyVersion in scripts/installer/channel.ts.
+use super::{Candidate, MetadataExt, OpenOptionsExt, Path, PathBuf, fs, state};
+use crate::provider::go_json::GoJson;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+
+// Installer receipts have dynamic version and payload keys. Preserve duplicates
+// until checked so two conflicting entries can never supply one identity.
+fn unambiguous(value: &GoJson) -> bool {
+    match value {
+        GoJson::Object(entries) => {
+            let mut seen = HashSet::new();
+            entries
+                .iter()
+                .all(|(key, value)| seen.insert(key) && unambiguous(value))
+        }
+        GoJson::Array(items) => items.iter().all(unambiguous),
+        _ => true,
+    }
+}
+
+fn receipt(path: &Path, pin: Option<&str>) -> Option<Value> {
+    let bytes = state::private_receipt_bytes(path).ok()?;
+    if let Some(pin) = pin
+        && format!("{:x}", crate::Hex(Sha256::digest(&bytes))) != pin
+    {
+        return None;
+    }
+    let document = GoJson::parse(&bytes).ok()?;
+    unambiguous(&document).then(|| document.to_value())
+}
+
+fn directory(path: &Path) -> Option<fs::Metadata> {
+    let info = path.symlink_metadata().ok()?;
+    // SAFETY: geteuid has no preconditions.
+    (info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o7777 == 0o700)
+        .then_some(info)
+}
+
+fn matches_directory(record: &Value, info: &fs::Metadata) -> bool {
+    record["device"] == info.dev() && record["inode"] == info.ino()
+}
+
+fn version(directory: &Path) -> Option<(&str, [(usize, &str); 3])> {
+    let name = directory.file_name()?.to_str()?;
+    let (line, number) = name.strip_prefix("5.")?.split_once("-next.")?;
+    let (minor, patch) = line.split_once('.')?;
+    // The manager compares arbitrary precision decimal components. Without
+    // leading zeroes, length then lexical order gives the same precedence.
+    let parts = [minor, patch, number];
+    (name.len() <= 80
+        && number != "0"
+        && parts.iter().all(|s| {
+            !s.is_empty()
+                && (s.len() == 1 || !s.starts_with('0'))
+                && s.bytes().all(|b| b.is_ascii_digit())
+        }))
+    .then_some((name, parts.map(|part| (part.len(), part))))
+}
+
+fn verified_binary(path: &Path, expected: &str) -> Option<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let info = file.metadata().ok()?;
+    // SAFETY: geteuid has no preconditions.
+    if !info.is_file()
+        || info.nlink() != 1
+        || info.uid() != unsafe { libc::geteuid() }
+        || info.mode() & 0o7777 != 0o755
+        || info.len() == 0
+        || super::digest_file(file).ok()? != expected
+    {
+        return None;
+    }
+    let current = path.symlink_metadata().ok()?;
+    (info.dev() == current.dev() && info.ino() == current.ino()).then_some(())
+}
+
+/// Return only a reconstructed, pinned path. No lookup follows a path supplied
+/// by a receipt. Never use this path to launch a new provider.
+pub(in crate::provider) fn resolve(candidate: &Candidate, recorded: &Path) -> Option<PathBuf> {
+    let home = &candidate.checkout;
+    let owner = home.parent()?;
+    let versions = owner.parent()?;
+    let root = versions.parent()?;
+    let (first, owner_version) = version(owner)?;
+    let (launched, launch_version) = version(recorded.parent()?.parent()?)?;
+    let installation = versions.join(launched);
+    let bundle = installation.join("bundle");
+    let binary = bundle.join("hack-vmm");
+    if candidate.channel != "installed-candidate"
+        || launch_version < owner_version
+        || !home.ends_with("native-home")
+        || !versions.ends_with("versions")
+        || recorded.as_os_str() != binary.as_os_str()
+    {
+        return None;
+    }
+    crate::reject_aliased_state(home).ok()?;
+    let channel = directory(root)?;
+    directory(versions)?;
+    directory(owner)?;
+    let native = directory(home)?;
+    directory(&installation)?;
+    directory(&bundle)?;
+    let marker = receipt(&root.join(".channel.json"), None)?;
+    if marker["schema"] != "hack.prerelease-install/v2"
+        || marker["root"].as_str()? != root.to_str()?
+        || marker["uid"] != channel.uid()
+        || !matches_directory(&marker, &channel)
+    {
+        return None;
+    }
+    let selection = receipt(&root.join(".selection.json"), None)?;
+    let installed = selection["installed"].as_object()?;
+    if !matches!(
+        selection["schema"].as_str()?,
+        "hack.prerelease-selection/v1" | "hack.prerelease-selection/v2"
+    ) || installed.len() > 256
+    {
+        return None;
+    }
+    // A v1 entry owns the home. Later v2 entries must point to it in both
+    // the selection and the separately hashed installation receipt.
+    let owner_pin = installed.get(first)?.as_str()?;
+    let original = receipt(&owner.join(".receipt.json"), Some(owner_pin))?;
+    if original["schema"] != "hack.prerelease-version/v1"
+        || original.get("home_owner").is_some()
+        || original["metadata"]["version"] != first
+        || !matches_directory(&original["homes"]["native-home"], &native)
+    {
+        return None;
+    }
+    let source = if launched == first {
+        original
+    } else {
+        let entry = installed.get(launched)?;
+        if selection["schema"] != "hack.prerelease-selection/v2"
+            || entry.as_object()?.len() != 2
+            || entry["home_owner"] != first
+        {
+            return None;
+        }
+        let shared = receipt(
+            &installation.join(".receipt.json"),
+            Some(entry["sha256"].as_str()?),
+        )?;
+        if shared["schema"] != "hack.prerelease-version/v2"
+            || shared["home_owner"] != first
+            || !matches_directory(&shared["homes"]["native-home"], &native)
+        {
+            return None;
+        }
+        shared
+    };
+    let metadata = &source["metadata"];
+    if metadata["schema"] != "hack.prerelease/v1"
+        || metadata["version"] != launched
+        || metadata["tag"] != format!("v{launched}")
+        || metadata["platform"] != "darwin-arm64"
+    {
+        return None;
+    }
+    verified_binary(&binary, source["checksums"]["hack-vmm"].as_str()?)?;
+    Some(binary)
+}

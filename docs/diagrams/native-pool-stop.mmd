@@ -108,7 +108,17 @@ stateDiagram-v2
         as on a running VM. A VM that
         cannot start refuses the start
         with nothing of the project
-        started. INV NativeUpActs.
+        started. Unmodelled pre-create:
+        a legacy next.36 home left in
+        creating (smolvm.db row, no
+        disks or machine.json) moves
+        creating -> initializing on
+        runtime up/down; non-legacy
+        creating keeps recovery_required
+        until runtime recover, and
+        runtime down treats any uncreated
+        initializing pool with no process
+        as stopped. INV NativeUpActs.
     end note
     note right of nrefused
         Data, source, custom network

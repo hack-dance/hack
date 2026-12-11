@@ -498,3 +498,180 @@ fn delivery_context_admits_the_full_compose_budget_and_oversized_files_refuse_be
         assert_eq!(fs::read_dir(&candidate).unwrap().count(), 0);
     }
 }
+
+/// HACK-3388 follow-up: CLI-level checks against the compiled `hack-native` executable for
+/// pre-Phase-3 (`next.36`) homes left in `creating` (`runtime down` and `runtime up`) and for
+/// non-legacy `hack-vmm` pools returned to `initializing` by `runtime recover` (`runtime down`).
+#[test]
+fn runtime_cli_handles_next36_creating_and_recovered_initializing_homes() {
+    struct ShortHomeCleanup(PathBuf);
+    impl Drop for ShortHomeCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let seed_creating_home =
+        |fixture: &Fixture, label: &str, seed_id: u32, with_smolvm_row: bool| {
+            let home = fixture.directory(label);
+            let state_root = home.join(".hack-local");
+            let pool_root = state_root.join("run/smolvm");
+            let pool_home = pool_root.join("home");
+            fs::create_dir_all(&pool_home).unwrap();
+            fs::set_permissions(&state_root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&pool_root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&pool_home, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let token = format!(
+                "{:08x}{:04x}0123456789abcdef0123",
+                std::process::id(),
+                seed_id
+            );
+            let prefix = &token[..12];
+            let machine = format!("hack-{prefix}");
+            #[cfg(target_os = "macos")]
+            let short_home_parent = Path::new("/private/tmp");
+            #[cfg(not(target_os = "macos"))]
+            let short_home_parent = Path::new("/tmp");
+            let short_home = short_home_parent.join(format!("hkl-{prefix}"));
+            let _ = fs::remove_file(&short_home);
+            symlink(&pool_home, &short_home).unwrap();
+            let cleanup = ShortHomeCleanup(short_home.clone());
+
+            let owner_json = serde_json::json!({
+                "socket_layout": "compact-v1",
+                "version": 1,
+                "checkout": home.display().to_string(),
+                "token": token,
+                "machine": machine,
+                "short_home": short_home.display().to_string(),
+                "created": false,
+                "phase": "creating",
+                "process": null,
+                "storage": null,
+                "overlay": null,
+                "guest_boot_id": null,
+                "daemon_pid": null,
+                "daemon_start": null,
+                "rootfs_digest": null,
+                "profile": "development"
+            });
+            let owner_path = pool_root.join("owner.json");
+            fs::write(&owner_path, serde_json::to_vec_pretty(&owner_json).unwrap()).unwrap();
+            fs::set_permissions(&owner_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            #[cfg(target_os = "macos")]
+            let db_path = pool_home.join("Library/Application Support/smolvm/server/smolvm.db");
+            #[cfg(not(target_os = "macos"))]
+            let db_path = pool_home.join(".local/share/smolvm/server/smolvm.db");
+
+            if with_smolvm_row {
+                fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute_batch("CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL)")
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO vms VALUES (?1, ?2)",
+                    rusqlite::params![&machine, b"{}".to_vec()],
+                )
+                .unwrap();
+            }
+            (home, db_path, machine, cleanup)
+        };
+
+    let fixture = Fixture::new();
+    let cwd = fixture.directory("cwd");
+    let binary = Path::new(env!("CARGO_BIN_EXE_hack-native"));
+
+    // 1. `hack-native runtime down --json` on a `next.36` home left in `creating` recovers the
+    //    verified legacy `smolvm.db` row and returns `initializing`, idempotently.
+    let (legacy_down_home, legacy_db, legacy_machine, _legacy_down_cleanup) =
+        seed_creating_home(&fixture, "legacy-down", 1, true);
+    let output = invoke(
+        binary,
+        &legacy_down_home,
+        &cwd,
+        &["runtime", "down", "--json"],
+    );
+    assert!(
+        output.status.success(),
+        "expected legacy `runtime down --json` to succeed: {output:?}"
+    );
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["phase"], "initializing");
+    let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM vms WHERE name = ?1",
+            rusqlite::params![&legacy_machine],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        remaining, 0,
+        "legacy smolvm.db row must be deleted by CLI down"
+    );
+
+    // 2. Non-legacy `hack-vmm` creating home refuses `runtime down --json`, transitions to
+    //    `initializing` via explicit `runtime recover --json`, and then succeeds on
+    //    `runtime down --json` (skipping `verify_for_stop`/`verify_live`).
+    let (non_legacy_home, _, _, _non_legacy_cleanup) =
+        seed_creating_home(&fixture, "non-legacy", 2, false);
+    let down_before = invoke(
+        binary,
+        &non_legacy_home,
+        &cwd,
+        &["runtime", "down", "--json"],
+    );
+    assert!(!down_before.status.success());
+    let recover_out = invoke(
+        binary,
+        &non_legacy_home,
+        &cwd,
+        &["runtime", "recover", "--json"],
+    );
+    assert!(
+        recover_out.status.success(),
+        "expected explicit `runtime recover --json` to succeed: {recover_out:?}"
+    );
+    let recovered_status: Value = serde_json::from_slice(&recover_out.stdout).unwrap();
+    assert_eq!(recovered_status["phase"], "initializing");
+
+    let down_after = invoke(
+        binary,
+        &non_legacy_home,
+        &cwd,
+        &["runtime", "down", "--json"],
+    );
+    assert!(
+        down_after.status.success(),
+        "expected `runtime down --json` after recover to treat initializing pool as stopped: {down_after:?}"
+    );
+    let down_status: Value = serde_json::from_slice(&down_after.stdout).unwrap();
+    assert_eq!(down_status["phase"], "initializing");
+
+    // 3. `hack-native runtime up --json` on a `next.36` home left in `creating` passes CLI
+    //    parsing, owner load, backend selection, and pre-admission checks without rejecting
+    //    `creating` as `recovery_required` or `foreign_state`.
+    let (legacy_up_home, _, _, _legacy_up_cleanup) =
+        seed_creating_home(&fixture, "legacy-up", 3, true);
+    let up_out = invoke(binary, &legacy_up_home, &cwd, &["runtime", "up", "--json"]);
+    assert!(!up_out.status.success());
+    let up_err: Value = serde_json::from_slice(&up_out.stderr).unwrap();
+    let code = up_err["code"].as_str().unwrap();
+    assert_ne!(
+        code, "recovery_required",
+        "legacy creating home must not fail with recovery_required on CLI `runtime up`: {up_err}"
+    );
+    assert_ne!(
+        code, "foreign_state",
+        "legacy creating home must not fail with foreign_state on CLI `runtime up`: {up_err}"
+    );
+    assert!(
+        matches!(
+            code,
+            "admission_rejected" | "hack_vmm_unavailable" | "artifact_missing" | "network_tools"
+        ),
+        "unexpected CLI `runtime up` refusal code before boot: {up_err}"
+    );
+}

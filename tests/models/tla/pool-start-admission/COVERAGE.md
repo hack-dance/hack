@@ -488,6 +488,31 @@ Not modelled, although `start_pool_observed` does it between its first line and
   `unverified_templates_never_move_adopted_or_foreign_files` in
   `lifecycle/interrupted.rs`, and the source order test above requires only that
   the call comes after the tree recheck.
+- `recover_interrupted_create_for_up` (`lifecycle.rs`, under the startup lease,
+  after `admission_pool::restart_only` and before the phase gate and
+  `prepare_rootfs`). Strictly for a pre-Phase-3 (`next.36`) pool left in
+  `creating` (`!owner.created`, `owner.process.is_none()`, absent `hack-vmm`
+  `machine.json`, absent disks, and an exact verified `smolvm.db` `vms` row for
+  `owner.machine` with no foreign rows), `up` runs `interrupted::recover` to
+  delete the legacy row and transition `creating -> initializing` before
+  proceeding into fresh `hack-vmm` creation. Non-legacy `hack-vmm` interrupted
+  creates (no `smolvm.db` row, including a second interrupted create after
+  legacy recovery leaves an emptied `smolvm.db`), foreign `smolvm.db` rows
+  (`unaudited_provider_config`), and interrupted creates with disks
+  (`recovery_required`) are not auto-recovered and still refuse under
+  `RefuseOther` (`RefusalIsClean`: no VM, lease returned). A crash between the
+  SQLite row delete and `owner.save` leaves `creating` with an empty
+  `smolvm.db`, which falls back to explicit `runtime recover`. This transition
+  is unmodelled here because `PoolStart.tla` has neither `owner.phase` nor the
+  legacy `smolvm.db` / `hack-vmm` `machine.json` split; a model of it needs
+  `owner.phase` (`initializing`/`creating`), `created`, `smolvm.db` row
+  presence/foreignness, `hack-vmm` `machine_dir`/`machine.json` presence, crash
+  windows between deletion and `owner.save`, and both `up` and `down` under the
+  provider lease. Covered by
+  `interrupted::tests::next36_interrupted_create_with_smolvm_db_recovers_on_down_and_up`,
+  `interrupted::tests::runtime_up_recovers_next36_creating_home_and_reaches_hack_vmm_create`,
+  `hack_vmm_cli::tests::delete_forced_handles_missing_machine_json_with_empty_nonempty_and_symlink_dirs`,
+  and `installed_candidate_contract::runtime_cli_handles_next36_creating_and_recovered_initializing_homes`.
 
 ## What a proof before the lease relies on
 

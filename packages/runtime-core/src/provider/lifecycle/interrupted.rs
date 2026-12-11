@@ -1250,6 +1250,228 @@ mod tests {
     }
 
     #[test]
+    fn non_legacy_recovered_initializing_pool_down_succeeds_without_provider_verify() {
+        struct ShortHomeCleanup(std::path::PathBuf);
+        impl Drop for ShortHomeCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        // Non-legacy `hack-vmm` home (no `smolvm.db` and no prepared provider tree) left in
+        // `creating` with no provider process: `down` must NOT auto-recover it.
+        let pool = Pool::new("non-legacy-recover-down");
+        let mut owner = Owner::create_with_project_share(
+            &pool.candidate,
+            super::super::super::Profile::Development,
+            None,
+            super::super::super::NetworkIntent::Isolated,
+            None,
+            None,
+        )
+        .unwrap();
+        let _cleanup = ShortHomeCleanup(owner.short_home.clone());
+        owner.phase = "creating".into();
+        owner.created = false;
+        owner.process = None;
+        owner.save(&pool.candidate).unwrap();
+
+        let err = super::super::down(&pool.candidate, super::super::LiveRuns::Refuse).unwrap_err();
+        assert_ne!(err.code, "unaudited_provider_config");
+        assert_eq!(Owner::load(&pool.candidate).unwrap().phase, "creating");
+
+        // Explicit `runtime recover` moves the non-legacy pool to `initializing` (`!created`,
+        // `process: None`). A subsequent `runtime down` must treat it as already stopped,
+        // skipping `verify_for_stop` and `verify_live` (proven here because no provider tree is
+        // installed) and returning `initializing`.
+        let recovered = super::super::recover(&pool.candidate).unwrap();
+        assert_eq!(recovered.phase, "initializing");
+        let loaded = Owner::load(&pool.candidate).unwrap();
+        assert_eq!(loaded.phase, "initializing");
+        assert!(!loaded.created);
+        assert!(loaded.process.is_none());
+
+        let after_down =
+            super::super::down(&pool.candidate, super::super::LiveRuns::Refuse).unwrap();
+        assert_eq!(after_down.phase, "initializing");
+        assert_eq!(Owner::load(&pool.candidate).unwrap().phase, "initializing");
+    }
+
+    #[test]
+    fn runtime_up_recovers_next36_creating_home_and_reaches_hack_vmm_create() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct TestHooksGuard;
+        impl Drop for TestHooksGuard {
+            fn drop(&mut self) {
+                super::super::super::admission::set_test_admitted_development(false);
+                super::super::super::network_tools::set_test_skip_verify(false);
+                super::super::super::tree_witness::fake_filesystem_type(None);
+            }
+        }
+        struct ShortHomeCleanup(std::path::PathBuf);
+        impl Drop for ShortHomeCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let _hooks = TestHooksGuard;
+        super::super::super::admission::set_test_admitted_development(true);
+        super::super::super::network_tools::set_test_skip_verify(true);
+        super::super::super::tree_witness::fake_filesystem_type(Some("apfs"));
+
+        let setup_home = |label: &str, with_legacy_row: bool, empty_db: bool| {
+            let pool = Pool::new(label);
+            let mut owner = Owner::create_with_project_share(
+                &pool.candidate,
+                super::super::super::Profile::Development,
+                None,
+                super::super::super::NetworkIntent::Isolated,
+                None,
+                None,
+            )
+            .unwrap();
+            let cleanup = ShortHomeCleanup(owner.short_home.clone());
+            owner.created = false;
+            owner.phase = "creating".into();
+            owner.process = None;
+            owner.save(&pool.candidate).unwrap();
+
+            // Seed prepared engine tree + receipt so `start_pool_observed` passes `ProveTrees`
+            // and `leased_trees::recheck`.
+            let engine_root = super::super::super::artifact::engine_root(&pool.candidate);
+            fs::create_dir_all(&engine_root).unwrap();
+            fs::write(engine_root.join("dockerd"), b"engine").unwrap();
+            state::write(
+                &pool.candidate.state_root.join("providers/docker.json"),
+                &super::super::super::artifact::Artifact {
+                    version: super::super::super::artifact::ENGINE_VERSION.into(),
+                    archive_sha256: super::super::super::artifact::ENGINE_SHA256.into(),
+                    tree_sha256: super::super::super::artifact::rootfs_digest(&engine_root, None)
+                        .unwrap(),
+                },
+            )
+            .unwrap();
+
+            // Seed `providers/hack-vmm/agent-rootfs` so `prepare_rootfs` succeeds.
+            let agent_rootfs = pool
+                .candidate
+                .state_root
+                .join("providers/hack-vmm/agent-rootfs");
+            fs::create_dir_all(agent_rootfs.join("etc")).unwrap();
+            fs::write(agent_rootfs.join("etc/os-release"), b"ID=alpine\n").unwrap();
+
+            // Seed stub `libkrun` and stub `hack-vmm` answering preflight (`version`,
+            // `inspect-abi`) and logging `machine create` invocations before failing cleanly so
+            // no real VM starts.
+            #[cfg(target_os = "macos")]
+            let libkrun_name = "libkrun.dylib";
+            #[cfg(not(target_os = "macos"))]
+            let libkrun_name = "libkrun.so";
+            let libkrun = pool
+                .candidate
+                .state_root
+                .join("providers/hack-vmm/lib")
+                .join(libkrun_name);
+            fs::create_dir_all(libkrun.parent().unwrap()).unwrap();
+            fs::write(&libkrun, b"stub-libkrun").unwrap();
+
+            let create_log = pool.candidate.state_root.join("hack-vmm-create.log");
+            let stub_vmm = pool
+                .candidate
+                .state_root
+                .join("providers/hack-vmm/bin/hack-vmm");
+            fs::create_dir_all(stub_vmm.parent().unwrap()).unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+case "$1" in
+  version)
+    printf '{{"name":"hack-vmm","version":"0.1.0","protocol_version":2}}\n'
+    ;;
+  inspect-abi)
+    printf '{{"library_path":"%s","required_present":2,"required_total":2,"optional_present":0,"optional_total":0,"all_required_present":true,"symbols":[{{"name":"krun_create_ctx","required":true,"present":true}},{{"name":"krun_start_enter","required":true,"present":true}}]}}\n' "$3"
+    ;;
+  machine)
+    printf '%s\n' "$*" >> '{}'
+    exit 42
+    ;;
+  *)
+    exit 64
+    ;;
+esac
+"#,
+                create_log.display()
+            );
+            fs::write(&stub_vmm, script).unwrap();
+            fs::set_permissions(&stub_vmm, fs::Permissions::from_mode(0o700)).unwrap();
+
+            if with_legacy_row || empty_db {
+                let db_path = super::super::smolvm_database_path(&pool.candidate);
+                fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute_batch("CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL)")
+                    .unwrap();
+                if with_legacy_row {
+                    conn.execute(
+                        "INSERT INTO vms VALUES (?1, ?2)",
+                        rusqlite::params![&owner.machine, b"{}".to_vec()],
+                    )
+                    .unwrap();
+                }
+            }
+
+            (pool, owner, create_log, cleanup)
+        };
+
+        // 1. Real `provider::up` on a `next.36` home left in `creating` with a verified
+        //    `smolvm.db` row runs through `start_pool_observed`, deletes the legacy row,
+        //    transitions past the `recovery_required` gate, and invokes `hack-vmm machine create`.
+        let (legacy_pool, legacy_owner, legacy_log, _legacy_cleanup) =
+            setup_home("up-next36-creating", true, false);
+        let err = crate::provider::up(&legacy_pool.candidate).unwrap_err();
+        assert_ne!(
+            err.code, "recovery_required",
+            "legacy next.36 home must auto-recover on `runtime up`: {}",
+            err.message
+        );
+        assert_eq!(err.code, "provider_command_failed", "{}", err.message);
+        assert!(
+            !config_audit::machine_recorded(&legacy_pool.candidate, &legacy_owner).unwrap(),
+            "legacy smolvm.db row must be deleted during `runtime up`"
+        );
+        let logged = fs::read_to_string(&legacy_log).unwrap();
+        assert!(
+            logged.contains("machine create"),
+            "expected stub hack-vmm to receive `machine create`, got: {logged:?}"
+        );
+
+        // 2. Real `provider::up` on a non-legacy `hack-vmm` home left in `creating` (no
+        //    `smolvm.db`) still refuses with `recovery_required` and never calls `machine create`.
+        let (non_legacy_pool, _, non_legacy_log, _non_legacy_cleanup) =
+            setup_home("up-non-legacy-creating", false, false);
+        let err = crate::provider::up(&non_legacy_pool.candidate).unwrap_err();
+        assert_eq!(err.code, "recovery_required", "{}", err.message);
+        assert!(!non_legacy_log.exists());
+        assert_eq!(
+            Owner::load(&non_legacy_pool.candidate).unwrap().phase,
+            "creating"
+        );
+
+        // 3. Real `provider::up` on an interrupted create with an emptied `smolvm.db` (no `vms`
+        //    row, as left after an earlier legacy recovery) refuses with `recovery_required`.
+        let (empty_db_pool, _, empty_db_log, _empty_db_cleanup) =
+            setup_home("up-empty-db-creating", false, true);
+        let err = crate::provider::up(&empty_db_pool.candidate).unwrap_err();
+        assert_eq!(err.code, "recovery_required", "{}", err.message);
+        assert!(!empty_db_log.exists());
+        assert_eq!(
+            Owner::load(&empty_db_pool.candidate).unwrap().phase,
+            "creating"
+        );
+    }
+
+    #[test]
     fn missing_or_partial_disks_and_other_phases_refuse_without_changes() {
         let cases: [(&str, bool, bool, &[&str]); 5] = [
             // Adopted disks are gone: never recreate them from templates.

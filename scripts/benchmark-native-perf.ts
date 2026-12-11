@@ -930,6 +930,7 @@ function buildNativeEnv(opts: { readonly homeRoot: string }): Env {
     XDG_CACHE_HOME: join(userHome, ".cache"),
     TMPDIR: `${join(opts.homeRoot, "t")}/`,
     HACK_HOME: join(opts.homeRoot, "c"),
+    HACK_NATIVE_BINARY: nativeTool,
     HACK_NATIVE_HOME: join(opts.homeRoot, "n"),
     HACK_RUNTIME_BACKEND: "native",
     HACK_NATIVE_SHARED_SOURCE: "1",

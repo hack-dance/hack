@@ -349,6 +349,17 @@ for (const scenario of ["failure", "teardown-failure", "signal"] as const) {
       }
       const bin = join(parent, "bin");
       mkdirSync(bin);
+      const executor = join(parent, "selected-native");
+      writeFileSync(
+        executor,
+        `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+if (process.argv.includes("down")) {
+  appendFileSync(${JSON.stringify(events)}, "executor down lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+}
+`
+      );
+      chmodSync(executor, 0o700);
       const fake = join(bin, "fake");
       writeFileSync(
         fake,
@@ -356,6 +367,9 @@ for (const scenario of ["failure", "teardown-failure", "signal"] as const) {
 import { appendFileSync, existsSync } from "node:fs";
 const args = process.argv.slice(2);
 const record = (s) => appendFileSync(${JSON.stringify(events)}, s + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+if (process.env.HACK_RUNTIME_BACKEND === "native") {
+  record("cli " + args[0] + " selected=" + (process.env.HACK_NATIVE_BINARY === ${JSON.stringify(executor)}));
+}
 if (args.includes("up")) {
   record("up");
   if (${JSON.stringify(scenario)} === "signal") { process.kill(process.ppid, "SIGTERM"); await Bun.sleep(100); record("up settled"); }
@@ -399,7 +413,7 @@ if (args.includes("inspect")) process.exit(1);
           "--hack",
           fake,
           "--native-tool",
-          fake,
+          executor,
           "--work-root",
           parent,
           "--out",
@@ -431,6 +445,10 @@ if (args.includes("inspect")) process.exit(1);
       expect(exitCode).not.toBe(0);
       expect(stderr).not.toContain("command not found");
       const log = readFileSync(events, "utf8");
+      expect(log).toContain("cli up selected=true lock=true");
+      expect(log).toContain("cli down selected=true lock=true");
+      expect(log).toContain("executor down lock=true");
+      expect(log).not.toContain("selected=false");
       expect(log).toContain("down lock=true");
       expect(log).not.toContain("image rm");
       expect(log).not.toContain("--rmi");

@@ -56,6 +56,10 @@ existing short **parent** directory: the harness exclusively creates a new
 `hnp-*` child and never reuses the parent's existing project or home directories.
 The default parent is the system temporary directory, canonicalized for sockets.
 
+Use `--bundle` to select a CLI and executor together, or set `--hack` and
+`--native-tool` separately. The harness passes the resolved executor to the CLI
+through `HACK_NATIVE_BINARY` and uses it directly for runtime status and teardown.
+
 On interruption it stops starting work, awaits in-flight commands, and attempts
 every registered teardown before deleting owned state and releasing the exact
 lock it created. Failed teardown, uncertain process inspection, or an endpoint

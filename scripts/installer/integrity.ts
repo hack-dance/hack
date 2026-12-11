@@ -40,6 +40,16 @@ const COMPILER = [
   "hack.local.schema.json",
 ];
 const SUPERVISOR = ["hack-lifecycle-supervisor"];
+const VMM = [
+  "hack-vmm",
+  "hack-image-store",
+  "hack-vm-agent",
+  "libkrun.dylib",
+  "libkrunfw.5.dylib",
+  "storage-template.ext4.zst",
+  "overlay-template.ext4.zst",
+  "agent-rootfs.tar.gz",
+];
 /**
  * The platforms a candidate bundle is built for. `darwin-arm64` is the native
  * bundle (it also runs Compose). The Linux bundles are Compose only: they
@@ -127,6 +137,9 @@ const EXECUTABLES = new Set([
   "hack-cli",
   "hack-v5",
   "hack-config-compiler",
+  "hack-vmm",
+  "hack-image-store",
+  "hack-vm-agent",
 ]);
 
 export function requireThat(
@@ -477,9 +490,16 @@ export function inventory(
     STORAGE.filter((name) => names.includes(name)).length % 2 === 0,
     "Incomplete storage tool payload."
   );
+  const vmm = VMM.filter((name) => names.includes(name));
+  requireThat(
+    vmm.length === 0 || vmm.length === VMM.length,
+    "Incomplete VMM payload."
+  );
   const extras = names.filter(
     (name) =>
-      ![...required, ...COMPILER, ...STORAGE, ...SUPERVISOR].includes(name)
+      ![...required, ...COMPILER, ...STORAGE, ...SUPERVISOR, ...VMM].includes(
+        name
+      )
   );
   if (extras.length) {
     const identity = MCP.exec(extras[0] ?? "")?.[1];
@@ -587,6 +607,7 @@ export function archiveEntries(
           ...COMPILER,
           ...STORAGE,
           ...SUPERVISOR,
+          ...VMM,
           "SHA256SUMS",
         ].includes(name) || MCP.test(name);
     requireThat(

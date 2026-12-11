@@ -157,6 +157,22 @@ async function check(probes: UpgradeCheckProbes): Promise<UpgradeCheckReport> {
   });
 }
 
+test("upgrade check reports installed candidates and still-running previous executables", async () => {
+  const report = await check(
+    healthyProbes({
+      candidateProcesses: async () => ({
+        selected: "5.0.0-next.2",
+        installed: ["5.0.0-next.1", "5.0.0-next.2"],
+        complete: true,
+        running: [{ pid: 51, version: "5.0.0-next.1", command: "hack-cli" }],
+      }),
+    })
+  );
+  expect(
+    report.machine.find((row) => row.id === "candidate-processes")?.summary
+  ).toContain("1 process still on 5.0.0-next.1 (PIDs 51)");
+});
+
 /** Every file under `dir`: path, mode and digest, for a no-change proof. */
 async function tree(dir: string): Promise<string[]> {
   const out: string[] = [];

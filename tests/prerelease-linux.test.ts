@@ -57,6 +57,7 @@ import {
 import { packageNativeStorageTool } from "../scripts/package-native-storage-tool.ts";
 import {
   createPrereleasePlan,
+  PAYLOAD_MODES,
   PRERELEASE_LINUX_PLATFORMS,
   PRERELEASE_PAYLOAD,
   packageLinuxPrerelease,
@@ -66,6 +67,7 @@ import {
   releaseAssets,
   renderChecksums,
   requireLinuxManagerElf,
+  VMM_PAYLOAD,
   verifyReleaseAssets as verifyReleaseAssetsActual,
   writeRehearsalInstaller,
 } from "../scripts/prerelease-plan.ts";
@@ -291,9 +293,17 @@ async function nativeBundle(root: string) {
     directory: bundle,
     sourceRevision: revision,
   });
+  for (const name of VMM_PAYLOAD) {
+    const mode = PAYLOAD_MODES[name] ?? 0o600;
+    writeFileSync(join(bundle, name), `fixture ${name}\n`, { mode });
+    chmodSync(join(bundle, name), mode);
+  }
   writeFileSync(
     join(bundle, "SHA256SUMS"),
-    await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+    await renderChecksums({
+      root: bundle,
+      names: [...PRERELEASE_PAYLOAD, ...VMM_PAYLOAD],
+    })
   );
   return bundle;
 }

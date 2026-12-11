@@ -261,7 +261,7 @@ pub fn consent(
 
 fn verify_vmm_runtime(candidate: &Candidate) -> Result<(), CandidateError> {
     artifact::verify_vmm(candidate)?;
-    artifact::resolve_agent_rootfs(candidate)?;
+    artifact::verify_agent_rootfs_available(candidate)?;
     Ok(())
 }
 
@@ -501,6 +501,9 @@ fn ensure_builder(
 fn prepare_all(candidate: &Candidate, inputs: OfflineInputs<'_>) -> Result<(), CandidateError> {
     super::prepare_engine(candidate, inputs.engine_archive)?;
     super::prepare_network_tools(candidate, inputs.network_tools)?;
+    if artifact::resolve_agent_rootfs_archive(candidate)?.is_some() {
+        artifact::ensure_agent_rootfs(candidate)?;
+    }
     Ok(())
 }
 

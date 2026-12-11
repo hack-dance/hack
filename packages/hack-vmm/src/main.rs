@@ -2765,6 +2765,7 @@ mod tests {
             optional_present: OPTIONAL_SYMBOLS.len() - 1,
             optional_total: OPTIONAL_SYMBOLS.len(),
             all_required_present: true,
+            krunfw_loadable: true,
             symbols,
         };
 

@@ -3048,7 +3048,7 @@ fn prepare_rootfs(
                 "Unclaimed runtime rootfs exists; refusing adoption.",
             ));
         }
-        let agent_rootfs = artifact::resolve_agent_rootfs(candidate)?;
+        let agent_rootfs = artifact::ensure_agent_rootfs(candidate)?;
         #[cfg(target_os = "macos")]
         {
             if process::run(

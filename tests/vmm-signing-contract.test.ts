@@ -37,10 +37,17 @@ async function createSigningFixture(opts: {
   readonly layout: "stable" | "prerelease";
   readonly withVmm?: boolean;
   readonly withImageStore?: boolean;
+  readonly withDylibs?: boolean | readonly string[];
   readonly leakHypervisorOn?: HypervisorLeakTarget;
 }) {
   const withVmm = opts.withVmm ?? true;
   const withImageStore = opts.withImageStore ?? true;
+  const dylibNames =
+    opts.withDylibs === true
+      ? ["libkrun.dylib", "libkrunfw.5.dylib"]
+      : Array.isArray(opts.withDylibs)
+        ? opts.withDylibs
+        : [];
   const root = await mkdtemp(join(tmpdir(), "hack-vmm-sign-test-"));
   const release = join(root, "release");
   const stubBin = join(root, "stub-bin");
@@ -71,6 +78,12 @@ async function createSigningFixture(opts: {
     await writeFile(
       join(release, "assets/native/hack-image-store"),
       "fake-image-store-bytes\n"
+    );
+  }
+  for (const dylib of dylibNames) {
+    await writeFile(
+      join(release, "assets/native", dylib),
+      `fake-${dylib}-bytes\n`
     );
   }
 
@@ -252,6 +265,20 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     );
     expect(buildSyntax.stderr.toString()).toBe("");
     expect(buildSyntax.exitCode).toBe(0);
+
+    const pinnedRootfsSyntax = spawnSyncBounded(
+      ["bash", "-n", join(repoRoot, "scripts/check-pinned-agent-rootfs.sh")],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    expect(pinnedRootfsSyntax.stderr.toString()).toBe("");
+    expect(pinnedRootfsSyntax.exitCode).toBe(0);
+
+    const stableArchiveSyntax = spawnSyncBounded(
+      ["bash", "-n", join(repoRoot, "scripts/check-stable-native-archive.sh")],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    expect(stableArchiveSyntax.stderr.toString()).toBe("");
+    expect(stableArchiveSyntax.exitCode).toBe(0);
   });
 
   test("build-native-candidate.sh stages hack-vmm, hack-image-store, and hack-vm-agent by default with compatible opt-out", async () => {
@@ -270,10 +297,10 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     expect(script).toContain("packages/hack-image-store/Cargo.toml");
     expect(script).toContain("packages/hack-vm-agent/Cargo.toml");
     expect(script).toContain(
-      '/usr/bin/codesign --force --sign - --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"'
+      '/usr/bin/codesign --force --sign - --options runtime --entitlements "$repo/scripts/vmm.entitlements" "$vmm_stage/hack-vmm"'
     );
     expect(script).toContain(
-      '/usr/bin/codesign --force --sign - "$vmm_stage/hack-image-store"'
+      '/usr/bin/codesign --force --sign - --options runtime "$vmm_stage/hack-image-store"'
     );
     expect(script).toContain(
       "shasum -a 256 assets/native/hack-vmm assets/native/hack-image-store assets/native/hack-vm-agent > SHA256SUMS"
@@ -566,4 +593,189 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
       }
     }
   }, 15_000);
+
+  test("sign-stable-native.sh signs and notarizes libkrun dylibs when present and refuses incomplete or symlinked dylib sets", async () => {
+    if (!existsSync(PLIST_BUDDY_PATH)) {
+      return;
+    }
+
+    const fullFixture = await createSigningFixture({
+      layout: "stable",
+      withDylibs: true,
+    });
+    try {
+      const result = runSignScript(fullFixture);
+      expect(result.stderr.toString()).toBe("");
+      expect(result.exitCode).toBe(0);
+
+      const codesignLog = await Bun.file(fullFixture.logFile).text();
+      const shaFile = await Bun.file(
+        join(fullFixture.release, "notarized-binaries.sha256")
+      ).text();
+      for (const dylib of [
+        "assets/native/libkrun.dylib",
+        "assets/native/libkrunfw.5.dylib",
+      ]) {
+        const dylibPath = join(fullFixture.release, dylib);
+        const signLines = codesignLog
+          .split("\n")
+          .filter(
+            (line) =>
+              line.includes("--force --timestamp --sign") &&
+              line.includes(dylibPath)
+          );
+        expect(signLines.length).toBe(1);
+        expect(signLines[0]).not.toContain("--entitlements");
+        expect(shaFile).toContain(`  ${dylib}\n`);
+      }
+
+      const verifySha = spawnSyncBounded(
+        ["shasum", "-a", "256", "--check", "notarized-binaries.sha256"],
+        { cwd: fullFixture.release, stdout: "pipe", stderr: "pipe" }
+      );
+      expect(verifySha.exitCode).toBe(0);
+    } finally {
+      await rm(fullFixture.root, { recursive: true, force: true });
+    }
+
+    // Missing one dylib must fail before signing any binary.
+    const partial = await createSigningFixture({
+      layout: "stable",
+      withDylibs: ["libkrun.dylib"],
+    });
+    try {
+      const result = runSignScript(partial);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr.toString()).toContain(
+        "Missing regular file VMM dylib libkrunfw.5.dylib"
+      );
+      expect(existsSync(partial.logFile)).toBe(false);
+    } finally {
+      await rm(partial.root, { recursive: true, force: true });
+    }
+
+    // Dylibs without hack-vmm must fail before signing any binary.
+    const dylibsOnly = await createSigningFixture({
+      layout: "stable",
+      withVmm: false,
+      withImageStore: false,
+      withDylibs: true,
+    });
+    try {
+      const result = runSignScript(dylibsOnly);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr.toString()).toContain(
+        "Refusing libkrun dylibs without hack-vmm"
+      );
+      expect(existsSync(dylibsOnly.logFile)).toBe(false);
+    } finally {
+      await rm(dylibsOnly.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  test("release.yml and prerelease.yml stage libkrun dylibs, disk templates, and agent-rootfs.tar.gz automatically", async () => {
+    const releaseYml = await Bun.file(
+      join(repoRoot, ".github/workflows/release.yml")
+    ).text();
+    const prereleaseYml = await Bun.file(
+      join(repoRoot, ".github/workflows/prerelease.yml")
+    ).text();
+    for (const asset of [
+      "libkrun.dylib",
+      "libkrunfw.5.dylib",
+      "storage-template.ext4.zst",
+      "overlay-template.ext4.zst",
+      "agent-rootfs.tar.gz",
+    ]) {
+      expect(releaseYml).toContain(asset);
+      expect(prereleaseYml).toContain(asset);
+    }
+    expect(releaseYml).not.toContain("libkrunfw.dylib");
+    expect(prereleaseYml).not.toContain("libkrunfw.dylib");
+    expect(prereleaseYml).toContain(
+      "shasum -a 256 hack-vmm hack-image-store hack-vm-agent libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz >> SHA256SUMS"
+    );
+    expect(releaseYml).toContain("scripts/check-pinned-agent-rootfs.sh");
+    expect(prereleaseYml).toContain("scripts/check-pinned-agent-rootfs.sh");
+  });
+
+  test("check-pinned-agent-rootfs.sh verifies agent-rootfs.tar.gz against PINNED_AGENT_ROOTFS_ARCHIVE_SHA256 and rejects mismatches or symlinks", async () => {
+    const root = await mkdtemp(join(tmpdir(), "hack-pinned-rootfs-check-"));
+    try {
+      const archive = join(root, "agent-rootfs.tar.gz");
+      const contents = "synthetic-agent-rootfs-archive\n";
+      await writeFile(archive, contents);
+      const hasher = new Bun.CryptoHasher("sha256");
+      hasher.update(contents);
+      const digestHex = hasher.digest("hex");
+
+      const artifactRs = join(root, "artifact.rs");
+      await writeFile(
+        artifactRs,
+        `pub const PINNED_AGENT_ROOTFS_ARCHIVE_SHA256: &str =\n    "${digestHex}";\n`
+      );
+
+      const ok = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          archive,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(ok.stderr.toString()).toBe("");
+      expect(ok.exitCode).toBe(0);
+
+      // Single-line constant format must also parse.
+      await writeFile(
+        artifactRs,
+        `pub const PINNED_AGENT_ROOTFS_ARCHIVE_SHA256: &str = "${digestHex}";\n`
+      );
+      const okSingleLine = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          archive,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(okSingleLine.stderr.toString()).toBe("");
+      expect(okSingleLine.exitCode).toBe(0);
+
+      // Digest mismatch must fail closed.
+      await writeFile(archive, "tampered-agent-rootfs-archive\n");
+      const mismatch = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          archive,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(mismatch.exitCode).not.toBe(0);
+      expect(mismatch.stderr.toString()).toContain(
+        "agent-rootfs.tar.gz SHA-256 mismatch"
+      );
+
+      // Symlinked archive must be refused.
+      const linkPath = join(root, "link-rootfs.tar.gz");
+      await symlink(archive, linkPath);
+      const symlinked = spawnSyncBounded(
+        [
+          "bash",
+          join(repoRoot, "scripts/check-pinned-agent-rootfs.sh"),
+          linkPath,
+          artifactRs,
+        ],
+        { stdout: "pipe", stderr: "pipe" }
+      );
+      expect(symlinked.exitCode).not.toBe(0);
+      expect(symlinked.stderr.toString()).toContain("non-symlink");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

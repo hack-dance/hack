@@ -65,8 +65,10 @@ Docker image tags and build caches are retained, even after an inspect failure.
 `--keep-homes` retains successfully stopped state as well.
 
 Readiness requires HTTP 200 from the identity installed in the isolated fixture.
-Restart command return is separate from a verified response from a new application
-boot. Sleep records command return; wake keeps the publisher open and requires the
+Both engines poll during restart so the first response from a new application
+boot can be timed before the command returns. A failed command or missing
+pre-restart boot leaves readiness inconclusive. Sleep records command return.
+Wake keeps the publisher open and requires the
 same application boot observed before sleep and independent `ps --json` readback
 of the same run and containers changing from running to paused. Without that
 transition, the wake result stays inconclusive. `--port-base` selects four consecutive

@@ -22,6 +22,7 @@ import {
 } from "../scripts/lib/native-perf-ownership.ts";
 import {
   portIsClosed,
+  restartWithProbe,
   startWithProbe,
   verifiedResponder,
   verifiedSleep,
@@ -142,6 +143,75 @@ describe("benchmark ownership and evidence", () => {
     ).toBe(0.01);
     expect(verifiedResponder({ ...boot, boot: "restarted-app" })).toBe(false);
     expect(verifiedResponder({ ...boot, identity: "foreign" })).toBe(false);
+  });
+  test("restart observes a new boot before the command returns", async () => {
+    const started = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const result = await restartWithProbe({
+      port: 18_441,
+      previousBoot: "old",
+      restart: async () => {
+        events.push("restart");
+        started.resolve();
+        await ready.promise;
+        events.push("return");
+        return { exitCode: 0, wallSeconds: 2 };
+      },
+      poll: async ({ previousBoot, port }) => {
+        await started.promise;
+        const responder = {
+          status: 200,
+          identity: "fixture",
+          expected: "fixture",
+          previousBoot,
+        };
+        for (const boot of ["old", "new"]) {
+          if (verifiedResponder({ ...responder, boot })) {
+            events.push(`${port}:${boot}`);
+            ready.resolve();
+            return 0.5;
+          }
+        }
+        ready.resolve();
+        return null;
+      },
+    });
+    expect(events).toEqual(["restart", "18441:new", "return"]);
+    expect(result.first200).toBe(0.5);
+    expect(result.res.wallSeconds).toBe(2);
+  });
+  test("restart with no baseline or a failed command cannot qualify readiness", async () => {
+    const opts = {
+      port: 18_442,
+      previousBoot: "old",
+      restart: async () => ({ exitCode: 1 }),
+      poll: async () => 0.1,
+    };
+    expect((await restartWithProbe(opts)).first200).toBeNull();
+    const result = await restartWithProbe({
+      ...opts,
+      previousBoot: undefined,
+      restart: async () => ({ exitCode: 0 }),
+    });
+    expect(result).toEqual({ res: { exitCode: 0 }, first200: null });
+  });
+  test("failed restart aborts and drains its outstanding probe", async () => {
+    let drained = false;
+    const result = await restartWithProbe({
+      port: 18_442,
+      previousBoot: "old",
+      restart: async () => ({ exitCode: 1 }),
+      poll: async ({ signal }) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        drained = true;
+        return null;
+      },
+    });
+    expect(result.first200).toBeNull();
+    expect(drained).toBe(true);
   });
   test("flagged and missing readiness samples never become successful timing fallbacks", () => {
     const sample: CommandSample = {

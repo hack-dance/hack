@@ -63,29 +63,62 @@ export function verifiedSleep(opts: {
   }
 }
 
-/** Wake keeps its publisher open. Other starts require proven closure first. */
-export async function startWithProbe<T>(opts: {
-  readonly requiredBoot?: string;
-  readonly closed: () => Promise<boolean>;
+type ProbedCommand<T> = {
   readonly poll: (signal: AbortSignal) => Promise<number | null>;
   readonly start: () => Promise<T>;
   readonly succeeded: (result: T) => boolean;
-}) {
-  if (!(opts.requiredBoot || (await opts.closed()))) {
-    throw new Error("endpoint already listening or closure uncertain");
-  }
+};
+
+/** Observe readiness during the command and settle the probe before teardown. */
+async function runWithProbe<T>(opts: ProbedCommand<T>) {
   const controller = new AbortController();
   const poll = opts.poll(controller.signal).catch(() => null);
   try {
     const res = await opts.start();
-    if (!opts.succeeded(res)) {
-      controller.abort();
-    }
-    return { res, first200: await poll };
+    return { res, first200: opts.succeeded(res) ? await poll : null };
   } finally {
     controller.abort();
     await poll;
   }
+}
+
+/** Wake keeps its publisher open. Other starts require proven closure first. */
+export async function startWithProbe<T>(
+  opts: ProbedCommand<T> & {
+    readonly requiredBoot?: string;
+    readonly closed: () => Promise<boolean>;
+  }
+) {
+  if (!(opts.requiredBoot || (await opts.closed()))) {
+    throw new Error("endpoint already listening or closure uncertain");
+  }
+  return await runWithProbe(opts);
+}
+
+/** Restart begins with a live listener. Only a different boot can prove recovery. */
+export async function restartWithProbe<
+  T extends { readonly exitCode: number },
+>(opts: {
+  readonly port: number;
+  readonly previousBoot: string | undefined;
+  readonly restart: () => Promise<T>;
+  readonly poll: (request: {
+    readonly port: number;
+    readonly previousBoot: string;
+    readonly startedMs: number;
+    readonly signal: AbortSignal;
+  }) => Promise<number | null>;
+}) {
+  const { port, previousBoot } = opts;
+  if (!previousBoot) {
+    return { res: await opts.restart(), first200: null };
+  }
+  return await runWithProbe({
+    start: opts.restart,
+    succeeded: (res) => res.exitCode === 0,
+    poll: (signal) =>
+      opts.poll({ port, previousBoot, startedMs: performance.now(), signal }),
+  });
 }
 
 /** Only an explicit TCP refusal proves closure. Timeout and other errors are unknown. */

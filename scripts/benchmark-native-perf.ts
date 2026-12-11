@@ -77,6 +77,7 @@ import {
 } from "./lib/native-perf-ownership.ts";
 import {
   portIsClosed,
+  restartWithProbe,
   startWithProbe,
   verifiedResponder,
   verifiedSleep,
@@ -1112,20 +1113,14 @@ async function runNativePairArm(opts: {
   );
 
   const rstLoad0 = load1();
-  const previousBoot = responderBoots.get(spec.nativePort);
-  const rstT0 = performance.now();
-  const rstRes = await hk(
-    ["restart", "--path", nativeProject, "--json"],
-    undefined,
-    300
-  );
-  const rst200 = previousBoot
-    ? await pollHttp200({
-        port: spec.nativePort,
-        startedMs: rstT0,
-        previousBoot,
-      })
-    : null;
+  const { res: rstRes, first200: rst200 } = await restartWithProbe({
+    port: spec.nativePort,
+    previousBoot:
+      f200 === null ? undefined : responderBoots.get(spec.nativePort),
+    restart: () =>
+      hk(["restart", "--path", nativeProject, "--json"], undefined, 300),
+    poll: pollHttp200,
+  });
   samples.push(
     makeSample({
       pair: pairNum,
@@ -1262,16 +1257,13 @@ async function runComposePairArm(opts: {
   );
 
   const rstLoad0 = load1();
-  const previousBoot = responderBoots.get(spec.composePort);
-  const rstT0 = performance.now();
-  const rstRes = await dc(["restart"], 300);
-  const rst200 = previousBoot
-    ? await pollHttp200({
-        port: spec.composePort,
-        startedMs: rstT0,
-        previousBoot,
-      })
-    : null;
+  const { res: rstRes, first200: rst200 } = await restartWithProbe({
+    port: spec.composePort,
+    previousBoot:
+      f200 === null ? undefined : responderBoots.get(spec.composePort),
+    restart: () => dc(["restart"], 300),
+    poll: pollHttp200,
+  });
   samples.push(
     makeSample({
       pair: pairNum,

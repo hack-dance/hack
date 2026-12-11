@@ -13,6 +13,7 @@ import {
   describeNativeDiskBytes,
   readNativeDiskUsage,
 } from "../backends/native-disk-usage.ts";
+import { poolProjectShareRoots } from "../backends/native-hot-reload-notice.ts";
 import { nativeBuildsEnabled } from "../backends/native-project-builds.ts";
 import { runNativeProjectCleanupCommand } from "../backends/native-project-cleanup-command.ts";
 import {
@@ -1848,11 +1849,18 @@ async function handleNativeDoctor(opts: {
     );
   }
   // The pool belongs to the native home: a machine check, in project runs too.
+  let poolStatus: unknown = null;
   results.push(
     await runCheck(
       progress,
       NATIVE_POOL_IDLE_CHECK,
-      () => checkNativePoolIdle({ runtime: opts.runtime }),
+      () =>
+        checkNativePoolIdle({
+          runtime: opts.runtime,
+          onStatus: (status) => {
+            poolStatus = status;
+          },
+        }),
       { timeoutMs: 15_000 }
     )
   );
@@ -1938,6 +1946,10 @@ async function handleNativeDoctor(opts: {
           checkNativeSourceSize({
             runtime: opts.runtime,
             projectRoot: nativeProject.projectRoot,
+            shareRoots: poolProjectShareRoots(
+              poolStatus,
+              nativeProject.projectRoot
+            ),
           }),
         { timeoutMs: 25_000 }
       )
@@ -1963,6 +1975,7 @@ async function handleNativeDoctor(opts: {
       ...opts,
       progress,
       legacyProject: nativeProject !== null,
+      poolStatus,
     }))
   );
   await appendHackBinariesAndMcpChecks({
@@ -2214,6 +2227,7 @@ async function checkNativeTempAliases(opts: {
 
 async function checkNativePoolIdle(opts: {
   readonly runtime: NativeRuntimeSelection;
+  readonly onStatus?: (status: unknown) => void;
 }): Promise<CheckResult> {
   let status: unknown = null;
   try {
@@ -2227,6 +2241,7 @@ async function checkNativePoolIdle(opts: {
   } catch {
     status = null;
   }
+  opts.onStatus?.(status);
   return {
     ...nativePoolIdleCheck({ status, runtime: opts.runtime }),
     scope: "machine",
@@ -4728,6 +4743,7 @@ async function nativeFormatProjectChecks(opts: {
   readonly startDir: string;
   readonly machine: boolean;
   readonly legacyProject: boolean;
+  readonly poolStatus?: unknown;
 }): Promise<TimedCheckResult[]> {
   if (opts.machine || opts.legacyProject) {
     return [];
@@ -4755,6 +4771,10 @@ async function nativeFormatProjectChecks(opts: {
         checkNativeSourceSize({
           runtime: opts.runtime,
           projectRoot: project.projectRoot,
+          shareRoots: poolProjectShareRoots(
+            opts.poolStatus,
+            project.projectRoot
+          ),
         }),
       { timeoutMs: 25_000 }
     ),

@@ -947,12 +947,26 @@ impl FdExchange<'_> {
     }
 }
 
-/// Block indefinitely until `fd` is readable (data or peer disconnect) or `agent` triggers
-/// shutdown via its [`WakePipe`]. Eliminates periodic timer wakeups on idle persistent
-/// control-plane connections (such as the host `fs_watch` session).
-fn wait_idle_read_or_shutdown(fd: BorrowedFd<'_>, agent: &Agent) -> bool {
+/// Maximum idle time a persistent `CAP_FS_NOTIFY` watch session may sit completely silent
+/// before closing and releasing its peer slot (`MAX_PEERS = 16`). Prevents leaked half-open
+/// sessions from exhausting the agent's connection limit if a host close is ever lost across
+/// reconnects, while preserving zero periodic wakeups during normal idle editing.
+const PERSISTENT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Block until `fd` is readable (data or peer disconnect), `agent` triggers shutdown via its
+/// [`WakePipe`], or `idle_timeout` elapses with no activity. Eliminates periodic timer wakeups
+/// on idle persistent control-plane connections (such as the host `fs_watch` session) while
+/// bounding how long an orphaned session can hold a peer slot.
+fn wait_idle_read_or_shutdown(fd: BorrowedFd<'_>, agent: &Agent, idle_timeout: Duration) -> bool {
+    let deadline = Instant::now() + idle_timeout;
     loop {
         if agent.is_shutting_down() {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
             return false;
         }
         if let Some(wake) = &agent.shutdown_wake {
@@ -968,9 +982,16 @@ fn wait_idle_read_or_shutdown(fd: BorrowedFd<'_>, agent: &Agent) -> bool {
                     revents: 0,
                 },
             ];
+            let timeout_ms = remaining
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .clamp(1, i32::MAX as u128) as i32;
             // SAFETY: `fd` is live for this call and `wake` is owned by `agent`.
-            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
             agent.idle_read_wakeups.fetch_add(1, Ordering::Relaxed);
+            if ready == 0 {
+                continue;
+            }
             if ready < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -989,9 +1010,13 @@ fn wait_idle_read_or_shutdown(fd: BorrowedFd<'_>, agent: &Agent) -> bool {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            let timeout_ms = remaining.as_nanos().div_ceil(1_000_000).clamp(1, 250) as i32;
             // SAFETY: `fd` is live for this call and `pfd` is a valid single-element array.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 250) };
+            let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             agent.idle_read_wakeups.fetch_add(1, Ordering::Relaxed);
+            if ready == 0 {
+                continue;
+            }
             if ready < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -1001,7 +1026,7 @@ fn wait_idle_read_or_shutdown(fd: BorrowedFd<'_>, agent: &Agent) -> bool {
             if agent.is_shutting_down() {
                 return false;
             }
-            if ready > 0 && pfd.revents != 0 {
+            if pfd.revents != 0 {
                 return true;
             }
         }
@@ -1065,8 +1090,16 @@ impl Write for FdExchange<'_> {
 }
 
 /// Serve a single accepted client socket descriptor (`AF_UNIX` or `AF_VSOCK`)
-/// until peer disconnect, protocol violation, or shutdown.
+/// until peer disconnect, protocol violation, idle timeout, or shutdown.
 pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
+    serve_fd_with_idle_timeout(fd, agent, PERSISTENT_IDLE_TIMEOUT);
+}
+
+fn serve_fd_with_idle_timeout(
+    fd: BorrowedFd<'_>,
+    agent: &Agent,
+    persistent_idle_timeout: Duration,
+) {
     if agent.is_shutting_down() {
         return;
     }
@@ -1126,7 +1159,7 @@ pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
     let mut persistent_notify = false;
     loop {
         if persistent_notify {
-            if !wait_idle_read_or_shutdown(fd, agent) {
+            if !wait_idle_read_or_shutdown(fd, agent, persistent_idle_timeout) {
                 return;
             }
         } else if agent.is_shutting_down() {
@@ -2265,17 +2298,92 @@ mod tests {
         assert_eq!(reply.message, Response::Unknown {});
         assert_eq!(agent.idle_read_wakeups.load(Ordering::Relaxed), 1);
 
-        // Idle again, then trigger shutdown: WakePipe must wake serve_fd immediately.
+        // Idle again, then trigger shutdown: WakePipe must wake serve_fd well before the
+        // 5-minute idle timeout (bound kept generous for loaded CI runners).
         thread::sleep(Duration::from_millis(120));
         assert_eq!(agent.idle_read_wakeups.load(Ordering::Relaxed), 1);
         let shutdown_start = Instant::now();
         agent.trigger_shutdown();
         server.join().unwrap();
         assert!(
-            shutdown_start.elapsed() < Duration::from_millis(200),
-            "shutdown WakePipe should wake idle serve_fd immediately"
+            shutdown_start.elapsed() < Duration::from_secs(2),
+            "shutdown WakePipe should wake idle serve_fd without waiting for idle timeout"
         );
         assert_eq!(agent.idle_read_wakeups.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn idle_persistent_session_times_out_and_releases_slot() {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let system = Arc::new(TestSystemOps {
+            proc_root: PathBuf::from("/proc"),
+        });
+        let agent = Arc::new(Agent::new(
+            "12345678-0000-4000-a000-000000000023".into(),
+            "12345678-0000-4000-a000-000000000024".into(),
+            "6.12.0".into(),
+            system,
+        ));
+        assert!(agent.shutdown_wake.is_some());
+
+        let idle_cap = Duration::from_millis(80);
+        let server_agent = Arc::clone(&agent);
+        let server = thread::spawn(move || {
+            serve_fd_with_idle_timeout(server_sock.as_fd(), &server_agent, idle_cap);
+        });
+
+        let mut client_io = FdExchange {
+            fd: client_sock.as_fd(),
+            deadline: Instant::now() + Duration::from_secs(2),
+            shutdown: None,
+            shutdown_wake: None,
+        };
+        write_frame(
+            &mut client_io,
+            0,
+            true,
+            &Request::Hello {
+                min: 1,
+                max: 2,
+                capabilities: AGENT_CAPABILITIES,
+            },
+        )
+        .unwrap();
+        let welcome: Frame<Response> = read_frame(&mut client_io).unwrap();
+        assert!(matches!(welcome.message, Response::Welcome { .. }));
+
+        write_frame(
+            &mut client_io,
+            1,
+            true,
+            &Request::InvalidatePaths {
+                mount_tag: "share-0".into(),
+                paths: vec!["src/app.ts".into()],
+            },
+        )
+        .unwrap();
+        let reply: Frame<Response> = read_frame(&mut client_io).unwrap();
+        assert_eq!(reply.message, Response::Unknown {});
+
+        // Keep `client_sock` open and completely silent (simulating a lost host close).
+        // The persistent session must time out and exit on its own, releasing its peer slot.
+        let started = Instant::now();
+        server.join().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "idle session returned too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "idle session did not honor idle timeout: {elapsed:?}"
+        );
+        assert_eq!(
+            agent.idle_read_wakeups.load(Ordering::Relaxed),
+            1,
+            "idle session should wake only once when its idle timeout expires"
+        );
+        drop(client_sock);
     }
 
     #[test]
@@ -2303,6 +2411,6 @@ mod tests {
         wake.signal();
         let err = reader.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

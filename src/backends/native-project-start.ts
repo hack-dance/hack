@@ -80,6 +80,7 @@ import {
   watchNativeStartupStatus,
 } from "./native-graph-start-budget.ts";
 import {
+  emitProjectHotReloadIgnoreWarnings,
   nativeHotReloadNoticeFromPool,
   renderNativeHotReloadNotice,
 } from "./native-hot-reload-notice.ts";
@@ -4380,6 +4381,7 @@ async function startNativeProjectAttempt(
         });
     nativeDetachedUnitFinished({ kind: "pool-ready" });
     emitNativeHotReloadNotice(pool, deps.warn);
+    emitProjectHotReloadIgnoreWarnings(opts.scope.projectRoot, deps.warn);
     requireActiveStartup(controller.signal);
     // An append delegates to the existing graph owner and its cancellation protocol.
     const expectedBoot =

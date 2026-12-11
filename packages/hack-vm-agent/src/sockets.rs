@@ -376,7 +376,7 @@ impl<T: Send + 'static> RelayPool<T> {
             return false;
         }
         state.queue.push_back(job);
-        if state.idle > 0 {
+        if state.queue.len() <= state.idle {
             cv.notify_one();
             return true;
         }
@@ -1030,6 +1030,47 @@ mod tests {
         // Destination error triggers flush/teardown when buffered bytes are pending.
         assert!(should_step_direction(0, libc::POLLERR, true));
         assert!(!should_step_direction(0, libc::POLLERR, false));
+    }
+
+    #[test]
+    fn relay_pool_starts_both_long_lived_peers_with_one_idle_worker() {
+        use std::sync::mpsc;
+
+        let timeout = Duration::from_secs(3);
+        let (started, starts) = mpsc::channel();
+        let pool = RelayPool::new(
+            2,
+            Duration::from_secs(30),
+            move |release: mpsc::Receiver<()>, _| {
+                let _ = started.send(thread::current().id());
+                let _ = release.recv();
+            },
+        );
+        let (warm, warm_job) = mpsc::channel();
+        assert!(pool.submit(warm_job));
+        let worker = starts.recv_timeout(timeout).unwrap();
+        drop(warm);
+        let deadline = std::time::Instant::now() + timeout;
+        while pool.inner.0.lock().unwrap().idle != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker never went idle"
+            );
+            thread::yield_now();
+        }
+
+        let (first, first_job) = mpsc::channel();
+        let (second, second_job) = mpsc::channel();
+        assert!(pool.submit(first_job));
+        assert!(pool.submit(second_job));
+        let peers = [
+            starts.recv_timeout(timeout).unwrap(),
+            starts.recv_timeout(timeout).unwrap(),
+        ];
+        assert!(peers.contains(&worker));
+        assert_ne!(peers[0], peers[1]);
+        pool.shutdown();
+        drop((first, second));
     }
 
     #[test]

@@ -69,7 +69,9 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         "install-path"
         | "install-capabilities"
         | "install-home-version"
-        | "install-global-stack" => (Engine, Machine),
+        | "install-global-stack"
+        | "hack binaries"
+        | "mcp config" => (Engine, Machine),
         "install-daemon-version" | "install-shared-home" | "install-leftovers" => (Daemon, Machine),
         "docker"
         | "docker compose"

@@ -72,7 +72,10 @@ of the same run and containers changing from running to paused. Without that
 transition, the wake result stays inconclusive. `--port-base` selects four consecutive
 loopback ports (default 18441). Missing marker readback, old responders, timeouts and load-gate failures
 cannot qualify a successful readiness sample. Flagged samples are never used as
-a fallback. JSON keeps the `hack-native-perf-matched/1` schema and raw samples;
+a fallback. Paired comparisons use the intersection of qualified pair IDs on both
+engines; unmatched observations remain raw diagnostics. All launch modes read the
+benchmark port, environment and network settings from the copied base Compose file.
+JSON keeps the `hack-native-perf-matched/1` schema and raw samples;
 missing readiness stays null. Shared Compose VM disk, CPU and memory observations
 have different boundaries from a native home, so their ratios are inconclusive.
 

@@ -893,29 +893,26 @@ function prepareProjectCopy(opts: {
     opts.spec.id === "web-postgres"
       ? "      DATABASE_URL: postgres://app:app@db:5432/app\n"
       : "";
-  if (opts.forCompose) {
-    const override = [
-      "services:",
-      "  web:",
-      "    ports:",
-      `      - "127.0.0.1:${opts.loopbackPort}:3000"`,
-      ...(extraWebEnv ? ["    environment:", extraWebEnv.trimEnd()] : []),
-      "networks:",
-      "  hack-dev:",
-      "    external: false",
-      `    name: ${opts.projectName}-dev`,
-      "",
-    ].join("\n");
-    writeFileSync(join(opts.destDir, ".hack/compose.override.yml"), override);
-  } else {
-    // Patch the Compose file directly for native so Hack parses the published loopback port.
-    let composeText = readFileSync(composePath, "utf8");
-    composeText = composeText.replace(
-      "    labels:\n",
-      `    ports:\n      - "127.0.0.1:${opts.loopbackPort}:3000"\n${extraWebEnv ? `    environment:\n${extraWebEnv}` : ""}    labels:\n`
-    );
-    writeFileSync(composePath, composeText);
+  // Every launcher reads this base file, including hack-compose. Do not rely on
+  // a secondary override that only the direct Docker invocation would load.
+  let composeText = readFileSync(composePath, "utf8");
+  if (composeText.split("    labels:\n").length !== 2) {
+    throw new Error("benchmark fixture web mapping changed");
   }
+  composeText = composeText.replace(
+    "    labels:\n",
+    `    ports:\n      - "127.0.0.1:${opts.loopbackPort}:3000"\n${extraWebEnv ? `    environment:\n${extraWebEnv}` : ""}    labels:\n`
+  );
+  if (opts.forCompose) {
+    if (composeText.split("    external: true").length !== 2) {
+      throw new Error("benchmark fixture network mapping changed");
+    }
+    composeText = composeText.replace(
+      "    external: true",
+      `    external: false\n    name: ${opts.projectName}-dev`
+    );
+  }
+  writeFileSync(composePath, composeText);
   return { generatedFiles };
 }
 
@@ -1821,8 +1818,6 @@ async function runShapeBenchmark(spec: ShapeSpec) {
     `${projectSlug}-c`,
     "-f",
     join(composeProject, ".hack/docker-compose.yml"),
-    "-f",
-    join(composeProject, ".hack/compose.override.yml"),
   ];
   const dc: ShapeRunners["dc"] = (args, timeoutSeconds = 600) =>
     composeMode === "hack-compose"

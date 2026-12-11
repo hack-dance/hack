@@ -28,6 +28,57 @@ import {
 } from "../scripts/lib/native-perf-probes.ts";
 
 describe("benchmark ownership and evidence", () => {
+  test("paired comparisons use only the intersection of qualified round ids", () => {
+    const sample: CommandSample = {
+      pair: 1,
+      engine: "native",
+      command: "warm-up",
+      ok: true,
+      flagged: false,
+      exitCode: 0,
+      wallSeconds: 1,
+      first200Seconds: 2,
+      cliCpuSeconds: 0,
+      loadBefore: 0,
+      loadAfter: 0,
+    };
+    const observations: CommandSample[] = [
+      { ...sample, flagged: true },
+      { ...sample, engine: "compose" },
+      { ...sample, pair: 2 },
+      { ...sample, pair: 2, engine: "compose", flagged: true },
+      { ...sample, pair: 3, first200Seconds: null },
+      { ...sample, pair: 3, engine: "compose" },
+      { ...sample, pair: 4, ok: false },
+      { ...sample, pair: 4, engine: "compose" },
+    ];
+    expect(
+      summarizeCommandSamples(observations, "native", "warm-up", true).n
+    ).toBe(0);
+    expect(
+      summarizeCommandSamples(observations, "compose", "warm-up", true).n
+    ).toBe(0);
+    const valid: CommandSample[] = [
+      ...observations,
+      { ...sample, pair: 5 },
+      { ...sample, pair: 5, engine: "compose", first200Seconds: 4 },
+    ];
+    expect(
+      summarizeCommandSamples(valid, "native", "warm-up", true).samples
+    ).toEqual([2]);
+    expect(
+      summarizeCommandSamples(valid, "compose", "warm-up", true).samples
+    ).toEqual([4]);
+    expect(
+      summarizeCommandSamples(
+        [{ ...sample, command: "wake" }],
+        "native",
+        "wake",
+        true
+      ).n
+    ).toBe(1);
+    expect(observations).toHaveLength(8);
+  });
   test("wake evidence requires an observed running-to-paused transition on the same run and containers", () => {
     const snapshot = (
       phase: string,
@@ -109,7 +160,11 @@ describe("benchmark ownership and evidence", () => {
     expect(summarizeCommandSamples([sample], "native", "restart").n).toBe(0);
     const unflagged = { ...sample, flagged: false };
     expect(
-      summarizeCommandSamples([unflagged], "native", "restart").median
+      summarizeCommandSamples(
+        [unflagged, { ...unflagged, engine: "compose" }],
+        "native",
+        "restart"
+      ).median
     ).toBe(0.1);
     expect(
       summarizeCommandSamples([unflagged], "native", "restart", true).n
@@ -284,6 +339,8 @@ if (args.includes("inspect")) process.exit(1);
           "--allow-existing-vm",
           "--shape",
           "web-postgres",
+          "--compose-mode",
+          "hack-compose",
           "--port-base",
           String(base),
           "--max-load",
@@ -318,6 +375,28 @@ if (args.includes("inspect")) process.exit(1);
         name.startsWith("hnp-")
       );
       expect(retained.length).toBe(scenario === "teardown-failure" ? 1 : 0);
+      if (scenario === "teardown-failure") {
+        const composeFile = join(
+          parent,
+          retained[0] ?? "missing",
+          "web-postgres-compose/project/.hack/docker-compose.yml"
+        );
+        const model = Bun.YAML.parse(readFileSync(composeFile, "utf8")) as {
+          services: {
+            web: { ports: string[]; environment: { DATABASE_URL: string } };
+          };
+          networks: { "hack-dev": { external: boolean; name: string } };
+        };
+        expect(model.services.web.ports).toEqual([
+          `127.0.0.1:${base + 1}:3000`,
+        ]);
+        expect(model.services.web.environment.DATABASE_URL).toBe(
+          "postgres://app:app@db:5432/app"
+        );
+        expect(model.networks["hack-dev"].external).toBe(false);
+        expect(model.networks["hack-dev"].name).toContain("hackperf-wp-");
+      }
+
       expect(
         JSON.parse(readFileSync(join(parent, "out/inconclusive.json"), "utf8"))
           .status

@@ -384,8 +384,27 @@ export function summarizeCommandSamples(
   command: string,
   useFirst200 = false
 ) {
-  const admitted = samples.filter(
-    (s) => s.engine === engine && s.command === command && s.ok && !s.flagged
+  const qualified = samples.filter((s) => {
+    const value = useFirst200 ? s.first200Seconds : s.wallSeconds;
+    return (
+      s.command === command &&
+      s.ok &&
+      !s.flagged &&
+      typeof value === "number" &&
+      Number.isFinite(value) &&
+      (!useFirst200 || s.applicationVerified !== false)
+    );
+  });
+  const nativeOnly = ["sleep", "wake", "stopped-pool-up", "pool-stop"].includes(
+    command
+  );
+  const admitted = qualified.filter(
+    (s) =>
+      s.engine === engine &&
+      (nativeOnly ||
+        qualified.some(
+          (peer) => peer.engine !== engine && peer.pair === s.pair
+        ))
   );
   const nums = admitted
     .map((r) => (useFirst200 ? (r.first200Seconds ?? null) : r.wallSeconds))

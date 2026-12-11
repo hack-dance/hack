@@ -3,7 +3,7 @@
 //! When a cleanup connection (`hack down`) transitions the shared pool from having live
 //! graph runs to idle, `OwnedGuest::drop` records a pending `scheduled` reclaim request beside
 //! the pool's owner record (`memory-return.json`) with a 15-second deadline and launches a
-//! detached `--internal-memory-return-worker` child.
+//! detached `--internal-memory-return-worker` child in a session of its own (HACK-3452).
 //!
 //! Safety properties:
 //! - **Effect-boundary fencing**: after the 15-second debounce expires, the worker acquires
@@ -292,15 +292,64 @@ fn remove_request_file(provider_root: &Path) {
 ///
 /// Must be called while holding the host provider lease (`operation.lock`).
 pub(super) fn cancel_scheduled(provider_root: &Path) {
-    if matches!(
+    if scheduled(provider_root) {
+        remove_request_file(provider_root);
+    }
+}
+
+/// What a native start's first step found for a pending reclaim (HACK-3457).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartHold {
+    /// A `scheduled` reclaim was pending and is now cancelled.
+    Cancelled,
+    /// Nothing was scheduled: no record, or a `dispatched` fence that admission handles.
+    NonePending,
+    /// The host provider lease was held by another operation. If that operation is the
+    /// worker, its reclaim began before this start; if it is a stop that schedules a
+    /// reclaim when it releases the lease, the start's owner cancels that one when it
+    /// connects, well inside the 15-second debounce.
+    Busy,
+}
+
+/// A native start's first status read (HACK-3457, `runtime status --json --start-hold`):
+/// cancel a pending `scheduled` reclaim under the host provider lease before the start
+/// sends any request that can touch the VM.
+///
+/// The worker's idle recheck (`pool_users::require_idle`) sees a start only once its graph
+/// owner has connected and journaled the run, seconds after the frontend began. A reclaim
+/// that came due in that window dropped the guest's caches and compacted its memory under
+/// the start, and the start's owner waited for the lease the reclaim held. A start that
+/// begins while a reclaim is scheduled now cancels it first; a reclaim already
+/// `dispatched` began before this start and keeps its same-boot admission fence. Read-only
+/// observation (plain `runtime status`, `hack ps`, `hack down`'s inspect) still never cancels.
+///
+/// Best effort: it never waits for the lease and never fails the start.
+pub fn cancel_for_start(candidate: &Candidate) -> StartHold {
+    let provider_root = root(candidate);
+    if !scheduled(&provider_root) {
+        return StartHold::NonePending;
+    }
+    let Ok(lock) = state::Lock::acquire_existing(&provider_root) else {
+        return StartHold::Busy;
+    };
+    if lock.verify_path(&provider_root).is_err() {
+        return StartHold::Busy;
+    }
+    if !scheduled(&provider_root) {
+        return StartHold::NonePending;
+    }
+    cancel_scheduled(&provider_root);
+    StartHold::Cancelled
+}
+
+fn scheduled(provider_root: &Path) -> bool {
+    matches!(
         load_record(provider_root),
         RecordState::Valid(Request {
             phase: Phase::Scheduled,
             ..
         })
-    ) {
-        remove_request_file(provider_root);
-    }
+    )
 }
 
 /// Clear any memory-return record after the guest VM boot has provably ended (clean stop,
@@ -433,22 +482,46 @@ pub(super) fn schedule_if_idle(
     }
 }
 
-#[cfg(not(test))]
-fn spawn_worker(candidate: &Candidate) {
+/// The detached worker's command, in a session of its own (HACK-3452).
+///
+/// The worker outlives the command that schedules it by the 15-second debounce. When that
+/// command is a graph owner stopping its project after its foreground `hack up` was lost, the
+/// `hack down` that waits for the owner then proves that no process of the owner's session or
+/// group is left before it settles the run. A worker that only had its own group stayed in the
+/// owner's session, so that census refused and the project stayed selected until the worker
+/// exited. A new session also makes the worker its own group leader, so a signal to the
+/// scheduling command's group still does not reach it.
+fn worker_command(executable: &Path) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    let mut command = Command::new(executable);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: runs in the forked child before exec; setsid is async-signal-safe and the
+    // closure allocates nothing on its success path.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+#[cfg(not(test))]
+fn spawn_worker(candidate: &Candidate) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut command = Command::new(exe);
+    let mut command = worker_command(&exe);
     command
         .arg("--internal-memory-return-worker")
-        .arg(&candidate.checkout)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .arg(&candidate.checkout);
     if let Ok(mut child) = command.spawn() {
         // Reap the child asynchronously so long-lived callers (`hack-runtime-service`) never
         // accumulate zombies, while short-lived CLI commands (`hack down`) exit immediately.
@@ -694,6 +767,34 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_detached_worker_leaves_its_schedulers_session_and_group() {
+        // SAFETY: getsid(0) and getpgid(0) read this process's own session and group.
+        let (own_session, own_group) = unsafe { (libc::getsid(0), libc::getpgid(0)) };
+        let mut command = worker_command(Path::new("/bin/sleep"));
+        let mut child = command.arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        // SAFETY: observes this direct, unreaped child only.
+        let (session, group) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        let _ = child.kill();
+        let _ = child.wait();
+        // HACK-3452: a worker in the scheduling owner's session made the lost-frontend
+        // recovery's session census refuse until the worker exited.
+        assert_eq!((session, group), (pid, pid));
+        assert_ne!(session, own_session);
+        assert_ne!(group, own_group);
+    }
+
+    #[test]
+    fn the_spawned_worker_is_built_from_the_session_command() {
+        // `spawn_worker` is compiled out of tests; keep it on the session command.
+        let source = include_str!("memory_return.rs");
+        let start = source.find("fn spawn_worker(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("worker_command(&exe)"));
+        assert!(!body.contains("process_group("));
+    }
 
     struct TempHome(PathBuf);
     impl TempHome {
@@ -1090,6 +1191,68 @@ mod tests {
             |_, _, _, _, _| panic!("cancelled request must not touch guest"),
         );
         assert_eq!(outcome, ReclaimOutcome::Cancelled);
+    }
+
+    // HACK-3457: a start whose owner has not yet journaled its run is invisible to the
+    // worker's idle recheck, so the start cancels a scheduled reclaim as its first step.
+    #[test]
+    fn a_start_cancels_a_scheduled_reclaim_the_worker_cannot_see_yet() {
+        let home = TempHome::new("start-hold");
+        let candidate = home.candidate();
+        let running = owner_with(&candidate, "running", "tok-s", Some("boot-s"));
+        let load = |c: &Candidate| Ok(owner_with(c, "running", "tok-s", Some("boot-s")));
+
+        // No pool state yet: nothing to cancel, nothing created.
+        assert_eq!(cancel_for_start(&candidate), StartHold::NonePending);
+        let provider_root = init_provider_lock(&candidate);
+        assert_eq!(cancel_for_start(&candidate), StartHold::NonePending);
+
+        // The gap: with a start in its frontend (no journal yet), the due worker sees an
+        // idle pool and dispatches the reclaim under it.
+        schedule_request(&provider_root, true, true, &running, 1_000).unwrap();
+        let dispatched = std::cell::Cell::new(false);
+        let outcome = execute_reclaim_if_idle(
+            &candidate,
+            20_000,
+            load,
+            |_, _| Ok(()),
+            |_, _, _, _, _| {
+                dispatched.set(true);
+                agent::SettledExec::CompletedOk(RECLAIM_CONFIRMED_MARKER.to_owned())
+            },
+        );
+        assert_eq!(outcome, ReclaimOutcome::Reclaimed);
+        assert!(dispatched.get());
+
+        // The start's first step cancels it under the lease; the worker then has nothing.
+        schedule_request(&provider_root, true, true, &running, 1_000).unwrap();
+        assert_eq!(cancel_for_start(&candidate), StartHold::Cancelled);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        let outcome = execute_reclaim_if_idle(
+            &candidate,
+            20_000,
+            load,
+            |_, _| Ok(()),
+            |_, _, _, _, _| panic!("a cancelled reclaim must not touch the guest"),
+        );
+        assert_eq!(outcome, ReclaimOutcome::Cancelled);
+
+        // A held lease is never waited for, and the scheduled request stays for the
+        // holder (or the start's own owner connection) to settle.
+        schedule_request(&provider_root, true, true, &running, 1_000).unwrap();
+        let held = state::Lock::acquire_existing(&provider_root).unwrap();
+        assert_eq!(cancel_for_start(&candidate), StartHold::Busy);
+        assert!(scheduled(&provider_root));
+        drop(held);
+
+        // A dispatched reclaim began before this start: its fence is kept for admission.
+        let fence = Request {
+            phase: Phase::Dispatched,
+            ..schedule_request(&provider_root, true, true, &running, 1_000).unwrap()
+        };
+        write_request(&provider_root, &fence).unwrap();
+        assert_eq!(cancel_for_start(&candidate), StartHold::NonePending);
+        assert_eq!(load_record(&provider_root), RecordState::Valid(fence));
     }
 
     #[test]

@@ -1171,6 +1171,43 @@ fn enable_amd64_emulation(
     Ok(())
 }
 
+/// Returns `true` strictly for a pre-Phase-3 (`next.36`) home left in an interrupted first create:
+/// `phase == "creating"`, `created == false`, no provider process, no `hack-vmm` `machine.json`,
+/// and an outstanding verified legacy `smolvm.db` machine row for `owner.machine`. Non-legacy
+/// `hack-vmm` interrupted creates (including a subsequent create after legacy recovery leaves an
+/// empty `smolvm.db`) keep the modelled `recovery_required` gate until explicit `runtime recover`.
+fn is_legacy_interrupted_create(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> Result<bool, CandidateError> {
+    if owner.phase != "creating" || owner.created || owner.process.is_some() {
+        return Ok(false);
+    }
+    let has_vmm_machine = super::config_audit::hack_vmm_machine_path(candidate, &owner.machine)
+        .try_exists()
+        .map_err(io)?;
+    if has_vmm_machine {
+        return Ok(false);
+    }
+    super::config_audit::machine_recorded(candidate, owner)
+}
+
+/// HACK-3388: recover a pre-Phase-3 (`next.36`) home left in an interrupted first create
+/// (`phase == "creating"`, `created == false`, no provider process, no `hack-vmm` machine.json,
+/// and a legacy `smolvm.db` present) so the next `up` clears the verified legacy record,
+/// transitions to `initializing`, and proceeds into fresh creation with no manual cleanup.
+/// Non-legacy `hack-vmm` interrupted creates are untouched and still require `runtime recover`.
+fn recover_interrupted_create_for_up(
+    candidate: &Candidate,
+    owner: &mut Owner,
+    lock: &state::Lock,
+) -> Result<(), CandidateError> {
+    if is_legacy_interrupted_create(candidate, owner)? {
+        interrupted::recover(candidate, owner, lock)?;
+    }
+    Ok(())
+}
+
 /// Migrate a stopped pre-Phase-3 (`next.36`) pool's verified `smolvm.db` machine record
 /// into `run/smolvm/hack-vmm/machines/<name>/machine.json` before `hack-vmm machine start`.
 /// Leaves existing `storage.raw` and `overlay.raw` untouched.
@@ -2255,6 +2292,7 @@ fn start_pool_observed(
     }
     // Only a clean stopped selection continues, as a restart of its verified retained disks.
     let mut restart = admission_pool::restart_only(candidate, settled, &owner, &lock)?;
+    recover_interrupted_create_for_up(candidate, &mut owner, &lock)?;
     if ![
         "initializing",
         "stopped",
@@ -3523,6 +3561,17 @@ fn down_observed(
         pool_users::refuse_live_runs(&candidate.state_root)?;
     }
     memory_return::cancel_scheduled(&root(candidate));
+    // HACK-3388: recover strictly a legacy pre-Phase-3 (`next.36`) interrupted first create
+    // (`phase == "creating"`, `created == false`, no provider process, no `hack-vmm` machine.json,
+    // and a legacy `smolvm.db` present) on `down`, clearing the verified legacy record before
+    // returning the pool to `initializing`. Non-legacy `hack-vmm` creates keep `recovery_required`.
+    let legacy_interrupted_create = is_legacy_interrupted_create(candidate, &owner)?;
+    if legacy_interrupted_create {
+        interrupted::recover(candidate, &mut owner, &lock)?;
+    }
+    let stopped = stopped
+        || legacy_interrupted_create
+        || (owner.phase == "initializing" && !owner.created && owner.process.is_none());
     // When there is a pool to stop, one host sample is taken beside the stop, on its own
     // thread, so a start that follows soon need not wait out its admission window
     // (`admission::opening`). It is taken on the unowned basis, which claims nothing about

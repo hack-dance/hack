@@ -33,7 +33,7 @@ use crate::{
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_POWER, CAP_SOCKETS, Error as ProtoError, Request, Response,
+    CAP_BOOTSTRAP, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, Error as ProtoError, Request, Response,
     client::{GuestClient, Session},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -53,10 +53,10 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1309,6 +1309,44 @@ pub(crate) fn write_atomic_json_file<T: Serialize>(
     write_atomic_bytes_file(target, &bytes, mode)
 }
 
+/// Atomically write `bytes` to `target` with `mode` only when `target` is absent,
+/// not a regular file, has different permission bits, or has different contents.
+///
+/// Avoids redundant `fsync` stalls on macOS APFS during repeated machine boots
+/// while preserving identical on-disk state and security boundaries (symlinks
+/// are never trusted as matching).
+pub(crate) fn write_atomic_bytes_file_if_changed(
+    target: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), VmmError> {
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_file()
+        && meta.len() == bytes.len() as u64
+        && (meta.permissions().mode() & 0o777) == (mode & 0o777)
+        && let Ok(existing) = fs::read(target)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    write_atomic_bytes_file(target, bytes, mode)
+}
+
+/// Atomically serialize `value` as pretty JSON to `target` with `mode` only when
+/// the file on disk differs in content, permissions, or file type.
+pub(crate) fn write_atomic_json_file_if_changed<T: Serialize>(
+    target: &Path,
+    value: &T,
+    mode: u32,
+) -> Result<(), VmmError> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| VmmError::Json {
+        context: "serializing persistent JSON state",
+        reason: err.to_string(),
+    })?;
+    bytes.push(b'\n');
+    write_atomic_bytes_file_if_changed(target, &bytes, mode)
+}
+
 /// Read and deserialize a bounded JSON file from disk.
 pub(crate) fn read_bounded_json_file<T: DeserializeOwned>(
     path: &Path,
@@ -2510,7 +2548,7 @@ fn resolve_approved_host_cidrs(hosts: &[String]) -> Result<Vec<String>, VmmError
 
 fn write_machine_name_marker(data_dir: &Path, name: &str) -> Result<(), VmmError> {
     let body = format!("{name}\n");
-    write_atomic_bytes_file(&data_dir.join("name"), body.as_bytes(), 0o600)
+    write_atomic_bytes_file_if_changed(&data_dir.join("name"), body.as_bytes(), 0o600)
 }
 
 fn load_machine_spec(machine_dir: &Path) -> Result<MachineSpec, VmmError> {
@@ -2593,7 +2631,7 @@ pub fn build_agent_config_file(spec: &MachineSpec) -> AgentConfigFile {
 /// Atomically write `<data_dir>/agent.config.json` with mode `0o600`.
 pub fn write_agent_config_file(data_dir: &Path, spec: &MachineSpec) -> Result<(), VmmError> {
     let config = build_agent_config_file(spec);
-    write_atomic_json_file(&data_dir.join("agent.config.json"), &config, 0o600)
+    write_atomic_json_file_if_changed(&data_dir.join("agent.config.json"), &config, 0o600)
 }
 
 /// Atomically create empty `0o600` formatted-disk markers (`storage.formatted` / `overlay.formatted`)
@@ -2603,10 +2641,10 @@ pub fn write_disk_formatted_markers(
     bootstrap: &MachineBootstrapReport,
 ) -> Result<(), VmmError> {
     if bootstrap.storage_mounted {
-        write_atomic_bytes_file(&data_dir.join("storage.formatted"), b"", 0o600)?;
+        write_atomic_bytes_file_if_changed(&data_dir.join("storage.formatted"), b"", 0o600)?;
     }
     if bootstrap.overlay_mounted {
-        write_atomic_bytes_file(&data_dir.join("overlay.formatted"), b"", 0o600)?;
+        write_atomic_bytes_file_if_changed(&data_dir.join("overlay.formatted"), b"", 0o600)?;
     }
     Ok(())
 }
@@ -2617,8 +2655,8 @@ fn write_agent_runtime_markers(
     worker_start_token: u64,
 ) -> Result<(), VmmError> {
     let pid_text = format!("{worker_pid}\n{worker_start_token}\n");
-    write_atomic_bytes_file(&data_dir.join("agent.pid"), pid_text.as_bytes(), 0o600)?;
-    write_atomic_bytes_file(&data_dir.join("agent.protocol"), b"v2\n", 0o600)?;
+    write_atomic_bytes_file_if_changed(&data_dir.join("agent.pid"), pid_text.as_bytes(), 0o600)?;
+    write_atomic_bytes_file_if_changed(&data_dir.join("agent.protocol"), b"v2\n", 0o600)?;
     Ok(())
 }
 
@@ -2674,9 +2712,31 @@ fn copy_dir_tree_preserving_links(src: &Path, dst: &Path) -> Result<(), VmmError
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn try_clonefile_dir(src: &Path, dst: &Path) -> bool {
+    /// `CLONE_NOFOLLOW` from `<sys/clonefile.h>` — preserves internal symlinks and
+    /// refuses to dereference `src` itself if it is a symlink.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let Ok(src_c) = std::ffi::CString::new(src.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    let Ok(dst_c) = std::ffi::CString::new(dst.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings for the duration
+    // of the syscall, and `clonefile` retains neither pointer.
+    unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
 fn clone_rootfs_tree(src: &Path, dst: &Path) -> Result<(), VmmError> {
     #[cfg(target_os = "macos")]
     {
+        // Fast path: APFS directory `clonefile(2)` clones the full rootfs tree in one
+        // CoW syscall (~15-20 ms vs ~750 ms for `/bin/cp -cRPp`) with zero duplicate blocks.
+        if try_clonefile_dir(src, dst) {
+            return Ok(());
+        }
+        let _ = fs::remove_dir_all(dst);
         if let Ok(status) = Command::new("/bin/cp")
             .args(["-cRPp"])
             .arg(src)
@@ -2695,15 +2755,13 @@ fn clone_rootfs_tree(src: &Path, dst: &Path) -> Result<(), VmmError> {
 }
 
 /// Prepare a private per-machine rootfs at `<machine_dir>/rootfs` without mutating
-/// `spec.rootfs`. When `spec.rootfs` is provided, a fresh CoW clone is staged from
-/// `spec.rootfs` on every boot so stale VirtioFS rootfs mutations from a prior boot
-/// never break subsequent boots (persistent state lives on `/storage`), and
-/// `spec.agent` is atomically installed at `<machine_dir>/rootfs/init`.
-fn prepare_machine_rootfs(
+/// `spec.rootfs`, returning the staged rootfs path and an optional retired previous
+/// rootfs directory that the caller can unlink in parallel while the VM boots.
+fn prepare_machine_rootfs_with_deferred_cleanup(
     machine_dir: &Path,
     spec: &MachineSpec,
     owner_token: Option<&str>,
-) -> Result<PathBuf, VmmError> {
+) -> Result<(PathBuf, Option<PathBuf>), VmmError> {
     let staged = machine_dir.join("rootfs");
     match (&spec.rootfs, &spec.agent) {
         (Some(source_rootfs), agent_opt) => {
@@ -2712,6 +2770,7 @@ fn prepare_machine_rootfs(
             let retiring = machine_dir.join(format!(".rootfs.old.{}.{seq}", std::process::id()));
             let _ = fs::remove_dir_all(&staging);
             let _ = fs::remove_dir_all(&retiring);
+            let mut retired = false;
             let clone_res = (|| -> Result<(), VmmError> {
                 clone_rootfs_tree(source_rootfs, &staging)?;
                 if let Some(agent) = agent_opt {
@@ -2722,10 +2781,12 @@ fn prepare_machine_rootfs(
                         context: "retiring previous machine rootfs",
                         source,
                     })?;
+                    retired = true;
                 }
                 if let Err(source) = fs::rename(&staging, &staged) {
-                    if retiring.exists() {
+                    if retired && retiring.exists() {
                         let _ = fs::rename(&retiring, &staged);
+                        retired = false;
                     }
                     return Err(VmmError::Io {
                         context: "installing cloned machine rootfs",
@@ -2736,20 +2797,39 @@ fn prepare_machine_rootfs(
             })();
             if clone_res.is_err() {
                 let _ = fs::remove_dir_all(&staging);
+                let _ = fs::remove_dir_all(&retiring);
             }
-            let _ = fs::remove_dir_all(&retiring);
             clone_res?;
-            Ok(staged)
+            Ok((staged, retired.then_some(retiring)))
         }
         (None, Some(agent)) => {
             let _ = stage_minimal_rootfs(agent, &staged, owner_token)?;
-            Ok(staged)
+            Ok((staged, None))
         }
         (None, None) => Err(VmmError::invalid_input(
             "rootfs",
             "machine has neither --rootfs nor --agent configured",
         )),
     }
+}
+
+/// Prepare a private per-machine rootfs at `<machine_dir>/rootfs` without mutating
+/// `spec.rootfs`. When `spec.rootfs` is provided, a fresh CoW clone is staged from
+/// `spec.rootfs` on every boot so stale VirtioFS rootfs mutations from a prior boot
+/// never break subsequent boots (persistent state lives on `/storage`), and
+/// `spec.agent` is atomically installed at `<machine_dir>/rootfs/init`.
+#[cfg(test)]
+fn prepare_machine_rootfs(
+    machine_dir: &Path,
+    spec: &MachineSpec,
+    owner_token: Option<&str>,
+) -> Result<PathBuf, VmmError> {
+    let (staged, retiring) =
+        prepare_machine_rootfs_with_deferred_cleanup(machine_dir, spec, owner_token)?;
+    if let Some(old) = retiring {
+        let _ = fs::remove_dir_all(old);
+    }
+    Ok(staged)
 }
 
 /// Start a persistent machine in a detached background worker process and run guest bootstrap.
@@ -2822,12 +2902,18 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     clean_machine_owned_sockets(&machine_dir, &spec)?;
 
     let owner_token = spec.labels.get(OWNER_TOKEN_LABEL).map(String::as_str);
-    let effective_rootfs = prepare_machine_rootfs(&machine_dir, &spec, owner_token)?;
+    let (effective_rootfs, retiring_rootfs) =
+        prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, owner_token)?;
+    let retiring_cleanup_handle = retiring_rootfs.map(|old_dir| {
+        thread::spawn(move || {
+            let _ = fs::remove_dir_all(old_dir);
+        })
+    });
     let owner_token_staged = effective_rootfs.join(INITRAMFS_OWNER_TOKEN_ENTRY).is_file();
 
     let vm_cfg = build_vm_config(&spec, &machine_dir, &effective_rootfs)?;
     let vm_config_path = machine_dir.join("vm-config.json");
-    write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
+    write_atomic_json_file_if_changed(&vm_config_path, &vm_cfg, 0o600)?;
     ensure_vm_lock_file(&data_dir)?;
     write_machine_name_marker(&data_dir, &spec.name)?;
     write_agent_config_file(&data_dir, &spec)?;
@@ -2930,6 +3016,10 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
         })
     })();
 
+    if let Some(handle) = retiring_cleanup_handle {
+        let _ = handle.join();
+    }
+
     match startup_result {
         Ok(report) => {
             guard.disarm();
@@ -2961,6 +3051,245 @@ fn ensure_worker_metadata_markers(data_dir: &Path, spec: &MachineSpec) -> Result
     Ok(())
 }
 
+/// Environment variable controlling guest memory reclamation (parity with `runtime-core`).
+const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
+/// Environment variable setting the idle reclaim minutes threshold (`0` disables).
+const IDLE_RECLAIM_ENV: &str = "SMOLVM_IDLE_RECLAIM";
+/// Optional explicit quiet-window override in seconds for idle memory reclaim (`0` disables).
+const IDLE_RECLAIM_SECS_ENV: &str = "HACK_VMM_IDLE_RECLAIM_SECS";
+
+/// Default polling interval for the worker-side idle memory reclaim monitor.
+const IDLE_RECLAIM_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Maximum fraction of one CPU core (basis points, 5.00%) considered quiet.
+const IDLE_RECLAIM_QUIET_CPU_BPS: u64 = 500;
+/// Minimum fraction of one CPU core (basis points, 10.00%) required to re-arm after a trim.
+const IDLE_RECLAIM_REARM_CPU_BPS: u64 = 1_000;
+/// Minimum guest `Cached + SReclaimable` KiB (64 MiB) before issuing `MemoryReclaim`.
+const IDLE_RECLAIM_MIN_CACHE_KIB: u64 = 64 * 1024;
+/// Bounded timeout for one `CAP_MEMORY` RPC from the idle monitor.
+const IDLE_RECLAIM_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Parsed worker-side idle memory reclamation policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdleReclaimPolicy {
+    quiet_duration: Duration,
+    poll_interval: Duration,
+}
+
+impl IdleReclaimPolicy {
+    fn from_env() -> Option<Self> {
+        let balloon = env::var(BALLOON_RECLAIM_ENV).ok();
+        let idle_minutes = env::var(IDLE_RECLAIM_ENV).ok();
+        let override_secs = env::var(IDLE_RECLAIM_SECS_ENV).ok();
+        Self::from_values(
+            balloon.as_deref(),
+            idle_minutes.as_deref(),
+            override_secs.as_deref(),
+        )
+    }
+
+    fn from_values(
+        balloon_reclaim: Option<&str>,
+        idle_minutes: Option<&str>,
+        override_secs: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(raw) = balloon_reclaim {
+            let trimmed = raw.trim();
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("no")
+            {
+                return None;
+            }
+        }
+        let quiet_secs = if let Some(raw) = override_secs {
+            let secs = raw.trim().parse::<u64>().ok()?;
+            if secs == 0 {
+                return None;
+            }
+            secs
+        } else {
+            let minutes = idle_minutes?.trim().parse::<u64>().ok()?;
+            if minutes == 0 {
+                return None;
+            }
+            // Scale cleanly so `SMOLVM_IDLE_RECLAIM=2` (the default from `runtime-core`)
+            // trims after 40 s of quiet CPU — after the 15 s post-down debounce and before
+            // the 60 s idle settle and 70 s guest compaction cycle.
+            minutes.saturating_mul(20).clamp(30, 120)
+        };
+        let quiet_duration = Duration::from_secs(quiet_secs);
+        let poll_interval = IDLE_RECLAIM_POLL_INTERVAL.min(quiet_duration);
+        Some(Self {
+            quiet_duration,
+            poll_interval,
+        })
+    }
+}
+
+/// Pure deterministic state machine tracking quiet CPU windows and re-arming for
+/// worker-side idle guest memory reclamation.
+#[derive(Debug, Clone)]
+struct IdleReclaimTracker {
+    quiet_duration: Duration,
+    quiet_elapsed: Duration,
+    trimmed: bool,
+}
+
+impl IdleReclaimTracker {
+    const fn new(quiet_duration: Duration) -> Self {
+        Self {
+            quiet_duration,
+            quiet_elapsed: Duration::ZERO,
+            trimmed: false,
+        }
+    }
+
+    /// Observe one measurement window `(wall_elapsed, cpu_delta)` and return `true` when
+    /// the worker has remained quiet long enough to inspect and trim guest caches.
+    fn observe_window(&mut self, wall_elapsed: Duration, cpu_delta: Duration) -> bool {
+        if wall_elapsed.is_zero() {
+            return false;
+        }
+        let wall_us = wall_elapsed.as_micros().max(1);
+        let cpu_us = cpu_delta.as_micros();
+        let cpu_bps = cpu_us.saturating_mul(10_000) / wall_us;
+
+        if self.trimmed {
+            if cpu_bps >= u128::from(IDLE_RECLAIM_REARM_CPU_BPS) {
+                self.trimmed = false;
+                self.quiet_elapsed = Duration::ZERO;
+            }
+            return false;
+        }
+
+        if cpu_bps < u128::from(IDLE_RECLAIM_QUIET_CPU_BPS) {
+            self.quiet_elapsed = self.quiet_elapsed.saturating_add(wall_elapsed);
+            self.quiet_elapsed >= self.quiet_duration
+        } else {
+            self.quiet_elapsed = Duration::ZERO;
+            false
+        }
+    }
+
+    fn mark_trimmed(&mut self) {
+        self.trimmed = true;
+        self.quiet_elapsed = Duration::ZERO;
+    }
+
+    const fn should_reclaim_stats(cached_kib: u64, reclaimable_kib: u64) -> bool {
+        cached_kib.saturating_add(reclaimable_kib) >= IDLE_RECLAIM_MIN_CACHE_KIB
+    }
+}
+
+/// Sample cumulative user + system CPU time consumed by this VMM worker process.
+fn sample_self_cpu_time() -> Option<Duration> {
+    // SAFETY: `libc::rusage` is a plain C struct; zero-initialization and passing a
+    // valid mutable pointer to `getrusage(RUSAGE_SELF, ...)` are safe.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+    if rc != 0 {
+        return None;
+    }
+    let user_us = (usage.ru_utime.tv_sec as i128)
+        .saturating_mul(1_000_000)
+        .saturating_add(i128::from(usage.ru_utime.tv_usec));
+    let sys_us = (usage.ru_stime.tv_sec as i128)
+        .saturating_mul(1_000_000)
+        .saturating_add(i128::from(usage.ru_stime.tv_usec));
+    let total_us = user_us.saturating_add(sys_us).max(0);
+    u64::try_from(total_us).ok().map(Duration::from_micros)
+}
+
+/// Inspect guest memory telemetry over `agent_sock` (`CAP_MEMORY`) and drop clean page
+/// cache + reclaimable slab with compaction when reclaimable memory meets the threshold.
+///
+/// Returns `Ok(true)` if reclaim was executed, `Ok(false)` if guest caches were already
+/// below threshold (or `CAP_MEMORY` is unavailable), and `Err(())` on transient socket/RPC
+/// errors so the caller can retry on the next quiet window.
+fn try_reclaim_idle_guest_memory(agent_sock: &Path, timeout: Duration) -> Result<bool, ()> {
+    let stream = connect_ready_agent(agent_sock, timeout).map_err(|_| ())?;
+    let mut session = Session::negotiate(&stream, timeout).map_err(|_| ())?;
+    if !session.has_capability(CAP_MEMORY) {
+        return Ok(false);
+    }
+    let stats = session.memory_stats().map_err(|_| ())?;
+    if !IdleReclaimTracker::should_reclaim_stats(stats.cached_kib, stats.reclaimable_kib) {
+        return Ok(false);
+    }
+    let _ = session.memory_reclaim(true, 3, true).map_err(|_| ())?;
+    Ok(true)
+}
+
+/// RAII handle for the worker-side idle memory reclaim monitor thread.
+struct IdleReclaimGuard {
+    shutdown: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for IdleReclaimGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shutdown;
+        if let Ok(mut stop) = lock.lock() {
+            *stop = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_idle_reclaim_monitor(agent_sock: PathBuf) -> Option<IdleReclaimGuard> {
+    let policy = IdleReclaimPolicy::from_env()?;
+    let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
+    let shutdown_worker = Arc::clone(&shutdown);
+    let thread = thread::Builder::new()
+        .name("hack-vmm-idle-reclaim".to_owned())
+        .spawn(move || {
+            let (lock, cvar) = &*shutdown_worker;
+            let mut tracker = IdleReclaimTracker::new(policy.quiet_duration);
+            let mut prev_wall = Instant::now();
+            let mut prev_cpu = sample_self_cpu_time().unwrap_or(Duration::ZERO);
+            loop {
+                {
+                    let Ok(guard) = lock.lock() else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let Ok((guard, _)) = cvar.wait_timeout(guard, policy.poll_interval) else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                }
+                let now_wall = Instant::now();
+                let Some(now_cpu) = sample_self_cpu_time() else {
+                    prev_wall = now_wall;
+                    continue;
+                };
+                let wall_delta = now_wall.saturating_duration_since(prev_wall);
+                let cpu_delta = now_cpu.saturating_sub(prev_cpu);
+                prev_wall = now_wall;
+                prev_cpu = now_cpu;
+                if tracker.observe_window(wall_delta, cpu_delta)
+                    && try_reclaim_idle_guest_memory(&agent_sock, IDLE_RECLAIM_RPC_TIMEOUT).is_ok()
+                {
+                    tracker.mark_trimmed();
+                }
+            }
+        })
+        .ok()?;
+    Some(IdleReclaimGuard {
+        shutdown,
+        thread: Some(thread),
+    })
+}
+
 /// Entrypoint for `--internal-vmm-machine-worker --machine-dir <dir> --libkrun <path>`.
 pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(), VmmError> {
     let _ = validate_absolute_host_path("machine_dir", machine_dir)?;
@@ -2981,8 +3310,9 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
             host_root: vol.host_path.clone(),
         })
         .collect();
-    let _fs_watcher =
-        crate::fs_watch::spawn_share_watcher(watched_shares, data_dir.join("agent.sock"));
+    let agent_sock = data_dir.join("agent.sock");
+    let _fs_watcher = crate::fs_watch::spawn_share_watcher(watched_shares, agent_sock.clone());
+    let _idle_reclaim = spawn_idle_reclaim_monitor(agent_sock);
     let vm_config_path = machine_dir.join("vm-config.json");
     run_vmm_worker(&vm_config_path, libkrun_path, None)
 }
@@ -4634,6 +4964,215 @@ mod tests {
         assert!(err.to_string().contains("krun_set_egress_policy"));
         assert!(api.live_contexts().is_empty());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomic_bytes_file_if_changed_skips_identical_writes_and_replaces_symlinks_or_diffs() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = short_temp_dir("hvm-wac");
+        let target = root.join("marker.txt");
+
+        write_atomic_bytes_file_if_changed(&target, b"hello\n", 0o600).unwrap();
+        let meta1 = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+
+        // Identical bytes + mode skips temp file creation & rename, preserving inode.
+        write_atomic_bytes_file_if_changed(&target, b"hello\n", 0o600).unwrap();
+        let meta2 = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta1.ino(), meta2.ino());
+
+        // Different mode triggers an atomic rewrite.
+        write_atomic_bytes_file_if_changed(&target, b"hello\n", 0o640).unwrap();
+        let meta3 = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta3.permissions().mode() & 0o777, 0o640);
+
+        // Different bytes trigger an atomic rewrite.
+        write_atomic_bytes_file_if_changed(&target, b"world\n", 0o640).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"world\n");
+
+        // Symlink target is never trusted as matching and is replaced with a regular file.
+        let decoy = root.join("decoy.txt");
+        fs::write(&decoy, b"world\n").unwrap();
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&decoy, &target).unwrap();
+        write_atomic_bytes_file_if_changed(&target, b"world\n", 0o600).unwrap();
+        let meta4 = fs::symlink_metadata(&target).unwrap();
+        assert!(meta4.file_type().is_file());
+        assert!(!meta4.file_type().is_symlink());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_machine_rootfs_with_deferred_cleanup_returns_retired_dir_and_preserves_symlinks() {
+        let root = short_temp_dir("hvm-rfd");
+        let src_rootfs = root.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("etc")).unwrap();
+        fs::write(src_rootfs.join("etc/marker"), b"clean\n").unwrap();
+        std::os::unix::fs::symlink("/sbin/init", src_rootfs.join("init")).unwrap();
+        std::os::unix::fs::symlink("marker", src_rootfs.join("etc/marker-link")).unwrap();
+
+        let fake_agent = root.join("hack-vm-agent");
+        fs::write(&fake_agent, b"\x7fELFfake-agent").unwrap();
+
+        let machine_dir = root.join("machine");
+        fs::create_dir_all(&machine_dir).unwrap();
+        let mut req = base_create_req(&root, "rfd1");
+        req.rootfs = Some(src_rootfs.clone());
+        req.agent = Some(fake_agent);
+        let spec = create_machine(&req).unwrap();
+
+        // First boot has no prior staged rootfs to retire.
+        let (staged1, retired1) =
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"))
+                .unwrap();
+        assert_eq!(staged1, machine_dir.join("rootfs"));
+        assert!(retired1.is_none());
+        assert!(
+            fs::symlink_metadata(staged1.join("etc/marker-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::write(staged1.join("etc/boot1-dirty"), b"dirty").unwrap();
+
+        // Second boot swaps in a clean clone and returns the retired path for parallel cleanup.
+        let (staged2, retired2) =
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"))
+                .unwrap();
+        let retired_dir = retired2.expect("second boot returns retired rootfs directory");
+        assert_eq!(staged2, machine_dir.join("rootfs"));
+        assert!(!staged2.join("etc/boot1-dirty").exists());
+        assert!(retired_dir.join("etc/boot1-dirty").is_file());
+        assert!(
+            fs::symlink_metadata(staged2.join("etc/marker-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_dir_all(&retired_dir).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_reclaim_policy_parses_balloon_and_idle_env_controls() {
+        assert_eq!(IdleReclaimPolicy::from_values(None, None, None), None);
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("0"), Some("2"), None),
+            None
+        );
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("false"), Some("2"), Some("10")),
+            None
+        );
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("1"), Some("0"), None),
+            None
+        );
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("1"), Some("2"), Some("0")),
+            None
+        );
+
+        let default_two_min =
+            IdleReclaimPolicy::from_values(Some("1"), Some("2"), None).expect("enabled");
+        assert_eq!(default_two_min.quiet_duration, Duration::from_secs(40));
+        assert_eq!(default_two_min.poll_interval, Duration::from_secs(10));
+
+        let custom_secs =
+            IdleReclaimPolicy::from_values(Some("1"), Some("2"), Some("5")).expect("override");
+        assert_eq!(custom_secs.quiet_duration, Duration::from_secs(5));
+        assert_eq!(custom_secs.poll_interval, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn idle_reclaim_tracker_debounces_resets_on_activity_and_rearms_after_trim() {
+        let mut tracker = IdleReclaimTracker::new(Duration::from_secs(30));
+
+        // 2 quiet windows (2% CPU) accumulate 20 s — not due yet.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(200)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(200)));
+
+        // Active burst (20% CPU) resets the quiet timer so active workloads keep page cache.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_secs(2)));
+
+        // 3 consecutive quiet windows reach 30 s and fire once.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        tracker.mark_trimmed();
+
+        // While staying quiet, never fires again.
+        for _ in 0..5 {
+            assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(50)));
+        }
+
+        // Renewed workload (>= 10% CPU) re-arms, then 3 quiet windows fire again.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(1500)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn try_reclaim_idle_guest_memory_skips_low_cache_and_reclaims_high_cache_over_agent_socket() {
+        let root = short_temp_dir("hvm-irc");
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("sys/vm")).unwrap();
+        let drop_caches = proc_root.join("sys/vm/drop_caches");
+        let compact_memory = proc_root.join("sys/vm/compact_memory");
+        fs::write(&drop_caches, "").unwrap();
+        fs::write(&compact_memory, "").unwrap();
+
+        // Start with low cache (16 MiB cached + 4 MiB reclaimable < 64 MiB threshold).
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal:       4194304 kB\nMemFree:        3500000 kB\nMemAvailable:   3600000 kB\nBuffers:          1024 kB\nCached:          16384 kB\nSReclaimable:     4096 kB\n",
+        )
+        .unwrap();
+
+        let sock_path = root.join("agent.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let sys_proc = proc_root.clone();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(Agent::new(
+                "00000000-0000-4000-8000-000000000201".to_owned(),
+                "00000000-0000-4000-8000-000000000202".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem {
+                    proc_root: sys_proc,
+                }),
+            ));
+            let _ = serve_listener(listener, agent);
+        });
+
+        let first = try_reclaim_idle_guest_memory(&sock_path, Duration::from_secs(2))
+            .expect("low-cache check succeeds");
+        assert!(!first, "should skip reclaim when cache is below 64 MiB");
+        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
+        assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "");
+
+        // Raise guest cache to 1.2 GiB -> should run MemoryReclaim (drop_caches=3 + compact=1).
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal:       4194304 kB\nMemFree:         500000 kB\nMemAvailable:   2000000 kB\nBuffers:          8192 kB\nCached:        1200000 kB\nSReclaimable:   100000 kB\n",
+        )
+        .unwrap();
+
+        let second = try_reclaim_idle_guest_memory(&sock_path, Duration::from_secs(2))
+            .expect("high-cache reclaim succeeds");
+        assert!(second, "should execute reclaim when cache >= 64 MiB");
+        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
+        assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "1\n");
+
+        let stop_stream = UnixStream::connect(&sock_path).unwrap();
+        let mut stop_session = Session::ready(&stop_stream, Duration::from_secs(2)).unwrap();
+        let _ = stop_session.shutdown(false);
+        drop(stop_stream);
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -208,24 +208,19 @@ pub(super) fn machine_recorded(
                 names.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
-        return match names.as_slice() {
-            [] => Ok(false),
-            [name] if *name == owner.machine => Ok(true),
-            _ => Err(invalid()),
-        };
+        match names.as_slice() {
+            [] => {}
+            [name] if *name == owner.machine => return Ok(true),
+            _ => return Err(invalid()),
+        }
     }
-    let home = candidate.state_root.join("run/smolvm/home");
-    #[cfg(target_os = "macos")]
-    let database = home.join("Library/Application Support/smolvm/server/smolvm.db");
-    #[cfg(not(target_os = "macos"))]
-    let database = home.join(".local/share/smolvm/server/smolvm.db");
+    let database = super::lifecycle::smolvm_database_path(candidate);
     match fs::symlink_metadata(&database) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(invalid()),
         Ok(_) => {}
     }
-    reject_aliased_state(database.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
-    metadata(&database)?;
+    verify_database_files(&database)?;
     let connection = Connection::open_with_flags(
         &database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -247,6 +242,61 @@ pub(super) fn machine_recorded(
         [name] if *name == owner.machine => Ok(true),
         _ => Err(invalid()),
     }
+}
+
+/// Delete this pool's single unrecorded legacy machine row from `smolvm.db` when
+/// recovering an interrupted pre-Phase-3 (`next.36`) create (`phase == "creating"`,
+/// `created == false`). Refuses unless the database and any SQLite sidecars are
+/// regular, non-aliased, user-owned files holding strictly `[owner.machine]` in `vms`.
+pub(super) fn delete_legacy_machine_record(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> Result<(), CandidateError> {
+    let database = super::lifecycle::smolvm_database_path(candidate);
+    match fs::symlink_metadata(&database) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(invalid()),
+        Ok(_) => {}
+    }
+    let before = verify_database_files(&database)?;
+    let mut connection = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| invalid())?;
+    connection
+        .busy_timeout(Duration::from_millis(200))
+        .map_err(|_| invalid())?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| invalid())?;
+    let names = {
+        let mut statement = tx
+            .prepare("SELECT substr(name, 1, 129) FROM vms LIMIT 2")
+            .map_err(|_| invalid())?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| invalid())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid())?
+    };
+    match names.as_slice() {
+        [] => return Ok(()),
+        [name] if *name == owner.machine => {}
+        _ => return Err(invalid()),
+    }
+    let deleted = tx
+        .execute("DELETE FROM vms WHERE name = ?1", [&owner.machine])
+        .map_err(|_| invalid())?;
+    if deleted != 1 {
+        return Err(invalid());
+    }
+    tx.commit().map_err(|_| invalid())?;
+    let after = metadata(&database)?;
+    if before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Called only after this process successfully created a machine, before any boot.
@@ -349,7 +399,7 @@ fn verify_database(
     )
 }
 
-pub(super) fn read_database(path: &Path, machine: &str) -> Result<Value, CandidateError> {
+fn verify_database_files(path: &Path) -> Result<fs::Metadata, CandidateError> {
     reject_aliased_state(path.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
     let before = metadata(path)?;
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -367,6 +417,11 @@ pub(super) fn read_database(path: &Path, machine: &str) -> Result<Value, Candida
             Err(_) => return Err(invalid()),
         }
     }
+    Ok(before)
+}
+
+pub(super) fn read_database(path: &Path, machine: &str) -> Result<Value, CandidateError> {
+    let before = verify_database_files(path)?;
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -793,6 +848,75 @@ mod tests {
             .unwrap();
         assert!(machine_recorded(&candidate, &owner).is_err());
         drop(connection);
+        fs::remove_dir_all(&checkout).unwrap();
+    }
+
+    #[test]
+    fn delete_legacy_machine_record_removes_only_verified_owned_row() {
+        let checkout = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-config-audit-delete-legacy-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir(&checkout).unwrap();
+        let candidate = Candidate::discover(&checkout).unwrap();
+        let owner: Owner = serde_json::from_value(json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "owned",
+            "short_home": "/fixture", "created": false, "phase": "creating", "process": null,
+            "storage": null, "overlay": null, "guest_boot_id": null, "daemon_pid": null,
+            "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+        // Missing database is a no-op.
+        delete_legacy_machine_record(&candidate, &owner).unwrap();
+
+        let db_path = super::super::lifecycle::smolvm_database_path(&candidate);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch("CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL)")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO vms VALUES (?1, ?2)",
+                rusqlite::params!["owned", b"{}".to_vec()],
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(machine_recorded(&candidate, &owner).unwrap());
+        delete_legacy_machine_record(&candidate, &owner).unwrap();
+        assert!(!machine_recorded(&candidate, &owner).unwrap());
+        // Idempotent when already empty.
+        delete_legacy_machine_record(&candidate, &owner).unwrap();
+
+        // Refuses to delete when another machine record is present.
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO vms VALUES (?1, ?2)",
+                rusqlite::params!["owned", b"{}".to_vec()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO vms VALUES (?1, ?2)",
+                rusqlite::params!["foreign", b"{}".to_vec()],
+            )
+            .unwrap();
+        drop(connection);
+        assert!(delete_legacy_machine_record(&candidate, &owner).is_err());
+
+        // Refuses symlinked database.
+        let outside = checkout.join("outside.db");
+        fs::rename(&db_path, &outside).unwrap();
+        symlink(&outside, &db_path).unwrap();
+        assert!(delete_legacy_machine_record(&candidate, &owner).is_err());
+
         fs::remove_dir_all(&checkout).unwrap();
     }
     fn verify_isolated_record(

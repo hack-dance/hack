@@ -3,7 +3,7 @@
 //! When a cleanup connection (`hack down`) transitions the shared pool from having live
 //! graph runs to idle, `OwnedGuest::drop` records a pending `scheduled` reclaim request beside
 //! the pool's owner record (`memory-return.json`) with a 15-second deadline and launches a
-//! detached `--internal-memory-return-worker` child.
+//! detached `--internal-memory-return-worker` child in a session of its own (HACK-3452).
 //!
 //! Safety properties:
 //! - **Effect-boundary fencing**: after the 15-second debounce expires, the worker acquires
@@ -433,22 +433,46 @@ pub(super) fn schedule_if_idle(
     }
 }
 
-#[cfg(not(test))]
-fn spawn_worker(candidate: &Candidate) {
+/// The detached worker's command, in a session of its own (HACK-3452).
+///
+/// The worker outlives the command that schedules it by the 15-second debounce. When that
+/// command is a graph owner stopping its project after its foreground `hack up` was lost, the
+/// `hack down` that waits for the owner then proves that no process of the owner's session or
+/// group is left before it settles the run. A worker that only had its own group stayed in the
+/// owner's session, so that census refused and the project stayed selected until the worker
+/// exited. A new session also makes the worker its own group leader, so a signal to the
+/// scheduling command's group still does not reach it.
+fn worker_command(executable: &Path) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    let mut command = Command::new(executable);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: runs in the forked child before exec; setsid is async-signal-safe and the
+    // closure allocates nothing on its success path.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+#[cfg(not(test))]
+fn spawn_worker(candidate: &Candidate) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut command = Command::new(exe);
+    let mut command = worker_command(&exe);
     command
         .arg("--internal-memory-return-worker")
-        .arg(&candidate.checkout)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .arg(&candidate.checkout);
     if let Ok(mut child) = command.spawn() {
         // Reap the child asynchronously so long-lived callers (`hack-runtime-service`) never
         // accumulate zombies, while short-lived CLI commands (`hack down`) exit immediately.
@@ -694,6 +718,34 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_detached_worker_leaves_its_schedulers_session_and_group() {
+        // SAFETY: getsid(0) and getpgid(0) read this process's own session and group.
+        let (own_session, own_group) = unsafe { (libc::getsid(0), libc::getpgid(0)) };
+        let mut command = worker_command(Path::new("/bin/sleep"));
+        let mut child = command.arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        // SAFETY: observes this direct, unreaped child only.
+        let (session, group) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        let _ = child.kill();
+        let _ = child.wait();
+        // HACK-3452: a worker in the scheduling owner's session made the lost-frontend
+        // recovery's session census refuse until the worker exited.
+        assert_eq!((session, group), (pid, pid));
+        assert_ne!(session, own_session);
+        assert_ne!(group, own_group);
+    }
+
+    #[test]
+    fn the_spawned_worker_is_built_from_the_session_command() {
+        // `spawn_worker` is compiled out of tests; keep it on the session command.
+        let source = include_str!("memory_return.rs");
+        let start = source.find("fn spawn_worker(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("worker_command(&exe)"));
+        assert!(!body.contains("process_group("));
+    }
 
     struct TempHome(PathBuf);
     impl TempHome {

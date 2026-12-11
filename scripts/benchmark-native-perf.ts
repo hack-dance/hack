@@ -1,49 +1,13 @@
 #!/usr/bin/env bun
-/**
- * Repeatable matched benchmark comparing Hack Native (`hack-vmm` / `smolvm`)
- * against Docker Compose (OrbStack) across two project shapes:
- *
- *   1. `web-postgres`  — `examples/configs/web-postgres` (2 services + deps initializer)
- *   2. `multi-service` — `scripts/fixtures/perf-multiservice` (6 services: Postgres,
- *                        Redis, migration initializer, Dockerfile-built API, worker,
- *                        and bind-mounted web server with 1,500+ generated files)
- *
- * Method (aligned with REPORT.md and the `hack-repo-performance` skill):
- *   - Exclusive `native-bench.lock` + zero pre-existing native VM processes.
- *   - 1-minute load gate before every timed run and alternating ABBA pairs.
- *   - Measures wall time per command (`first-start`, `warm-up` return & HTTP 200,
- *     `ps`, `exec`, `logs`, `restart`, `down`, `stopped-pool-up`, `pool-stop`,
- *     and `sleep`/`wake`), CLI + VM + container CPU time, peak and idle memory
- *     (resident RSS, macOS `phys_footprint`, `phys_footprint_peak`, guest
- *     `/proc/meminfo`, and container cgroup `memory.current`), and disk
- *     (host allocated bytes by category + guest/engine `/system/df`).
- *   - Cleanly stops and removes only resources created by this run.
- *
- * Usage:
- *   bun scripts/benchmark-native-perf.ts --dry-run
- *   bun scripts/benchmark-native-perf.ts \
- *     --bundle /path/to/candidate-bundle \
- *     --out /path/to/out-dir \
- *     [--shape web-postgres|multi-service|all] \
- *     [--pairs 5] [--max-load 30] [--idle-seconds 60] [--settle-seconds 60] \
- *     [--vmm auto|hack-vmm|smolvm] [--compose-mode docker-compose|hack-compose] \
- *     [--lock-file ~/.local/state/hack-design/locks/native-bench.lock] \
- *     [--smolvm-archive /path/to/smolvm.tar.gz] [--docker-archive /path/to/docker.tgz] \
- *     [--keep-homes] [--no-lock] [--skip-sleep]
- */
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
-  closeSync,
   cpSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
-  rmSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import {
   arch,
@@ -71,8 +35,47 @@ import {
   round,
   type ShapeComparisonRow,
   type ShapeId,
+  summarizeCommandSamples,
   summarizeNumbers,
 } from "./lib/native-perf-bench.ts";
+/**
+ * Repeatable matched benchmark comparing Hack Native (`hack-vmm` / `smolvm`)
+ * against Docker Compose (OrbStack) across two project shapes:
+ *
+ *   1. `web-postgres`  — `examples/configs/web-postgres` (2 services + deps initializer)
+ *   2. `multi-service` — `scripts/fixtures/perf-multiservice` (6 services: Postgres,
+ *                        Redis, migration initializer, Dockerfile-built API, worker,
+ *                        and bind-mounted web server with 1,500+ generated files)
+ *
+ * Method (aligned with REPORT.md and the `hack-repo-performance` skill):
+ *   - Exclusive `native-bench.lock` + zero pre-existing native VM processes.
+ *   - 1-minute load gate before every timed run and alternating ABBA pairs.
+ *   - Measures wall time per command (`first-start`, `warm-up` return & HTTP 200,
+ *     `ps`, `exec`, `logs`, `restart`, `down`, `stopped-pool-up`, `pool-stop`,
+ *     and `sleep`/`wake`), CLI + VM + container CPU time, peak and idle memory
+ *     (resident RSS, macOS `phys_footprint`, `phys_footprint_peak`, guest
+ *     `/proc/meminfo`, and container cgroup `memory.current`), and disk
+ *     (host allocated bytes by category + guest/engine `/system/df`).
+ *   - Retains shared images/caches. Failed teardown retains state and its lock.
+ *
+ * Usage:
+ *   bun scripts/benchmark-native-perf.ts --dry-run
+ *   bun scripts/benchmark-native-perf.ts \
+ *     --bundle /path/to/candidate-bundle \
+ *     --out /path/to/out-dir \
+ *     [--shape web-postgres|multi-service|all] \
+ *     [--pairs 5] [--max-load 30] [--idle-seconds 60] [--settle-seconds 60] \
+ *     [--vmm auto|hack-vmm|smolvm] [--compose-mode docker-compose|hack-compose] \
+ *     [--lock-file ~/.local/state/hack-design/locks/native-bench.lock] \
+ *     [--smolvm-archive /path/to/smolvm.tar.gz] [--docker-archive /path/to/docker.tgz] \
+ *     [--work-root /short/existing/parent] [--keep-homes] [--no-lock] [--skip-sleep]
+ */
+import {
+  acquireRunLock,
+  createRunRoot,
+  settleRun,
+} from "./lib/native-perf-ownership.ts";
+import { portIsClosed, verifiedResponder } from "./lib/native-perf-probes.ts";
 
 type Env = Record<string, string>;
 
@@ -222,16 +225,38 @@ function resolveExecutables(): {
 }
 
 const { hackBin, nativeTool } = resolveExecutables();
-const runId = randomBytes(3).toString("hex");
+const runId = randomBytes(12).toString("hex");
 const outDir = resolve(
   values.out ?? join(REPO_ROOT, `.hack-local/runs/native-perf-${runId}`)
 );
 // Keep the isolated home root very short and free of symlink components (`/tmp` -> `/private/tmp` on macOS)
 // so both macOS Unix sockets (<= 103 bytes) and native safe-home validation pass.
 const defaultTmpBase = process.platform === "darwin" ? "/private/tmp" : "/tmp";
-const workRoot = resolve(
-  values["work-root"] ?? `${defaultTmpBase}/hnp-${runId}`
-);
+const workParent = resolve(values["work-root"] ?? defaultTmpBase);
+let workRoot = join(workParent, "hnp-<exclusive-run>");
+const interrupted = new AbortController();
+let cleaningUp = false;
+const teardowns: (() => Promise<void>)[] = [];
+
+function checkpoint(): void {
+  if (!cleaningUp) {
+    interrupted.signal.throwIfAborted();
+  }
+}
+
+async function pause(ms: number): Promise<void> {
+  checkpoint();
+  await new Promise<void>((resolvePause) => {
+    const finish = () => {
+      clearTimeout(timer);
+      interrupted.signal.removeEventListener("abort", finish);
+      resolvePause();
+    };
+    const timer = setTimeout(finish, ms);
+    interrupted.signal.addEventListener("abort", finish, { once: true });
+  });
+  checkpoint();
+}
 
 const ALL_SHAPES: Record<ShapeId, ShapeSpec> = {
   "web-postgres": {
@@ -281,6 +306,9 @@ function listHostProcesses() {
     "-o",
     "pid=,rss=,time=,command=",
   ]);
+  if (result.exitCode !== 0) {
+    throw new Error("process inspection failed; ownership uncertain");
+  }
   return parsePsRows(result.stdout.toString());
 }
 
@@ -323,6 +351,7 @@ async function runCmd(opts: {
   readonly env: Env;
   readonly timeoutSeconds?: number;
 }): Promise<RunResult> {
+  checkpoint();
   const started = performance.now();
   const child = Bun.spawn([...opts.argv], {
     cwd: opts.cwd,
@@ -355,15 +384,20 @@ async function waitForLoadGate(label: string): Promise<number> {
     `load gate (${label}): load ${current} >= ${maxLoad}, waiting up to ${loadWaitSeconds}s`
   );
   while (performance.now() < deadline) {
-    await Bun.sleep(loadPollSeconds * 1000);
+    await pause(loadPollSeconds * 1000);
     current = load1();
     if (current < maxLoad) {
       log(`load gate (${label}): cleared at load ${current}`);
       return current;
     }
   }
-  log(`load gate (${label}): timed out with load ${current} >= ${maxLoad}`);
-  return current;
+  throw new Error(`load gate (${label}) timed out; measurement inconclusive`);
+}
+
+const responderBoots = new Map<number, string>();
+
+function responderIdentity(port: number): string {
+  return `${runId}-${port}`;
 }
 
 async function pollHttp200(opts: {
@@ -371,13 +405,25 @@ async function pollHttp200(opts: {
   readonly startedMs: number;
   readonly timeoutSeconds?: number;
   readonly signal?: AbortSignal;
+  readonly previousBoot?: string;
 }): Promise<number | null> {
   const deadline = performance.now() + (opts.timeoutSeconds ?? 180) * 1000;
   const url = `http://127.0.0.1:${opts.port}/`;
   while (performance.now() < deadline && !opts.signal?.aborted) {
+    checkpoint();
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(1000) });
-      if (response.status === 200) {
+      const boot = response.headers.get("x-bench-boot");
+      if (
+        verifiedResponder({
+          status: response.status,
+          identity: response.headers.get("x-bench-identity"),
+          expected: responderIdentity(opts.port),
+          boot,
+          previousBoot: opts.previousBoot,
+        })
+      ) {
+        responderBoots.set(opts.port, boot ?? "");
         return (performance.now() - opts.startedMs) / 1000;
       }
     } catch {
@@ -386,7 +432,7 @@ async function pollHttp200(opts: {
     if (opts.signal?.aborted) {
       break;
     }
-    await Bun.sleep(25);
+    await pause(25);
   }
   return null;
 }
@@ -396,6 +442,9 @@ async function runUpAndPoll200(opts: {
   readonly timeoutSeconds?: number;
   readonly runUp: () => Promise<RunResult>;
 }): Promise<{ readonly res: RunResult; readonly first200: number | null }> {
+  if (!(await verifyPortClosed(opts.port))) {
+    throw new Error("endpoint already listening or closure uncertain");
+  }
   const startedMs = performance.now();
   const controller = new AbortController();
   const poll = pollHttp200({
@@ -403,24 +452,21 @@ async function runUpAndPoll200(opts: {
     startedMs,
     timeoutSeconds: opts.timeoutSeconds ?? 180,
     signal: controller.signal,
-  });
-  const res = await opts.runUp();
-  if (res.exitCode !== 0) {
+  }).catch(() => null);
+  try {
+    const res = await opts.runUp();
+    if (res.exitCode !== 0) {
+      controller.abort();
+    }
+    const first200 = await poll;
+    return { res, first200 };
+  } finally {
     controller.abort();
+    await poll;
   }
-  const first200 = await poll;
-  return { res, first200 };
 }
 
-async function verifyPortClosed(port: number): Promise<boolean> {
-  const url = `http://127.0.0.1:${port}/`;
-  try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(1000) });
-    return response.status !== 200;
-  } catch {
-    return true;
-  }
-}
+const verifyPortClosed = portIsClosed;
 
 async function writeMarker(port: number, path: string): Promise<string | null> {
   const token = randomBytes(12).toString("hex");
@@ -430,7 +476,9 @@ async function writeMarker(port: number, path: string): Promise<string | null> {
       body: token,
       signal: AbortSignal.timeout(5000),
     });
-    return response.ok ? token : null;
+    return response.ok && (await verifyMarker(port, path, token))
+      ? token
+      : null;
   } catch {
     return null;
   }
@@ -449,54 +497,17 @@ async function verifyMarker(
       return false;
     }
     const body = await response.text();
-    return body.includes(expected);
+    const parsed: unknown = JSON.parse(body);
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "tokens" in parsed &&
+      Array.isArray(parsed.tokens) &&
+      parsed.tokens.includes(expected)
+    );
   } catch {
     return false;
   }
-}
-
-// --- Lock management ---------------------------------------------------------
-
-let ownedLockPath: string | null = null;
-
-function acquireBenchLock(): void {
-  if (noLock) {
-    return;
-  }
-  mkdirSync(dirname(lockFile), { recursive: true });
-  try {
-    const fd = openSync(lockFile, "wx", 0o600);
-    const body = [
-      `owner: benchmark-native-perf (${hostname()})`,
-      `purpose: native-vs-compose matched benchmark (${selectedShapes.join(",")})`,
-      `time: ${new Date().toISOString()}`,
-      `pid: ${process.pid}`,
-      "",
-    ].join("\n");
-    writeSync(fd, body);
-    closeSync(fd);
-    ownedLockPath = lockFile;
-  } catch (error) {
-    const holder = existsSync(lockFile)
-      ? readFileSync(lockFile, "utf8").trim()
-      : String(error);
-    fail(`native-bench lock is held (${lockFile}):\n${holder}`);
-  }
-}
-
-function releaseBenchLock(): void {
-  if (!ownedLockPath) {
-    return;
-  }
-  try {
-    const content = readFileSync(ownedLockPath, "utf8");
-    if (content.includes(`pid: ${process.pid}`)) {
-      rmSync(ownedLockPath, { force: true });
-    }
-  } catch {
-    // Ignore already removed lock.
-  }
-  ownedLockPath = null;
 }
 
 // --- Process & Memory sampling -----------------------------------------------
@@ -608,7 +619,7 @@ async function measureMemoryWindow(opts: {
   readonly intervalSec?: number;
 }): Promise<MemoryWindowSummary> {
   if (opts.settleSec > 0) {
-    await Bun.sleep(opts.settleSec * 1000);
+    await pause(opts.settleSec * 1000);
   }
   const intervalSec = opts.intervalSec ?? 5;
   const started = performance.now();
@@ -621,7 +632,7 @@ async function measureMemoryWindow(opts: {
   points.push(first);
 
   while ((performance.now() - started) / 1000 < opts.windowSec) {
-    await Bun.sleep(intervalSec * 1000);
+    await pause(intervalSec * 1000);
     points.push(
       snapshotLaneProcesses({
         engine: opts.engine,
@@ -787,6 +798,34 @@ function prepareProjectCopy(opts: {
   mkdirSync(opts.destDir, { recursive: true });
   cpSync(opts.spec.sourceDir, opts.destDir, { recursive: true });
 
+  const serverPath = join(
+    opts.destDir,
+    opts.spec.id === "web-postgres" ? "src/server.ts" : "web/server.ts"
+  );
+  let originalServer = readFileSync(serverPath, "utf8");
+  if (opts.spec.id === "multi-service") {
+    originalServer = originalServer
+      .replace("Bun.serve({", "export default {")
+      .replace("\n});", "\n};");
+  }
+  const originalPath = join(dirname(serverPath), "benchmark-original.ts");
+  writeFileSync(originalPath, originalServer);
+  writeFileSync(
+    serverPath,
+    [
+      'import original from "./benchmark-original.ts";',
+      "const boot = crypto.randomUUID();",
+      "export default { ...original, async fetch(request: Request) {",
+      "  const response = await original.fetch(request);",
+      "  const headers = new Headers(response.headers);",
+      `  headers.set("x-bench-identity", ${JSON.stringify(responderIdentity(opts.loopbackPort))});`,
+      '  headers.set("x-bench-boot", boot);',
+      "  return new Response(response.body, { status: response.status, headers });",
+      "} };",
+      "",
+    ].join("\n")
+  );
+
   // Rename the project identically on both lanes so neither collides with user projects.
   const composePath = join(opts.destDir, ".hack/docker-compose.yml");
   const hackConfigPath = join(opts.destDir, ".hack/hack.config.json");
@@ -901,7 +940,7 @@ function makeSample(opts: {
   readonly loadAfter: number;
   readonly first200Seconds?: number | null;
 }): CommandSample {
-  return {
+  const sample: CommandSample = {
     pair: opts.pair,
     engine: opts.engine,
     command: opts.command,
@@ -920,11 +959,13 @@ function makeSample(opts: {
       opts.result.cpuSeconds === null ? null : round(opts.result.cpuSeconds, 3),
     loadBefore: opts.loadBefore,
     loadAfter: opts.loadAfter,
-    flagged: Math.max(opts.loadBefore, opts.loadAfter) > maxLoad,
+    flagged: Math.max(opts.loadBefore, opts.loadAfter) >= maxLoad,
     ...(opts.result.exitCode === 0
       ? {}
       : { detail: opts.result.stderr.slice(-400) }),
   };
+  appendFileSync(join(outDir, "samples.jsonl"), `${JSON.stringify(sample)}\n`);
+  return sample;
 }
 
 type ShapeRunners = {
@@ -969,8 +1010,13 @@ async function runNativePairArm(opts: {
     runUp: () => hk(upArgs, undefined, 300),
   });
   const markerOk =
-    !(spec.markerPath && opts.activeMarker) ||
-    (await verifyMarker(spec.nativePort, spec.markerPath, opts.activeMarker));
+    !spec.markerPath ||
+    (opts.activeMarker !== null &&
+      (await verifyMarker(
+        spec.nativePort,
+        spec.markerPath,
+        opts.activeMarker
+      )));
   samples.push(
     makeSample({
       pair: pairNum,
@@ -1040,20 +1086,27 @@ async function runNativePairArm(opts: {
   );
 
   const rstLoad0 = load1();
+  const previousBoot = responderBoots.get(spec.nativePort);
   const rstT0 = performance.now();
   const rstRes = await hk(
     ["restart", "--path", nativeProject, "--json"],
     undefined,
     300
   );
-  const rst200 = await pollHttp200({ port: spec.nativePort, startedMs: rstT0 });
+  const rst200 = previousBoot
+    ? await pollHttp200({
+        port: spec.nativePort,
+        startedMs: rstT0,
+        previousBoot,
+      })
+    : null;
   samples.push(
     makeSample({
       pair: pairNum,
       engine: "native",
       command: "restart",
       result: rstRes,
-      ok: rstRes.exitCode === 0 && rst200 !== null,
+      ok: rstRes.exitCode === 0,
       loadBefore: rstLoad0,
       loadAfter: load1(),
       first200Seconds: rst200,
@@ -1098,8 +1151,13 @@ async function runComposePairArm(opts: {
     runUp: () => dc(["up", "-d"], 300),
   });
   const markerOk =
-    !(spec.markerPath && opts.activeMarker) ||
-    (await verifyMarker(spec.composePort, spec.markerPath, opts.activeMarker));
+    !spec.markerPath ||
+    (opts.activeMarker !== null &&
+      (await verifyMarker(
+        spec.composePort,
+        spec.markerPath,
+        opts.activeMarker
+      )));
   samples.push(
     makeSample({
       pair: pairNum,
@@ -1169,19 +1227,23 @@ async function runComposePairArm(opts: {
   );
 
   const rstLoad0 = load1();
+  const previousBoot = responderBoots.get(spec.composePort);
   const rstT0 = performance.now();
   const rstRes = await dc(["restart"], 300);
-  const rst200 = await pollHttp200({
-    port: spec.composePort,
-    startedMs: rstT0,
-  });
+  const rst200 = previousBoot
+    ? await pollHttp200({
+        port: spec.composePort,
+        startedMs: rstT0,
+        previousBoot,
+      })
+    : null;
   samples.push(
     makeSample({
       pair: pairNum,
       engine: "compose",
       command: "restart",
       result: rstRes,
-      ok: rstRes.exitCode === 0 && rst200 !== null,
+      ok: rstRes.exitCode === 0,
       loadBefore: rstLoad0,
       loadAfter: load1(),
       first200Seconds: rst200,
@@ -1220,7 +1282,7 @@ async function runSleepWakeCycles(
   }
   const { spec, nativeProject, hk } = runners;
   await hk(["up", "-d", "--path", nativeProject], undefined, 300);
-  await Bun.sleep(2000);
+  await pause(2000);
   for (let i = 1; i <= sleepRuns; i += 1) {
     await waitForLoadGate(`${spec.id} sleep/wake ${i}`);
     const slLoad0 = load1();
@@ -1235,12 +1297,12 @@ async function runSleepWakeCycles(
         engine: "native",
         command: "sleep",
         result: slRes,
-        ok: slRes.exitCode === 0,
+        ok: slRes.exitCode === 0 && (await verifyPortClosed(spec.nativePort)),
         loadBefore: slLoad0,
         loadAfter: load1(),
       })
     );
-    await Bun.sleep(2000);
+    await pause(2000);
     const wkLoad0 = load1();
     const { res: wkRes, first200: wk200 } = await runUpAndPoll200({
       port: spec.nativePort,
@@ -1288,12 +1350,12 @@ async function runStoppedPoolCycles(
         engine: "native",
         command: "pool-stop",
         result: stopRes,
-        ok: stopRes.exitCode === 0,
+        ok: stopRes.exitCode === 0 && (await verifyPortClosed(spec.nativePort)),
         loadBefore: stopLoad0,
         loadAfter: load1(),
       })
     );
-    await Bun.sleep(3000);
+    await pause(3000);
     await waitForLoadGate(`${spec.id} stopped-pool ${i}`);
     const upLoad0 = load1();
     const { res: upRes, first200: up200 } = await runUpAndPoll200({
@@ -1318,27 +1380,6 @@ async function runStoppedPoolCycles(
     );
     await hk(["down", "--path", nativeProject], undefined, 180);
   }
-}
-
-function summarizeCommandSamples(
-  samples: readonly CommandSample[],
-  engine: BenchEngine,
-  command: string,
-  useFirst200 = false
-) {
-  const admitted = samples.filter(
-    (s) => s.engine === engine && s.command === command && s.ok && !s.flagged
-  );
-  const fallback = samples.filter(
-    (s) => s.engine === engine && s.command === command && s.ok
-  );
-  const source = admitted.length > 0 ? admitted : fallback;
-  const nums = source
-    .map((r) =>
-      useFirst200 ? (r.first200Seconds ?? r.wallSeconds) : r.wallSeconds
-    )
-    .filter((v): v is number => v !== null && Number.isFinite(v));
-  return summarizeNumbers(nums);
 }
 
 function buildShapeComparisonRows(opts: {
@@ -1377,7 +1418,8 @@ function buildShapeComparisonRows(opts: {
     timeRow("`ps`", "ps"),
     timeRow("`exec` (`true`)", "exec"),
     timeRow("`logs` (`--no-follow --tail 50`)", "logs"),
-    timeRow("`restart` -> HTTP 200", "restart", true),
+    timeRow("`restart` command return", "restart"),
+    timeRow("`restart` -> verified new application boot", "restart", true),
     timeRow("`down`", "down"),
     {
       metric: "Sleep / Wake -> HTTP 200 (native)",
@@ -1397,22 +1439,22 @@ function buildShapeComparisonRows(opts: {
       metric: "Idle VM memory, project up (phys_footprint)",
       nativeText: formatBytes(opts.nativeIdleProjectMem.medianFootprintBytes),
       composeText: `${formatBytes(opts.composeIdleProjectMem.medianFootprintBytes)} (shared VM)`,
-      nativeValue: opts.nativeIdleProjectMem.medianFootprintBytes,
-      composeValue: opts.composeIdleProjectMem.medianFootprintBytes,
+      nativeValue: null,
+      composeValue: null,
     },
     {
       metric: "Idle VM memory, project up (resident RSS)",
       nativeText: formatBytes(opts.nativeIdleProjectMem.medianRssBytes),
       composeText: `${formatBytes(opts.composeIdleProjectMem.medianRssBytes)} (shared VM)`,
-      nativeValue: opts.nativeIdleProjectMem.medianRssBytes,
-      composeValue: opts.composeIdleProjectMem.medianRssBytes,
+      nativeValue: null,
+      composeValue: null,
     },
     {
       metric: "Peak VM memory during dev loop (phys_footprint)",
       nativeText: formatBytes(opts.nativePeakFp || null),
       composeText: `${formatBytes(opts.composePeakFp || null)} (shared VM)`,
-      nativeValue: opts.nativePeakFp || null,
-      composeValue: opts.composePeakFp || null,
+      nativeValue: null,
+      composeValue: null,
     },
     {
       metric: "Idle VM memory, pool only after down (footprint / RSS)",
@@ -1431,23 +1473,22 @@ function buildShapeComparisonRows(opts: {
         opts.composeIdleProjectMem.cpuPercentOfOneCore === null
           ? "n/a"
           : `${opts.composeIdleProjectMem.cpuPercentOfOneCore.toFixed(1)}% (shared VM)`,
-      nativeValue: opts.nativeIdleProjectMem.cpuPercentOfOneCore,
-      composeValue: opts.composeIdleProjectMem.cpuPercentOfOneCore,
+      nativeValue: null,
+      composeValue: null,
     },
     {
       metric: `Active dev-loop VM CPU (${pairs} alternating pairs)`,
       nativeText: formatSeconds(opts.activeLoopCpuNative),
       composeText: `${formatSeconds(opts.activeLoopCpuCompose)} (shared VM)`,
-      nativeValue: opts.activeLoopCpuNative,
-      composeValue: opts.activeLoopCpuCompose,
+      nativeValue: null,
+      composeValue: null,
     },
     {
       metric: "Host disk allocated (total home / images+project)",
       nativeText: `${formatBytes(opts.nativeDisk.totalBytes)} (prov ${formatBytes(opts.nativeDisk.providersBytes)}, art ${formatBytes(opts.nativeDisk.artifactsBytes)}, vm ${formatBytes(opts.nativeDisk.vmDisksBytes)})`,
       composeText: `${formatBytes(opts.composeDisk.totalBytes)} (OrbStack VM ${formatBytes(opts.composeDisk.vmDisksBytes)})`,
-      nativeValue: opts.nativeDisk.totalBytes,
-      composeValue:
-        opts.composeDisk.vmDisksBytes ?? opts.composeDisk.totalBytes,
+      nativeValue: null,
+      composeValue: null,
     },
   ];
 }
@@ -1509,7 +1550,7 @@ async function runAlternatingPairs(opts: {
     const pairNum = idx + 1;
     for (const engine of schedule[idx] ?? ["native", "compose"]) {
       await waitForLoadGate(`${spec.id} pair ${pairNum} ${engine}`);
-      await Bun.sleep(2000);
+      await pause(2000);
       if (engine === "native") {
         const peak = await runNativePairArm({
           runners,
@@ -1638,6 +1679,7 @@ async function runFirstStartArm(opts: {
 }
 
 async function runShapeBenchmark(spec: ShapeSpec) {
+  checkpoint();
   log(`=== Starting shape: ${spec.label} ===`);
   const shapeOut = join(outDir, spec.id);
   mkdirSync(shapeOut, { recursive: true });
@@ -1740,47 +1782,48 @@ async function runShapeBenchmark(spec: ShapeSpec) {
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
-  const preExistingImages = new Set(
-    composeImages.filter(
-      (image) =>
-        Bun.spawnSync(["docker", "image", "inspect", image], {
-          env: composeEnv,
-        }).exitCode === 0
-    )
-  );
-
   const samples: CommandSample[] = [];
-  const cleanupShape = async (): Promise<void> => {
-    log(`cleaning up ${spec.id}...`);
-    await runCmd({
-      argv: [
-        "docker",
-        "compose",
-        ...composeFiles,
-        "down",
-        "-v",
-        "--remove-orphans",
-        "--rmi",
-        "local",
-      ],
-      cwd: composeProject,
-      env: composeEnv,
-      timeoutSeconds: 120,
-    }).catch(() => undefined);
-    for (const image of composeImages) {
-      if (!preExistingImages.has(image)) {
-        Bun.spawnSync(["docker", "image", "rm", image], { env: composeEnv });
+  let teardown: Promise<void> | undefined;
+  const cleanupShape = (): Promise<void> =>
+    (teardown ??= (async () => {
+      const stops = [
+        () =>
+          runCmd({
+            argv: [
+              "docker",
+              "compose",
+              ...composeFiles,
+              "down",
+              "-v",
+              "--remove-orphans",
+            ],
+            cwd: composeProject,
+            env: composeEnv,
+            timeoutSeconds: 120,
+          }),
+        () => hk(["down", "--path", nativeProject], undefined, 120),
+        () => nTool(["runtime", "down", "--json"], 120),
+      ];
+      const results: PromiseSettledResult<RunResult>[] = [];
+      for (const stop of stops) {
+        results.push(
+          ...(await Promise.allSettled([Promise.resolve().then(stop)]))
+        );
       }
-    }
-    await hk(["down", "--path", nativeProject], undefined, 120).catch(
-      () => undefined
-    );
-    await nTool(["runtime", "down", "--json"], 120).catch(() => undefined);
-    if (!keepHomes) {
-      rmSync(nativeRoot, { recursive: true, force: true });
-      rmSync(composeRoot, { recursive: true, force: true });
-    }
-  };
+      if (
+        results.some((r) => r.status === "rejected" || r.value.exitCode !== 0)
+      ) {
+        throw new Error("teardown command failed; retaining run state");
+      }
+      if (
+        listHostProcesses().some((row) => row.command.includes(nativeRoot)) ||
+        !(await verifyPortClosed(spec.nativePort)) ||
+        !(await verifyPortClosed(spec.composePort))
+      ) {
+        throw new Error("process or endpoint remains; retaining run state");
+      }
+    })());
+  teardowns.push(cleanupShape);
 
   try {
     await runNativeSetupIfRequested(spec, hk);
@@ -1898,7 +1941,12 @@ async function runShapeBenchmark(spec: ShapeSpec) {
       markdown,
     };
   } finally {
-    await cleanupShape();
+    cleaningUp = true;
+    try {
+      await cleanupShape();
+    } finally {
+      cleaningUp = false;
+    }
   }
 }
 
@@ -1936,6 +1984,7 @@ async function main(): Promise<void> {
       lockFile: noLock ? null : lockFile,
       outDir,
       workRoot,
+      workParent,
       schedule: buildAlternatingSchedule(pairs),
     },
   };
@@ -1958,16 +2007,18 @@ async function main(): Promise<void> {
   }
 
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
-  acquireBenchLock();
-
+  const lock = noLock ? null : acquireRunLock(lockFile);
+  let ownedRoot: ReturnType<typeof createRunRoot> | null = null;
   const onSignal = (): void => {
-    releaseBenchLock();
-    process.exit(130);
+    interrupted.abort(new Error("benchmark interrupted"));
+    process.exitCode = 130;
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
   try {
+    ownedRoot = createRunRoot(workParent);
+    workRoot = ownedRoot.path;
     const hackVersion = Bun.spawnSync([hackBin, "--version"])
       .stdout.toString()
       .trim()
@@ -1988,10 +2039,16 @@ async function main(): Promise<void> {
     const shapeResults: Awaited<ReturnType<typeof runShapeBenchmark>>[] = [];
     for (const shapeId of selectedShapes) {
       shapeResults.push(await runShapeBenchmark(ALL_SHAPES[shapeId]));
+      checkpoint();
     }
 
     const reportJson = {
       ...plan,
+      config: { ...plan.config, workRoot },
+      limitations: [
+        "Shared Compose VM and native home CPU, memory and disk boundaries are incompatible; resource ratios are inconclusive.",
+        "Readiness requires the isolated responder identity and restart requires a different application boot; missing evidence is inconclusive.",
+      ],
       dryRun: false,
       versions: { hackVersion, dockerVersion, composeVersion },
       completedAt: new Date().toISOString(),
@@ -2010,12 +2067,33 @@ async function main(): Promise<void> {
       `- **Docker / Compose:** \`${dockerVersion || "unknown"}\` / \`${composeVersion || "unknown"}\` (context \`${dockerContext}\`)`,
       `- **Load gate:** 1-minute load < ${maxLoad}; alternating ABBA pairs (${pairs} per shape)`,
       "",
+      "Resource observations use incompatible native-home and shared-VM boundaries. Ratios are inconclusive; shared images and caches are retained.",
+      "",
       ...shapeResults.map((r) => r.markdown),
     ].join("\n");
     writeFileSync(join(outDir, "REPORT.md"), `${reportMd}\n`);
     process.stdout.write(`${join(outDir, "REPORT.md")}\n`);
+  } catch (error) {
+    writeFileSync(
+      join(outDir, "inconclusive.json"),
+      `${JSON.stringify({ status: "inconclusive", workRoot, interrupted: interrupted.signal.aborted })}\n`
+    );
+    throw error;
   } finally {
-    releaseBenchLock();
+    // Commands already in flight are awaited before control reaches this point.
+    // Signals stop new work; teardown itself must run to completion.
+    cleaningUp = true;
+    await settleRun({
+      teardowns,
+      removeState: () => {
+        if (!keepHomes) {
+          ownedRoot?.remove();
+        }
+      },
+      releaseLock: () => lock?.release(),
+    });
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
 }
 

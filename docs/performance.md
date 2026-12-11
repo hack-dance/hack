@@ -48,6 +48,30 @@ executable build and engine load.
 
 ## Runtime footprint benchmark
 
+### Matched native and Compose harness
+
+`scripts/benchmark-native-perf.ts --dry-run` prints its plan without creating
+runtime state. A real run needs a dedicated native slot. `--work-root` names an
+existing short **parent** directory: the harness exclusively creates a new
+`hnp-*` child and never reuses the parent's existing project or home directories.
+The default parent is the system temporary directory, canonicalized for sockets.
+
+On interruption it stops starting work, awaits in-flight commands, and attempts
+every registered teardown before deleting owned state and releasing the exact
+lock it created. Failed teardown, uncertain process inspection, or an endpoint
+that still accepts TCP connections retains state and the lock for manual recovery.
+Inspect the retained run and finish its teardown before removing its lock. Shared
+Docker image tags and build caches are retained, even after an inspect failure.
+`--keep-homes` retains successfully stopped state as well.
+
+Readiness requires HTTP 200 from the identity installed in the isolated fixture.
+Restart command return is separate from a verified response from a new application
+boot. Missing marker readback, old responders, timeouts and load-gate failures
+cannot qualify a successful readiness sample. Flagged samples are never used as
+a fallback. JSON keeps the `hack-native-perf-matched/1` schema and raw samples;
+missing readiness stays null. Shared Compose VM disk, CPU and memory observations
+have different boundaries from a native home, so their ratios are inconclusive.
+
 `scripts/benchmark-runtime-footprint.ts` runs one project on one backend and records
 what a developer waits for and what the runtime holds while idle. Run it once per
 backend with the same CLI build, alternating backends, and compare the result files.

@@ -376,3 +376,18 @@ export function renderComparisonTable(opts: {
   lines.push("");
   return lines.join("\n");
 }
+
+export function summarizeCommandSamples(
+  samples: readonly CommandSample[],
+  engine: BenchEngine,
+  command: string,
+  useFirst200 = false
+) {
+  const admitted = samples.filter(
+    (s) => s.engine === engine && s.command === command && s.ok && !s.flagged
+  );
+  const nums = admitted
+    .map((r) => (useFirst200 ? (r.first200Seconds ?? null) : r.wallSeconds))
+    .filter((v): v is number => v !== null && Number.isFinite(v));
+  return summarizeNumbers(nums);
+}

@@ -1,0 +1,257 @@
+import { describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  type CommandSample,
+  summarizeCommandSamples,
+} from "../scripts/lib/native-perf-bench.ts";
+import {
+  acquireRunLock,
+  createRunRoot,
+  settleRun,
+} from "../scripts/lib/native-perf-ownership.ts";
+import {
+  portIsClosed,
+  verifiedResponder,
+} from "../scripts/lib/native-perf-probes.ts";
+
+describe("benchmark ownership and evidence", () => {
+  test("flagged and missing readiness samples never become successful timing fallbacks", () => {
+    const sample: CommandSample = {
+      pair: 1,
+      engine: "native",
+      command: "restart",
+      ok: true,
+      flagged: true,
+      exitCode: 0,
+      wallSeconds: 0.1,
+      first200Seconds: null,
+      cliCpuSeconds: 0,
+      loadBefore: 100,
+      loadAfter: 100,
+    };
+    expect(summarizeCommandSamples([sample], "native", "restart").n).toBe(0);
+    const unflagged = { ...sample, flagged: false };
+    expect(
+      summarizeCommandSamples([unflagged], "native", "restart").median
+    ).toBe(0.1);
+    expect(
+      summarizeCommandSamples([unflagged], "native", "restart", true).n
+    ).toBe(0);
+  });
+
+  test("exclusive roots preserve existing children and reject replaced locks", async () => {
+    const parent = mkdtempSync(
+      join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
+    );
+    try {
+      mkdirSync(join(parent, "wp"));
+      writeFileSync(join(parent, "wp/sentinel"), "keep");
+      const root = createRunRoot(parent);
+      const other = createRunRoot(parent);
+      expect(root.path).not.toBe(other.path);
+      const lockPath = join(parent, "lock");
+      const lock = acquireRunLock(lockPath);
+      renameSync(lockPath, join(parent, "original-lock"));
+      writeFileSync(lockPath, `foreign pid: ${process.pid}`);
+      expect(() => lock.release()).toThrow("ownership changed");
+      expect(readFileSync(lockPath, "utf8")).toContain("foreign");
+      await settleRun({
+        teardowns: [],
+        removeState: root.remove,
+        releaseLock: () => {},
+      });
+      expect(existsSync(other.path)).toBe(true);
+      expect(readFileSync(join(parent, "wp/sentinel"), "utf8")).toBe("keep");
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  test("failed teardown attempts remaining work and retains state and lock", async () => {
+    const calls: string[] = [];
+    await expect(
+      settleRun({
+        teardowns: [
+          async () => {
+            calls.push("failed");
+            throw new Error("fake engine failure");
+          },
+          async () => {
+            calls.push("settled");
+          },
+        ],
+        removeState: () => {
+          calls.push("remove");
+        },
+        releaseLock: () => {
+          calls.push("release");
+        },
+      })
+    ).rejects.toThrow("retained");
+    expect(calls).toEqual(["failed", "settled"]);
+  });
+
+  test("non-200 listeners and hung responders do not prove closure", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => new Response("wrong", { status: 503 }),
+    });
+    const port = server.port;
+    if (!port) {
+      throw new Error("missing test port");
+    }
+    try {
+      expect(await portIsClosed(port)).toBe(false);
+    } finally {
+      await server.stop(true);
+    }
+    expect(await portIsClosed(port)).toBe(true);
+  });
+
+  test("readiness rejects wrong identity, missing evidence and the old boot", () => {
+    const valid = {
+      status: 200,
+      identity: "owned",
+      expected: "owned",
+      boot: "new",
+      previousBoot: "old",
+    };
+    expect(verifiedResponder(valid)).toBe(true);
+    for (const change of [
+      { status: 503 },
+      { identity: "other" },
+      { boot: null },
+      { boot: "old" },
+    ]) {
+      expect(verifiedResponder({ ...valid, ...change })).toBe(false);
+    }
+  });
+});
+
+for (const scenario of ["failure", "teardown-failure", "signal"] as const) {
+  test(`real harness with fake engines: ${scenario}, sentinel preservation and lock ordering`, async () => {
+    const parent = mkdtempSync(
+      join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
+    );
+    try {
+      const events = join(parent, "events");
+      const lock = join(parent, "lock");
+      for (const child of [
+        "wp",
+        "ms",
+        "web-postgres-compose",
+        "multi-service-compose",
+      ]) {
+        mkdirSync(join(parent, child));
+        writeFileSync(join(parent, child, "sentinel"), "preserve");
+      }
+      const bin = join(parent, "bin");
+      mkdirSync(bin);
+      const fake = join(bin, "fake");
+      writeFileSync(
+        fake,
+        `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+const record = (s) => appendFileSync(${JSON.stringify(events)}, s + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+if (args.includes("up")) {
+  record("up");
+  if (${JSON.stringify(scenario)} === "signal") { process.kill(process.ppid, "SIGTERM"); await Bun.sleep(100); record("up settled"); }
+  process.exit(1);
+}
+if (args.includes("down")) { record("down"); process.exit(${scenario === "teardown-failure" ? 1 : 0}); }
+if (args.includes("--version")) console.log("fake");
+`
+      );
+      chmodSync(fake, 0o700);
+      const docker = join(bin, "docker");
+      writeFileSync(
+        docker,
+        `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(events)}, "docker " + args.join(" ") + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+if (args.includes("--images")) console.log("shared:tag");
+if (args.includes("inspect")) process.exit(1);
+`
+      );
+      chmodSync(docker, 0o700);
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          resolve(import.meta.dir, "../scripts/benchmark-native-perf.ts"),
+          "--hack",
+          fake,
+          "--native-tool",
+          fake,
+          "--work-root",
+          parent,
+          "--out",
+          join(parent, "out"),
+          "--lock-file",
+          lock,
+          "--allow-existing-vm",
+          "--shape",
+          "web-postgres",
+          "--max-load",
+          "100000",
+        ],
+        {
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 15_000,
+        }
+      );
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(exitCode).not.toBe(0);
+      expect(stderr).not.toContain("command not found");
+      const log = readFileSync(events, "utf8");
+      expect(log).toContain("down lock=true");
+      expect(log).not.toContain("image rm");
+      expect(log).not.toContain("--rmi");
+      if (scenario === "signal") {
+        expect(log.indexOf("up settled lock=true")).toBeLessThan(
+          log.indexOf("down lock=true")
+        );
+        expect(log).toContain("up settled lock=true");
+      }
+      expect(existsSync(lock)).toBe(scenario === "teardown-failure");
+      const retained = readdirSync(parent).filter((name) =>
+        name.startsWith("hnp-")
+      );
+      expect(retained.length).toBe(scenario === "teardown-failure" ? 1 : 0);
+      expect(
+        JSON.parse(readFileSync(join(parent, "out/inconclusive.json"), "utf8"))
+          .status
+      ).toBe("inconclusive");
+      for (const name of [
+        "wp",
+        "ms",
+        "web-postgres-compose",
+        "multi-service-compose",
+      ]) {
+        expect(readFileSync(join(parent, name, "sentinel"), "utf8")).toBe(
+          "preserve"
+        );
+      }
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  }, 20_000);
+}

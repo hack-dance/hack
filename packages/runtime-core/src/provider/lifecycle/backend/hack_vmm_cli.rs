@@ -729,17 +729,46 @@ impl VmBackend for HackVmmCli<'_> {
     }
 
     fn delete_forced(&self) -> Result<(), CandidateError> {
-        let args = vec![
-            "machine".to_owned(),
-            "delete".to_owned(),
-            "--root".to_owned(),
-            vmm_root(self.candidate).display().to_string(),
-            "--name".to_owned(),
-            self.owner.machine.clone(),
-            "--force".to_owned(),
-            "--json".to_owned(),
-        ];
-        self.invoke(&args).map(drop)
+        let machine_json = vmm_root(self.candidate)
+            .join("machines")
+            .join(&self.owner.machine)
+            .join("machine.json");
+        let has_vmm_record = match fs::symlink_metadata(&machine_json) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => true,
+            Ok(_) => {
+                return Err(CandidateError::new(
+                    "provider_config_invalid",
+                    "Machine record must be a regular non-symlink file.",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(state::io(error)),
+        };
+        if has_vmm_record {
+            let args = vec![
+                "machine".to_owned(),
+                "delete".to_owned(),
+                "--root".to_owned(),
+                vmm_root(self.candidate).display().to_string(),
+                "--name".to_owned(),
+                self.owner.machine.clone(),
+                "--force".to_owned(),
+                "--json".to_owned(),
+            ];
+            self.invoke(&args).map(drop)?;
+        }
+        // Clean up any pre-Phase-3 (`next.36`) legacy SmolVM database record left by an
+        // interrupted first `up` before `owner.created` was persisted (HACK-3388).
+        if smolvm_database_path(self.candidate)
+            .try_exists()
+            .map_err(state::io)?
+        {
+            crate::provider::config_audit::delete_legacy_machine_record(
+                self.candidate,
+                self.owner,
+            )?;
+        }
+        Ok(())
     }
 
     fn enable_translation(&self) -> Result<(), CandidateError> {

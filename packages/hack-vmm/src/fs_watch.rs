@@ -79,6 +79,14 @@ const BURST_COOLDOWN: Duration = Duration::from_millis(250);
 /// Per-RPC timeout for `InvalidatePaths` delivery (generous enough to survive host CPU bursts).
 const AGENT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Proactive host-side idle timeout for a persistent `agent.sock` watch session.
+///
+/// Strictly shorter than the guest `hack-vm-agent` 5-minute safety cap so the host closes
+/// idle sessions cleanly before the guest timer fires — avoiding a 2 s `AGENT_RPC_TIMEOUT`
+/// wait on the next edit even if a vsock-to-Unix proxy delays propagating guest close.
+/// After closing, the dispatch loop blocks in `rx.recv()` with zero idle wakeups.
+const HOST_PERSISTENT_IDLE_TIMEOUT: Duration = Duration::from_secs(4 * 60);
+
 /// Maximum connect/negotiate/flush attempts per edit burst before dropping.
 const MAX_FLUSH_ATTEMPTS: usize = 3;
 
@@ -135,15 +143,19 @@ struct SkipRule {
 }
 
 impl SkipRule {
-    fn matches(&self, parts: &[&str]) -> bool {
+    /// Matches a path prefix `prefix` at its exact leaf depth (gitignore semantics).
+    fn matches_exact(&self, prefix: &[&str]) -> bool {
+        let Some(&leaf) = prefix.last() else {
+            return false;
+        };
         match &self.matcher {
-            SkipMatcher::Segment(seg) => parts.iter().any(|part| *part == seg),
-            SkipMatcher::Prefix(prefix) => {
-                parts.len() >= prefix.len()
-                    && prefix
+            SkipMatcher::Segment(seg) => leaf == seg,
+            SkipMatcher::Prefix(expected) => {
+                prefix.len() == expected.len()
+                    && expected
                         .iter()
-                        .zip(parts.iter())
-                        .all(|(expected, actual)| expected == actual)
+                        .zip(prefix.iter())
+                        .all(|(exp, actual)| exp == actual)
             }
         }
     }
@@ -151,8 +163,11 @@ impl SkipRule {
 
 /// Ordered per-share skip policy evaluated on top of [`IGNORED_PATH_SEGMENTS`].
 ///
-/// Rules are evaluated in order (defaults -> per-share `.hack/hot-reload-ignore` ->
-/// global `HACK_VMM_HOT_RELOAD_SKIP` env override); the last matching rule wins.
+/// Rules are evaluated ancestor-by-ancestor from root to leaf (gitignore semantics) in
+/// order (defaults -> per-share `.hack/hot-reload-ignore` -> global
+/// `HACK_VMM_HOT_RELOAD_SKIP` env override); the last matching rule at each depth wins.
+/// Once any ancestor directory is ignored, descendants under it stay ignored and cannot be
+/// re-included by a negated rule unless that ancestor itself is un-ignored first.
 /// Editor swap suffixes (`.swp`, `.swo`, `~`) and unsafe path components are always
 /// ignored regardless of custom rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -176,13 +191,20 @@ impl HotReloadSkipPolicy {
         if parts.iter().any(|seg| is_ignored_editor_temp_name(seg)) {
             return true;
         }
-        let mut ignored = parts.iter().any(|seg| IGNORED_PATH_SEGMENTS.contains(seg));
-        for rule in &self.rules {
-            if rule.matches(parts) {
-                ignored = !rule.negated;
+        for depth in 1..=parts.len() {
+            let prefix = &parts[..depth];
+            let leaf = prefix[depth - 1];
+            let mut ignored = IGNORED_PATH_SEGMENTS.contains(&leaf);
+            for rule in &self.rules {
+                if rule.matches_exact(prefix) {
+                    ignored = !rule.negated;
+                }
+            }
+            if ignored {
+                return true;
             }
         }
-        ignored
+        false
     }
 
     /// Normalize a relative path under a share root into the safe UTF-8 string required by
@@ -284,21 +306,138 @@ fn parse_skip_rules_csv(raw: &str) -> Vec<SkipRule> {
     rules
 }
 
-fn parse_skip_rules_lines(content: &str) -> Vec<SkipRule> {
-    let mut rules = Vec::new();
-    for line in content.lines() {
-        if rules.len() >= MAX_SKIP_RULES {
-            break;
+fn contains_inline_hash_comment(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    bytes
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_whitespace() && pair[1] == b'#')
+}
+
+fn format_line_preview(lines: &[usize]) -> String {
+    if lines.len() <= 5 {
+        lines
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let head = lines[..5]
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{head}, ...")
+    }
+}
+
+/// Returns the first strict ancestor path that is ignored under `policy` for a negated
+/// multi-segment prefix rule (e.g. `.cache` for `!.cache/generated`), meaning the negation
+/// can never match under gitignore semantics.
+fn blocked_ancestor_for_negation(policy: &HotReloadSkipPolicy, rule: &SkipRule) -> Option<String> {
+    if !rule.negated {
+        return None;
+    }
+    let SkipMatcher::Prefix(prefix) = &rule.matcher else {
+        return None;
+    };
+    if prefix.len() < 2 {
+        return None;
+    }
+    let parts: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    for depth in 1..parts.len() {
+        let ancestor = &parts[..depth];
+        let leaf = ancestor[depth - 1];
+        let mut ignored = IGNORED_PATH_SEGMENTS.contains(&leaf);
+        for candidate in &policy.rules {
+            if candidate.matches_exact(ancestor) {
+                ignored = !candidate.negated;
+            }
         }
-        let trimmed = line.trim();
+        if ignored {
+            return Some(ancestor.join("/"));
+        }
+    }
+    None
+}
+
+fn parse_skip_rules_lines_with_warnings(content: &str) -> (Vec<SkipRule>, Vec<String>) {
+    let mut rules = Vec::new();
+    let mut accepted_meta: Vec<(usize, String, SkipRule)> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut invalid_lines: Vec<usize> = Vec::new();
+    let mut inline_comment_lines: Vec<usize> = Vec::new();
+    let mut dropped_extra = 0usize;
+    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some(rule) = parse_skip_rule(trimmed) {
-            rules.push(rule);
+        if contains_inline_hash_comment(trimmed) {
+            inline_comment_lines.push(line_no);
+            continue;
+        }
+        match parse_skip_rule(trimmed) {
+            Some(rule) => {
+                if rules.len() < MAX_SKIP_RULES {
+                    accepted_meta.push((line_no, trimmed.to_owned(), rule.clone()));
+                    rules.push(rule);
+                } else {
+                    dropped_extra += 1;
+                }
+            }
+            None => {
+                invalid_lines.push(line_no);
+            }
         }
     }
-    rules
+
+    if !inline_comment_lines.is_empty() {
+        let preview = format_line_preview(&inline_comment_lines);
+        warnings.push(format!(
+            "{PROJECT_HOT_RELOAD_IGNORE_REL} skipped {} line(s) with inline # comments \
+             (line(s) {preview}; put # comments on their own line).",
+            inline_comment_lines.len()
+        ));
+    }
+    if !invalid_lines.is_empty() {
+        let preview = format_line_preview(&invalid_lines);
+        warnings.push(format!(
+            "{PROJECT_HOT_RELOAD_IGNORE_REL} skipped {} invalid rule(s) (line(s) {preview}; \
+             use literal folder names or share-relative paths with optional leading ! and no \
+             wildcards or ..).",
+            invalid_lines.len()
+        ));
+    }
+    if dropped_extra > 0 {
+        warnings.push(format!(
+            "{PROJECT_HOT_RELOAD_IGNORE_REL} has more than {MAX_SKIP_RULES} rules; \
+             {dropped_extra} extra rule(s) after the first {MAX_SKIP_RULES} were ignored."
+        ));
+    }
+
+    let policy = HotReloadSkipPolicy {
+        rules: rules.clone(),
+    };
+    for (line_no, raw, rule) in &accepted_meta {
+        if let Some(ancestor) = blocked_ancestor_for_negation(&policy, rule) {
+            let negate_example =
+                if ancestor.contains('/') || IGNORED_PATH_SEGMENTS.contains(&ancestor.as_str()) {
+                    format!("!{ancestor}")
+                } else {
+                    format!("!/{ancestor}")
+                };
+            warnings.push(format!(
+                "{PROJECT_HOT_RELOAD_IGNORE_REL} line {line_no} (\"{raw}\") has no effect \
+                 because parent directory \"{ancestor}\" is ignored; negate the parent first \
+                 (for example \"{negate_example}\")."
+            ));
+        }
+    }
+
+    (rules, warnings)
 }
 
 fn load_env_skip_rules() -> Vec<SkipRule> {
@@ -355,35 +494,90 @@ fn open_regular_file_nofollow(parent_fd: RawFd, name: &CStr) -> io::Result<fs::F
 }
 
 /// Safely load `<share_root>/.hack/hot-reload-ignore` without following symlinks and with
-/// a strict 64 KiB read bound. Missing, symlinked, or oversized files fall back cleanly to
-/// an empty rule list so watcher startup never fails.
-fn load_project_skip_rules(share_root: &Path) -> Vec<SkipRule> {
+/// a strict 64 KiB read bound, returning parsed rules plus any user-visible warnings for
+/// symlinked/non-regular, oversized, non-UTF-8, unreadable, invalid, or truncated files.
+/// Missing files produce no warning so watcher startup stays quiet by default.
+fn load_project_skip_rules_with_warnings(share_root: &Path) -> (Vec<SkipRule>, Vec<String>) {
     let Ok(root_dir) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(share_root)
     else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let Ok(hack_dir) = open_dir_nofollow(root_dir.as_raw_fd(), c".hack") else {
-        return Vec::new();
+    let hack_dir = match open_dir_nofollow(root_dir.as_raw_fd(), c".hack") {
+        Ok(fd) => fd,
+        Err(err) => {
+            if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOTDIR) {
+                return (Vec::new(), Vec::new());
+            }
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return (
+                    Vec::new(),
+                    vec![format!(
+                        "{PROJECT_HOT_RELOAD_IGNORE_REL} was ignored because .hack is a symlink."
+                    )],
+                );
+            }
+            return (Vec::new(), Vec::new());
+        }
     };
-    let Ok(file) = open_regular_file_nofollow(hack_dir.as_raw_fd(), c"hot-reload-ignore") else {
-        return Vec::new();
+    let file = match open_regular_file_nofollow(hack_dir.as_raw_fd(), c"hot-reload-ignore") {
+        Ok(file) => file,
+        Err(err) => {
+            if err.kind() == io::ErrorKind::NotFound {
+                return (Vec::new(), Vec::new());
+            }
+            let message = if err.raw_os_error() == Some(libc::ELOOP)
+                || err.kind() == io::ErrorKind::InvalidInput
+            {
+                format!(
+                    "{PROJECT_HOT_RELOAD_IGNORE_REL} was ignored because it is a symlink or not a regular file."
+                )
+            } else {
+                format!("{PROJECT_HOT_RELOAD_IGNORE_REL} could not be read and was ignored.")
+            };
+            return (Vec::new(), vec![message]);
+        }
     };
     let mut bytes = Vec::new();
     if file
         .take((MAX_SKIP_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .is_err()
-        || bytes.len() > MAX_SKIP_FILE_BYTES
     {
-        return Vec::new();
+        return (
+            Vec::new(),
+            vec![format!(
+                "{PROJECT_HOT_RELOAD_IGNORE_REL} could not be read and was ignored."
+            )],
+        );
+    }
+    if bytes.len() > MAX_SKIP_FILE_BYTES {
+        return (
+            Vec::new(),
+            vec![format!(
+                "{PROJECT_HOT_RELOAD_IGNORE_REL} was ignored because it exceeds the 64 KiB size limit."
+            )],
+        );
     }
     let Ok(content) = String::from_utf8(bytes) else {
-        return Vec::new();
+        return (
+            Vec::new(),
+            vec![format!(
+                "{PROJECT_HOT_RELOAD_IGNORE_REL} was ignored because it is not valid UTF-8."
+            )],
+        );
     };
-    parse_skip_rules_lines(&content)
+    parse_skip_rules_lines_with_warnings(&content)
+}
+
+fn load_project_skip_rules(share_root: &Path) -> Vec<SkipRule> {
+    let (rules, warnings) = load_project_skip_rules_with_warnings(share_root);
+    for warning in warnings {
+        eprintln!("hack-vmm: warning: {}: {warning}", share_root.display());
+    }
+    rules
 }
 
 /// A writable host VirtioFS share observed for hot-reload propagation.
@@ -836,10 +1030,51 @@ fn connect_notify_stream(agent_sock: &Path) -> Option<UnixStream> {
     UnixStream::connect(agent_sock).ok()
 }
 
+fn is_stream_peer_closed(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to a valid single-element pollfd for the live stream fd.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return true;
+    }
+    if (pfd.revents & libc::POLLIN) != 0 {
+        let mut byte = 0u8;
+        // SAFETY: `byte` is a valid 1-byte buffer; non-blocking peek leaves bytes unread.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_dispatch_loop(
     rx: mpsc::Receiver<WatchEvent>,
     agent_sock: &Path,
     overflow: Arc<OverflowTracker>,
+) {
+    run_dispatch_loop_with_idle_timeout(rx, agent_sock, overflow, HOST_PERSISTENT_IDLE_TIMEOUT);
+}
+
+fn run_dispatch_loop_with_idle_timeout(
+    rx: mpsc::Receiver<WatchEvent>,
+    agent_sock: &Path,
+    overflow: Arc<OverflowTracker>,
+    host_idle_timeout: Duration,
 ) {
     let mut deduper = StampDeduplicator::new();
     let mut coalescer = BurstCoalescer::new();
@@ -864,8 +1099,10 @@ fn run_dispatch_loop(
         };
 
         // Establish a persistent `agent.sock` session with bounded retries and flush the
-        // initial batch. Once connected, keep the session open across idle periods because
-        // guest `hack-vm-agent` blocks in kernel `poll(-1)` with zero idle wakeups.
+        // initial batch. Keep the session open for active edits, then proactively close it
+        // after `host_idle_timeout` (before the guest's 5-minute safety cap) so idle periods
+        // drop back to zero-wakeup `rx.recv()` and the next edit never stalls on a stale
+        // half-open vsock proxy stream.
         let mut live_stream: Option<UnixStream> = None;
         let mut flushed_initial = false;
         for attempt in 0..MAX_FLUSH_ATTEMPTS {
@@ -892,28 +1129,35 @@ fn run_dispatch_loop(
                 return;
             }
 
-            // Stay on this negotiated persistent session for all subsequent bursts.
-            // Blocking in `rx.recv()` has zero idle timers or CPU wakeups and eliminates
-            // per-edit connect + `Hello` RTT.
             loop {
                 if overflow.has_dirty() {
                     let mut dirty = PendingBatch::new();
                     let (added, had_overflow) = overflow.drain_into(&mut dirty);
                     if had_overflow && !dirty.is_empty() {
                         coalescer.record_batch(added, true, Instant::now());
-                        if !flush_batches(&mut dirty, &mut deduper, &mut session) {
+                        if is_stream_peer_closed(&stream)
+                            || !flush_batches(&mut dirty, &mut deduper, &mut session)
+                        {
                             pending_replay = Some((dirty, false));
                             break;
                         }
                         continue;
                     }
                 }
-                let Ok(ev) = rx.recv() else {
-                    return;
+                let ev = match rx.recv_timeout(host_idle_timeout) {
+                    Ok(ev) => ev,
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Proactively close the idle persistent session before the guest's
+                        // safety cap fires, then wait with zero wakeups in outer `rx.recv()`.
+                        break;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 };
                 let (mut burst, eof) = collect_burst(&rx, ev, &mut coalescer, &overflow);
                 disconnected = eof;
-                if !flush_batches(&mut burst, &mut deduper, &mut session) {
+                if is_stream_peer_closed(&stream)
+                    || !flush_batches(&mut burst, &mut deduper, &mut session)
+                {
                     // Preserve the exact pending batch for immediate reconnect + replay.
                     pending_replay = Some((burst, disconnected));
                     break;
@@ -923,8 +1167,8 @@ fn run_dispatch_loop(
                 }
             }
 
-            // Session dropped; exit attempt loop so outer loop immediately reconnects and
-            // replays `pending_replay`.
+            // Session closed or dropped; exit attempt loop so outer loop either waits in
+            // zero-wakeup `rx.recv()` or immediately reconnects and replays `pending_replay`.
             drop(session);
             live_stream = Some(stream);
             break;
@@ -1410,7 +1654,7 @@ mod tests {
     #[test]
     fn custom_skip_policy_supports_segment_prefix_and_negation_rules() {
         let rules = parse_skip_rules_csv(
-            "/build, dist, !apps/web/dist, target/, !.cache/generated, ./generated/",
+            "/build, dist, !apps/web/dist, target/, !.cache, .cache/babel, ./generated/",
         );
         let policy = HotReloadSkipPolicy::from_rules(rules);
 
@@ -1448,8 +1692,8 @@ mod tests {
             None
         );
 
-        // Negation overrides default `.cache` skip for a specific subtree, while keeping editor
-        // swap files ignored and keeping sibling `.cache` subtrees skipped.
+        // Un-ignoring `.cache` first allows watching `.cache/generated` while re-ignoring
+        // `.cache/babel`, and editor swap files stay ignored everywhere.
         assert_eq!(
             policy.normalize_relative_path(Path::new(".cache/generated/schema.ts")),
             Some(".cache/generated/schema.ts".to_owned())
@@ -1475,7 +1719,50 @@ mod tests {
     }
 
     #[test]
-    fn skip_rule_parser_rejects_malformed_and_glob_entries() {
+    fn negation_follows_gitignore_semantics_and_cannot_reinclude_under_ignored_parent() {
+        // Bare `!generated` must NOT turn watching back on inside `node_modules/**/generated`
+        // or `.git/**/generated` or `.cache/**/generated`.
+        let bare_negation =
+            HotReloadSkipPolicy::from_rules(parse_skip_rules_csv("generated, !generated"));
+        assert_eq!(
+            bare_negation.normalize_relative_path(Path::new("src/generated/schema.ts")),
+            Some("src/generated/schema.ts".to_owned())
+        );
+        for blocked in [
+            "node_modules/pkg/generated/index.js",
+            "web/node_modules/@scope/pkg/generated/types.d.ts",
+            ".git/generated/info",
+            ".cache/generated/schema.ts",
+        ] {
+            assert_eq!(
+                bare_negation.normalize_relative_path(Path::new(blocked)),
+                None,
+                "negation must not re-include '{blocked}' under a default-ignored parent"
+            );
+        }
+
+        // Prefix negation `!.cache/generated` without `!.cache` must NOT bypass default-ignored `.cache`.
+        let child_only = HotReloadSkipPolicy::from_rules(parse_skip_rules_csv("!.cache/generated"));
+        assert_eq!(
+            child_only.normalize_relative_path(Path::new(".cache/generated/schema.ts")),
+            None
+        );
+
+        // Custom parent ignore `dist` blocks `!generated` under `dist/generated/a.ts`.
+        let custom_parent =
+            HotReloadSkipPolicy::from_rules(parse_skip_rules_csv("dist, !generated"));
+        assert_eq!(
+            custom_parent.normalize_relative_path(Path::new("dist/generated/a.ts")),
+            None
+        );
+        assert_eq!(
+            custom_parent.normalize_relative_path(Path::new("src/generated/a.ts")),
+            Some("src/generated/a.ts".to_owned())
+        );
+    }
+
+    #[test]
+    fn skip_rule_parser_rejects_malformed_and_glob_entries_and_allows_hash_in_names() {
         for invalid in [
             "", "   ", "!", "/", "./", "!./", "..", "a/../b", "a/./b", "a//b", "*.log", "foo?.ts",
             "a\\b", "a\0b", "a\nb", "a,b", "a/ b",
@@ -1485,6 +1772,22 @@ mod tests {
                 "expected skip rule {invalid:?} to be rejected"
             );
         }
+        // Gitignore only treats `#` as a comment at the start of a line; folder names with `#`
+        // (e.g. `c#`, `foo#1`, `/#cache`) remain valid literal rules.
+        assert_eq!(
+            parse_skip_rule("c#"),
+            Some(SkipRule {
+                negated: false,
+                matcher: SkipMatcher::Segment("c#".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_skip_rule("/#cache"),
+            Some(SkipRule {
+                negated: false,
+                matcher: SkipMatcher::Prefix(vec!["#cache".to_owned()]),
+            })
+        );
     }
 
     #[test]
@@ -1497,18 +1800,32 @@ mod tests {
         fs::create_dir_all(share_b.join(".hack")).unwrap();
         fs::write(&outside, b"src\n").unwrap();
 
-        // Share A ignores top-level `/build` and un-ignores `.cache/codegen`.
+        // Share A ignores `dist` everywhere except `apps/web/dist`, ignores folder `c#`, and
+        // un-ignores `.cache` while keeping `.cache/babel` skipped; includes UTF-8 BOM and
+        // full-line `#` comments.
         fs::write(
             share_a.join(PROJECT_HOT_RELOAD_IGNORE_REL),
-            "# project-specific skip list\n\n/build\n!.cache/codegen\n",
+            "\u{feff}# project-specific skip list\n\ndist\n!apps/web/dist\nc#\n!.cache\n.cache/babel\n",
         )
         .unwrap();
-        // Share B uses a symlink for `.hack/hot-reload-ignore` -> must be ignored safely.
+        // Share B uses a symlink for `.hack/hot-reload-ignore` -> must be ignored safely with warning.
         std::os::unix::fs::symlink(&outside, share_b.join(PROJECT_HOT_RELOAD_IGNORE_REL)).unwrap();
 
-        let env_rules = parse_skip_rules_csv("!/build/watched, target");
-        let policy_a = HotReloadSkipPolicy::load_for_share(&share_a, &env_rules);
-        let policy_b = HotReloadSkipPolicy::load_for_share(&share_b, &env_rules);
+        let env_rules = parse_skip_rules_csv("target");
+        let (rules_a, warnings_a) = load_project_skip_rules_with_warnings(&share_a);
+        assert!(
+            warnings_a.is_empty(),
+            "valid file with BOM, full-line comments, and `#` folder names must not warn: {warnings_a:?}"
+        );
+        let mut combined_a = rules_a;
+        combined_a.extend(env_rules.iter().cloned());
+        let policy_a = HotReloadSkipPolicy::from_rules(combined_a);
+
+        let (rules_b, warnings_b) = load_project_skip_rules_with_warnings(&share_b);
+        assert!(rules_b.is_empty());
+        assert_eq!(warnings_b.len(), 1);
+        assert!(warnings_b[0].contains("symlink"));
+        let policy_b = HotReloadSkipPolicy::from_rules(env_rules.clone());
 
         let shares = vec![
             RegisteredShare {
@@ -1525,14 +1842,16 @@ mod tests {
             },
         ];
 
-        // Share A: `/build/out.js` skipped by project file, `/build/watched/app.js` re-enabled
-        // by env override, `src/build/config.ts` kept, `.cache/codegen/a.ts` kept, `target` skipped.
-        assert!(map_event_path(&share_a.join("build/out.js"), &shares).is_none());
+        // Share A: `dist/out.js` and `c#/obj.cs` skipped by project file, `apps/web/dist/app.js`
+        // re-enabled, `src/build/config.ts` kept, `.cache/codegen/a.ts` kept, `.cache/babel/x.json`
+        // skipped, `target` skipped by env.
+        assert!(map_event_path(&share_a.join("dist/out.js"), &shares).is_none());
+        assert!(map_event_path(&share_a.join("c#/obj.cs"), &shares).is_none());
         assert_eq!(
-            map_event_path(&share_a.join("build/watched/app.js"), &shares)
+            map_event_path(&share_a.join("apps/web/dist/app.js"), &shares)
                 .unwrap()
                 .rel_path,
-            "build/watched/app.js"
+            "apps/web/dist/app.js"
         );
         assert_eq!(
             map_event_path(&share_a.join("src/build/config.ts"), &shares)
@@ -1546,10 +1865,11 @@ mod tests {
                 .rel_path,
             ".cache/codegen/a.ts"
         );
+        assert!(map_event_path(&share_a.join(".cache/babel/x.json"), &shares).is_none());
         assert!(map_event_path(&share_a.join("target/debug/bin"), &shares).is_none());
 
         // Share B: symlinked `.hack/hot-reload-ignore` (containing `src`) was refused, so `src/index.ts`
-        // still maps, `build/out.js` still maps (isolated from Share A), while env rule `target` applies.
+        // still maps, `dist/out.js` still maps (isolated from Share A), while env rule `target` applies.
         assert_eq!(
             map_event_path(&share_b.join("src/index.ts"), &shares)
                 .unwrap()
@@ -1557,20 +1877,263 @@ mod tests {
             "src/index.ts"
         );
         assert_eq!(
-            map_event_path(&share_b.join("build/out.js"), &shares)
+            map_event_path(&share_b.join("dist/out.js"), &shares)
                 .unwrap()
                 .rel_path,
-            "build/out.js"
+            "dist/out.js"
         );
         assert!(map_event_path(&share_b.join("target/debug/bin"), &shares).is_none());
 
-        // Oversized `.hack/hot-reload-ignore` (> 64 KiB) falls back safely to empty project rules.
-        let share_c = dir.join("project-c");
-        fs::create_dir_all(share_c.join(".hack")).unwrap();
-        let oversized = format!("{}\n", "a".repeat(MAX_SKIP_FILE_BYTES + 16));
-        fs::write(share_c.join(PROJECT_HOT_RELOAD_IGNORE_REL), oversized).unwrap();
-        assert!(load_project_skip_rules(&share_c).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn project_hot_reload_ignore_reports_warnings_for_every_bad_file_case() {
+        let dir = unique_temp_dir("ignore-warnings");
+
+        // 1. Missing file -> silent, no warnings.
+        let missing = dir.join("missing");
+        fs::create_dir_all(&missing).unwrap();
+        let (rules, warnings) = load_project_skip_rules_with_warnings(&missing);
+        assert!(rules.is_empty());
+        assert!(warnings.is_empty());
+
+        // 2. Oversized (> 64 KiB) -> drops rules with size-limit warning.
+        let oversized = dir.join("oversized");
+        fs::create_dir_all(oversized.join(".hack")).unwrap();
+        fs::write(
+            oversized.join(PROJECT_HOT_RELOAD_IGNORE_REL),
+            format!("{}\n", "a".repeat(MAX_SKIP_FILE_BYTES + 16)),
+        )
+        .unwrap();
+        let (rules, warnings) = load_project_skip_rules_with_warnings(&oversized);
+        assert!(rules.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("64 KiB"), "got: {:?}", warnings);
+
+        // 3. Invalid UTF-8 -> drops rules with UTF-8 warning.
+        let bad_utf8 = dir.join("bad-utf8");
+        fs::create_dir_all(bad_utf8.join(".hack")).unwrap();
+        fs::write(
+            bad_utf8.join(PROJECT_HOT_RELOAD_IGNORE_REL),
+            [0xff, 0xfe, b'd', b'i', b's', b't', b'\n'],
+        )
+        .unwrap();
+        let (rules, warnings) = load_project_skip_rules_with_warnings(&bad_utf8);
+        assert!(rules.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("UTF-8"), "got: {:?}", warnings);
+
+        // 4. Non-regular file (directory) -> drops rules with regular-file warning.
+        let dir_entry = dir.join("dir-entry");
+        fs::create_dir_all(dir_entry.join(PROJECT_HOT_RELOAD_IGNORE_REL)).unwrap();
+        let (rules, warnings) = load_project_skip_rules_with_warnings(&dir_entry);
+        assert!(rules.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("not a regular file"),
+            "got: {:?}",
+            warnings
+        );
+
+        // 5. Inline `#` comments + invalid lines -> clear dedicated warnings, valid rules
+        //    (including folder names containing `#`) kept.
+        let bad_lines = dir.join("bad-lines");
+        fs::create_dir_all(bad_lines.join(".hack")).unwrap();
+        fs::write(
+            bad_lines.join(PROJECT_HOT_RELOAD_IGNORE_REL),
+            "\u{feff}c#\ndist # inline comment\n*.log\n../escape\ntarget\n",
+        )
+        .unwrap();
+        let (rules, warnings) = load_project_skip_rules_with_warnings(&bad_lines);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].matcher, SkipMatcher::Segment("c#".to_owned()));
+        assert_eq!(rules[1].matcher, SkipMatcher::Segment("target".to_owned()));
+        assert_eq!(warnings.len(), 2, "got: {:?}", warnings);
+        assert!(
+            warnings[0].contains("inline # comments") && warnings[0].contains("line(s) 2"),
+            "got: {:?}",
+            warnings
+        );
+        assert!(
+            warnings[1].contains("2 invalid rule(s)") && warnings[1].contains("3, 4"),
+            "got: {:?}",
+            warnings
+        );
+
+        // 6. More than 64 rules -> first 64 kept, warning reports dropped count.
+        let too_many = dir.join("too-many");
+        fs::create_dir_all(too_many.join(".hack")).unwrap();
+        let many_rules: String = (0..(MAX_SKIP_RULES + 3))
+            .map(|i| format!("dir-{i}\n"))
+            .collect();
+        fs::write(too_many.join(PROJECT_HOT_RELOAD_IGNORE_REL), many_rules).unwrap();
+        let (rules, warnings) = load_project_skip_rules_with_warnings(&too_many);
+        assert_eq!(rules.len(), MAX_SKIP_RULES);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("3 extra rule(s)"),
+            "got: {:?}",
+            warnings
+        );
+
+        // 7. Unreachable negation rules (like the old `!.cache/generated` example without
+        //    `!.cache`, or `!/build/watched` after `/build`) warn clearly, while valid
+        //    negations (`!.cache` + `!.cache/generated`, or `dist` + `!apps/web/dist`) do not.
+        let dead_negation = dir.join("dead-negation");
+        fs::create_dir_all(dead_negation.join(".hack")).unwrap();
+        fs::write(
+            dead_negation.join(PROJECT_HOT_RELOAD_IGNORE_REL),
+            "!.cache/generated\n/build\n!/build/watched\ndist\n!apps/web/dist\n",
+        )
+        .unwrap();
+        let (_, warnings) = load_project_skip_rules_with_warnings(&dead_negation);
+        assert_eq!(warnings.len(), 2, "got: {:?}", warnings);
+        assert!(
+            warnings[0].contains("line 1")
+                && warnings[0].contains("!.cache/generated")
+                && warnings[0].contains("\".cache\""),
+            "got: {:?}",
+            warnings
+        );
+        assert!(
+            warnings[1].contains("line 3")
+                && warnings[1].contains("!/build/watched")
+                && warnings[1].contains("\"build\""),
+            "got: {:?}",
+            warnings
+        );
+
+        let live_negation = dir.join("live-negation");
+        fs::create_dir_all(live_negation.join(".hack")).unwrap();
+        fs::write(
+            live_negation.join(PROJECT_HOT_RELOAD_IGNORE_REL),
+            "!.cache\n!.cache/generated\ndist\n!apps/web/dist\n",
+        )
+        .unwrap();
+        let (_, warnings) = load_project_skip_rules_with_warnings(&live_negation);
+        assert!(warnings.is_empty(), "got: {:?}", warnings);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_loop_closes_idle_session_proactively_and_reconnects_without_rpc_timeout() {
+        let dir = unique_temp_dir("idle-reconnect");
+        let share_dir = dir.join("project");
+        fs::create_dir_all(share_dir.join("src")).unwrap();
+        let file = share_dir.join("src/app.ts");
+        fs::write(&file, b"v1").unwrap();
+
+        let sock_path = dir.join("agent.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let hello_count = Arc::new(AtomicUsize::new(0));
+        let hello_srv = Arc::clone(&hello_count);
+        let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let received_srv = Arc::clone(&received);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            let boot = "12345678-0000-4000-a000-000000000001".to_owned();
+            let inc = "12345678-0000-4000-a000-000000000002".to_owned();
+            while !stop_srv.load(AtomicOrdering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        while let Ok(frame) = read_frame::<Request>(&mut stream) {
+                            let resp = match frame.message {
+                                Request::Hello { .. } => {
+                                    hello_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                                    Response::Welcome {
+                                        version: VERSION,
+                                        capabilities: ALL_CAPABILITIES,
+                                        max_frame: MAX_FRAME as u32,
+                                        max_jobs: MAX_JOBS,
+                                        output_retention: 65536,
+                                        boot: boot.clone(),
+                                        incarnation: inc.clone(),
+                                    }
+                                }
+                                Request::InvalidatePaths { paths, .. } => {
+                                    let count = paths.len() as u32;
+                                    received_srv.lock().unwrap().push(paths);
+                                    Response::Invalidated { count }
+                                }
+                                _ => Response::Ack {},
+                            };
+                            if write_frame(&mut stream, frame.channel, true, &resp).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::sync_channel::<WatchEvent>(32);
+        let overflow = Arc::new(OverflowTracker::new());
+        let sock_for_loop = sock_path.clone();
+        let dispatch = thread::spawn(move || {
+            run_dispatch_loop_with_idle_timeout(
+                rx,
+                &sock_for_loop,
+                overflow,
+                Duration::from_millis(80),
+            );
+        });
+
+        // 1. First edit opens session #1.
+        tx.send(WatchEvent {
+            tag: "share-0".to_owned(),
+            rel_path: "src/app.ts".to_owned(),
+            host_path: file.clone(),
+            share_root: share_dir.clone(),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && received.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hello_count.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Wait past host idle timeout so the host proactively closes session #1.
+        thread::sleep(Duration::from_millis(160));
+
+        // 3. Second edit must reconnect immediately (well under 2 s AGENT_RPC_TIMEOUT) on session #2.
+        fs::write(&file, b"v2-after-idle").unwrap();
+        let edit2_start = Instant::now();
+        tx.send(WatchEvent {
+            tag: "share-0".to_owned(),
+            rel_path: "src/app.ts".to_owned(),
+            host_path: file.clone(),
+            share_root: share_dir.clone(),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && received.lock().unwrap().len() < 2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let elapsed = edit2_start.elapsed();
+        assert_eq!(received.lock().unwrap().len(), 2);
+        assert_eq!(hello_count.load(AtomicOrdering::SeqCst), 2);
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "post-idle edit must reconnect immediately without hitting 2 s AGENT_RPC_TIMEOUT (took {elapsed:?})"
+        );
+
+        drop(tx);
+        let _ = dispatch.join();
+        stop.store(true, AtomicOrdering::Release);
+        let _ = server.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

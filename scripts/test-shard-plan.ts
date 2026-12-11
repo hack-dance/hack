@@ -557,6 +557,8 @@ export const DOCTOR_OUTPUT_TESTS: Readonly<Record<string, string>> = {
   "tests/doctor-fix-noninteractive.test.ts":
     "doctor --fix plan and refusals with the repairs mocked",
   "tests/doctor-generated-files.test.ts": "tracked generated-file findings",
+  "tests/doctor-hack-binaries.test.ts":
+    "older hack binaries on PATH and MCP config drift, with the platform passed in",
   "tests/doctor-host-trust.test.ts":
     "host TLS trust check against passed-in file and command results",
   "tests/doctor-machine.test.ts": "machine mode refusals and audit rows",

@@ -37,7 +37,8 @@ the owner save returns to idle with creating retained; when the row is gone,
 automatic retry refuses but explicit recover can finish. `Create` is the next
 machine-create attempt, not a running VM. `NoDeadEnd` is a structural safety
 property (a committed recovery has no blocking directory), not eventual progress.
-There is no fairness or liveness claim.
+Completed/refused requests stutter explicitly, so the maintained runner can keep
+deadlock checking enabled. There is no fairness or liveness claim.
 
 The model refuses JSON-present/created/recorded-process cases because their
 other recovery branches are outside this pre-create model. It abstracts file
@@ -48,5 +49,6 @@ power-loss durability, actual process census completeness and actual provider
 creation/boot remain unproved. A finite model is not native runtime qualification.
 
 Checked with checksum-pinned TLC 1.7.4 (TLC2 2.19), Temurin 17.0.20.1+1,
-one worker and 128 MiB heap. Positive completed; all five controls exited 12
+two workers for positive, one per control, and 128 MiB heap, with deadlock checking
+enabled. Positive completed; all five controls exited 12
 with their named invariant and expected witness. Apalache was not run.

@@ -93,6 +93,8 @@ DownStopped ==
 
 Next == (\E command \in {"up", "down", "recover"}: Begin(command))
         \/ CleanDirectory \/ DeleteRow \/ Commit \/ Crash \/ Create \/ DownStopped
+        \* Completed/refused requests are quiescent, not protocol deadlocks.
+        \/ (pc \in {"refused", "stopped", "create"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 NoRecoverUnderProcess == recovered => proc = "absent"
 NoAutoRecoverNonLegacy == recovered /\ automatic => originalRow = "own"

@@ -370,26 +370,36 @@ impl<T: Send + 'static> RelayPool<T> {
     }
 
     fn submit(&self, job: T) -> bool {
-        let (lock, cv) = &*self.inner;
-        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.inner.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.submit_locked(&mut state, job, Self::spawn_worker)
+    }
+
+    fn submit_locked(
+        &self,
+        state: &mut RelayPoolState<T>,
+        job: T,
+        spawn: impl FnOnce(&Self) -> bool,
+    ) -> bool {
         if state.closed || state.active_jobs + state.queue.len() >= self.max_workers {
             return false;
         }
+        if state.queue.len() < state.idle {
+            self.inner.1.notify_one();
+        } else if state.workers < self.max_workers {
+            if !spawn(self) {
+                return false;
+            }
+            state.workers += 1;
+        }
         state.queue.push_back(job);
-        if state.queue.len() <= state.idle {
-            cv.notify_one();
-            return true;
-        }
-        if state.workers >= self.max_workers {
-            return true;
-        }
-        state.workers += 1;
-        drop(state);
+        true
+    }
 
+    fn spawn_worker(&self) -> bool {
         let inner = Arc::clone(&self.inner);
         let handler = Arc::clone(&self.handler);
         let idle_timeout = self.idle_timeout;
-        let spawned = thread::Builder::new()
+        thread::Builder::new()
             .stack_size(RELAY_WORKER_STACK_BYTES)
             .spawn(move || {
                 let mut buffers = RelayBuffers::new();
@@ -423,16 +433,8 @@ impl<T: Send + 'static> RelayPool<T> {
                     let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
                     state.active_jobs = state.active_jobs.saturating_sub(1);
                 }
-            });
-        if spawned.is_err() {
-            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
-            state.workers = state.workers.saturating_sub(1);
-            if state.workers == 0 {
-                let _ = state.queue.pop_back();
-                return false;
-            }
-        }
-        true
+            })
+            .is_ok()
     }
 
     fn shutdown(&self) {
@@ -1061,8 +1063,11 @@ mod tests {
 
         let (first, first_job) = mpsc::channel();
         let (second, second_job) = mpsc::channel();
-        assert!(pool.submit(first_job));
-        assert!(pool.submit(second_job));
+        {
+            let mut state = pool.inner.0.lock().unwrap();
+            assert!(pool.submit_locked(&mut state, first_job, RelayPool::spawn_worker));
+            assert!(pool.submit_locked(&mut state, second_job, RelayPool::spawn_worker));
+        }
         let peers = [
             starts.recv_timeout(timeout).unwrap(),
             starts.recv_timeout(timeout).unwrap(),
@@ -1071,6 +1076,18 @@ mod tests {
         assert_ne!(peers[0], peers[1]);
         pool.shutdown();
         drop((first, second));
+    }
+
+    #[test]
+    fn relay_pool_rejects_peer_when_extra_worker_cannot_start() {
+        let pool = RelayPool::new(2, Duration::from_secs(30), |_: usize, _| {});
+        let mut state = pool.inner.0.lock().unwrap();
+        state.workers = 1;
+        state.active_jobs = 1;
+        assert!(!pool.submit_locked(&mut state, 2, |_| false));
+        assert_eq!(state.workers, 1);
+        assert_eq!(state.active_jobs, 1);
+        assert!(state.queue.is_empty());
     }
 
     #[test]

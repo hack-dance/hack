@@ -87,15 +87,24 @@ pub(super) enum Stage {
     /// Before a start: verify templates SmolVM would reuse. Missing ones are allowed because
     /// that start expands them from the verified compressed input.
     BeforeUse,
-    /// After the first start, before disk adoption: every template must exist in the verified
-    /// directory and match, which also shows that SmolVM did not clone from a fallback
-    /// expansion location such as its cache directory.
+    /// After the first start, before disk adoption: when a compressed `*.ext4.zst` template
+    /// exists in `dir`, its expanded `*.ext4` must also exist and match. When neither
+    /// compressed nor expanded template exists (template-free blank-disk creation), missing
+    /// templates are allowed while any present expanded file is still verified strictly.
     AfterFirstStart,
 }
 
 /// Verify the expanded templates in `dir` (the provider `$HOME/.smolvm`) for `stage`.
 pub(super) fn verify_expanded(dir: &Path, stage: Stage) -> Result<(), CandidateError> {
     verify_with(dir, stage, &PINNED, MAX_ALLOCATED_READ)
+}
+
+fn compressed_template_present(dir: &Path, expanded_name: &str) -> Result<bool, CandidateError> {
+    match fs::symlink_metadata(dir.join(format!("{expanded_name}.zst"))) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io(error)),
+    }
 }
 
 fn verify_with(
@@ -108,7 +117,7 @@ fn verify_with(
         let refuse = |reason: &str| {
             let remedy = match stage {
                 Stage::BeforeUse => {
-                    "No file was changed; remove it so SmolVM re-expands it from the verified compressed template."
+                    "No file was changed; remove it so the provider re-expands it from the verified compressed template."
                 }
                 Stage::AfterFirstStart => AFTER_FIRST_START,
             };
@@ -124,9 +133,11 @@ fn verify_with(
             Check::Verified => {}
             Check::Missing if stage == Stage::BeforeUse => {}
             Check::Missing => {
-                return Err(refuse(
-                    "is missing after the first start; SmolVM did not clone a verifiable template",
-                ));
+                if compressed_template_present(dir, template.name)? {
+                    return Err(refuse(
+                        "is missing after the first start; the provider did not clone a verifiable template",
+                    ));
+                }
             }
             Check::Refused(reason) => return Err(refuse(reason)),
         }
@@ -599,6 +610,34 @@ mod tests {
     }
 
     #[test]
+    fn template_free_first_start_allows_absent_templates_and_still_verifies_present_ones() {
+        let fixture = Fixture::new("template-free");
+        let content = content_with(&[(0, b"ext4")]);
+        let pinned = [pinned_for("storage-template.ext4", &content)];
+        // When neither compressed (*.zst) nor expanded (*.ext4) template exists, both
+        // BeforeUse and AfterFirstStart pass for template-free blank-disk creation.
+        verify_with(&fixture.0, Stage::BeforeUse, &pinned, MAX_ALLOCATED_READ).unwrap();
+        verify_with(
+            &fixture.0,
+            Stage::AfterFirstStart,
+            &pinned,
+            MAX_ALLOCATED_READ,
+        )
+        .unwrap();
+        // A tampered expanded file is still refused even when no *.zst template is present.
+        fixture.sparse("storage-template.ext4", LEN, &[(0, b"tampered")]);
+        for stage in [Stage::BeforeUse, Stage::AfterFirstStart] {
+            let error = verify_with(&fixture.0, stage, &pinned, MAX_ALLOCATED_READ).unwrap_err();
+            assert_eq!(error.code, "disk_template_untrusted");
+            assert!(
+                error.message.contains("content differs"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
     fn recovery_lists_only_owned_unverified_templates_and_refuses_foreign_ones() {
         let good = content_with(&[(0, b"ext4")]);
         let pinned = [
@@ -650,19 +689,6 @@ mod tests {
             error.message
         );
         verify_with(&fixture.0, Stage::BeforeUse, &pinned, MAX_ALLOCATED_READ).unwrap();
-    }
-
-    #[test]
-    fn pinned_templates_track_the_smolvm_archive_pin() {
-        // The archive `PINNED` was derived from. A stale pin would refuse every create; fail
-        // here instead, where the fix is named. Hack's build of the same release keeps the
-        // upstream templates byte for byte (`scripts/build-provider-archive.ts` refuses any
-        // other changed file).
-        assert_eq!(
-            "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e",
-            super::super::artifact::UPSTREAM_ARCHIVE_SHA256,
-            "SmolVM upstream release changed: re-derive disk_template::PINNED"
-        );
     }
 
     /// Manual: point `HACK_LOCAL_EXPANDED_TEMPLATE_DIR` at a `.smolvm` directory in which

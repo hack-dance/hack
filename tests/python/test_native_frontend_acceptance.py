@@ -168,7 +168,7 @@ class Acceptance(unittest.TestCase):
             (self.bundle / name).write_text(FAKE.replace("PYTHON", sys.executable, 1))
             (self.bundle / name).chmod(0o700)
         self.args = argparse.Namespace(
-            bundle=str(self.bundle), root=str(self.root), provider_archive="/p", engine_archive="/e",
+            bundle=str(self.bundle), root=str(self.root), engine_archive="/e",
             network_tools="/n", image="example@sha256:" + "d" * 64, caddy="/caddy", caddy_sha256="c" * 64,
             https_port=41443, budget=60.0)
 
@@ -321,7 +321,7 @@ class Acceptance(unittest.TestCase):
             bystander.wait()
 
     def test_the_preview_runs_nothing(self):
-        argv = ["accept", "--bundle", str(self.bundle), "--root", str(self.root), "--provider-archive", "/p",
+        argv = ["accept", "--bundle", str(self.bundle), "--root", str(self.root),
                 "--engine-archive", "/e", "--network-tools", "/n", "--image", "example@sha256:" + "d" * 64,
                 "--caddy", "/caddy", "--https-port", "41443"]
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as out:

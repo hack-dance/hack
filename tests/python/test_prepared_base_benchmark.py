@@ -56,7 +56,7 @@ class Harness(unittest.TestCase):
     def test_json_output_precedes_the_program_separator(self):
         self.respond([0, {}])
         self.trial.cli("graph", "exec", "--run-id", "r", "--", "/bin/cat", "/data/token")
-        self.trial.cli("runtime", "prepare", "--archive", "/a", json_output=False)
+        self.trial.cli("runtime", "prepare-engine", "--archive", "/a", json_output=False)
         exec_argv, prepare_argv = self.argv()
         self.assertEqual(exec_argv[-4:], ["--json", "--", "/bin/cat", "/data/token"])
         self.assertNotIn("--json", prepare_argv)
@@ -90,13 +90,13 @@ class Harness(unittest.TestCase):
                     "resident_bytes": resident, "physical_footprint_bytes": resident,
                     "user_cpu_nanoseconds": cpu, "system_cpu_nanoseconds": cpu}
 
-        provider = usage(4000001, str(self.trial.home / ".hack-local/providers/smolvm/smolvm-bin"), 500_000_000, 100)
+        provider = usage(4000001, str(self.trial.home / ".hack-local/providers/hack-vmm/bin/hack-vmm"), 500_000_000, 100)
         helper = usage(4000002, "/usr/libexec/stand-in-helper", 250_000_000, 10)
         observed = self.trial.provider({"provider_resources": {"processes": [provider, helper, helper]}})
         self.assertEqual((observed["vm_cpu_s"], observed["vm_resident_bytes"], observed["tree_processes"],
                           observed["tree_helpers"]), (1.5, 110, 2, 1))
         # Without this home's provider binary the tree is not owned, however it is spelled.
-        lookalike = usage(4000003, str(self.trial.home / ".hack-local/providers-other/smolvm-bin"), 1, 1)
+        lookalike = usage(4000003, str(self.trial.home / ".hack-local/providers-other/hack-vmm"), 1, 1)
         self.assertEqual(self.trial.provider({"provider_resources": {"processes": [lookalike, helper]}}), {})
 
     def test_cleanup_of_an_uncreated_trial_touches_nothing(self):
@@ -293,7 +293,7 @@ if command == ["runtime", "up"]:
 if command == ["runtime", "status"]:
     trial, alive = home.parent.name, bool(state.get("alive"))
     # The root provider, a helper descendant outside the providers directory, and a repeat.
-    root = usage(4000001, str(home / ".hack-local/providers/smolvm/smolvm-bin"), 1_000_000_000, 100, 80)
+    root = usage(4000001, str(home / ".hack-local/providers/hack-vmm/bin/hack-vmm"), 1_000_000_000, 100, 80)
     helper = usage(4000002, "/usr/libexec/stand-in-helper", 500_000_000, 10, 8)
     reply({"phase": "running" if alive else "stopped", "process_alive": alive, "machine": "m-" + trial,
            "guest_boot_id": f"{trial}-{state['boots']}", "guest_memory_mib": 6144,
@@ -366,7 +366,7 @@ class WorktreeTrials(unittest.TestCase):
         bundle.chmod(0o700)
         self.args = argparse.Namespace(
             bundle=str(bundle), root=str(self.root), store="/store", profile="development",
-            image="example@sha256:" + "d" * 64, provider_archive="/p", engine_archive="/e", network_tools="/n",
+            image="example@sha256:" + "d" * 64, engine_archive="/e", network_tools="/n",
             admission_interval=1.0, worktree_parallel=2)
         benchmark.SEEN_BASES.clear()
 
@@ -664,11 +664,11 @@ class MeasuredAdmission(unittest.TestCase):
 
     def test_background_counts_only_processes_the_run_does_not_own(self):
         listings = iter([
-            self.listing((10, "0:01.00", "/usr/bin/mds"), (20, "0:05.00", "/vm/smolvm-bin idle"),
-                         (30, "0:00.00", f"{self.ROOT}/trial/smolvm-bin _boot-vm"),
+            self.listing((10, "0:01.00", "/usr/bin/mds"), (20, "0:05.00", "/vm/hack-vmm idle"),
+                         (30, "0:00.00", f"{self.ROOT}/trial/hack-vmm _boot-vm"),
                          (40, "0:00.00", f"python3 bench.py --root {self.ROOT}")),
-            self.listing((10, "0:02.00", "/usr/bin/mds"), (20, "0:05.50", "/vm/smolvm-bin idle"),
-                         (30, "0:09.00", f"{self.ROOT}/trial/smolvm-bin _boot-vm"),
+            self.listing((10, "0:02.00", "/usr/bin/mds"), (20, "0:05.50", "/vm/hack-vmm idle"),
+                         (30, "0:09.00", f"{self.ROOT}/trial/hack-vmm _boot-vm"),
                          (40, "0:03.00", f"python3 bench.py --root {self.ROOT}"),
                          (50, "0:30.00", "/usr/bin/newcomer")),
         ])
@@ -762,7 +762,7 @@ class MeasuredAdmission(unittest.TestCase):
     def test_named_host_services_are_split_out_of_background_without_changing_admission(self):
         scanner = "/System/Library/PrivateFrameworks/XprotectFramework.framework/XPCServices/XprotectService"
         indexer = "/System/Library/Frameworks/CoreServices.framework/Support/mds_stores"
-        app, owned = "/Applications/Codex.app/Contents/MacOS/Codex", "/run-root/trials/pool/smolvm-bin _boot-vm"
+        app, owned = "/Applications/Codex.app/Contents/MacOS/Codex", "/run-root/trials/pool/hack-vmm _boot-vm"
 
         def listing(scan, index, other, vm):
             return (f"  10 {scan} {scanner}\n  11 {index} {indexer}\n  12 {other} {app}\n  13 {vm} {owned}\n")
@@ -906,18 +906,18 @@ class DistressAndInvalidation(unittest.TestCase):
         reports = Path(tempfile.mkdtemp(prefix="hack-reports-"))
         self.addCleanup(shutil.rmtree, reports, True)
         (reports / "syspolicyd-old.ips").write_text("")
-        identity = {"value": "Tue 51003 smolvm-bin"}
+        identity = {"value": "Tue 51003 hack-vmm"}
         host = {"reasons": []}
-        distress = benchmark.Distress({51003: "Tue 51003 smolvm-bin"}, reports=(reports,),
+        distress = benchmark.Distress({51003: "Tue 51003 hack-vmm"}, reports=(reports,),
                                       identity=lambda pid: identity["value"], host=lambda: host)
         self.assertEqual(distress.check(), [])
         (reports / "WindowServer-new.spin").write_text("")
         (reports / "unrelated-app.ips").write_text("")
         self.assertEqual(distress.check(), ["new_report: WindowServer-new.spin"])
         (reports / "WindowServer-new.spin").unlink()
-        identity["value"] = "Wed 61000 smolvm-bin"
+        identity["value"] = "Wed 61000 hack-vmm"
         self.assertEqual(distress.check(), ["idle_vm_changed: 51003"])
-        identity["value"] = "Tue 51003 smolvm-bin"
+        identity["value"] = "Tue 51003 hack-vmm"
         host["reasons"] = ["memory_pressure", "load_high"]
         self.assertEqual(distress.check(), ["host: memory_pressure"])
         host["reasons"] = []
@@ -972,7 +972,7 @@ class WorktreeFixture(unittest.TestCase):
 class WorktreePlan(unittest.TestCase):
     def preview(self, *extra):
         argv = ["benchmark", "--image", "i", "--bundle", "/b", "--root", "/r", "--store", "/s",
-                "--provider-archive", "/p", "--engine-archive", "/e", "--network-tools", "/n",
+                "--engine-archive", "/e", "--network-tools", "/n",
                 "--mode", "worktrees", *extra]
         with mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             benchmark.main()

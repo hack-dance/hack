@@ -566,7 +566,7 @@ already-running clients or their shared backend.
 
 The current isolated pool contract requires `network=false`, no published TCP
 ports, and absent/null CIDR and DNS-host policies in the pinned provider record.
-SmolVM can activate networking from ports or nonempty policies independently of
+The VM provider can activate networking from ports or nonempty policies independently of
 the network Boolean. The candidate checks all of these before invoking machine
 start, and rechecks the persisted record during running-state audits. Explicit
 empty policy overrides are refused too: they are not the captured default record.
@@ -625,7 +625,7 @@ Provider CLI helpers must be built for the selected checkout; do not bypass the
 checkout identity check. Research admission retains its stricter raw-free-RAM floor.
 
 Direct provider experiments must also isolate disk-template expansion: copy the
-pinned compressed templates into the fixture HOME's `.smolvm` directory before
+pinned compressed templates into the fixture HOME's provider directory before
 launch. Otherwise the provider can expand raw sparse templates beside its shared
 executable and invalidate the verified artifact tree. Candidate preparation already
 uses private templates. Account for generated caches alongside VM disks, and never
@@ -667,7 +667,7 @@ malicious authorized peer. Guest relay integration, stale boot/owner registratio
 TLS/name qualification and matched resource measurements remain open.
 
 
-A bounded macOS probe of the then-pinned SmolVM 1.14.3 `--mount-socket` path verified
+A bounded macOS probe of the mounted Unix/vsock socket path verified
 64-KiB byte exchange and restart with recorded networking disabled. This offers a
 guest-to-host Unix transport without enabling gateway IP routing/NAT. It is not yet
 a transparent stream or a managed application endpoint: the same client calling
@@ -680,8 +680,7 @@ The probe also confirmed guest socket mode 777 and that the raw mount reconnects
 to a replacement host socket at the same path. Mount configuration alone therefore
 does not establish service authorization or endpoint generation. Keep service/boot
 authorization and the owned host connection guard in the relay design; do not map
-application aliases directly to this raw path. SmolVM's `--network none` means a
-named network called `none` and enables networking. To qualify disabled networking,
+application aliases directly to this raw path. To qualify disabled networking,
 omit network-enabling flags and assert the persisted configuration before boot.
 These are functional transport findings, not a resource or latency comparison.
 

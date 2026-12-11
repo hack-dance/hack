@@ -105,11 +105,10 @@ record `.hack-local/providers/buildx.json`). Remove them, then run
 
 ## Offline inputs
 
-Supply all three inputs from the matching pinned release:
+Supply both inputs from the matching pinned release (`hack-vmm` binaries ship with the Hack bundle):
 
 ```sh
 hack native setup \
-  --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools
 ```
@@ -119,7 +118,6 @@ To prepare the image builder too, add the pinned `buildx` release file that
 
 ```sh
 hack native setup \
-  --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools \
   --builder /absolute/docker-buildx
@@ -127,7 +125,7 @@ hack native setup \
 
 Without `--builder`, offline setup still succeeds and reports
 `builder: "not_prepared"`. To add the image builder to a home that is already set
-up, run the command with `--builder`; the three other inputs are not read again.
+up, run the command with `--builder`; the other inputs are not read again.
 `--builder` is accepted only together with them.
 
 Do not combine offline inputs with `--accept-downloads`. The network-tools

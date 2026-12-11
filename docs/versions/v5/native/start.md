@@ -95,9 +95,6 @@ hack ps --path /absolute/project
 hack logs api --no-follow --tail 50 --path /absolute/project
 ```
 
-If you explicitly select the legacy provider with `HACK_NATIVE_VMM=smolvm`, keep
-that setting for subsequent commands that inspect or control the same pool.
-
 Replace `api` with a service in your project. Start still checks images, source
 sharing, credentials, ownership and readiness. Preflight does not prove these.
 If writable source sharing asks for consent, review the exact source roots and

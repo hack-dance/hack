@@ -22,16 +22,15 @@ pub(super) fn hack_vmm_machine_path(candidate: &Candidate, machine: &str) -> std
 }
 
 fn read_machine_record(candidate: &Candidate, owner: &Owner) -> Result<Value, CandidateError> {
-    match super::lifecycle::pool_backend_kind(candidate, owner)? {
-        super::vm_backend::VmBackendKind::HackVmm => {
-            let hack_vmm_path = hack_vmm_machine_path(candidate, &owner.machine);
-            read_hack_vmm_machine(&hack_vmm_path, &owner.machine)
-        }
-        super::vm_backend::VmBackendKind::SmolVm => {
-            let database = super::lifecycle::smolvm_database_path(candidate);
-            read_database(&database, &owner.machine)
-        }
+    let hack_vmm_path = hack_vmm_machine_path(candidate, &owner.machine);
+    if hack_vmm_path.exists() {
+        return read_hack_vmm_machine(&hack_vmm_path, &owner.machine);
     }
+    let database = super::lifecycle::smolvm_database_path(candidate);
+    if database.exists() {
+        return read_database(&database, &owner.machine);
+    }
+    read_hack_vmm_machine(&hack_vmm_path, &owner.machine)
 }
 
 pub(super) fn read_hack_vmm_raw(path: &Path, machine: &str) -> Result<Value, CandidateError> {

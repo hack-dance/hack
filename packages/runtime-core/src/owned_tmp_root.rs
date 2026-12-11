@@ -367,7 +367,7 @@ mod source_check {
         // Fields, methods and other functions with similar names are not producers.
         assert_eq!(
             flagged(
-                "fn t() {\n    let r = s.control_root.clone();\n    let a = owned_root(&candidate, &run);\n    let b = artifact::root(&candidate);\n}\n"
+                "fn t() {\n    let r = s.control_root.clone();\n    let a = owned_root(&candidate, &run);\n    let b = artifact::tree_root(&candidate, &artifact::ENGINE);\n}\n"
             ),
             0
         );

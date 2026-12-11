@@ -384,7 +384,7 @@ pub(super) const PROVIDER_SOCKETS: [&str; 2] = ["agent.sock", "docker.sock"];
 ///
 /// Native never connects to these, so only an owned socket with one link is repaired; an
 /// entry of another type, owner or link count is left unchanged rather than refusing a boot.
-/// A provider-pin upgrade must re-derive this list (`artifact::VERSION`).
+/// A provider upgrade must re-derive this list alongside the pinned `hack-vmm` bundle.
 pub(super) const OTHER_PROVIDER_SOCKETS: [&str; 6] = [
     "agent.ready",
     "agent.logs",
@@ -498,8 +498,8 @@ fn startup_socket_timeout(
 /// threads. Caller holds the pool lease and rechecks its retained provider on
 /// both sides of each complete socket observation. The only change made is a
 /// verified socket's group and other mode bits (see [`private_socket`]).
-/// Socket freshness also relies on the pinned launcher's removal of old expose
-/// paths before guest-ready; see the upgrade contract at `artifact::VERSION`.
+/// Socket freshness also relies on the launcher removing old expose paths
+/// before guest-ready.
 pub(super) fn wait_for_sockets(
     layout: PoolLayout,
     directory: &std::path::Path,

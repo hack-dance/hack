@@ -3,9 +3,8 @@
  * Build Hack's standalone `hack-vmm` provider archive from pinned libkrun sources +
  * committed patches, libkrunfw, and Hack's static `hack-vm-agent` binary.
  *
- * Unlike `scripts/build-provider-archive.ts`, this builder has ZERO dependency on
- * upstream SmolVM releases and strictly refuses any `smolvm-bin` or `smolvm-agent`
- * entries.
+ * Builds Hack's standalone `hack-vmm` provider archive from pinned libkrun sources,
+ * committed patches, libkrunfw, and Hack's static `hack-vm-agent` binary.
  *
  * The resulting archive contains ONLY:
  *   - `<directory>/lib/libkrun.dylib`
@@ -44,7 +43,7 @@ import {
   readTar,
   type TarEntry,
   writeTar,
-} from "./build-provider-archive.ts";
+} from "./lib/deterministic-tar.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const PATCHES_DIR = join(ROOT, "packages/runtime-core/provider-patches");
@@ -53,10 +52,10 @@ const SHA256_HEX = /^[a-f0-9]{64}$/;
 const GIT_SHA_HEX = /^[a-f0-9]{40}$/;
 const CHECKSUM_LINE = /^([a-f0-9]{64}) {2}(\S+)$/;
 
-export const FORBIDDEN_SMOLVM_NAMES = [
-  "smolvm",
-  "smolvm-bin",
-  "smolvm-agent",
+export const FORBIDDEN_LEGACY_NAMES = [
+  "legacy-vm",
+  "legacy-vm-bin",
+  "legacy-vm-agent",
 ] as const;
 
 export interface VmmProviderContents {
@@ -271,7 +270,7 @@ export function loadVmmRecipe(
   }
   if ("upstream" in parsed) {
     fail(
-      "hack-vmm provider recipe must not depend on an upstream smolvm release."
+      "hack-vmm provider recipe must not depend on an upstream legacy VM release."
     );
   }
 
@@ -407,14 +406,14 @@ export function loadVmmRecipe(
   };
 }
 
-function isForbiddenSmolvmPath(
+function isForbiddenLegacyPath(
   entryPath: string,
   recipe: VmmProviderRecipe
 ): boolean {
   const normalized = entryPath.replace(/\/+$/, "");
   const segments = normalized.split("/");
   const base = segments.at(-1)?.toLowerCase() ?? "";
-  for (const forbidden of FORBIDDEN_SMOLVM_NAMES) {
+  for (const forbidden of FORBIDDEN_LEGACY_NAMES) {
     if (
       base === forbidden ||
       segments.some((segment) => segment.toLowerCase() === forbidden)
@@ -437,24 +436,24 @@ function isForbiddenSmolvmPath(
 }
 
 /**
- * Strictly refuse any `smolvm`, `smolvm-bin`, or `smolvm-agent` archive entries.
+ * Strictly refuse any forbidden legacy VM archive entries.
  */
 export function assertNoForbiddenEntries(
   entries: readonly TarEntry[],
   recipe: VmmProviderRecipe
 ): void {
   for (const entry of entries) {
-    if (isForbiddenSmolvmPath(entry.path, recipe)) {
+    if (isForbiddenLegacyPath(entry.path, recipe)) {
       fail(
-        `Forbidden smolvm entry in hack-vmm provider archive: ${entry.path}.`
+        `Forbidden legacy entry in hack-vmm provider archive: ${entry.path}.`
       );
     }
     if (
       entry.type === "symlink" &&
-      isForbiddenSmolvmPath(entry.linkname, recipe)
+      isForbiddenLegacyPath(entry.linkname, recipe)
     ) {
       fail(
-        `Forbidden smolvm symlink target in hack-vmm provider archive: ${entry.path} -> ${entry.linkname}.`
+        `Forbidden legacy symlink target in hack-vmm provider archive: ${entry.path} -> ${entry.linkname}.`
       );
     }
   }
@@ -466,9 +465,9 @@ function readInputFile(
   recipe: VmmProviderRecipe
 ): Uint8Array {
   const resolved = resolve(filePath);
-  if (isForbiddenSmolvmPath(basename(resolved), recipe)) {
+  if (isForbiddenLegacyPath(basename(resolved), recipe)) {
     fail(
-      `Refusing forbidden smolvm input for ${label}: ${basename(resolved)}.`
+      `Refusing forbidden legacy input for ${label}: ${basename(resolved)}.`
     );
   }
   if (!existsSync(resolved)) {
@@ -870,7 +869,7 @@ function assertArchiveChecksums(
 
 /**
  * Verify a `hack-vmm` provider archive's gzip determinism, sorted tar layout,
- * absence of forbidden `smolvm` entries, exact recipe inventory, and SHA-256
+ * absence of forbidden legacy entries, exact recipe inventory, and SHA-256
  * checksums.
  */
 export function verifyVmmProviderArchive(
@@ -889,7 +888,7 @@ export function verifyVmmProviderArchive(
   }
 
   const entries = readTar(gunzip(archiveBytes));
-  // Strictly refuse any smolvm-bin / smolvm-agent / smolvm entries first.
+  // Strictly refuse any forbidden legacy entries first.
   assertNoForbiddenEntries(entries, recipe);
   const firstMtime = assertSortedUniformEntries(entries);
   const byPath = assertExactInventory(entries, recipe);

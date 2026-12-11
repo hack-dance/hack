@@ -12,28 +12,6 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// SHA-256 of Hack's SmolVM provider archive: the official [`UPSTREAM_VERSION`] archive with
-/// `lib/libkrun.dylib` rebuilt from the libkrun commit that release ships plus the patches in
-/// `provider-patches/` (HACK-2766), and `checksums.txt` updated for it. Every other file,
-/// `smolvm-bin` included, is the upstream file. `scripts/build-provider-archive.ts` produces
-/// it reproducibly; the `provider-archive` workflow publishes it.
-pub const ARCHIVE_SHA256: &str = "c1059a1c82c4313d831c129efe4f97f244b73f65e9297a3964e05d3f85ed7542";
-/// Hack's build of the provider: the upstream release plus a `-hack.N` build suffix.
-pub const VERSION: &str = "1.35.4-hack.1";
-// Bridge freshness relies on the pinned launcher's unlink-before-guest-ready
-// ordering for expose paths (src/agent/launcher.rs:2070-2086 at v1.35.4).
-// A pin upgrade must re-check that contract as well as the archive digest.
-/// The upstream SmolVM release Hack's build is made from. Every launcher, agent, guest and
-/// on-disk contract the runtime relies on is this release's: the build changes only the
-/// host's libkrun library.
-pub const UPSTREAM_VERSION: &str = "1.35.4";
-/// SHA-256 of the official upstream archive (the value upstream publishes in the release's
-/// `checksums.sha256`). Its guest inputs (agent rootfs and disk templates) are byte-for-byte
-/// those of [`ARCHIVE_SHA256`].
-pub const UPSTREAM_ARCHIVE_SHA256: &str =
-    "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e";
-const DIRECTORY: &str = "smolvm-1.35.4-darwin-arm64";
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
@@ -60,10 +38,6 @@ pub fn digest(path: &Path) -> Result<String, CandidateError> {
         hash.update(&buffer[..n]);
     }
     Ok(format!("{:x}", crate::Hex(hash.finalize())))
-}
-
-pub fn root(candidate: &Candidate) -> PathBuf {
-    candidate.state_root.join("providers").join(DIRECTORY)
 }
 
 fn tree_digest(root: &Path) -> Result<String, CandidateError> {
@@ -131,147 +105,249 @@ pub fn rootfs_digest(root: &Path, marker: Option<&str>) -> Result<String, Candid
     Ok(format!("{:x}", crate::Hex(hash.finalize())))
 }
 
-pub fn prepare(candidate: &Candidate, archive: &Path) -> Result<Artifact, CandidateError> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(CandidateError::new(
-            "unsupported_host",
-            "This pinned artifact requires Apple Silicon macOS.",
-        ));
-    }
-    // No state is created for a wrong artifact.
-    if digest(archive)? != ARCHIVE_SHA256 {
-        return Err(CandidateError::new(
-            "artifact_digest_mismatch",
-            "SmolVM archive does not match the pinned SHA-256.",
-        ));
-    }
-    let _lock = state::Lock::acquire(&candidate.state_root.join("run/smolvm"))?;
-    let providers = candidate.state_root.join("providers");
-    state::private_directory(&providers)?;
-    refuse_other_pin(&providers, &SMOLVM)?;
-    if root(candidate).try_exists().map_err(io)? {
-        return verify(candidate);
-    }
-    let staging = providers.join("smolvm-installing");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&staging)
-        .map_err(io)?;
-    // Copy to exclusively owned staging and rehash to close source replacement between check/extract.
-    let owned_archive = staging.join("release.tar.gz");
-    copy_retained_archive(archive, &owned_archive)?;
-    if digest(&owned_archive)? != ARCHIVE_SHA256 {
-        return Err(CandidateError::new(
-            "artifact_digest_mismatch",
-            "Archive changed during preparation; staging retained.",
-        ));
-    }
-    // The exact pinned archive is trusted packaging; no unverified tar input is extracted.
-    run(
-        clean_command(Path::new("/usr/bin/tar"))
-            .arg("-xzf")
-            .arg(&owned_archive)
-            .arg("-C")
-            .arg(&staging),
-        Duration::from_secs(60),
-    )?;
-    let extracted = staging.join(DIRECTORY);
-    run(
-        clean_command(Path::new("/usr/bin/codesign"))
-            .args(["--verify", "--strict"])
-            .arg(extracted.join("smolvm-bin")),
-        Duration::from_secs(10),
-    )?;
-    let artifact = Artifact {
-        version: VERSION.into(),
-        archive_sha256: ARCHIVE_SHA256.into(),
-        tree_sha256: tree_digest(&extracted)?,
-    };
-    fs::rename(extracted, root(candidate)).map_err(io)?;
-    state::write(&providers.join("smolvm.json"), &artifact)?;
-    // Retain the pinned archive as provenance and interrupted-install evidence. No recursive cleanup.
-    Ok(artifact)
+pub const VMM_PROVIDER_VERSION: &str = "0.1.0";
+
+/// Retained provider directory written by pre-Phase-3 (`v5.0.0-next.36`) installs.
+/// Read-only fallback so upgrading a `next.36` home can stop a running legacy
+/// `smolvm-bin` pool and reuse its pinned `libkrun`, `agent-rootfs`, and disk
+/// templates without forcing a destructive reset.
+pub const LEGACY_SMOLVM_DIR: &str = "smolvm-1.35.4-darwin-arm64";
+
+/// Pinned SHA-256 of the `smolvm-bin` executable inside `providers/smolvm-1.35.4-darwin-arm64/`
+/// (identical across `smolvm` 1.35.4 and `provider-smolvm-1.35.4-hack.1`).
+pub const LEGACY_SMOLVM_BIN_SHA256: &str =
+    "d34262fb6db33ac14819a3ea25beeb12848c71554ef8e4c4227781ac64c7b983";
+
+/// Compressed disk template digests shipped by `v5.0.0-next.36` (`provider-smolvm-1.35.4-hack.1`).
+const LEGACY_SMOLVM_TEMPLATES: [(&str, &str); 2] = [
+    (
+        "storage-template.ext4.zst",
+        "2444c7d310c21de3dcee067d47c2fbc03bae992f3bb988e0d2a5e2fb3e21fe69",
+    ),
+    (
+        "overlay-template.ext4.zst",
+        "25d60ee209b22bf371f5e53c132c0cd92ad050e06a74b905ff03fefe76d9a5e0",
+    ),
+];
+
+/// Directory holding the prepared `hack-vmm` provider tree (`lib/`, `bin/`, `agent-rootfs/`).
+pub fn vmm_root(candidate: &Candidate) -> PathBuf {
+    candidate.state_root.join("providers/hack-vmm")
 }
 
-pub fn verify(candidate: &Candidate) -> Result<Artifact, CandidateError> {
-    verify_tree(candidate, &SMOLVM)
-}
-
-/// Returns true when the home's providers directory contains a prepared SmolVM record.
-pub(super) fn smolvm_record_exists(candidate: &Candidate) -> Result<bool, CandidateError> {
+/// Directory holding a retained pre-Phase-3 (`next.36`) SmolVM provider tree, if present.
+pub fn legacy_smolvm_root(candidate: &Candidate) -> PathBuf {
     candidate
         .state_root
         .join("providers")
-        .join(SMOLVM.record)
-        .try_exists()
-        .map_err(io)
+        .join(LEGACY_SMOLVM_DIR)
 }
 
-/// [`verify`] before stopping a provider that is already running. A home that still records
-/// a [`Predecessor`] runs the predecessor's tree until it is upgraded, so that tree is
-/// verified against its own record and this executor can stop it; everything that starts a
-/// provider still requires this executor's pin.
-pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, CandidateError> {
-    let providers = candidate.state_root.join("providers");
-    if super::vm_backend::VmBackendKind::from_environment()?
-        == super::vm_backend::VmBackendKind::HackVmm
-        && !smolvm_record_exists(candidate)?
+/// Resolve the guest `agent-rootfs` directory from the prepared `hack-vmm` provider tree,
+/// staged beside the resolved `hack-vmm` binary, or retained from a pre-Phase-3 (`next.36`)
+/// home. Refuses symlinks or non-directories.
+pub fn resolve_agent_rootfs(candidate: &Candidate) -> Result<PathBuf, CandidateError> {
+    let mut candidates = vec![vmm_root(candidate).join("agent-rootfs")];
+    if let Ok(backend) = super::vm_backend::HackVmmBackend::resolve(candidate)
+        && let Some(bin_dir) = backend.binary().parent()
     {
-        use super::vm_backend::VmBackend as _;
-        let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
-        let report = backend.preflight()?;
-        if !report.ready {
+        candidates.push(bin_dir.join("agent-rootfs"));
+        if let Some(parent) = bin_dir.parent() {
+            candidates.push(parent.join("agent-rootfs"));
+        }
+    }
+    candidates.push(legacy_smolvm_root(candidate).join("agent-rootfs"));
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => return Ok(path),
+            Ok(_) => {
+                return Err(CandidateError::new(
+                    "artifact_invalid",
+                    format!(
+                        "Guest agent-rootfs at {} must be a regular non-symlink directory.",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(CandidateError::new(
+        "hack_vmm_agent_rootfs_missing",
+        "Guest agent-rootfs was not found in providers/hack-vmm/agent-rootfs, beside hack-vmm, or in a retained legacy provider tree; refusing incomplete setup or boot.",
+    ))
+}
+
+/// Resolve a compressed guest disk template (`storage-template.ext4.zst` or
+/// `overlay-template.ext4.zst`) from `providers/hack-vmm/`, staged beside the resolved
+/// `hack-vmm` binary, or retained from a pre-Phase-3 (`next.36`) home. Refuses symlinks
+/// or non-regular files.
+pub fn resolve_guest_template(
+    candidate: &Candidate,
+    name: &str,
+) -> Result<Option<PathBuf>, CandidateError> {
+    let mut candidates = vec![vmm_root(candidate).join(name)];
+    if let Ok(backend) = super::vm_backend::HackVmmBackend::resolve(candidate)
+        && let Some(bin_dir) = backend.binary().parent()
+    {
+        candidates.push(bin_dir.join(name));
+        if let Some(parent) = bin_dir.parent() {
+            candidates.push(parent.join(name));
+        }
+    }
+    candidates.push(legacy_smolvm_root(candidate).join(name));
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => return Ok(Some(path)),
+            Ok(_) => {
+                return Err(CandidateError::new(
+                    "artifact_invalid",
+                    format!(
+                        "Guest disk template at {} must be a regular non-symlink file.",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Ok(None)
+}
+
+/// Returns `true` when `digest_hex` matches a verified pre-Phase-3 (`next.36`) compressed
+/// disk template (either the pinned `next.36` release template digest or the retained
+/// `providers/smolvm-1.35.4-darwin-arm64/<name>` regular file). Used so upgrading a `next.36`
+/// home never fails with `artifact_digest_mismatch` when a newer provider ships rebuilt
+/// templates, while tampered templates are still rejected.
+pub(super) fn matches_legacy_guest_template(
+    candidate: &Candidate,
+    name: &str,
+    digest_hex: &str,
+) -> Result<bool, CandidateError> {
+    if LEGACY_SMOLVM_TEMPLATES
+        .iter()
+        .any(|(template, pinned)| *template == name && *pinned == digest_hex)
+    {
+        return Ok(true);
+    }
+    let legacy = legacy_smolvm_root(candidate).join(name);
+    match fs::symlink_metadata(&legacy) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            Ok(digest(&legacy)? == digest_hex)
+        }
+        Ok(_) => Err(CandidateError::new(
+            "artifact_invalid",
+            format!(
+                "Legacy guest disk template at {} must be a regular non-symlink file.",
+                legacy.display()
+            ),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io(error)),
+    }
+}
+
+/// If `owner` records a running pre-Phase-3 (`next.36`) `smolvm-bin` executable at the
+/// exact pinned legacy path `providers/smolvm-1.35.4-darwin-arm64/smolvm-bin`, return it.
+pub(super) fn legacy_smolvm_owner_binary(
+    candidate: &Candidate,
+    owner: &state::Owner,
+) -> Option<PathBuf> {
+    let expected = legacy_smolvm_root(candidate).join("smolvm-bin");
+    let proc_id = owner.process.as_ref()?;
+    if proc_id.executable == expected
+        && !proc_id
+            .executable
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Some(expected);
+    }
+    None
+}
+
+/// Verify the `hack-vmm` backend is resolved and passes preflight.
+pub fn verify_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
+    verify_hack_vmm(candidate)
+}
+
+fn verify_hack_vmm(candidate: &Candidate) -> Result<Artifact, CandidateError> {
+    use super::vm_backend::VmBackend as _;
+    let backend = super::vm_backend::HackVmmBackend::resolve(candidate)?;
+    let report = backend.preflight()?;
+    if !report.ready {
+        return Err(CandidateError::new(
+            "hack_vmm_preflight_failed",
+            report
+                .detail
+                .unwrap_or_else(|| "hack-vmm preflight reported backend is not ready.".to_owned()),
+        ));
+    }
+    Ok(Artifact {
+        version: "hack-vmm".to_owned(),
+        archive_sha256: String::new(),
+        tree_sha256: String::new(),
+    })
+}
+
+/// Verify the provider backend before stopping a pool that is already running.
+///
+/// When stopping a pre-upgrade `next.36` pool whose recorded process is the pinned legacy
+/// `providers/smolvm-1.35.4-darwin-arm64/smolvm-bin`, verify that exact executable's
+/// ownership, permissions, and SHA-256 directly instead of requiring `hack-vmm` preflight
+/// (so `runtime down` can cleanly stop an already-running legacy pool during upgrade).
+pub(super) fn verify_for_stop(
+    candidate: &Candidate,
+    owner: &state::Owner,
+) -> Result<Artifact, CandidateError> {
+    verify_for_stop_with_legacy_digest(candidate, owner, LEGACY_SMOLVM_BIN_SHA256)
+}
+
+fn verify_for_stop_with_legacy_digest(
+    candidate: &Candidate,
+    owner: &state::Owner,
+    expected_legacy_sha256: &str,
+) -> Result<Artifact, CandidateError> {
+    if let Some(legacy_bin) = legacy_smolvm_owner_binary(candidate, owner) {
+        let Some(parent) = legacy_bin.parent() else {
             return Err(CandidateError::new(
-                "hack_vmm_preflight_failed",
-                report.detail.unwrap_or_else(|| {
-                    "hack-vmm preflight reported backend is not ready.".to_owned()
-                }),
+                "artifact_invalid",
+                "Legacy SmolVM binary path has no parent directory.",
+            ));
+        };
+        reject_aliased_state(parent)?;
+        let meta = fs::symlink_metadata(&legacy_bin).map_err(io)?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o111 == 0
+        {
+            return Err(CandidateError::new(
+                "artifact_invalid",
+                format!(
+                    "Legacy SmolVM binary at {} must be an owned regular executable.",
+                    legacy_bin.display()
+                ),
+            ));
+        }
+        if digest(&legacy_bin)? != expected_legacy_sha256 {
+            return Err(CandidateError::new(
+                "artifact_digest_mismatch",
+                format!(
+                    "Legacy SmolVM binary at {} does not match the pinned 1.35.4 digest.",
+                    legacy_bin.display()
+                ),
             ));
         }
         return Ok(Artifact {
-            version: "hack-vmm".to_owned(),
+            version: LEGACY_SMOLVM_DIR.to_owned(),
             archive_sha256: String::new(),
             tree_sha256: String::new(),
         });
     }
-    let prepared = providers.join(SMOLVM.directory);
-    reject_aliased_state(&prepared)?;
-    let artifact: Artifact = state::read(&providers.join(SMOLVM.record))?;
-    if !SMOLVM.upgrades(&artifact) {
-        return verify(candidate);
-    }
-    if artifact.tree_sha256 != tree_digest(&prepared)? {
-        return Err(CandidateError::new(
-            "artifact_digest_mismatch",
-            SMOLVM.changed,
-        ));
-    }
-    Ok(artifact)
-}
-
-/// Diagnostic only. A different executable path is a pin mismatch only when
-/// the home's prepared record also selects that exact versioned executable.
-/// This never admits an old binary or replaces native process identity checks.
-pub(super) fn check_process_pin(
-    candidate: &Candidate,
-    executable: &Path,
-) -> Result<(), CandidateError> {
-    let providers = candidate.state_root.join("providers");
-    let path = providers.join(SMOLVM.record);
-    if !path.try_exists().map_err(io)? {
-        return Ok(());
-    }
-    reject_aliased_state(&providers)?;
-    let recorded: Artifact = state::read(&path)?;
-    let previous = providers
-        .join(format!("smolvm-{}-darwin-arm64", recorded.version))
-        .join("smolvm-bin");
-    if executable == previous
-        && (recorded.version != VERSION || recorded.archive_sha256 != ARCHIVE_SHA256)
-    {
-        return Err(pin_changed(&SMOLVM, &recorded));
-    }
-    Ok(())
+    verify_hack_vmm(candidate)
 }
 
 /// Verify a prepared tree against its record before anything executes from it.
@@ -357,7 +433,7 @@ fn pin_changed(pin: &TreePin, recorded: &Artifact) -> CandidateError {
     CandidateError::new(
         "provider_pin_changed",
         format!(
-            "This candidate home was prepared with {} {}; this executor pins {} {}. A provider pin change needs a fresh candidate home: prepare one with the pinned archive (runtime prepare). This home, its volumes and its prepared tree are unchanged. Use the native executor from the release that pins {} and started this pool to run runtime down --json on this home. Preserve this home for its retained data, then prepare a fresh home. There is no in-place provider upgrade.",
+            "This candidate home was prepared with {} {}; this executor pins {} {}. A provider pin change needs a fresh candidate home: prepare one with the pinned archive. This home, its volumes and its prepared tree are unchanged. Use the native executor from the release that pins {} and started this pool to run runtime down --json on this home. Preserve this home for its retained data, then prepare a fresh home. There is no in-place provider upgrade.",
             pin.label, recorded.version, pin.label, pin.version, recorded.version
         ),
     )
@@ -480,29 +556,10 @@ impl TreePin {
     }
 }
 
-/// The guest inputs of a SmolVM tree that a home derives state from: the agent root
-/// filesystem it copies into each pool and the disk templates SmolVM expands. An in-place
+/// The guest inputs of a provider tree that a home derives state from: the agent root
+/// filesystem it copies into each pool and the disk templates expanded from it. An in-place
 /// upgrade must leave all of them unchanged.
 const GUEST_TEMPLATES: [&str; 2] = ["storage-template.ext4.zst", "overlay-template.ext4.zst"];
-
-pub(super) const SMOLVM: TreePin = TreePin {
-    label: "SmolVM",
-    version: VERSION,
-    archive_sha256: ARCHIVE_SHA256,
-    directory: DIRECTORY,
-    extracted: DIRECTORY,
-    record: "smolvm.json",
-    staging: "smolvm-installing",
-    archive: "release.tar.gz",
-    signed: Some("smolvm-bin"),
-    changed: "Prepared SmolVM tree changed; refusing execution. With the runtime stopped, run runtime repair-provider-tree to re-prepare it from the verified retained archive; runtime state and volumes are kept.",
-    // The official 1.35.4 archive. Hack's 1.35.4-hack.1 differs from it only in the host's
-    // lib/libkrun.dylib (and its checksums.txt line), so a home prepared with it upgrades.
-    upgrades_from: &[Predecessor {
-        version: UPSTREAM_VERSION,
-        archive_sha256: UPSTREAM_ARCHIVE_SHA256,
-    }],
-};
 
 pub(super) const ENGINE: TreePin = TreePin {
     label: "Docker engine",
@@ -1373,8 +1430,8 @@ pub(super) mod tree_fixture {
         fs::create_dir_all(tree.join("lib")).unwrap();
         fs::write(tree.join("README.txt"), b"fixture provider").unwrap();
         fs::write(tree.join("lib/libfixture.dylib"), b"fixture library").unwrap();
-        fs::write(tree.join("smolvm-bin"), b"#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(tree.join("smolvm-bin"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(tree.join("provider-bin"), b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(tree.join("provider-bin"), fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("/sbin/init", tree.join("agent-rootfs/init")).unwrap();
     }
 
@@ -1436,22 +1493,6 @@ pub(super) mod tree_fixture {
         pin
     }
 
-    /// A SmolVM tree and record under the real pins, without an archive: enough for
-    /// `verify` to pass until the tree changes. Only the macOS lifecycle tests use it.
-    #[cfg(target_os = "macos")]
-    pub(in crate::provider) fn prepared_smolvm(candidate: &Candidate) {
-        let providers = candidate.state_root.join("providers");
-        state::private_directory(&providers).unwrap();
-        populate(&root(candidate));
-        let artifact = Artifact {
-            version: VERSION.into(),
-            archive_sha256: ARCHIVE_SHA256.into(),
-            tree_sha256: tree_digest(&root(candidate)).unwrap(),
-        };
-        state::write(&providers.join(SMOLVM.record), &artifact).unwrap();
-        verify(candidate).unwrap();
-    }
-
     /// Remove every empty directory below `path`, deepest first, as a cleanup tool does.
     pub(in crate::provider) fn prune_empty_directories(path: &Path) -> usize {
         let mut removed = 0;
@@ -1488,54 +1529,6 @@ mod tests {
     }
     fn providers(candidate: &Candidate) -> PathBuf {
         candidate.state_root.join("providers")
-    }
-    #[test]
-    fn old_provider_path_is_a_pin_refusal_only_with_the_matching_prepared_record() {
-        let root = fixture();
-        let candidate = Candidate::discover(&root).unwrap();
-        state::private_directory(&providers(&candidate)).unwrap();
-        let path = providers(&candidate).join(SMOLVM.record);
-        let old = Artifact {
-            version: "1.14.3".into(),
-            archive_sha256: "0".repeat(64),
-            tree_sha256: "1".repeat(64),
-        };
-        state::write(&path, &old).unwrap();
-        let executable = providers(&candidate).join("smolvm-1.14.3-darwin-arm64/smolvm-bin");
-        let owner: state::Owner = serde_json::from_value(serde_json::json!({
-            "version":1,"checkout":candidate.checkout,"token":"a".repeat(32),
-            "machine":"fixture","short_home":root.join("short"),"created":true,"phase":"running",
-            "process":{"pid":2147483647,"start_micros":123,"uid":unsafe {libc::geteuid()},"executable":executable},
-            "storage":null,"overlay":null,"guest_boot_id":null,"previous_guest_boot_id":null,
-            "daemon_pid":null,"daemon_start":null,"rootfs_digest":null
-        })).unwrap();
-        let bytes = fs::read(&path).unwrap();
-        // Diagnose the retained provider path before interpreting PID-file bytes
-        // against the new pin. No process is observed, signalled or adopted.
-        let error = super::super::lifecycle::verify_live(&candidate, &owner).unwrap_err();
-        assert_eq!(error.code, "provider_pin_changed");
-        for text in ["1.14.3", VERSION, "runtime down --json", "retained data"] {
-            assert!(error.message.contains(text));
-        }
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        check_process_pin(&candidate, Path::new("/unrelated/provider")).unwrap();
-        state::write(
-            &path,
-            &Artifact {
-                version: VERSION.into(),
-                archive_sha256: ARCHIVE_SHA256.into(),
-                tree_sha256: "1".repeat(64),
-            },
-        )
-        .unwrap();
-        check_process_pin(&candidate, &executable).unwrap();
-        assert_ne!(
-            super::super::lifecycle::verify_live(&candidate, &owner)
-                .unwrap_err()
-                .code,
-            "provider_pin_changed"
-        );
-        fs::remove_dir_all(root).unwrap();
     }
     fn lease(candidate: &Candidate) -> state::Lock {
         state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap()
@@ -1984,49 +1977,6 @@ mod tests {
     fn published_pin_manifest_matches_the_executor() {
         let pins: serde_json::Value =
             serde_json::from_str(include_str!("../../provider-pins.json")).unwrap();
-        assert_eq!(pins["smolvm"]["version"], VERSION);
-        assert_eq!(pins["smolvm"]["archive_sha256"], ARCHIVE_SHA256);
-        assert_eq!(pins["smolvm"]["platform"], "darwin-arm64");
-        assert_eq!(pins["smolvm"]["directory"], DIRECTORY);
-        // Hack's build is a GitHub release asset of this repository under a tag namespace
-        // no update feed reads (see provider-patches/README.md).
-        assert_eq!(
-            pins["smolvm"]["url"],
-            format!(
-                "https://github.com/hack-dance/hack/releases/download/provider-smolvm-{VERSION}/smolvm-{VERSION}-darwin-arm64.tar.gz"
-            )
-        );
-        assert_eq!(
-            VERSION,
-            format!("{UPSTREAM_VERSION}-hack.1"),
-            "Hack's build carries a -hack.N suffix on the upstream release"
-        );
-        let upstream = &pins["smolvm"]["upstream"];
-        assert_eq!(upstream["version"], UPSTREAM_VERSION);
-        assert_eq!(upstream["archive_sha256"], UPSTREAM_ARCHIVE_SHA256);
-        assert_eq!(
-            upstream["url"],
-            format!(
-                "https://github.com/smol-machines/smolvm/releases/download/v{UPSTREAM_VERSION}/{DIRECTORY}.tar.gz"
-            )
-        );
-        assert_eq!(DIRECTORY, format!("smolvm-{UPSTREAM_VERSION}-darwin-arm64"));
-        assert_eq!(SMOLVM.directory, DIRECTORY);
-        // The official archive is the one predecessor this build upgrades in place.
-        assert_eq!(SMOLVM.upgrades_from.len(), 1);
-        assert_eq!(SMOLVM.upgrades_from[0].version, UPSTREAM_VERSION);
-        assert_eq!(
-            SMOLVM.upgrades_from[0].archive_sha256,
-            UPSTREAM_ARCHIVE_SHA256
-        );
-        let recipe: serde_json::Value =
-            serde_json::from_str(include_str!("../../provider-patches/smolvm.json")).unwrap();
-        assert_eq!(recipe["version"], VERSION);
-        assert_eq!(recipe["directory"], DIRECTORY);
-        assert_eq!(
-            pins["smolvm"]["agent_protocol_version"],
-            super::super::agent::PROTOCOL_VERSION
-        );
         assert_eq!(pins["docker"]["version"], ENGINE_VERSION);
         assert_eq!(pins["docker"]["archive_sha256"], ENGINE_SHA256);
         const PLATFORM: &str = "darwin-arm64";
@@ -2560,20 +2510,224 @@ mod tests {
         let root = fixture();
         fs::write(root.join("agent"), b"trusted").unwrap();
         let baseline = rootfs_digest(&root, None).unwrap();
-        let marker = root.join(".smolvm-ready.owned");
+        let marker = root.join(".vmm-ready.owned");
         fs::write(&marker, b"ready").unwrap();
         assert_eq!(
-            rootfs_digest(&root, Some(".smolvm-ready.owned")).unwrap(),
+            rootfs_digest(&root, Some(".vmm-ready.owned")).unwrap(),
             baseline
         );
         fs::write(root.join("agent"), b"changed").unwrap();
         assert_ne!(
-            rootfs_digest(&root, Some(".smolvm-ready.owned")).unwrap(),
+            rootfs_digest(&root, Some(".vmm-ready.owned")).unwrap(),
             baseline
         );
         fs::remove_file(&marker).unwrap();
         std::os::unix::fs::symlink("/must-not-follow", &marker).unwrap();
-        assert!(rootfs_digest(&root, Some(".smolvm-ready.owned")).is_err());
+        assert!(rootfs_digest(&root, Some(".vmm-ready.owned")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn resolve_agent_rootfs_finds_prepared_or_sibling_and_refuses_symlinks_or_missing() {
+        let root = fixture();
+        let mut candidate = Candidate::discover(&root).unwrap();
+        let bundle = root.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        candidate.executable = bundle.join("hack-runtime");
+        fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Missing everywhere -> fails closed with hack_vmm_agent_rootfs_missing.
+        let missing = resolve_agent_rootfs(&candidate).unwrap_err();
+        assert_eq!(missing.code, "hack_vmm_agent_rootfs_missing");
+
+        // Sibling beside resolved hack-vmm binary is accepted.
+        let vmm = bundle.join("hack-vmm");
+        fs::write(&vmm, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&vmm, fs::Permissions::from_mode(0o700)).unwrap();
+        let sibling_rootfs = bundle.join("agent-rootfs");
+        fs::create_dir_all(&sibling_rootfs).unwrap();
+        assert_eq!(resolve_agent_rootfs(&candidate).unwrap(), sibling_rootfs);
+
+        // Prepared providers/hack-vmm/agent-rootfs takes precedence over sibling.
+        let prepared_rootfs = vmm_root(&candidate).join("agent-rootfs");
+        fs::create_dir_all(&prepared_rootfs).unwrap();
+        assert_eq!(resolve_agent_rootfs(&candidate).unwrap(), prepared_rootfs);
+
+        // Symlink at providers/hack-vmm/agent-rootfs is refused with artifact_invalid.
+        fs::remove_dir_all(&prepared_rootfs).unwrap();
+        std::os::unix::fs::symlink(&sibling_rootfs, &prepared_rootfs).unwrap();
+        let symlink_err = resolve_agent_rootfs(&candidate).unwrap_err();
+        assert_eq!(symlink_err.code, "artifact_invalid");
+
+        // Retained legacy providers/smolvm-1.35.4-darwin-arm64/agent-rootfs is accepted when
+        // neither prepared hack-vmm nor bundle sibling exist.
+        fs::remove_file(&prepared_rootfs).unwrap();
+        fs::remove_dir_all(&sibling_rootfs).unwrap();
+        let legacy_rootfs = legacy_smolvm_root(&candidate).join("agent-rootfs");
+        fs::create_dir_all(&legacy_rootfs).unwrap();
+        assert_eq!(resolve_agent_rootfs(&candidate).unwrap(), legacy_rootfs);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_guest_template_checks_prepared_sibling_and_legacy_and_refuses_symlinks() {
+        let root = fixture();
+        let mut candidate = Candidate::discover(&root).unwrap();
+        let bundle = root.join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        candidate.executable = bundle.join("hack-runtime");
+        fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let vmm = bundle.join("hack-vmm");
+        fs::write(&vmm, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&vmm, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            None
+        );
+
+        let legacy_tpl = legacy_smolvm_root(&candidate).join("storage-template.ext4.zst");
+        fs::create_dir_all(legacy_tpl.parent().unwrap()).unwrap();
+        fs::write(&legacy_tpl, b"legacy").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(legacy_tpl.clone())
+        );
+
+        let sibling_tpl = bundle.join("storage-template.ext4.zst");
+        fs::write(&sibling_tpl, b"sibling").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(sibling_tpl.clone())
+        );
+
+        let prepared_tpl = vmm_root(&candidate).join("storage-template.ext4.zst");
+        fs::create_dir_all(prepared_tpl.parent().unwrap()).unwrap();
+        fs::write(&prepared_tpl, b"prepared").unwrap();
+        assert_eq!(
+            resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap(),
+            Some(prepared_tpl.clone())
+        );
+
+        fs::remove_file(&prepared_tpl).unwrap();
+        std::os::unix::fs::symlink(&sibling_tpl, &prepared_tpl).unwrap();
+        let err = resolve_guest_template(&candidate, "storage-template.ext4.zst").unwrap_err();
+        assert_eq!(err.code, "artifact_invalid");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verify_for_stop_accepts_running_legacy_smolvm_bin_without_hack_vmm() {
+        let root = fixture();
+        let mut candidate = Candidate::discover(&root).unwrap();
+        let empty_bin = root.join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        candidate.executable = empty_bin.join("hack-runtime");
+        fs::write(&candidate.executable, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&candidate.executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let legacy_bin = legacy_smolvm_root(&candidate).join("smolvm-bin");
+        fs::create_dir_all(legacy_bin.parent().unwrap()).unwrap();
+        fs::write(&legacy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let fixture_sha = digest(&legacy_bin).unwrap();
+
+        let legacy_owner: state::Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "running",
+            "process": {
+                "pid": 12345,
+                "start_micros": 1_000_000,
+                "uid": unsafe { libc::geteuid() },
+                "executable": legacy_bin
+            },
+            "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+
+        // Even with no hack-vmm binary anywhere, stopping a verified legacy 1.35.4 smolvm-bin passes.
+        let verified =
+            verify_for_stop_with_legacy_digest(&candidate, &legacy_owner, &fixture_sha).unwrap();
+        assert_eq!(verified.version, LEGACY_SMOLVM_DIR);
+
+        // Tampered smolvm-bin digest at the pinned legacy path is refused.
+        assert_eq!(
+            verify_for_stop(&candidate, &legacy_owner).unwrap_err().code,
+            "artifact_digest_mismatch"
+        );
+
+        // Non-executable legacy binary is refused.
+        fs::set_permissions(&legacy_bin, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            verify_for_stop_with_legacy_digest(&candidate, &legacy_owner, &fixture_sha)
+                .unwrap_err()
+                .code,
+            "artifact_invalid"
+        );
+
+        // Symlink legacy binary is refused.
+        let target = root.join("other-bin");
+        fs::write(&target, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&legacy_bin).unwrap();
+        std::os::unix::fs::symlink(&target, &legacy_bin).unwrap();
+        assert!(
+            verify_for_stop_with_legacy_digest(&candidate, &legacy_owner, &fixture_sha).is_err()
+        );
+
+        // Another directory under providers/ is NOT accepted as legacy smolvm-1.35.4-darwin-arm64.
+        let other_provider_bin = candidate
+            .state_root
+            .join("providers/other-provider/smolvm-bin");
+        fs::create_dir_all(other_provider_bin.parent().unwrap()).unwrap();
+        fs::write(&other_provider_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&other_provider_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let other_provider_owner: state::Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "running",
+            "process": {
+                "pid": 12345,
+                "start_micros": 1_000_000,
+                "uid": unsafe { libc::geteuid() },
+                "executable": other_provider_bin
+            },
+            "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+        assert_eq!(
+            verify_for_stop_with_legacy_digest(&candidate, &other_provider_owner, &fixture_sha)
+                .unwrap_err()
+                .code,
+            "hack_vmm_unavailable"
+        );
+
+        // Ambient smolvm-bin outside providers/ is never treated as a legacy owner and falls
+        // through to hack-vmm verification (which fails when hack-vmm is absent).
+        let ambient_owner: state::Owner = serde_json::from_value(serde_json::json!({
+            "version": 1, "checkout": "/fixture", "token": "fixture", "machine": "fixture",
+            "short_home": "/fixture", "created": true, "phase": "running",
+            "process": {
+                "pid": 12345,
+                "start_micros": 1_000_000,
+                "uid": unsafe { libc::geteuid() },
+                "executable": "/tmp/untrusted/smolvm-bin"
+            },
+            "storage": null, "overlay": null, "guest_boot_id": null,
+            "daemon_pid": null, "daemon_start": null, "rootfs_digest": null
+        }))
+        .unwrap();
+        assert_eq!(
+            verify_for_stop(&candidate, &ambient_owner)
+                .unwrap_err()
+                .code,
+            "hack_vmm_unavailable"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

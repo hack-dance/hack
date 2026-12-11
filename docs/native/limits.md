@@ -168,13 +168,21 @@ Details and the exact checks:
   files and `.DS_Store` are skipped too. The files still reach services after a
   short delay, but a file watcher inside a service does not see the change.
   Source and output folders named `build`, `dist` and `target` are not skipped
-  by default. To tune the list per project, add literal rules (one per line, `#`
-  comments allowed) to `.hack/hot-reload-ignore` in the project root, or pass a
-  comma-separated list in `HACK_NATIVE_HOT_RELOAD_SKIP` (applied on top of
-  project files at `hack up`). A bare name matches at any depth (`target`), a
-  path with `/` matches only from the share root (`/build`, `apps/web/dist`),
-  and a leading `!` re-enables hot reload for a matching path (`!.cache/generated`).
-  Changes apply on the next virtual machine start.
+  by default. To tune the list per project on `hack-vmm`, add up to 64 literal
+  rules (one per line, `#` comments on their own line—inline `#` comments are
+  not supported, and folder names containing `#` such as `c#` remain valid;
+  UTF-8 regular file up to 64 KiB) to `.hack/hot-reload-ignore` in the project
+  root, or pass up to 64 comma-separated rules in `HACK_NATIVE_HOT_RELOAD_SKIP`
+  (applied on top of project files to every project in the pool at `hack up`).
+  These skip settings have no effect on the legacy SmolVM backend. A bare name
+  matches at any depth (`target`), a path with `/` matches only from the share
+  root (`/build`, `apps/web/dist`), and a leading `!` re-enables hot reload for
+  a matching path (`dist` followed by `!apps/web/dist`). Negation follows
+  gitignore rules: it cannot re-include a path inside an ignored parent folder
+  unless that parent is negated first (for example `!.cache` before
+  `.cache/babel`). Rules past the 64-rule cap, unreachable negations, inline
+  comments, or malformed ignore files produce a warning on `hack up` and
+  `hack doctor`. Changes apply on the next virtual machine start.
 - **The wait before the virtual machine starts.** Before native starts the
   virtual machine it checks the Mac's resources twice, at least one second
   apart. When a check that passed is on record from the last 60 seconds (a

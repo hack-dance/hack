@@ -796,7 +796,13 @@ mod tests {
             pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
             let data = owner.real_data_dir(&pool.candidate).unwrap();
             fs::write(data.join("name"), "fixture\n").unwrap();
-            state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+            let templates = root(&pool.candidate).join("home/.smolvm");
+            state::private_directory(&templates).unwrap();
+            fs::write(
+                templates.join("overlay-template.ext4.zst"),
+                b"verified input",
+            )
+            .unwrap();
             let pending = root(&pool.candidate).join("untrusted-first-boot.pending");
             fs::write(&pending, b"{\"version\":1").unwrap();
             fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
@@ -890,7 +896,13 @@ mod tests {
         pool.disks(&owner, &["overlay.raw", "vm.lock", "elsewhere"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         std::os::unix::fs::symlink(data.join("elsewhere"), data.join("storage.raw")).unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let error = pool.recover(&mut owner).unwrap_err();
         assert_eq!(error.code, "foreign_state");
         assert!(fs::symlink_metadata(data.join("storage.raw")).is_ok());
@@ -969,7 +981,13 @@ mod tests {
         pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         fs::write(data.join("name"), "fixture\n").unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let lock = state::Lock::acquire(&root(&pool.candidate)).unwrap();
         assert!(set_aside_recorded(&pool.candidate, &mut owner, &lock).unwrap());
         assert_eq!(owner.phase, "stopped-before-engine");

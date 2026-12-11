@@ -120,6 +120,8 @@ const MACHINE_AREAS = {
   "install-home-version": "engine",
   "install-global-stack": "engine",
   "install-leftovers": "daemon",
+  "hack binaries": "engine",
+  "mcp config": "engine",
   bun: "engine",
   docker: "engine",
   "docker compose": "engine",

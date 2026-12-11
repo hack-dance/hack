@@ -3515,6 +3515,7 @@ hack env <subcommand> [options]
 | `hack env migrate` | Preview, resume or undo project env migration; cleanup is a separate later step |
 | `hack env list` | List env names, scopes, layers and set state |
 | `hack env protect [keys...]` | List plaintext keys, or encrypt chosen keys in their existing layers |
+| `hack env fix-perms` | Tighten permissions on project env files to 0600 |
 | `hack env get <key>` | Print one resolved env value without an added newline |
 | `hack env explain <key>` | Explain a resolved env value without revealing it |
 | `hack env apply` | Recreate one service with its resolved env |
@@ -3615,6 +3616,29 @@ With no keys, list names, scopes and layers only. With keys, encrypt each matchi
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--service <global|service>` | Target scope (global or a discovered service name) |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+## `hack env fix-perms`
+
+Tighten permissions on project env files to 0600
+
+### Usage
+
+```bash
+hack env fix-perms [options]
+```
+
+Set mode 0600 on group/other-readable machine-local env layers, plaintext .hack/.env* files, and generated env/override files in .hack/ owned by the current user. Changes file permissions only and leaves file contents, .gitignore, symlinks, and adoption-pinned overrides untouched.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |

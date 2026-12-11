@@ -111,6 +111,7 @@
     "tests/env-exposure-cli.test.ts",
     "tests/env-external-ref-cli.test.ts",
     "tests/env-key-argument-redaction-cli.test.ts",
+    "tests/env-layer-modes.test.ts",
     "tests/env-legacy-local-git-privacy.test.ts",
     "tests/env-legacy-service-scope.test.ts",
     "tests/env-legacy-unread-value-cli.test.ts",

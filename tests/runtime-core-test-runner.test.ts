@@ -4,11 +4,13 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const roots: string[] = [];
@@ -131,6 +133,39 @@ async function fixture(
   };
   return { run, root, env };
 }
+
+test("Linux census wrapper preserves local test arguments and propagates isolation failures", async () => {
+  const { root, env } = await fixture();
+  const wrapper = resolve("packages/runtime-core/tests/linux-census.sh");
+  const debug = join(await realpath(root), "debug");
+  const deps = join(debug, "deps");
+  await mkdir(deps, { recursive: true });
+  const binary = join(deps, "test-binary");
+  await writeFile(binary, '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 73\n', {
+    mode: 0o700,
+  });
+  const args = [binary, "--exact", "test with spaces"];
+  const local = spawnSyncBounded(["/bin/bash", wrapper, ...args], { env });
+  expect(local.exitCode).toBe(73);
+  expect(local.stdout.toString()).toBe("--exact\ntest with spaces\n");
+
+  // A failed container launch must never run the test on the host as a fallback.
+  await writeFile(
+    join(root, "bin", "docker"),
+    '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 125\n',
+    {
+      mode: 0o700,
+    }
+  );
+  const isolated = spawnSyncBounded(["/bin/bash", wrapper, ...args], {
+    env: { ...env, HACK_LINUX_CENSUS_ISOLATION: "1", TMPDIR: root },
+  });
+  expect(isolated.exitCode, isolated.stderr.toString()).toBe(125);
+  const command = isolated.stdout.toString().trim().split("\n");
+  expect(command.slice(-args.length)).toEqual(args);
+  expect(command).toContain(`type=bind,src=${debug},dst=${debug},readonly`);
+  expect(command).not.toContain("--pid=host");
+});
 
 test("process runner executes nextest with zero retries then retains doctests for feature selection", async () => {
   const f = await fixture();

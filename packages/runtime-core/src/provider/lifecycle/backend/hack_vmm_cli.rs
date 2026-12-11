@@ -91,10 +91,7 @@ pub(in crate::provider::lifecycle) fn any_provider_executable_running(
         return Ok(true);
     }
     let legacy = crate::provider::artifact::legacy_smolvm_root(candidate).join("smolvm-bin");
-    if legacy.try_exists().map_err(state::io)? {
-        return identity::executable_running(&legacy);
-    }
-    Ok(false)
+    identity::executable_running(&legacy)
 }
 
 /// Resolve the static `hack-vm-agent` binary staged alongside `hack-vmm` or in the provider tree.
@@ -757,47 +754,7 @@ impl VmBackend for HackVmmCli<'_> {
             ];
             self.invoke(&args).map(drop)?;
         } else {
-            // When `machine.json` is absent, ensure no leftover incomplete machine directory
-            // (for example, one containing disks or partial create files) is silently stranded.
-            // An empty directory owned by this user is removed cleanly via `rmdir`; a non-empty
-            // directory refuses with an explicit recovery way out so unverified disks are never
-            // blindly deleted or silently left behind.
-            match fs::symlink_metadata(&machine_dir) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(state::io(error)),
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    return Err(CandidateError::new(
-                        "provider_config_invalid",
-                        "Machine directory must be a real non-symlink directory; inspect and remove the unexpected path under run/smolvm/hack-vmm/machines/ before retrying.",
-                    ));
-                }
-                Ok(meta) => {
-                    // SAFETY: geteuid has no preconditions and cannot fail.
-                    if meta.uid() != unsafe { libc::geteuid() } {
-                        return Err(CandidateError::new(
-                            "provider_config_invalid",
-                            "Incomplete hack-vmm machine directory is not owned by the current user; inspect and remove it before retrying.",
-                        ));
-                    }
-                    match fs::remove_dir(&machine_dir) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                                || matches!(
-                                    error.raw_os_error(),
-                                    Some(libc::ENOTEMPTY | libc::EEXIST)
-                                ) =>
-                        {
-                            return Err(CandidateError::new(
-                                "recovery_required",
-                                "Incomplete hack-vmm machine directory exists without machine.json and still contains files or disks; inspect any leftover files under run/smolvm/hack-vmm/machines/, remove the incomplete directory once verified, and retry.",
-                            ));
-                        }
-                        Err(error) => return Err(state::io(error)),
-                    }
-                }
-            }
+            remove_incomplete_machine_directory(self.candidate, self.owner)?;
         }
         // Clean up any pre-Phase-3 (`next.36`) legacy SmolVM database record left by an
         // interrupted first `up` before `owner.created` was persisted (HACK-3388).
@@ -826,6 +783,58 @@ impl VmBackend for HackVmmCli<'_> {
         ];
         self.invoke(&args).map(drop)
     }
+}
+
+/// Remove only an empty, user-owned incomplete machine directory. Caller holds the pool
+/// lease and has proven no provider process is acting on it; unverified content is retained.
+pub(in crate::provider::lifecycle) fn remove_incomplete_machine_directory(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> Result<(), CandidateError> {
+    let machine_dir = vmm_root(candidate).join("machines").join(&owner.machine);
+    crate::reject_aliased_state(machine_dir.parent().expect("machine parent"))?;
+    // Never recursively remove unverified content, including partial create files or disks.
+    match fs::symlink_metadata(&machine_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(state::io(error)),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(CandidateError::new(
+                "provider_config_invalid",
+                "Machine directory must be a real non-symlink directory; inspect and remove the unexpected path under run/smolvm/hack-vmm/machines/ before retrying.",
+            ));
+        }
+        Ok(meta) => {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(CandidateError::new(
+                    "provider_config_invalid",
+                    "Incomplete hack-vmm machine directory is not owned by the current user; inspect and remove it before retrying.",
+                ));
+            }
+            match fs::remove_dir(&machine_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        || matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) =>
+                {
+                    return Err(CandidateError::new(
+                        "recovery_required",
+                        "Incomplete hack-vmm machine directory exists without machine.json and still contains files or disks; inspect any leftover files under run/smolvm/hack-vmm/machines/, remove the incomplete directory once verified, and retry.",
+                    ));
+                }
+                Err(error) => return Err(state::io(error)),
+            }
+        }
+    }
+    // Make removal durable before the owner can commit initializing. Also sync an existing
+    // parent on replay when a process died after rmdir but before this sync.
+    match File::open(machine_dir.parent().expect("machine parent")) {
+        Ok(parent) => parent.sync_all().map_err(state::io)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(state::io(error)),
+    }
+    Ok(())
 }
 
 /// Dispatches lifecycle VM effects to `HackVmmCli`.

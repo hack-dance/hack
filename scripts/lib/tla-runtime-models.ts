@@ -238,6 +238,50 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "interrupted-pool-create",
+    module: "InterruptedCreate",
+    states: 8092,
+    invariant: "NoRecoverUnderProcess",
+    fields: ["recovered = TRUE", "activeBinary = FALSE"],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "legacy-census-gated",
+        negative: true,
+        fields: ['proc = "legacy"', "legacyBinary = FALSE", "recovered = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "auto-recover-non-legacy",
+        negative: true,
+        invariant: "NoAutoRecoverNonLegacy",
+        fields: [
+          'originalRow = "none"',
+          "automatic = TRUE",
+          "recovered = TRUE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "recover-ignores-machine-dir",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "committed"', 'directory = "empty"'],
+        workers: 1,
+      },
+      {
+        name: "delete-forced-nonempty",
+        negative: true,
+        invariant: "NoDataLoss",
+        fields: ['originalDirectory = "partial"', 'directory = "absent"'],
+        alternativeWitnesses: [
+          ['originalDirectory = "symlink"', 'directory = "absent"'],
+        ],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "native-upgrade-home",
     module: "UpgradeHome",
     states: 92,

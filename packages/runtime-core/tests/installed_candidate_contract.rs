@@ -650,10 +650,23 @@ fn runtime_cli_handles_next36_creating_and_recovered_initializing_homes() {
     let down_status: Value = serde_json::from_slice(&down_after.stdout).unwrap();
     assert_eq!(down_status["phase"], "initializing");
 
-    // 3. `hack-native runtime up --json` on a `next.36` home left in `creating` passes CLI
-    //    parsing, owner load, backend selection, and pre-admission checks without rejecting
-    //    `creating` as `recovery_required` or `foreign_state`.
-    let (legacy_up_home, _, _, _legacy_up_cleanup) =
+    // A fresh non-legacy initializing owner is already stopped even if no provider
+    // executable or database was ever installed (distinct from explicit recovery).
+    let (fresh_home, _, _, _fresh_cleanup) =
+        seed_creating_home(&fixture, "never-created", 4, false);
+    let owner_path = fresh_home.join(".hack-local/run/smolvm/owner.json");
+    let mut owner: Value = serde_json::from_slice(&fs::read(&owner_path).unwrap()).unwrap();
+    owner["phase"] = "initializing".into();
+    fs::write(&owner_path, serde_json::to_vec(&owner).unwrap()).unwrap();
+    let fresh_down = invoke(binary, &fresh_home, &cwd, &["runtime", "down", "--json"]);
+    assert!(fresh_down.status.success(), "{fresh_down:?}");
+    let fresh_status: Value = serde_json::from_slice(&fresh_down.stdout).unwrap();
+    assert_eq!(fresh_status["phase"], "initializing");
+
+    // 3. An unprepared next.36 home reaches a named preflight refusal through the actual
+    //    CLI. This does not prove recovery: admission/artifact checks precede it. The
+    //    portable provider::up regression separately requires the machine-create command.
+    let (legacy_up_home, legacy_up_db, legacy_up_machine, _legacy_up_cleanup) =
         seed_creating_home(&fixture, "legacy-up", 3, true);
     let up_out = invoke(binary, &legacy_up_home, &cwd, &["runtime", "up", "--json"]);
     assert!(!up_out.status.success());
@@ -674,4 +687,21 @@ fn runtime_cli_handles_next36_creating_and_recovered_initializing_homes() {
         ),
         "unexpected CLI `runtime up` refusal code before boot: {up_err}"
     );
+    let owner: Value = serde_json::from_slice(
+        &fs::read(legacy_up_home.join(".hack-local/run/smolvm/owner.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        owner["phase"], "creating",
+        "preflight must leave the interrupted owner unchanged"
+    );
+    let remaining: i64 = rusqlite::Connection::open(legacy_up_db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM vms WHERE name = ?1",
+            rusqlite::params![legacy_up_machine],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 1, "preflight refusal must retain the legacy row");
 }

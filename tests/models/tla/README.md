@@ -2804,3 +2804,10 @@ witness a full sleep/wake cycle, same-boot ambiguous cleanup recovery, and
 cross-boot cleanup from `sleeping`.
 [native-project-sleep/COVERAGE.md](native-project-sleep/COVERAGE.md) has the
 source mapping, controls, regressions, bounds, and omissions.
+
+## Interrupted first pool create
+
+[interrupted-pool-create/COVERAGE.md](interrupted-pool-create/COVERAGE.md) maps
+the pre-create recovery guards, missing provider binaries, incomplete machine
+directories and the row-delete/owner-save crash window to portable regressions.
+The finite model explores 8,092 states with five named negative controls.

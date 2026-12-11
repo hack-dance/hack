@@ -503,16 +503,13 @@ Not modelled, although `start_pool_observed` does it between its first line and
   `RefuseOther` (`RefusalIsClean`: no VM, lease returned). A crash between the
   SQLite row delete and `owner.save` leaves `creating` with an empty
   `smolvm.db`, which falls back to explicit `runtime recover`. This transition
-  is unmodelled here because `PoolStart.tla` has neither `owner.phase` nor the
-  legacy `smolvm.db` / `hack-vmm` `machine.json` split; a model of it needs
-  `owner.phase` (`initializing`/`creating`), `created`, `smolvm.db` row
-  presence/foreignness, `hack-vmm` `machine_dir`/`machine.json` presence, crash
-  windows between deletion and `owner.save`, and both `up` and `down` under the
-  provider lease. Covered by
-  `interrupted::tests::next36_interrupted_create_with_smolvm_db_recovers_on_down_and_up`,
-  `interrupted::tests::runtime_up_recovers_next36_creating_home_and_reaches_hack_vmm_create`,
-  `hack_vmm_cli::tests::delete_forced_handles_missing_machine_json_with_empty_nonempty_and_symlink_dirs`,
-  and `installed_candidate_contract::runtime_cli_handles_next36_creating_and_recovered_initializing_homes`.
+  is checked separately by [interrupted-pool-create](../interrupted-pool-create/COVERAGE.md),
+  including both executable censuses when binaries are missing, empty-directory
+  cleanup, the row-delete/owner-save crash window and explicit retry. It remains
+  outside PoolStart's admission abstraction. Portable implementation regressions
+  live in `interrupted/portable_tests.rs`; forced-delete and compiled CLI coverage
+  and their proof limits are listed in that model's coverage map.
+
 
 ## What a proof before the lease relies on
 

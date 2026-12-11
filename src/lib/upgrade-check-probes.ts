@@ -12,8 +12,13 @@ import { getLaunchdServiceStatus } from "../daemon/launchd.ts";
 import { resolveDaemonPaths } from "../daemon/paths.ts";
 import { summarizeLaunchdService } from "../daemon/service-summary.ts";
 import { readDaemonStatus } from "../daemon/status.ts";
+import {
+  type CandidateProcessReport,
+  inspectCandidateProcesses,
+} from "./candidate-processes.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { pathExists } from "./fs.ts";
+import { resolveUserHomeDir } from "./home-dir.ts";
 import type { LinuxDnsInspection } from "./linux-dns-setup.ts";
 import {
   inspectProxyLoopback,
@@ -31,6 +36,7 @@ import { exec } from "./shell.ts";
 export type UpgradeCheckProbes = {
   /** True for the refusing stand-ins; the report is then incomplete. */
   readonly disabled?: boolean;
+  readonly candidateProcesses?: () => Promise<CandidateProcessReport | null>;
   /** The first `hack` on PATH: where it is, how it was installed, its version. */
   readonly pathHack: () => Promise<PathHackProbe>;
   /** Who runs hackd and whether a login service is registered. */
@@ -123,6 +129,8 @@ export function defaultUpgradeCheckProbes(
     };
   }
   return {
+    candidateProcesses: () =>
+      inspectCandidateProcesses({ homeDir: resolveUserHomeDir() }),
     pathHack: probePathHack,
     daemon: probeDaemon,
     docker: probeDocker,

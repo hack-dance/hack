@@ -1031,16 +1031,22 @@ mod tests {
             parse_cleanup_probe(line).unwrap(),
             Some(CleanupEvidence::parse(line).unwrap())
         );
+    }
+
+    #[test]
+    fn cleanup_hint_is_distinct_from_guest_failure_and_pid_reuse() {
+        let hint = "relay-needs-inspection-v1\n";
         let fixture = super::super::tests::Fixture::new();
         let proc = fixture.0.join("42");
         let script = OBSERVE_CAPTURE;
+        let preamble = &script[..script.find("action=$1;").unwrap()];
         let phase = &script
             [script.find("inspect_retirement()").unwrap()..script.find("stage=7\n").unwrap()];
         let process = script
             [script.find("stage=10\n").unwrap()..script.find("stage=11\n").unwrap()]
             .replace("/proc/$pid", "$root/42");
         let program = format!(
-            "set -efu\nroot=$1; phase=$2; pid=42; born=123\n{phase}{process}printf 'continue\\n'\n"
+            "{preamble}root=$1; phase=$2; pid=42; born=123; stage=6\n{phase}{process}printf 'continue\\n'\n"
         );
         let run = |state: &str| {
             std::process::Command::new("/bin/sh")
@@ -1052,9 +1058,9 @@ mod tests {
         };
         assert_eq!(run("launching").stdout, hint.as_bytes());
         assert_eq!(run("closing").stdout, hint.as_bytes());
-        assert!(!run("other").status.success());
+        assert_eq!(run("other").stdout, b"relay-observation-refused 6\n");
         std::fs::create_dir(&proc).unwrap();
-        assert!(!run("launching").status.success());
+        assert_eq!(run("launching").stdout, b"relay-observation-refused 10\n");
         let write = |status: &str, born: u64| {
             std::fs::write(
                 proc.join("stat"),
@@ -1068,7 +1074,7 @@ mod tests {
         assert_eq!(run("launching").stdout, hint.as_bytes());
         for state in ["Z", "S"] {
             write(state, 124);
-            assert!(!run("launching").status.success());
+            assert_eq!(run("launching").stdout, b"relay-observation-refused 10\n");
         }
     }
 

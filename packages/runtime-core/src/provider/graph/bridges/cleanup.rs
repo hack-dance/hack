@@ -312,11 +312,19 @@ fn finish_capture(
 // Complete every read in a chunk before returning its first error in slot order.
 // No worker may stop a relay, release a slot, or write enrollment evidence.
 fn observe_slots<T: Sync, R: Send>(
+    parallel: bool,
     slots: &[T],
     observe: impl Fn(&T) -> Result<R, CandidateError> + Sync,
 ) -> Result<Vec<R>, CandidateError> {
     let mut results = Vec::with_capacity(slots.len());
-    for chunk in slots.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+    // A thread-local test provider must never fall through to the real guest.
+    // run_scoped_batch executes a single item inline.
+    let width = if parallel {
+        crate::project::execution::MAX_WAVE_CONCURRENCY
+    } else {
+        1
+    };
+    for chunk in slots.chunks(width) {
         for result in super::super::run_scoped_batch(
             "bridge-cleanup-observe",
             chunk,
@@ -334,6 +342,7 @@ fn observe_slots<T: Sync, R: Send>(
 /// additionally pins the listener descriptor. This fast path cannot certify an
 /// exit. Discard the entire batch on a partial stop or a request for inspection.
 fn live_snapshot(
+    parallel: bool,
     store: &Store,
     receipt: &Receipt,
     boot: &str,
@@ -352,7 +361,7 @@ fn live_snapshot(
         validate_retirement_binding(receipt, boot, a)?;
         slots.push((slot, a));
     }
-    let helpers = observe_slots(&slots, |&(slot, a)| probe(slot, a))?;
+    let helpers = observe_slots(parallel, &slots, |&(slot, a)| probe(slot, a))?;
     if reread()? != *store {
         return Err(invalid());
     }
@@ -382,6 +391,7 @@ pub(crate) fn capture_for_cleanup(
 ) -> Result<Selection, CandidateError> {
     let store = strict_store(candidate, engine)?;
     let snapshot = live_snapshot(
+        !engine.is_thread_local_fixture(),
         &store,
         receipt,
         engine.guest().boot_id(),
@@ -1370,12 +1380,28 @@ fn verify_selected_helpers(
     engine: &Engine<'_>,
     selection: &Selection,
 ) -> Result<(), CandidateError> {
-    let slots = selection.selected.iter().collect::<Vec<_>>();
-    observe_slots(&slots, |&(slot, selected)| {
-        if let Some(helper) = &selected.helper {
-            relay::verify_cleanup(engine, *slot, &selected.assignment, helper)?;
-        }
-        Ok(())
+    verify_helpers(
+        !engine.is_thread_local_fixture(),
+        selection,
+        |slot, a, helper| relay::verify_cleanup(engine, slot, a, helper),
+    )
+}
+
+fn verify_helpers(
+    parallel: bool,
+    selection: &Selection,
+    verify: impl Fn(u8, &Assignment, &relay::CleanupEvidence) -> Result<(), CandidateError> + Sync,
+) -> Result<(), CandidateError> {
+    // A helper from an earlier boot needs no guest read and no worker.
+    let slots = selection
+        .selected
+        .iter()
+        .filter_map(|(&slot, selected)| {
+            Some((slot, &selected.assignment, selected.helper.as_ref()?))
+        })
+        .collect::<Vec<_>>();
+    observe_slots(parallel, &slots, |&(slot, a, helper)| {
+        verify(slot, a, helper)
     })?;
     Ok(())
 }
@@ -1604,6 +1630,7 @@ mod tests {
         store.next_launch_serial = 3;
         let seen = Mutex::new(Vec::new());
         let selected = live_snapshot(
+            true,
             &store,
             &receipt,
             &expected.boot,
@@ -1625,6 +1652,57 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_observations_honor_the_fixture_thread_and_skip_earlier_boot_helpers() {
+        let (mut selection, store) = route_and_port();
+        let receipt = receipt_for_assignment(&selection, &store.slots[&0]);
+        let owner = std::thread::current().id();
+        let selected = live_snapshot(
+            false,
+            &store,
+            &receipt,
+            &selection.boot,
+            |slot, _| {
+                assert_eq!(std::thread::current().id(), owner);
+                Ok(selection.selected[&slot].helper.clone())
+            },
+            || Ok(route_and_port().1),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(selected == selection.selected);
+        verify_helpers(false, &selection, |slot, a, helper| {
+            assert_eq!(std::thread::current().id(), owner);
+            assert_eq!(a, &store.slots[&slot]);
+            assert_eq!(Some(helper), selection.selected[&slot].helper.as_ref());
+            Ok(())
+        })
+        .unwrap();
+        super::super::super::with_scoped_spawn_failure_at("bridge-cleanup-observe", 0, || {
+            assert!(verify_helpers(true, &selection, |_, _, _| Ok(())).is_err());
+        });
+        selection.previous_boot = Some("22222222-2222-2222-2222-222222222222".into());
+        for item in selection.selected.values_mut() {
+            item.helper = None;
+        }
+        super::super::super::with_scoped_spawn_failure_at("bridge-cleanup-observe", 0, || {
+            verify_helpers(true, &selection, |_, _, _| panic!("earlier boot")).unwrap();
+        });
+    }
+
+    #[test]
+    fn cleanup_verification_joins_siblings_and_reports_first_slot_error() {
+        let (selection, _) = route_and_port();
+        let complete = std::sync::atomic::AtomicU8::new(0);
+        let failure = verify_helpers(true, &selection, |slot, _, _| {
+            complete.fetch_or(1 << slot, std::sync::atomic::Ordering::Relaxed);
+            Err(error(if slot == 0 { "first" } else { "second" }, "test"))
+        })
+        .unwrap_err();
+        assert_eq!(complete.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(failure.code, "first");
+    }
+
+    #[test]
     fn live_snapshot_never_enrolls_a_partial_batch() {
         let (expected, mut store) = route_and_port();
         let receipt = receipt_for_assignment(&expected, &store.slots[&0]);
@@ -1633,6 +1711,7 @@ mod tests {
         // path. An error from a sibling still takes precedence over that hint.
         assert!(
             live_snapshot(
+                true,
                 &store,
                 &receipt,
                 &expected.boot,
@@ -1648,6 +1727,7 @@ mod tests {
         );
         assert!(
             live_snapshot(
+                true,
                 &store,
                 &receipt,
                 &expected.boot,
@@ -1659,6 +1739,7 @@ mod tests {
         super::super::super::with_scoped_spawn_failure_at("bridge-cleanup-observe", 1, || {
             assert!(
                 live_snapshot(
+                    true,
                     &store,
                     &receipt,
                     &expected.boot,
@@ -1672,6 +1753,7 @@ mod tests {
             store.slots.get_mut(&1).unwrap().phase = phase.into();
             assert!(
                 live_snapshot(
+                    true,
                     &store,
                     &receipt,
                     &expected.boot,
@@ -1687,6 +1769,7 @@ mod tests {
         a.relay.as_mut().unwrap().transport = relay::Transport::Raw;
         assert!(
             live_snapshot(
+                true,
                 &store,
                 &receipt,
                 &expected.boot,
@@ -1718,13 +1801,22 @@ mod tests {
                 }
             }
             assert!(
-                live_snapshot(&store, &receipt, &expected.boot, probe, || Ok(changed)).is_err()
+                live_snapshot(true, &store, &receipt, &expected.boot, probe, || Ok(
+                    changed
+                ))
+                .is_err()
             );
         }
-        assert!(live_snapshot(&store, &receipt, &expected.boot, probe, || Err(invalid())).is_err());
+        assert!(
+            live_snapshot(true, &store, &receipt, &expected.boot, probe, || Err(
+                invalid()
+            ))
+            .is_err()
+        );
         receipt.resources.get_mut("container:web").unwrap().key = "changed".into();
         assert!(
             live_snapshot(
+                true,
                 &store,
                 &receipt,
                 &expected.boot,

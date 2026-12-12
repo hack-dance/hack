@@ -2202,6 +2202,13 @@ times, symlink targets) and prove it by content again on any difference. A stopp
 new boot and `runtime repair-provider-tree` always prove by content. Warm starts now also
 check the guest rootfs copy, which the running path never did.
 
+Before reusing a cached metadata digest, Hack lists every directory and compares
+the names and entry metadata with the snapshot. Adding a file can leave the parent
+directory's size, link count and timestamps unchanged within one clock tick. The
+comparison includes the readiness marker so a new or replaced marker must pass
+validation before Hack excludes it from the digest. A cache hit skips hashing and
+reading symlink targets.
+
 Two limits on when the witness is used (decided for HACK-2092; the owner can revisit them):
 
 - **Qualified filesystems only.** The witness is accepted only when all three trees are on a

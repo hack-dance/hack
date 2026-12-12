@@ -1550,10 +1550,14 @@ mod tests {
 
     #[test]
     fn stage_and_verify_script_fits_direct_argv_and_matches_verify_checks() {
+        // `OwnedGuest::execute_mode` prepends a 177-byte boot/owner/ext4 fence to every
+        // script before handing it to `agent_v2`; reserve 180 bytes so the full executed
+        // payload stays inside `agent_v2`'s 4096-byte direct-argv fast path.
+        const BOOT_FENCE_RESERVE: usize = 180;
         let script = format!("{CAPACITY_FUNCTION}\n{FILES_FUNCTION}\n{STAGE_AND_VERIFY}");
         assert!(
-            script.len() <= 4096,
-            "combined STAGE_AND_VERIFY script ({} B) must fit agent_v2 4096-byte direct-argv fast path",
+            script.len() + BOOT_FENCE_RESERVE <= 4096,
+            "combined STAGE_AND_VERIFY script ({} B) + {BOOT_FENCE_RESERVE} B boot fence must fit agent_v2 4096-byte direct-argv fast path",
             script.len()
         );
         let syntax = std::process::Command::new("/bin/sh")

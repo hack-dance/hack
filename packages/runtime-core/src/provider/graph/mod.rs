@@ -1553,6 +1553,22 @@ impl Session<'_, '_> {
         retain_data: bool,
         created_volumes: &mut BTreeSet<String>,
     ) -> Result<(), CandidateError> {
+        let preallocate_probes_enabled = !self.engine.is_fixture_active();
+        self.create_storage_resources_with_preallocate(
+            keys,
+            retain_data,
+            created_volumes,
+            preallocate_probes_enabled,
+        )
+    }
+
+    fn create_storage_resources_with_preallocate(
+        &mut self,
+        keys: &[String],
+        retain_data: bool,
+        created_volumes: &mut BTreeSet<String>,
+        preallocate_probes_enabled: bool,
+    ) -> Result<(), CandidateError> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -1621,7 +1637,7 @@ impl Session<'_, '_> {
                     .ok_or_else(|| error("graph_service", "Unknown graph service."))?
                     .phase = "create-intent".into();
             }
-            let preallocate_probes: Vec<String> = if !self.engine.is_fixture_active() {
+            let preallocate_probes: Vec<String> = if preallocate_probes_enabled {
                 self.receipt
                     .probes
                     .iter()
@@ -1646,7 +1662,10 @@ impl Session<'_, '_> {
                 if first_error.is_some() {
                     break;
                 }
-                self.check_cancelled()?;
+                if let Err(err) = self.check_cancelled() {
+                    first_error = Some(err);
+                    break;
+                }
                 let engine = &self.engine;
                 let receipt = &self.receipt;
                 let create_one = |key: &str| -> Result<Option<String>, CandidateError> {
@@ -8000,6 +8019,9 @@ mod parallel_wave_review_tests {
                 if method == Method::GET && path == "/version" {
                     return Ok(version_json());
                 }
+                if method == Method::GET && path.starts_with("/v1.53/containers/") {
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
                 panic!("unexpected engine call {method} {path}");
             },
             |_script, _args, _input| panic!("unexpected guest call"),
@@ -8053,6 +8075,577 @@ mod parallel_wave_review_tests {
                     serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap()).unwrap();
                 assert_eq!(persisted.probes["a"].phase, "allocated");
                 assert_eq!(persisted.probes["b"].phase, "allocation-intent");
+            },
+        );
+    }
+
+    #[test]
+    fn create_storage_resources_preallocates_probes_and_skips_duplicate_create_in_wave() {
+        let f = PortableFixture::new();
+        let net_id = "9".repeat(64);
+        let ctr_id = "8".repeat(64);
+        let exec_id = "7".repeat(64);
+        let probe_binary = format!("/storage/hack-native-http-probe/{}", "c".repeat(64));
+        let networks: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let containers: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let probe_actions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let networks_e = Arc::clone(&networks);
+        let containers_e = Arc::clone(&containers);
+        let probe_actions_g = Arc::clone(&probe_actions);
+        let net_id_e = net_id.clone();
+        let ctr_id_e = ctr_id.clone();
+        let exec_id_e = exec_id.clone();
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, body| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET && path.starts_with("/v1.53/networks/") {
+                    let key = path.strip_prefix("/v1.53/networks/").unwrap();
+                    return networks_e
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .ok_or_else(|| CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::POST && path == "/v1.53/networks/create" {
+                    let body = body.unwrap();
+                    let name = body["Name"].as_str().unwrap().to_owned();
+                    let inspected = json!({
+                        "Id": net_id_e,
+                        "Name": name,
+                        "Driver": "bridge",
+                        "Internal": false,
+                        "Labels": body["Labels"],
+                    });
+                    let mut map = networks_e.lock().unwrap();
+                    map.insert(net_id_e.clone(), inspected.clone());
+                    map.insert(name, inspected);
+                    return Ok(json!({ "Id": net_id_e }));
+                }
+                if method == Method::GET
+                    && path.starts_with("/v1.53/containers/")
+                    && path.ends_with("/json")
+                {
+                    let key = path
+                        .strip_prefix("/v1.53/containers/")
+                        .unwrap()
+                        .strip_suffix("/json")
+                        .unwrap();
+                    return containers_e
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .ok_or_else(|| CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::POST && path.starts_with("/v1.53/containers/create?name=") {
+                    let name = path.strip_prefix("/v1.53/containers/create?name=").unwrap();
+                    let body = body.unwrap();
+                    let inspected = json!({
+                        "Id": ctr_id_e,
+                        "Name": format!("/{name}"),
+                        "Image": body["Image"],
+                        "Config": {
+                            "Image": body["Image"],
+                            "Labels": body["Labels"],
+                            "Env": body["Env"],
+                            "StopTimeout": 10,
+                            "StopSignal": "SIGTERM"
+                        },
+                        "HostConfig": body["HostConfig"],
+                        "State": {
+                            "Status": "created",
+                            "Running": false,
+                            "Paused": false,
+                            "Restarting": false,
+                            "Dead": false,
+                            "ExitCode": 0
+                        }
+                    });
+                    let mut map = containers_e.lock().unwrap();
+                    map.insert(ctr_id_e.clone(), inspected.clone());
+                    map.insert(name.to_owned(), inspected);
+                    return Ok(json!({ "Id": ctr_id_e }));
+                }
+                if method == Method::POST && path == format!("/v1.53/containers/{ctr_id_e}/start") {
+                    return Ok(Value::Null);
+                }
+                if method == Method::POST && path == format!("/v1.53/containers/{ctr_id_e}/exec") {
+                    return Ok(json!({ "Id": exec_id_e }));
+                }
+                if method == Method::POST && path == format!("/v1.53/exec/{exec_id_e}/start") {
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected engine call {method} {path}");
+            },
+            move |_script, args, _input| {
+                let action = args[0].to_owned();
+                let mut actions = probe_actions_g.lock().unwrap();
+                assert!(
+                    !(action == "create" && actions.iter().any(|seen| seen == "create")),
+                    "start_wave must not re-run probe create after preallocation"
+                );
+                actions.push(action);
+                Ok("probe-storage-ready\n".into())
+            },
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                let mut session = make_wave_session(&f, engine, &["web"]);
+                session.configs.get_mut("web").unwrap()["HostConfig"]["Mounts"] = json!([]);
+                let net = Resource {
+                    routing: None,
+                    loopback_ports: Vec::new(),
+                    networks: None,
+                    outbound: true,
+                    cache: None,
+                    cache_provenance: None,
+                    disposable_caches: Vec::new(),
+                    restart_policy: None,
+                    kind: Kind::Network,
+                    key: "default".into(),
+                    name: format!("hkg-{}-default", &f.run[..8]),
+                    id: None,
+                    cleanup_observed_create: false,
+                    image: None,
+                    phase: "reserved".into(),
+                    amd64_emulation: None,
+                };
+                session
+                    .receipt
+                    .resources
+                    .insert("network:default".into(), net);
+                session.receipt.probes.insert(
+                    "web".into(),
+                    probes::Probe {
+                        config: HttpProbe {
+                            port: 8080,
+                            path: "/health".into(),
+                            interval_ms: 1000,
+                            timeout_ms: 1000,
+                            retries: 3,
+                            start_period_ms: 0,
+                            start_interval_ms: None,
+                            policy: None,
+                        },
+                        allocation: "1".repeat(32),
+                        generation: "2".repeat(32),
+                        binary: probe_binary.clone(),
+                        uid: 0,
+                        gid: 0,
+                        exec_id: None,
+                        started_ms: 0,
+                        phase: "reserved".into(),
+                        start_interval_argv: true,
+                    },
+                );
+                session.save().unwrap();
+
+                let mut created_volumes = BTreeSet::new();
+                session
+                    .create_storage_resources_with_preallocate(
+                        &["network:default".into()],
+                        false,
+                        &mut created_volumes,
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    session.receipt.resources["network:default"].phase,
+                    "created"
+                );
+                assert_eq!(
+                    session.receipt.resources["network:default"].id.as_deref(),
+                    Some(net_id.as_str())
+                );
+                assert_eq!(session.receipt.probes["web"].phase, "allocated");
+                assert_eq!(*probe_actions.lock().unwrap(), vec!["create".to_owned()]);
+
+                session.record_start_wave_intent(&["web"]).unwrap();
+                assert_eq!(session.receipt.probes["web"].phase, "allocated");
+                let outcomes = session.start_wave(&["web"]).unwrap();
+                assert!(matches!(
+                    outcomes.as_slice(),
+                    [execution::WaveStartOutcome::Started]
+                ));
+                assert_eq!(session.receipt.probes["web"].phase, "starting");
+                session
+                    .record_start_wave_outcomes(&[("web", execution::WaveRecordOutcome::Started)])
+                    .unwrap();
+                assert_eq!(session.receipt.probes["web"].phase, "running");
+                assert_eq!(
+                    session.receipt.probes["web"].exec_id.as_deref(),
+                    Some(exec_id.as_str())
+                );
+                assert_eq!(*probe_actions.lock().unwrap(), vec!["create".to_owned()]);
+            },
+        );
+    }
+
+    #[test]
+    fn create_storage_resources_probe_preallocation_failure_and_partial_cleanup() {
+        let probe_binary = format!("/storage/hack-native-http-probe/{}", "c".repeat(64));
+        let make_network = |run: &str| Resource {
+            routing: None,
+            loopback_ports: Vec::new(),
+            networks: None,
+            outbound: true,
+            cache: None,
+            cache_provenance: None,
+            disposable_caches: Vec::new(),
+            restart_policy: None,
+            kind: Kind::Network,
+            key: "default".into(),
+            name: format!("hkg-{}-default", &run[..8]),
+            id: None,
+            cleanup_observed_create: false,
+            image: None,
+            phase: "reserved".into(),
+            amd64_emulation: None,
+        };
+        let make_probe = |binary: &str| probes::Probe {
+            config: HttpProbe {
+                port: 8080,
+                path: "/health".into(),
+                interval_ms: 1000,
+                timeout_ms: 1000,
+                retries: 3,
+                start_period_ms: 0,
+                start_interval_ms: None,
+                policy: None,
+            },
+            allocation: "3".repeat(32),
+            generation: "4".repeat(32),
+            binary: binary.into(),
+            uid: 0,
+            gid: 0,
+            exec_id: None,
+            started_ms: 0,
+            phase: "reserved".into(),
+            start_interval_argv: true,
+        };
+
+        // Case A: network create fails while probe preallocation succeeds ->
+        // probe is persisted as `allocated`, error propagates, and cleanup retires the probe.
+        {
+            let f = PortableFixture::new();
+            let probe_actions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let probe_actions_g = Arc::clone(&probe_actions);
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, _body| {
+                    if method == Method::GET && path == "/version" {
+                        return Ok(version_json());
+                    }
+                    if method == Method::GET
+                        && (path.starts_with("/v1.53/networks/")
+                            || path.starts_with("/v1.53/containers/"))
+                    {
+                        return Err(CandidateError::new("engine_not_found", "not found"));
+                    }
+                    if method == Method::POST && path == "/v1.53/networks/create" {
+                        return Err(CandidateError::new("engine_error", "network create failed"));
+                    }
+                    panic!("unexpected engine call {method} {path}");
+                },
+                move |script, args, _input| {
+                    if script == STORAGE_BARRIER {
+                        return Ok(STORAGE_BARRIER_DONE.into());
+                    }
+                    if script.contains("probe-storage-ready") {
+                        probe_actions_g.lock().unwrap().push(args[0].to_owned());
+                        Ok("probe-storage-ready\n".into())
+                    } else {
+                        Ok(String::new())
+                    }
+                },
+                || {
+                    let engine = Engine::connect(&f.candidate).unwrap();
+                    let mut session = make_wave_session(&f, engine, &["web"]);
+                    session.configs.get_mut("web").unwrap()["HostConfig"]["Mounts"] = json!([]);
+                    session
+                        .receipt
+                        .resources
+                        .insert("network:default".into(), make_network(&f.run));
+                    session
+                        .receipt
+                        .probes
+                        .insert("web".into(), make_probe(&probe_binary));
+                    session.save().unwrap();
+
+                    let mut created_volumes = BTreeSet::new();
+                    let err = session
+                        .create_storage_resources_with_preallocate(
+                            &["network:default".into()],
+                            false,
+                            &mut created_volumes,
+                            true,
+                        )
+                        .unwrap_err();
+                    assert_eq!(err.code, "engine_error");
+                    session.retain_failed_receipt().unwrap();
+                    let persisted: Receipt =
+                        serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        persisted.resources["network:default"].phase,
+                        "create-intent"
+                    );
+                    assert_eq!(persisted.probes["web"].phase, "allocated");
+                    drop(session);
+
+                    let cleanup_engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                    let cleaned =
+                        cleanup_owned(&f.candidate, &cleanup_engine, persisted, &f.root, false)
+                            .unwrap();
+                    assert_eq!(cleaned.probes["web"].phase, "retired");
+                    assert_eq!(
+                        *probe_actions.lock().unwrap(),
+                        vec!["create".to_owned(), "remove".to_owned()]
+                    );
+                },
+            );
+        }
+
+        // Case B: network create succeeds while probe preallocation fails ->
+        // network ID is persisted as `created`, probe stays `allocation-intent`,
+        // error propagates, and cleanup removes the network and retires the probe.
+        {
+            let f = PortableFixture::new();
+            let net_id = "6".repeat(64);
+            let networks: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+            let deleted_nets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let probe_actions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let networks_e = Arc::clone(&networks);
+            let deleted_nets_e = Arc::clone(&deleted_nets);
+            let probe_actions_g = Arc::clone(&probe_actions);
+            let net_id_e = net_id.clone();
+
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, body| {
+                    if method == Method::GET && path == "/version" {
+                        return Ok(version_json());
+                    }
+                    if method == Method::GET && path.starts_with("/v1.53/networks/") {
+                        let key = path.strip_prefix("/v1.53/networks/").unwrap();
+                        return networks_e
+                            .lock()
+                            .unwrap()
+                            .get(key)
+                            .cloned()
+                            .ok_or_else(|| CandidateError::new("engine_not_found", "not found"));
+                    }
+                    if method == Method::POST && path == "/v1.53/networks/create" {
+                        let body = body.unwrap();
+                        let name = body["Name"].as_str().unwrap().to_owned();
+                        let inspected = json!({
+                            "Id": net_id_e,
+                            "Name": name,
+                            "Driver": "bridge",
+                            "Internal": false,
+                            "Labels": body["Labels"],
+                        });
+                        let mut map = networks_e.lock().unwrap();
+                        map.insert(net_id_e.clone(), inspected.clone());
+                        map.insert(name, inspected);
+                        return Ok(json!({ "Id": net_id_e }));
+                    }
+                    if method == Method::DELETE && path == format!("/v1.53/networks/{net_id_e}") {
+                        networks_e.lock().unwrap().clear();
+                        deleted_nets_e.lock().unwrap().push(net_id_e.clone());
+                        return Ok(Value::Null);
+                    }
+                    if method == Method::GET && path.starts_with("/v1.53/containers/") {
+                        return Err(CandidateError::new("engine_not_found", "not found"));
+                    }
+                    panic!("unexpected engine call {method} {path}");
+                },
+                move |script, args, _input| {
+                    if script == STORAGE_BARRIER {
+                        return Ok(STORAGE_BARRIER_DONE.into());
+                    }
+                    if !script.contains("probe-storage-ready") {
+                        return Ok(String::new());
+                    }
+                    let action = args[0].to_owned();
+                    probe_actions_g.lock().unwrap().push(action.clone());
+                    if action == "create" {
+                        Err(CandidateError::new(
+                            "graph_probe_storage",
+                            "probe create failed",
+                        ))
+                    } else {
+                        Ok("probe-storage-ready\n".into())
+                    }
+                },
+                || {
+                    let engine = Engine::connect(&f.candidate).unwrap();
+                    let mut session = make_wave_session(&f, engine, &["web"]);
+                    session.configs.get_mut("web").unwrap()["HostConfig"]["Mounts"] = json!([]);
+                    session
+                        .receipt
+                        .resources
+                        .insert("network:default".into(), make_network(&f.run));
+                    session
+                        .receipt
+                        .probes
+                        .insert("web".into(), make_probe(&probe_binary));
+                    session.save().unwrap();
+
+                    let mut created_volumes = BTreeSet::new();
+                    let err = session
+                        .create_storage_resources_with_preallocate(
+                            &["network:default".into()],
+                            false,
+                            &mut created_volumes,
+                            true,
+                        )
+                        .unwrap_err();
+                    assert_eq!(err.code, "graph_probe_storage");
+                    session.retain_failed_receipt().unwrap();
+                    let persisted: Receipt =
+                        serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(persisted.resources["network:default"].phase, "created");
+                    assert_eq!(
+                        persisted.resources["network:default"].id.as_deref(),
+                        Some(net_id.as_str())
+                    );
+                    assert_eq!(persisted.probes["web"].phase, "allocation-intent");
+                    drop(session);
+
+                    let cleanup_engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                    let cleaned =
+                        cleanup_owned(&f.candidate, &cleanup_engine, persisted, &f.root, false)
+                            .unwrap();
+                    assert_eq!(cleaned.probes["web"].phase, "retired");
+                    assert_eq!(*deleted_nets.lock().unwrap(), vec![net_id]);
+                    assert_eq!(
+                        *probe_actions.lock().unwrap(),
+                        vec!["create".to_owned(), "remove".to_owned()]
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn stage_bound_verified_enforces_service_single_exec_and_rolls_back_on_failure() {
+        let f = PortableFixture::new();
+        let calls: Arc<Mutex<Vec<(String, Vec<String>, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_stage = Arc::new(AtomicBool::new(false));
+        let calls_g = Arc::clone(&calls);
+        let fail_stage_g = Arc::clone(&fail_stage);
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _body| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET && path.starts_with("/v1.53/containers/") {
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
+                panic!("unexpected engine call {method} {path}");
+            },
+            move |script, args, input| {
+                calls_g.lock().unwrap().push((
+                    script.to_owned(),
+                    args.iter().map(|a| (*a).to_owned()).collect(),
+                    input.is_some(),
+                ));
+                if script.contains("environment-staged-verified-v1") {
+                    if fail_stage_g.load(Ordering::SeqCst) {
+                        Err(CandidateError::new(
+                            "guest_exec_failed",
+                            "simulated capacity or verification failure",
+                        ))
+                    } else {
+                        Ok("environment-staged-verified-v1\n".into())
+                    }
+                } else if script.contains("environment-removed-v1") {
+                    Ok("environment-removed-v1\n".into())
+                } else {
+                    panic!("unexpected guest script: {script}");
+                }
+            },
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                let values = BTreeMap::from([("APP_ENV".into(), "test".into())]);
+                let binding = Some(super::super::environment_recovery::GraphBinding {
+                    run: f.run.clone(),
+                    container: format!("hkg-{}-container-0", f.run),
+                });
+
+                // 1. Service mismatch refuses before any guest exec or intent record.
+                let mismatch = super::super::environment::PendingEnvironment::new(
+                    "web",
+                    &values,
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+                .stage_bound_verified(engine.guest(), "other", binding.clone());
+                assert_eq!(mismatch.err().unwrap().code, "environment_service");
+                assert!(calls.lock().unwrap().is_empty());
+                assert!(
+                    super::super::environment_recovery::recorded_slots(&f.candidate)
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // 2. Happy path stages and verifies in 1 single guest exec.
+                let (lease, path) = super::super::environment::PendingEnvironment::new(
+                    "web",
+                    &values,
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+                .stage_bound_verified(engine.guest(), "web", binding.clone())
+                .unwrap();
+                assert_eq!(path, format!("/run/{}/values.json", lease.slot));
+                {
+                    let log = calls.lock().unwrap();
+                    assert_eq!(log.len(), 1);
+                    assert!(log[0].0.contains("environment-staged-verified-v1"));
+                    assert!(log[0].2, "staging exec must supply payload stdin");
+                }
+                assert_eq!(
+                    super::super::environment_recovery::recorded_slots(&f.candidate)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                lease.remove_with_guest(engine.guest()).unwrap();
+
+                // 3. Failure inside STAGE_AND_VERIFY runs rollback removal (RETIRE) and
+                //    retains the immutable intent record for audit/compaction.
+                calls.lock().unwrap().clear();
+                fail_stage.store(true, Ordering::SeqCst);
+                let failed = super::super::environment::PendingEnvironment::new(
+                    "web",
+                    &values,
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+                .stage_bound_verified(engine.guest(), "web", binding);
+                assert_eq!(failed.err().unwrap().code, "environment_stage_uncertain");
+                {
+                    let log = calls.lock().unwrap();
+                    assert_eq!(log.len(), 2);
+                    assert!(log[0].0.contains("environment-staged-verified-v1"));
+                    assert!(log[1].0.contains("environment-removed-v1"));
+                }
+                assert_eq!(
+                    super::super::environment_recovery::recorded_slots(&f.candidate)
+                        .unwrap()
+                        .len(),
+                    2
+                );
             },
         );
     }

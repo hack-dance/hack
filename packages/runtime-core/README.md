@@ -996,6 +996,9 @@ The receipt must bind the exact native home by device and inode and pin the
 SHA-256 of that version's `bundle/hack-vmm`. A shared version must also name
 the original home owner in both records. The runtime checks these private
 records independently of which version the launcher currently selects.
+An executor pinned under the channel's `versions` directory refuses a newer
+provider, even if an online upgrade has selected it. A separate manual build
+has no channel version and still requires all the installation and live proofs.
 The live PID, native start time, UID, executable, machine and disks must still
 match. The same bundle proof applies to clean-stop reserve admission. A new
 boot clears the old process identity and uses the active provider.
@@ -1056,10 +1059,9 @@ was added after `v5.0.0-next.8`. What this means in practice:
   a field that is written only when set means earlier binaries refuse only the
   receipts where it is set.
 
-The prerelease installer gives each versioned selection its own home, so those
-versions never share an owner receipt. These rules apply when one home is shared
-across builds: a manual bundle selected with the same `HACK_NATIVE_HOME`, or
-successive builds of one checkout, which share its `.hack-local`.
+These rules apply to upgrades sharing an installed native home, manual bundles
+selected with the same `HACK_NATIVE_HOME`, and successive builds of one checkout
+that share its `.hack-local`. Independent homes have separate owner receipts.
 
 ## Named-volume integrity qualification
 

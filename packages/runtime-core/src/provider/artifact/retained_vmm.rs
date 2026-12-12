@@ -104,6 +104,17 @@ pub(in crate::provider) fn resolve(candidate: &Candidate, recorded: &Path) -> Op
     {
         return None;
     }
+    // An online upgrade can leave an older launcher pinned to its executor.
+    // It must not take over a newer pool. Use the running executable, never
+    // the mutable selection. A manual build outside versions has no such pin.
+    if candidate.executable.starts_with(versions) {
+        let (executor, executor_version) = version(candidate.executable.parent()?.parent()?)?;
+        if candidate.executable != versions.join(executor).join("bundle/hack-native")
+            || launch_version > executor_version
+        {
+            return None;
+        }
+    }
     crate::reject_aliased_state(home).ok()?;
     let channel = directory(root)?;
     directory(versions)?;

@@ -169,6 +169,32 @@ fn refused(pool: &mut Pool) {
 }
 
 #[test]
+fn retained_vmm_refuses_a_newer_launch_from_a_pinned_older_executor() {
+    let mut pool = installed_pool(SECOND);
+    let channel = pool.cleanup.directory.clone();
+    // A long-lived launcher keeps its original executor after online selection
+    // moves to SECOND and a new pool starts there.
+    pool.candidate.executable = channel
+        .join("versions")
+        .join(FIRST)
+        .join("bundle/hack-native");
+    assert_eq!(
+        verify_live(&pool.candidate, &pool.owner).unwrap_err().code,
+        "process_identity_mismatch"
+    );
+    refused(&mut pool);
+    pool.candidate.executable = channel.join("versions/unknown/bundle/hack-native");
+    refused(&mut pool);
+
+    // A separately built upgrade bundle has no installer version. It still
+    // needs the complete channel and live process proof for the old provider.
+    pool.candidate.executable = channel.join("manual/hack-native");
+    verify_live(&pool.candidate, &pool.owner).unwrap();
+    fs::remove_file(channel.join(".selection.json")).unwrap();
+    refused(&mut pool);
+}
+
+#[test]
 fn retained_vmm_requires_current_pid_start_uid_and_exact_path() {
     let mut pool = installed_pool(FIRST);
     let pid = pool.data().join("agent.pid");

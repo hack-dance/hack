@@ -5,12 +5,14 @@ flowchart TB
     owner["Recorded hack-vmm"] --> active{"Current provider?"}
     active -->|Yes| live{"Live identity matches?"}
     active -->|No| channel{"Same private channel?"}
-    channel -->|Yes| home{"Pinned home and bundle?"}
+    channel -->|Yes| version{"Manual or same/newer executor?"}
+    version -->|Yes| home{"Pinned home and bundle?"}
     home -->|Yes| digest{"Exact path and SHA-256?"}
     digest -->|Yes| live
     live -->|Yes| disks{"Machine and disks match?"}
     disks -->|Yes| verified["Provider verified"]
     channel -->|No or unknown| refused["Refuse, keep data"]
+    version -->|No or unknown| refused
     home -->|No or unknown| refused
     digest -->|No or unknown| refused
     live -->|No or unknown| refused

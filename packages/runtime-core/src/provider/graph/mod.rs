@@ -1707,93 +1707,93 @@ impl Session<'_, '_> {
                     }
                     Ok(id)
                 };
-                let (outcomes, probe_outcomes): (
-                    Vec<Result<Option<String>, CandidateError>>,
-                    Option<Vec<Result<(), CandidateError>>>,
-                ) = if chunk_idx == 0 && !preallocate_probes.is_empty() {
-                    #[cfg(test)]
-                    let root = &self.root;
-                    let allocate_probe = |name: &str| -> Result<(), CandidateError> {
-                        probes::execute(engine, receipt, name, "create")?;
+                type ResourceOutcomes = Vec<Result<Option<String>, CandidateError>>;
+                type ProbeOutcomes = Vec<Result<(), CandidateError>>;
+                let (outcomes, probe_outcomes): (ResourceOutcomes, Option<ProbeOutcomes>) =
+                    if chunk_idx == 0 && !preallocate_probes.is_empty() {
                         #[cfg(test)]
-                        fault_pause(root, &receipt.run, "probe-after-allocation")?;
-                        Ok(())
+                        let root = &self.root;
+                        let allocate_probe = |name: &str| -> Result<(), CandidateError> {
+                            probes::execute(engine, receipt, name, "create")?;
+                            #[cfg(test)]
+                            fault_pause(root, &receipt.run, "probe-after-allocation")?;
+                            Ok(())
+                        };
+                        std::thread::scope(|scope| {
+                            let probe_handle = scope.spawn(|| {
+                                let mut all = Vec::with_capacity(preallocate_probes.len());
+                                for probe_chunk in
+                                    preallocate_probes.chunks(execution::MAX_WAVE_CONCURRENCY)
+                                {
+                                    all.extend(run_scoped_batch(
+                                        "probe_preallocate",
+                                        probe_chunk,
+                                        |err| {
+                                            Err(error(
+                                                "graph_probe_storage",
+                                                format!(
+                                                    "Probe preallocation worker spawn failed: {err}"
+                                                ),
+                                            ))
+                                        },
+                                        || {
+                                            Err(error(
+                                                "graph_probe_storage",
+                                                "Probe preallocation worker panicked.",
+                                            ))
+                                        },
+                                        |name| allocate_probe(name),
+                                    ));
+                                }
+                                all
+                            });
+                            let outcomes = run_scoped_batch(
+                                "storage_create",
+                                chunk,
+                                |err| {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        format!("Storage create worker spawn failed: {err}"),
+                                    ))
+                                },
+                                || {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        "Storage create worker panicked.",
+                                    ))
+                                },
+                                |key| create_one(key),
+                            );
+                            let probe_outcomes = probe_handle.join().unwrap_or_else(|_| {
+                                vec![Err(error(
+                                    "graph_probe_storage",
+                                    "Probe preallocation worker panicked.",
+                                ))]
+                            });
+                            (outcomes, Some(probe_outcomes))
+                        })
+                    } else {
+                        (
+                            run_scoped_batch(
+                                "storage_create",
+                                chunk,
+                                |err| {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        format!("Storage create worker spawn failed: {err}"),
+                                    ))
+                                },
+                                || {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        "Storage create worker panicked.",
+                                    ))
+                                },
+                                |key| create_one(key),
+                            ),
+                            None,
+                        )
                     };
-                    std::thread::scope(|scope| {
-                        let probe_handle = scope.spawn(|| {
-                            let mut all = Vec::with_capacity(preallocate_probes.len());
-                            for probe_chunk in
-                                preallocate_probes.chunks(execution::MAX_WAVE_CONCURRENCY)
-                            {
-                                all.extend(run_scoped_batch(
-                                    "probe_preallocate",
-                                    probe_chunk,
-                                    |err| {
-                                        Err(error(
-                                            "graph_probe_storage",
-                                            format!(
-                                                "Probe preallocation worker spawn failed: {err}"
-                                            ),
-                                        ))
-                                    },
-                                    || {
-                                        Err(error(
-                                            "graph_probe_storage",
-                                            "Probe preallocation worker panicked.",
-                                        ))
-                                    },
-                                    |name| allocate_probe(name),
-                                ));
-                            }
-                            all
-                        });
-                        let outcomes = run_scoped_batch(
-                            "storage_create",
-                            chunk,
-                            |err| {
-                                Err(error(
-                                    "graph_resource_missing",
-                                    format!("Storage create worker spawn failed: {err}"),
-                                ))
-                            },
-                            || {
-                                Err(error(
-                                    "graph_resource_missing",
-                                    "Storage create worker panicked.",
-                                ))
-                            },
-                            |key| create_one(key),
-                        );
-                        let probe_outcomes = probe_handle.join().unwrap_or_else(|_| {
-                            vec![Err(error(
-                                "graph_probe_storage",
-                                "Probe preallocation worker panicked.",
-                            ))]
-                        });
-                        (outcomes, Some(probe_outcomes))
-                    })
-                } else {
-                    (
-                        run_scoped_batch(
-                            "storage_create",
-                            chunk,
-                            |err| {
-                                Err(error(
-                                    "graph_resource_missing",
-                                    format!("Storage create worker spawn failed: {err}"),
-                                ))
-                            },
-                            || {
-                                Err(error(
-                                    "graph_resource_missing",
-                                    "Storage create worker panicked.",
-                                ))
-                            },
-                            |key| create_one(key),
-                        ),
-                        None,
-                    )
-                };
                 for (key, outcome) in chunk.iter().zip(outcomes) {
                     match outcome {
                         Ok(id) => {
@@ -8538,7 +8538,8 @@ mod parallel_wave_review_tests {
     #[test]
     fn stage_bound_verified_enforces_service_single_exec_and_rolls_back_on_failure() {
         let f = PortableFixture::new();
-        let calls: Arc<Mutex<Vec<(String, Vec<String>, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        type ExecCallLog = Vec<(String, Vec<String>, bool)>;
+        let calls: Arc<Mutex<ExecCallLog>> = Arc::new(Mutex::new(Vec::new()));
         let fail_stage = Arc::new(AtomicBool::new(false));
         let calls_g = Arc::clone(&calls);
         let fail_stage_g = Arc::clone(&fail_stage);

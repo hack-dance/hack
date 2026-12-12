@@ -564,38 +564,38 @@ fn capture_after_inventory(
     } else {
         use std::sync::atomic::{AtomicBool, Ordering};
         let failed = AtomicBool::new(false);
+        type CapturedChunk = Result<Vec<(ContentEntry, Vec<u8>)>, CandidateError>;
         let chunk_size = selected.entries.len().div_ceil(CAPTURE_WORKERS);
-        let chunk_results: Vec<Result<Vec<(ContentEntry, Vec<u8>)>, CandidateError>> =
-            std::thread::scope(|scope| {
-                let capture_one = &capture_one;
-                let failed = &failed;
-                let handles: Vec<_> = selected
-                    .entries
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            let mut chunk_out = Vec::with_capacity(chunk.len());
-                            for entry in chunk {
-                                if failed.load(Ordering::Relaxed) {
-                                    return Err(changed());
-                                }
-                                match capture_one(entry) {
-                                    Ok(captured) => chunk_out.push(captured),
-                                    Err(err) => {
-                                        failed.store(true, Ordering::Relaxed);
-                                        return Err(err);
-                                    }
+        let chunk_results: Vec<CapturedChunk> = std::thread::scope(|scope| {
+            let capture_one = &capture_one;
+            let failed = &failed;
+            let handles: Vec<_> = selected
+                .entries
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut chunk_out = Vec::with_capacity(chunk.len());
+                        for entry in chunk {
+                            if failed.load(Ordering::Relaxed) {
+                                return Err(changed());
+                            }
+                            match capture_one(entry) {
+                                Ok(captured) => chunk_out.push(captured),
+                                Err(err) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    return Err(err);
                                 }
                             }
-                            Ok(chunk_out)
-                        })
+                        }
+                        Ok(chunk_out)
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().unwrap_or_else(|_| Err(changed())))
-                    .collect()
-            });
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_else(|_| Err(changed())))
+                .collect()
+        });
         let mut out = Vec::with_capacity(selected.entries.len());
         let mut total = 0_u64;
         for chunk in chunk_results {

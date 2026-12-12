@@ -43,6 +43,9 @@ struct ImageCache {
     /// Set only for a request that asked for the report (HACK-3032). No other request,
     /// batch or build reports a download.
     download_report: Option<DownloadReporter>,
+    /// Set when at least one archive was actually uploaded into the guest engine during this
+    /// ensure operation (used to trigger bounded, quiescent post-import cold-page release).
+    imported_any: std::sync::atomic::AtomicBool,
 }
 
 /// One archive download as its request's reporter sees it: the start when this is made,
@@ -687,16 +690,25 @@ pub fn ensure_with(
     policy: &ImagePolicy,
     platform: PlatformPolicy,
 ) -> Result<EnsuredImage, CandidateError> {
-    let _fence = super::image_build::wait_for_image_fence(candidate, policy)?;
-    timed_acquire(
+    let fence = super::image_build::wait_for_image_fence(candidate, policy)?;
+    let cache = ImageCache::default();
+    let result = timed_acquire(
         Step::ImageEnsure,
         candidate,
         reference,
         policy,
         platform,
         true,
-        (&ImageCache::default(), None, None),
-    )
+        (&cache, None, None),
+    )?;
+    drop(fence);
+    if cache
+        .imported_any
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let _ = lifecycle::reclaim_after_cold_phase_if_idle(candidate);
+    }
+    Ok(result)
 }
 
 /// [`ensure_with`] for a caller that asked to be told when the image's archive is
@@ -712,7 +724,7 @@ pub fn ensure_reporting_download(
     policy: &ImagePolicy,
     platform: PlatformPolicy,
 ) -> Result<EnsuredImage, CandidateError> {
-    let _fence = super::image_build::wait_for_image_fence(candidate, policy)?;
+    let fence = super::image_build::wait_for_image_fence(candidate, policy)?;
     let cache = ImageCache {
         download_report: Some(Box::new(|working: bool, reference: &str| {
             let state = if working { "working" } else { "finished" };
@@ -720,7 +732,7 @@ pub fn ensure_reporting_download(
         })),
         ..ImageCache::default()
     };
-    timed_acquire(
+    let result = timed_acquire(
         Step::ImageEnsure,
         candidate,
         reference,
@@ -728,7 +740,15 @@ pub fn ensure_reporting_download(
         platform,
         true,
         (&cache, None, None),
-    )
+    )?;
+    drop(fence);
+    if cache
+        .imported_any
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let _ = lifecycle::reclaim_after_cold_phase_if_idle(candidate);
+    }
+    Ok(result)
 }
 
 type ImageBatchEntry = (usize, Result<EnsuredImage, CandidateError>, u64);
@@ -779,7 +799,7 @@ pub fn ensure_batch(
     jobs: &[(String, PlatformPolicy)],
     policy: &ImagePolicy,
 ) -> Result<Vec<ImageBatchEntry>, CandidateError> {
-    let _fence = super::image_build::wait_for_image_fence(candidate, policy)?;
+    let fence = super::image_build::wait_for_image_fence(candidate, policy)?;
     let cache = ImageCache::default();
     let observer = BatchObserver::new();
     let queue = std::sync::atomic::AtomicUsize::new(0);
@@ -819,6 +839,14 @@ pub fn ensure_batch(
             });
         }
     });
+    drop(observer);
+    drop(fence);
+    if cache
+        .imported_any
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let _ = lifecycle::reclaim_after_cold_phase_if_idle(candidate);
+    }
     Ok(finished.into_inner().unwrap())
 }
 
@@ -1407,14 +1435,19 @@ fn confirm_selection(
                     require_present: offline,
                     prevalidated,
                 };
-                image_load::load_cached(
+                let outcome = image_load::load_cached_reporting_upload(
                     candidate,
                     &archive,
                     policy,
                     (observer, existing_engine),
                     config,
-                )
-                .map(|_| ())
+                )?;
+                if outcome.uploaded {
+                    cache
+                        .imported_any
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(())
             },
         )?
     };

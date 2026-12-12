@@ -727,6 +727,57 @@ pub(super) fn require_idle(state_root: &Path) -> Result<(), CandidateError> {
     }
 }
 
+/// Return `Some(run_id)` ONLY when the pool has no pending recovery, no open interactive
+/// exec session, and **exact count 1** live graph run whose persisted receipt is in phase
+/// `"ready-observed"` (never `preparing`, `restoring`, `restarting`, `started-observed`,
+/// `sleeping`, `sleep-intent`, `wake-intent`, `failed-retained`, `cleanup-intent`, or
+/// `stop-intent`). Any unreadable or unrecognized inventory returns `None` (fail closed).
+pub(super) fn sole_ready_run(state_root: &Path) -> Option<String> {
+    let mut live = live_graph_runs(state_root)?;
+    if live.len() != 1 {
+        return None;
+    }
+    let run_id = live.pop()?;
+    for directory in GRAPH_DIRECTORIES {
+        let pending = count(&state_root.join(directory), |name, path| {
+            if !is_graph_run(name) {
+                return Some(false);
+            }
+            recovery_pending(path)
+        })?;
+        if pending != 0 {
+            return None;
+        }
+    }
+    if !pending_recovery_runs(state_root)?.is_empty() {
+        return None;
+    }
+    if count(&state_root.join("run/exec-sessions"), |name, _| {
+        Some(name != LOCK_FILE)
+    })? != 0
+    {
+        return None;
+    }
+    let mut ready_matches = 0usize;
+    for directory in GRAPH_DIRECTORIES {
+        let dir = state_root.join(directory).join(&run_id);
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return None,
+            Ok(meta) if !meta.is_dir() => return None,
+            Ok(_) => {}
+        }
+        state::check_private_directory(&dir).ok()?;
+        let receipt: serde_json::Value = state::read(&dir.join("state.json")).ok()?;
+        if receipt["phase"].as_str() == Some("ready-observed") {
+            ready_matches += 1;
+        } else {
+            return None;
+        }
+    }
+    (ready_matches == 1).then_some(run_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,5 +1500,76 @@ mod tests {
             other_records: None,
         };
         assert_eq!(pool_idle("running", Some(true), unread), None);
+    }
+
+    #[test]
+    fn sole_ready_run_accepts_only_one_ready_observed_run_with_no_peers_or_sessions() {
+        let home = Home::new();
+        assert_eq!(sole_ready_run(&home.0), None);
+
+        let run_a = "a".repeat(32);
+        let run_b = "b".repeat(32);
+        let dir_a = home.dir(&format!("run/graphs/{run_a}"));
+        state::write(
+            &dir_a.join("state.json"),
+            &serde_json::json!({ "phase": "ready-observed" }),
+        )
+        .unwrap();
+        assert_eq!(sole_ready_run(&home.0), Some(run_a.clone()));
+
+        // A retained peer holds no containers and does not block sole_ready_run.
+        let dir_b = home.dir(&format!("run/graphs/{run_b}"));
+        state::write(
+            &dir_b.join("state.json"),
+            &serde_json::json!({ "phase": "stopped-data-retained" }),
+        )
+        .unwrap();
+        assert_eq!(sole_ready_run(&home.0), Some(run_a.clone()));
+
+        // A second live project run immediately rejects cross-project scope.
+        state::write(
+            &dir_b.join("state.json"),
+            &serde_json::json!({ "phase": "ready-observed" }),
+        )
+        .unwrap();
+        assert_eq!(sole_ready_run(&home.0), None);
+        fs::remove_dir_all(&dir_b).unwrap();
+
+        // Any non-ready live phase (sleeping, warming, preparing, stopping) returns None.
+        for phase in [
+            "preparing",
+            "restoring",
+            "restarting",
+            "started-observed",
+            "sleep-intent",
+            "sleeping",
+            "wake-intent",
+            "failed-retained",
+            "cleanup-intent",
+        ] {
+            state::write(
+                &dir_a.join("state.json"),
+                &serde_json::json!({ "phase": phase }),
+            )
+            .unwrap();
+            assert_eq!(
+                sole_ready_run(&home.0),
+                None,
+                "phase {phase} must not qualify as sole ready run"
+            );
+        }
+        state::write(
+            &dir_a.join("state.json"),
+            &serde_json::json!({ "phase": "ready-observed" }),
+        )
+        .unwrap();
+        assert_eq!(sole_ready_run(&home.0), Some(run_a.clone()));
+
+        // An open interactive exec session disqualifies sole_ready_run.
+        let session = home.dir("run/exec-sessions").join("s1.json");
+        state::write(&session, &serde_json::json!({ "session": "1" })).unwrap();
+        assert_eq!(sole_ready_run(&home.0), None);
+        fs::remove_file(&session).unwrap();
+        assert_eq!(sole_ready_run(&home.0), Some(run_a));
     }
 }

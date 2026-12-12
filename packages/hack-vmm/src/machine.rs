@@ -3210,8 +3210,15 @@ impl IdleReclaimTracker {
         self.quiet_elapsed = Duration::ZERO;
     }
 
-    const fn should_reclaim_stats(cached_kib: u64, reclaimable_kib: u64) -> bool {
-        cached_kib.saturating_add(reclaimable_kib) >= IDLE_RECLAIM_MIN_CACHE_KIB
+    const fn should_reclaim_stats(
+        cached_kib: u64,
+        reclaimable_kib: u64,
+        psi_some_avg10_x100: u32,
+        psi_full_avg10_x100: u32,
+    ) -> bool {
+        psi_some_avg10_x100 == 0
+            && psi_full_avg10_x100 == 0
+            && cached_kib.saturating_add(reclaimable_kib) >= IDLE_RECLAIM_MIN_CACHE_KIB
     }
 }
 
@@ -3235,11 +3242,12 @@ fn sample_self_cpu_time() -> Option<Duration> {
 }
 
 /// Inspect guest memory telemetry over `agent_sock` (`CAP_MEMORY`) and drop clean page
-/// cache + reclaimable slab with compaction when reclaimable memory meets the threshold.
+/// cache + reclaimable slab with compaction when reclaimable memory meets the threshold
+/// and guest memory PSI is zero.
 ///
 /// Returns `Ok(true)` if reclaim was executed, `Ok(false)` if guest caches were already
-/// below threshold (or `CAP_MEMORY` is unavailable), and `Err(())` on transient socket/RPC
-/// errors so the caller can retry on the next quiet window.
+/// below threshold, guest memory pressure is non-zero, or `CAP_MEMORY` is unavailable,
+/// and `Err(())` on transient socket/RPC errors so the caller can retry on the next quiet window.
 fn try_reclaim_idle_guest_memory(agent_sock: &Path, timeout: Duration) -> Result<bool, ()> {
     let stream = connect_ready_agent(agent_sock, timeout).map_err(|_| ())?;
     let mut session = Session::negotiate(&stream, timeout).map_err(|_| ())?;
@@ -3247,7 +3255,12 @@ fn try_reclaim_idle_guest_memory(agent_sock: &Path, timeout: Duration) -> Result
         return Ok(false);
     }
     let stats = session.memory_stats().map_err(|_| ())?;
-    if !IdleReclaimTracker::should_reclaim_stats(stats.cached_kib, stats.reclaimable_kib) {
+    if !IdleReclaimTracker::should_reclaim_stats(
+        stats.cached_kib,
+        stats.reclaimable_kib,
+        stats.psi_some_avg10_x100,
+        stats.psi_full_avg10_x100,
+    ) {
         return Ok(false);
     }
     let _ = session.memory_reclaim(true, 3, true).map_err(|_| ())?;
@@ -5222,16 +5235,40 @@ mod tests {
         assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
         assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "");
 
-        // Raise guest cache to 1.2 GiB -> should run MemoryReclaim (drop_caches=3 + compact=1).
+        // Raise guest cache to 1.2 GiB with non-zero PSI pressure -> must skip to preserve headroom.
+        fs::create_dir_all(proc_root.join("pressure")).unwrap();
         fs::write(
             proc_root.join("meminfo"),
             "MemTotal:       4194304 kB\nMemFree:         500000 kB\nMemAvailable:   2000000 kB\nBuffers:          8192 kB\nCached:        1200000 kB\nSReclaimable:   100000 kB\n",
         )
         .unwrap();
+        fs::write(
+            proc_root.join("pressure/memory"),
+            "some avg10=1.25 avg60=0.00 avg300=0.00 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        let under_pressure = try_reclaim_idle_guest_memory(&sock_path, Duration::from_secs(2))
+            .expect("psi-gated check succeeds");
+        assert!(
+            !under_pressure,
+            "should skip reclaim when guest memory PSI is non-zero"
+        );
+        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
+        assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "");
+
+        // Clear guest memory PSI -> should run MemoryReclaim (drop_caches=3 + compact=1).
+        fs::write(
+            proc_root.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
 
         let second = try_reclaim_idle_guest_memory(&sock_path, Duration::from_secs(2))
             .expect("high-cache reclaim succeeds");
-        assert!(second, "should execute reclaim when cache >= 64 MiB");
+        assert!(
+            second,
+            "should execute reclaim when cache >= 64 MiB and PSI is zero"
+        );
         assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
         assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "1\n");
 

@@ -220,6 +220,7 @@ pub fn serve_with_routes(
         deadline,
         route_slots,
         None,
+        None,
     )
 }
 
@@ -242,6 +243,30 @@ pub fn serve_normalized_with_routes(
         deadline,
         route_slots,
         Some((options.compose, None)),
+        None,
+    )
+}
+
+/// Same as [`serve_normalized_with_routes`], reusing already-compiled normalized inputs
+/// so the foreground owner does not parse and plan the same Compose payload twice.
+pub fn serve_normalized_with_routes_compiled(
+    candidate: &Candidate,
+    options: super::NormalizedRunOptions<'_>,
+    compiled: crate::project::inputs::ScopedExecutionInputs,
+    runtime: HostRelayRuntime,
+    managed: super::ManagedInput<'_>,
+    deadline: Instant,
+    route_slots: &BTreeMap<String, super::RouteSlot>,
+) -> Result<Receipt, CandidateError> {
+    serve_input(
+        candidate,
+        options.run,
+        runtime,
+        managed,
+        deadline,
+        route_slots,
+        Some((options.compose, None)),
+        Some(compiled),
     )
 }
 
@@ -263,6 +288,32 @@ pub fn serve_restore_normalized_with_routes(
         deadline,
         route_slots,
         Some((options.compose, Some(generation))),
+        None,
+    )
+}
+
+/// Same as [`serve_restore_normalized_with_routes`], reusing already-compiled normalized
+/// inputs so the foreground owner does not parse and plan the same Compose payload twice.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_restore_normalized_with_routes_compiled(
+    candidate: &Candidate,
+    options: super::NormalizedRunOptions<'_>,
+    compiled: crate::project::inputs::ScopedExecutionInputs,
+    runtime: HostRelayRuntime,
+    managed: super::ManagedInput<'_>,
+    deadline: Instant,
+    route_slots: &BTreeMap<String, super::RouteSlot>,
+    generation: &str,
+) -> Result<Receipt, CandidateError> {
+    serve_input(
+        candidate,
+        options.run,
+        runtime,
+        managed,
+        deadline,
+        route_slots,
+        Some((options.compose, Some(generation))),
+        Some(compiled),
     )
 }
 /// Read-only selection requires an explicitly retired owner and acknowledged data retention.
@@ -275,49 +326,81 @@ pub fn restore_selection(candidate: &Candidate, run: &str) -> Result<Value, Cand
     }
     super::cleanup_enrollment::retention(&root, &receipt)?;
     let resources: Vec<&super::Resource> = receipt.resources.values().collect();
-    for chunk in resources.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
-        let inspected: Vec<Result<Option<Value>, CandidateError>> = if chunk.len() == 1 {
-            vec![super::inspect_resource(&engine, &receipt, chunk[0])]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|resource| {
-                        scope.spawn(|| super::inspect_resource(&engine, &receipt, resource))
+    let check_resources = || -> Result<(), CandidateError> {
+        for chunk in resources.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+            let inspected: Vec<Result<Option<Value>, CandidateError>> =
+                if chunk.len() == 1 || engine.is_thread_local_fixture() {
+                    chunk
+                        .iter()
+                        .map(|resource| super::inspect_resource(&engine, &receipt, resource))
+                        .collect()
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|resource| {
+                                scope.spawn(|| super::inspect_resource(&engine, &receipt, resource))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| handle.join().unwrap_or_else(|_| Err(refused())))
+                            .collect()
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().unwrap_or_else(|_| Err(refused())))
-                    .collect()
-            })
-        };
-        for (resource, outcome) in chunk.iter().zip(inspected) {
-            let observed = outcome?;
-            if resource.kind == super::Kind::Volume {
-                // A never-created (`reserved`) volume must be absent; settled data present.
-                // A not-yet-selected shared dependency cache may already exist.
-                let retained = super::plan_reconcile::retained_volume(resource);
-                if (retained && observed.is_none())
-                    || (!retained && resource.cache.is_none() && observed.is_some())
-                {
+                };
+            for (resource, outcome) in chunk.iter().zip(inspected) {
+                let observed = outcome?;
+                if resource.kind == super::Kind::Volume {
+                    // A never-created (`reserved`) volume must be absent; settled data present.
+                    // A not-yet-selected shared dependency cache may already exist.
+                    let retained = super::plan_reconcile::retained_volume(resource);
+                    if (retained && observed.is_none())
+                        || (!retained && resource.cache.is_none() && observed.is_some())
+                    {
+                        return Err(refused());
+                    }
+                } else if resource.phase != "absent" || observed.is_some() {
                     return Err(refused());
                 }
-            } else if resource.phase != "absent" || observed.is_some() {
-                return Err(refused());
             }
         }
-    }
-    #[cfg(target_os = "macos")]
-    let source_rebind = super::source_device_rebind::select(&engine, &receipt, &root)?;
-    #[cfg(target_os = "macos")]
-    let generation = super::restore::restore_generation_with_source_rebind(
-        &engine,
-        &receipt,
-        source_rebind.as_ref(),
-    )?;
-    #[cfg(not(target_os = "macos"))]
-    let generation = super::restore::restore_generation(&engine, &receipt)?;
+        Ok(())
+    };
+    let compute_generation = || -> Result<String, CandidateError> {
+        #[cfg(target_os = "macos")]
+        {
+            let source_rebind = super::source_device_rebind::select(&engine, &receipt, &root)?;
+            super::restore::restore_generation_with_source_rebind(
+                &engine,
+                &receipt,
+                source_rebind.as_ref(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            super::restore::restore_generation(&engine, &receipt)
+        }
+    };
+    // Overlap read-only resource inspection with read-only rebind/volume-generation
+    // observation under the same lease, preserving exact resource-first error precedence.
+    let (resources_res, generation_res) = if engine.is_thread_local_fixture() {
+        let r = check_resources();
+        let g = if r.is_ok() {
+            compute_generation()
+        } else {
+            Err(refused())
+        };
+        (r, g)
+    } else {
+        std::thread::scope(|scope| {
+            let gen_handle = scope.spawn(compute_generation);
+            let r = check_resources();
+            let g = gen_handle.join().unwrap_or_else(|_| Err(refused()));
+            (r, g)
+        })
+    };
+    resources_res?;
+    let generation = generation_res?;
     retired.verify()?;
     Ok(
         json!({"run":receipt.run,"owner":receipt.owner,"namespace":receipt.namespace,"plan":receipt.plan_id,
@@ -325,6 +408,7 @@ pub fn restore_selection(candidate: &Candidate, run: &str) -> Result<Value, Cand
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_input<'a>(
     candidate: &Candidate,
     options: RunOptions<'a>,
@@ -333,6 +417,7 @@ fn serve_input<'a>(
     deadline: Instant,
     route_slots: &BTreeMap<String, super::RouteSlot>,
     normalized: Option<(crate::project::NormalizedComposeOptions<'a>, Option<&str>)>,
+    precompiled: Option<crate::project::inputs::ScopedExecutionInputs>,
 ) -> Result<Receipt, CandidateError> {
     let startup = timings::start(Step::GraphOwnerStartup, None);
     if options.routing_enrolled != !route_slots.is_empty() {
@@ -340,14 +425,17 @@ fn serve_input<'a>(
     }
     let (managed, files) = (managed.values, managed.files);
     let compiled_normalized = if let Some((compose, _)) = normalized {
-        let compiled = super::compile_normalized_inputs(
-            candidate,
-            &super::NormalizedRunOptions {
-                run: redelivery::options(&options),
-                compose,
-            },
-            managed,
-        )?;
+        let compiled = match precompiled {
+            Some(compiled) => compiled,
+            None => super::compile_normalized_inputs(
+                candidate,
+                &super::NormalizedRunOptions {
+                    run: redelivery::options(&options),
+                    compose,
+                },
+                managed,
+            )?,
+        };
         if !files.is_empty() {
             super::pending_environments(&compiled, files, deadline)?;
         }
@@ -927,20 +1015,31 @@ pub fn request(
     run: &str,
     remove_data: Option<bool>,
 ) -> Result<Value, CandidateError> {
-    request_with_append_guard(candidate, run, remove_data, false)
+    request_with_append_guard_timeout(candidate, run, remove_data, false, Duration::from_secs(570))
+}
+
+/// Bounded read-only owner status query for `graph.status_with_owner`, matching
+/// the CLI's 15 s owner-status bound instead of the 570 s cleanup bound.
+pub(super) fn request_status_bounded(
+    candidate: &Candidate,
+    run: &str,
+    read_timeout: Duration,
+) -> Result<Value, CandidateError> {
+    request_with_append_guard_timeout(candidate, run, None, false, read_timeout)
 }
 
 /// Hold a retaining stop only while the live owner is appending services.
 /// The frontend can then perform its independently fenced data-only removal.
 pub fn cancel_append_request(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
-    request_with_append_guard(candidate, run, Some(false), true)
+    request_with_append_guard_timeout(candidate, run, Some(false), true, Duration::from_secs(570))
 }
 
-fn request_with_append_guard(
+fn request_with_append_guard_timeout(
     candidate: &Candidate,
     run: &str,
     remove_data: Option<bool>,
     cancel_append: bool,
+    read_timeout: Duration,
 ) -> Result<Value, CandidateError> {
     let pin = transport::Pin::load(candidate, run)?;
     // A cleanup diagnostic may name only services in this pinned run's receipt.
@@ -961,7 +1060,7 @@ fn request_with_append_guard(
         },
         Duration::from_secs(5),
     )?;
-    let response: Value = transport::read(&mut stream, Duration::from_secs(570), 256 * 1024)?;
+    let response: Value = transport::read(&mut stream, read_timeout, 256 * 1024)?;
     let current = response
         .get("stop_failures")
         .and_then(|_| admitted_services(candidate, run));

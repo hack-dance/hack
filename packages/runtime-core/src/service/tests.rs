@@ -2270,3 +2270,94 @@ fn graph_exec_cancels_on_client_disconnect_while_provider_lease_is_held() {
         drop(held_lease);
     });
 }
+
+#[test]
+fn graph_status_with_owner_and_exec_private_validate_protocol_and_private_bounds() {
+    let dir = Root::new();
+    let (handle, _) = spawn(&dir.0, Duration::from_secs(30));
+    let mut stream = connect(&dir.0);
+    let reply = hello(&mut stream);
+    let ops: Vec<&str> = reply["result"]["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(ops.contains(&"graph.status_with_owner"));
+    assert!(ops.contains(&"graph.exec_private"));
+
+    // Plain graph.exec still rejects private input with E_PRIVATE_REFUSED.
+    let base_args = json!({
+        "run_id": "a".repeat(32),
+        "service": "web",
+        "expect_plan": "b".repeat(64),
+        "expect_container": "c".repeat(64),
+        "expect_generation": "d".repeat(64),
+        "argv": ["true"],
+        "timeout_seconds": 30,
+    });
+    let refused_plain = ask(
+        &mut stream,
+        json!({
+            "v": 1,
+            "id": "p1",
+            "op": "graph.exec",
+            "args": base_args,
+            "private": {"environment_stdin_base64": "e30="},
+        }),
+    );
+    assert_eq!(code(&refused_plain), "E_PRIVATE_REFUSED");
+
+    // graph.exec_private rejects missing private payload, unknown fields, and invalid base64.
+    for (id, frame) in [
+        (
+            "p2",
+            json!({"v": 1, "id": "p2", "op": "graph.exec_private", "args": base_args}),
+        ),
+        (
+            "p3",
+            json!({
+                "v": 1,
+                "id": "p3",
+                "op": "graph.exec_private",
+                "args": base_args,
+                "private": {"environment_stdin_base64": "e30=", "extra": 1},
+            }),
+        ),
+        (
+            "p4",
+            json!({
+                "v": 1,
+                "id": "p4",
+                "op": "graph.exec_private",
+                "args": base_args,
+                "private": {"environment_stdin_base64": "not-valid-base64!!!"},
+            }),
+        ),
+    ] {
+        let res = ask(&mut stream, frame);
+        assert_eq!(res["id"], id);
+        assert_eq!(code(&res), "E_BAD_REQUEST");
+    }
+
+    // graph.status_with_owner rejects invalid run_id cleanly.
+    let bad_status = ask(
+        &mut stream,
+        json!({"v": 1, "id": "s1", "op": "graph.status_with_owner", "args": {"run_id": "bad"}}),
+    );
+    assert_eq!(code(&bad_status), "E_BAD_REQUEST");
+
+    // Response frame limit matches graph.exec for graph.exec_private.
+    assert_eq!(
+        response_frame_limit("graph.exec_private"),
+        frame::EXEC_RESPONSE_FRAME_LIMIT
+    );
+    assert_eq!(
+        response_frame_limit("graph.status_with_owner"),
+        CONTROL_FRAME_LIMIT
+    );
+
+    drop(stream);
+    call(&dir.0, "service.retire", json!({})).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+}

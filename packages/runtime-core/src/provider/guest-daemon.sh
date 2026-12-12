@@ -10,9 +10,9 @@ case "${1-}" in
   host-gateway) gateway_rules=true; set -- --bip=10.213.255.1/24 --icc=false --host-gateway-ip=100.96.0.1 ;;
   *) exit 64 ;;
 esac
-# Return freed Go heap pages immediately via MADV_DONTNEED so Linux free-page
-# reporting (page_reporting_order=2) releases unused dockerd/containerd memory
-# back to the host hypervisor instead of holding MADV_FREE pages pinned.
+# Tighten Go GC target for dockerd and its child containerd/shim processes so
+# unused heap shrinks faster, and pin MADV_DONTNEED so freed pages return
+# promptly to Linux free-page reporting (page_reporting_order=2) and the host.
 export GODEBUG="${GODEBUG:+${GODEBUG},}madvdontneed=1"
 export GOGC="${GOGC:-50}"
 dockerd --storage-driver=overlay2 --data-root=/var/lib/docker \

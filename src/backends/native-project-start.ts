@@ -4080,6 +4080,19 @@ async function startNativeProjectAttempt(
     selectedDependencyFile !== undefined,
     buildServices
   );
+  // Reused by the final review when its request is the same (HACK-2445).
+  const staticSelection = await deps.staticReview({
+    runtime: opts.runtime,
+    projectRoot: opts.scope.projectRoot,
+    composeFile: opts.composeFile,
+    input: reviewInput,
+    profiles,
+    branch: opts.scope.branch,
+    deferredRestore: restore !== undefined,
+    buildServices,
+    invoke: deps.invoke,
+    signal: opts.signal,
+  });
   // Size a new pool for all declared profiles. On an existing pool only the
   // active selection needs free slots, including when appending to a live owner.
   const bridgeCapacity = nativeBridgeSocketCount({
@@ -4115,45 +4128,30 @@ async function startNativeProjectAttempt(
       .update(new Uint8Array(await artifactFile.arrayBuffer()))
       .digest("hex");
   };
-  // Overlap independent read-only preflight checks (static review, source/bridge
-  // preflight, source-size check, image admission, and relay digest) while
-  // preserving exact deterministic error precedence and keeping storage
-  // preparation strictly after static review and source preflight succeed.
-  const preflightNotices: string[] = [];
-  const [
-    staticSelectionResult,
-    initializedResult,
-    sourceSizeResult,
-    imagesResult,
-    artifactHashResult,
-  ] = await Promise.allSettled([
-    // Reused by the final review when its request is the same (HACK-2445).
-    deps.staticReview({
-      runtime: opts.runtime,
-      projectRoot: opts.scope.projectRoot,
-      composeFile: opts.composeFile,
-      input: reviewInput,
-      profiles,
-      branch: opts.scope.branch,
-      deferredRestore: restore !== undefined,
-      buildServices,
-      invoke: deps.invoke,
-      signal: opts.signal,
-    }),
-    preflightNativeProjectSource({
-      bridgeDemand:
-        activeBridges > 0
-          ? { services: bridgeServices, run: retained?.run }
-          : undefined,
-      runtime: opts.runtime,
-      projectRoot: opts.scope.projectRoot,
-      signal: opts.signal,
-      invoke: deps.invoke,
-      // Buffer until staticReview succeeds so refused runs emit no stray notice.
-      notice: (message) => {
-        preflightNotices.push(message);
-      },
-    }),
+  // Start hashing the read-only local relay artifact once static review has
+  // admitted the graph; keep source preflight strictly after static review
+  // because `addNativeProjectShare` can stop an idle pool when extending shares.
+  const artifactHashPromise = hashRelayArtifact().then(
+    (value) => ({ status: "fulfilled" as const, value }),
+    (reason: unknown) => ({ status: "rejected" as const, reason })
+  );
+  const initialized = await preflightNativeProjectSource({
+    bridgeDemand:
+      activeBridges > 0
+        ? { services: bridgeServices, run: retained?.run }
+        : undefined,
+    runtime: opts.runtime,
+    projectRoot: opts.scope.projectRoot,
+    signal: opts.signal,
+    invoke: deps.invoke,
+    // A detached owner hands the line to the launcher, as image notices do.
+    notice: imageNoticeOr(deps.warn),
+  });
+  // A graph that captures source (bind mounts or a dependency cache) measures it
+  // before hooks, image work or runtime start, so an oversized project refuses with
+  // its size and largest paths. An image-only graph never reads source content.
+  await Promise.all([
+    extension ? Promise.resolve() : deps.prepareStorage(opts.scope),
     requireCapturedNativeSourceWithinLimit({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
@@ -4163,37 +4161,21 @@ async function startNativeProjectAttempt(
       invoke: deps.invoke,
       check: deps.sourceSize,
     }),
+  ]);
+  // Refuse malformed or unacquirable references before hooks, VM or provider start.
+  const [imagesResult, artifactHashResult] = await Promise.all([
     admitNativeProjectImages({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
       specs,
       signal: opts.signal,
       invoke: deps.invoke,
-    }),
-    hashRelayArtifact(),
+    }).then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason: unknown) => ({ status: "rejected" as const, reason })
+    ),
+    artifactHashPromise,
   ]);
-  if (staticSelectionResult.status === "rejected") {
-    throw staticSelectionResult.reason;
-  }
-  const staticSelection = staticSelectionResult.value;
-  const emitPreflightNotice = imageNoticeOr(deps.warn);
-  for (const notice of preflightNotices) {
-    emitPreflightNotice(notice);
-  }
-  if (initializedResult.status === "rejected") {
-    throw initializedResult.reason;
-  }
-  const initialized = initializedResult.value;
-  // A graph that captures source (bind mounts or a dependency cache) measures it
-  // before hooks, image work or runtime start, so an oversized project refuses with
-  // its size and largest paths. An image-only graph never reads source content.
-  if (!extension) {
-    await deps.prepareStorage(opts.scope);
-  }
-  if (sourceSizeResult.status === "rejected") {
-    throw sourceSizeResult.reason;
-  }
-  // Refuse malformed or unacquirable references before hooks, VM or provider start.
   if (imagesResult.status === "rejected") {
     throw imagesResult.reason;
   }
@@ -4604,29 +4586,18 @@ async function startNativeProjectAttempt(
           specs,
           capacity: bridgeCapacity,
         });
-        // Refuse an occupied published host port before graph admission,
-        // overlapping the read-only restore selection check while preserving
-        // exact error precedence (port refusal -> cancellation -> restore).
-        const [portsResult, runSelectionResult] = await Promise.allSettled([
-          checkNativeLoopbackPorts(
-            reviewedNativeLoopbackPorts(review.report.plan)
-          ),
-          selectNativeProjectRestore({
-            runtime: opts.runtime,
-            projectRoot: opts.scope.projectRoot,
-            restore,
-            review,
-            invoke: deps.invoke,
-          }),
-        ]);
-        if (portsResult.status === "rejected") {
-          throw portsResult.reason;
-        }
+        // Refuse an occupied published host port before graph admission.
+        await checkNativeLoopbackPorts(
+          reviewedNativeLoopbackPorts(review.report.plan)
+        );
         requireActiveStartup(controller.signal);
-        if (runSelectionResult.status === "rejected") {
-          throw runSelectionResult.reason;
-        }
-        const runSelection = runSelectionResult.value;
+        const runSelection = await selectNativeProjectRestore({
+          runtime: opts.runtime,
+          projectRoot: opts.scope.projectRoot,
+          restore,
+          review,
+          invoke: deps.invoke,
+        });
         const cache = await nativeStartCacheSource({
           runtime: opts.runtime,
           projectRoot: opts.scope.projectRoot,

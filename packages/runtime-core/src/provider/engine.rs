@@ -83,14 +83,15 @@ const ENGINE_CACHE_CAPACITY: usize = 8;
 /// Keep mutating HTTP requests (`POST`/`PUT`/`DELETE` or requests with a body)
 /// off the idle connection pool: `Client` uses `retry::never()` so a half-closed
 /// UDS connection dropped by `dockerd` or the VM relay can never fail a mutation
-/// as uncertain. Read-only `GET` requests use a separate pooled keep-alive client
+/// as uncertain. Read-only `GET` requests use a separate bounded keep-alive pool
 /// (`ENGINE_READ_POOL_MAX_IDLE_PER_HOST`) so high-frequency inspections reuse
 /// warm host->vsock->guest->dockerd connections instead of dialing a fresh vsock
-/// bridge per call, with a single safe fallback to a fresh non-pooled connection
-/// if an idle keep-alive socket was closed by the peer before replying.
+/// bridge per call. Hyper's pool evicts idle sockets that have received EOF
+/// before checkout; any transport error after dispatch still fails closed and
+/// evicts the cache entry without replaying.
 const ENGINE_POOL_MAX_IDLE_PER_HOST: usize = 0;
-const ENGINE_READ_POOL_MAX_IDLE_PER_HOST: usize = 8;
-const ENGINE_READ_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const ENGINE_READ_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const ENGINE_READ_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct EngineCacheKey {
@@ -2287,10 +2288,10 @@ mod tests {
     }
 
     #[test]
-    fn cached_read_pool_reuses_get_connections_recovers_stale_idle_and_isolates_mutations() {
+    fn cached_read_pool_reuses_get_connections_evicts_closed_idle_and_isolates_mutations() {
         use std::sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
         let suffix = format!("{}-{}", std::process::id(), crate::node::now());
@@ -2299,9 +2300,11 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_for_thread = Arc::clone(&accepts);
+        let conn1_closed = Arc::new(AtomicBool::new(false));
+        let conn1_closed_for_thread = Arc::clone(&conn1_closed);
 
-        // Connection 1: serves 3 keep-alive GET requests then closes immediately (creating a stale idle socket).
-        // Connection 2: serves 1 GET request after stale fallback (with Connection: close).
+        // Connection 1: serves 3 keep-alive GET requests then closes after the 3rd reply.
+        // Connection 2: serves 1 GET request after hyper's pool discards closed conn 1.
         // Connection 3: receives 1 POST request and closes without replying -> must fail closed, zero retry.
         let server = std::thread::spawn(move || {
             let write_ok = |socket: &mut std::os::unix::net::UnixStream, close: bool| {
@@ -2315,7 +2318,7 @@ mod tests {
                 socket.write_all(resp.as_bytes()).unwrap();
             };
 
-            // Conn 1: serve 3 GETs over one keep-alive connection, then drop.
+            // Conn 1: serve 3 GETs over one keep-alive connection, then drop cleanly.
             let (mut s1, _) = listener.accept().unwrap();
             accepts_for_thread.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0_u8; 4096];
@@ -2325,8 +2328,9 @@ mod tests {
                 write_ok(&mut s1, false);
             }
             drop(s1);
+            conn1_closed_for_thread.store(true, Ordering::SeqCst);
 
-            // Conn 2: fallback GET after stale idle socket.
+            // Conn 2: fresh GET after conn 1 EOF was observed by hyper's pool.
             let (mut s2, _) = listener.accept().unwrap();
             accepts_for_thread.fetch_add(1, Ordering::SeqCst);
             let n = s2.read(&mut buf).unwrap();
@@ -2355,8 +2359,13 @@ mod tests {
         }
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-        // Wait briefly so the server closes conn 1 while reqwest holds it idle,
-        // then verify the 4th GET recovers seamlessly onto conn 2.
+        // Wait until the server thread has closed conn 1, then allow hyper's background
+        // connection task to observe EOF and drop the idle entry before issuing the 4th GET.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !conn1_closed.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(conn1_closed.load(Ordering::SeqCst));
         std::thread::sleep(Duration::from_millis(25));
         let bytes = transport
             .request_bytes(Method::GET, "/_ping", None)

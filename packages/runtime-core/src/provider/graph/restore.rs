@@ -444,58 +444,61 @@ fn restore_inputs(
         .map_or(&receipt, |selected| selected.source_receipt());
     #[cfg(not(target_os = "macos"))]
     let source_receipt = &receipt;
-    let ordinary_source = if reconcile.is_some() {
-        // Exactly what a fresh admission of this review would select: dependency
-        // caches name a publication that must match the current project contents
-        // (verified by the same mode checks); other graphs name none.
-        if options.live_source {
-            return Err(error(
-                "graph_plan_reconcile",
-                "Reconciliation selects no live source.",
-            ));
-        }
-        source::prepare_mode(
-            candidate,
-            &engine,
-            &inputs.review.plan,
-            options.source_revision,
-            false,
-            options.shared_source,
-        )?
-    } else if hostname_change.is_none() {
-        source::prepare_replay(
-            &engine,
-            &inputs,
-            source_receipt,
-            options.source_revision,
-            options.live_source,
-            options.shared_source,
-            options.non_secret_values,
-        )?
-    } else {
-        let cached = inputs
-            .review
-            .plan
-            .services
-            .values()
-            .any(|service| service.active && service.dependency_cache.is_some());
-        if options.source_revision
-            != cached
-                .then(|| {
-                    receipt
-                        .source
-                        .as_ref()
-                        .map(|binding| binding.revision.as_str())
-                })
-                .flatten()
-        {
-            return Err(error(
-                "graph_hostname_change",
-                "Hostname change must retain the original cache source revision.",
-            ));
-        }
-        None
-    };
+    let ordinary_source =
+        crate::timings::measure_candidate(crate::timings::Step::GraphSourcePrepare, None, |_| {
+            if reconcile.is_some() {
+                // Exactly what a fresh admission of this review would select: dependency
+                // caches name a publication that must match the current project contents
+                // (verified by the same mode checks); other graphs name none.
+                if options.live_source {
+                    return Err(error(
+                        "graph_plan_reconcile",
+                        "Reconciliation selects no live source.",
+                    ));
+                }
+                source::prepare_mode(
+                    candidate,
+                    &engine,
+                    &inputs.review.plan,
+                    options.source_revision,
+                    false,
+                    options.shared_source,
+                )
+            } else if hostname_change.is_none() {
+                source::prepare_replay(
+                    &engine,
+                    &inputs,
+                    source_receipt,
+                    options.source_revision,
+                    options.live_source,
+                    options.shared_source,
+                    options.non_secret_values,
+                )
+            } else {
+                let cached = inputs
+                    .review
+                    .plan
+                    .services
+                    .values()
+                    .any(|service| service.active && service.dependency_cache.is_some());
+                if options.source_revision
+                    != cached
+                        .then(|| {
+                            receipt
+                                .source
+                                .as_ref()
+                                .map(|binding| binding.revision.as_str())
+                        })
+                        .flatten()
+                {
+                    return Err(error(
+                        "graph_hostname_change",
+                        "Hostname change must retain the original cache source revision.",
+                    ));
+                }
+                Ok(None)
+            }
+        })?;
     let source = hostname_change
         .as_ref()
         .map(|change| &change.source)
@@ -558,9 +561,6 @@ fn restore_inputs(
     }
     check_network_intent(&engine, &prepared.resources)?;
     admission::check(candidate, &engine, Some(options.run_id), &prepared.configs)?;
-    if !environments.is_empty() {
-        super::super::environment::preflight_capacity(engine.guest(), environments.len())?;
-    }
     let (mut wrapped, mut file_owners) = private_services(&environments);
     let dependency_processes = startup
         .as_ref()
@@ -570,15 +570,6 @@ fn restore_inputs(
         file_owners.remove(name);
         wrapped.insert(name.clone());
     }
-    let expected_environment = verify_images(
-        &engine,
-        &prepared.resources,
-        &mut prepared.configs,
-        &wrapped,
-        &file_owners,
-        Some(&mut prepared.default_health_cadence),
-    )?;
-    super::validate_dependency_processes(&prepared.configs, &dependency_processes)?;
     let inspect_targets: Vec<(&Resource, bool)> = receipt
         .resources
         .values()
@@ -588,57 +579,123 @@ fn restore_inputs(
             std::iter::once((resource, false)).chain(needs_by_name.then_some((resource, true)))
         })
         .collect();
-    let mut inspect_results: Vec<Result<bool, CandidateError>> =
-        Vec::with_capacity(inspect_targets.len());
-    for chunk in inspect_targets.chunks(execution::MAX_WAVE_CONCURRENCY) {
-        let batch: Vec<Result<bool, CandidateError>> = if chunk.len() == 1 {
-            let (resource, by_name) = chunk[0];
-            let target = if by_name {
-                let mut cloned = resource.clone();
-                cloned.id = None;
-                Some(cloned)
+    let run_inspect_targets = || -> Vec<Result<bool, CandidateError>> {
+        let mut inspect_results: Vec<Result<bool, CandidateError>> =
+            Vec::with_capacity(inspect_targets.len());
+        for chunk in inspect_targets.chunks(execution::MAX_WAVE_CONCURRENCY) {
+            let batch: Vec<Result<bool, CandidateError>> = if chunk.len() == 1 {
+                let (resource, by_name) = chunk[0];
+                let target = if by_name {
+                    let mut cloned = resource.clone();
+                    cloned.id = None;
+                    Some(cloned)
+                } else {
+                    None
+                };
+                vec![
+                    inspect_resource(&engine, &receipt, target.as_ref().unwrap_or(resource))
+                        .map(|value| value.is_some()),
+                ]
             } else {
-                None
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|&(resource, by_name)| {
+                            let engine_ref = &engine;
+                            let receipt_ref = &receipt;
+                            scope.spawn(move || {
+                                if by_name {
+                                    let mut cloned = resource.clone();
+                                    cloned.id = None;
+                                    inspect_resource(engine_ref, receipt_ref, &cloned)
+                                        .map(|value| value.is_some())
+                                } else {
+                                    inspect_resource(engine_ref, receipt_ref, resource)
+                                        .map(|value| value.is_some())
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_restore_refused",
+                                    "Restore resource inspect worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect()
+                })
             };
-            vec![
-                inspect_resource(&engine, &receipt, target.as_ref().unwrap_or(resource))
-                    .map(|value| value.is_some()),
-            ]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|&(resource, by_name)| {
-                        let engine_ref = &engine;
-                        let receipt_ref = &receipt;
-                        scope.spawn(move || {
-                            if by_name {
-                                let mut cloned = resource.clone();
-                                cloned.id = None;
-                                inspect_resource(engine_ref, receipt_ref, &cloned)
-                                    .map(|value| value.is_some())
-                            } else {
-                                inspect_resource(engine_ref, receipt_ref, resource)
-                                    .map(|value| value.is_some())
-                            }
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err(error(
-                                "graph_restore_refused",
-                                "Restore resource inspect worker panicked.",
-                            ))
-                        })
-                    })
-                    .collect()
-            })
-        };
-        inspect_results.extend(batch);
-    }
+            inspect_results.extend(batch);
+        }
+        inspect_results
+    };
+    let (expected_environment, inspect_results) = if !engine.is_fixture_active() {
+        // Overlap read-only guest capacity check, image inspection, and prior-resource
+        // absence inspection under the continuously held engine lease while preserving
+        // strict preflight_capacity -> verify_images -> validate_dependency_processes ->
+        // inspect_targets error precedence.
+        let (preflight_res, images_res, inspect_results) = std::thread::scope(|scope| {
+            let preflight_handle = (!environments.is_empty()).then(|| {
+                let guest = engine.guest();
+                let count = environments.len();
+                scope.spawn(move || super::super::environment::preflight_capacity(guest, count))
+            });
+            let inspect_handle = scope.spawn(run_inspect_targets);
+            let images_res =
+                crate::timings::measure_candidate(crate::timings::Step::ImageInspect, None, |_| {
+                    verify_images(
+                        &engine,
+                        &prepared.resources,
+                        &mut prepared.configs,
+                        &wrapped,
+                        &file_owners,
+                        Some(&mut prepared.default_health_cadence),
+                    )
+                });
+            let preflight_res = match preflight_handle {
+                Some(handle) => handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "environment_capacity",
+                        "Environment preflight worker panicked.",
+                    ))
+                }),
+                None => Ok(()),
+            };
+            let inspect_results = inspect_handle.join().unwrap_or_else(|_| {
+                vec![Err(error(
+                    "graph_restore_refused",
+                    "Restore resource inspect worker panicked.",
+                ))]
+            });
+            (preflight_res, images_res, inspect_results)
+        });
+        preflight_res?;
+        let expected_environment = images_res?;
+        super::validate_dependency_processes(&prepared.configs, &dependency_processes)?;
+        (expected_environment, inspect_results)
+    } else {
+        if !environments.is_empty() {
+            super::super::environment::preflight_capacity(engine.guest(), environments.len())?;
+        }
+        let expected_environment =
+            crate::timings::measure_candidate(crate::timings::Step::ImageInspect, None, |_| {
+                verify_images(
+                    &engine,
+                    &prepared.resources,
+                    &mut prepared.configs,
+                    &wrapped,
+                    &file_owners,
+                    Some(&mut prepared.default_health_cadence),
+                )
+            })?;
+        super::validate_dependency_processes(&prepared.configs, &dependency_processes)?;
+        let inspect_results = run_inspect_targets();
+        (expected_environment, inspect_results)
+    };
     let mut cursor = inspect_results.into_iter();
     for resource in receipt.resources.values() {
         if resource.kind == Kind::Volume {
@@ -740,10 +797,24 @@ fn restore_inputs(
     )?;
     // Bindings of the retired generations, captured before fresh resources replace them.
     let retired_history = environment::bound_containers(&receipt);
-    let launcher = if environments.is_empty() {
-        None
+    // Overlap disjoint idempotent guest helper checks (`launcher::publish` and `probes::fresh`)
+    // before mutating per-graph history or shutdown state on disk.
+    let (launcher, probe_states) = if !environments.is_empty() && !prepared.probes.is_empty() {
+        let (launcher_path, probes) = overlap_pair(
+            !engine.is_fixture_active(),
+            || launcher::publish(&engine),
+            || probes::fresh(&engine, &prepared.configs, prepared.probes),
+            || error("graph_probe_storage", "Probe publish worker panicked."),
+        )?;
+        (Some(launcher_path), probes)
     } else {
-        Some(launcher::publish(&engine)?)
+        let launcher = if environments.is_empty() {
+            None
+        } else {
+            Some(launcher::publish(&engine)?)
+        };
+        let probe_states = probes::fresh(&engine, &prepared.configs, prepared.probes)?;
+        (launcher, probe_states)
     };
     if fresh.is_none() && receipt.relay_cleanup.is_none() {
         super::restore_history::retain(&root, &receipt)?;
@@ -771,7 +842,7 @@ fn restore_inputs(
         }
     }
     receipt.startup_failure = None;
-    receipt.probes = probes::fresh(&engine, &prepared.configs, prepared.probes)?;
+    receipt.probes = probe_states;
     receipt.set_phase("restoring");
     if !reconciled {
         for (key, resource) in &mut receipt.resources {
@@ -840,7 +911,11 @@ fn restore_inputs(
                 containers,
             );
         }
-        session.create_resources(true)?;
+        crate::timings::measure_candidate(
+            crate::timings::Step::GraphCreateResources,
+            None,
+            |_| session.create_resources(true),
+        )?;
         let changes = session.engine_changes();
         execution::run_with_wait(&prepared.graph, &mut session, options.timeout, |interval| {
             changes.wait(interval)

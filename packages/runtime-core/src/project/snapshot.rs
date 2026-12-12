@@ -260,6 +260,27 @@ impl Snapshot {
         self.archive_selected(None)
     }
 
+    /// Compute the exact SHA-256 of [`Self::archive`] by streaming GNU tar records directly
+    /// into the digest without allocating an intermediate archive buffer.
+    pub fn archive_sha256(&self) -> Result<String, CandidateError> {
+        struct DigestWriter(Sha256);
+        impl std::io::Write for DigestWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut archive = tar::Builder::new(DigestWriter(Sha256::new()));
+        self.write_archive_entries(&mut archive, None)?;
+        let writer = archive
+            .into_inner()
+            .map_err(|_| problem("source_archive", "Cannot finish captured source archive."))?;
+        Ok(format!("{:x}", crate::Hex(writer.0.finalize())))
+    }
+
     pub fn delta_archive(&self, delta: &Delta) -> Result<Vec<u8>, CandidateError> {
         if delta.to_revision != self.receipt.revision {
             return Err(problem(
@@ -275,6 +296,17 @@ impl Snapshot {
         paths: Option<&BTreeSet<String>>,
     ) -> Result<Vec<u8>, CandidateError> {
         let mut archive = tar::Builder::new(Vec::new());
+        self.write_archive_entries(&mut archive, paths)?;
+        archive
+            .into_inner()
+            .map_err(|_| problem("source_archive", "Cannot finish captured source archive."))
+    }
+
+    fn write_archive_entries<W: std::io::Write>(
+        &self,
+        archive: &mut tar::Builder<W>,
+        paths: Option<&BTreeSet<String>>,
+    ) -> Result<(), CandidateError> {
         for (entry, bytes) in self.files() {
             if paths.is_some_and(|paths| !paths.contains(&entry.path)) {
                 continue;
@@ -308,9 +340,7 @@ impl Snapshot {
                 .append_data(&mut header, &entry.path, bytes)
                 .map_err(|_| problem("source_archive", "Cannot encode captured source archive."))?;
         }
-        archive
-            .into_inner()
-            .map_err(|_| problem("source_archive", "Cannot finish captured source archive."))
+        Ok(())
     }
 }
 
@@ -458,64 +488,133 @@ fn capture_after_inventory(
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(project)
         .map_err(|_| changed())?;
-    let mut entries = Vec::new();
-    let mut files = Vec::new();
-    let mut total = 0_u64;
-    for entry in &selected.entries {
-        let directory = entry.kind == "directory";
-        if let Some(target) = &entry.link_target {
-            if link_text(&root, Path::new(&entry.path))? != *target {
-                return Err(changed());
+    let capture_one =
+        |entry: &super::source::SourceEntry| -> Result<(ContentEntry, Vec<u8>), CandidateError> {
+            let directory = entry.kind == "directory";
+            if let Some(target) = &entry.link_target {
+                if link_text(&root, Path::new(&entry.path))? != *target {
+                    return Err(changed());
+                }
+                return Ok((
+                    ContentEntry {
+                        path: entry.path.clone(),
+                        kind: "symlink".into(),
+                        executable: false,
+                        bytes: 0,
+                        sha256: None,
+                        link_target: Some(target.clone()),
+                    },
+                    Vec::new(),
+                ));
             }
-            entries.push(ContentEntry {
-                path: entry.path.clone(),
-                kind: "symlink".into(),
-                executable: false,
-                bytes: 0,
-                sha256: None,
-                link_target: Some(target.clone()),
-            });
-            files.push(Vec::new());
-            continue;
-        }
-        let mut file = open_entry(&root, Path::new(&entry.path), directory)?;
-        let before = file.metadata().map_err(|_| changed())?;
-        let mut bytes = Vec::new();
-        if !directory {
-            if !before.is_file() || before.nlink() != 1 || before.len() != entry.bytes {
-                return Err(changed());
+            let mut file = open_entry(&root, Path::new(&entry.path), directory)?;
+            let before = file.metadata().map_err(|_| changed())?;
+            let mut bytes = Vec::new();
+            if !directory {
+                if !before.is_file() || before.nlink() != 1 || before.len() != entry.bytes {
+                    return Err(changed());
+                }
+                if before.len() > limit {
+                    return Err(problem("source_budget", OVER_LIMIT));
+                }
+                bytes.reserve_exact(before.len() as usize);
+                Read::by_ref(&mut file)
+                    .take(before.len() + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| changed())?;
+                let after = file.metadata().map_err(|_| changed())?;
+                if bytes.len() as u64 != before.len()
+                    || before.len() != after.len()
+                    || before.mtime() != after.mtime()
+                    || before.mtime_nsec() != after.mtime_nsec()
+                    || before.ctime() != after.ctime()
+                    || before.ctime_nsec() != after.ctime_nsec()
+                    || after.nlink() != 1
+                {
+                    return Err(changed());
+                }
             }
-            let remaining = limit
-                .checked_sub(total)
+            let sha256 = (!directory).then(|| format!("{:x}", crate::Hex(Sha256::digest(&bytes))));
+            Ok((
+                ContentEntry {
+                    path: entry.path.clone(),
+                    kind: entry.kind.clone(),
+                    executable: entry.executable,
+                    bytes: bytes.len() as u64,
+                    sha256,
+                    link_target: None,
+                },
+                bytes,
+            ))
+        };
+    const PARALLEL_THRESHOLD: usize = 64;
+    const CAPTURE_WORKERS: usize = 4;
+    let captured: Vec<(ContentEntry, Vec<u8>)> = if selected.entries.len() < PARALLEL_THRESHOLD {
+        let mut out = Vec::with_capacity(selected.entries.len());
+        let mut total = 0_u64;
+        for entry in &selected.entries {
+            let (item, bytes) = capture_one(entry)?;
+            total = total
+                .checked_add(item.bytes)
+                .filter(|&sum| sum <= limit)
                 .ok_or_else(|| problem("source_budget", OVER_LIMIT))?;
-            if before.len() > remaining {
-                return Err(problem("source_budget", OVER_LIMIT));
-            }
-            Read::by_ref(&mut file)
-                .take(remaining + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| changed())?;
-            let after = file.metadata().map_err(|_| changed())?;
-            if bytes.len() as u64 != before.len()
-                || before.len() != after.len()
-                || before.mtime() != after.mtime()
-                || before.mtime_nsec() != after.mtime_nsec()
-                || before.ctime() != after.ctime()
-                || before.ctime_nsec() != after.ctime_nsec()
-                || after.nlink() != 1
-            {
-                return Err(changed());
-            }
-            total += bytes.len() as u64;
+            out.push((item, bytes));
         }
-        entries.push(ContentEntry {
-            path: entry.path.clone(),
-            kind: entry.kind.clone(),
-            executable: entry.executable,
-            bytes: bytes.len() as u64,
-            sha256: (!directory).then(|| format!("{:x}", crate::Hex(Sha256::digest(&bytes)))),
-            link_target: None,
-        });
+        out
+    } else {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failed = AtomicBool::new(false);
+        let chunk_size = selected.entries.len().div_ceil(CAPTURE_WORKERS);
+        let chunk_results: Vec<Result<Vec<(ContentEntry, Vec<u8>)>, CandidateError>> =
+            std::thread::scope(|scope| {
+                let capture_one = &capture_one;
+                let failed = &failed;
+                let handles: Vec<_> = selected
+                    .entries
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            let mut chunk_out = Vec::with_capacity(chunk.len());
+                            for entry in chunk {
+                                if failed.load(Ordering::Relaxed) {
+                                    return Err(changed());
+                                }
+                                match capture_one(entry) {
+                                    Ok(captured) => chunk_out.push(captured),
+                                    Err(err) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                            Ok(chunk_out)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_else(|_| Err(changed())))
+                    .collect()
+            });
+        let mut out = Vec::with_capacity(selected.entries.len());
+        let mut total = 0_u64;
+        for chunk in chunk_results {
+            for (item, bytes) in chunk? {
+                total = total
+                    .checked_add(item.bytes)
+                    .filter(|&sum| sum <= limit)
+                    .ok_or_else(|| problem("source_budget", OVER_LIMIT))?;
+                out.push((item, bytes));
+            }
+        }
+        out
+    };
+    let mut entries = Vec::with_capacity(captured.len());
+    let mut files = Vec::with_capacity(captured.len());
+    let mut total = 0_u64;
+    for (entry, bytes) in captured {
+        total += entry.bytes;
+        entries.push(entry);
         files.push(bytes);
     }
     if selection(project, environment_files)?.metadata_sha256 != selected.metadata_sha256 {
@@ -601,5 +700,75 @@ mod tests {
             capture_after_inventory(&root.0, &environments, &reviewed, 2048, || {}).unwrap();
         assert_eq!(accepted.receipt().total_bytes, 2048);
         accepted.receipt().validate().unwrap();
+    }
+
+    #[test]
+    fn archive_sha256_matches_archive_digest_and_parallel_capture_preserves_order_and_toctou() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = Fixture(std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-snapshot-parallel-{}-{}",
+            std::process::id(),
+            crate::next_test_scratch()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        let project = root.0.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(project.join("sub")).unwrap();
+        for i in 0..80 {
+            let path = if i % 2 == 0 {
+                project.join(format!("file-{i:03}.txt"))
+            } else {
+                project.join("sub").join(format!("nested-{i:03}.txt"))
+            };
+            fs::write(&path, format!("payload-{i:03}\n")).unwrap();
+            if i == 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        symlink("file-000.txt", project.join("link.txt")).unwrap();
+        let environments = BTreeSet::new();
+        let reviewed = selection(&project, &environments).unwrap().metadata_sha256;
+        let snapshot = capture(&project, &environments, &reviewed).unwrap();
+        assert!(snapshot.receipt().entries.len() >= 80);
+        let paths: Vec<&str> = snapshot
+            .receipt()
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let mut sorted = paths.clone();
+        sorted.sort_unstable();
+        assert_eq!(paths, sorted, "parallel capture must preserve entry order");
+        let expected = format!(
+            "{:x}",
+            crate::Hex(Sha256::digest(snapshot.archive().unwrap()))
+        );
+        assert_eq!(snapshot.archive_sha256().unwrap(), expected);
+
+        // Tight byte limit refuses before reading against the fresh reviewed selection.
+        let over_limit = capture_after_inventory(&project, &environments, &reviewed, 256, || {});
+        assert_eq!(
+            over_limit
+                .err()
+                .expect("over-limit inventory must refuse")
+                .code,
+            "source_budget"
+        );
+
+        // TOCTOU replacement must still refuse under the parallel capture path.
+        fs::write(root.0.join("replacement.txt"), "replaced-042\n").unwrap();
+        let toctou = capture_after_inventory(
+            &project,
+            &environments,
+            &reviewed,
+            source_budget::DEFAULT_LIMIT_BYTES,
+            || {
+                fs::rename(root.0.join("replacement.txt"), project.join("file-042.txt")).unwrap();
+            },
+        );
+        assert_eq!(
+            toctou.err().expect("parallel TOCTOU must refuse").code,
+            "source_changed"
+        );
     }
 }

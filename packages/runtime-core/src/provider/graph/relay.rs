@@ -196,7 +196,11 @@ pub(super) fn operate_all(
     }
     if selected.len() == 1 {
         let (slot, assignment) = selected[0];
-        let _ = operate(engine, slot, assignment, action, input)?;
+        if action == "start" && !engine.is_fixture_active() {
+            start_cached_or_upload(engine, slot, assignment, input.expect("start payload"))?;
+        } else {
+            let _ = operate(engine, slot, assignment, action, input)?;
+        }
         return Ok(());
     }
     let mut args = Vec::with_capacity(2 + selected.len() * 11);
@@ -242,6 +246,52 @@ fn confirm_batch(output: &str, expected: usize, confirmed: &str) -> Result<(), C
         ));
     }
     Ok(())
+}
+
+fn start_cached_or_upload(
+    engine: &Engine<'_>,
+    slot: u8,
+    assignment: &bridges::Assignment,
+    input: &str,
+) -> Result<(), CandidateError> {
+    let cached_args = arguments(engine, slot, assignment, "start-cached")?;
+    let cached_refs = cached_args.iter().map(String::as_str).collect::<Vec<_>>();
+    let start_args = arguments(engine, slot, assignment, "start")?;
+    let start_refs = start_args.iter().map(String::as_str).collect::<Vec<_>>();
+    let script = script(&assignment.run, "start");
+    start_cached_or_upload_with(
+        &script,
+        &cached_refs,
+        &start_refs,
+        input,
+        |script, args, stdin| engine.guest().execute(script, args, stdin),
+    )
+}
+
+fn start_cached_or_upload_with(
+    script: &str,
+    cached_args: &[&str],
+    start_args: &[&str],
+    input: &str,
+    mut execute: impl FnMut(&str, &[&str], Option<&str>) -> Result<String, CandidateError>,
+) -> Result<(), CandidateError> {
+    match execute(script, cached_args, None)?.as_str() {
+        "running\n" => Ok(()),
+        "need-binary\n" => {
+            if execute(script, start_args, Some(input))? == "running\n" {
+                Ok(())
+            } else {
+                Err(error(
+                    "bridge_relay",
+                    "Unconfirmed relay operation; retain intent before recovery.",
+                ))
+            }
+        }
+        _ => Err(error(
+            "bridge_relay",
+            "Unconfirmed relay operation; retain intent before recovery.",
+        )),
+    }
 }
 
 pub(super) fn operate(
@@ -1339,6 +1389,172 @@ mod tests {
             accepted.status.success(),
             "genuine cached relay rejected: {}",
             String::from_utf8_lossy(&accepted.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&fence_log).unwrap(), "launching\n");
+        assert_eq!(
+            std::fs::read(run_local.join("graph-relays").join(&alloc2).join("relay")).unwrap(),
+            genuine
+        );
+    }
+
+    #[test]
+    fn start_cached_or_upload_with_hits_cache_with_zero_stdin_and_falls_back_on_miss() {
+        let cached_args = ["start-cached", "alloc", "marker"];
+        let start_args = ["start", "alloc", "marker"];
+
+        // 1. Warm cache hit: 1 call, None stdin.
+        let mut warm_calls: Vec<(String, Option<String>)> = Vec::new();
+        start_cached_or_upload_with(
+            "relay-script",
+            &cached_args,
+            &start_args,
+            "encoded-relay",
+            |_script, args, stdin| {
+                warm_calls.push((args[0].to_owned(), stdin.map(str::to_owned)));
+                Ok("running\n".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(warm_calls, vec![("start-cached".into(), None)]);
+
+        // 2. Cold miss: 2 calls — start-cached (None) -> need-binary -> start (Some(payload)).
+        let mut cold_calls: Vec<(String, Option<String>)> = Vec::new();
+        start_cached_or_upload_with(
+            "relay-script",
+            &cached_args,
+            &start_args,
+            "encoded-relay",
+            |_script, args, stdin| {
+                cold_calls.push((args[0].to_owned(), stdin.map(str::to_owned)));
+                if args[0] == "start-cached" {
+                    Ok("need-binary\n".into())
+                } else {
+                    Ok("running\n".into())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cold_calls,
+            vec![
+                ("start-cached".into(), None),
+                ("start".into(), Some("encoded-relay".into())),
+            ]
+        );
+
+        // 3. Unexpected output on start-cached fails closed without uploading.
+        let mut bad_calls = 0usize;
+        let err = start_cached_or_upload_with(
+            "relay-script",
+            &cached_args,
+            &start_args,
+            "encoded-relay",
+            |_script, _args, _stdin| {
+                bad_calls += 1;
+                Ok("unexpected\n".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bridge_relay");
+        assert_eq!(bad_calls, 1);
+    }
+
+    #[test]
+    fn relay_start_cached_returns_need_binary_without_side_effects_when_cache_absent() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::unique_test_root(&std::env::temp_dir(), "hack-relay-start-cached");
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _remove = Remove(dir.clone());
+        let run_local = dir.join("run-local");
+        let tools = dir.join("tools");
+        let bin_dir = run_local.join("bin");
+        std::fs::create_dir_all(&run_local).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+
+        let stat_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -f %Lp \"$path\")\" \"$(/usr/bin/stat -f %l \"$path\")\" ;;\n '%s') /usr/bin/stat -f %z \"$path\" ;;\n *) exit 1 ;;\nesac\n"
+        } else {
+            "#!/bin/sh\nfmt=\"$2\"; path=\"$3\"\ncase \"$fmt\" in\n '%u:%g:%a') printf '0:0:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" ;;\n '%u:%g:%a:%h') printf '0:0:%s:%s\\n' \"$(/usr/bin/stat -c %a \"$path\")\" \"$(/usr/bin/stat -c %h \"$path\")\" ;;\n '%s') /usr/bin/stat -c %s \"$path\" ;;\n *) exit 1 ;;\nesac\n"
+        };
+        let sha_shim = if cfg!(target_os = "macos") {
+            "#!/bin/sh\nexec /usr/bin/shasum -a 256 \"$@\"\n"
+        } else {
+            "#!/bin/sh\nexec /usr/bin/sha256sum \"$@\"\n"
+        };
+        for (name, body) in [
+            ("stat", stat_shim),
+            ("sha256sum", sha_shim),
+            ("findmnt", "#!/bin/sh\nprintf 'tmpfs\\n'\n"),
+        ] {
+            let p = tools.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let genuine = b"genuine-relay-binary-bytes";
+        let digest = format!("{:x}", crate::Hex(Sha256::digest(genuine)));
+        let fence_log = dir.join("fence-log");
+        let script = include_str!("relay.sh")
+            .replace("/run/hack-local", run_local.to_str().unwrap())
+            .replace(
+                "# RELAY_FENCE",
+                &format!(
+                    "serial=1\nfence_write() {{ printf '%s\\n' \"$1\" >> '{}'; exit 0; }}\n",
+                    fence_log.display()
+                ),
+            );
+
+        let invoke_cached = |allocation: &str| {
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &script,
+                    "relay-start-cached-test",
+                    "start-cached",
+                    allocation,
+                    "owner-marker",
+                    run_local.join("bridge-00.sock").to_str().unwrap(),
+                    &digest,
+                    "42",
+                    "100",
+                    "8080",
+                    "1",
+                    "0",
+                    "reservation-v1",
+                ])
+                .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+
+        // 1. Cache absent: emits need-binary\n with zero side effects (no graph-relays dir or fence).
+        let alloc1 = "c".repeat(32);
+        let miss = invoke_cached(&alloc1);
+        assert!(miss.status.success());
+        assert_eq!(miss.stdout, b"need-binary\n");
+        assert!(!run_local.join("graph-relays").exists());
+        assert!(!fence_log.exists());
+
+        // 2. Genuine cached binary present: runs full start path with empty stdin.
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cached = bin_dir.join(format!("stream-relay-{digest}"));
+        std::fs::write(&cached, genuine).unwrap();
+        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let alloc2 = "d".repeat(32);
+        let hit = invoke_cached(&alloc2);
+        assert!(
+            hit.status.success(),
+            "cached start failed: {}",
+            String::from_utf8_lossy(&hit.stderr)
         );
         assert_eq!(std::fs::read_to_string(&fence_log).unwrap(), "launching\n");
         assert_eq!(

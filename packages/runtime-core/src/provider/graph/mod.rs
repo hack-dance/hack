@@ -1608,8 +1608,10 @@ impl Session<'_, '_> {
                 Ok(())
             },
         )?;
-        // Regular networks & volumes: batch all into 1 `create-intent` commit,
-        // create+inspect concurrently in bounded chunks, then 1 `created` commit.
+        // Regular networks & volumes: batch all into 1 `create-intent` commit (coalesced
+        // with `allocation-intent` for fresh probes when live), create+inspect concurrently
+        // in bounded chunks (overlapping fresh probe tmpfs allocation with the first chunk),
+        // then 1 `created`/`allocated` commit.
         if !regular.is_empty() {
             self.check_cancelled()?;
             for key in &regular {
@@ -1619,10 +1621,28 @@ impl Session<'_, '_> {
                     .ok_or_else(|| error("graph_service", "Unknown graph service."))?
                     .phase = "create-intent".into();
             }
+            let preallocate_probes: Vec<String> = if !self.engine.is_fixture_active() {
+                self.receipt
+                    .probes
+                    .iter()
+                    .filter(|(_, probe)| probe.phase == "reserved")
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for name in &preallocate_probes {
+                self.receipt
+                    .probes
+                    .get_mut(name)
+                    .expect("fresh probe")
+                    .phase = "allocation-intent".into();
+            }
             self.save()?;
             let mut first_error = None;
             let mut any_created = false;
-            for chunk in regular.chunks(execution::MAX_WAVE_CONCURRENCY) {
+            let mut probes_allocated = false;
+            for (chunk_idx, chunk) in regular.chunks(execution::MAX_WAVE_CONCURRENCY).enumerate() {
                 if first_error.is_some() {
                     break;
                 }
@@ -1667,23 +1687,93 @@ impl Session<'_, '_> {
                     }
                     Ok(id)
                 };
-                let outcomes: Vec<Result<Option<String>, CandidateError>> = run_scoped_batch(
-                    "storage_create",
-                    chunk,
-                    |err| {
-                        Err(error(
-                            "graph_resource_missing",
-                            format!("Storage create worker spawn failed: {err}"),
-                        ))
-                    },
-                    || {
-                        Err(error(
-                            "graph_resource_missing",
-                            "Storage create worker panicked.",
-                        ))
-                    },
-                    |key| create_one(key),
-                );
+                let (outcomes, probe_outcomes): (
+                    Vec<Result<Option<String>, CandidateError>>,
+                    Option<Vec<Result<(), CandidateError>>>,
+                ) = if chunk_idx == 0 && !preallocate_probes.is_empty() {
+                    #[cfg(test)]
+                    let root = &self.root;
+                    let allocate_probe = |name: &str| -> Result<(), CandidateError> {
+                        probes::execute(engine, receipt, name, "create")?;
+                        #[cfg(test)]
+                        fault_pause(root, &receipt.run, "probe-after-allocation")?;
+                        Ok(())
+                    };
+                    std::thread::scope(|scope| {
+                        let probe_handle = scope.spawn(|| {
+                            let mut all = Vec::with_capacity(preallocate_probes.len());
+                            for probe_chunk in
+                                preallocate_probes.chunks(execution::MAX_WAVE_CONCURRENCY)
+                            {
+                                all.extend(run_scoped_batch(
+                                    "probe_preallocate",
+                                    probe_chunk,
+                                    |err| {
+                                        Err(error(
+                                            "graph_probe_storage",
+                                            format!(
+                                                "Probe preallocation worker spawn failed: {err}"
+                                            ),
+                                        ))
+                                    },
+                                    || {
+                                        Err(error(
+                                            "graph_probe_storage",
+                                            "Probe preallocation worker panicked.",
+                                        ))
+                                    },
+                                    |name| allocate_probe(name),
+                                ));
+                            }
+                            all
+                        });
+                        let outcomes = run_scoped_batch(
+                            "storage_create",
+                            chunk,
+                            |err| {
+                                Err(error(
+                                    "graph_resource_missing",
+                                    format!("Storage create worker spawn failed: {err}"),
+                                ))
+                            },
+                            || {
+                                Err(error(
+                                    "graph_resource_missing",
+                                    "Storage create worker panicked.",
+                                ))
+                            },
+                            |key| create_one(key),
+                        );
+                        let probe_outcomes = probe_handle.join().unwrap_or_else(|_| {
+                            vec![Err(error(
+                                "graph_probe_storage",
+                                "Probe preallocation worker panicked.",
+                            ))]
+                        });
+                        (outcomes, Some(probe_outcomes))
+                    })
+                } else {
+                    (
+                        run_scoped_batch(
+                            "storage_create",
+                            chunk,
+                            |err| {
+                                Err(error(
+                                    "graph_resource_missing",
+                                    format!("Storage create worker spawn failed: {err}"),
+                                ))
+                            },
+                            || {
+                                Err(error(
+                                    "graph_resource_missing",
+                                    "Storage create worker panicked.",
+                                ))
+                            },
+                            |key| create_one(key),
+                        ),
+                        None,
+                    )
+                };
                 for (key, outcome) in chunk.iter().zip(outcomes) {
                     match outcome {
                         Ok(id) => {
@@ -1717,8 +1807,27 @@ impl Session<'_, '_> {
                         }
                     }
                 }
+                if let Some(probe_outcomes) = probe_outcomes {
+                    for (name, outcome) in preallocate_probes.iter().zip(probe_outcomes) {
+                        match outcome {
+                            Ok(()) => {
+                                self.receipt
+                                    .probes
+                                    .get_mut(name)
+                                    .expect("fresh probe")
+                                    .phase = "allocated".into();
+                                probes_allocated = true;
+                            }
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if any_created {
+            if any_created || probes_allocated {
                 self.save()?;
             }
             if let Some(err) = first_error {
@@ -2218,7 +2327,9 @@ impl Driver for Session<'_, '_> {
                 if self.environments.contains_key(service) {
                     self.receipt.environment_attached = true;
                 }
-                if let Some(probe) = self.receipt.probes.get_mut(service) {
+                if let Some(probe) = self.receipt.probes.get_mut(service)
+                    && probe.phase == "reserved"
+                {
                     probe.phase = "allocation-intent".into();
                 }
             }
@@ -2389,7 +2500,11 @@ impl Driver for Session<'_, '_> {
                             }
                             Ok(())
                         };
-                        if receipt.probes.contains_key(service) {
+                        if receipt
+                            .probes
+                            .get(service)
+                            .is_some_and(|probe| probe.phase == "allocation-intent")
+                        {
                             overlap_pair(
                                 !engine.is_fixture_active(),
                                 inspect,
@@ -2631,22 +2746,29 @@ impl Driver for Session<'_, '_> {
                 let root = &self.root;
                 type StagedEnvOutcome =
                     Result<(super::environment::EnvironmentLease, String), CandidateError>;
+                let use_verified_stage = !self.engine.is_fixture_active();
                 let stage_one = |service: &str,
                                  resource_name: String,
                                  pending: super::environment::PendingEnvironment|
                  -> StagedEnvOutcome {
                     crate::timings::measure_candidate(crate::timings::Step::EnvStage, None, |_| {
-                        let lease = pending.stage_bound(
-                            guest,
-                            Some(super::environment_recovery::GraphBinding {
-                                run: run_id.clone(),
-                                container: resource_name,
-                            }),
-                        )?;
-                        #[cfg(test)]
-                        fault_pause(root, &run_id, "after-environment-stage")?;
-                        let path = lease.verified_path_with_guest(guest, service)?;
-                        Ok((lease, path))
+                        let binding = Some(super::environment_recovery::GraphBinding {
+                            run: run_id.clone(),
+                            container: resource_name,
+                        });
+                        if use_verified_stage {
+                            let (lease, path) =
+                                pending.stage_bound_verified(guest, service, binding)?;
+                            #[cfg(test)]
+                            fault_pause(root, &run_id, "after-environment-stage")?;
+                            Ok((lease, path))
+                        } else {
+                            let lease = pending.stage_bound(guest, binding)?;
+                            #[cfg(test)]
+                            fault_pause(root, &run_id, "after-environment-stage")?;
+                            let path = lease.verified_path_with_guest(guest, service)?;
+                            Ok((lease, path))
+                        }
                     })
                 };
                 let staged_results: Vec<(usize, &str, StagedEnvOutcome)> =
@@ -2886,10 +3008,18 @@ impl Driver for Session<'_, '_> {
             }
         }
         // Wave Commit 2: durably record confirmed fresh container IDs, `start-intent`,
-        // and `exec-intent` for every probed sibling in the wave in ONE atomic commit.
+        // and `exec-intent` for every probed sibling in the wave in ONE atomic commit,
+        // overlapping host fsync with read-only pre-start environment lease verification
+        // when live (checking commit durability first, then rechecking lease deadlines).
         let any_probed = services
             .iter()
             .any(|service| self.receipt.probes.contains_key(*service));
+        let leased_fresh: Vec<usize> = fresh_indices
+            .iter()
+            .copied()
+            .filter(|&idx| self.leases.contains_key(services[idx]))
+            .collect();
+        let mut lease_verified_during_commit = false;
         if !fresh_indices.is_empty() || any_probed {
             for &idx in &fresh_indices {
                 let service = services[idx];
@@ -2912,58 +3042,106 @@ impl Driver for Session<'_, '_> {
                     probe.phase = "exec-intent".into();
                 }
             }
-            self.save()?;
-            for &idx in &fresh_indices {
-                let key = format!("container:{}", services[idx]);
-                one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
-            }
-            #[cfg(test)]
-            self.fault_pause("wave-after-id-commit")?;
-        }
-        // Main-thread pre-start checks (lease path, startup verify once per wave, cancellation,
-        // and `startup.before_start` for fresh containers).
-        let leased_fresh: Vec<usize> = fresh_indices
-            .iter()
-            .copied()
-            .filter(|&idx| self.leases.contains_key(services[idx]))
-            .collect();
-        if leased_fresh.len() == 1 || self.engine.is_fixture_active() {
-            for idx in leased_fresh {
-                let service = services[idx];
-                let lease = &self.leases[service];
-                if let Err(err) = lease.verified_path_with_guest(self.engine.guest(), service) {
-                    return abort_single(services.len(), idx, err);
+            if !leased_fresh.is_empty() && !self.engine.is_fixture_active() {
+                let guest = self.engine.guest();
+                let leases = &self.leases;
+                let root = &self.root;
+                let receipt = &self.receipt;
+                let (save_res, verify_outcomes): (
+                    Result<(), CandidateError>,
+                    Vec<Result<(), CandidateError>>,
+                ) = std::thread::scope(|scope| {
+                    let verify_handles: Vec<_> = leased_fresh
+                        .iter()
+                        .map(|&idx| {
+                            let service = services[idx];
+                            let lease = &leases[service];
+                            scope.spawn(move || {
+                                lease.verified_path_with_guest(guest, service).map(|_| ())
+                            })
+                        })
+                        .collect();
+                    let save_res = state::write(&root.join("state.json"), receipt);
+                    let verify_outcomes = verify_handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_environment",
+                                    "Environment lease verification worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect();
+                    (save_res, verify_outcomes)
+                });
+                save_res?;
+                for &idx in &fresh_indices {
+                    let key = format!("container:{}", services[idx]);
+                    one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
                 }
+                #[cfg(test)]
+                self.fault_pause("wave-after-id-commit")?;
+                for (&idx, outcome) in leased_fresh.iter().zip(verify_outcomes) {
+                    if let Err(err) = outcome {
+                        return abort_single(services.len(), idx, err);
+                    }
+                    if let Err(err) = self.leases[services[idx]].check_deadline() {
+                        return abort_single(services.len(), idx, err);
+                    }
+                }
+                lease_verified_during_commit = true;
+            } else {
+                self.save()?;
+                for &idx in &fresh_indices {
+                    let key = format!("container:{}", services[idx]);
+                    one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
+                }
+                #[cfg(test)]
+                self.fault_pause("wave-after-id-commit")?;
             }
-        } else if leased_fresh.len() > 1 {
-            let guest = self.engine.guest();
-            let leases = &self.leases;
-            let outcomes: Vec<Result<(), CandidateError>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = leased_fresh
-                    .iter()
-                    .map(|&idx| {
-                        let service = services[idx];
-                        let lease = &leases[service];
-                        scope.spawn(move || {
-                            lease.verified_path_with_guest(guest, service).map(|_| ())
+        }
+        // Main-thread pre-start checks (lease path when not overlapped above, startup
+        // verify once per wave, cancellation, and `startup.before_start` for fresh containers).
+        if !lease_verified_during_commit {
+            if leased_fresh.len() == 1 || self.engine.is_fixture_active() {
+                for idx in leased_fresh {
+                    let service = services[idx];
+                    let lease = &self.leases[service];
+                    if let Err(err) = lease.verified_path_with_guest(self.engine.guest(), service) {
+                        return abort_single(services.len(), idx, err);
+                    }
+                }
+            } else if leased_fresh.len() > 1 {
+                let guest = self.engine.guest();
+                let leases = &self.leases;
+                let outcomes: Vec<Result<(), CandidateError>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = leased_fresh
+                        .iter()
+                        .map(|&idx| {
+                            let service = services[idx];
+                            let lease = &leases[service];
+                            scope.spawn(move || {
+                                lease.verified_path_with_guest(guest, service).map(|_| ())
+                            })
                         })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err(error(
-                                "graph_environment",
-                                "Environment lease verification worker panicked.",
-                            ))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_environment",
+                                    "Environment lease verification worker panicked.",
+                                ))
+                            })
                         })
-                    })
-                    .collect()
-            });
-            for (idx, outcome) in leased_fresh.into_iter().zip(outcomes) {
-                if let Err(err) = outcome {
-                    return abort_single(services.len(), idx, err);
+                        .collect()
+                });
+                for (idx, outcome) in leased_fresh.into_iter().zip(outcomes) {
+                    if let Err(err) = outcome {
+                        return abort_single(services.len(), idx, err);
+                    }
                 }
             }
         }
@@ -3715,27 +3893,31 @@ fn run_inputs(
         wrapped.insert(name.clone());
     }
     let expected_environment = if environments.is_empty() {
-        verify_images(
-            &engine,
-            &prepared.resources,
-            &mut prepared.configs,
-            &wrapped,
-            &file_owners,
-            Some(&mut prepared.default_health_cadence),
-        )?
+        crate::timings::measure_candidate(crate::timings::Step::ImageInspect, None, |_| {
+            verify_images(
+                &engine,
+                &prepared.resources,
+                &mut prepared.configs,
+                &wrapped,
+                &file_owners,
+                Some(&mut prepared.default_health_cadence),
+            )
+        })?
     } else {
         let (_, expected) = overlap_pair(
             !engine.is_fixture_active(),
             || super::environment::preflight_capacity(engine.guest(), environments.len()),
             || {
-                verify_images(
-                    &engine,
-                    &prepared.resources,
-                    &mut prepared.configs,
-                    &wrapped,
-                    &file_owners,
-                    Some(&mut prepared.default_health_cadence),
-                )
+                crate::timings::measure_candidate(crate::timings::Step::ImageInspect, None, |_| {
+                    verify_images(
+                        &engine,
+                        &prepared.resources,
+                        &mut prepared.configs,
+                        &wrapped,
+                        &file_owners,
+                        Some(&mut prepared.default_health_cadence),
+                    )
+                })
             },
             || {
                 error(
@@ -7804,6 +7986,73 @@ mod parallel_wave_review_tests {
                 assert_eq!(cleaned.phase, "stopped-data-retained");
                 assert!(stopped_ids.lock().unwrap().contains(&id_a));
                 assert!(containers.lock().unwrap().is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn record_start_wave_intent_preserves_preallocated_probes() {
+        let f = PortableFixture::new();
+        let probe_binary = format!("/storage/hack-native-http-probe/{}", "c".repeat(64));
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _body| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                panic!("unexpected engine call {method} {path}");
+            },
+            |_script, _args, _input| panic!("unexpected guest call"),
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                let mut session = make_wave_session(&f, engine, &["a", "b"]);
+                let probe_template = |allocation: &str, phase: &str| probes::Probe {
+                    config: HttpProbe {
+                        port: 8080,
+                        path: "/health".into(),
+                        interval_ms: 1000,
+                        timeout_ms: 1000,
+                        retries: 3,
+                        start_period_ms: 0,
+                        start_interval_ms: None,
+                        policy: None,
+                    },
+                    allocation: allocation.into(),
+                    generation: "d".repeat(32),
+                    binary: probe_binary.clone(),
+                    uid: 1000,
+                    gid: 1000,
+                    exec_id: None,
+                    started_ms: 0,
+                    phase: phase.into(),
+                    start_interval_argv: true,
+                };
+                // Service `a` was already pre-allocated during storage creation; service `b`
+                // remained `reserved`.
+                session
+                    .receipt
+                    .probes
+                    .insert("a".into(), probe_template(&"1".repeat(32), "allocated"));
+                session
+                    .receipt
+                    .probes
+                    .insert("b".into(), probe_template(&"2".repeat(32), "reserved"));
+                session.save().unwrap();
+
+                session.record_start_wave_intent(&["a", "b"]).unwrap();
+
+                assert_eq!(
+                    session.receipt.probes["a"].phase, "allocated",
+                    "pre-allocated probe must stay allocated and skip duplicate create"
+                );
+                assert_eq!(
+                    session.receipt.probes["b"].phase, "allocation-intent",
+                    "reserved probe must advance to allocation-intent"
+                );
+                let persisted: Receipt =
+                    serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap()).unwrap();
+                assert_eq!(persisted.probes["a"].phase, "allocated");
+                assert_eq!(persisted.probes["b"].phase, "allocation-intent");
             },
         );
     }

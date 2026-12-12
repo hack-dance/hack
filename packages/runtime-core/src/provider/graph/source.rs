@@ -2,7 +2,6 @@
 //! Replay verifies a fresh compatible acknowledgement but retains baseline cache identity.
 use super::*;
 use crate::project::{PlanData, snapshot::ContentRevision};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,10 +59,30 @@ fn mounts(plan: &PlanData) -> impl Iterator<Item = &project::MountPlan> {
         .filter(|m| m.kind == "bind")
 }
 
+const VERIFY_SHARED_PATHS: &str = r#"set -eu
+mountpoint=$1
+shift
+test "$(findmnt -n -o FSTYPE --mountpoint "$mountpoint")" = virtiofs
+case ",$(findmnt -n -o OPTIONS --mountpoint "$mountpoint")," in *,rw,*) ;; *) exit 1;; esac
+for path in "$@"; do
+ test "$(realpath -e -- "$path")" = "$path"
+ test -f "$path" || test -d "$path"
+done"#;
+
 fn shared_paths(
     engine: &Engine<'_>,
     plan: &PlanData,
     share: &super::super::ProjectShareIntent,
+) -> Result<BTreeMap<String, String>, CandidateError> {
+    shared_paths_with(plan, share, |script, args| {
+        engine.guest().execute(script, args, None).map(|_| ())
+    })
+}
+
+fn shared_paths_with(
+    plan: &PlanData,
+    share: &super::super::ProjectShareIntent,
+    mut execute: impl FnMut(&str, &[&str]) -> Result<(), CandidateError>,
 ) -> Result<BTreeMap<String, String>, CandidateError> {
     share.validate()?;
     if share.project != plan.source {
@@ -73,6 +92,8 @@ fn shared_paths(
         ));
     }
     let mut selected = BTreeMap::new();
+    let mut unique_paths = Vec::new();
+    let mut seen_paths = BTreeSet::new();
     for (service, mount) in plan
         .services
         .iter()
@@ -92,19 +113,24 @@ fn shared_paths(
             )
             .with_service(service)
         })?;
-        engine.guest().execute(
-            "set -eu; test \"$(realpath -e -- \"$1\")\" = \"$1\"; test -f \"$1\" || test -d \"$1\"",
-            &[&path],
-            None,
-        )?;
+        if seen_paths.insert(path.clone()) {
+            unique_paths.push(path.clone());
+        }
         selected.insert(mount.source.clone(), path);
     }
-    verify_shared_mount(engine, share)?;
+    let mut args = Vec::with_capacity(1 + unique_paths.len());
+    args.push(share.guest_path.as_str());
+    for path in &unique_paths {
+        args.push(path.as_str());
+    }
+    execute(VERIFY_SHARED_PATHS, &args)?;
     Ok(selected)
 }
 
+#[cfg(any(target_os = "macos", feature = "native-config-plan"))]
 const VERIFY_SHARED_MOUNT: &str = "set -eu; test \"$(findmnt -n -o FSTYPE --mountpoint \"$1\")\" = virtiofs; case \",$(findmnt -n -o OPTIONS --mountpoint \"$1\"),\" in *,rw,*) ;; *) exit 1;; esac";
 
+#[cfg(any(target_os = "macos", feature = "native-config-plan"))]
 pub(super) fn verify_shared_mount(
     engine: &Engine<'_>,
     share: &super::super::ProjectShareIntent,
@@ -252,8 +278,8 @@ pub(super) fn prepare_mode(
                 "Runtime has no approved project share for this project root.",
             )
         })?;
-    let selected = shared_paths(engine, plan, share)?;
-    let (manifest, archive_sha256) = if let Some(revision) = revision {
+    let (selected, manifest, archive_sha256) = if let Some(revision) = revision {
+        let selected = shared_paths(engine, plan, share)?;
         let publication =
             super::super::source_transfer::load(candidate, &plan.namespace, revision)?;
         super::super::source_transfer::verify_published(engine.guest(), &publication)?;
@@ -273,13 +299,25 @@ pub(super) fn prepare_mode(
                 "Published cache baseline no longer matches project contents; publish a fresh review before starting.",
             ));
         }
-        (publication.manifest, publication.archive_sha256)
+        (selected, publication.manifest, publication.archive_sha256)
     } else {
-        let snapshot = project::snapshot::capture_plan(plan)?;
-        (
-            snapshot.receipt().clone(),
-            format!("{:x}", crate::Hex(Sha256::digest(snapshot.archive()?))),
-        )
+        let capture = || -> Result<(ContentRevision, String), CandidateError> {
+            let snapshot = project::snapshot::capture_plan(plan)?;
+            let archive_sha256 = snapshot.archive_sha256()?;
+            Ok((snapshot.receipt().clone(), archive_sha256))
+        };
+        let (selected, (manifest, archive_sha256)) = overlap_pair(
+            !engine.is_fixture_active(),
+            || shared_paths(engine, plan, share),
+            capture,
+            || {
+                error(
+                    "graph_shared_source",
+                    "Shared source capture worker panicked.",
+                )
+            },
+        )?;
+        (selected, manifest, archive_sha256)
     };
     Ok(Some(Inputs {
         current_manifest: None,
@@ -1239,5 +1277,61 @@ mod tests {
         let mut invalid = binding;
         invalid.shared = None;
         assert!(!invalid.valid());
+    }
+
+    #[test]
+    fn shared_paths_deduplicates_bind_sources_and_runs_single_guest_exec() {
+        let fixture = super::super::tests::Fixture::new();
+        let home = super::super::tests::Fixture::new();
+        let candidate = Candidate::discover(&home.0).unwrap();
+        fs::create_dir(fixture.0.join("src")).unwrap();
+        fs::write(fixture.0.join("src/index.js"), "console.log('ok')").unwrap();
+        fs::write(
+            fixture.0.join("compose.yaml"),
+            format!(
+                "services:\n  api:\n    image: sha256:{0}\n    read_only: true\n    network_mode: none\n    volumes: ['.:/app:ro']\n  worker:\n    image: sha256:{0}\n    read_only: true\n    network_mode: none\n    volumes: ['.:/app:ro', './src:/src:ro']\n  web:\n    image: sha256:{0}\n    read_only: true\n    network_mode: none\n    volumes: ['./src:/src:ro']\n",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        let review = project::plan(
+            &candidate,
+            PlanOptions {
+                branch: None,
+                project: &fixture.0,
+                compose_file: Path::new("compose.yaml"),
+                profiles: &[],
+            },
+        )
+        .unwrap();
+        let share = super::super::super::ProjectShareIntent::approve(&fixture.0, true).unwrap();
+        let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+        let selected = shared_paths_with(&review.plan, &share, |script, args| {
+            calls.push((
+                script.to_owned(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "shared_paths must verify mount and all unique bind sources in one guest exec"
+        );
+        assert_eq!(calls[0].0, VERIFY_SHARED_PATHS);
+        assert_eq!(
+            calls[0].1,
+            vec![
+                share.guest_path.clone(),
+                share.guest_path.clone(),
+                format!("{}/src", share.guest_path),
+            ]
+        );
+        assert_eq!(selected.get("."), Some(&share.guest_path));
+        assert_eq!(
+            selected.get("src"),
+            Some(&format!("{}/src", share.guest_path))
+        );
     }
 }

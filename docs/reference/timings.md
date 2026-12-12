@@ -162,7 +162,10 @@ also records owner launch, acceptance and result preparation. These phases
 can overlap runtime request spans.
 
 The foreground graph owner emits `graph.owner.input` and, for normalized
-inputs, `graph.owner.configure` before entering the graph. It completes
+inputs, `graph.owner.configure` before entering the graph. Before starting
+service waves, a restore emits `graph.source.prepare` (shared-path verification
+and source-revision capture), `image.inspect` (image verification), and
+`graph.create.resources` (network/volume creation and probe preallocation). It completes
 `graph.owner.startup` on the timing descriptor before flushing the ready
 reply. This lets the launcher collect startup work while the owner remains
 alive. Between `services.ready` and that reply, `graph.ready.commit` covers

@@ -41,6 +41,7 @@ fn fake_engine(
     web_id: String,
     web: Rc<RefCell<Value>>,
     effects: Effects,
+    stop_fails: bool,
 ) -> impl FnMut(Method, &str, Option<&Value>) -> Result<Value, CandidateError> + use<> {
     let inspect_image = format!("/v1.53/images/{image}/json");
     let inspect_web = format!("/v1.53/containers/{web_id}/json");
@@ -56,6 +57,12 @@ fn fake_engine(
         (Method::GET, path) if path == inspect_web => Ok(web.borrow().clone()),
         (Method::POST, path) if path.starts_with(&stop_web) => {
             effects.borrow_mut().push("stop".into());
+            if stop_fails {
+                return Err(CandidateError::new(
+                    "engine_rejected",
+                    "Fixture engine refused the stop.",
+                ));
+            }
             assert_eq!(web.borrow()["State"]["Running"], true);
             web.borrow_mut()["State"] = state("exited", false, 0, 143);
             Ok(Value::Null)
@@ -92,6 +99,8 @@ enum Case {
     ComposeChanged,
     /// The service is paused (a sleeping graph's container state).
     Paused,
+    /// The engine refuses the stop after the journal: never a refusal.
+    StopFails,
 }
 
 #[test]
@@ -117,6 +126,11 @@ fn changed_compose_input_refuses_before_any_effect() {
 #[test]
 fn a_paused_service_refuses_before_any_effect() {
     restart_case(Case::Paused);
+}
+
+#[test]
+fn a_stop_failure_after_the_journal_is_a_failure_and_never_resumes() {
+    restart_case(Case::StopFails);
 }
 
 fn restart_case(case: Case) {
@@ -215,6 +229,7 @@ fn restart_case(case: Case) {
             web_id.clone(),
             Rc::clone(&web_inspection),
             Rc::clone(&effects),
+            case == Case::StopFails,
         ),
         move |script, args, input| {
             assert!(input.is_none());
@@ -365,6 +380,22 @@ fn restart_case(case: Case) {
     );
     let (result, unchanged_state, digest_kept) = outcome;
 
+    if case == Case::StopFails {
+        let error = result.err().expect("failed");
+        // After the journal a failure keeps its own code: the CLI must not
+        // fall back to a full restart, and nothing was started again.
+        assert_ne!(error.code, restart_in_place::REFUSED);
+        assert!(!effects.borrow().iter().any(|effect| effect == "start"));
+        assert!(effects.borrow().iter().any(|effect| effect == "stop"));
+        // The journal was durable before the stop was requested.
+        assert!(writes.iter().any(|bytes| {
+            serde_json::from_slice::<graph::Receipt>(bytes)
+                .is_ok_and(|state| state.extending == BTreeSet::from(["web".into()]))
+        }));
+        let _ = unchanged_state;
+        assert!(digest_kept);
+        return;
+    }
     if case != Case::Unchanged {
         let error = result.err().expect("refused");
         assert_eq!(error.code, restart_in_place::REFUSED, "{case:?}");

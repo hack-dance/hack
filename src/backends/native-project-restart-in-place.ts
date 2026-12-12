@@ -68,6 +68,60 @@ const DEFAULTS = {
   pending: loadNativeRestartIntent,
 };
 
+/** The detached run an in-place restart may select, or none (full restart). */
+async function selectInPlaceRun(opts: {
+  readonly scope: NativeProjectRunScope;
+  readonly envName?: string | null;
+  readonly profiles?: readonly string[];
+  readonly deps: typeof DEFAULTS;
+}): Promise<NativeProjectRun | undefined> {
+  // A pending restart is resumed by the full path, as before.
+  if (await opts.deps.pending(opts.scope)) {
+    return undefined;
+  }
+  const run = await opts.deps.load(opts.scope);
+  if (!run || run.detached !== true) {
+    return undefined;
+  }
+  try {
+    nativeRestartSelection({
+      run,
+      envName: opts.envName,
+      profiles: opts.profiles,
+    });
+  } catch {
+    // The full restart reports a changed selection itself.
+    return undefined;
+  }
+  return run;
+}
+
+/**
+ * What a failed attempt means: `fallback` only when nothing was sent (and no
+ * stop was requested) or the owner refused before any effect; `exit` for a
+ * stop request that came before dispatch; otherwise the error stands.
+ */
+function classifyInPlaceFailure(opts: {
+  readonly error: unknown;
+  readonly dispatched: boolean;
+  readonly aborted: boolean;
+}): "fallback" | "exit" | "throw" {
+  const { error, dispatched, aborted } = opts;
+  const stopRequested =
+    aborted ||
+    error instanceof NativeStartupCanceledError ||
+    (error instanceof NativeRuntimeRequestError &&
+      error.stopSignal !== undefined);
+  if (stopRequested) {
+    // Nothing was sent: the graph is unchanged and still running.
+    return !dispatched && aborted ? "exit" : "throw";
+  }
+  if (error instanceof NativeInPlaceRestartIneligibleError || !dispatched) {
+    return "fallback";
+  }
+  return "throw";
+}
+
 /**
  * Stop handling is installed before the restart lock is taken: the lock is a
  * directory, so a default-terminated process would leave it held. A stop
@@ -97,22 +151,8 @@ export async function tryNativeInPlaceRestart(opts: {
       if (stop.signal.aborted) {
         return stop.interruptedExit();
       }
-      // A pending restart is resumed by the full path, as before.
-      if (await deps.pending(opts.scope)) {
-        return undefined;
-      }
-      const run = await deps.load(opts.scope);
-      if (!run || run.detached !== true) {
-        return undefined;
-      }
-      try {
-        nativeRestartSelection({
-          run,
-          envName: opts.envName,
-          profiles: opts.profiles,
-        });
-      } catch {
-        // The full restart reports a changed selection itself.
+      const run = await selectInPlaceRun({ ...opts, deps });
+      if (!run) {
         return undefined;
       }
       let dispatched = false;
@@ -129,22 +169,15 @@ export async function tryNativeInPlaceRestart(opts: {
           onApplied: () => endTiming?.(),
         });
       } catch (error) {
-        const stopRequested =
-          stop.signal.aborted ||
-          error instanceof NativeStartupCanceledError ||
-          (error instanceof NativeRuntimeRequestError &&
-            error.stopSignal !== undefined);
-        if (stopRequested) {
-          if (!dispatched && stop.signal.aborted) {
-            // Nothing was sent: the graph is unchanged and still running.
-            return stop.interruptedExit();
-          }
-          throw error;
+        const outcome = classifyInPlaceFailure({
+          error,
+          dispatched,
+          aborted: stop.signal.aborted,
+        });
+        if (outcome === "exit") {
+          return stop.interruptedExit();
         }
-        if (error instanceof NativeInPlaceRestartIneligibleError) {
-          return undefined;
-        }
-        if (!dispatched) {
+        if (outcome === "fallback") {
           return undefined;
         }
         throw error;

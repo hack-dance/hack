@@ -283,6 +283,18 @@ pub fn service_exec_pinned_with_environment(
     service_exec_pinned_inner(candidate, options, Some(managed), &|| Ok(()))
 }
 
+/// Caller-pinned service exec with fresh private environment values and a
+/// caller-liveness check evaluated before and during lease acquisition and at
+/// the final pre-effect boundary before command dispatch.
+pub fn service_exec_pinned_with_environment_checked(
+    candidate: &Candidate,
+    options: PinnedServiceExecOptions<'_>,
+    managed: &super::super::managed_environment::Managed,
+    live: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<ServiceExecResult, CandidateError> {
+    service_exec_pinned_inner(candidate, options, Some(managed), live)
+}
+
 fn service_exec_pinned_inner(
     candidate: &Candidate,
     options: PinnedServiceExecOptions<'_>,

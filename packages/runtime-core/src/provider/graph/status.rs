@@ -71,10 +71,114 @@ fn reports_startup_ports(phase: &str) -> bool {
     matches!(phase, "preparing" | "restoring" | STARTED_OBSERVED)
 }
 
+/// Receipt phases whose presentation cross-checks the live foreground owner.
+/// A warming run (`started-observed`) is never contacted while its owner is
+/// still in its start loop.
+#[cfg(any(target_os = "macos", test))]
+fn cross_checks_owner(phase: &str) -> bool {
+    matches!(
+        phase,
+        "ready-observed" | SLEEPING | SLEEP_INTENT | WAKE_INTENT
+    )
+}
+
+#[cfg(target_os = "macos")]
+const OWNER_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OwnerStatusOutcome {
+    Value { value: Value },
+    Error,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Serialize)]
+pub struct StatusWithOwner {
+    #[serde(flatten)]
+    pub snapshot: Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_status: Option<OwnerStatusOutcome>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn precheck_should_probe_owner(candidate: &Candidate, run: &str) -> bool {
+    let Ok(root) = directory(candidate, run) else {
+        return false;
+    };
+    if state::check_private_directory(&root).is_err() {
+        return false;
+    }
+    state::read::<Receipt>(&root.join("state.json"))
+        .is_ok_and(|receipt| receipt.relay_startup.is_some() && cross_checks_owner(&receipt.phase))
+}
+
 #[cfg(target_os = "macos")]
 pub fn inspect(candidate: &Candidate, run: &str) -> Result<Snapshot, CandidateError> {
     let observer = super::super::engine::Observer::connect(candidate)?;
     inspect_with(candidate, run, &observer)
+}
+
+/// Combined lease-free status and foreground owner check for `hack ps` and
+/// `hack exec` readiness/identity checks. Runs the owner socket query
+/// concurrently with container observation only when the committed receipt is
+/// already ready or sleeping (never touching a warming owner), and preserves
+/// `inspect`'s exact error precedence.
+#[cfg(target_os = "macos")]
+pub fn inspect_with_owner(
+    candidate: &Candidate,
+    run: &str,
+) -> Result<StatusWithOwner, CandidateError> {
+    inspect_with_owner_inner(
+        candidate,
+        run,
+        || inspect(candidate, run),
+        || foreground::request_status_bounded(candidate, run, OWNER_STATUS_TIMEOUT),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn inspect_with_owner_inner(
+    candidate: &Candidate,
+    run: &str,
+    inspect_snapshot: impl FnOnce() -> Result<Snapshot, CandidateError>,
+    owner_probe: impl Fn() -> Result<Value, CandidateError> + Sync,
+) -> Result<StatusWithOwner, CandidateError> {
+    let should_probe = precheck_should_probe_owner(candidate, run);
+    let (snapshot_result, probed_owner) = if should_probe {
+        std::thread::scope(|scope| {
+            let owner_handle = scope.spawn(&owner_probe);
+            // Keep container inspection on the calling thread so thread-local
+            // engine fixtures and caller-thread assumptions hold unchanged.
+            let snapshot_result = inspect_snapshot();
+            let owner_outcome = match owner_handle.join() {
+                Ok(Ok(value)) => OwnerStatusOutcome::Value { value },
+                Ok(Err(_)) | Err(_) => OwnerStatusOutcome::Error,
+            };
+            (snapshot_result, Some(owner_outcome))
+        })
+    } else {
+        (inspect_snapshot(), None)
+    };
+    let snapshot = snapshot_result?;
+    let needs_owner =
+        snapshot.receipt.relay_startup.is_some() && cross_checks_owner(&snapshot.receipt.phase);
+    let owner_status = if needs_owner {
+        Some(match probed_owner {
+            Some(outcome) => outcome,
+            None => match owner_probe() {
+                Ok(value) => OwnerStatusOutcome::Value { value },
+                Err(_) => OwnerStatusOutcome::Error,
+            },
+        })
+    } else {
+        None
+    };
+    Ok(StatusWithOwner {
+        snapshot,
+        owner_status,
+    })
 }
 
 fn inspect_with(
@@ -315,5 +419,134 @@ mod tests {
                 "graph_status_changed"
             );
         }
+    }
+
+    #[test]
+    fn cross_checks_owner_only_on_ready_or_sleeping_phases() {
+        for phase in ["ready-observed", "sleeping", "sleep-intent", "wake-intent"] {
+            assert!(cross_checks_owner(phase), "{phase}");
+        }
+        for phase in [
+            "preparing",
+            "restoring",
+            "started-observed",
+            "failed-retained",
+            "stopped-data-retained",
+            "cleanup-intent",
+        ] {
+            assert!(!cross_checks_owner(phase), "{phase}");
+        }
+    }
+
+    #[test]
+    fn inspect_with_owner_never_contacts_warming_or_non_foreground_owner() {
+        let (_fixture, candidate, mut receipt, root) = fixture();
+        let read = Read {
+            receipt: &receipt,
+            during: &|| {},
+        };
+        let calls = AtomicUsize::new(0);
+        // Non-foreground receipt (relay_startup == None) never contacts owner.
+        let non_fg = inspect_with_owner_inner(
+            &candidate,
+            &receipt.run,
+            || inspect_with(&candidate, &receipt.run, &read),
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"ok": true}))
+            },
+        )
+        .unwrap();
+        assert!(non_fg.owner_status.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        // Foreground warming receipt (`started-observed`) must never contact owner.
+        receipt.relay_startup = Some(startup::Startup {
+            control_only: true,
+            guest_root: None,
+            control_root: PathBuf::from("/tmp/ctrl"),
+            control_generation: None,
+            artifact: "0".repeat(64),
+            services: BTreeMap::new(),
+        });
+        receipt.set_phase(STARTED_OBSERVED);
+        receipt.started_from = Some("preparing".into());
+        state::write(&root.join("state.json"), &receipt).unwrap();
+        let read = Read {
+            receipt: &receipt,
+            during: &|| {},
+        };
+        let warming = inspect_with_owner_inner(
+            &candidate,
+            &receipt.run,
+            || inspect_with(&candidate, &receipt.run, &read),
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"ok": true}))
+            },
+        )
+        .unwrap();
+        assert!(warming.owner_status.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn inspect_with_owner_returns_value_or_error_and_preserves_inspect_error_precedence() {
+        let (_fixture, candidate, mut receipt, root) = fixture();
+        receipt.relay_startup = Some(startup::Startup {
+            control_only: true,
+            guest_root: None,
+            control_root: PathBuf::from("/tmp/ctrl"),
+            control_generation: None,
+            artifact: "0".repeat(64),
+            services: BTreeMap::new(),
+        });
+        receipt.set_phase("ready-observed");
+        state::write(&root.join("state.json"), &receipt).unwrap();
+
+        let read = Read {
+            receipt: &receipt,
+            during: &|| {},
+        };
+        let calls = AtomicUsize::new(0);
+        let ok = inspect_with_owner_inner(
+            &candidate,
+            &receipt.run,
+            || inspect_with(&candidate, &receipt.run, &read),
+            || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"ok": true, "run": receipt.run, "foreground_alive": true}))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let encoded = serde_json::to_value(&ok).unwrap();
+        assert_eq!(encoded["receipt"]["phase"], "ready-observed");
+        assert_eq!(encoded["owner_status"]["kind"], "value");
+        assert_eq!(encoded["owner_status"]["value"]["foreground_alive"], true);
+
+        // Owner failure encodes as Error without failing snapshot observation.
+        let owner_err = inspect_with_owner_inner(
+            &candidate,
+            &receipt.run,
+            || inspect_with(&candidate, &receipt.run, &read),
+            || Err(error("owner_unavailable", "missing")),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&owner_err).unwrap()["owner_status"],
+            json!({"kind": "error"})
+        );
+
+        // Snapshot error takes precedence even when owner probe succeeded.
+        let changed_err = inspect_with_owner_inner(
+            &candidate,
+            &receipt.run,
+            || Err(changed()),
+            || Ok(json!({"ok": true})),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(changed_err.code, "graph_status_changed");
     }
 }

@@ -47,6 +47,7 @@ mod client;
 pub mod frame;
 
 use crate::CandidateError;
+use base64::Engine as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -59,6 +60,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 pub use client::call;
 pub use frame::CONTROL_FRAME_LIMIT;
@@ -97,6 +99,7 @@ const OPS: &[&str] = &[
     "runtime.admit_images",
     "image.ensure_warm",
     "graph.status",
+    "graph.status_with_owner",
     "graph.observe",
     "graph.owner_status",
     "runtime.setup_inspect",
@@ -109,6 +112,7 @@ const OPS: &[&str] = &[
     "graph.refresh_dependencies",
     "graph.run_selection",
     "graph.exec",
+    "graph.exec_private",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -129,6 +133,7 @@ const OPS: &[&str] = &[
     "runtime.admit_images",
     "image.ensure_warm",
     "graph.status",
+    "graph.status_with_owner",
     "graph.observe",
     "graph.owner_status",
     "runtime.setup_inspect",
@@ -141,6 +146,7 @@ const OPS: &[&str] = &[
     "graph.refresh_dependencies",
     "graph.run_selection",
     "graph.exec",
+    "graph.exec_private",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -1361,7 +1367,7 @@ fn session(shared: &Shared, mut stream: UnixStream) {
     let mut greeted = false;
     loop {
         let body = match frame::read(&mut stream, SESSION_IDLE, CONTROL_FRAME_LIMIT) {
-            Ok(body) => body,
+            Ok(body) => Zeroizing::new(body),
             Err(frame::FrameError::TooLarge(_)) => {
                 if let Some(_reply) = reserve_reply(shared) {
                     let _ = reply(
@@ -1432,13 +1438,13 @@ fn answer(
     {
         return Err(("E_BAD_FRAME", "Request id or session out of bounds."));
     }
-    if request.has_private {
+    let (name, version) = request.op.split_once('@').unwrap_or((&request.op, "1"));
+    if request.has_private && name != "graph.exec_private" {
         return Err((
             "E_PRIVATE_REFUSED",
             "This operation takes no private input.",
         ));
     }
-    let (name, version) = request.op.split_once('@').unwrap_or((&request.op, "1"));
     if !OPS.contains(&name) {
         return Err(("E_UNKNOWN_OP", "Unknown operation."));
     }
@@ -1489,6 +1495,21 @@ fn answer(
             #[cfg(target_os = "macos")]
             {
                 encode_result(crate::provider::graph::status::inspect(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.status_with_owner" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::status::inspect_with_owner(
+                    candidate, run_id,
+                ))
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1554,6 +1575,15 @@ fn answer(
         }
         "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
         "graph.exec" => graph_exec_rpc(shared, raw_body, &request.args, stream),
+        "graph.exec_private" => {
+            if !request.has_private {
+                return Err((
+                    "E_BAD_REQUEST",
+                    "graph.exec_private requires private environment input.",
+                ));
+            }
+            graph_exec_private_rpc(shared, raw_body, &request.args, stream)
+        }
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
         "graph.sleep" => {
             let run_id = parse_run_id(&request.args)?;
@@ -2522,7 +2552,7 @@ fn graph_source_compatibility_rpc(shared: &Shared, args: &Value) -> Result<Value
 
 pub(super) fn response_frame_limit(op: &str) -> usize {
     let name = op.split_once('@').map_or(op, |(name, _)| name);
-    if name == "graph.exec" {
+    if matches!(name, "graph.exec" | "graph.exec_private") {
         frame::EXEC_RESPONSE_FRAME_LIMIT
     } else {
         CONTROL_FRAME_LIMIT
@@ -2632,29 +2662,25 @@ struct GraphExecArgs {
     report_lease_wait: bool,
 }
 
-fn graph_exec_rpc(
-    shared: &Shared,
-    raw_body: &[u8],
-    args: &Value,
-    stream: &UnixStream,
-) -> Result<Value, Refusal> {
-    if !args.is_object() {
-        return Err((
-            "E_BAD_REQUEST",
-            "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
-        ));
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphExecPrivateInput {
+    environment_stdin_base64: String,
+}
+
+impl Drop for GraphExecPrivateInput {
+    fn drop(&mut self) {
+        self.environment_stdin_base64.zeroize();
     }
-    // Deserialize `args` directly from the original wire bytes so duplicate keys
-    // inside the args object (such as repeated pins or argv) are rejected before
-    // any serde_json::Value map normalization could collapse them.
-    let parsed: GraphExecArgs = serde_json::from_slice::<TypedArgsEnvelope<GraphExecArgs>>(raw_body)
-        .map(|envelope| envelope.args)
-        .map_err(|_| {
-            (
-                "E_BAD_REQUEST",
-                "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
-            )
-        })?;
+}
+
+#[derive(Deserialize)]
+struct GraphExecPrivateEnvelope {
+    args: GraphExecArgs,
+    private: GraphExecPrivateInput,
+}
+
+fn validate_graph_exec_args(parsed: &GraphExecArgs) -> Result<(&str, u64), Refusal> {
     let run_id = validate_run_id_str(&parsed.run_id)?;
     if !is_valid_service_name(&parsed.service) {
         return Err(("E_BAD_REQUEST", "graph.exec requires a valid service name."));
@@ -2697,6 +2723,33 @@ fn graph_exec_rpc(
             "graph.exec workdir must be an absolute path within bounds.",
         ));
     }
+    Ok((run_id, seconds))
+}
+
+fn graph_exec_rpc(
+    shared: &Shared,
+    raw_body: &[u8],
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    if !args.is_object() {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+        ));
+    }
+    // Deserialize `args` directly from the original wire bytes so duplicate keys
+    // inside the args object (such as repeated pins or argv) are rejected before
+    // any serde_json::Value map normalization could collapse them.
+    let parsed: GraphExecArgs = serde_json::from_slice::<TypedArgsEnvelope<GraphExecArgs>>(raw_body)
+        .map(|envelope| envelope.args)
+        .map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+            )
+        })?;
+    let (run_id, seconds) = validate_graph_exec_args(&parsed)?;
     let candidate = require_candidate(shared)?;
     let client_live = || {
         if peer_disconnected(stream) {
@@ -2721,6 +2774,75 @@ fn graph_exec_rpc(
                 workdir: parsed.workdir.as_deref(),
                 timeout: Duration::from_secs(seconds),
             },
+            &client_live,
+        )
+    })
+}
+
+fn graph_exec_private_rpc(
+    shared: &Shared,
+    raw_body: &[u8],
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    let received_at = Instant::now();
+    if !args.is_object() {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec_private requires run_id, service, expect_plan, expect_container, expect_generation, argv, and private input.",
+        ));
+    }
+    let envelope: GraphExecPrivateEnvelope = serde_json::from_slice(raw_body).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.exec_private requires valid args and private.environment_stdin_base64.",
+        )
+    })?;
+    let (run_id, seconds) = validate_graph_exec_args(&envelope.args)?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(envelope.private.environment_stdin_base64.as_bytes())
+        .map(Zeroizing::new)
+        .map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "graph.exec_private requires valid base64 private environment input.",
+            )
+        })?;
+    let candidate = require_candidate(shared)?;
+    let managed = match crate::provider::managed_environment::receive_service_exec_bytes(
+        &decoded,
+        &envelope.args.expect_plan,
+        run_id,
+        received_at,
+    ) {
+        Ok(managed) => managed,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    drop(decoded);
+    let client_live = || {
+        if peer_disconnected(stream) {
+            Err(CandidateError::new(
+                "service_client_disconnected",
+                "Service client disconnected before graph.exec began.",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    encode_lease_read(envelope.args.report_lease_wait, || {
+        crate::provider::graph::service_exec_pinned_with_environment_checked(
+            candidate,
+            crate::provider::graph::PinnedServiceExecOptions {
+                run: run_id,
+                service: &envelope.args.service,
+                expected_plan: &envelope.args.expect_plan,
+                expected_container: &envelope.args.expect_container,
+                expected_generation: &envelope.args.expect_generation,
+                argv: &envelope.args.argv,
+                workdir: envelope.args.workdir.as_deref(),
+                timeout: Duration::from_secs(seconds),
+            },
+            &managed,
             &client_live,
         )
     })

@@ -8,7 +8,8 @@ mod service_exec;
 pub use service_exec::{
     PinnedServiceExecOptions, ServiceExecOptions, ServiceExecResult, service_exec,
     service_exec_generation, service_exec_pinned, service_exec_pinned_checked,
-    service_exec_pinned_with_environment, service_exec_with_environment,
+    service_exec_pinned_with_environment, service_exec_pinned_with_environment_checked,
+    service_exec_with_environment,
 };
 mod sleep;
 use sleep::{SLEEP_INTENT, SLEEPING, WAKE_INTENT};

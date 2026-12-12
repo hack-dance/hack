@@ -41,7 +41,7 @@ fn fake_engine(
     web_id: String,
     web: Rc<RefCell<Value>>,
     effects: Effects,
-    stop_fails: bool,
+    case: Case,
 ) -> impl FnMut(Method, &str, Option<&Value>) -> Result<Value, CandidateError> + use<> {
     let inspect_image = format!("/v1.53/images/{image}/json");
     let inspect_web = format!("/v1.53/containers/{web_id}/json");
@@ -57,7 +57,7 @@ fn fake_engine(
         (Method::GET, path) if path == inspect_web => Ok(web.borrow().clone()),
         (Method::POST, path) if path.starts_with(&stop_web) => {
             effects.borrow_mut().push("stop".into());
-            if stop_fails {
+            if case == Case::StopFails {
                 return Err(CandidateError::new(
                     "engine_rejected",
                     "Fixture engine refused the stop.",
@@ -70,7 +70,18 @@ fn fake_engine(
         (Method::POST, path) if path == start_web => {
             effects.borrow_mut().push("start".into());
             assert_eq!(web.borrow()["State"]["Status"], "exited");
-            web.borrow_mut()["State"] = state("running", true, 9, 0);
+            if case == Case::StartFails {
+                return Err(CandidateError::new(
+                    "engine_rejected",
+                    "Fixture engine refused the start.",
+                ));
+            }
+            let mut running = state("running", true, 9, 0);
+            if case == Case::SlowHealth {
+                // The resumed service never reports healthy within the budget.
+                running["Health"] = json!({"Status": "starting"});
+            }
+            web.borrow_mut()["State"] = running;
             Ok(Value::Null)
         }
         (method, path) => {
@@ -99,8 +110,14 @@ enum Case {
     ComposeChanged,
     /// The service is paused (a sleeping graph's container state).
     Paused,
-    /// The engine refuses the stop after the journal: never a refusal.
+    /// The engine refuses the stop after the journal, and again in the
+    /// rollback: an uncertain rollback keeps the journal for `hack down`.
     StopFails,
+    /// The engine refuses the resumed start (partial resume): the rollback
+    /// leaves the service stopped and clears the journal.
+    StartFails,
+    /// The resumed service stays `starting` past the start budget.
+    SlowHealth,
 }
 
 #[test]
@@ -133,13 +150,33 @@ fn a_stop_failure_after_the_journal_is_a_failure_and_never_resumes() {
     restart_case(Case::StopFails);
 }
 
+#[test]
+fn a_failed_resume_rolls_back_to_stopped_and_is_never_a_refusal() {
+    restart_case(Case::StartFails);
+}
+
+#[test]
+fn a_service_slower_than_the_start_budget_fails_and_rolls_back() {
+    restart_case(Case::SlowHealth);
+}
+
 fn restart_case(case: Case) {
     let (_home, candidate, run) = fixture();
     let fixture = graph::tests::Fixture::new();
     let project = &fixture.0;
     let file = Path::new("compose.yaml");
     let image = format!("sha256:{}", "c".repeat(64));
-    let web = json!({"image":image,"network_mode":"none","volumes":["./src:/app:ro"]});
+    let web = if case == Case::SlowHealth {
+        json!({"image":image,"network_mode":"none","volumes":["./src:/app:ro"],
+            "healthcheck":{"test":["CMD","true"],"interval":"1s"}})
+    } else {
+        json!({"image":image,"network_mode":"none","volumes":["./src:/app:ro"]})
+    };
+    let goal = if case == Case::SlowHealth {
+        Condition::Healthy
+    } else {
+        Condition::Started
+    };
     let old = json!({"services":{"web":web}}).to_string();
     fs::create_dir(project.join("src")).unwrap();
     fs::write(project.join("src/marker"), "source").unwrap();
@@ -204,7 +241,7 @@ fn restart_case(case: Case) {
     let mut receipt: graph::Receipt = serde_json::from_value(json!({
         "version": 1, "run": run, "owner": owner.token, "namespace": namespace,
         "plan_id": cold.plan_id, "phase": "ready-observed", "normalized_input": old_identity,
-        "readiness": {"web": "started"}, "resources": {}
+        "readiness": {"web": goal}, "resources": {}
     }))
     .unwrap();
     let web_inspection = Rc::new(RefCell::new(Value::Null));
@@ -229,7 +266,7 @@ fn restart_case(case: Case) {
             web_id.clone(),
             Rc::clone(&web_inspection),
             Rc::clone(&effects),
-            case == Case::StopFails,
+            case,
         ),
         move |script, args, input| {
             assert!(input.is_none());
@@ -248,7 +285,7 @@ fn restart_case(case: Case) {
             }
         },
         || {
-            let budget = Duration::from_secs(10);
+            let budget = Duration::from_secs(if case == Case::SlowHealth { 2 } else { 10 });
             let mut startup = graph::HostRelayRuntime::new_for_run(
                 &candidate,
                 Path::new("unused"),
@@ -308,7 +345,11 @@ fn restart_case(case: Case) {
                     paused["Paused"] = json!(true);
                     paused
                 } else {
-                    state("running", true, 7, 0)
+                    let mut running = state("running", true, 7, 0);
+                    if case == Case::SlowHealth {
+                        running["Health"] = json!({"Status": "healthy"});
+                    }
+                    running
                 }
             });
             receipt.source = Some(source.binding);
@@ -346,7 +387,7 @@ fn restart_case(case: Case) {
                                 compose_file: file,
                             },
                             expected_plan: &reviewed.plan_id,
-                            readiness: &BTreeMap::from([("web".into(), Condition::Started)]),
+                            readiness: &BTreeMap::from([("web".into(), goal)]),
                             // The run binds its source through the approved share.
                             shared_source: true,
                             live_source: false,
@@ -380,13 +421,35 @@ fn restart_case(case: Case) {
     );
     let (result, unchanged_state, digest_kept) = outcome;
 
+    if matches!(case, Case::StartFails | Case::SlowHealth) {
+        let error = result.err().expect("failed");
+        // Never the refusal: the CLI reports it and does not fall back.
+        assert_ne!(error.code, restart_in_place::REFUSED, "{case:?}");
+        assert_ne!(error.code, "graph_extend_incomplete", "{case:?}");
+        assert!(
+            effects
+                .borrow()
+                .starts_with(&["stop".into(), "start".into()])
+        );
+        // The settled rollback leaves the service stopped, data retained, and
+        // clears the journal: a settled all-stopped graph for the frontend.
+        let (saved, _) = graph::load_at(root.clone(), &run, &owner.token).unwrap();
+        assert!(saved.extending.is_empty(), "{case:?}");
+        assert_eq!(saved.resources["container:web"].id, Some(web_id));
+        assert_eq!(web_inspection.borrow()["State"]["Running"], false);
+        assert!(digest_kept);
+        return;
+    }
     if case == Case::StopFails {
         let error = result.err().expect("failed");
         // After the journal a failure keeps its own code: the CLI must not
-        // fall back to a full restart, and nothing was started again.
-        assert_ne!(error.code, restart_in_place::REFUSED);
+        // fall back to a full restart, and nothing was started again. The
+        // rollback's stop fails too, so it is reported unconfirmed.
+        assert_eq!(error.code, "graph_extend_incomplete");
         assert!(!effects.borrow().iter().any(|effect| effect == "start"));
         assert!(effects.borrow().iter().any(|effect| effect == "stop"));
+        let (saved, _) = graph::load_at(root.clone(), &run, &owner.token).unwrap();
+        assert_eq!(saved.extending, BTreeSet::from(["web".into()]));
         // The journal was durable before the stop was requested.
         assert!(writes.iter().any(|bytes| {
             serde_json::from_slice::<graph::Receipt>(bytes)

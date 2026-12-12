@@ -38,6 +38,32 @@ From `apps/desktop`, run `bash scripts/build.sh --features screenshots`, then
 show the Stats body with ten minutes of fixture samples fed through the same
 history as live data. The command renders each in light and dark.
 
+## Usage drives (visible read-only fixture and hidden suppression)
+
+Per-service usage (`hack usage --json --by-service`) and emulation reads
+(`hack ps --json`) intentionally pause when the window is hidden or switched
+away from the Services tab, while the machine-wide Compose stats sampler
+(`hack usage --json --details --no-host`) continues while running Compose
+services exist so 10-minute Stats history stays populated. Two separate drives
+under `scripts/usage-drive/` exercise those two contracts against a private
+fixture (`fakehackd.py` + stand-in `hack`, no Docker, no real CLI or settings):
+
+- **Visible read-only fixture** — `scripts/usage-drive/run.sh <binary> [passes]`
+  (steps: `usage.steps`, no `--hidden`): requires an interactive desktop
+  window. Verifies base (`demo`) per-service CPU/memory, `ps` emulated marker,
+  and instance total; branch isolation on `demo preview` (`ps --branch preview`
+  and `demo--preview` rows isolated from base); missing-sample negative control
+  on `partial` (missing values render `— —` and omit any `CPU` total);
+  switched-away suppression after `tab env` past the 5 s refresh interval;
+  legitimate machine stats (`usage --json --details --no-host`); `doctor --help`
+  capability probing; and a strict read-only command allowlist.
+- **Hidden suppression** — `scripts/usage-drive/run-hidden.sh <binary> [passes]`
+  (steps: `hidden.steps`, with `--hidden`): runs offscreen without showing a
+  window. Asserts zero `usage --json --by-service` and zero `ps --json` calls
+  across base, branch, and switched-away tabs, while requiring at least one
+  legitimate `usage --json --details --no-host` stats sample and checking the
+  same read-only allowlist (including `doctor --help`).
+
 The default threaded libtest runner is not the qualification route. Tests can
 write executables and create descriptors concurrently within a single process;
 Rust 1.98.1 on Apple creates a pipe and sets close-on-exec in later calls. Linux

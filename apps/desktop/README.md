@@ -182,7 +182,8 @@ Harnesses under `scripts/`:
 |---|---|
 | `env-drive/run.sh <binary> [passes]` | Env editing against this checkout's CLI (`bun index.ts`) in a temp `HOME`/`HACK_HOME`, with a fake hackd. The secret must not appear in any plaintext YAML. Needs `bun` and `python3`. |
 | `upgrade-drive/run.sh <binary> [passes]` | Snapshot, `hack upgrade apply --only ignore-rules`, and Restore against the real CLI in a temp project. |
-| `usage-drive/run.sh <binary> [passes]` | Services-tab usage with a stand-in CLI; the app must run only read commands. |
+| `usage-drive/run.sh <binary> [passes]` | Visible Services-tab usage against a stand-in CLI and fake hackd: checks per-service reads, `ps` emulated flag, branch isolation (`demo` vs `demo preview`), missing-sample negative control (`partial` omits total and renders dashes), switched-away suppression, legitimate machine stats (`usage --json --details --no-host`), and `doctor --help` within a read-only allowlist. Opens a visible fixture window. |
+| `usage-drive/run-hidden.sh <binary> [passes]` | Hidden-window suppression (`--hidden`) against the same fixture: asserts zero `usage --json --by-service` and zero `ps --json` calls while hidden and when switched away, while verifying legitimate machine-wide `usage --json --details --no-host` stats sampling and `doctor --help` remain read-only. Runs offscreen. |
 | `hackd-drive/hackd.steps` | The hackd pane on the `hackd` fixture. |
 | `setup-drive/fixture.steps` | The Setup flow on the `empty` fixture. |
 

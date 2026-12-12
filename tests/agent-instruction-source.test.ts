@@ -18,6 +18,8 @@ import {
   type InstructionSurface,
 } from "../src/agents/instruction-source.ts";
 import { renderAgentPrimer } from "../src/agents/primer.ts";
+import type { NativeAuthoredProjectStatus } from "../src/backends/native-authored-project-observe.ts";
+import type { NativeProjectPsResult } from "../src/backends/native-project-observe.ts";
 import { CLI_SPEC } from "../src/cli/spec.ts";
 import {
   checkAgentDocs,
@@ -394,4 +396,63 @@ test("every agent surface instructs agents not to read generated env/override fi
   for (const rendered of Object.values(RENDERED_SURFACES)) {
     expect(rendered).toContain("do not read them; use `hack env explain`");
   }
+});
+
+test("guidance recommends detached hack up -d plus a bounded readiness wait", () => {
+  const nativeAuthoredSample = {
+    backend: "native",
+    status: "observed",
+    run: "run-1",
+    phase: "ready-observed",
+    items: [],
+  } satisfies NativeAuthoredProjectStatus;
+  const nativeComposeSample = {
+    backend: "native",
+    status: "observed",
+    run: "run-1",
+    phase: "ready-observed",
+    readiness: "ready",
+    items: [],
+  } satisfies NativeProjectPsResult;
+  expect(nativeAuthoredSample.phase).toBe("ready-observed");
+  expect(nativeComposeSample.phase).toBe("ready-observed");
+  expect(nativeComposeSample.readiness).toBe("ready");
+
+  for (const [surface, rendered] of Object.entries(RENDERED_SURFACES)) {
+    expect(rendered, `surface "${surface}"`).toContain("`hack up -d`");
+    expect(rendered, `surface "${surface}"`).toContain(
+      "wait for readiness with an explicit timeout"
+    );
+    expect(rendered, `surface "${surface}"`).toContain(
+      "in the background or with a longer tool timeout"
+    );
+    expect(rendered, `surface "${surface}"`).toContain("`hack ps --json`");
+    expect(rendered, `surface "${surface}"`).toContain(
+      "`data.phase` reaches `ready-observed` on startup"
+    );
+    expect(rendered, `surface "${surface}"`).toContain(
+      "`data.readiness` is also `ready` on Compose-format projects"
+    );
+    expect(rendered, `surface "${surface}"`).toContain(
+      "per-item `state`/`health` reflects live health"
+    );
+    expect(rendered, `surface "${surface}"`).toContain("`data.services[]`");
+    expect(rendered, `surface "${surface}"`).toContain("`items[]`");
+    expect(rendered, `surface "${surface}"`).toContain(
+      "for expected long-running services"
+    );
+    expect(rendered, `surface "${surface}"`).toContain(
+      "expected one-shot services, such as dependency installers or migrations, must complete successfully with exit code 0 instead of remaining running"
+    );
+    expect(rendered, `surface "${surface}"`).toContain(
+      "use `hack up --wait` only when your tool timeout covers the full start"
+    );
+  }
+
+  const nativeSection = INSTRUCTION_SECTIONS.find(
+    (section) => section.id === "native-engine"
+  );
+  const nativeText = nativeSection?.bullets.join("\n") ?? "";
+  expect(nativeText).toContain("`hack up -d`");
+  expect(nativeText).toContain("`data.phase` as `ready-observed`");
 });

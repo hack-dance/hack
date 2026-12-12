@@ -1173,27 +1173,150 @@ fn remaining(deadline: Instant) -> Result<Duration, CandidateError> {
         .filter(|d| !d.is_zero())
         .ok_or_else(refused)
 }
+/// Error returned when an outer RPC client disconnects before the owner replies.
+/// Returning this immediately drops the owner socket so the owner's `ClientWatch`
+/// observes EOF and cancels the in-flight operation.
+pub(super) fn client_disconnected() -> CandidateError {
+    CandidateError::new(
+        "service_client_disconnected",
+        "Service client disconnected before owner response arrived.",
+    )
+}
+
+/// Nonblocking check for whether an outer RPC client stream has disconnected.
+pub(super) fn client_peer_disconnected(stream: &UnixStream) -> bool {
+    let fd = stream.as_raw_fd();
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid initialized `pollfd` for the duration of `poll`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return true;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            let mut byte = 0u8;
+            // SAFETY: `byte` is valid 1-byte storage; `MSG_PEEK | MSG_DONTWAIT` never consumes or blocks.
+            let peek = unsafe {
+                libc::recv(
+                    fd,
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if peek == 0 {
+                return true;
+            }
+            if peek < 0 {
+                let kind = std::io::Error::last_os_error().kind();
+                if kind == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return kind != std::io::ErrorKind::WouldBlock;
+            }
+        }
+        return false;
+    }
+}
+
 // Poll deadlines remain valid after both peers half-close. On macOS changing
 // SO_RCVTIMEO after that point returns EINVAL even with a buffered response.
 fn wait_io(fd: RawFd, events: i16, deadline: Instant) -> Result<(), CandidateError> {
+    wait_io_checked(fd, events, deadline, None)
+}
+
+fn wait_io_checked(
+    fd: RawFd,
+    events: i16,
+    deadline: Instant,
+    client: Option<&UnixStream>,
+) -> Result<(), CandidateError> {
     loop {
         let budget = remaining(deadline)?;
         let milliseconds = budget
             .as_millis()
             .saturating_add(u128::from(budget.subsec_nanos() % 1_000_000 != 0));
-        let mut entry = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
-        // SAFETY: poll receives one initialized entry for the caller-owned stream.
-        let count = unsafe { libc::poll(&mut entry, 1, milliseconds.min(i32::MAX as u128) as i32) };
-        if count > 0 {
-            if entry.revents & libc::POLLNVAL != 0 {
+        let Some(client_stream) = client else {
+            let mut entry = libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            };
+            // SAFETY: poll receives one initialized entry for the caller-owned stream.
+            let count =
+                unsafe { libc::poll(&mut entry, 1, milliseconds.min(i32::MAX as u128) as i32) };
+            if count > 0 {
+                if entry.revents & libc::POLLNVAL != 0 {
+                    return Err(refused());
+                }
+                remaining(deadline)?;
+                return Ok(());
+            }
+            if count < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
                 return Err(refused());
             }
-            remaining(deadline)?;
-            return Ok(());
+            continue;
+        };
+
+        if client_peer_disconnected(client_stream) {
+            return Err(client_disconnected());
+        }
+        let mut entries = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: client_stream.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            },
+        ];
+        // SAFETY: both entries are initialized for caller-owned streams.
+        let count = unsafe {
+            libc::poll(
+                entries.as_mut_ptr(),
+                2,
+                milliseconds.min(i32::MAX as u128) as i32,
+            )
+        };
+        if count > 0 {
+            if entries[1].revents != 0 {
+                if entries[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    || client_peer_disconnected(client_stream)
+                {
+                    return Err(client_disconnected());
+                }
+                // If unexpected readable bytes are buffered on the client socket while waiting,
+                // keep waiting on the owner fd without spinning on POLLIN.
+                if entries[0].revents == 0 {
+                    return wait_io(fd, events, deadline);
+                }
+            }
+            if entries[0].revents != 0 {
+                if entries[0].revents & libc::POLLNVAL != 0 {
+                    return Err(refused());
+                }
+                remaining(deadline)?;
+                return Ok(());
+            }
+            continue;
         }
         if count < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return Err(refused());
@@ -1205,8 +1328,16 @@ fn receive(
     bytes: &mut [u8],
     deadline: Instant,
 ) -> Result<usize, CandidateError> {
+    receive_checked(stream, bytes, deadline, None)
+}
+fn receive_checked(
+    stream: &UnixStream,
+    bytes: &mut [u8],
+    deadline: Instant,
+    client: Option<&UnixStream>,
+) -> Result<usize, CandidateError> {
     loop {
-        wait_io(stream.as_raw_fd(), libc::POLLIN, deadline)?;
+        wait_io_checked(stream.as_raw_fd(), libc::POLLIN, deadline, client)?;
         // SAFETY: bytes is writable for its length, and the stream owns the FD.
         // MSG_DONTWAIT prevents a readiness race from escaping the deadline.
         let count = unsafe {
@@ -1234,9 +1365,17 @@ pub(in crate::provider::graph) fn read<T: DeserializeOwned>(
     budget: Duration,
     limit: usize,
 ) -> Result<T, CandidateError> {
+    read_checked(stream, budget, limit, None)
+}
+pub(super) fn read_checked<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    budget: Duration,
+    limit: usize,
+    client: Option<&UnixStream>,
+) -> Result<T, CandidateError> {
     let deadline = Instant::now() + budget;
-    let value = read_frame(stream, deadline, limit)?;
-    if receive(stream, &mut [0], deadline)? != 0 {
+    let value = read_frame_checked(stream, deadline, limit, client)?;
+    if receive_checked(stream, &mut [0], deadline, client)? != 0 {
         return Err(refused());
     }
     Ok(value)
@@ -1264,23 +1403,32 @@ fn read_frame<T: DeserializeOwned>(
     deadline: Instant,
     limit: usize,
 ) -> Result<T, CandidateError> {
+    read_frame_checked(stream, deadline, limit, None)
+}
+fn read_frame_checked<T: DeserializeOwned>(
+    stream: &UnixStream,
+    deadline: Instant,
+    limit: usize,
+    client: Option<&UnixStream>,
+) -> Result<T, CandidateError> {
     let mut prefix = [0; 4];
-    read_exact(stream, &mut prefix, deadline)?;
+    read_exact_checked(stream, &mut prefix, deadline, client)?;
     let length = u32::from_be_bytes(prefix) as usize;
     if length == 0 || length > limit {
         return Err(refused());
     }
     let mut bytes = Zeroizing::new(vec![0; length]);
-    read_exact(stream, &mut bytes, deadline)?;
+    read_exact_checked(stream, &mut bytes, deadline, client)?;
     serde_json::from_slice(&bytes).map_err(|_| refused())
 }
-fn read_exact(
+fn read_exact_checked(
     stream: &UnixStream,
     mut bytes: &mut [u8],
     deadline: Instant,
+    client: Option<&UnixStream>,
 ) -> Result<(), CandidateError> {
     while !bytes.is_empty() {
-        let n = receive(stream, bytes, deadline)?;
+        let n = receive_checked(stream, bytes, deadline, client)?;
         if n == 0 {
             return Err(refused());
         }

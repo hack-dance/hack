@@ -230,19 +230,23 @@ pub(super) fn command(
         );
         super::finish_owner_input(configure);
         if let Some(generation) = generation {
-            encode(graph::foreground::serve_restore_normalized_with_routes(
-                candidate,
-                options,
-                runtime,
-                graph::ManagedInput { values, files },
-                deadline,
-                route_slots,
-                generation,
-            )?)
+            encode(
+                graph::foreground::serve_restore_normalized_with_routes_compiled(
+                    candidate,
+                    options,
+                    inputs,
+                    runtime,
+                    graph::ManagedInput { values, files },
+                    deadline,
+                    route_slots,
+                    generation,
+                )?,
+            )
         } else {
-            encode(graph::foreground::serve_normalized_with_routes(
+            encode(graph::foreground::serve_normalized_with_routes_compiled(
                 candidate,
                 options,
+                inputs,
                 runtime,
                 graph::ManagedInput { values, files },
                 deadline,

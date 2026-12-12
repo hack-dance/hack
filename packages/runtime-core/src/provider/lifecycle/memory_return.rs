@@ -1087,6 +1087,38 @@ mod tests {
     }
 
     #[test]
+    fn start_cancels_memory_return_without_leaving_a_vmm_idle_monitor() {
+        let home = TempHome::new("start-no-monitor");
+        let candidate = home.candidate();
+        let provider_root = init_provider_lock(&candidate);
+        let mut running = owner_with(&candidate, "running", "tok-s", Some("boot-s"));
+        schedule_request(&provider_root, true, true, &running, 1_000).unwrap();
+        assert_eq!(cancel_for_start(&candidate), StartHold::Cancelled);
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+        for policy in [
+            None,
+            Some(state::ReclamationPolicy::default()),
+            Some(state::ReclamationPolicy {
+                enabled: true,
+                idle_minutes: Some(2),
+            }),
+        ] {
+            running.reclamation = policy;
+            let command = super::super::backend::hack_vmm_cli::build_command(
+                &candidate,
+                &running,
+                Path::new("/fixture/hack-vmm"),
+                None,
+            );
+            let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+            assert_eq!(
+                env[std::ffi::OsStr::new("SMOLVM_IDLE_RECLAIM")],
+                Some(std::ffi::OsStr::new("0"))
+            );
+        }
+    }
+
+    #[test]
     fn effect_boundary_skips_when_second_project_exec_session_or_build_is_active_with_free_lease() {
         let home = TempHome::new("active-work");
         let candidate = home.candidate();

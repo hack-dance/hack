@@ -131,6 +131,10 @@ export const REVIEWED_PREDECESSORS: readonly string[] = [
   "82854183ef4fa41ad4c56c563c16bb111a8c20bf9d0cd8fe7237801ec36fe74b",
   "8f8a6d8403fc502dc8582a176ae1975709fd2bcc2af7055ec1d2a3c1c1f3d8d8",
   "314aa3ba57505f37f0d836246000b2ba8706ef85e1486ced1ed211483b83e67c",
+  // 5.0.0-next.38: darwin-arm64, then linux-x86_64 and linux-arm64
+  "8b1d0398d5c93152e5920e278b11f367149ef9c0a88eeb6c21f89932a74b8dfb",
+  "c7ee706ece6768f50279ce5737fb75309ad1906a0364fd3071bee6ed0a63827e",
+  "fa4add6117cde2369f7d9ec2801c310bc7ceecdca1524c6293578dd00900e4b7",
 ];
 export const launcherBytes = () =>
   Buffer.from(
@@ -301,6 +305,7 @@ export class Channel {
     string,
     { readonly directory: string; readonly checksum: string }
   > | null = null;
+  private releaseSelectionLock: (() => void) | null = null;
   state: State = {
     schema: "hack.prerelease-selection/v1",
     installed: {},
@@ -499,11 +504,25 @@ export class Channel {
     );
     this.initializationPreflight();
   }
-  /** Kernel flock is shared for launches, exclusive for mutations, and never waits. */
-  lock(shared = false, managerUpgrade = false, receiptRoot = this.root) {
-    owned(this.root, true, 0o700);
-    this.refuseLegacy();
-    const before = owned(this.path(".manager.lock"), false, 0o600);
+  /** Never replace lock inodes. Old launchers keep the original lifetime
+   * lease; online writers share it and serialize publication separately.
+   * Destructive operations still exclude every launcher, including predecessors.
+   */
+  private fileLock({
+    name,
+    shared,
+    wait = false,
+  }: {
+    readonly name: ".manager.lock" | "versions" | "bin";
+    readonly shared: boolean;
+    readonly wait?: boolean;
+  }) {
+    const path = this.path(name);
+    // Existing directory inodes preserve the predecessor's strict root allowlist,
+    // even when a foreign manager only inspects the channel or refuses takeover.
+    const directory = name !== ".manager.lock";
+    const mode = directory ? 0o700 : 0o600;
+    const before = owned(path, directory, mode);
     const library = dlopen(
       process.platform === "darwin"
         ? "/usr/lib/libSystem.B.dylib"
@@ -513,8 +532,11 @@ export class Channel {
     let fd: number;
     try {
       fd = openSync(
-        this.path(".manager.lock"),
-        constants.O_RDWR | constants.O_NOFOLLOW
+        path,
+        constants.O_NOFOLLOW |
+          (directory
+            ? constants.O_RDONLY | constants.O_DIRECTORY
+            : constants.O_RDWR)
       );
     } catch (error) {
       library.close();
@@ -522,10 +544,12 @@ export class Channel {
     }
     try {
       requireThat(
-        library.symbols.flock(fd, (shared ? 1 : 2) | 4) === 0,
-        "Another candidate manager or launcher is active."
+        library.symbols.flock(fd, (shared ? 1 : 2) | (wait ? 0 : 4)) === 0,
+        name === ".manager.lock"
+          ? "Another candidate manager or launcher is active."
+          : "Another candidate manager is publishing a selection; retry after it finishes."
       );
-      const after = owned(this.path(".manager.lock"), false, 0o600);
+      const after = owned(path, directory, mode);
       const opened = fstatSync(fd);
       requireThat(
         before.dev === after.dev &&
@@ -534,6 +558,50 @@ export class Channel {
           after.ino === opened.ino,
         "Manager lock changed."
       );
+    } catch (error) {
+      closeSync(fd);
+      library.close();
+      throw error;
+    }
+    return () => {
+      closeSync(fd);
+      library.close();
+    };
+  }
+  /** A launch holds selection coordination only through validation and spawn.
+   * Its lifetime lease protects retained executables/homes from destructive work.
+   * Online installs/upgrades never modify those bytes or run runtime commands.
+   */
+  lock(shared = false, managerUpgrade = false, receiptRoot = this.root) {
+    owned(this.root, true, 0o700);
+    this.refuseLegacy();
+    const publishing = ["install", "upgrade", "upgrade-manager"].includes(
+      this.request?.command ?? ""
+    );
+    const online = shared || publishing || this.request?.command === "status";
+    const releaseLifetime = this.fileLock({
+      name: ".manager.lock",
+      shared: online,
+    });
+    let releaseSelection: (() => void) | null = null;
+    let releasePublication: (() => void) | null = null;
+    try {
+      if (publishing) {
+        releasePublication = this.fileLock({
+          name: "versions",
+          shared: false,
+        });
+      }
+      releaseSelection = this.fileLock({
+        name: "bin",
+        shared: shared || this.request?.command === "status",
+        wait: true,
+      });
+      this.releaseSelectionLock = () => {
+        releaseSelection?.();
+        releaseSelection = null;
+        this.releaseSelectionLock = null;
+      };
       this.lockVerified = this.validate(managerUpgrade, receiptRoot);
       const retained = [...this.missing].filter(
         (v) => v !== this.state.selected
@@ -544,14 +612,31 @@ export class Channel {
         );
       }
     } catch (error) {
-      closeSync(fd);
-      library.close();
+      this.releaseSelectionLock?.();
+      releasePublication?.();
+      releaseLifetime();
       throw error;
     }
+    let released = false;
     return () => {
+      if (released) {
+        return;
+      }
+      released = true;
       this.lockVerified = null;
-      closeSync(fd);
-      library.close();
+      this.releaseSelectionLock?.();
+      releasePublication?.();
+      releaseLifetime();
+    };
+  }
+  private acquireSelectionSnapshot() {
+    if (this.releaseSelectionLock) {
+      return;
+    }
+    const release = this.fileLock({ name: "bin", shared: false, wait: true });
+    this.releaseSelectionLock = () => {
+      release();
+      this.releaseSelectionLock = null;
     };
   }
   /** receiptRoot differs only while validating an uninstalled retained sibling. */
@@ -863,7 +948,7 @@ export class Channel {
     }
     // A Compose-only version owns no runtime and no home: its projects run in
     // the caller's Docker engine and Hack home, which a selection change does
-    // not touch. The exclusive manager lock already refuses active launchers.
+    // not touch. Destructive operations still hold the exclusive lifetime lock.
     if (composeOnly(this.platform)) {
       return;
     }
@@ -993,7 +1078,7 @@ export class Channel {
   }
   /** A shared home may have moved to a newer provider pin. Inspect it with
    * the selected executor (or the last selected one after deselection). */
-  private requireAllQuiescent(managerUpgrade = false) {
+  private requireAllQuiescent() {
     const seen = new Set<string>();
     for (const version of [
       this.selectedExecutor(),
@@ -1003,7 +1088,7 @@ export class Channel {
       if (version === null || seen.has(this.homeOwner(version))) {
         continue;
       }
-      this.requireQuiescent(version, managerUpgrade);
+      this.requireQuiescent(version);
       seen.add(this.homeOwner(version));
     }
   }
@@ -1065,10 +1150,6 @@ export class Channel {
     }
     const current = this.presentSelection();
     if (Object.hasOwn(this.state.installed, version)) {
-      requireThat(
-        version === current,
-        `${version} is already installed; select it with: hack-next --manager select --version ${version}`
-      );
       if (archive) {
         canonical(archive);
         owned(archive);
@@ -1080,23 +1161,34 @@ export class Channel {
           "Installed version differs from supplied archive."
         );
       }
+      if (upgrade && version !== current) {
+        this.requireRetainedManager();
+        requireThat(
+          current === null || compareCandidateVersions(version, current) > 0,
+          "Upgrade must increase the prerelease version. To use an installed older version, run: hack-next --manager select --version VERSION"
+        );
+        requireThat(
+          composeOnly(this.platform) ||
+            current === null ||
+            this.homeOwner(version) === this.homeOwner(current),
+          `That installed version belongs to a different native home; keep the current data selection or choose it explicitly with: hack-next --manager select --version ${version}`
+        );
+        this.selectForNewLaunches(version);
+      }
       return;
     }
     requireThat(
-      upgrade || current === null,
-      "A candidate is selected; use upgrade with a newer version."
-    );
-    requireThat(
-      current === null || compareCandidateVersions(version, current) > 0,
+      !upgrade ||
+        current === null ||
+        compareCandidateVersions(version, current) > 0,
       "Upgrade must increase the prerelease version. To use an installed older version, run: hack-next --manager select --version VERSION"
     );
-    requireThat(
-      digest(this.path("manager")) === digest(this.source),
-      "Retained manager differs from this installer; use the retained manager (hack-next --manager), or replace it first: run this installer with --root <channel root> upgrade-manager. A separate --root also works."
-    );
-    const quiesceVersion = this.selectedExecutor();
-    this.requireQuiescent(quiesceVersion);
-    // The exclusive manager lock excludes another installer. A killed download's
+    this.requireRetainedManager();
+    // Keep the writer/lifetime leases, but let new launches proceed throughout
+    // download, extraction and verification. Only publication needs a snapshot
+    // lock; a launch releases it immediately after spawning its pinned child.
+    const coordinated = this.releaseSelectionLock !== null;
+    // The publication mutex excludes another installer. A killed download's
     // private stage is disposable; published versions and user homes are not.
     for (const name of readdirSync(this.root)) {
       if (!STAGE.test(name)) {
@@ -1111,6 +1203,7 @@ export class Channel {
     mkdirSync(stage, { mode: 0o700 });
     const created = lstatSync(stage);
     try {
+      this.releaseSelectionLock?.();
       const input = archive
         ? { archive: canonical(archive), checksum: checksum as string }
         : await officialArchive(stage, version, undefined, this.platform);
@@ -1127,7 +1220,10 @@ export class Channel {
       // that already owns data. Independent old installations stay independent.
       const homeOwner =
         current === null ? this.missingSelectedOwner : this.homeOwner(current);
-      const shared = !composeOnly(this.platform) && homeOwner !== undefined;
+      const shared =
+        !composeOnly(this.platform) &&
+        homeOwner !== undefined &&
+        compareCandidateVersions(homeOwner, version) < 0;
       const homeDirectory = shared
         ? this.path(`versions/${homeOwner}`)
         : installation;
@@ -1154,7 +1250,9 @@ export class Channel {
         })
       );
       syncDirectory(installation);
-      this.requireQuiescent(quiesceVersion);
+      if (coordinated) {
+        this.acquireSelectionSnapshot();
+      }
       this.validate();
       const destination = this.path(`versions/${version}`);
       requireThat(
@@ -1162,6 +1260,11 @@ export class Channel {
         "Refusing to overwrite a retained candidate version."
       );
       const sha256 = digest(join(installation, ".receipt.json"));
+      // Bootstrap selects its first version. Later installs only retain bytes;
+      // forward upgrades atomically select them for subsequent launches.
+      const selecting =
+        upgrade ||
+        (current === null && Object.keys(this.state.installed).length === 0);
       const state = {
         ...this.state,
         schema: shared ? "hack.prerelease-selection/v2" : this.state.schema,
@@ -1169,9 +1272,11 @@ export class Channel {
           ...this.state.installed,
           [version]: shared ? { sha256, home_owner: homeOwner } : sha256,
         },
-        selected: version,
+        selected: selecting ? version : this.state.selected,
         previous:
-          version === this.state.selected ? this.state.previous : current,
+          selecting && version !== this.state.selected
+            ? current
+            : this.state.previous,
       };
       // A missing version still has its old receipt hash on disk. Pin the
       // verified replacement before its directory appears, so interruption
@@ -1192,13 +1297,18 @@ export class Channel {
         }
       );
       this.hooks.checkpoint?.("version-published");
-      if (version !== this.state.selected) {
+      if (!this.missing.has(version) || selecting) {
         atomicJson(this.path(".selection.json"), state, this.hooks.checkpoint);
       }
       this.state = state;
       this.missing.clear();
       this.missingSelectedOwner = undefined;
     } finally {
+      // Root entry enumeration and deletion must share snapshot coordination,
+      // including verification failure before the normal publication reacquire.
+      if (coordinated) {
+        this.acquireSelectionSnapshot();
+      }
       // Only this invocation's stage, with the identity recorded at creation, is ours.
       try {
         const info = lstatSync(stage);
@@ -1215,6 +1325,25 @@ export class Channel {
         /* Cleanup cannot replace the original failure or undo publication. */
       }
     }
+  }
+  /** Forward selection only: immutable bundles and shared homes stay in place.
+   * Native compatibility/admission remains the executor's responsibility; this
+   * does not stop a pool, migrate its state, or restart a daemon.
+   */
+  private selectForNewLaunches(version: string) {
+    const state = {
+      ...this.state,
+      previous: this.presentSelection(),
+      selected: version,
+    };
+    atomicJson(this.path(".selection.json"), state, this.hooks.checkpoint);
+    this.state = state;
+  }
+  private requireRetainedManager() {
+    requireThat(
+      digest(this.path("manager")) === digest(this.source),
+      "Retained manager differs from this installer; use the retained manager (hack-next --manager), or replace it first: run this installer with --root <channel root> upgrade-manager. A separate --root also works."
+    );
   }
   private readManagerUpgrade() {
     const plan = privateJson(this.path(JOURNAL));
@@ -1323,7 +1452,8 @@ export class Channel {
         "Custom launcher cannot be upgraded."
       );
     }
-    this.requireAllQuiescent(true);
+    // The reviewed image is replaced by atomic rename; running managers retain
+    // their old image and lifetime lease. No bundle or runtime home is changed.
     this.validate(true);
     if (!pending) {
       const stage = this.path(`.stage-${nonce()}`);
@@ -1475,6 +1605,7 @@ export class Channel {
     let child: ReturnType<typeof spawnChild>;
     try {
       child = spawnChild();
+      this.releaseSelectionLock?.();
     } finally {
       if (managerUmask !== null) {
         process.umask(managerUmask);

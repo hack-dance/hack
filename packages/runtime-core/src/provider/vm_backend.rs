@@ -22,12 +22,14 @@
 use super::{identity, process, state};
 use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Environment variable selecting the VM backend (`hack-vmm`).
@@ -307,6 +309,63 @@ struct HackVmmBootReadiness {
     missing_required_symbols: Vec<String>,
 }
 
+/// Maximum cached ready preflight reports retained in-process before clearing.
+const MAX_PREFLIGHT_CACHE_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileStamp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn for_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreflightCacheKey {
+    binary: FileStamp,
+    libkrun: FileStamp,
+}
+
+static PREFLIGHT_CACHE: OnceLock<Mutex<HashMap<PreflightCacheKey, VmPreflightReport>>> =
+    OnceLock::new();
+
+fn preflight_cache_get(key: &PreflightCacheKey) -> Option<VmPreflightReport> {
+    let map = PREFLIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn preflight_cache_insert(key: PreflightCacheKey, report: VmPreflightReport) {
+    let map = PREFLIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= MAX_PREFLIGHT_CACHE_ENTRIES && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, report);
+}
+
 #[derive(Debug, Deserialize)]
 struct ControlReply {
     ok: bool,
@@ -488,9 +547,35 @@ impl VmBackend for HackVmmBackend {
     }
 
     fn preflight(&self) -> Result<VmPreflightReport, CandidateError> {
-        let version = self.query_version()?;
-        let libkrun = self.require_libkrun()?;
-        let abi = self.inspect_abi(libkrun)?;
+        let Some(libkrun) = self.libkrun_path.as_deref() else {
+            let _ = self.query_version()?;
+            return Err(self.require_libkrun().unwrap_err());
+        };
+        let cache_key = FileStamp::for_path(&self.binary)
+            .zip(FileStamp::for_path(libkrun))
+            .map(|(binary, libkrun)| PreflightCacheKey { binary, libkrun });
+        if let Some(key) = &cache_key
+            && let Some(cached) = preflight_cache_get(key)
+        {
+            return Ok(cached);
+        }
+
+        // Run the two independent read-only probes concurrently so cold preflight pays
+        // one subprocess latency instead of two sequential spawns, while preserving exact
+        // `query_version` -> `inspect_abi` error precedence.
+        let (version_res, abi_res) = std::thread::scope(|scope| {
+            let version_handle = scope.spawn(|| self.query_version());
+            let abi_res = self.inspect_abi(libkrun);
+            let version_res = version_handle.join().unwrap_or_else(|_| {
+                Err(CandidateError::new(
+                    "hack_vmm_command_failed",
+                    "hack-vmm version probe thread panicked.",
+                ))
+            });
+            (version_res, abi_res)
+        });
+        let version = version_res?;
+        let abi = abi_res?;
 
         let missing_abi_symbols: Vec<String> = abi
             .symbols
@@ -515,7 +600,7 @@ impl VmBackend for HackVmmBackend {
             ))
         };
 
-        Ok(VmPreflightReport {
+        let report = VmPreflightReport {
             kind: VmBackendKind::HackVmm,
             ready,
             binary: self.binary.clone(),
@@ -526,7 +611,13 @@ impl VmBackend for HackVmmBackend {
             optional_abi_symbols,
             missing_abi_symbols,
             detail,
-        })
+        };
+        if report.ready
+            && let Some(key) = cache_key
+        {
+            preflight_cache_insert(key, report.clone());
+        }
+        Ok(report)
     }
 
     fn health(
@@ -1526,6 +1617,55 @@ esac
         );
         let output = backend.launch(&req).unwrap();
         assert!(output.contains("\"ready\":true"));
+    }
+
+    #[test]
+    fn hack_vmm_preflight_caches_ready_report_and_invalidates_on_file_change() {
+        let root = TempRoot::new("vmm-preflight-cache");
+        let libkrun = root.path().join("lib/libkrun.dylib");
+        fs::create_dir_all(libkrun.parent().unwrap()).unwrap();
+        fs::write(&libkrun, b"stub-dylib-v1").unwrap();
+
+        let count_file = root.path().join("invocations.log");
+        let stub = root.path().join("hack-vmm");
+        write_executable(
+            &stub,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$1" >> "{}"
+case "$1" in
+  version)
+    printf '{{"name":"hack-vmm","version":"0.1.0","protocol_version":2}}\n'
+    ;;
+  inspect-abi)
+    printf '{{"library_path":"%s","required_present":1,"required_total":1,"optional_present":0,"optional_total":0,"all_required_present":true,"symbols":[{{"name":"krun_create_ctx","required":true,"present":true}}]}}\n' "$3"
+    ;;
+esac
+"#,
+                count_file.display()
+            ),
+        );
+
+        let backend = HackVmmBackend::from_paths(&stub, Some(libkrun.clone())).unwrap();
+        let first = backend.preflight().unwrap();
+        assert!(first.ready);
+        let calls_after_first = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(calls_after_first, 2);
+
+        // Second call with unchanged binary + libkrun hits the in-process stat cache.
+        let second = backend.preflight().unwrap();
+        assert_eq!(second, first);
+        let calls_after_second = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(calls_after_second, 2);
+
+        // Replacing libkrun invalidates the cache key and re-runs preflight.
+        let replacement = root.path().join("lib/libkrun.dylib.new");
+        fs::write(&replacement, b"stub-dylib-v2-updated").unwrap();
+        fs::rename(&replacement, &libkrun).unwrap();
+        let third = backend.preflight().unwrap();
+        assert!(third.ready);
+        let calls_after_third = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(calls_after_third, 4);
     }
 
     #[test]

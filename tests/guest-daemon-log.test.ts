@@ -24,7 +24,14 @@ const chunk = Buffer.alloc(65536, "x");
 for (let index = 0; index < 120; index++) {
   writeSync(index % 2 === 0 ? 1 : 2, chunk);
 }
-await Bun.write(process.env.HACK_TEST_MARKER, "complete");
+await Bun.write(
+  process.env.HACK_TEST_MARKER,
+  JSON.stringify({
+    status: "complete",
+    godebug: process.env.GODEBUG ?? "",
+    gogc: process.env.GOGC ?? "",
+  })
+);
 `
     );
     const proc = Bun.spawn(
@@ -61,7 +68,14 @@ await Bun.write(process.env.HACK_TEST_MARKER, "complete");
     expect(stdout).toBe("");
     expect(stderr).toBe("");
     expect((await stat(logPath)).size).toBe(5 * 1024 * 1024);
-    expect(await Bun.file(markerPath).text()).toBe("complete");
+    const marker = JSON.parse(await Bun.file(markerPath).text()) as {
+      status: string;
+      godebug: string;
+      gogc: string;
+    };
+    expect(marker.status).toBe("complete");
+    expect(marker.godebug.split(",")).toContain("madvdontneed=1");
+    expect(marker.gogc).toBe("50");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

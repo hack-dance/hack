@@ -1507,6 +1507,20 @@ test("Linux pins are separate, so the macOS pins stay the reviewed pairs", () =>
           "500e72202401460627f0cc4c59837ffeb56c729175243e7c5c63a2649f96c208",
       },
     },
+    "5.0.0-next.38": {
+      "linux-x86_64": {
+        manager:
+          "c7ee706ece6768f50279ce5737fb75309ad1906a0364fd3071bee6ed0a63827e",
+        archive:
+          "5df3743f413bd0ef6df33ae5adb4fac7915c06b4bbe8c298294bb646580b248c",
+      },
+      "linux-arm64": {
+        manager:
+          "fa4add6117cde2369f7d9ec2801c310bc7ceecdca1524c6293578dd00900e4b7",
+        archive:
+          "95b80ff01e1d7c050a22f22b523b5050d856f4a82040d2821d6d19c7d3375061",
+      },
+    },
   });
   for (const [version, pins] of Object.entries(PUBLISHED_RELEASES)) {
     expect(Object.keys(pins).sort()).toEqual(["archive", "manager"]);

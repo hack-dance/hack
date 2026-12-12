@@ -361,6 +361,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_unsafe_marker_invalidates_both_rootfs_comparisons() {
+        let tree = Tree::new("unsafe-marker");
+        let early = tree.proven();
+        let leased = tree.rechecked(&early).unwrap();
+        std::os::unix::fs::symlink("etc-release", tree.0.join(MARKER)).unwrap();
+        assert_eq!(tree.held(&early), None);
+        assert_eq!(leased.stands(&tree.0, MARKER, Some(&early.content)), None);
+        assert_eq!(tree.rechecked(&early).unwrap_err().code, "artifact_invalid");
+    }
+
+    #[test]
     fn a_root_file_changed_between_the_proof_and_the_lease_takes_the_full_proof() {
         // Same size, other bytes: the content differs and the status-change time moves.
         let tree = Tree::new("rewritten");

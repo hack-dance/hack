@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-sequence" viewBox="0 0 1123 502" width="1123" height="502" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_r:var(--pele-radius,4px);--_fm:var(--pele-font-mono,Geist Mono);font:15px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,Geist)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="sequence" data-theme="light"><style><![CDATA[/* Hack Dance house theme for Pele 1.9.x: ink on cream (fleet palette B). Light by default; dark via [data-theme=dark].
+   Colour only for meaning (house classes). Never resize label text: Pele sized label boxes for its own font size. */
+.pele {
+  --pele-font: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --pele-font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, monospace;
+  --pele-bg: #F3EFE3;
+  --pele-fg: #1D1D1B;
+  --pele-muted: #3D3C37;
+  --pele-line: #3D3C37;
+  --pele-surface: #FBF9F1;
+  --pele-surface-alt: #E8E4D8;
+  --pele-border: #66625A;
+  --pele-accent: #1D1D1B;
+  --pele-critical: #C2461F;
+  --pele-error: #C2461F;
+  --pele-radius: 8px;
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: #5b3df5; --pele-series-2: #0e9f8a; --pele-series-3: #e08a00; --pele-series-4: #d6345a;
+  --pele-series-5: #2f7de1; --pele-series-6: #8a5cf6; --pele-series-7: #4f9d2d; --pele-series-8: #a0674b;
+  /* semantic state tints (house classes) */
+  --hd-live: #4B4790;  --hd-live-bg: #E6E4F0;
+  --hd-wait: #34506E;  --hd-wait-bg: #D3DBE5;
+  --hd-ok:   #3A7A2E;  --hd-ok-bg:   #E2EBD9;
+  --hd-fail: #C2461F;  --hd-fail-bg: #F5E0D6;
+  --hd-idle: #8A8576;  --hd-idle-bg: #E8E4D8;
+  background: var(--pele-bg);
+}
+.pele[data-theme="dark"], [data-theme="dark"] .pele {
+  --pele-bg: #11100E;
+  --pele-fg: #EDE8D9;
+  --pele-muted: #C9C3B2;
+  --pele-line: #C9C3B2;
+  --pele-surface: #191815;
+  --pele-surface-alt: #1B1A17;
+  --pele-border: #8F897A;
+  --pele-accent: #EDE8D9;
+  --pele-critical: #FF7A52;
+  --pele-error: #FF7A52;
+  --pele-series-1: #9a86ff; --pele-series-2: #3fd1b8; --pele-series-3: #ffb547; --pele-series-4: #ff6b8b;
+  --pele-series-5: #6aa8ff; --pele-series-6: #c4a5ff; --pele-series-7: #8fd16a; --pele-series-8: #d29b7f;
+  --hd-live: #A39CE0;  --hd-live-bg: #24223A;
+  --hd-wait: #9DB4CF;  --hd-wait-bg: #22303D;
+  --hd-ok:   #7CC25E;  --hd-ok-bg:   #1C2A17;
+  --hd-fail: #FF7A52;  --hd-fail-bg: #33190F;
+  --hd-idle: #7A7466;  --hd-idle-bg: #1B1A17;
+}
+/* polish */
+.pele .pele-edge path { stroke-width: 1.4px; stroke-linecap: round; }
+.pele .pele-edge-label rect { fill: var(--pele-bg); }
+.pele .pele-edge-label text { fill: var(--pele-muted); }
+.pele .pele-cluster-label, .pele .pele-title { letter-spacing: .01em; }
+.pele .pele-node > rect, .pele .pele-node > path, .pele .pele-node > polygon, .pele .pele-node > circle, .pele .pele-node > ellipse { stroke-width: 1.2px; }
+/* house semantic classes: in Mermaid write `classDef live stroke-width:1.6px` + `class X live` */
+.pele .live > rect, .pele .live > path, .pele .live > polygon, .pele .live > circle, .pele .live > ellipse { fill: var(--hd-live-bg) !important; stroke: var(--hd-live) !important; }
+.pele .wait > rect, .pele .wait > path, .pele .wait > polygon, .pele .wait > circle, .pele .wait > ellipse { fill: var(--hd-wait-bg) !important; stroke: var(--hd-wait) !important; }
+.pele .ok   > rect, .pele .ok   > path, .pele .ok   > polygon, .pele .ok > circle, .pele .ok > ellipse { fill: var(--hd-ok-bg)   !important; stroke: var(--hd-ok)   !important; }
+.pele .fail > rect, .pele .fail > path, .pele .fail > polygon, .pele .fail > circle, .pele .fail > ellipse { fill: var(--hd-fail-bg) !important; stroke: var(--hd-fail) !important; }
+.pele .idle > rect, .pele .idle > path, .pele .idle > polygon, .pele .idle > circle, .pele .idle > ellipse { fill: var(--hd-idle-bg) !important; stroke: var(--hd-idle) !important; stroke-dasharray: 4 3; }
+.pele .live .pele-label { fill: var(--hd-live); font-weight: 600; }
+.pele .wait .pele-label { fill: var(--hd-wait); font-weight: 600; }
+.pele .ok   .pele-label { fill: var(--hd-ok);   font-weight: 600; }
+.pele .fail .pele-label { fill: var(--hd-fail); font-weight: 600; }
+.pele .idle .pele-label { fill: var(--hd-idle); }
+]]></style><g transform="translate(129.37,24)"><g class="pele-lifelines" fill="none" stroke="var(--_b)"><path class="pele-lifeline" data-id="Old" d="M0,43V411"/><path class="pele-lifeline" data-id="Manager" d="M189.98,43V411"/><path class="pele-lifeline" data-id="Disk" d="M479.05,43V411"/><path class="pele-lifeline" data-id="New" d="M716.1,43V411"/></g><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-message" data-id="i1"><path d="M189.98,105H211.98A6,6 0 0 1 217.98,111V121A6,6 0 0 1 211.98,127H196.98"/><path class="pele-marker" d="M189.98,127L197.98,123.64L197.98,130.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i2"><path d="M189.98,163H472.05"/><path class="pele-marker" d="M479.05,163L471.05,166.36L471.05,159.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i4"><path d="M189.98,241H472.05"/><path class="pele-marker" d="M479.05,241L471.05,244.36L471.05,237.64Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i5"><path d="M189.98,255H211.98A6,6 0 0 1 217.98,261V271A6,6 0 0 1 211.98,277H196.98"/><path class="pele-marker" d="M189.98,277L197.98,273.64L197.98,280.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i6"><path d="M716.1,313H486.05"/><path class="pele-marker" d="M479.05,313L487.05,309.64L487.05,316.36Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-message" data-id="i7"><path d="M716.1,327H738.1A6,6 0 0 1 744.1,333V343A6,6 0 0 1 738.1,349H723.1"/><path class="pele-marker" d="M716.1,349L724.1,345.64L724.1,352.36Z" fill="var(--_l)" stroke="none"/></g></g><g class="pele-edge-labels" font-size="13"><g class="pele-edge-label" data-id="i1"><text x="300.39" y="120.55" text-anchor="middle">Acquire publication mutex</text></g><g class="pele-edge-label" data-id="i2"><text x="334.51" y="153.55" text-anchor="middle">Download and verify version B</text></g><g class="pele-edge-label" data-id="i4"><text x="334.51" y="231.55" text-anchor="middle">Publish B and selection under snapshot lock</text></g><g class="pele-edge-label" data-id="i5"><text x="266.43" y="270.55" text-anchor="middle">Release locks</text></g><g class="pele-edge-label" data-id="i6"><text x="597.57" y="303.55" text-anchor="middle">Pin selected B under snapshot lock</text></g><g class="pele-edge-label" data-id="i7"><text x="855.43" y="342.55" text-anchor="middle">Spawn B and release snapshot lock</text></g></g><g class="pele-notes" font-size="13" fill="var(--_a)" stroke="var(--_b)"><g class="pele-note" data-id="i0"><rect x="-105.37" y="59" width="210.74" height="32" style="rx:var(--_r)"/><text class="pele-label" stroke="none" fill="var(--_fg)" x="0" y="79.55" text-anchor="middle">Version A with lifetime lease held</text></g><g class="pele-note" data-id="i3"><rect x="173.98" y="173" width="558.12" height="32" style="rx:var(--_r)"/><text class="pele-label" stroke="none" fill="var(--_fg)" x="453.04" y="193.55" text-anchor="middle">New launches may still start A</text></g><g class="pele-note" data-id="i8"><rect x="-16" y="359" width="748.1" height="32" style="rx:var(--_r)"/><text class="pele-label" stroke="none" fill="var(--_fg)" x="358.05" y="379.55" text-anchor="middle">Each keeps its bundle and lifetime lease until exit</text></g></g><g class="pele-nodes"><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="Old"><rect x="-68.11" y="411" width="136.22" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="437.75" text-anchor="middle">Running launch</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="Manager"><rect x="108.11" y="411" width="163.73" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="189.98" y="437.75" text-anchor="middle">Candidate manager</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="Disk"><rect x="404.68" y="411" width="148.73" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="479.05" y="437.75" text-anchor="middle">Retained bundles</text></g><g class="pele-node pele-actor pele-actor-participant pele-actor-footer" data-id="New"><rect x="660.92" y="411" width="110.36" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="716.1" y="437.75" text-anchor="middle">New launch</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="Old"><rect x="-68.11" y="0" width="136.22" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="0" y="26.75" text-anchor="middle">Running launch</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="Manager"><rect x="108.11" y="0" width="163.73" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="189.98" y="26.75" text-anchor="middle">Candidate manager</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="Disk"><rect x="404.68" y="0" width="148.73" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="479.05" y="26.75" text-anchor="middle">Retained bundles</text></g><g class="pele-node pele-actor pele-actor-participant" data-id="New"><rect x="660.92" y="0" width="110.36" height="43" fill="var(--_s)" stroke="var(--_b)" style="rx:var(--_r)"/><text class="pele-label" x="716.1" y="26.75" text-anchor="middle">New launch</text></g></g></g></svg>

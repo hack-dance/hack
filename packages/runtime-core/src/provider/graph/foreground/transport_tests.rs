@@ -759,3 +759,41 @@ fn oversized_serialization_fails_before_sending_any_frame() {
     reader.read_to_end(&mut bytes).unwrap();
     assert!(bytes.is_empty());
 }
+
+#[test]
+fn read_checked_cancels_promptly_on_service_client_disconnect_and_triggers_owner_watch() {
+    let (owner_side, mut service_to_owner) = UnixStream::pair().unwrap();
+    // Mirror legacy half-closed owner request framing so ClientWatch watches the read peer.
+    service_to_owner.shutdown(Shutdown::Write).unwrap();
+    let owner_watch = ClientWatch::half_closed(&owner_side).unwrap();
+    assert!(!owner_watch.disconnected());
+
+    let (rpc_client, service_side_client) = UnixStream::pair().unwrap();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        drop(rpc_client);
+    });
+
+    let started = std::time::Instant::now();
+    let err = read_checked::<serde_json::Value>(
+        &mut service_to_owner,
+        Duration::from_secs(10),
+        REQUEST_LIMIT,
+        Some(&service_side_client),
+    )
+    .unwrap_err();
+    closer.join().unwrap();
+    assert_eq!(err.code, "service_client_disconnected");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "disconnect must cancel read promptly without waiting for 10s budget"
+    );
+
+    // Dropping the service's owner stream immediately signals cancellation to the owner.
+    drop(service_to_owner);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !owner_watch.disconnected() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(owner_watch.disconnected());
+}

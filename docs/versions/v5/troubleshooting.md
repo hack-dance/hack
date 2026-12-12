@@ -99,6 +99,15 @@ Use `hack doctor --disk` to report allocated and logical file bytes for the sele
 | Native project on Compose with a route: `up` or `restart` fails with “Native Compose routing admission or verification failed; routing claims and owned state are preserved as required.” | Hack could not prove that the project’s hostnames are free and routed to it. One cause is another container on the same Docker engine that claims one of the hostnames. Containers of other projects that only start and stop during the check are not a cause: when a listed container disappears, the check lists again, up to eight times. | Run `hack ps --json`. With `pending: false` nothing is left to recover and the command can be repeated. If it fails every time, stop the other project that uses the same hostname or give this project another one. |
 | Native `up`: `E_RECOVERY_REQUIRED` “This project's last native run has no confirmed shutdown …” | A recovery stopped the run with data kept but did not finish its shutdown, usually the shared HTTPS lease after the pool was stopped under a running project; or another start of this instance replaced it. | Run `hack down --recover`. It starts a stopped native runtime when it needs to, finishes the shutdown with data kept, and leaves the runtime running (run `runtime down` to stop it). Then run `hack up`. |
 
+If the native preview's first runtime create was interrupted, use `hack native
+recover` before retrying. An interrupted next.36 legacy create can also recover
+automatically on runtime up or down when its own legacy record is verified and
+no disks or provider process remain. Recovery removes an empty incomplete
+machine directory. A directory containing files, or a symlink, is retained and
+the command refuses with inspection guidance; check those files before removing
+anything. A never-created runtime already in `initializing` can be stopped
+without an installed provider.
+
 If native shutdown was interrupted during guest relay removal, repeat the same
 shutdown or recovery command. An empty relay allocation can be removed on retry
 when its recorded slot generation is stopped or discarded and its socket is gone.

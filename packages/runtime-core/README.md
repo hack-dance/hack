@@ -651,6 +651,17 @@ another test's spawned child to inherit a socket and delay EOF. Retries are zero
 The admission-pool test group retains the old mutex's serialization of whole-host
 disk-handle scans. Ignored helpers remain ignored and their owning tests still invoke
 them explicitly; `cargo test --doc` runs separately because nextest omits doctests.
+
+On Linux, Candidate core sets `HACK_LINUX_CENSUS_ISOLATION=1` to run each
+interrupted-create and process-census fixture in a separate Docker PID namespace
+with its own `/proc`. A same-user process with an unreadable or deleted executable
+can otherwise make an absence check inconclusive, even with one process per test.
+The wrapper mounts the Cargo build profile read-only at its original path so
+the installed-candidate test invokes the compiled `hack-native`. Docker failures
+fail the test. Local runs use the host by default. To reproduce CI isolation
+on Ubuntu with Docker and the pinned nextest, set the same variable and
+`HACK_RUST_TEST_RUNNER=nextest` when running `bun run test:local`.
+
 Use the existing `run_isolated` helper for a fixture that asserts a closed
 descriptor number is invalid or waits for EOF on a macOS socket pair. This
 also isolates those assertions when stock Cargo runs tests in one process.
@@ -1796,12 +1807,17 @@ memory-reclamation policy.
 
 ### Memory reclamation
 
-Every `hack-vmm` launch configures virtio-balloon idle reclamation from the pool's
-recorded reclamation policy: by default `state::IDLE_RECLAIM_MINUTES` (2), the
-minutes of provider CPU idleness before the VMM pulses the balloon to hand an idle
-guest's page cache back to the host. A disabled policy passes `0`. Idle footprint
-measurements should sample at 0, 3, and 10 minutes before changing reclamation
-defaults.
+Managed pools set `SMOLVM_IDLE_RECLAIM=0` even for old receipts with an idle
+threshold. The VMM also refuses to start its CPU-idle monitor on machines labeled
+`hack-local.owner`. Quiet CPU does not prove the absence of a live run, session,
+or pending start. The provider's post-down memory-return worker checks those
+conditions under its lease and honors start cancellation.
+
+Only standalone, unlabeled `hack-vmm` machines can opt in to the unleased monitor.
+It is off by default. `SMOLVM_IDLE_RECLAIM` is measured in whole minutes (`2` is
+120 seconds); `HACK_VMM_IDLE_RECLAIM_SECS` overrides it in seconds. A zero
+threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. It can drop caches
+and compact memory during quiet workloads, so use it only in isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's
@@ -2185,6 +2201,13 @@ retained preflight, accept a tree whose metadata digest and content anchor are u
 times, symlink targets) and prove it by content again on any difference. A stopped pool, a
 new boot and `runtime repair-provider-tree` always prove by content. Warm starts now also
 check the guest rootfs copy, which the running path never did.
+
+Before reusing a cached metadata digest, Hack lists every directory and compares
+the names and entry metadata with the snapshot. Adding a file can leave the parent
+directory's size, link count and timestamps unchanged within one clock tick. The
+comparison includes the readiness marker so a new or replaced marker must pass
+validation before Hack excludes it from the digest. A cache hit skips hashing and
+reading symlink targets.
 
 Two limits on when the witness is used (decided for HACK-2092; the owner can revisit them):
 

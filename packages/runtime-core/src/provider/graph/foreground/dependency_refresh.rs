@@ -30,14 +30,30 @@ fn selection(
 /// stop (HACK-2729). Its own `provider_busy` on expiry is the only `provider_busy`
 /// that `request` returns as is: every owner refusal is wrapped in `refused()`, so
 /// the CLI reads that code alone as "nothing was sent and nothing ran".
+#[cfg(test)]
 fn requested_selection(
     candidate: &Candidate,
     run: &str,
     deadline: Instant,
 ) -> Result<DependencyRefreshRequest, CandidateError> {
+    requested_selection_checked(candidate, run, deadline, None)
+}
+
+fn requested_selection_checked(
+    candidate: &Candidate,
+    run: &str,
+    deadline: Instant,
+    client: Option<&UnixStream>,
+) -> Result<DependencyRefreshRequest, CandidateError> {
+    let check = || match client {
+        Some(stream) if transport::client_peer_disconnected(stream) => {
+            Err(transport::client_disconnected())
+        }
+        _ => Ok(()),
+    };
     leased_selection(
         candidate,
-        &Engine::connect_command_request(candidate, deadline, &|| Ok(()))?,
+        &Engine::connect_command_request(candidate, deadline, &check)?,
         run,
     )
 }
@@ -71,12 +87,27 @@ fn owner_lease_check(cancelled: &dyn Fn() -> bool) -> impl Fn() -> Result<(), Ca
 }
 
 pub fn request(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
+    request_checked(candidate, run, None)
+}
+
+/// Request an owner dependency refresh while watching an optional outer RPC `client` socket.
+///
+/// If `client` disconnects before the selection lease finishes, nothing is sent to the owner.
+/// If `client` disconnects while waiting for the owner's reply, the owner socket is dropped
+/// immediately so the owner's `ClientWatch` observes EOF and cancels the rebind.
+pub fn request_checked(
+    candidate: &Candidate,
+    run: &str,
+    client: Option<&UnixStream>,
+) -> Result<Value, CandidateError> {
     // The requesting CLI process has no owner loop to keep responsive; an interrupt
-    // ends the process, and the frontend bounds the whole request.
-    let selected = requested_selection(
+    // ends the process, and the frontend bounds the whole request. When invoked over
+    // `hack-runtime-service`, `client` forwards outer disconnects onto `stream`.
+    let selected = requested_selection_checked(
         candidate,
         run,
         Instant::now() + crate::provider::lifecycle::COMMAND_REQUEST_LEASE_WAIT,
+        client,
     )?;
     let expected_plan = selected.plan.clone();
     let pin = transport::Pin::load(candidate, run)?;
@@ -96,7 +127,7 @@ pub fn request(candidate: &Candidate, run: &str) -> Result<Value, CandidateError
         Duration::from_secs(5),
     )?;
     let response = validate_owner_response(
-        transport::read(&mut stream, Duration::from_secs(175), 256 * 1024)?,
+        transport::read_checked(&mut stream, Duration::from_secs(175), 256 * 1024, client)?,
         run,
     )?;
     if response["plan"] != expected_plan

@@ -19,6 +19,7 @@ import {
 } from "../src/backends/native-project-start.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { withCommandTimings } from "../src/lib/command-timings.ts";
+import { NativeInPlaceRestartFailedError } from "../src/lib/native-in-place-restart-failure.ts";
 import { readTimingLine } from "../src/lib/timing-record.ts";
 import { withOwnedProcessListeners } from "./helpers/owned-process-listeners.ts";
 
@@ -48,6 +49,7 @@ function harness(opts: {
     control: { readonly abort: () => void; readonly onApplied: () => void }
   ) => Promise<number>;
   readonly envName?: string | null;
+  readonly settled?: boolean;
 }) {
   const events: string[] = [];
   let locked = false;
@@ -56,6 +58,13 @@ function harness(opts: {
     tryNativeInPlaceRestart({
       scope,
       envName: opts.envName,
+      settleRolledBack: async (selected) => {
+        expect(selected).toEqual(run);
+        // Still under the restart lock: nothing else restarts the run meanwhile.
+        expect(locked).toBe(true);
+        events.push("settle");
+        return opts.settled ?? true;
+      },
       start: async ({ run: selected, signal, onDispatch, onApplied }) => {
         expect(selected).toEqual(run);
         expect(locked).toBe(true);
@@ -290,6 +299,7 @@ test("a stop request during the lock's release still forbids the fallback", asyn
   const controller = new AbortController();
   const result = await tryNativeInPlaceRestart({
     scope,
+    settleRolledBack: async () => true,
     start: () => Promise.reject(new NativeInPlaceRestartIneligibleError()),
     dependencies: {
       signals: () => ({
@@ -328,15 +338,17 @@ test("a sent in-place restart that failed is reported for its outcome, never as 
   expect(uncertain.code).toBe("E_RECOVERY_REQUIRED");
   expect(uncertain.message).toContain("could not confirm its rollback");
   expect(uncertain.message).toContain("hack down, then hack up");
-  // Slow health or a failed resume: stopped again, data retained, named cause.
-  for (const cause of ["graph_deadline", "engine_rejected"]) {
-    const failed = nativeInPlaceRestartFailure(owner(cause));
-    expect(failed.code).toBe("E_STARTUP_INCOMPLETE");
-    expect(failed.message).toContain(`(${cause})`);
-    expect(failed.message).toContain("stopped again with data retained");
-  }
-  // Lost reply: no owner code, so the outcome is unknown, not a failure claim.
+  // Slow health or a failed resume, rollback confirmed by the owner's code.
+  const failed = nativeInPlaceRestartFailure(
+    owner("graph_restart_rolled_back")
+  );
+  expect(failed.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(failed.message).toContain("project was stopped with data retained");
+  // Any other code (a failure without a confirmed rollback, such as a journal
+  // write or post-commit publisher error) or a lost reply claims no state.
   for (const lost of [
+    owner("graph_deadline"),
+    owner("engine_rejected"),
     new NativeRuntimeRequestError({
       message: "Native runtime reply was lost.",
     }),
@@ -347,4 +359,43 @@ test("a sent in-place restart that failed is reported for its outcome, never as 
     expect(unknown.code).toBe("E_RECOVERY_REQUIRED");
     expect(unknown.message).toContain("outcome is unconfirmed");
   }
+});
+
+test("a rolled-back restart stops the run the ordinary way before naming hack up", async () => {
+  for (const [settled, outcome] of [
+    [true, "rolled_back"],
+    [false, "incomplete"],
+  ] as const) {
+    const h = harness({
+      settled,
+      start: (dispatch) => {
+        dispatch();
+        return Promise.reject(
+          new NativeInPlaceRestartFailedError("rolled_back")
+        );
+      },
+    });
+    const error = await h.attempt().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(NativeInPlaceRestartFailedError);
+    expect((error as NativeInPlaceRestartFailedError).outcome).toBe(outcome);
+    // The stop is settled before the lock is released: no fallback, no race.
+    expect(h.events).toEqual([
+      "signals",
+      "start",
+      "settle",
+      "unlock",
+      "dispose",
+    ]);
+  }
+  // Other outcomes are reported as they are, with no stop of their own.
+  const unconfirmed = harness({
+    start: (dispatch) => {
+      dispatch();
+      return Promise.reject(new NativeInPlaceRestartFailedError("unconfirmed"));
+    },
+  });
+  await expect(unconfirmed.attempt()).rejects.toBeInstanceOf(
+    NativeInPlaceRestartFailedError
+  );
+  expect(unconfirmed.events).not.toContain("settle");
 });

@@ -97,6 +97,17 @@ fn feed(mac: &mut HmacSha256, input: ManagedInput<'_>) {
     }
 }
 
+/// Code of a failure after the stop whose rollback settled: every resumed
+/// container is stopped again, data retained, and the journal is cleared.
+pub(super) const ROLLED_BACK: &str = "graph_restart_rolled_back";
+
+pub(super) fn rolled_back() -> CandidateError {
+    CandidateError::new(
+        ROLLED_BACK,
+        "In-place restart failed after its stop; its rollback settled and the services are stopped with data retained.",
+    )
+}
+
 pub(super) fn refused() -> CandidateError {
     CandidateError::new(
         REFUSED,

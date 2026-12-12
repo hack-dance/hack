@@ -1,5 +1,6 @@
 import { beginUpTiming } from "../lib/command-timings.ts";
 import { isRecord } from "../lib/guards.ts";
+import { NativeInPlaceRestartFailedError } from "../lib/native-in-place-restart-failure.ts";
 import { nativeRestartStopSignals } from "./native-project-restart.ts";
 import { nativeRestartSelection } from "./native-project-restart-preflight.ts";
 import {
@@ -130,6 +131,17 @@ async function selectInPlaceRun(opts: {
   return run;
 }
 
+/** The report of a settled rollback once the run's ordinary stop finished. */
+async function settledRollback(
+  settle: (run: NativeProjectRun) => Promise<boolean>,
+  run: NativeProjectRun
+): Promise<NativeInPlaceRestartFailedError> {
+  const settled = await settle(run).catch(() => false);
+  return new NativeInPlaceRestartFailedError(
+    settled ? "rolled_back" : "incomplete"
+  );
+}
+
 /**
  * What a failed attempt means: `fallback` only when nothing was sent (and no
  * stop was requested) or the owner refused before any effect; `exit` for a
@@ -178,6 +190,13 @@ export async function tryNativeInPlaceRestart(opts: {
     /** The start installed its own stop handling. */
     readonly onHandOff: () => void;
   }) => Promise<number>;
+  /**
+   * After the owner's settled rollback (services stopped again): stop the run
+   * the ordinary way and wait for its frontend's finalization, so the report
+   * that names `hack up` is made only once nothing else is still stopping it.
+   * Resolves `true` when that stop was confirmed.
+   */
+  readonly settleRolledBack: (run: NativeProjectRun) => Promise<boolean>;
   readonly dependencies?: Partial<typeof DEFAULTS>;
 }): Promise<number | undefined> {
   const deps = { ...DEFAULTS, ...opts.dependencies };
@@ -210,6 +229,12 @@ export async function tryNativeInPlaceRestart(opts: {
           onHandOff: stop.handOff,
         });
       } catch (error) {
+        if (
+          error instanceof NativeInPlaceRestartFailedError &&
+          error.outcome === "rolled_back"
+        ) {
+          throw await settledRollback(opts.settleRolledBack, run);
+        }
         const outcome = classifyInPlaceFailure({
           error,
           dispatched,

@@ -422,10 +422,10 @@ fn restart_case(case: Case) {
     let (result, unchanged_state, digest_kept) = outcome;
 
     if matches!(case, Case::StartFails | Case::SlowHealth) {
-        let error = result.err().expect("failed");
+        let error = result.expect_err("failed");
         // Never the refusal: the CLI reports it and does not fall back.
-        assert_ne!(error.code, restart_in_place::REFUSED, "{case:?}");
-        assert_ne!(error.code, "graph_extend_incomplete", "{case:?}");
+        // Only the settled rollback's own code says the services are stopped.
+        assert_eq!(error.code, restart_in_place::ROLLED_BACK, "{case:?}");
         assert!(
             effects
                 .borrow()
@@ -441,7 +441,7 @@ fn restart_case(case: Case) {
         return;
     }
     if case == Case::StopFails {
-        let error = result.err().expect("failed");
+        let error = result.expect_err("failed");
         // After the journal a failure keeps its own code: the CLI must not
         // fall back to a full restart, and nothing was started again. The
         // rollback's stop fails too, so it is reported unconfirmed.
@@ -460,7 +460,7 @@ fn restart_case(case: Case) {
         return;
     }
     if case != Case::Unchanged {
-        let error = result.err().expect("refused");
+        let error = result.expect_err("refused");
         assert_eq!(error.code, restart_in_place::REFUSED, "{case:?}");
         assert!(
             effects.borrow().is_empty(),

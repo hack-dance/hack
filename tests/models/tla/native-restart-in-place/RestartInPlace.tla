@@ -22,8 +22,11 @@
 \*                FALSE lets it act on the restart's own stopped window.
 \*   EarlyReplacement: the fallback starts its replacement owner before the
 \*                old one retired.
+\*   SettleFirst: after a settled rollback the CLI stops the run the ordinary
+\*                way before it reports and names `hack up`. FALSE reports at
+\*                once, while the original frontend may still be stopping it.
 EXTENDS Naturals, TLC
-CONSTANTS LateRefusal, JournalFirst, SettledCheck, EarlyReplacement
+CONSTANTS LateRefusal, JournalFirst, SettledCheck, EarlyReplacement, SettleFirst
 
 VARIABLES
     cli,        \* restart frontend
@@ -43,13 +46,13 @@ vars == <<cli, owner, containers, journal, inputs, validated, reply, effects,
           owners, fullStarted, downQueued, verdict>>
 
 TypeOK ==
-    /\ cli \in {"idle", "dispatched", "fallback", "done", "failed"}
+    /\ cli \in {"idle", "dispatched", "fallback", "done", "settling", "failed"}
     /\ owner \in {"serving", "stopping", "resuming", "rollingback", "gone"}
     /\ containers \in {"running", "stopped", "removed"}
     /\ journal \in {"clear", "extending"}
     /\ inputs \in {"same", "changed"}
     /\ validated \in {"none", "same", "changed"}
-    /\ reply \in {"none", "refused", "ok", "failed", "lost"}
+    /\ reply \in {"none", "refused", "ok", "rolledback", "failed", "lost"}
     /\ effects \in BOOLEAN
     /\ owners \in 0..2
     /\ fullStarted \in BOOLEAN
@@ -114,7 +117,8 @@ StopFails ==
 
 ResumeDone ==
     /\ owner = "resuming" /\ journal = "extending" /\ containers' = "running"
-    /\ journal' = "clear" /\ owner' = "serving" /\ reply' = "ok"
+    /\ journal' = "clear" /\ owner' = "serving"
+    /\ reply' = IF reply = "lost" THEN "lost" ELSE "ok"
     /\ UNCHANGED <<cli, inputs, validated, effects, owners, fullStarted,
                    downQueued, verdict>>
 
@@ -128,20 +132,25 @@ ResumeFails ==
 RollbackSettled ==
     /\ owner = "rollingback" /\ containers' = "stopped" /\ journal' = "clear"
     /\ owner' = "serving"
-    /\ reply' = IF LateRefusal THEN "refused" ELSE "failed"
+    /\ reply' = CASE reply = "lost" -> "lost"
+                 [] LateRefusal -> "refused"
+                 [] OTHER -> "rolledback"
     /\ UNCHANGED <<cli, inputs, validated, effects, owners, fullStarted,
                    downQueued, verdict>>
 
 RollbackUncertain ==
     /\ owner = "rollingback" /\ owner' = "serving"
-    /\ reply' = IF LateRefusal THEN "refused" ELSE "failed"
+    /\ reply' = CASE reply = "lost" -> "lost"
+                 [] LateRefusal -> "refused"
+                 [] OTHER -> "failed"
     /\ UNCHANGED <<cli, containers, journal, inputs, validated, effects, owners,
                    fullStarted, downQueued, verdict>>
 
 \* The reply may be lost after the owner acted (the CLI was killed, a
-\* transport error). The owner's effects stand.
+\* transport error). The owner's effects stand; a later owner outcome never
+\* reaches this CLI, which reports an unconfirmed outcome.
 LoseReply ==
-    /\ cli = "dispatched" /\ reply \in {"none", "ok", "failed"}
+    /\ cli = "dispatched" /\ reply \in {"none", "ok", "rolledback", "failed"}
     /\ reply' = "lost"
     /\ UNCHANGED <<cli, owner, containers, journal, inputs, validated, effects,
                    owners, fullStarted, downQueued, verdict>>
@@ -150,9 +159,20 @@ Receive ==
     /\ cli = "dispatched" /\ reply # "none"
     /\ cli' = CASE reply = "refused" -> "fallback"
                 [] reply = "ok" -> "done"
+                [] reply = "rolledback" /\ SettleFirst -> "settling"
                 [] OTHER -> "failed"
     /\ UNCHANGED <<owner, containers, journal, inputs, validated, reply,
                    effects, owners, fullStarted, downQueued, verdict>>
+
+\* After a settled rollback the CLI stops the run the ordinary way (its down
+\* is one more request the owner loop serializes), waits for its frontend,
+\* and only then reports and names `hack up`.
+Settle ==
+    /\ cli = "settling" /\ owner = "serving"
+    /\ cli' = "failed" /\ owner' = "gone" /\ owners' = owners - 1
+    /\ containers' = "removed" /\ journal' = "clear"
+    /\ UNCHANGED <<inputs, validated, reply, effects, fullStarted, downQueued,
+                   verdict>>
 
 \* The fallback is today's restart: its down stops the old owner, which
 \* retires (a request the owner loop takes only between requests), and only
@@ -198,7 +218,7 @@ HandleDown ==
 Next ==
     \/ ChangeInputs \/ SelectFails \/ Dispatch \/ Refuse \/ Accept
     \/ StopDone \/ LateJournal \/ StopFails \/ ResumeDone \/ ResumeFails
-    \/ RollbackSettled \/ RollbackUncertain \/ LoseReply \/ Receive
+    \/ RollbackSettled \/ RollbackUncertain \/ LoseReply \/ Receive \/ Settle
     \/ FullStop \/ FullStart \/ MonitorVerdict \/ QueueDown \/ HandleDown
 
 Spec == Init /\ [][Next]_vars
@@ -218,6 +238,9 @@ StoppedWindowJournaled ==
 \* No second owner: in-place never starts one, and the fallback starts its
 \* replacement only after the old owner retired.
 SingleOwner == owners <= 1
+
+\* `hack up` is named after a rolled-back restart only once the run stopped.
+AdvertiseAfterStop == (cli = "failed" /\ reply = "rolledback") => owner = "gone"
 
 \* The exit monitor never ends the run because of the restart's own stop.
 NoVerdictMidRequest == verdict # "midrequest"

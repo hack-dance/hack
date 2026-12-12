@@ -6,11 +6,12 @@ import { printCommandTimeline } from "./up-timings-output.ts";
 const TITLES = {
   down: "Stop timeline",
   ps: "Status timeline",
+  restart: "Restart timeline",
 } as const;
 
 /**
  * Opt-in `hack.timings/1` collection for a finite native command (`down`,
- * `ps`). Without either flag the action runs directly and the timing transport
+ * `ps`, `restart`). Without either flag the action runs directly and the timing transport
  * is never loaded. `--timings` prints the joined timeline to stderr, so a
  * `--json` result on stdout is unchanged; `--timings-file` writes the records
  * to a new JSONL file. Timing never changes the command's exit code or output.

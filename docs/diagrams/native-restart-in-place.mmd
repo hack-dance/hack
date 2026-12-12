@@ -1,0 +1,42 @@
+---
+title: RestartInPlace · owner
+---
+stateDiagram-v2
+  direction TB
+  [*] --> serving
+  serving --> serving : Refuse [inputs changed]
+  serving --> stopping : Accept [inputs same]
+  stopping --> resuming : StopDone
+  stopping --> rollingback : StopFails
+  resuming --> serving : ResumeDone [journaled]
+  resuming --> rollingback : ResumeFails
+  rollingback --> serving : RollbackSettled
+  rollingback --> serving : RollbackUncertain
+  serving --> gone : HandleDown [queued]
+  gone --> [*]
+
+  note right of serving
+    INV FallbackOnlyWithoutEffects
+    Refuse writes nothing.
+    One request at a time.
+  end note
+  note right of stopping
+    INV StoppedWindowJournaled
+    Journal before the stop.
+    Containers kept, not removed.
+  end note
+  note right of rollingback
+    Reply failed, never refused.
+    Uncertain keeps the journal.
+  end note
+
+  classDef live stroke-width:1.6px
+  classDef wait stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  classDef idle stroke-width:1.6px
+  class serving ok
+  class stopping live
+  class resuming live
+  class rollingback fail
+  class gone idle

@@ -18,6 +18,8 @@ mod extend;
 mod hostname_change;
 mod normalized;
 mod plan_reconcile;
+#[cfg(any(test, target_os = "macos"))]
+mod restart_in_place;
 #[cfg(target_os = "macos")]
 pub use normalized::run_normalized_with_host_dependencies_until;
 pub use normalized::{

@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-state" viewBox="0 0 1092 572" width="1092" height="572" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_tw:var(--pele-title-weight,bold);--_fm:var(--pele-font-mono,Geist Mono);font:15px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,Geist)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="state" data-theme="light"><style><![CDATA[/* Hack Dance house theme for Pele 1.9.x: ink on cream (fleet palette B). Light by default; dark via [data-theme=dark].
+   Colour only for meaning (house classes). Never resize label text: Pele sized label boxes for its own font size. */
+.pele {
+  --pele-font: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --pele-font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, monospace;
+  --pele-bg: #F3EFE3;
+  --pele-fg: #1D1D1B;
+  --pele-muted: #3D3C37;
+  --pele-line: #3D3C37;
+  --pele-surface: #FBF9F1;
+  --pele-surface-alt: #E8E4D8;
+  --pele-border: #66625A;
+  --pele-accent: #1D1D1B;
+  --pele-critical: #C2461F;
+  --pele-error: #C2461F;
+  --pele-radius: 8px;
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: #5b3df5; --pele-series-2: #0e9f8a; --pele-series-3: #e08a00; --pele-series-4: #d6345a;
+  --pele-series-5: #2f7de1; --pele-series-6: #8a5cf6; --pele-series-7: #4f9d2d; --pele-series-8: #a0674b;
+  /* semantic state tints (house classes) */
+  --hd-live: #4B4790;  --hd-live-bg: #E6E4F0;
+  --hd-wait: #34506E;  --hd-wait-bg: #D3DBE5;
+  --hd-ok:   #3A7A2E;  --hd-ok-bg:   #E2EBD9;
+  --hd-fail: #C2461F;  --hd-fail-bg: #F5E0D6;
+  --hd-idle: #8A8576;  --hd-idle-bg: #E8E4D8;
+  background: var(--pele-bg);
+}
+.pele[data-theme="dark"], [data-theme="dark"] .pele {
+  --pele-bg: #11100E;
+  --pele-fg: #EDE8D9;
+  --pele-muted: #C9C3B2;
+  --pele-line: #C9C3B2;
+  --pele-surface: #191815;
+  --pele-surface-alt: #1B1A17;
+  --pele-border: #8F897A;
+  --pele-accent: #EDE8D9;
+  --pele-critical: #FF7A52;
+  --pele-error: #FF7A52;
+  --pele-series-1: #9a86ff; --pele-series-2: #3fd1b8; --pele-series-3: #ffb547; --pele-series-4: #ff6b8b;
+  --pele-series-5: #6aa8ff; --pele-series-6: #c4a5ff; --pele-series-7: #8fd16a; --pele-series-8: #d29b7f;
+  --hd-live: #A39CE0;  --hd-live-bg: #24223A;
+  --hd-wait: #9DB4CF;  --hd-wait-bg: #22303D;
+  --hd-ok:   #7CC25E;  --hd-ok-bg:   #1C2A17;
+  --hd-fail: #FF7A52;  --hd-fail-bg: #33190F;
+  --hd-idle: #7A7466;  --hd-idle-bg: #1B1A17;
+}
+/* polish */
+.pele .pele-edge path { stroke-width: 1.4px; stroke-linecap: round; }
+.pele .pele-edge-label rect { fill: var(--pele-bg); }
+.pele .pele-edge-label text { fill: var(--pele-muted); }
+.pele .pele-cluster-label, .pele .pele-title { letter-spacing: .01em; }
+.pele .pele-node > rect, .pele .pele-node > path, .pele .pele-node > polygon, .pele .pele-node > circle, .pele .pele-node > ellipse { stroke-width: 1.2px; }
+/* house semantic classes: in Mermaid write `classDef live stroke-width:1.6px` + `class X live` */
+.pele .live > rect, .pele .live > path, .pele .live > polygon, .pele .live > circle, .pele .live > ellipse { fill: var(--hd-live-bg) !important; stroke: var(--hd-live) !important; }
+.pele .wait > rect, .pele .wait > path, .pele .wait > polygon, .pele .wait > circle, .pele .wait > ellipse { fill: var(--hd-wait-bg) !important; stroke: var(--hd-wait) !important; }
+.pele .ok   > rect, .pele .ok   > path, .pele .ok   > polygon, .pele .ok > circle, .pele .ok > ellipse { fill: var(--hd-ok-bg)   !important; stroke: var(--hd-ok)   !important; }
+.pele .fail > rect, .pele .fail > path, .pele .fail > polygon, .pele .fail > circle, .pele .fail > ellipse { fill: var(--hd-fail-bg) !important; stroke: var(--hd-fail) !important; }
+.pele .idle > rect, .pele .idle > path, .pele .idle > polygon, .pele .idle > circle, .pele .idle > ellipse { fill: var(--hd-idle-bg) !important; stroke: var(--hd-idle) !important; stroke-dasharray: 4 3; }
+.pele .live .pele-label { fill: var(--hd-live); font-weight: 600; }
+.pele .wait .pele-label { fill: var(--hd-wait); font-weight: 600; }
+.pele .ok   .pele-label { fill: var(--hd-ok);   font-weight: 600; }
+.pele .fail .pele-label { fill: var(--hd-fail); font-weight: 600; }
+.pele .idle .pele-label { fill: var(--hd-idle); }
+]]></style><text class="pele-title" font-weight="var(--_tw)" text-anchor="middle" xml:space="preserve"><tspan x="546" y="40.75">RestartInPlace · owner</tspan></text><g transform="translate(0,35)"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-transition" data-id="edge0"><path d="M596.65,38L596.65,87"/><path class="pele-marker" d="M596.65,94L593.29,86L600.01,86Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge1"><path d="M636.82,107.5C662.82,99.5 662.82,131.5 643.51,125.56"/><path class="pele-marker" d="M636.82,123.5L645.45,122.64L643.48,129.06Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge2"><path d="M596.65,137L596.65,149C596.65,153.63 120.81,162.88 120.81,167.5L120.81,222"/><path class="pele-marker" d="M120.81,229L117.45,221L124.17,221Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge3"><path d="M120.81,272L120.81,326.5C120.81,333.44 62.84,333.44 62.84,340.38L62.84,345"/><path class="pele-marker" d="M62.84,352L59.48,344L66.2,344Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge4"><path d="M120.81,272L120.81,284C120.81,296.25 178.77,296.25 178.77,308.5L178.77,395C178.77,429 520.22,429 520.22,463L520.22,459.5"/><path class="pele-marker" d="M520.22,466.5L516.86,458.5L523.58,458.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge5"><path d="M78.84,352L78.84,339C78.84,334.38 524.07,325.13 524.07,320.5L524.07,217C524.07,183 596.65,183 596.65,149L596.65,144"/><path class="pele-marker" d="M596.65,137L600.01,145L593.29,145Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge6"><path d="M70.84,395L70.84,437.5C70.84,443.88 520.22,456.63 520.22,463L520.22,459.5"/><path class="pele-marker" d="M520.22,466.5L516.86,458.5L523.58,458.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge7"><path d="M520.22,466.5L520.22,463C520.22,429 609.96,429 609.96,395L609.96,217C609.96,183 596.65,183 596.65,149L596.65,144"/><path class="pele-marker" d="M596.65,137L600.01,145L593.29,145Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge8"><path d="M520.22,466.5L520.22,463C520.22,429 735.85,429 735.85,395L735.85,217C735.85,183 596.65,183 596.65,149L596.65,144"/><path class="pele-marker" d="M596.65,137L600.01,145L593.29,145Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge9"><path d="M596.65,137L596.65,149C596.65,154.83 831.58,161.67 831.58,167.5L831.58,222"/><path class="pele-marker" d="M831.58,229L828.22,221L834.94,221Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge10"><path d="M831.58,272L831.58,357.5"/><path class="pele-marker" d="M831.58,364.5L828.22,356.5L834.94,356.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="serving-serving----note-11"><path d="M636.82,115.5L859.01,115.5"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="stopping-stopping----note-12"><path d="M165.16,250.5L209.16,250.5"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="rollingback-rollingback----note-13"><path d="M572.06,488L616.06,488"/></g></g><g class="pele-edge-labels" font-size="13"><g class="pele-edge-label" data-id="edge1"><rect x="668.82" y="105.5" width="148.19" height="20" rx="3" fill="var(--_bg)"/><text x="742.92" y="120.05" text-anchor="middle">Refuse [inputs changed]</text></g><g class="pele-edge-label" data-id="edge2"><rect x="56.47" y="169.5" width="128.67" height="20" rx="3" fill="var(--_bg)"/><text x="120.81" y="184.05" text-anchor="middle">Accept [inputs same]</text></g><g class="pele-edge-label" data-id="edge3"><rect x="87.9" y="304.5" width="65.81" height="20" rx="3" fill="var(--_bg)"/><text x="120.81" y="319.05" text-anchor="middle">StopDone</text></g><g class="pele-edge-label" data-id="edge4"><rect x="147.68" y="363.5" width="62.18" height="20" rx="3" fill="var(--_bg)"/><text x="178.77" y="378.05" text-anchor="middle">StopFails</text></g><g class="pele-edge-label" data-id="edge5"><rect x="448.18" y="240.5" width="151.78" height="20" rx="3" fill="var(--_bg)"/><text x="524.07" y="255.05" text-anchor="middle">ResumeDone [journaled]</text></g><g class="pele-edge-label" data-id="edge6"><rect x="28.92" y="415.5" width="83.84" height="20" rx="3" fill="var(--_bg)"/><text x="70.84" y="430.05" text-anchor="middle">ResumeFails</text></g><g class="pele-edge-label" data-id="edge7"><rect x="560.8" y="363.5" width="98.31" height="20" rx="3" fill="var(--_bg)"/><text x="609.96" y="378.05" text-anchor="middle">RollbackSettled</text></g><g class="pele-edge-label" data-id="edge8"><rect x="679.11" y="363.5" width="113.47" height="20" rx="3" fill="var(--_bg)"/><text x="735.85" y="378.05" text-anchor="middle">RollbackUncertain</text></g><g class="pele-edge-label" data-id="edge9"><rect x="763.27" y="169.5" width="136.62" height="20" rx="3" fill="var(--_bg)"/><text x="831.58" y="184.05" text-anchor="middle">HandleDown [queued]</text></g></g><g class="pele-nodes"><g class="pele-node pele-state-start" data-id="root_start" transform="translate(596.65,31)"><circle r="7" fill="var(--_l)"/></g><g class="pele-node pele-state live" data-id="resuming" transform="translate(70.84,373.5)"><rect x="-46.84" y="-21.5" width="93.68" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">resuming</text></g><g class="pele-node pele-state idle" data-id="gone" transform="translate(831.58,250.5)"><rect x="-32.68" y="-21.5" width="65.36" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">gone</text></g><g class="pele-node pele-state-end" data-id="root_end" transform="translate(831.58,373.5)"><circle r="8.5" fill="var(--_bg)" stroke="var(--_l)"/><circle r="5" fill="var(--_l)"/></g><g class="pele-node pele-state ok" data-id="serving" transform="translate(596.65,115.5)"><rect x="-40.17" y="-21.5" width="80.35" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">serving</text></g><g class="pele-node pele-state live" data-id="stopping" transform="translate(120.81,250.5)"><rect x="-44.35" y="-21.5" width="88.7" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">stopping</text></g><g class="pele-node pele-state fail" data-id="rollingback" transform="translate(520.22,488)"><rect x="-51.84" y="-21.5" width="103.69" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">rollingback</text></g><g class="pele-note" data-id="serving----note-11" transform="translate(963.12,115.5)"><path d="M-104.11,-33.5H96.11L104.11,-25.5V33.5H-104.11Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M96.11,-33.5V-25.5H104.11" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-12.45">INV FallbackOnlyWithoutEffects</tspan><tspan x="0" y="4.55">Refuse writes nothing.</tspan><tspan x="0" y="21.55">One request at a time.</tspan></text></g><g class="pele-note" data-id="stopping----note-12" transform="translate(309.67,250.5)"><path d="M-100.51,-33.5H92.51L100.51,-25.5V33.5H-100.51Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M92.51,-33.5V-25.5H100.51" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-12.45">INV StoppedWindowJournaled</tspan><tspan x="0" y="4.55">Journal before the stop.</tspan><tspan x="0" y="21.55">Containers kept, not removed.</tspan></text></g><g class="pele-note" data-id="rollingback----note-13" transform="translate(708.98,488)"><path d="M-92.93,-25H84.93L92.93,-17V25H-92.93Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M84.93,-25V-17H92.93" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-3.95">Reply failed, never refused.</tspan><tspan x="0" y="13.05">Uncertain keeps the journal.</tspan></text></g></g></g></svg>

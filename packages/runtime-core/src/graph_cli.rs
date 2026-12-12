@@ -844,6 +844,7 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
     let mut automatic_dependency_slots = false;
     let mut report_started = false;
     let mut returned_at_started = false;
+    let mut restart_in_place = false;
     let mut live_source = false;
     let mut shared_source = false;
     let mut json = false;
@@ -909,6 +910,13 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
                 return Err(invalid());
             }
             report_started = true;
+            continue;
+        }
+        if key == "--restart-in-place" {
+            if restart_in_place || *action != "extend" {
+                return Err(invalid());
+            }
+            restart_in_place = true;
             continue;
         }
         if key == "--returned-at-started" {
@@ -1365,6 +1373,7 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
                         automatic_dependency_slots,
                         report_started,
                         returned_at_started,
+                        restart_in_place,
                     },
                 );
             }

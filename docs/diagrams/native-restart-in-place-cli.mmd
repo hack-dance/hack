@@ -1,0 +1,29 @@
+---
+title: RestartInPlace · CLI
+---
+stateDiagram-v2
+  direction TB
+  [*] --> idle
+  idle --> fallback : SelectFails
+  idle --> dispatched : Dispatch [serving]
+  dispatched --> fallback : Receive [refused]
+  dispatched --> done : Receive [ok]
+  dispatched --> failed : Receive [failed or lost]
+  fallback --> [*] : FullRestart
+  done --> [*]
+  failed --> [*]
+
+  note right of dispatched
+    INV FallbackOnlyWithoutEffects
+    Lost reply, cancel or failure
+    never falls back.
+  end note
+
+  classDef live stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  classDef idle stroke-width:1.6px
+  class idle idle
+  class dispatched live
+  class done ok
+  class failed fail

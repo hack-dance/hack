@@ -338,6 +338,8 @@ fn serve_input<'a>(
     if options.routing_enrolled != !route_slots.is_empty() {
         return Err(refused());
     }
+    // Keyed, process-local and value-free: only an in-place restart compares it.
+    runtime.managed_digest = Some(super::restart_in_place::ManagedDigest::new(managed)?);
     let (managed, files) = (managed.values, managed.files);
     let compiled_normalized = if let Some((compose, _)) = normalized {
         let compiled = super::compile_normalized_inputs(
@@ -635,7 +637,8 @@ fn serve_input<'a>(
                 continue;
             }
             if let Some(extend) = request.extend {
-                let has_routes = extend.has_routes();
+                // An in-place restart adds no route: the frontend keeps its ingress.
+                let has_routes = extend.has_routes() && !extend.restarts_in_place();
                 let stop = std::rc::Rc::new(std::cell::RefCell::new(None));
                 let serve = (|| {
                     Ok::<_, CandidateError>(StartupServer {

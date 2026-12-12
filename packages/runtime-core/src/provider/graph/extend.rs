@@ -219,11 +219,22 @@ pub(super) struct Selection<'a> {
     pub combined: Option<super::foreground::CombinedExtensionInput>,
     pub managed: ManagedInput<'a>,
     pub deadline: Instant,
+    /// Restart every owned service in place (see `restart_in_place`).
+    pub restart: bool,
 }
 
 /// The foreground loop serializes this request with down, jobs and dependency
 /// refresh. The Engine lease covers ownership checks, intent and guest effects.
 /// Every effect then has the same cleanup authority as a cold graph start.
+#[cfg(target_os = "macos")]
+struct CombinedCommit {
+    combined: Input,
+    reviewed: project::PlanReport,
+    review: CombinedReview,
+    covers_owned: bool,
+    identity: NormalizedInputIdentity,
+}
+
 #[cfg(target_os = "macos")]
 pub(super) struct Started {
     pub receipt: Receipt,
@@ -233,11 +244,40 @@ pub(super) struct Started {
     pub combined_review: CombinedReview,
 }
 
+/// A targeted start, or with `restart` an in-place restart. An in-place
+/// restart's error before its first durable write is reported as
+/// [`super::restart_in_place::REFUSED`] (a cancel keeps its own code); later
+/// errors keep their codes and never permit a fallback.
 #[cfg(target_os = "macos")]
 pub(super) fn run(
     candidate: &Candidate,
     selected: Selection<'_>,
     startup: &mut HostRelayRuntime,
+) -> Result<Started, CandidateError> {
+    let restart = selected.restart;
+    let mut effects = false;
+    let result = run_selected(candidate, selected, startup, &mut effects);
+    match result {
+        Err(error) if restart && !effects && error.code != "graph_cancelled" => {
+            Err(super::restart_in_place::refused())
+        }
+        result => {
+            if result.is_ok() && !restart && effects {
+                // Services started by an append received input the recorded
+                // digest does not describe; in-place restart is refused from now on.
+                startup.managed_digest = None;
+            }
+            result
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_selected(
+    candidate: &Candidate,
+    selected: Selection<'_>,
+    startup: &mut HostRelayRuntime,
+    effects: &mut bool,
 ) -> Result<Started, CandidateError> {
     let Selection {
         options,
@@ -245,7 +285,17 @@ pub(super) fn run(
         combined: full_identity,
         managed,
         deadline,
+        restart,
     } = selected;
+    if restart
+        && (full_identity.is_some()
+            || !startup
+                .managed_digest
+                .as_ref()
+                .is_some_and(|digest| digest.matches(managed)))
+    {
+        return Err(super::restart_in_place::refused());
+    }
     check_environment_deadline(deadline)?;
     let compiled = compile_normalized_inputs(candidate, &options, managed.values)?;
     let mut environments = pending_environments(&compiled, managed.files, deadline)?;
@@ -287,6 +337,15 @@ pub(super) fn run(
         return Err(refused(
             "The current graph is changed or incomplete. Inspect it before retrying, or stop it with hack down.",
         ));
+    }
+    if restart
+        && (super::restart_in_place::admitted_plan(&receipt) != options.run.expected_plan
+            || receipt.normalized_input.as_ref().is_none_or(|input| {
+                input.normalized_compose_sha256 != inputs.review.plan.compose_sha256
+                    || input.original_compose_sha256 != options.compose.expected_compose_sha256
+            }))
+    {
+        return Err(super::restart_in_place::refused());
     }
     startup.check_cancelled()?;
     startup.verify(&engine, &mut receipt, &root)?;
@@ -334,6 +393,14 @@ pub(super) fn run(
         let value = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
             refused("An already owned service is missing. Use hack down to reconcile the run.")
         })?;
+        if restart {
+            if !super::restart_in_place::container_restartable(resource, &value)? {
+                return Err(super::restart_in_place::refused());
+            }
+            restart_policy::verify_admitted(resource, &value)?;
+            resuming.insert(name.clone());
+            continue;
+        }
         let state = observation(&value)?;
         if value["State"]["Running"] == true
             || receipt.readiness[name] == Condition::Completed
@@ -348,6 +415,17 @@ pub(super) fn run(
                 "An owned service is changing state. Retry after hack ps reports it running or stopped.",
             ));
         }
+    }
+    // An in-place restart covers exactly the owned services, all of them.
+    if restart
+        && (prepared.configs.len() != owned.len()
+            || !receipt
+                .resources
+                .values()
+                .filter(|resource| resource.kind == Kind::Container)
+                .all(|resource| owned.contains(&resource.key)))
+    {
+        return Err(super::restart_in_place::refused());
     }
     let previous_input = startup.extension_input.as_ref();
     let authored = previous_input
@@ -383,30 +461,43 @@ pub(super) fn run(
             })
         })
     });
-    let combined = if let Some(previous) = previous_input {
-        previous.combine(next_input, &prepared.configs)?
+    // An in-place restart adds nothing: the receipt keeps its admitted input
+    // identity and the owner its recorded input, so no combined review runs.
+    let combined_commit = if restart {
+        None
     } else {
-        next_input
-    };
-    let combined_services = receipt
-        .readiness
-        .keys()
-        .chain(prepared.configs.keys())
-        .map(String::as_str)
-        .collect();
-    let (reviewed, review) = review_combined(
-        candidate,
-        options.compose,
-        &combined.document,
-        full_identity.as_ref().and_then(|full| full.review()),
-        &combined_services,
-    )?;
-    let combined_review = committed_review(offered, full_identity.is_some(), review);
-    let combined_covers_owned = reviews_services(&reviewed.plan, &combined_services);
-    let combined_identity = NormalizedInputIdentity {
-        namespace: receipt.namespace.clone(),
-        original_compose_sha256: options.compose.expected_compose_sha256.to_owned(),
-        normalized_compose_sha256: reviewed.plan.compose_sha256.clone(),
+        let combined = if let Some(previous) = previous_input {
+            previous.combine(next_input, &prepared.configs)?
+        } else {
+            next_input
+        };
+        let combined_services = receipt
+            .readiness
+            .keys()
+            .chain(prepared.configs.keys())
+            .map(String::as_str)
+            .collect();
+        let (reviewed, review) = review_combined(
+            candidate,
+            options.compose,
+            &combined.document,
+            full_identity.as_ref().and_then(|full| full.review()),
+            &combined_services,
+        )?;
+        let combined_review = committed_review(offered, full_identity.is_some(), review);
+        let combined_covers_owned = reviews_services(&reviewed.plan, &combined_services);
+        let combined_identity = NormalizedInputIdentity {
+            namespace: receipt.namespace.clone(),
+            original_compose_sha256: options.compose.expected_compose_sha256.to_owned(),
+            normalized_compose_sha256: reviewed.plan.compose_sha256.clone(),
+        };
+        Some(CombinedCommit {
+            combined,
+            reviewed,
+            review: combined_review,
+            covers_owned: combined_covers_owned,
+            identity: combined_identity,
+        })
     };
     let bridge_count = prepared
         .resources
@@ -491,12 +582,15 @@ pub(super) fn run(
     }
     // Keep the approved share and cache publication. Its execution contract
     // must describe the combined review, even when only the old services bind source.
-    let combined_contract = receipt
-        .source
-        .as_ref()
-        .filter(|binding| binding.shared.is_some() && combined_covers_owned)
-        .map(|_| source::review_shared_contract(&reviewed.plan))
-        .transpose()?;
+    let combined_contract = match &combined_commit {
+        Some(commit) => receipt
+            .source
+            .as_ref()
+            .filter(|binding| binding.shared.is_some() && commit.covers_owned)
+            .map(|_| source::review_shared_contract(&commit.reviewed.plan))
+            .transpose()?,
+        None => None,
+    };
     startup.check_cancelled()?;
     receipt.extending = prepared
         .configs
@@ -524,6 +618,9 @@ pub(super) fn run(
     };
     // A single journal commit enrolls every new name before the first create.
     // Keep the active phase and all old entries until the extension commits.
+    // From here on an in-place restart is never refused: its caller must not
+    // fall back, and a failure rolls back as a failed targeted start does.
+    *effects = true;
     session.save()?;
     let result = (|| {
         for key in existing_volumes {
@@ -543,6 +640,13 @@ pub(super) fn run(
             prepared.probes,
         )?);
         session.save()?;
+        if restart {
+            // Retaining stop of every owned container under the journal: no
+            // removal, so IDs, mounts, volumes and staged private input stay.
+            // The resume below starts the same containers in graph order.
+            session.check_cancelled()?;
+            shutdown::stop_selected(&session.engine, &session.receipt, false)?;
+        }
         if !resuming.is_empty() {
             session.check_cancelled()?;
             bridges::release_extension(candidate, &session.engine, &session.receipt, &resuming)?;
@@ -579,8 +683,10 @@ pub(super) fn run(
             .ok_or_else(|| refused("Targeted start requires the owner's publication set."))?;
         publications.verify_extension(candidate, &receipt)?;
         startup.check_cancelled()?;
-        receipt.normalized_input = Some(combined_identity);
-        receipt.input_plan_id = Some(reviewed.plan_id);
+        if let Some(commit) = &combined_commit {
+            receipt.normalized_input = Some(commit.identity.clone());
+            receipt.input_plan_id = Some(commit.reviewed.plan_id.clone());
+        }
         if let Some(contract) = combined_contract {
             let source = receipt
                 .source
@@ -594,8 +700,14 @@ pub(super) fn run(
     });
     match committed {
         Ok(templates) => {
-            startup.remember_extensions(templates);
-            startup.extension_input = Some(combined);
+            let combined_review = match combined_commit {
+                Some(commit) => {
+                    startup.remember_extensions(templates);
+                    startup.extension_input = Some(commit.combined);
+                    commit.review
+                }
+                None => CombinedReview::Cli,
+            };
             Ok(Started {
                 receipt,
                 services,

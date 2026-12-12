@@ -1,0 +1,25 @@
+---
+title: Cold boot after a native upgrade
+---
+flowchart TB
+    admitted["Boot admitted under lease"] --> spec{"Machine and saved agent valid?"}
+    spec -->|Yes| proof{"Current agent verified?"}
+    proof -->|Yes| handoff["Pin machine and agent digests"]
+    handoff --> released["Release after final recheck"]
+    released --> locked{"Machine unchanged, worker absent?"}
+    locked -->|Yes| lock{"Hold VM lock?"}
+    lock -->|Yes| matchbytes{"Agent bytes match?"}
+    matchbytes -->|Yes| stage["Stage verified bytes as /init"]
+    stage --> start["Hand off lock and start worker"]
+    start --> guest{"Guest identity and /init match?"}
+    guest -->|Yes| adopt["Continue setup"]
+    spec -->|No or unknown| refuse["Refuse before boot"]
+    proof -->|No or unknown| refuse
+    locked -->|No or unknown| refuse
+    lock -->|No or unknown| refuse
+    matchbytes -->|No or unknown| refuse
+    guest -->|No or unknown| failboot["Failed boot recovery"]
+    classDef ok stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+    class adopt ok
+    class refuse,failboot fail

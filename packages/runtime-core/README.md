@@ -1001,6 +1001,35 @@ see [`provider-patches/README.md`](provider-patches/README.md).
 
 ## Provider owner receipt compatibility
 
+An installed executor can [verify a running provider from a retained bundle](../../docs/diagrams/retained-provider.svg).
+The installer pins the version receipt in the channel's selection record.
+The receipt must bind the exact native home by device and inode and pin the
+SHA-256 of that version's `bundle/hack-vmm`. A shared version must also name
+the original home owner in both records. The runtime checks these private
+records independently of which version the launcher currently selects.
+An executor pinned under the channel's `versions` directory refuses a newer
+provider, even if an online upgrade has selected it. A separate manual build
+has no channel version and still requires all the installation and live proofs.
+The live PID, native start time, UID, executable, machine and disks must still
+match. The same bundle proof applies to clean-stop reserve admission. A new
+boot clears the old process identity and uses the active provider.
+
+On a [cold boot after an upgrade](../../docs/diagrams/upgrade-cold-boot.svg),
+the saved machine can still name the agent from its creation bundle. Before
+releasing the boot lock, Hack verifies that path against the same home and
+installation records if it differs from the current agent. It checks the
+current agent against the installed receipt or the selected manual bundle's
+`SHA256SUMS` (in the sibling `.vmm` directory for a runtime-only build).
+After quiescent rollback the saved agent can be newer than the executor.
+It must still verify, but only the executor's own agent runs. Keep the
+creating bundle and its receipts intact. A source checkout can also use a
+standalone development agent.
+The machine and agent digests bind this boot only. The provider verifies
+the machine again under its lifecycle lock and installs the verified current
+agent bytes as `/init` only after proving the old worker absent. This leaves
+the saved agent path and retained disks alone. Guest setup independently
+checks `/init` before using the storage. A running pool keeps its own agent.
+
 The provider owner receipt is `<state root>/run/smolvm/owner.json`, the `Owner`
 struct in [`src/provider/state.rs`](src/provider/state.rs). This section describes
 what the code does today. There is no migration step, schema negotiation or
@@ -1057,10 +1086,9 @@ was added after `v5.0.0-next.8`. What this means in practice:
   a field that is written only when set means earlier binaries refuse only the
   receipts where it is set.
 
-The prerelease installer gives each versioned selection its own home, so those
-versions never share an owner receipt. These rules apply when one home is shared
-across builds: a manual bundle selected with the same `HACK_NATIVE_HOME`, or
-successive builds of one checkout, which share its `.hack-local`.
+These rules apply to upgrades sharing an installed native home, manual bundles
+selected with the same `HACK_NATIVE_HOME`, and successive builds of one checkout
+that share its `.hack-local`. Independent homes have separate owner receipts.
 
 ## Named-volume integrity qualification
 

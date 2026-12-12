@@ -4,7 +4,7 @@
 //! (macOS) or `/dev/kvm` (Linux). Admission, leases, durable intent, identity checks,
 //! and crash recovery remain owned by `lifecycle`.
 
-use super::{FreshCreate, MachineSpec, StartPermit, VmBackend, root as pool_root};
+use super::{BootAgent, FreshCreate, MachineSpec, StartPermit, VmBackend, root as pool_root};
 use crate::provider::vm_backend::{HackVmmBackend, VmBackendKind};
 use crate::provider::{NetworkIntent, identity, process, state, state::Owner};
 use crate::{Candidate, CandidateError};
@@ -64,12 +64,28 @@ pub(in crate::provider) fn provider_binary_for_owner(
     candidate: &Candidate,
     owner: &Owner,
 ) -> PathBuf {
-    if let Some(legacy_bin) =
-        crate::provider::artifact::legacy_smolvm_owner_binary(candidate, owner)
+    let active = provider_binary_for_offline_recovery(candidate, owner);
+    // An upgrade changes the launch target, not the running process. An
+    // unproven alternate path must still mismatch the active expectation.
+    if let Some(process) = &owner.process
+        && process.executable != active
+        && owner.checkout == candidate.checkout
+        && let Some(retained) =
+            crate::provider::artifact::retained_vmm::resolve(candidate, &process.executable)
     {
-        return legacy_bin;
+        return retained;
     }
-    active_provider_binary_path(candidate)
+    active
+}
+
+/// Offline repairs rely on absence scans covering the active and legacy
+/// executables only. A retained bundle must not widen their authority.
+pub(in crate::provider) fn provider_binary_for_offline_recovery(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> PathBuf {
+    crate::provider::artifact::legacy_smolvm_owner_binary(candidate, owner)
+        .unwrap_or_else(|| active_provider_binary_path(candidate))
 }
 
 /// Deterministic provider binary path for read-only identity inspection when no `Owner`
@@ -684,11 +700,15 @@ impl VmBackend for HackVmmCli<'_> {
         self.create_machine_record(spec)
     }
 
-    fn start(&self, _permit: StartPermit) -> Result<(), CandidateError> {
+    fn start(&self, _permit: StartPermit, agent: BootAgent) -> Result<(), CandidateError> {
         prepare_machine_disks(self.candidate, self.owner)?;
         let mut args = vec![
             "machine".to_owned(),
             "start".to_owned(),
+            "--boot-agent".to_owned(),
+            agent.path,
+            agent.sha256,
+            agent.machine_sha256,
             "--root".to_owned(),
             vmm_root(self.candidate).display().to_string(),
             "--name".to_owned(),
@@ -857,9 +877,9 @@ impl VmBackend for SelectedLifecycleBackend<'_> {
         }
     }
 
-    fn start(&self, permit: StartPermit) -> Result<(), CandidateError> {
+    fn start(&self, permit: StartPermit, agent: BootAgent) -> Result<(), CandidateError> {
         match self {
-            Self::HackVmm(vmm) => vmm.start(permit),
+            Self::HackVmm(vmm) => vmm.start(permit, agent),
         }
     }
 

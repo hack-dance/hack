@@ -50,6 +50,16 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 - After continuous `0` active workloads for `idle_freeze_delay_ms` (default `60_000 ms`), `PowerController` transitions `Running -> Quiescing -> Frozen`.
 - Incoming socket activity (`on_socket_activity`) while `Frozen` transitions immediately to `Thawing { sync_clock_ns }` and emits `ThawVcpus` followed by `SyncClock { host_unix_ns }` (`hack-vm-protocol` v2 `CAP_POWER`).
 
+### 7. Per-boot guest agent
+
+Runtime-managed `machine start` takes `--boot-agent PATH AGENT_SHA256 MACHINE_SHA256`.
+The hashes cover the actual agent bytes and the exact audited `machine.json`.
+The provider rechecks the record under the machine lock and stages the same
+bytes it hashed while holding `vm.lock`. A digest failure leaves the previous
+root filesystem in place. The worker uses the staged root filesystem, and
+the agent selection is never written back to the machine. Standalone starts
+without this option still use the saved specification.
+
 ## Verification
 
 Direct `hack-vmm stack up` starts services in topological `depends_on` order.

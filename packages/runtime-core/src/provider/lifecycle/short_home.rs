@@ -7,7 +7,7 @@
 use super::binary;
 use super::{
     Owner, RuntimeStatus, any_provider_executable_running, finish_absent_locked, identity,
-    lock_absent_disks, provider_binary_for_owner, root, state, status, verify_disks,
+    lock_absent_disks, provider_binary_for_offline_recovery, root, state, status, verify_disks,
 };
 use crate::{Candidate, CandidateError};
 
@@ -22,7 +22,7 @@ fn dead_provider(candidate: &Candidate, owner: &Owner) -> Result<(), CandidateEr
     identity::verify(
         process,
         process,
-        &provider_binary_for_owner(candidate, owner),
+        &provider_binary_for_offline_recovery(candidate, owner),
         unsafe { libc::geteuid() },
     )?;
     if identity::alive(process.pid)? || any_provider_executable_running(candidate)? {

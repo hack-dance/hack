@@ -1,4 +1,5 @@
 //! The release archive is pinned, verified before extraction, and never installed globally.
+pub(super) mod retained_vmm;
 use super::{
     process::{clean_command, run},
     state::{self, io},
@@ -21,8 +22,12 @@ pub struct Artifact {
 }
 
 pub fn digest(path: &Path) -> Result<String, CandidateError> {
-    let mut file = File::open(path).map_err(io)?;
-    if file.metadata().map_err(io)?.len() > 128 * 1024 * 1024 {
+    digest_file(File::open(path).map_err(io)?)
+}
+
+fn digest_file(file: File) -> Result<String, CandidateError> {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    if file.metadata().map_err(io)?.len() > MAX_BYTES {
         return Err(CandidateError::new(
             "artifact_invalid",
             "Artifact file exceeds the pinned package's 128 MiB per-file limit.",
@@ -30,8 +35,15 @@ pub fn digest(path: &Path) -> Result<String, CandidateError> {
     }
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
+    let mut file = file.take(MAX_BYTES + 1);
     loop {
         let n = file.read(&mut buffer).map_err(io)?;
+        if file.limit() == 0 {
+            return Err(CandidateError::new(
+                "artifact_invalid",
+                "Artifact grew beyond its size limit.",
+            ));
+        }
         if n == 0 {
             break;
         }

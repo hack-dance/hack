@@ -383,6 +383,19 @@ fn observation_refused() -> CandidateError {
     )
 }
 
+// Each branch includes the same lock, identity and state checks. Keeping the
+// two scripts separate lets the v2 agent dispatch each directly in argv.
+#[cfg(any(test, target_os = "macos"))]
+const OBSERVE_CAPTURE: &str = concat!(
+    include_str!("relay-observe-lock.sh"),
+    include_str!("relay-observe.sh")
+);
+#[cfg(any(test, target_os = "macos"))]
+const OBSERVE_RETIRED: &str = concat!(
+    include_str!("relay-observe-lock.sh"),
+    include_str!("relay-observe-retired.sh")
+);
+
 #[cfg(target_os = "macos")]
 fn observe_cleanup(
     engine: &Engine<'_>,
@@ -424,9 +437,12 @@ fn observe_cleanup(
         evidence.map_or(0, |e| e.kernel_socket_inode).to_string(),
     ];
     let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let output = engine
-        .guest()
-        .execute_cleanup(include_str!("relay-observe.sh"), &borrowed)?;
+    let script = if evidence.is_some() {
+        OBSERVE_RETIRED
+    } else {
+        OBSERVE_CAPTURE
+    };
+    let output = engine.guest().execute_cleanup(script, &borrowed)?;
     check_observation_stage(&output)?;
     Ok(output)
 }
@@ -479,7 +495,26 @@ pub(super) fn capture_cleanup(
     slot: u8,
     assignment: &bridges::Assignment,
 ) -> Result<CleanupEvidence, CandidateError> {
-    CleanupEvidence::parse(&observe_cleanup(engine, slot, assignment, None)?)
+    probe_cleanup(engine, slot, assignment)?.ok_or_else(observation_refused)
+}
+
+/// Only a canonical hint can request the independent retirement check. A lost
+/// reply, malformed identity or failed observation must stop cleanup instead.
+#[cfg(target_os = "macos")]
+pub(super) fn probe_cleanup(
+    engine: &Engine<'_>,
+    slot: u8,
+    assignment: &bridges::Assignment,
+) -> Result<Option<CleanupEvidence>, CandidateError> {
+    parse_cleanup_probe(&observe_cleanup(engine, slot, assignment, None)?)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_cleanup_probe(output: &str) -> Result<Option<CleanupEvidence>, CandidateError> {
+    if output == "relay-needs-inspection-v1\n" {
+        return Ok(None);
+    }
+    CleanupEvidence::parse(output).map(Some)
 }
 /// Canonical numeric-only metadata pins an already exited helper and the guest
 /// allocation/fence identities throughout interrupted stop and removal.
@@ -935,6 +970,16 @@ mod tests {
         assert_eq!(run(&allocation, "7").stdout, b"present\n");
     }
     #[test]
+    fn relay_observation_fits_direct_dispatch_with_boot_and_storage_checks() {
+        for script in [OBSERVE_CAPTURE, OBSERVE_RETIRED] {
+            // Reserve space for OwnedGuest::execute_mode's identity preamble.
+            assert!(script.len() + 224 <= 4096);
+            assert!(script.contains("flock -s -w 5 9\n"));
+            assert!(!script.contains("fence_write"));
+        }
+    }
+
+    #[test]
     fn observer_descriptor_loop_expands_only_its_controlled_glob() {
         use std::os::unix::fs::symlink;
         let directory = crate::unique_test_root(&std::env::temp_dir(), "hack-observe-glob");
@@ -947,9 +992,9 @@ mod tests {
         let _remove = Remove(directory.clone());
         std::fs::create_dir_all(directory.join("42/fd")).unwrap();
         symlink("socket:[999]", directory.join("42/fd/3")).unwrap();
-        let script = include_str!("relay-observe.sh");
-        let start = script.find(" set +f\n for fd").unwrap();
-        let end = start + script[start..].find(" set -f\n").unwrap() + " set -f\n".len();
+        let script = OBSERVE_CAPTURE;
+        let start = script.find("set +f\nfor fd").unwrap();
+        let end = start + script[start..].find("set -f\n").unwrap() + "set -f\n".len();
         let loop_body = script[start..end].replace("/proc/", "\"$1\"/");
         let program = format!(
             "set -efu\npid=42; kernel=999; found=0; root=$1; external=$2\n{loop_body}test \"$found\" = 1\nset -- \"$root\"/42/fd/*\ntest \"$#\" = 1\ntest \"$1\" = \"$root/42/fd/*\"\nset -- \"$external\"\ntest \"$1\" = 'untrusted * field'\n"
@@ -965,6 +1010,66 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cleanup_probe_distinguishes_retirement_from_uncertain_observation() {
+        let hint = "relay-needs-inspection-v1\n";
+        assert!(parse_cleanup_probe(hint).unwrap().is_none());
+        for output in [
+            "",
+            hint.trim(),
+            "relay-needs-inspection-v1\nextra\n",
+            "relay-observation-refused 10\n",
+            "exited\n",
+        ] {
+            assert!(parse_cleanup_probe(output).is_err());
+        }
+        let line = "relay-captured-v1 42 123 1:456 1:789 999\n";
+        assert_eq!(
+            parse_cleanup_probe(line).unwrap(),
+            Some(CleanupEvidence::parse(line).unwrap())
+        );
+        let fixture = super::super::tests::Fixture::new();
+        let proc = fixture.0.join("42");
+        let script = OBSERVE_CAPTURE;
+        let phase = &script
+            [script.find("inspect_retirement()").unwrap()..script.find("stage=7\n").unwrap()];
+        let process = script
+            [script.find("stage=10\n").unwrap()..script.find("stage=11\n").unwrap()]
+            .replace("/proc/$pid", "$root/42");
+        let program = format!(
+            "set -efu\nroot=$1; phase=$2; pid=42; born=123\n{phase}{process}printf 'continue\\n'\n"
+        );
+        let run = |state: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &program, "probe-retirement-test"])
+                .arg(&fixture.0)
+                .arg(state)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(run("launching").stdout, hint.as_bytes());
+        assert_eq!(run("closing").stdout, hint.as_bytes());
+        assert!(!run("other").status.success());
+        std::fs::create_dir(&proc).unwrap();
+        assert!(!run("launching").status.success());
+        let write = |status: &str, born: u64| {
+            std::fs::write(
+                proc.join("stat"),
+                format!("42 (relay ) name) {status} {}{born} 0\n", "1 ".repeat(18)),
+            )
+            .unwrap();
+        };
+        write("S", 123);
+        assert_eq!(run("launching").stdout, b"continue\n");
+        write("Z", 123);
+        assert_eq!(run("launching").stdout, hint.as_bytes());
+        for state in ["Z", "S"] {
+            write(state, 124);
+            assert!(!run("launching").status.success());
+        }
     }
 
     #[cfg(target_os = "macos")]

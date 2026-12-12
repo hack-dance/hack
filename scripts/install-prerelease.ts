@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
 import { homedir } from "node:os";
 import { join } from "node:path";
+import {
+  candidateProcesses,
+  candidateProcessSummary,
+} from "../src/lib/candidate-processes.ts";
 import { Channel, rollbackUninstall } from "./installer/channel.ts";
 import {
   candidateVersion,
@@ -168,18 +172,36 @@ export async function main(inputArgv: string[]) {
         callerUmask
       );
     }
+    const nativeHome =
+      command === "status" &&
+      platform === "darwin-arm64" &&
+      channel.state.selected
+        ? channel.nativeHome(channel.state.selected)
+        : undefined;
+    // Keep the validated receipt snapshot, then release before slow ps/kernel
+    // inspection so reporting cannot delay publication or a new launch.
+    if (command === "status") {
+      release();
+    }
+    const processes =
+      command === "status"
+        ? await candidateProcesses({
+            root: channel.root,
+            installed: Object.keys(channel.state.installed),
+            selected: channel.state.selected,
+          })
+        : null;
     console.log(
       JSON.stringify({
         selected: channel.state.selected,
         previous: channel.state.previous,
-        ...(command === "status" &&
-        platform === "darwin-arm64" &&
-        channel.state.selected
-          ? { native_home: channel.nativeHome(channel.state.selected) }
-          : {}),
+        ...(nativeHome ? { native_home: nativeHome } : {}),
         installed: Object.keys(channel.state.installed).sort((a, b) =>
           compareCandidateVersions(a, b)
         ),
+        ...(processes
+          ? { processes, process_summary: candidateProcessSummary(processes) }
+          : {}),
         launcher: join(root, "bin/hack-next"),
       })
     );

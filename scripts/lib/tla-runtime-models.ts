@@ -2352,6 +2352,37 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-3478, experimental in-place restart. The negative control lets the
+    // owner report a failure after effects as the pre-effect refusal, so the
+    // CLI falls back over a changed graph.
+    name: "native-restart-in-place",
+    module: "RestartInPlace",
+    states: 175,
+    invariant: "FallbackOnlyWithoutEffects",
+    negativeWorkers: 1,
+    fields: [
+      'cli = "fallback"',
+      "effects = TRUE",
+      'reply = "refused"',
+      'containers = "stopped"',
+    ],
+    additionalControls: [
+      {
+        // Stopping before the `extending` journal is durable leaves a window
+        // where services are down with nothing recorded for down or status.
+        name: "stop-before-journal",
+        negative: true,
+        workers: 1,
+        invariant: "StoppedWindowJournaled",
+        fields: [
+          'owner = "resuming"',
+          'containers = "stopped"',
+          'journal = "clear"',
+        ],
+      },
+    ],
+  },
+  {
     name: "native-start-lock-wait",
     module: "LeaseWait",
     states: 31,

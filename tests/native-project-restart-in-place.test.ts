@@ -1,0 +1,202 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  nativeInPlaceRestartLifecycleEligible,
+  nativeInPlaceRestartRequested,
+  tryNativeInPlaceRestart,
+} from "../src/backends/native-project-restart-in-place.ts";
+import type {
+  NativeProjectRun,
+  NativeRestartIntent,
+} from "../src/backends/native-project-run.ts";
+import {
+  NativeInPlaceRestartIneligibleError,
+  NativeStartupCanceledError,
+} from "../src/backends/native-project-start.ts";
+import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
+import { withCommandTimings } from "../src/lib/command-timings.ts";
+import { readTimingLine } from "../src/lib/timing-record.ts";
+
+const run: NativeProjectRun = {
+  run: "a".repeat(32),
+  owner: "b".repeat(32),
+  namespace: "c".repeat(64),
+  planId: "d".repeat(64),
+  effectiveEnvName: "qa",
+  profiles: ["app"],
+  aws: null,
+  unmanagedEnvironment: true,
+  detached: true,
+};
+const scope = {
+  projectRoot: "/fixture",
+  projectDir: "/fixture/.hack",
+  nativeHome: "/candidate",
+  branch: null,
+};
+
+function harness(opts: {
+  readonly run?: NativeProjectRun | null;
+  readonly pending?: NativeRestartIntent | null;
+  readonly start?: (onDispatch: () => void) => Promise<number>;
+  readonly envName?: string | null;
+}) {
+  const events: string[] = [];
+  let locked = false;
+  const attempt = () =>
+    tryNativeInPlaceRestart({
+      scope,
+      envName: opts.envName,
+      start: async ({ run: selected, onDispatch }) => {
+        expect(selected).toEqual(run);
+        expect(locked).toBe(true);
+        events.push("start");
+        return await (opts.start ?? (async () => 0))(onDispatch);
+      },
+      dependencies: {
+        lock: async (_scope, action) => {
+          locked = true;
+          try {
+            return await action(async () => undefined);
+          } finally {
+            locked = false;
+            events.push("unlock");
+          }
+        },
+        load: async () => (opts.run === undefined ? run : opts.run),
+        pending: async () => opts.pending ?? null,
+      },
+    });
+  return { attempt, events };
+}
+
+test("in-place restart is opt-in by an exact environment value", () => {
+  expect(nativeInPlaceRestartRequested({})).toBe(false);
+  expect(
+    nativeInPlaceRestartRequested({ HACK_NATIVE_IN_PLACE_RESTART: "true" })
+  ).toBe(false);
+  expect(
+    nativeInPlaceRestartRequested({ HACK_NATIVE_IN_PLACE_RESTART: "1" })
+  ).toBe(true);
+});
+
+test("any lifecycle hook, process or helper keeps the full restart", () => {
+  expect(nativeInPlaceRestartLifecycleEligible(undefined)).toBe(true);
+  expect(
+    nativeInPlaceRestartLifecycleEligible({ up: { before: [] }, down: {} })
+  ).toBe(true);
+  expect(
+    nativeInPlaceRestartLifecycleEligible({
+      down: { after: [{ run: "echo" }] },
+    })
+  ).toBe(false);
+  expect(
+    nativeInPlaceRestartLifecycleEligible({ processes: [{ name: "x" }] })
+  ).toBe(false);
+  expect(nativeInPlaceRestartLifecycleEligible({ sharedHelpers: ["x"] })).toBe(
+    false
+  );
+});
+
+test("an unchanged detached run restarts in place under the restart lock", async () => {
+  const h = harness({
+    start: async (onDispatch) => {
+      onDispatch();
+      return 0;
+    },
+  });
+  expect(await h.attempt()).toBe(0);
+  expect(h.events).toEqual(["start", "unlock"]);
+});
+
+test("ineligible runs fall back without starting anything", async () => {
+  const pending = {
+    phase: "prepared",
+    run,
+  } as unknown as NativeRestartIntent;
+  for (const opts of [
+    { run: null },
+    { run: { ...run, detached: undefined } },
+    { pending },
+    // A changed environment selection: the full restart reports it.
+    { envName: "prod" },
+  ]) {
+    const h = harness(opts);
+    expect(await h.attempt()).toBeUndefined();
+    expect(h.events).toEqual(["unlock"]);
+  }
+});
+
+test("only a refusal or a failure before dispatch falls back", async () => {
+  for (const error of [
+    new NativeInPlaceRestartIneligibleError(),
+    new Error("selection failed before the request"),
+  ]) {
+    const h = harness({
+      start: () => Promise.reject(error),
+    });
+    expect(await h.attempt()).toBeUndefined();
+  }
+  // The owner's refusal arrives after dispatch and still falls back: it is
+  // reported only as the ineligible error, which promises no effect.
+  const refused = harness({
+    start: (onDispatch) => {
+      onDispatch();
+      return Promise.reject(new NativeInPlaceRestartIneligibleError());
+    },
+  });
+  expect(await refused.attempt()).toBeUndefined();
+});
+
+test("a failure after dispatch or a stop request never falls back", async () => {
+  const afterDispatch = new NativeRuntimeRequestError({
+    message: "Native runtime reply was lost.",
+  });
+  const lost = harness({
+    start: (onDispatch) => {
+      onDispatch();
+      return Promise.reject(afterDispatch);
+    },
+  });
+  await expect(lost.attempt()).rejects.toBe(afterDispatch);
+
+  const canceled = new NativeStartupCanceledError(130, true);
+  const stopped = harness({ start: () => Promise.reject(canceled) });
+  await expect(stopped.attempt()).rejects.toBe(canceled);
+
+  const interrupted = new NativeRuntimeRequestError({
+    message: "Interrupted.",
+    stopSignal: "SIGINT",
+  });
+  const signaled = harness({ start: () => Promise.reject(interrupted) });
+  await expect(signaled.attempt()).rejects.toBe(interrupted);
+});
+
+test("a restart applied in place records cli.restart.inplace; a fallback does not", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-inplace-timings-"));
+  try {
+    const steps = async (file: string) =>
+      (await readFile(file, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => readTimingLine(line)?.step);
+    const hit = join(root, "hit.jsonl");
+    await withCommandTimings(hit, async () => {
+      await harness({}).attempt();
+      return 0;
+    });
+    expect(await steps(hit)).toContain("cli.restart.inplace");
+    const miss = join(root, "miss.jsonl");
+    await withCommandTimings(miss, async () => {
+      await harness({
+        start: () => Promise.reject(new NativeInPlaceRestartIneligibleError()),
+      }).attempt();
+      return 0;
+    });
+    expect(await steps(miss)).not.toContain("cli.restart.inplace");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

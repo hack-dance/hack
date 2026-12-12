@@ -320,6 +320,7 @@ fn extend_commit_case(change_web: bool) {
                         files: &BTreeMap::new(),
                     },
                     deadline: Instant::now() + budget,
+                    restart: false,
                 },
                 &mut startup,
             )

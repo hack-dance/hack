@@ -57,11 +57,19 @@ pub(super) struct ExtendRequest {
     readiness: BTreeMap<String, Condition>,
     routes: BTreeSet<String>,
     timeout_seconds: u64,
+    /// In-place restart of every owned service (see `extend::run`). Absent in
+    /// ordinary appends, so their frames are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restart: bool,
 }
 
 impl ExtendRequest {
     pub(super) fn has_routes(&self) -> bool {
         !self.routes.is_empty()
+    }
+
+    pub(super) fn restarts_in_place(&self) -> bool {
+        self.restart
     }
 }
 
@@ -94,6 +102,7 @@ pub fn request(
     slots: &BTreeMap<String, super::super::RouteSlot>,
     managed: Option<&Managed>,
     cancel_wait: Duration,
+    restart: bool,
 ) -> Result<Value, CandidateError> {
     if !super::super::hex(generation, 64)
         || combined.as_ref().is_some_and(|input| !input.valid())
@@ -127,6 +136,7 @@ pub fn request(
         readiness: options.run.readiness.clone(),
         routes: slots.keys().cloned().collect(),
         timeout_seconds: options.run.timeout.as_secs(),
+        restart,
     };
     let pin = transport::Pin::load(candidate, run)?;
     let mut stream = pin.connect()?;
@@ -283,6 +293,7 @@ pub(super) fn handle(
                 files: managed.as_ref().map_or(&files, Managed::files),
             },
             deadline,
+            restart: request.restart,
         },
         runtime,
     );

@@ -30,6 +30,10 @@ pub(super) struct ServeFlags {
     /// `--returned-at-started` (only with `report_started`): the caller returned at
     /// that line, so a later failure is recorded as a failure after started.
     pub returned_at_started: bool,
+    /// `--restart-in-place` (extend only): stop and resume every owned service
+    /// in place under the live owner, refusing before any effect unless the
+    /// graph and its inputs are exactly unchanged.
+    pub restart_in_place: bool,
 }
 
 pub(super) fn command(
@@ -45,6 +49,7 @@ pub(super) fn command(
         automatic_dependency_slots,
         report_started,
         returned_at_started,
+        restart_in_place,
     } = flags;
     #[cfg(target_os = "macos")]
     let configure = if matches!(action, "serve" | "serve-restore") {
@@ -195,6 +200,7 @@ pub(super) fn command(
                 route_slots,
                 managed.as_ref(),
                 cancel_wait,
+                restart_in_place,
             );
         }
         let empty = BTreeMap::new();

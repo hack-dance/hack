@@ -162,6 +162,11 @@ import {
   restartNativeProject,
 } from "../backends/native-project-restart.ts";
 import {
+  nativeInPlaceRestartLifecycleEligible,
+  nativeInPlaceRestartRequested,
+  tryNativeInPlaceRestart,
+} from "../backends/native-project-restart-in-place.ts";
+import {
   nativeRestartSelection,
   preflightNativeRestart,
 } from "../backends/native-project-restart-preflight.ts";
@@ -8554,6 +8559,35 @@ async function restartNativeImageProject({
     }
     reportNativeStartupProgress(event);
   };
+  // Experimental, opt-in (HACK-3478): restart a detached run in place through
+  // its live owner. `undefined` means nothing changed: run the full restart.
+  if (
+    !recovery &&
+    nativeInPlaceRestartRequested() &&
+    isNativeDetachedOwnerProcess() &&
+    nativeInPlaceRestartLifecycleEligible(cfg.lifecycle)
+  ) {
+    const inPlace = await tryNativeInPlaceRestart({
+      scope: startup.scope,
+      envName: startup.envName,
+      profiles:
+        nativeProfileOption(args.options.profile) === undefined
+          ? undefined
+          : startup.profiles,
+      start: ({ run, onDispatch }) =>
+        startNativeProject({
+          ...startup,
+          ...nativeRestartSelection({ run }),
+          inPlaceRestart: run,
+          onInPlaceDispatch: onDispatch,
+          // The running frontend keeps its own env record for this run.
+          onEnvironmentReady: undefined,
+        }),
+    });
+    if (inPlace !== undefined) {
+      return inPlace;
+    }
+  }
   let verifiedBuildImages:
     | Awaited<ReturnType<typeof preflightNativeRestart>>
     | undefined;

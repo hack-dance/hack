@@ -318,7 +318,8 @@ type UpTimingStep =
   | "cli.restart.preflight"
   | "cli.restart.down"
   | "cli.restart.finalize.wait"
-  | "cli.restart.start";
+  | "cli.restart.start"
+  | "cli.restart.inplace";
 
 type Relay = NonNullable<ReturnType<CommandTimings["startupRelay"]>>;
 let inheritedRelay:

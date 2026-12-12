@@ -319,8 +319,7 @@ fn extend_commit_case(change_web: bool) {
                         values: &BTreeMap::new(),
                         files: &BTreeMap::new(),
                     },
-                    deadline: Instant::now() + budget,
-                    restart: false,
+                    budget: graph::extend::RequestBudget::new(Instant::now(), budget, false, None),
                 },
                 &mut startup,
             )

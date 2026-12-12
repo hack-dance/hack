@@ -212,15 +212,53 @@ fn select_resources(prepared: &mut config::Prepared, existing: &BTreeSet<String>
         });
 }
 
+/// Ordinary appends stage new input and share one deadline. An in-place
+/// restart compares input under its original lifetime, then stops and resumes
+/// the existing services with a separate operation budget.
+#[cfg(target_os = "macos")]
+pub(super) struct RequestBudget {
+    pub operation: Instant,
+    delivery: Instant,
+    restart: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl RequestBudget {
+    pub(super) fn new(
+        now: Instant,
+        timeout: Duration,
+        restart: bool,
+        forwarded: Option<Instant>,
+    ) -> Self {
+        let start = now + timeout;
+        if restart {
+            let operation = start + super::restart_in_place::STOP_ALLOWANCE;
+            // No delivery to time out when there was no envelope. The
+            // compiler still expects a bounded deadline even for empty input.
+            let delivery = forwarded.unwrap_or(now + super::super::environment::MAX_LIFETIME);
+            Self {
+                operation,
+                delivery: delivery.min(operation),
+                restart,
+            }
+        } else {
+            let deadline = forwarded.map_or(start, |limit| limit.min(start));
+            Self {
+                operation: deadline,
+                delivery: deadline,
+                restart,
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) struct Selection<'a> {
     pub options: NormalizedRunOptions<'a>,
     pub generation: &'a str,
     pub combined: Option<super::foreground::CombinedExtensionInput>,
     pub managed: ManagedInput<'a>,
-    pub deadline: Instant,
-    /// Restart every owned service in place (see `restart_in_place`).
-    pub restart: bool,
+    pub budget: RequestBudget,
 }
 
 /// The foreground loop serializes this request with down, jobs and dependency
@@ -254,7 +292,7 @@ pub(super) fn run(
     selected: Selection<'_>,
     startup: &mut HostRelayRuntime,
 ) -> Result<Started, CandidateError> {
-    let restart = selected.restart;
+    let restart = selected.budget.restart;
     let mut effects = false;
     let result = run_selected(candidate, selected, startup, &mut effects);
     match result {
@@ -284,8 +322,12 @@ fn run_selected(
         generation,
         combined: full_identity,
         managed,
-        deadline,
-        restart,
+        budget:
+            RequestBudget {
+                operation: deadline,
+                delivery,
+                restart,
+            },
     } = selected;
     if restart
         && (full_identity.is_some()
@@ -296,9 +338,9 @@ fn run_selected(
     {
         return Err(super::restart_in_place::refused());
     }
-    check_environment_deadline(deadline)?;
+    check_environment_deadline(delivery)?;
     let compiled = compile_normalized_inputs(candidate, &options, managed.values)?;
-    let mut environments = pending_environments(&compiled, managed.files, deadline)?;
+    let mut environments = pending_environments(&compiled, managed.files, delivery)?;
     let inputs = compiled.executable;
     let next_input = Input::read(options.compose, &inputs.review.plan)?;
     if inputs
@@ -346,14 +388,21 @@ fn run_selected(
             "The current graph is changed or incomplete. Inspect it before retrying, or stop it with hack down.",
         ));
     }
-    if restart
-        && (super::restart_in_place::admitted_plan(&receipt) != options.run.expected_plan
+    if restart {
+        let same_plan =
+            super::restart_in_place::admitted_plan(&receipt) == options.run.expected_plan;
+        // Shared project edits can change the inventory in the plan ID while
+        // leaving the execution contract unchanged. Only replay below may
+        // prove that equivalence, never equality of the mount path alone.
+        if receipt.readiness != *options.run.readiness
             || receipt.normalized_input.as_ref().is_none_or(|input| {
-                input.normalized_compose_sha256 != inputs.review.plan.compose_sha256
+                !input.matches_plan(&inputs.review.plan)
                     || input.original_compose_sha256 != options.compose.expected_compose_sha256
-            }))
-    {
-        return Err(super::restart_in_place::refused());
+            })
+            || (!same_plan && !options.run.shared_source)
+        {
+            return Err(super::restart_in_place::refused());
+        }
     }
     startup.check_cancelled()?;
     if restart {
@@ -363,14 +412,29 @@ fn run_selected(
         startup.verify(&engine, &mut receipt, &root)?;
     }
     let before = receipt.clone();
-    let source = source::prepare_mode(
-        candidate,
-        &engine,
-        &inputs.review.plan,
-        options.run.source_revision,
-        false,
-        options.run.shared_source,
-    )?;
+    let source = if restart {
+        // Reuse the restore proof under the engine lease. It binds the share,
+        // mount roots, ignore policy, execution and pinned cache inputs to the
+        // old receipt without changing the publication or rebinding a device.
+        source::prepare_replay(
+            &engine,
+            &inputs,
+            &receipt,
+            options.run.source_revision,
+            false,
+            options.run.shared_source,
+            options.run.non_secret_values,
+        )?
+    } else {
+        source::prepare_mode(
+            candidate,
+            &engine,
+            &inputs.review.plan,
+            options.run.source_revision,
+            false,
+            options.run.shared_source,
+        )?
+    };
     if let (Some(existing), Some(source)) = (&receipt.source, &source)
         && *existing != source.binding
         && !(existing.shared.is_some()
@@ -860,6 +924,27 @@ fn rollback(
 mod tests {
     use super::*;
     use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restart_in_place_keeps_input_expiry_separate_from_stop_and_start() {
+        let now = Instant::now();
+        let input = now + Duration::from_secs(17);
+        for seconds in [60, 255, 256, 300, 600] {
+            let timeout = Duration::from_secs(seconds);
+            let budget = RequestBudget::new(now, timeout, true, None);
+            assert_eq!(
+                budget.operation,
+                now + timeout + super::super::restart_in_place::STOP_ALLOWANCE
+            );
+            check_environment_deadline(budget.delivery).unwrap();
+            let received = RequestBudget::new(now, timeout, true, Some(input));
+            assert_eq!(received.operation, budget.operation);
+            assert_eq!(received.delivery, input);
+            let append = RequestBudget::new(now, timeout, false, Some(input));
+            assert_eq!((append.operation, append.delivery), (input, input));
+        }
+    }
 
     #[test]
     fn tags_in_authored_input_skip_optional_change_digests() {

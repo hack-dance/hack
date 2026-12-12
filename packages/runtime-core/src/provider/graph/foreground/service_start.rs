@@ -247,16 +247,12 @@ pub(super) fn handle(
         .transpose()?;
     let values = BTreeMap::new();
     let files = super::super::ManagedFiles::new();
-    // An in-place restart adds the stop's own allowance; it compares, and
-    // never stages, private values, so their delivery lifetime does not bound it.
-    let deadline = if request.restart {
-        Instant::now() + timeout + super::super::restart_in_place::STOP_ALLOWANCE
-    } else {
-        managed.as_ref().map_or_else(
-            || Instant::now() + timeout,
-            |input| input.deadline().min(Instant::now() + timeout),
-        )
-    };
+    let budget = super::super::extend::RequestBudget::new(
+        Instant::now(),
+        timeout,
+        request.restart,
+        managed.as_ref().map(Managed::deadline),
+    );
     let slots = request
         .routes
         .iter()
@@ -295,7 +291,7 @@ pub(super) fn handle(
     };
     runtime.set_startup_requests(Some(Box::new(server)));
     runtime.set_startup_cancellation(Some(signals::startup_pending));
-    runtime.early_publications = Some(publishers::EarlyPublications::new(&slots, deadline));
+    runtime.early_publications = Some(publishers::EarlyPublications::new(&slots, budget.operation));
     let result = super::super::extend::run(
         candidate,
         super::super::extend::Selection {
@@ -306,8 +302,7 @@ pub(super) fn handle(
                 values: managed.as_ref().map_or(&values, Managed::values),
                 files: managed.as_ref().map_or(&files, Managed::files),
             },
-            deadline,
-            restart: request.restart,
+            budget,
         },
         runtime,
     );

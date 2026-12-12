@@ -3638,7 +3638,7 @@ type EnvironmentInputs = (
     BTreeMap<String, super::environment::PendingEnvironment>,
 );
 fn environment_deadline(lifetime: Duration) -> Result<std::time::Instant, CandidateError> {
-    if lifetime.is_zero() || lifetime > Duration::from_secs(300) {
+    if lifetime.is_zero() || lifetime > super::environment::MAX_LIFETIME {
         return Err(error(
             "environment_input",
             "Environment lifetime exceeded its budget.",
@@ -3656,7 +3656,7 @@ fn environment_deadline(lifetime: Duration) -> Result<std::time::Instant, Candid
 fn check_environment_deadline(deadline: std::time::Instant) -> Result<(), CandidateError> {
     if deadline
         .checked_duration_since(std::time::Instant::now())
-        .is_some_and(|left| !left.is_zero() && left <= Duration::from_secs(300))
+        .is_some_and(|left| !left.is_zero() && left <= super::environment::MAX_LIFETIME)
     {
         Ok(())
     } else {

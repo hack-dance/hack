@@ -102,6 +102,12 @@ fn state(status: &str, running: bool, pid: u64, exit: u64) -> Value {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Case {
     Unchanged,
+    SharedEdit,
+    MissingContract,
+    ChangedPolicy,
+    ChangedReadiness,
+    /// The forwarded environment is already expired before any effect.
+    Expired,
     /// Private values differ from those the owner started with.
     ManagedChanged,
     /// The owner recorded no digest (for example after an append).
@@ -123,6 +129,23 @@ enum Case {
 #[test]
 fn unchanged_graph_restarts_its_containers_in_place() {
     restart_case(Case::Unchanged);
+}
+
+#[test]
+fn a_shared_edit_restarts_only_with_the_retained_execution_contract() {
+    restart_case(Case::SharedEdit);
+    restart_case(Case::MissingContract);
+    restart_case(Case::ChangedPolicy);
+}
+
+#[test]
+fn a_changed_readiness_goal_refuses_before_any_effect() {
+    restart_case(Case::ChangedReadiness);
+}
+
+#[test]
+fn expired_delivery_refuses_before_any_effect_with_the_default_budget() {
+    restart_case(Case::Expired);
 }
 
 #[test]
@@ -285,7 +308,15 @@ fn restart_case(case: Case) {
             }
         },
         || {
-            let budget = Duration::from_secs(if case == Case::SlowHealth { 2 } else { 10 });
+            // Mirror the CLI default, including the stop allowance in the request.
+            let budget = Duration::from_secs(if case == Case::SlowHealth { 2 } else { 300 });
+            let now = Instant::now();
+            let request_budget = graph::extend::RequestBudget::new(
+                now,
+                budget,
+                true,
+                (case == Case::Expired).then_some(now),
+            );
             let mut startup = graph::HostRelayRuntime::new_for_run(
                 &candidate,
                 Path::new("unused"),
@@ -307,7 +338,7 @@ fn restart_case(case: Case) {
             }
             startup.early_publications = Some(super::super::publishers::EarlyPublications::new(
                 &BTreeMap::new(),
-                Instant::now() + budget,
+                request_budget.operation,
             ));
             let engine = graph::Engine::connect(&candidate).unwrap();
             let source =
@@ -353,6 +384,9 @@ fn restart_case(case: Case) {
                 }
             });
             receipt.source = Some(source.binding);
+            if case == Case::MissingContract {
+                receipt.source.as_mut().unwrap().shared_contract = None;
+            }
             startup
                 .prepare(&engine, &mut receipt, &root, &mut prepared.configs)
                 .unwrap();
@@ -360,6 +394,16 @@ fn restart_case(case: Case) {
             let generation = graph::service_exec_generation(&receipt).unwrap();
             let before = fs::read(root.join("state.json")).unwrap();
 
+            let edited = matches!(
+                case,
+                Case::SharedEdit | Case::MissingContract | Case::ChangedPolicy
+            );
+            if edited {
+                fs::write(project.join("src/new.txt"), "ordinary edit").unwrap();
+                if case == Case::ChangedPolicy {
+                    fs::write(project.join(".gitignore"), "scratch/\n").unwrap();
+                }
+            }
             let changed = json!({"services":{"web":{"image":image,"network_mode":"none","volumes":["./src:/app:ro"],"environment":{"MODE":"changed"}}}}).to_string();
             let request = if case == Case::ComposeChanged {
                 fs::write(project.join(file), &changed).unwrap();
@@ -374,6 +418,15 @@ fn restart_case(case: Case) {
                 ..compose
             };
             let reviewed = project::plan_normalized(&candidate, request_options).unwrap();
+            if edited {
+                assert_ne!(cold.plan_id, reviewed.plan_id);
+                assert_eq!(cold.plan.compose_sha256, reviewed.plan.compose_sha256);
+            }
+            let requested_goal = if case == Case::ChangedReadiness {
+                Condition::Completed
+            } else {
+                goal
+            };
             let result = graph::extend::run(
                 &candidate,
                 graph::extend::Selection {
@@ -387,7 +440,7 @@ fn restart_case(case: Case) {
                                 compose_file: file,
                             },
                             expected_plan: &reviewed.plan_id,
-                            readiness: &BTreeMap::from([("web".into(), goal)]),
+                            readiness: &BTreeMap::from([("web".into(), requested_goal)]),
                             // The run binds its source through the approved share.
                             shared_source: true,
                             live_source: false,
@@ -406,8 +459,7 @@ fn restart_case(case: Case) {
                         values: &restart_values,
                         files: &files,
                     },
-                    deadline: Instant::now() + budget,
-                    restart: true,
+                    budget: request_budget,
                 },
                 &mut startup,
             );
@@ -459,7 +511,7 @@ fn restart_case(case: Case) {
         assert!(digest_kept);
         return;
     }
-    if case != Case::Unchanged {
+    if !matches!(case, Case::Unchanged | Case::SharedEdit) {
         let error = result.expect_err("refused");
         assert_eq!(error.code, restart_in_place::REFUSED, "{case:?}");
         assert!(
@@ -493,6 +545,7 @@ fn restart_case(case: Case) {
     assert_eq!(saved.normalized_input, Some(old_identity));
     assert!(saved.input_plan_id.is_none());
     assert_eq!(saved.plan_id, cold.plan_id);
+    assert_eq!(saved.source, receipt.source);
     assert_eq!(saved.resources["container:web"].id, Some(web_id));
     assert_eq!(saved.resources["container:web"].phase, "started");
     assert!(!root.join("state.pending").exists());

@@ -11,7 +11,7 @@ use std::{
 /// Encoded values occupy at most half of each fixed 64 KiB tmpfs allocation.
 pub const MAX_ENVIRONMENT_PAYLOAD: usize = 32 * 1024;
 pub const MAX_ENVIRONMENT_KEYS: usize = 256;
-const MAX_LIFETIME: Duration = Duration::from_secs(300);
+pub(super) const MAX_LIFETIME: Duration = Duration::from_secs(300);
 /// Maximum managed services in one graph/envelope; the aggregate input budget still applies.
 pub const MAX_MANAGED_SERVICES: usize = 32;
 /// Shared guest capacity, not a promise that the runtime admits this many containers.

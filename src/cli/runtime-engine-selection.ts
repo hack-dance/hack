@@ -22,6 +22,7 @@ import {
   selectRuntimeEngine,
 } from "../lib/runtime-engine.ts";
 import { CliUsageError } from "./command.ts";
+import type { EngineProjectOptions } from "./compose-project-evidence.ts";
 import { parseProjectSelectorOption } from "./project-selector.ts";
 
 export async function selectEngineProject(opts: {
@@ -87,19 +88,45 @@ export async function readProjectEngine(
 
 export async function resolveCliEngine(opts: {
   readonly selectProject?: () => Promise<ProjectInputSelection | null>;
+  readonly options?: EngineProjectOptions;
+  /** Platform default supplied by the caller, after checking availability. */
+  readonly defaultEngine?: RuntimeEngine;
 }): Promise<EngineSelection> {
   const environment = process.env.HACK_RUNTIME_BACKEND;
   if (parseRuntimeEngine(environment?.trim())) {
     return selectRuntimeEngine({ environment });
   }
-  const project = opts.selectProject
-    ? await readProjectEngine(await opts.selectProject())
-    : undefined;
+  const selected = await opts.selectProject?.();
+  const project = selected ? await readProjectEngine(selected) : undefined;
   if (project) {
     return selectRuntimeEngine({ project });
   }
   const global = requireEngineValue(
     await readGlobalConfig({ path: ENGINE_CONFIG_KEY })
   );
-  return selectRuntimeEngine({ global });
+  const choice = selectRuntimeEngine({
+    global,
+    defaultEngine: opts.defaultEngine,
+  });
+  if (
+    !selected ||
+    choice.engine_source !== "default" ||
+    choice.engine !== "native"
+  ) {
+    return choice;
+  }
+  const { observeComposeProject } = await import(
+    "./compose-project-evidence.ts"
+  );
+  const evidence = await observeComposeProject(selected, opts.options ?? {});
+  if (evidence === "unknown") {
+    throw new HackCliError({
+      code: "E_COMPOSE_FAILED",
+      message:
+        "Cannot determine whether this project has existing Compose data. Check Docker and the selected project, or select an engine explicitly.",
+    });
+  }
+  return evidence === "present"
+    ? { engine: "compose", engine_source: "default" }
+    : choice;
 }

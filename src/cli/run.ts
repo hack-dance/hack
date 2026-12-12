@@ -227,6 +227,15 @@ async function resolveInvocationEngine(input: {
   ) {
     const recovery = command === "config adopt" && opts.recover === true;
     return await resolveCliEngine({
+      options: {
+        branch: typeof opts.branch === "string" ? opts.branch : undefined,
+        env: typeof opts.env === "string" ? opts.env : undefined,
+        target: typeof opts.target === "string" ? opts.target : undefined,
+        expectComposeProject:
+          typeof opts.expectComposeProject === "string"
+            ? opts.expectComposeProject
+            : undefined,
+      },
       selectProject:
         opts.machine === true || recovery
           ? undefined

@@ -140,6 +140,24 @@ not that the kernel/provider produces the modeled condition. No model establishe
 full Compose parity, lower CPU/memory, end-to-end latency, 1/8/32 branch safety or
 safe deletion of every retained resource.
 
+### Compose evidence before engine selection
+
+The [selection fixtures](../../tests/compose-project-evidence.test.ts) supply
+a proposed native default to the [CLI resolver](../../src/cli/runtime-engine-selection.ts).
+The shipping default stays Compose. Explicit settings bypass the check. For
+legacy inputs, the proposal checks the selected copy's saved launch, all
+containers and retained volumes. A matching volume label identifies a Compose
+namespace but cannot establish checkout ownership. Missing or conflicting
+evidence from Docker blocks an automatic switch. Native-format projects use
+local adoption and generation receipts without asking Docker.
+
+This is a read-only observation. No model covers a concurrent launch, a
+daemon switch between reads, lost receipts or a renamed copy. Before enabling
+the default, verify both installed entrypoints with a fresh project and with
+data written through Compose. Stop and remove the containers while keeping
+the volume, then verify the same data through an unpinned start. Check the
+reported engine and home with and without an explicit override.
+
 ## Maintained finite instances
 
 Bounds below are reviewed registry contracts, not claims of universal proof. A

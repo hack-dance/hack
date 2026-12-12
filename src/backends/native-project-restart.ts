@@ -1,4 +1,5 @@
 import { ClosedCliError } from "../lib/cli-result.ts";
+import { beginUpTiming, timedPhase } from "../lib/command-timings.ts";
 import {
   captureNativeProjectFinalization,
   type NativeProjectFinalizationToken,
@@ -229,11 +230,13 @@ async function restartUnderLock(
       return exit;
     };
     try {
-      await opts.preflight(run, {
-        cleanedRetry: intent?.phase === "cleaned",
-        preparedRetry: intent?.phase === "prepared",
-        signal: opts.stop.signal,
-      });
+      await timedPhase("cli.restart.preflight", () =>
+        opts.preflight(run, {
+          cleanedRetry: intent?.phase === "cleaned",
+          preparedRetry: intent?.phase === "prepared",
+          signal: opts.stop.signal,
+        })
+      );
     } catch (error) {
       // Preflight stops nothing; a request it lost to this interrupt (for
       // example a runtime child that shared the terminal's process group)
@@ -318,7 +321,7 @@ async function cleanOldRun(opts: {
   }
   if (current) {
     try {
-      await context.down();
+      await timedPhase("cli.restart.down", () => context.down());
     } catch (error) {
       // The stop's outcome is uncertain, so the prepared intent stays. It is
       // the exact selection the next `hack restart` resumes (whether the old
@@ -350,12 +353,14 @@ async function cleanOldRun(opts: {
     });
     await recovery.retirePublisher(run);
   }
-  await deps.wait({
-    scope: context.scope,
-    run,
-    token: selected.finalization,
-    timeoutMs: 150_000,
-  });
+  await timedPhase("cli.restart.finalize.wait", () =>
+    deps.wait({
+      scope: context.scope,
+      run,
+      token: selected.finalization,
+      timeoutMs: 150_000,
+    })
+  );
   return selected;
 }
 
@@ -396,6 +401,8 @@ async function startOrStop(opts: {
   let handedOff = false;
   let stopRequested = false;
   let removed = false;
+  // Ends at readiness: a foreground restart's start never returns while it serves.
+  let endStart = beginUpTiming("cli.restart.start");
   try {
     const code = await context.start({
       run,
@@ -409,6 +416,8 @@ async function startOrStop(opts: {
       },
       releaseLock: opts.release,
       onReady: async () => {
+        endStart?.();
+        endStart = undefined;
         await deps.remove({ ...context.scope, expected: selected });
         removed = true;
         await opts.release();

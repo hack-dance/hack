@@ -90,6 +90,9 @@ pub const DEFAULT_CONTAINER_STOP_GRACE_MS: u32 = 3_000;
 pub const DEFAULT_STACK_EXEC_TIMEOUT_MS: u32 = 30_000;
 /// Upper bound on HTTP readiness probe response header bytes.
 const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
+/// Dedicated state-dir filename for the admitted manifest written by `stack up` under `.stack.lock`.
+/// Separate from any caller-supplied request manifest path so a refused `up` cannot mutate restart input.
+const ADMITTED_MANIFEST_FILE: &str = "stack-admitted-manifest.json";
 
 /// Global termination flag toggled by the async-signal-safe SIGTERM/SIGINT handler in
 /// `--internal-vmm-port-proxy`.
@@ -316,6 +319,10 @@ pub struct StackState {
     /// `stack_running`.
     #[serde(default)]
     pub provisional: bool,
+    /// SHA-256 hex digest of `stack-admitted-manifest.json` written by `stack up` under `.stack.lock`.
+    /// Verified by `stack restart` before stopping any container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_manifest_sha256: Option<String>,
 }
 
 impl StackState {
@@ -1660,6 +1667,8 @@ pub struct StackSessionBootstrap {
 /// via `ContainerStart`, enable guest `AF_VSOCK` -> loopback TCP forwards, and verify
 /// configured readiness checks (`wait_for_exit`, `health_exec_argv`, `health_http_path`)
 /// for each wave before starting dependent waves.
+///
+/// `timeout` is enforced as a single aggregate deadline across all waves and readiness checks.
 pub fn bootstrap_stack_session(
     session: &mut Session<'_>,
     manifest: &StackManifest,
@@ -1886,6 +1895,103 @@ fn wait_for_proxy_ready(
     }
 }
 
+fn write_admitted_manifest(state_dir: &Path, manifest: &StackManifest) -> Result<String, VmmError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(|source| VmmError::Json {
+        context: "serializing stack-admitted-manifest.json",
+        reason: source.to_string(),
+    })?;
+    let digest = crate::initramfs::sha256_hex(&bytes);
+    let target = state_dir.join(ADMITTED_MANIFEST_FILE);
+    let tmp = state_dir.join(format!(
+        ".{ADMITTED_MANIFEST_FILE}.tmp.{}",
+        std::process::id()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|source| VmmError::Io {
+            context: "creating temp stack-admitted-manifest.json",
+            source,
+        })?;
+    if let Err(source) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(VmmError::Io {
+            context: "writing temp stack-admitted-manifest.json",
+            source,
+        });
+    }
+    fs::rename(&tmp, &target).map_err(|source| {
+        let _ = fs::remove_file(&tmp);
+        VmmError::Io {
+            context: "publishing stack-admitted-manifest.json",
+            source,
+        }
+    })?;
+    Ok(digest)
+}
+
+fn load_admitted_manifest(
+    state_dir: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<StackManifest, VmmError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(expected) = expected_sha256.filter(|d| {
+        d.len() == 64
+            && d.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) else {
+        return Err(VmmError::supervisor(
+            "stack_restart",
+            "stack-state.json is missing a valid admitted_manifest_sha256; run up again",
+        ));
+    };
+    let path = state_dir.join(ADMITTED_MANIFEST_FILE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|source| VmmError::Io {
+            context: "opening stack-admitted-manifest.json",
+            source,
+        })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PERSISTED_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| VmmError::Io {
+            context: "reading stack-admitted-manifest.json",
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_PERSISTED_JSON_BYTES {
+        return Err(VmmError::invalid_input(
+            "admitted_manifest",
+            format!("{ADMITTED_MANIFEST_FILE} exceeds size limit"),
+        ));
+    }
+    let actual = crate::initramfs::sha256_hex(&bytes);
+    if actual != expected {
+        return Err(VmmError::supervisor(
+            "stack_restart",
+            format!(
+                "{ADMITTED_MANIFEST_FILE} digest mismatch (expected {expected}, got {actual}); refusing restart"
+            ),
+        ));
+    }
+    let manifest: StackManifest =
+        serde_json::from_slice(&bytes).map_err(|source| VmmError::Json {
+            context: "parsing stack-admitted-manifest.json",
+            reason: source.to_string(),
+        })?;
+    manifest.validate(state_dir)?;
+    Ok(manifest)
+}
+
 /// Launch a multi-service direct EROFS stack in a detached microVM worker (+ detached
 /// TCP-to-vsock port-proxy when service ports are declared).
 pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
@@ -1959,13 +2065,9 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
 
     let vm_config_path = options.state_dir.join("vm-config.json");
     write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
-    // Persist the admitted manifest inside state_dir so in-VM `stack restart`
-    // can re-run exact service definitions without rebooting the microVM.
-    write_atomic_json_file(
-        &options.state_dir.join("stack-manifest.json"),
-        &manifest,
-        0o600,
-    )?;
+    // Persist the admitted manifest under a dedicated lock-owned filename and record its
+    // SHA-256 in stack-state.json so `stack restart` never loads an unadmitted request manifest.
+    let admitted_manifest_sha256 = write_admitted_manifest(&options.state_dir, &manifest)?;
 
     let exe = env::current_exe().map_err(|source| VmmError::Io {
         context: "resolving current hack-vmm executable",
@@ -2034,6 +2136,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             services: Vec::new(),
             forwards: provisional_forwards,
             provisional: true,
+            admitted_manifest_sha256: Some(admitted_manifest_sha256.clone()),
         };
         write_atomic_json_file(
             &options.state_dir.join("stack-state.json"),
@@ -2144,6 +2247,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             services: boot.services.clone(),
             forwards: bound_forwards.clone(),
             provisional: false,
+            admitted_manifest_sha256: Some(admitted_manifest_sha256.clone()),
         };
         write_atomic_json_file(&options.state_dir.join("stack-state.json"), &state, 0o600)?;
 
@@ -2176,6 +2280,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             drop(proxy_guard_opt);
             drop(worker_guard);
             let _ = fs::remove_file(options.state_dir.join("stack-state.json"));
+            let _ = fs::remove_file(options.state_dir.join(ADMITTED_MANIFEST_FILE));
             let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
             let _ = clean_stack_owned_sockets(&options.state_dir, &fwd_socks);
             Err(err)
@@ -2447,6 +2552,8 @@ pub fn stack_thaw(options: &StackServiceToggleOptions) -> Result<StackToggleRepo
 
 /// Stop and restart one service (or all stack services in topological wave order)
 /// inside the already-running microVM session without rebooting the VM or port-proxy.
+///
+/// `timeout` is enforced as a single aggregate deadline across all restarted waves.
 pub fn restart_stack_session(
     session: &mut Session<'_>,
     manifest: &StackManifest,
@@ -2454,7 +2561,18 @@ pub fn restart_stack_session(
     service: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<StackServiceState>, VmmError> {
-    restart_stack_session_until(session, manifest, forwards, service, timeout, None)
+    let mut restarted = Vec::new();
+    restart_stack_session_until(
+        session,
+        manifest,
+        forwards,
+        service,
+        timeout,
+        None,
+        &mut |_| Ok(()),
+        &mut restarted,
+    )?;
+    Ok(restarted)
 }
 
 fn stop_if_present(session: &mut Session<'_>, service_id: &str) -> Result<(), VmmError> {
@@ -2485,6 +2603,7 @@ fn stop_if_present(session: &mut Session<'_>, service_id: &str) -> Result<(), Vm
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn restart_stack_session_until(
     session: &mut Session<'_>,
     manifest: &StackManifest,
@@ -2492,7 +2611,9 @@ fn restart_stack_session_until(
     service: Option<&str>,
     timeout: Duration,
     interrupted: Option<&AtomicBool>,
-) -> Result<Vec<StackServiceState>, VmmError> {
+    on_stopped: &mut impl FnMut(&[String]) -> Result<(), VmmError>,
+    restarted: &mut Vec<StackServiceState>,
+) -> Result<(), VmmError> {
     if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
             required: CAP_CONTAINER,
@@ -2518,21 +2639,25 @@ fn restart_stack_session_until(
     };
 
     // Stop target services in reverse topological wave order before restarting.
+    let mut stopped_ids = Vec::new();
     for wave in waves.iter().rev() {
         for &idx in wave.iter().rev() {
             if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                let _ = on_stopped(&stopped_ids);
                 return Err(VmmError::supervisor(
                     "stack_restart",
                     "interrupted while stopping stack services for restart",
                 ));
             }
-            stop_if_present(session, &manifest.services[idx].id)?;
+            let id = &manifest.services[idx].id;
+            stop_if_present(session, id)?;
+            stopped_ids.push(id.clone());
         }
     }
+    on_stopped(&stopped_ids)?;
 
     // Restart target services in forward topological wave order, reusing live VM, shares,
     // and existing AF_VSOCK TCP forwards.
-    let mut restarted = Vec::new();
     for wave in waves {
         let mut wave_states = Vec::with_capacity(wave.len());
         for &idx in &wave {
@@ -2576,12 +2701,13 @@ fn restart_stack_session_until(
         }
     }
 
-    Ok(restarted)
+    Ok(())
 }
 
 /// Restart one service (or all stack services) in-place inside a running direct microVM stack.
 ///
 /// Reuses the live VM worker, VirtioFS mounts, and `AF_VSOCK` TCP forwards without rebooting.
+/// `options.timeout` is enforced as a single aggregate deadline across all restarted waves.
 pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport, VmmError> {
     let started_at = Instant::now();
     let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
@@ -2592,6 +2718,14 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
         return Err(VmmError::invalid_input(
             "timeout",
             "timeout must be greater than zero",
+        ));
+    }
+
+    let interrupt_guard = StartupInterruptGuard::install();
+    if interrupt_guard.is_interrupted() {
+        return Err(VmmError::supervisor(
+            "stack_restart",
+            "interrupted before acquiring stack lock",
         ));
     }
 
@@ -2607,8 +2741,10 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
         ));
     }
 
-    let manifest_path = options.state_dir.join("stack-manifest.json");
-    let manifest = StackManifest::load(&manifest_path, &options.state_dir)?;
+    let manifest = load_admitted_manifest(
+        &options.state_dir,
+        state.admitted_manifest_sha256.as_deref(),
+    )?;
     if manifest.name != state.name {
         return Err(VmmError::supervisor(
             "stack_restart",
@@ -2626,26 +2762,42 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
             context: "connecting to stack agent for restart",
             source,
         })?;
-    let restarted = restart_stack_session_until(
+    let state_path = options.state_dir.join("stack-state.json");
+    let forwards = state.forwards.clone();
+    let mut restarted = Vec::new();
+    let outcome = restart_stack_session_until(
         &mut session,
         &manifest,
-        &state.forwards,
+        &forwards,
         options.service.as_deref(),
         options.timeout,
-        None,
-    )?;
+        Some(interrupt_guard.flag()),
+        &mut |stopped_ids| {
+            // Persist removal of stopped targets immediately so a crash or partial restart
+            // failure never leaves stale old PIDs in stack-state.json.
+            state
+                .services
+                .retain(|s| !stopped_ids.iter().any(|id| id == &s.id));
+            write_atomic_json_file(&state_path, &state, 0o600)
+        },
+        &mut restarted,
+    );
 
-    if options.service.is_none() {
-        state.service_order = restarted.iter().map(|s| s.id.clone()).collect();
-        state.services = restarted.clone();
-    } else if let Some(updated) = restarted.first() {
+    // Record every service that actually completed restart+readiness (even on partial failure)
+    // while leaving unstarted targets omitted from `state.services`.
+    for updated in &restarted {
         if let Some(slot) = state.services.iter_mut().find(|s| s.id == updated.id) {
             *slot = updated.clone();
         } else {
             state.services.push(updated.clone());
         }
     }
-    write_atomic_json_file(&options.state_dir.join("stack-state.json"), &state, 0o600)?;
+    if outcome.is_ok() && options.service.is_none() {
+        state.service_order = restarted.iter().map(|s| s.id.clone()).collect();
+    }
+    let write_res = write_atomic_json_file(&state_path, &state, 0o600);
+    outcome?;
+    write_res?;
 
     Ok(StackRestartReport {
         name: state.name,
@@ -2780,6 +2932,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
         .map(|f| f.host_socket_path.clone())
         .collect();
     let _ = fs::remove_file(state_dir.join("stack-state.json"));
+    let _ = fs::remove_file(state_dir.join(ADMITTED_MANIFEST_FILE));
     let _ = fs::remove_file(state_dir.join("proxy-spec.json"));
     let _ = fs::remove_file(state_dir.join("proxy-ready.json"));
     clean_stack_owned_sockets(state_dir, &fwd_socks)?;
@@ -3530,6 +3683,7 @@ mod tests {
             services: boot.services,
             forwards: forwards.clone(),
             provisional: false,
+            admitted_manifest_sha256: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
 
@@ -3659,6 +3813,7 @@ mod tests {
                 host_socket_path: fwd_sock.clone(),
             }],
             provisional: true,
+            admitted_manifest_sha256: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &provisional, 0o600).unwrap();
 
@@ -3750,6 +3905,7 @@ mod tests {
                 host_socket_path: fwd_sock.clone(),
             }],
             provisional: true,
+            admitted_manifest_sha256: None,
         };
         write_atomic_json_file(
             &state_dir.join("stack-state.json"),
@@ -3805,6 +3961,7 @@ mod tests {
             services: Vec::new(),
             forwards: Vec::new(),
             provisional: false,
+            admitted_manifest_sha256: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &finalized, 0o600).unwrap();
 
@@ -3863,6 +4020,7 @@ mod tests {
             services: Vec::new(),
             forwards: Vec::new(),
             provisional: false,
+            admitted_manifest_sha256: None,
         };
         write_atomic_json_file(
             &state_dir.join("stack-state.json"),
@@ -4291,5 +4449,194 @@ mod tests {
         drop(stream);
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_restart_verifies_admitted_manifest_digest_and_persists_partial_failure_state() {
+        struct PartialFailContainers {
+            stopped: Mutex<Vec<String>>,
+            fail_start_id: Mutex<Option<String>>,
+            next_pid: AtomicU64,
+        }
+        impl ContainerOps for PartialFailContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                if self.fail_start_id.lock().unwrap().as_deref() == Some(input.id.as_str()) {
+                    return Err(io::Error::other("injected start failure"));
+                }
+                let pid = (self.next_pid.fetch_add(1, Ordering::SeqCst) as u32) + 500;
+                Ok(ContainerStartOutcome {
+                    pid,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn exec_container(
+                &self,
+                _input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                Ok(ContainerExecOutcome {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 5,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                Ok(Vec::new())
+            }
+            fn freeze_container(&self, _id: &str) -> io::Result<ContainerFreezeOutcome> {
+                Ok(ContainerFreezeOutcome {
+                    frozen: true,
+                    elapsed_us: 5,
+                })
+            }
+            fn thaw_container(&self, _id: &str) -> io::Result<ContainerFreezeOutcome> {
+                Ok(ContainerFreezeOutcome {
+                    frozen: false,
+                    elapsed_us: 5,
+                })
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.stopped.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+        }
+
+        let state_dir = short_temp_dir("hvm-rst-sec");
+        let agent_sock = state_dir.join("agent.sock");
+        let containers = Arc::new(PartialFailContainers {
+            stopped: Mutex::new(Vec::new()),
+            fail_start_id: Mutex::new(None),
+            next_pid: AtomicU64::new(0),
+        });
+        let containers_srv = Arc::clone(&containers);
+        let dir_srv = state_dir.clone();
+        let listener = UnixListener::bind(&agent_sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000951".to_owned(),
+                    "00000000-0000-4000-8000-000000000952".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(containers_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mut worker = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let worker_pid = worker.id();
+        let worker_tok = process_start_token(worker_pid).unwrap();
+
+        let mut manifest = sample_manifest();
+        manifest.services[0].health_http_path = None;
+        let digest = write_admitted_manifest(&state_dir, &manifest).unwrap();
+
+        let initial_state = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid,
+            worker_start_token: worker_tok,
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: "00000000-0000-4000-8000-000000000951".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000952".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            service_order: vec!["db".to_owned(), "api".to_owned()],
+            services: vec![
+                StackServiceState {
+                    id: "db".to_owned(),
+                    pid: 101,
+                    erofs_mount_us: 1,
+                    overlay_mount_us: 1,
+                    start_us: 1,
+                    health_checked: false,
+                },
+                StackServiceState {
+                    id: "api".to_owned(),
+                    pid: 102,
+                    erofs_mount_us: 1,
+                    overlay_mount_us: 1,
+                    start_us: 1,
+                    health_checked: false,
+                },
+            ],
+            forwards: Vec::new(),
+            provisional: false,
+            admitted_manifest_sha256: Some(digest),
+        };
+        write_atomic_json_file(&state_dir.join("stack-state.json"), &initial_state, 0o600).unwrap();
+
+        // 1. Tampering with stack-admitted-manifest.json must fail closed BEFORE stopping any service.
+        let mut tampered = manifest.clone();
+        tampered.services[0].argv = vec!["/bin/evil".to_owned()];
+        write_admitted_manifest(&state_dir, &tampered).unwrap();
+        let tamper_err = stack_restart(&StackRestartOptions {
+            state_dir: state_dir.clone(),
+            service: None,
+            timeout: Duration::from_secs(5),
+        })
+        .expect_err("tampered admitted manifest must be refused");
+        assert!(tamper_err.to_string().contains("digest mismatch"));
+        assert!(
+            containers.stopped.lock().unwrap().is_empty(),
+            "no container may be stopped before manifest digest verification succeeds"
+        );
+
+        // 2. Restore exact admitted manifest, inject failure on `api` restart:
+        //    `db` restarts with a new PID (>= 500) and `api` must be dropped from stack-state.json.
+        write_admitted_manifest(&state_dir, &manifest).unwrap();
+        *containers.fail_start_id.lock().unwrap() = Some("api".to_owned());
+        let partial_err = stack_restart(&StackRestartOptions {
+            state_dir: state_dir.clone(),
+            service: None,
+            timeout: Duration::from_secs(5),
+        })
+        .expect_err("injected api start failure must return error");
+        assert!(
+            partial_err
+                .to_string()
+                .contains("restarting stack service container")
+        );
+
+        let persisted: StackState = load_stack_state_opt(&state_dir)
+            .unwrap()
+            .expect("stack-state.json retained");
+        assert_eq!(persisted.services.len(), 1);
+        assert_eq!(persisted.services[0].id, "db");
+        assert_eq!(persisted.services[0].pid, 500);
+
+        // Shut down mock agent and clean up.
+        let stream = connect_ready_agent(&agent_sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        let _ = worker.kill();
+        let _ = worker.wait();
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

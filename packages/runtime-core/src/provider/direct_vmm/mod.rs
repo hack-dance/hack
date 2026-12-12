@@ -131,7 +131,7 @@ impl DirectVmmRuntime {
                 format!("Failed creating stack state directory: {e}"),
             )
         })?;
-        let manifest_path = state_dir.join("stack-manifest.json");
+        let manifest_path = state_dir.join("stack-request-manifest.json");
         let json_bytes = serde_json::to_vec_pretty(manifest).map_err(|e| {
             CandidateError::new(
                 "direct_vmm_manifest_encode",
@@ -332,13 +332,30 @@ impl DirectVmmRuntime {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CandidateError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| {
-        CandidateError::new(
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| {
+            CandidateError::new(
+                "direct_vmm_state_io",
+                format!("Failed creating temp manifest {}: {e}", tmp.display()),
+            )
+        })?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CandidateError::new(
             "direct_vmm_state_io",
             format!("Failed writing temp manifest {}: {e}", tmp.display()),
-        )
-    })?;
+        ));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         CandidateError::new(

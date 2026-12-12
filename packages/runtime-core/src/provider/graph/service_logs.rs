@@ -43,17 +43,20 @@ pub fn service_selection(
     run: &str,
     service: &str,
 ) -> Result<ServiceSelection, CandidateError> {
-    let placeholder = "0".repeat(64);
-    validate(&ServiceLogOptions {
-        run,
-        service,
-        expected_container: &placeholder,
-        expected_boot: "selection",
-        expected_generation: &placeholder,
-        tail: 1,
-    })?;
+    validate_target(run, service, 1)?;
     let engine = reader(candidate)?;
-    let (receipt, root) = load(candidate, &engine, run)?;
+    let (selection, _) = inspect_selection(candidate, &engine, run, service, None)?;
+    Ok(selection)
+}
+
+fn inspect_selection(
+    candidate: &Candidate,
+    engine: &impl Inspection,
+    run: &str,
+    service: &str,
+    expected: Option<&ServiceLogOptions<'_>>,
+) -> Result<(ServiceSelection, serde_json::Value), CandidateError> {
+    let (receipt, root) = load(candidate, engine, run)?;
     super::startup::require_dependency_rebind_complete(&root, &receipt)?;
     if journal_pending(&root)? {
         return Err(refused());
@@ -70,19 +73,28 @@ pub fn service_selection(
         .as_deref()
         .filter(|id| hex(id, 64))
         .ok_or_else(refused)?;
-    if inspect_resource(&engine, &receipt, resource)?.is_none() {
-        return Err(refused());
+    let boot = engine.boot_id()?;
+    let generation = service_exec_generation(&receipt)?;
+    if let Some(options) = expected {
+        if boot != options.expected_boot || generation != options.expected_generation {
+            return Err(refused());
+        }
+        selected(resource, options)?;
     }
-    Ok(ServiceSelection {
-        run: receipt.run.clone(),
-        service: service.into(),
-        plan: receipt.plan_id.clone(),
-        owner: receipt.owner.clone(),
-        namespace: receipt.namespace.clone(),
-        container: container.to_owned(),
-        boot: engine.boot_id()?.to_owned(),
-        generation: service_exec_generation(&receipt)?,
-    })
+    let info = inspect_resource(engine, &receipt, resource)?.ok_or_else(refused)?;
+    Ok((
+        ServiceSelection {
+            run: receipt.run.clone(),
+            service: service.into(),
+            plan: receipt.plan_id.clone(),
+            owner: receipt.owner.clone(),
+            namespace: receipt.namespace.clone(),
+            container: container.to_owned(),
+            boot: boot.to_owned(),
+            generation,
+        },
+        info,
+    ))
 }
 
 /// Selection and snapshots read lease-free on macOS, like `graph logs-follow`: a
@@ -134,20 +146,27 @@ fn journal_pending(root: &std::path::Path) -> Result<bool, CandidateError> {
     }
 }
 
+fn validate_target(run: &str, service: &str, tail: u16) -> Result<(), CandidateError> {
+    if !hex(run, 32)
+        || service.is_empty()
+        || service.len() > 128
+        || !service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        || !(1..=1000).contains(&tail)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 fn validate(options: &ServiceLogOptions<'_>) -> Result<(), CandidateError> {
-    if !hex(options.run, 32)
-        || !hex(options.expected_container, 64)
+    validate_target(options.run, options.service, options.tail)?;
+    if !hex(options.expected_container, 64)
         || !hex(options.expected_generation, 64)
         || options.expected_boot.is_empty()
         || options.expected_boot.len() > 128
         || options.expected_boot.bytes().any(|b| b.is_ascii_control())
-        || options.service.is_empty()
-        || options.service.len() > 128
-        || !options
-            .service
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        || !(1..=1000).contains(&options.tail)
     {
         return Err(refused());
     }
@@ -172,18 +191,8 @@ pub fn current_service_logs(
     service: &str,
     tail: u16,
 ) -> Result<ServiceLogResult, CandidateError> {
-    let selection = service_selection(candidate, run, service)?;
-    service_logs(
-        candidate,
-        &ServiceLogOptions {
-            run,
-            service,
-            expected_container: &selection.container,
-            expected_boot: &selection.boot,
-            expected_generation: &selection.generation,
-            tail,
-        },
-    )
+    validate_target(run, service, tail)?;
+    snapshot(candidate, &reader(candidate)?, run, service, tail, None)
 }
 
 /// Read an explicitly selected service, including exited services, without the lease on macOS.
@@ -196,36 +205,55 @@ pub fn service_logs(
     options: &ServiceLogOptions<'_>,
 ) -> Result<ServiceLogResult, CandidateError> {
     validate(options)?;
-    snapshot(candidate, options, &reader(candidate)?)
+    snapshot(
+        candidate,
+        &reader(candidate)?,
+        options.run,
+        options.service,
+        options.tail,
+        Some(options),
+    )
+}
+
+// The immutable container ID survives a restart. Bind the tail to the same
+// process generation, also for stopped and never-started containers.
+fn started_at(info: &serde_json::Value) -> Result<&str, CandidateError> {
+    info.pointer("/State/StartedAt")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .ok_or_else(refused)
 }
 
 fn snapshot(
     candidate: &Candidate,
-    options: &ServiceLogOptions<'_>,
     engine: &impl Snapshot,
+    run: &str,
+    service: &str,
+    count: u16,
+    expected: Option<&ServiceLogOptions<'_>>,
 ) -> Result<ServiceLogResult, CandidateError> {
-    let (receipt, root) = load(candidate, engine, options.run)?;
-    if engine.boot_id()? != options.expected_boot
-        || service_exec_generation(&receipt)? != options.expected_generation
-        || journal_pending(&root)?
-    {
-        return Err(refused());
-    }
-    let resource = receipt
-        .resources
-        .get(&format!("container:{}", options.service))
-        .ok_or_else(refused)?;
-    selected(resource, options)?;
-    if inspect_resource(engine, &receipt, resource)?.is_none() {
-        return Err(refused());
-    }
-    let tail = engine.tail(options.expected_container, options.tail)?;
-    if inspect_resource(engine, &receipt, resource)?.is_none() {
+    let (selection, before) = inspect_selection(candidate, engine, run, service, expected)?;
+    let started = started_at(&before)?.to_owned();
+    drop(before);
+    let pinned = ServiceLogOptions {
+        run,
+        service,
+        tail: count,
+        expected_container: &selection.container,
+        expected_boot: &selection.boot,
+        expected_generation: &selection.generation,
+    };
+    validate(&pinned)?;
+    let tail = engine.tail(&selection.container, count)?;
+    // Recheck the recorded owner, boot, dependency binding, journal, receipt
+    // generation and engine identity before returning any application text.
+    let (_, after) = inspect_selection(candidate, engine, run, service, Some(&pinned))?;
+    if started_at(&after)? != started {
         return Err(refused());
     }
     let (stdout, stderr) = tail.split();
     Ok(ServiceLogResult {
-        container: options.expected_container.to_owned(),
+        container: selection.container,
         stdout,
         stderr,
         lines: tail.lines,
@@ -300,6 +328,8 @@ mod tests {
         receipt: &'a super::super::Receipt,
         pool: std::path::PathBuf,
         reads: std::cell::Cell<u32>,
+        during_tail: Option<&'a dyn Fn()>,
+        started: &'a std::cell::Cell<&'static str>,
     }
     impl Warming<'_> {
         fn leased(&self) {
@@ -331,7 +361,7 @@ mod tests {
             Ok(
                 serde_json::json!({"Id":resource.id,"Name":resource.name,"Image":resource.image,
                 "Config":{"Labels":super::super::expected_labels(self.receipt, resource)},
-                "State":{"Status":"running","Running":true}}),
+                "State":{"Status":"running","Running":true,"StartedAt":self.started.get()}}),
             )
         }
         fn probe_status(&self, _: &str) -> Result<Option<String>, CandidateError> {
@@ -341,6 +371,9 @@ mod tests {
     impl Snapshot for Warming<'_> {
         fn tail(&self, id: &str, _: u16) -> Result<LogTail, CandidateError> {
             self.leased();
+            if let Some(change) = self.during_tail {
+                change();
+            }
             Ok(LogTail {
                 lines: vec![LogLine {
                     stream: crate::provider::engine::LogStream::Stdout,
@@ -372,6 +405,8 @@ mod tests {
             receipt: &receipt,
             pool,
             reads: std::cell::Cell::new(0),
+            during_tail: None,
+            started: &std::cell::Cell::new("2026-01-01T00:00:00Z"),
         };
         let generation = service_exec_generation(&receipt).unwrap();
         // One service, then every service as the all-services read calls it.
@@ -379,13 +414,16 @@ mod tests {
             let container = id.to_string().repeat(64);
             let result = snapshot(
                 &candidate,
-                &ServiceLogOptions {
+                &reader,
+                RUN,
+                service,
+                options().tail,
+                Some(&ServiceLogOptions {
                     service,
                     expected_container: &container,
                     expected_generation: &generation,
                     ..options()
-                },
-                &reader,
+                }),
             )
             .unwrap();
             let json = serde_json::to_value(&result).unwrap();
@@ -396,5 +434,49 @@ mod tests {
         }
         // Identity checked before and after each read.
         assert_eq!(reader.reads.get(), 9);
+        let result = snapshot(&candidate, &reader, RUN, "web", 8, None).unwrap();
+        assert_eq!(result.stdout, "e\n");
+        // An unpinned CLI or service read pays the same two GETs and one tail.
+        assert_eq!(reader.reads.get(), 12);
+    }
+
+    #[test]
+    fn finite_logs_discard_bytes_when_a_restart_or_journal_change_crosses_the_tail() {
+        let fixture = super::super::tests::Fixture::new();
+        let candidate = Candidate::discover(&fixture.0).unwrap();
+        let receipt: super::super::Receipt = serde_json::from_value(serde_json::json!({
+            "version":1,"run":RUN,"owner":"b".repeat(32),"namespace":"c".repeat(64),
+            "plan_id":"d".repeat(64),"phase":"preparing","readiness":{"web":"started"},
+            "resources":{"container:web":{"key":"web","kind":"container",
+                "name":format!("hkg-{RUN}-container-0"),"id":ID,"phase":"started",
+                "image":format!("sha256:{}", "f".repeat(64))}}}))
+        .unwrap();
+        let root = super::super::directory(&candidate, RUN).unwrap();
+        super::super::state::private_directory(&root).unwrap();
+        let pool = candidate.state_root.join("run/smolvm");
+        let _lock = super::super::state::Lock::acquire(&pool).unwrap();
+        for change in ["restart", "generation", "pending"] {
+            super::super::state::write(&root.join("state.json"), &receipt).unwrap();
+            let started = std::cell::Cell::new("2026-01-01T00:00:00Z");
+            let effect = || match change {
+                "restart" => started.set("2026-01-01T00:00:01Z"),
+                "generation" => {
+                    let mut replacement = receipt.clone();
+                    replacement.plan_id = "e".repeat(64);
+                    super::super::state::write(&root.join("state.json"), &replacement).unwrap();
+                }
+                _ => std::fs::write(root.join("state.pending"), []).unwrap(),
+            };
+            let reader = Warming {
+                receipt: &receipt,
+                pool: pool.clone(),
+                reads: std::cell::Cell::new(0),
+                during_tail: Some(&effect),
+                started: &started,
+            };
+            let failed = snapshot(&candidate, &reader, RUN, "web", 8, None).unwrap_err();
+            assert_eq!(failed.code, "graph_service_logs", "{change}");
+            assert!(reader.reads.get() >= 2);
+        }
     }
 }

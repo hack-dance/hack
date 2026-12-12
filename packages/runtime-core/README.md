@@ -382,8 +382,11 @@ single-service `logs --follow`, finite `logs --no-follow` and noninteractive `ex
 acceptance remains the gate.
 
 Finite `graph logs` reads can reuse the selected build's runtime service when
-it advertises `graph.logs`. Each request selects the container again and checks
-its identity before and after reading. The service keeps no snapshot between
+it advertises `graph.logs`. Each request opens one observer and checks the
+container ID, start time, guest boot and graph generation around the read.
+A pending journal or dependency rebind refuses the snapshot. For multiple
+services the CLI joins up to two reads at a time and prints in name order
+after checking the final selection. The service keeps no snapshot between
 requests. The one-shot command uses the same reader when the service lacks
 this operation. If a reply is lost after dispatch, the client reports the
 uncertain read so a second selection cannot silently return another container's logs.

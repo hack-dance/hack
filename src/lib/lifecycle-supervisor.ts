@@ -9,6 +9,7 @@ import {
   resolveLifecycleLogPath,
 } from "./lifecycle-runtime.ts";
 import { LIFECYCLE_SUPERVISOR_VERSION } from "./lifecycle-supervisor-handshake.ts";
+import { confirmLifecycleSupervisorStop } from "./lifecycle-supervisor-stop.ts";
 import { ensurePrivateDirectory } from "./private-file.ts";
 import { withProjectsRegistryLock } from "./projects-registry-lock.ts";
 
@@ -41,6 +42,21 @@ export type LifecycleSupervisorReceipt = {
   readonly processes: readonly LifecycleSupervisorState[];
   readonly liveProcessNames: readonly string[];
   readonly unknownProcessNames: readonly string[];
+  readonly reason?: string;
+};
+
+type VersionProbe = (opts: {
+  readonly path: string;
+  readonly timeoutMs: number;
+}) => Promise<{ readonly version: string; readonly exitCode: number }>;
+
+type RequestTiming = {
+  readonly now?: () => number;
+  readonly probeVersion?: VersionProbe;
+  readonly scheduleTimeout?: (opts: {
+    readonly run: () => void;
+    readonly timeoutMs: number;
+  }) => ReturnType<typeof setTimeout>;
 };
 
 type Instance = {
@@ -110,7 +126,12 @@ export function resolveLifecycleSupervisorBinary(): string {
 }
 
 /** Validate the public, value-free handshake before publishing any ownership. */
-export async function preflightLifecycleSupervisor(): Promise<{
+export async function preflightLifecycleSupervisor(
+  opts: {
+    readonly timeoutMs?: number;
+    readonly probeVersion?: VersionProbe;
+  } = {}
+): Promise<{
   path: string;
   version: string;
 }> {
@@ -120,26 +141,34 @@ export async function preflightLifecycleSupervisor(): Promise<{
     if (!(await lstat(realpathSync(path))).isFile()) {
       throw failure();
     }
-    const child = Bun.spawn([path, "--version"], {
-      env: {},
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "ignore",
-      timeout: 2000,
+    const result = await (opts.probeVersion ?? probeSupervisorVersion)({
+      path,
+      timeoutMs: Math.max(1, Math.floor(opts.timeoutMs ?? 2000)),
     });
-    const version = (await new Response(child.stdout).text()).trim();
     if (
-      (await child.exited) !== 0 ||
-      version !== LIFECYCLE_SUPERVISOR_VERSION
+      result.exitCode !== 0 ||
+      result.version !== LIFECYCLE_SUPERVISOR_VERSION
     ) {
       throw failure();
     }
-    return { path, version };
+    return { path, version: result.version };
   } catch {
     throw new Error(
       "Lifecycle supervisor executable is missing, incompatible or not executable; install the matching companion beside this CLI before opting in."
     );
   }
+}
+
+async function probeSupervisorVersion(opts: Parameters<VersionProbe>[0]) {
+  const child = Bun.spawn([opts.path, "--version"], {
+    env: {},
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+    timeout: opts.timeoutMs,
+  });
+  const version = (await new Response(child.stdout).text()).trim();
+  return { version, exitCode: await child.exited };
 }
 
 async function recordedRoot(
@@ -185,7 +214,12 @@ export async function inspectLifecycleSupervisor(
 
 /** A failed or unknown stop keeps the caller's ownership and dependency records. */
 export async function stopLifecycleSupervisor(
-  opts: Instance
+  opts: Instance & {
+    readonly confirmation?: RequestTiming & {
+      readonly timeoutMs?: number;
+      readonly sleep?: (ms: number) => Promise<void>;
+    };
+  }
 ): Promise<LifecycleSupervisorReceipt> {
   if (await lifecycleSupervisorProvenUnstarted(opts)) {
     return {
@@ -197,7 +231,18 @@ export async function stopLifecycleSupervisor(
       unknownProcessNames: [],
     };
   }
-  return await request({ ...opts, action: "stop" });
+  return await confirmLifecycleSupervisorStop({
+    timeoutMs: opts.confirmation?.timeoutMs ?? REQUEST_TIMEOUT_MS,
+    now: opts.confirmation?.now,
+    sleep: opts.confirmation?.sleep,
+    attempt: (timeoutMs) =>
+      request({
+        ...opts,
+        action: "stop",
+        timeoutMs,
+        timing: opts.confirmation,
+      }),
+  });
 }
 
 async function lifecycleSupervisorProvenUnstarted(
@@ -243,9 +288,20 @@ async function request(
   opts: Instance & {
     readonly action: "serve" | "add" | "status" | "stop";
     readonly processes?: readonly LifecycleSupervisorProcess[];
+    readonly timeoutMs?: number;
+    readonly timing?: RequestTiming;
   }
 ): Promise<LifecycleSupervisorReceipt> {
-  await preflightLifecycleSupervisor();
+  const now = opts.timing?.now ?? (() => performance.now());
+  const stopDeadline =
+    opts.timeoutMs === undefined ? undefined : now() + opts.timeoutMs;
+  // Stop's version probe shares its confirmation budget; a separate short
+  // preflight cap could otherwise fail before native stop even begins.
+  await preflightLifecycleSupervisor({
+    timeoutMs: stopDeadline === undefined ? 2000 : stopDeadline - now(),
+    probeVersion: opts.timing?.probeVersion,
+  });
+  const deadlineAt = stopDeadline ?? now() + REQUEST_TIMEOUT_MS;
   const payload = new TextEncoder().encode(
     JSON.stringify({
       version: 1,
@@ -271,6 +327,10 @@ async function request(
   new DataView(frame.buffer).setUint32(0, payload.length);
   frame.set(payload, 4);
   payload.fill(0);
+  if (now() >= deadlineAt) {
+    frame.fill(0);
+    throw failure();
+  }
   let child: Bun.Subprocess<"pipe", "pipe", "ignore">;
   try {
     // The Rust owner calls setsid. `detached: true` would make it a group
@@ -290,7 +350,11 @@ async function request(
   child.unref();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timeout = setTimeout(() => reject(failure()), REQUEST_TIMEOUT_MS);
+    const run = () => reject(failure());
+    const timeoutMs = Math.max(0, deadlineAt - now());
+    timeout = opts.timing?.scheduleTimeout
+      ? opts.timing.scheduleTimeout({ run, timeoutMs })
+      : setTimeout(run, timeoutMs);
   });
   const reader = child.stdout.getReader();
   try {
@@ -309,10 +373,7 @@ async function request(
                   !receipt.processes.some(
                     (state) => state.name === process.name
                   )
-              ))) ||
-          (opts.action === "stop" &&
-            (receipt.liveProcessNames.length > 0 ||
-              receipt.unknownProcessNames.length > 0))
+              )))
         ) {
           throw failure();
         }
@@ -329,9 +390,11 @@ async function request(
         ) {
           throw failure();
         }
+        const pendingStop =
+          opts.action === "stop" && receipt.outcome === "unknown";
         if (opts.action !== "serve") {
           const exitCode = await child.exited;
-          if (exitCode !== 0) {
+          if (exitCode !== 0 && !pendingStop) {
             throw failure();
           }
         }
@@ -341,7 +404,7 @@ async function request(
           serve: "ready",
           add: "ready",
         }[opts.action];
-        if (receipt.outcome !== expected) {
+        if (receipt.outcome !== expected && !pendingStop) {
           throw failure();
         }
         return receipt;
@@ -461,6 +524,9 @@ function parseReceipt(value: unknown): LifecycleSupervisorReceipt {
     throw failure();
   }
   const outcome = value.outcome;
+  if (value.reason !== undefined && typeof value.reason !== "string") {
+    throw failure();
+  }
   if (
     outcome !== "ready" &&
     outcome !== "observed" &&
@@ -477,6 +543,7 @@ function parseReceipt(value: unknown): LifecycleSupervisorReceipt {
     processes: value.processes.map(state),
     liveProcessNames: strings(value.liveProcessNames),
     unknownProcessNames: strings(value.unknownProcessNames),
+    ...(value.reason === undefined ? {} : { reason: value.reason }),
   };
 }
 function failure(): Error {

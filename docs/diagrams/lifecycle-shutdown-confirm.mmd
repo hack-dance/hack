@@ -1,0 +1,12 @@
+stateDiagram-v2
+    direction TB
+    [*] --> Confirming
+    Confirming --> Stopping: [time remains]
+    Stopping --> Checking: framed reply
+    Checking --> Confirming: [retryable]
+    Checking --> Released: [stopped and absent]
+    Stopping --> Retained: request failed
+    Checking --> Retained: permanent or late
+    Confirming --> Retained: deadline expired
+    Released --> [*]
+    Retained --> [*]

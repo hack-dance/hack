@@ -100,7 +100,9 @@ pub(crate) use test_executable::{ISOLATED_HANG_GUARD, run_isolated};
 mod test_socket;
 pub use image_load::{load as load_image, load_with as load_image_with};
 mod lifecycle;
-pub use lifecycle::{host_filesystem, run_memory_return_worker};
+pub use lifecycle::{
+    StartHold, cancel_memory_return_for_start, host_filesystem, run_memory_return_worker,
+};
 mod network_intent;
 mod network_update;
 pub use network_update::{enable_internet, extend_network};
@@ -168,9 +170,8 @@ pub use source_transfer::{
 };
 pub mod vm_backend;
 pub use vm_backend::{
-    HackVmmBackend, SelectedVmBackend, SmolVmBackend, VmBackend, VmBackendIdentity, VmBackendKind,
-    VmCommandSpec, VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport,
-    VmStopRequest,
+    HackVmmBackend, SelectedVmBackend, VmBackend, VmBackendIdentity, VmBackendKind, VmCommandSpec,
+    VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport, VmStopRequest,
 };
 
 use crate::{Candidate, CandidateError};
@@ -192,14 +193,6 @@ pub struct Status {
 }
 
 pub fn probe(candidate: &Candidate) -> Result<Status, CandidateError> {
-    let prepared = candidate
-        .state_root
-        .join("providers/smolvm.json")
-        .try_exists()
-        .map_err(state::io)?;
-    if prepared {
-        artifact::verify(candidate)?;
-    }
     let engine_prepared = candidate
         .state_root
         .join("providers/docker.json")
@@ -208,6 +201,10 @@ pub fn probe(candidate: &Candidate) -> Result<Status, CandidateError> {
     if engine_prepared {
         artifact::verify_engine(candidate)?;
     }
+    let prepared = vm_backend::HackVmmBackend::resolve(candidate)
+        .and_then(|backend| backend.preflight())
+        .map(|report| report.ready)
+        .unwrap_or(false);
     let builder_prepared = artifact::builder_prepared(candidate)?;
     Ok(Status {
         checkpoint: "WU02-provider-preflight",
@@ -218,10 +215,6 @@ pub fn probe(candidate: &Candidate) -> Result<Status, CandidateError> {
         memory_admission: admission::probe(&candidate.checkout)?,
         runtime_effects: [],
     })
-}
-
-pub fn prepare(candidate: &Candidate, archive: &Path) -> Result<impl Serialize, CandidateError> {
-    artifact::prepare(candidate, archive)
 }
 
 pub fn prepare_engine(

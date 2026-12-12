@@ -64,19 +64,6 @@ fn an_unverified_engine_archive_never_reaches_extraction_or_creates_state() {
     assert!(!candidate.state_root.exists());
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[test]
-fn an_unverified_provider_archive_never_reaches_signature_checks_or_extraction() {
-    let fixture = Fixture::new();
-    let candidate = Candidate::discover(&fixture.0).unwrap();
-    let archive = fixture.0.join("untrusted.tgz");
-    std::fs::write(&archive, b"not a trusted tar archive").unwrap();
-    assert!(
-        matches!(provider::prepare(&candidate,&archive),Err(e) if e.code=="artifact_digest_mismatch")
-    );
-    assert!(!candidate.state_root.exists());
-}
-
 #[cfg(unix)]
 #[test]
 fn status_rejects_an_aliased_provider_directory_without_contacting_it() {
@@ -299,8 +286,8 @@ esac
     let invalid_code = run(&[("HACK_NATIVE_VMM", "bogus")]);
     assert_eq!(invalid_code, "invalid_vmm_backend");
 
-    // 3. Unset (defaulting to `hack-vmm`) and explicit legacy `smolvm` both pass
-    //    backend selection and reach the hot-reload check right after.
+    // 3. Unset defaults to `hack-vmm` and reaches the hot-reload check right after;
+    //    removed legacy `smolvm` selector fails closed as `invalid_vmm_backend`.
     assert_eq!(run(&[]), "hot_reload_setting");
-    assert_eq!(run(&[("HACK_NATIVE_VMM", "smolvm")]), "hot_reload_setting");
+    assert_eq!(run(&[("HACK_NATIVE_VMM", "smolvm")]), "invalid_vmm_backend");
 }

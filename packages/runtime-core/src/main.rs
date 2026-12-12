@@ -113,9 +113,8 @@ Usage:
   hack-local runtime project-share add --project-share <exact-project-root> --unfiltered-source --json
   hack-local runtime project-share remove --project-share <absolute-recorded-root> --json
   hack-local graph serve|run ... --shared-source
-  hack-local runtime prepare --archive <pinned-smolvm.tar.gz>
   hack-local runtime setup [--accept-downloads] [--no-interactive] [--json]
-  hack-local runtime setup --archive <pinned-smolvm.tar.gz> --engine-archive <pinned-docker.tgz> --network-tools-directory <private-pinned-apks> [--builder <pinned-docker-buildx>] [--json]
+  hack-local runtime setup --engine-archive <pinned-docker.tgz> --network-tools-directory <private-pinned-apks> [--builder <pinned-docker-buildx>] [--json]
   hack-local runtime prepare-engine --archive <pinned-docker.tgz>
   hack-local runtime prepare-builder --archive <pinned-docker-buildx>
   hack-local runtime prepare-network-tools --directory <private-pinned-apk-directory>
@@ -141,6 +140,7 @@ Usage:
   hack-local runtime up --profile development --internet --json
   hack-local runtime network extend --allow-host <hostname> [--allow-host <hostname>] --json
   hack-local runtime up|status|down|recover [--json]
+  hack-local runtime status --json --start-hold
   hack-local runtime down --force [--json]
   hack-local runtime temp-aliases [--fix [--include-unverified-volumes]] --json
   hack-local runtime repair-provider-tree [--json]
@@ -1363,12 +1363,6 @@ fn run() -> Result<(), CandidateError> {
             runtime_setup_cli::run(&discover_candidate(&requested)?, arguments)?;
             hack_runtime_core::provider::temp_aliases::sweep(true, false);
         }
-        ["runtime", "prepare", "--archive", archive] => {
-            print_json(&hack_runtime_core::provider::prepare(
-                &discover_candidate(&requested)?,
-                Path::new(archive),
-            )?)?;
-        }
         ["runtime", "prepare-network-tools", "--directory", directory] => {
             print_json(&hack_runtime_core::provider::prepare_network_tools(
                 &discover_candidate(&requested)?,
@@ -1614,6 +1608,16 @@ fn run() -> Result<(), CandidateError> {
                 &discover_candidate(&requested)?,
                 hash,
             )?)?;
+        }
+        // HACK-3457: a native-authored start's first status read. Before reading, it
+        // cancels a pending post-down memory return that the worker could not yet see
+        // the start over; it never waits for the lease and never fails the read.
+        ["runtime", "status", "--json", "--start-hold"] => {
+            let candidate = discover_candidate(&requested)?;
+            hack_runtime_core::provider::cancel_memory_return_for_start(&candidate);
+            let result = hack_runtime_core::provider::status(&candidate)?;
+            report_interrupted_runs(&candidate, &result);
+            print_json(&result)?;
         }
         ["runtime", "repair-provider-tree"] | ["runtime", "repair-provider-tree", "--json"] => {
             print_json(&hack_runtime_core::provider::repair_provider_trees(

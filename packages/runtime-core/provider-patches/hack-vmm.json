@@ -13,13 +13,18 @@
     "agent": "bin/hack-vm-agent",
     "checksums": "checksums.txt"
   },
+  "guest_contents": {
+    "agent_rootfs": "agent-rootfs",
+    "storage_template": "storage-template.ext4.zst",
+    "overlay_template": "overlay-template.ext4.zst"
+  },
   "forbidden_entries": [
-    "smolvm",
-    "smolvm-bin",
-    "smolvm-agent",
-    "bin/smolvm",
-    "bin/smolvm-bin",
-    "bin/smolvm-agent"
+    "legacy-vm",
+    "legacy-vm-bin",
+    "legacy-vm-agent",
+    "bin/legacy-vm",
+    "bin/legacy-vm-bin",
+    "bin/legacy-vm-agent"
   ],
   "libkrun": {
     "repository": "https://github.com/smol-machines/libkrun.git",

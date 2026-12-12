@@ -9,6 +9,20 @@ The [standard Apple Silicon installation](../install.md#turn-on-the-native-engin
 includes the native executor and VM provider. Run `hack native setup` to
 prepare your native runtime home.
 
+Apple Silicon release and candidate builds automatically assemble and verify the
+standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`)
+from the pinned `provider-smolvm-1.35.4-hack.1` base archive and the freshly built
+`hack-vm-agent`, then stage `libkrun.dylib`, `libkrunfw.5.dylib`,
+`storage-template.ext4.zst`, `overlay-template.ext4.zst`, and `agent-rootfs.tar.gz`
+as flat regular files beside `hack-vmm` (`assets/native/` in stable bundles and
+the top-level bundle directory in `hack-next` prereleases). Release workflows sign
+and notarize the `libkrun`/`libkrunfw` dylibs alongside `hack-vmm` and
+`hack-image-store`; `hack native setup` and `hack native up` unpack
+`agent-rootfs.tar.gz` atomically into `.hack-local/providers/hack-vmm/agent-rootfs`.
+Local builds can still override the staged archive explicitly with
+`HACK_VMM_PROVIDER_ARCHIVE` and `HACK_VMM_PROVIDER_SHA256`, or pass a pre-verified
+local base archive via `HACK_VMM_PROVIDER_SOURCE_ARCHIVE`.
+
 Setup lists the pinned files, exact compressed sizes, source hosts, hashes and
 destinations before asking once for consent. It verifies the bundled VM provider and downloads and verifies the engine,
 guest network tools, [image builder](#the-image-builder) and Caddy.
@@ -105,11 +119,10 @@ record `.hack-local/providers/buildx.json`). Remove them, then run
 
 ## Offline inputs
 
-Supply all three inputs from the matching pinned release:
+Supply both inputs from the matching pinned release (`hack-vmm`, `libkrun`, `libkrunfw.5.dylib`, and its guest rootfs and disk templates ship directly inside both `hack-next` prerelease bundles and stable native bundles):
 
 ```sh
 hack native setup \
-  --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools
 ```
@@ -119,7 +132,6 @@ To prepare the image builder too, add the pinned `buildx` release file that
 
 ```sh
 hack native setup \
-  --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools \
   --builder /absolute/docker-buildx
@@ -127,7 +139,7 @@ hack native setup \
 
 Without `--builder`, offline setup still succeeds and reports
 `builder: "not_prepared"`. To add the image builder to a home that is already set
-up, run the command with `--builder`; the three other inputs are not read again.
+up, run the command with `--builder`; the other inputs are not read again.
 `--builder` is accepted only together with them.
 
 Do not combine offline inputs with `--accept-downloads`. The network-tools

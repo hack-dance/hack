@@ -63,16 +63,15 @@ test("packages verified static agents into independent rootfs copies", async () 
         const bytes = staticElf(machine);
         const base = join(root, `${arch}-base`);
         await mkdir(join(base, bin), { recursive: true });
-        const provider = Buffer.concat([bytes, Buffer.from("provider")]);
-        await writeFile(join(base, bin, "smolvm-agent"), provider);
+        await mkdir(join(base, "sbin"), { recursive: true });
+        const guestInit = Buffer.concat([bytes, Buffer.from("init")]);
+        await writeFile(join(base, "sbin", "init"), guestInit);
         await symlink("/sbin/init", join(base, "init"));
         await writeFile(agent, bytes);
         const image = await packageImage(base, agent, arch);
         expect(await readFile(join(image, member))).toEqual(bytes);
         expect((await lstat(join(image, member))).mode & 0o777).toBe(0o755);
-        expect(await readFile(join(image, bin, "smolvm-agent"))).toEqual(
-          provider
-        );
+        expect(await readFile(join(image, "sbin", "init"))).toEqual(guestInit);
         expect(await readlink(join(image, "init"))).toBe("/sbin/init");
         return image;
       })

@@ -17,11 +17,18 @@ const NATIVE_RELEASE_EXECUTABLES = [
   "hack-native",
   "hack-relay-guest",
   "hack-storage-root-witness",
+  "hack-vmm",
+  "hack-image-store",
+  "hack-vm-agent",
 ] as const;
 const NATIVE_RELEASE_DATA = [
   "native-storage-tool.json",
   "provider-pins.json",
-  "native-provider.tar.gz",
+  "libkrun.dylib",
+  "libkrunfw.5.dylib",
+  "storage-template.ext4.zst",
+  "overlay-template.ext4.zst",
+  "agent-rootfs.tar.gz",
 ] as const;
 
 interface BuildArgs {
@@ -342,8 +349,12 @@ async function stageNativeRelease(opts: {
     await copyFile({ from: resolve(opts.bundle, name), to });
     if (name === "hack-storage-root-witness") {
       await chmod(to, 0o500);
-    } else if (name === "hack-native" || name === "hack-relay-guest") {
+    } else if (
+      (NATIVE_RELEASE_EXECUTABLES as readonly string[]).includes(name)
+    ) {
       await chmodExecutable({ path: to });
+    } else {
+      await chmod(to, 0o644);
     }
   }
 }

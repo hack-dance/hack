@@ -1438,6 +1438,7 @@ fn wait_for_exec_health_while(
     session: &mut Session<'_>,
     service_id: &str,
     argv: &[String],
+    env: &[String],
     workdir: &str,
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
@@ -1461,10 +1462,11 @@ fn wait_for_exec_health_while(
         };
 
         let exec_timeout_ms = u32::try_from(remaining.as_millis().clamp(1, 2_000)).unwrap_or(2_000);
+        session.set_timeout(remaining);
         match session.container_exec(ContainerExecSpec {
             id: service_id.to_owned(),
             argv: argv.to_vec(),
-            env: Vec::new(),
+            env: env.to_vec(),
             workdir: workdir.to_owned(),
             timeout_ms: exec_timeout_ms,
             max_output_bytes: 1024,
@@ -1491,6 +1493,13 @@ fn wait_for_exec_health_while(
         }
 
         // Fail fast if the service container has already exited instead of waiting out the deadline.
+        let Some(ps_remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_health_exec",
+                format!("exec health probe for service '{service_id}' timed out: {last_detail}"),
+            ));
+        };
+        session.set_timeout(ps_remaining);
         let containers = session
             .container_ps()
             .map_err(|source| VmmError::Protocol {
@@ -1553,6 +1562,7 @@ fn wait_for_container_exit_while(
             ));
         };
 
+        session.set_timeout(remaining);
         let containers = session
             .container_ps()
             .map_err(|source| VmmError::Protocol {
@@ -1604,6 +1614,7 @@ fn verify_service_readiness(
             session,
             &svc.id,
             exec_argv,
+            &svc.env,
             &svc.workdir,
             deadline,
             interrupted,
@@ -2576,10 +2587,43 @@ pub fn restart_stack_session(
     Ok(restarted)
 }
 
-fn stop_if_present(session: &mut Session<'_>, service_id: &str) -> Result<(), VmmError> {
-    match session.container_stop(service_id, DEFAULT_CONTAINER_STOP_GRACE_MS) {
+fn remaining_budget(
+    deadline: Instant,
+    stage: &'static str,
+    detail: &str,
+) -> Result<Duration, VmmError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| VmmError::supervisor(stage, detail))
+}
+
+fn stop_if_present(
+    session: &mut Session<'_>,
+    service_id: &str,
+    deadline: Instant,
+) -> Result<(), VmmError> {
+    let remaining = remaining_budget(
+        deadline,
+        "stack_restart",
+        &format!("restart timed out before stopping service '{service_id}'"),
+    )?;
+    let grace_ms = u32::try_from(
+        remaining
+            .as_millis()
+            .min(u128::from(DEFAULT_CONTAINER_STOP_GRACE_MS)),
+    )
+    .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS);
+    session.set_timeout(remaining);
+    match session.container_stop(service_id, grace_ms) {
         Ok(_) => Ok(()),
         Err(hack_vm_protocol::Error::Invalid) => {
+            let ps_remaining = remaining_budget(
+                deadline,
+                "stack_restart",
+                &format!("restart timed out verifying absent service '{service_id}'"),
+            )?;
+            session.set_timeout(ps_remaining);
             let still_present = session
                 .container_ps()
                 .map_err(|source| VmmError::Protocol {
@@ -2651,7 +2695,7 @@ fn restart_stack_session_until(
                 ));
             }
             let id = &manifest.services[idx].id;
-            if let Err(err) = stop_if_present(session, id) {
+            if let Err(err) = stop_if_present(session, id, deadline) {
                 if !stopped_ids.is_empty() {
                     let _ = on_stopped(&stopped_ids);
                 }
@@ -2674,6 +2718,12 @@ fn restart_stack_session_until(
                 ));
             }
             let svc = &manifest.services[idx];
+            let remaining = remaining_budget(
+                deadline,
+                "stack_restart",
+                &format!("restart timed out before starting service '{}'", svc.id),
+            )?;
+            session.set_timeout(remaining);
             let started = session
                 .container_start(ContainerStartSpec {
                     id: svc.id.clone(),
@@ -2761,22 +2811,37 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
         ));
     }
 
-    let rpc_timeout = options.timeout.min(Duration::from_secs(30)) + Duration::from_secs(5);
-    let stream = connect_ready_agent(&state.agent_sock, rpc_timeout)?;
+    let deadline = started_at + options.timeout;
+    let connect_budget = remaining_budget(
+        deadline,
+        "stack_restart",
+        "restart timed out before connecting to stack agent",
+    )?;
+    let stream = connect_ready_agent(&state.agent_sock, connect_budget)?;
+    let handshake_budget = remaining_budget(
+        deadline,
+        "stack_restart",
+        "restart timed out during stack agent handshake",
+    )?;
     let mut session =
-        Session::ready(&stream, rpc_timeout).map_err(|source| VmmError::Protocol {
+        Session::ready(&stream, handshake_budget).map_err(|source| VmmError::Protocol {
             context: "connecting to stack agent for restart",
             source,
         })?;
     let state_path = options.state_dir.join("stack-state.json");
     let forwards = state.forwards.clone();
     let mut restarted = Vec::new();
+    let restart_budget = remaining_budget(
+        deadline,
+        "stack_restart",
+        "restart timed out before stopping stack services",
+    )?;
     let outcome = restart_stack_session_until(
         &mut session,
         &manifest,
         &forwards,
         options.service.as_deref(),
-        options.timeout,
+        restart_budget,
         Some(interrupt_guard.flag()),
         &mut |stopped_ids| {
             // Persist removal of stopped targets immediately so a crash or partial restart
@@ -4133,6 +4198,9 @@ mod tests {
 
         struct WaveMockContainers {
             events: Mutex<Vec<String>>,
+            exec_envs: Mutex<Vec<Vec<String>>>,
+            stop_graces: Mutex<Vec<u32>>,
+            stop_delay_ms: AtomicU64,
             running: Mutex<BTreeMap<String, (String, i32)>>,
             exec_attempts: AtomicUsize,
             migrate_polls: AtomicUsize,
@@ -4145,6 +4213,9 @@ mod tests {
             fn default() -> Self {
                 Self {
                     events: Mutex::new(Vec::new()),
+                    exec_envs: Mutex::new(Vec::new()),
+                    stop_graces: Mutex::new(Vec::new()),
+                    stop_delay_ms: AtomicU64::new(0),
                     running: Mutex::new(BTreeMap::new()),
                     exec_attempts: AtomicUsize::new(0),
                     migrate_polls: AtomicUsize::new(0),
@@ -4187,6 +4258,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("exec:{}", input.id));
+                self.exec_envs.lock().unwrap().push(input.env.clone());
                 if input.id == "db" {
                     let n = self.exec_attempts.fetch_add(1, Ordering::SeqCst);
                     if self.fail_db_crash.load(Ordering::SeqCst) {
@@ -4260,7 +4332,12 @@ mod tests {
                     elapsed_us: 10,
                 })
             }
-            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+            fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.stop_graces.lock().unwrap().push(grace_ms);
+                let delay = self.stop_delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    thread::sleep(Duration::from_millis(delay));
+                }
                 self.events.lock().unwrap().push(format!("stop:{id}"));
                 self.running.lock().unwrap().remove(id);
                 Ok(ContainerStopOutcome {
@@ -4310,7 +4387,10 @@ mod tests {
                     id: "db".to_owned(),
                     erofs_devices: vec!["/dev/vda".to_owned()],
                     argv: vec!["/bin/db".to_owned()],
-                    env: Vec::new(),
+                    env: vec![
+                        "PGUSER=bench".to_owned(),
+                        "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+                    ],
                     workdir: "/".to_owned(),
                     memory_max_mib: Some(128),
                     depends_on: Vec::new(),
@@ -4450,9 +4530,63 @@ mod tests {
         .expect_err("non-zero init exit must fail fast");
         assert!(migrate_err.to_string().contains("non-zero code 42"));
 
-        let _ = session.shutdown(false);
+        // Verify exec health probes received the service's configured environment.
+        let expected_db_env = vec![
+            "PGUSER=bench".to_owned(),
+            "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+        ];
+        let exec_envs = containers.exec_envs.lock().unwrap().clone();
+        assert!(!exec_envs.is_empty());
+        assert!(
+            exec_envs.iter().all(|env| env == &expected_db_env),
+            "health exec must forward service env, got {exec_envs:?}"
+        );
+
+        // Verify aggregate restart deadline bounds stop grace_ms and RPC timeout and
+        // prevents starting waves after the stop phase exhausts the timeout.
+        containers.events.lock().unwrap().clear();
+        containers.stop_graces.lock().unwrap().clear();
+        containers.stop_delay_ms.store(90, Ordering::SeqCst);
+        let timeout_err = restart_stack_session(
+            &mut session,
+            &manifest,
+            &[],
+            None,
+            Duration::from_millis(60),
+        )
+        .expect_err("restart must stop once aggregate deadline expires during stop phase");
+        let timeout_msg = timeout_err.to_string();
+        assert!(
+            timeout_msg.contains("timed out") || timeout_msg.contains("Deadline"),
+            "unexpected timeout error: {timeout_msg}"
+        );
+        let graces = containers.stop_graces.lock().unwrap().clone();
+        assert_eq!(
+            graces.len(),
+            1,
+            "only first stop should run before deadline"
+        );
+        assert!(
+            graces[0] <= 60,
+            "stop grace_ms must be bounded by remaining restart timeout, got {}",
+            graces[0]
+        );
+        let events_after_timeout = containers.events.lock().unwrap().clone();
+        assert!(
+            !events_after_timeout.iter().any(|e| e.starts_with("start:")),
+            "no service may start after restart deadline expired: {events_after_timeout:?}"
+        );
+        containers.stop_delay_ms.store(0, Ordering::SeqCst);
         drop(session);
         drop(stream);
+
+        // Reconnect on a clean stream to shut down the mock server cleanly.
+        let shutdown_stream = UnixStream::connect(&sock).unwrap();
+        let mut shutdown_session =
+            Session::ready(&shutdown_stream, Duration::from_secs(5)).unwrap();
+        let _ = shutdown_session.shutdown(false);
+        drop(shutdown_session);
+        drop(shutdown_stream);
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

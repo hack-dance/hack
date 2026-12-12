@@ -806,7 +806,15 @@ pub fn executable_running(binary: &Path) -> Result<bool, CandidateError> {
     let view = current_procfs_view()?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    let expected = binary.canonicalize().map_err(io)?;
+    // A never-installed or unlinked provider still needs the full census. In particular,
+    // a same-user process with a deleted executable must retain uncertainty below.
+    let expected = match binary.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && binary.is_absolute() => {
+            binary.to_path_buf()
+        }
+        Err(error) => return Err(io(error)),
+    };
     let mut first_uncertain: Option<CandidateError> = None;
     for entry in fs::read_dir("/proc").map_err(io)? {
         let entry = entry.map_err(io)?;
@@ -1308,6 +1316,51 @@ mod tests {
             previous_boot.linux_boot_id = Some(invalid.into());
             assert!(super::super::incarnation_gone(&previous_boot).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_provider_still_scans_for_unlinked_executables() {
+        let scratch = crate::private_test_root(&std::env::temp_dir(), "hack-linux-unlinked");
+        struct Cleanup {
+            dir: PathBuf,
+            child: Option<std::process::Child>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+        let mut cleanup = Cleanup {
+            dir: scratch.clone(),
+            child: None,
+        };
+        let binary = scratch.join("provider");
+        assert!(!executable_running(&binary).unwrap());
+        // exec has completed when spawn returns; unlink the actual ELF, not a shell script.
+        fs::copy("/bin/sleep", &binary).unwrap();
+        cleanup.child = Some(
+            std::process::Command::new(&binary)
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        fs::remove_file(&binary).unwrap();
+        assert_eq!(
+            executable_running(&binary).unwrap_err().code,
+            "stop_uncertain"
+        );
+        // A different, never-installed path must not bypass the census either.
+        assert_eq!(
+            executable_running(&scratch.join("never/installed"))
+                .unwrap_err()
+                .code,
+            "stop_uncertain"
+        );
     }
 
     #[cfg(target_os = "linux")]

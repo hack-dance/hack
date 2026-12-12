@@ -470,6 +470,7 @@ jobs:
     env:
       HACK_RUST_TEST_RUNNER: nextest
       HACK_RUST_TEST_KEEP_GOING: "1"
+      HACK_LINUX_CENSUS_ISOLATION: "1"
       HACK_RUST_TEST_REPETITIONS: ${{ matrix.os == 'macos-latest' && github.event_name == 'workflow_dispatch' && inputs.rust_repetitions || '1' }}
     permissions:
       contents: read
@@ -564,7 +565,9 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.nextest.outcome == 'success' }}
         env:
           HACK_RUST_TEST_REPORT_DIR: ${{ runner.temp }}/candidate-rust-results
-        run: bash scripts/test-runtime-core.sh
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then bash packages/runtime-core/tests/linux-census-topology.sh; fi
+          bash scripts/test-runtime-core.sh
       - name: Lint candidate optional features
         id: lint-all-features
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.zig.outcome == 'success' }}
@@ -582,7 +585,9 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.zig.outcome == 'success' && steps.nextest.outcome == 'success' }}
         env:
           HACK_RUST_TEST_REPORT_DIR: ${{ runner.temp }}/candidate-rust-results
-        run: bash scripts/test-runtime-core.sh --all-features
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then bash packages/runtime-core/tests/linux-census-topology.sh; fi
+          bash scripts/test-runtime-core.sh --all-features
       - name: Preserve per-pass Rust counts and timings
         id: rust-results
         if: ${{ !cancelled() }}

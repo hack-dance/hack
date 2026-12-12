@@ -1954,27 +1954,34 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             .iter()
             .filter_map(|entry| entry["name"].as_str())
             .collect();
-        for expected in ["runtime.probe", "graph.run_selection", "graph.exec"] {
+        for expected in [
+            "runtime.probe",
+            "graph.refresh_dependencies",
+            "graph.run_selection",
+            "graph.exec",
+        ] {
             assert!(
                 op_names.contains(&expected),
                 "missing {expected} in {op_names:?}"
             );
         }
-        assert!(
-            !op_names.contains(&"graph.refresh_dependencies"),
-            "graph.refresh_dependencies must stay on direct subprocess path: {op_names:?}"
-        );
 
-        let refresh_reply = ask(
-            &mut stream,
-            json!({
-                "v": 1,
-                "id": "refresh-unknown",
-                "op": "graph.refresh_dependencies",
-                "args": { "run_id": "a".repeat(32) }
-            }),
-        );
-        assert_eq!(code(&refresh_reply), "E_UNKNOWN_OP", "{refresh_reply}");
+        for bad_refresh_args in [
+            json!({}),
+            json!({ "run_id": "not-hex" }),
+            json!({ "run_id": "a".repeat(32), "extra": true }),
+        ] {
+            let refresh_reply = ask(
+                &mut stream,
+                json!({
+                    "v": 1,
+                    "id": "refresh-bad",
+                    "op": "graph.refresh_dependencies",
+                    "args": bad_refresh_args,
+                }),
+            );
+            assert_eq!(code(&refresh_reply), "E_BAD_REQUEST", "{refresh_reply}");
+        }
 
         // runtime.probe works with default and explicit profiles.
         for args in [

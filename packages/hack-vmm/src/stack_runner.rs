@@ -196,6 +196,14 @@ pub struct StackServiceSpec {
     /// Optional HTTP GET path (e.g. `"/healthz"`) probed on the first forwarded host port.
     #[serde(default)]
     pub health_http_path: Option<String>,
+    /// Optional in-container readiness command (e.g. `["pg_isready", "-U", "postgres"]`)
+    /// executed via `CAP_CONTAINER` `ContainerExec` until exit code 0.
+    #[serde(default)]
+    pub health_exec_argv: Option<Vec<String>>,
+    /// When `true`, wait for this init/migration container to exit with code 0 before
+    /// starting dependent waves (`depends_on: service_completed_successfully`).
+    #[serde(default)]
+    pub wait_for_exit: bool,
 }
 
 /// Multi-service direct EROFS microVM stack manifest loaded by `hack-vmm stack up`.
@@ -344,6 +352,14 @@ pub struct StackServiceToggleOptions {
     pub service: Option<String>,
 }
 
+/// Options for [`stack_restart`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackRestartOptions {
+    pub state_dir: PathBuf,
+    pub service: Option<String>,
+    pub timeout: Duration,
+}
+
 /// Options for [`stack_down`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackDownOptions {
@@ -409,6 +425,15 @@ pub struct StackServiceToggleResult {
 pub struct StackToggleReport {
     pub action: String,
     pub services: Vec<StackServiceToggleResult>,
+}
+
+/// Structured output returned by `hack-vmm stack restart --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StackRestartReport {
+    pub name: String,
+    pub state_dir: PathBuf,
+    pub services: Vec<StackServiceState>,
+    pub elapsed_ms: f64,
 }
 
 /// Structured output returned by `hack-vmm stack down --json`.
@@ -490,6 +515,94 @@ fn validate_health_http_path(path: &str) -> Result<(), VmmError> {
         ));
     }
     Ok(())
+}
+
+/// Compute deterministic topological startup waves of indices into `services`.
+///
+/// Every service in wave `k` depends only on services in waves `0..k`, so all
+/// services within a single wave can start in parallel before awaiting readiness.
+/// Within each wave, original manifest order is preserved.
+pub fn topological_service_waves(
+    services: &[StackServiceSpec],
+) -> Result<Vec<Vec<usize>>, VmmError> {
+    let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, svc) in services.iter().enumerate() {
+        if id_to_idx.insert(svc.id.as_str(), idx).is_some() {
+            return Err(VmmError::invalid_input(
+                "services.id",
+                format!("duplicate service id '{}'", svc.id),
+            ));
+        }
+    }
+
+    let n = services.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (idx, svc) in services.iter().enumerate() {
+        let mut seen_deps = BTreeSet::new();
+        for dep in &svc.depends_on {
+            if dep == &svc.id {
+                return Err(VmmError::invalid_input(
+                    "services.depends_on",
+                    format!("service '{}' cannot depend on itself", svc.id),
+                ));
+            }
+            let Some(&dep_idx) = id_to_idx.get(dep.as_str()) else {
+                return Err(VmmError::invalid_input(
+                    "services.depends_on",
+                    format!("service '{}' depends on unknown service '{dep}'", svc.id),
+                ));
+            };
+            if seen_deps.insert(dep_idx) {
+                dependents[dep_idx].push(idx);
+                indegree[idx] += 1;
+            }
+        }
+    }
+
+    let mut current: BTreeSet<usize> = BTreeSet::new();
+    for (idx, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            current.insert(idx);
+        }
+    }
+
+    let mut waves = Vec::new();
+    let mut placed = 0usize;
+    while !current.is_empty() {
+        let wave: Vec<usize> = current.iter().copied().collect();
+        placed += wave.len();
+        let mut next: BTreeSet<usize> = BTreeSet::new();
+        for &idx in &wave {
+            for &child in &dependents[idx] {
+                indegree[child] -= 1;
+                if indegree[child] == 0 {
+                    next.insert(child);
+                }
+            }
+        }
+        waves.push(wave);
+        current = next;
+    }
+
+    if placed != n {
+        let stuck: Vec<&str> = services
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| indegree[*idx] > 0)
+            .map(|(_, s)| s.id.as_str())
+            .collect();
+        return Err(VmmError::invalid_input(
+            "services.depends_on",
+            format!(
+                "dependency cycle detected among services: {}",
+                stuck.join(", ")
+            ),
+        ));
+    }
+
+    Ok(waves)
 }
 
 /// Compute a deterministic topological startup order of indices into `services`.
@@ -710,6 +823,37 @@ impl StackManifest {
                         ),
                     ));
                 }
+            }
+            if let Some(ref exec_argv) = svc.health_exec_argv {
+                if exec_argv.is_empty() || exec_argv.len() > MAX_SERVICE_ARGV {
+                    return Err(VmmError::invalid_input(
+                        "services.health_exec_argv",
+                        format!(
+                            "service '{}' health_exec_argv must contain 1..={MAX_SERVICE_ARGV} entries",
+                            svc.id
+                        ),
+                    ));
+                }
+                if exec_argv[0].is_empty() || exec_argv.iter().any(|a| a.contains('\0')) {
+                    return Err(VmmError::invalid_input(
+                        "services.health_exec_argv",
+                        format!(
+                            "service '{}' health_exec_argv has empty argv[0] or interior NUL",
+                            svc.id
+                        ),
+                    ));
+                }
+            }
+            if svc.wait_for_exit
+                && (svc.health_http_path.is_some() || svc.health_exec_argv.is_some())
+            {
+                return Err(VmmError::invalid_input(
+                    "services.wait_for_exit",
+                    format!(
+                        "service '{}' cannot combine wait_for_exit with health_http_path or health_exec_argv",
+                        svc.id
+                    ),
+                ));
             }
         }
 
@@ -1281,6 +1425,228 @@ fn parse_http_status_code(response: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
+/// Poll `ContainerExec` inside `service_id` until it exits 0 or the shared deadline expires.
+/// Fails fast if `ContainerPs` reports the container has already exited.
+fn wait_for_exec_health_while(
+    session: &mut Session<'_>,
+    service_id: &str,
+    argv: &[String],
+    workdir: &str,
+    deadline: Instant,
+    interrupted: Option<&AtomicBool>,
+) -> Result<(), VmmError> {
+    const BACKOFF_MS: &[u64] = &[20, 50, 100];
+    let mut attempt = 0usize;
+    let mut last_detail = String::from("health exec not yet attempted");
+
+    loop {
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_health_exec",
+                format!("interrupted while waiting for exec health of service '{service_id}'"),
+            ));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_health_exec",
+                format!("exec health probe for service '{service_id}' timed out: {last_detail}"),
+            ));
+        };
+
+        let exec_timeout_ms = u32::try_from(remaining.as_millis().clamp(1, 2_000)).unwrap_or(2_000);
+        match session.container_exec(ContainerExecSpec {
+            id: service_id.to_owned(),
+            argv: argv.to_vec(),
+            env: Vec::new(),
+            workdir: workdir.to_owned(),
+            timeout_ms: exec_timeout_ms,
+            max_output_bytes: 1024,
+        }) {
+            Ok(res) if res.exit_code == 0 => return Ok(()),
+            Ok(res) => {
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                let detail = stderr.trim();
+                last_detail = if detail.is_empty() {
+                    format!("exit code {}", res.exit_code)
+                } else {
+                    format!("exit code {}: {detail}", res.exit_code)
+                };
+            }
+            Err(hack_vm_protocol::Error::Invalid) => {
+                last_detail = "container unavailable for exec".to_owned();
+            }
+            Err(source) => {
+                return Err(VmmError::Protocol {
+                    context: "running stack service exec health probe",
+                    source,
+                });
+            }
+        }
+
+        // Fail fast if the service container has already exited instead of waiting out the deadline.
+        let containers = session
+            .container_ps()
+            .map_err(|source| VmmError::Protocol {
+                context: "checking stack service state after exec health failure",
+                source,
+            })?;
+        match containers.into_iter().find(|c| c.id == service_id) {
+            Some(info) if info.state == "exited" => {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!(
+                        "service '{service_id}' exited with code {} before passing exec health probe",
+                        info.exit_code
+                    ),
+                ));
+            }
+            None => {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!("service '{service_id}' disappeared before passing exec health probe"),
+                ));
+            }
+            Some(_) => {}
+        }
+
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_health_exec",
+                format!("exec health probe for service '{service_id}' timed out: {last_detail}"),
+            ));
+        };
+        let sleep_ms = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+        attempt = attempt.saturating_add(1);
+        thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+    }
+}
+
+/// Poll `ContainerPs` until an init/migration service exits cleanly (`exit_code == 0`).
+/// Fails fast on non-zero exit code or if the container is missing.
+fn wait_for_container_exit_while(
+    session: &mut Session<'_>,
+    service_id: &str,
+    deadline: Instant,
+    interrupted: Option<&AtomicBool>,
+) -> Result<(), VmmError> {
+    const BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+    let mut attempt = 0usize;
+
+    loop {
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_init_exit",
+                format!("interrupted while waiting for init service '{service_id}' to exit"),
+            ));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_init_exit",
+                format!("timed out waiting for init service '{service_id}' to complete"),
+            ));
+        };
+
+        let containers = session
+            .container_ps()
+            .map_err(|source| VmmError::Protocol {
+                context: "polling stack init service completion",
+                source,
+            })?;
+        match containers.into_iter().find(|c| c.id == service_id) {
+            Some(info) if info.state == "exited" && info.exit_code == 0 => return Ok(()),
+            Some(info) if info.state == "exited" => {
+                return Err(VmmError::supervisor(
+                    "stack_init_exit",
+                    format!(
+                        "init service '{service_id}' exited with non-zero code {}",
+                        info.exit_code
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(VmmError::supervisor(
+                    "stack_init_exit",
+                    format!("init service '{service_id}' not found in guest container list"),
+                ));
+            }
+        }
+
+        let sleep_ms = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+        attempt = attempt.saturating_add(1);
+        thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+    }
+}
+
+/// Run configured readiness verification for a started stack service against a shared deadline.
+/// Returns `Ok(true)` when at least one readiness check executed and passed.
+fn verify_service_readiness(
+    session: &mut Session<'_>,
+    svc: &StackServiceSpec,
+    forwards: &[BoundForward],
+    deadline: Instant,
+    interrupted: Option<&AtomicBool>,
+) -> Result<bool, VmmError> {
+    let mut checked = false;
+    if svc.wait_for_exit {
+        wait_for_container_exit_while(session, &svc.id, deadline, interrupted)?;
+        return Ok(true);
+    }
+    if let Some(ref exec_argv) = svc.health_exec_argv {
+        wait_for_exec_health_while(
+            session,
+            &svc.id,
+            exec_argv,
+            &svc.workdir,
+            deadline,
+            interrupted,
+        )?;
+        checked = true;
+    }
+    if let Some(health_path) = &svc.health_http_path {
+        let bound = forwards
+            .iter()
+            .find(|f| f.service_id == svc.id)
+            .ok_or_else(|| {
+                VmmError::invalid_input(
+                    "services.health_http_path",
+                    format!(
+                        "service '{}' has no bound host port for its health probe",
+                        svc.id
+                    ),
+                )
+            })?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| {
+                VmmError::supervisor(
+                    "stack_health_probe",
+                    format!(
+                        "HTTP health probe http://127.0.0.1:{}{health_path} timed out before start",
+                        bound.host_port
+                    ),
+                )
+            })?;
+        // The agent closes idle control connections after ten seconds. Keep
+        // this session usable when a service's readiness takes longer.
+        let mut last_keepalive = Instant::now();
+        wait_for_http_health_while(bound.host_port, health_path, remaining, interrupted, || {
+            if last_keepalive.elapsed() >= Duration::from_secs(1) {
+                session
+                    .execute(&hack_vm_protocol::Request::Facts {})
+                    .map_err(|source| VmmError::Protocol {
+                        context: "keeping stack bootstrap session alive",
+                        source,
+                    })?;
+                last_keepalive = Instant::now();
+            }
+            Ok(())
+        })?;
+        checked = true;
+    }
+    Ok(checked)
+}
+
 /// Summary of stack initialization after service readiness checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackSessionBootstrap {
@@ -1290,10 +1656,10 @@ pub struct StackSessionBootstrap {
     pub memory: Option<MemoryStatsSummary>,
 }
 
-/// Mount VirtioFS shares, start all services in deterministic topological order via
-/// `ContainerStart`, enable guest `AF_VSOCK` -> loopback TCP forwards, and wait for
-/// each configured HTTP probe before starting the next service. Host port-proxy
-/// bindings must already be ready; services without a probe require only startup.
+/// Mount VirtioFS shares, start all services wave-by-wave in deterministic topological order
+/// via `ContainerStart`, enable guest `AF_VSOCK` -> loopback TCP forwards, and verify
+/// configured readiness checks (`wait_for_exit`, `health_exec_argv`, `health_http_path`)
+/// for each wave before starting dependent waves.
 pub fn bootstrap_stack_session(
     session: &mut Session<'_>,
     manifest: &StackManifest,
@@ -1329,6 +1695,7 @@ fn bootstrap_stack_session_until(
         });
     }
 
+    let deadline = Instant::now() + timeout;
     let mut shares_mounted = 0usize;
     for share in &manifest.shares {
         let _ = session
@@ -1340,91 +1707,73 @@ fn bootstrap_stack_session_until(
         shares_mounted += 1;
     }
 
-    let order_indices = topological_service_order(&manifest.services)?;
-    let mut service_order = Vec::with_capacity(order_indices.len());
-    let mut started_services = Vec::with_capacity(order_indices.len());
+    let waves = topological_service_waves(&manifest.services)?;
+    let mut service_order = Vec::with_capacity(manifest.services.len());
+    let mut started_services = Vec::with_capacity(manifest.services.len());
 
-    for idx in order_indices {
-        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            return Err(VmmError::supervisor(
-                "stack_up",
-                "interrupted while bootstrapping stack services",
-            ));
-        }
-        let svc = &manifest.services[idx];
-        let started = session
-            .container_start(ContainerStartSpec {
-                id: svc.id.clone(),
-                erofs_devices: svc.erofs_devices.clone(),
-                argv: svc.argv.clone(),
-                env: svc.env.clone(),
-                workdir: svc.workdir.clone(),
-                memory_max_mib: svc.memory_max_mib.unwrap_or(0),
-            })
-            .map_err(|source| VmmError::Protocol {
-                context: "starting stack service container",
-                source,
-            })?;
-        service_order.push(svc.id.clone());
-        let mut service_state = StackServiceState {
-            id: started.id,
-            pid: started.pid,
-            erofs_mount_us: started.erofs_mount_us,
-            overlay_mount_us: started.overlay_mount_us,
-            start_us: started.start_us,
-            health_checked: false,
-        };
-
-        // Start any TCP forwards declared for this service immediately after it starts.
-        for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
-            let res = session
-                .tcp_forward_start(fwd.vsock_port, fwd.guest_port)
-                .map_err(|source| VmmError::Protocol {
-                    context: "starting stack TCP port forward",
-                    source,
-                })?;
-            if !res.active {
+    for wave in waves {
+        // Start all independent services in this wave first so sibling services (e.g. db + cache)
+        // initialize concurrently inside the microVM before waiting on readiness probes.
+        let mut wave_states = Vec::with_capacity(wave.len());
+        for &idx in &wave {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                 return Err(VmmError::supervisor(
-                    "stack_tcp_forward",
-                    format!(
-                        "guest reported inactive TCP forward for service '{}' (vsock={}, guest={})",
-                        svc.id, fwd.vsock_port, fwd.guest_port
-                    ),
+                    "stack_up",
+                    "interrupted while bootstrapping stack services",
                 ));
             }
+            let svc = &manifest.services[idx];
+            let started = session
+                .container_start(ContainerStartSpec {
+                    id: svc.id.clone(),
+                    erofs_devices: svc.erofs_devices.clone(),
+                    argv: svc.argv.clone(),
+                    env: svc.env.clone(),
+                    workdir: svc.workdir.clone(),
+                    memory_max_mib: svc.memory_max_mib.unwrap_or(0),
+                })
+                .map_err(|source| VmmError::Protocol {
+                    context: "starting stack service container",
+                    source,
+                })?;
+            service_order.push(svc.id.clone());
+            // Start any TCP forwards declared for this service immediately after it starts.
+            for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
+                let res = session
+                    .tcp_forward_start(fwd.vsock_port, fwd.guest_port)
+                    .map_err(|source| VmmError::Protocol {
+                        context: "starting stack TCP port forward",
+                        source,
+                    })?;
+                if !res.active {
+                    return Err(VmmError::supervisor(
+                        "stack_tcp_forward",
+                        format!(
+                            "guest reported inactive TCP forward for service '{}' (vsock={}, guest={})",
+                            svc.id, fwd.vsock_port, fwd.guest_port
+                        ),
+                    ));
+                }
+            }
+            wave_states.push((
+                idx,
+                StackServiceState {
+                    id: started.id,
+                    pid: started.pid,
+                    erofs_mount_us: started.erofs_mount_us,
+                    overlay_mount_us: started.overlay_mount_us,
+                    start_us: started.start_us,
+                    health_checked: false,
+                },
+            ));
         }
 
-        if let Some(health_path) = &svc.health_http_path {
-            let bound = forwards
-                .iter()
-                .find(|f| f.service_id == svc.id)
-                .ok_or_else(|| {
-                    VmmError::invalid_input(
-                        "services.health_http_path",
-                        format!(
-                            "service '{}' has no bound host port for its health probe",
-                            svc.id
-                        ),
-                    )
-                })?;
-            // The agent closes idle control connections after ten seconds. Keep
-            // this session usable when a service's readiness takes longer.
-            let mut last_keepalive = Instant::now();
-            wait_for_http_health_while(bound.host_port, health_path, timeout, interrupted, || {
-                if last_keepalive.elapsed() >= Duration::from_secs(1) {
-                    session
-                        .execute(&hack_vm_protocol::Request::Facts {})
-                        .map_err(|source| VmmError::Protocol {
-                            context: "keeping stack bootstrap session alive",
-                            source,
-                        })?;
-                    last_keepalive = Instant::now();
-                }
-                Ok(())
-            })?;
-            service_state.health_checked = true;
+        for (idx, mut service_state) in wave_states {
+            let svc = &manifest.services[idx];
+            service_state.health_checked =
+                verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            started_services.push(service_state);
         }
-        started_services.push(service_state);
     }
 
     let memory = query_memory_stats(session);
@@ -1610,6 +1959,13 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
 
     let vm_config_path = options.state_dir.join("vm-config.json");
     write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
+    // Persist the admitted manifest inside state_dir so in-VM `stack restart`
+    // can re-run exact service definitions without rebooting the microVM.
+    write_atomic_json_file(
+        &options.state_dir.join("stack-manifest.json"),
+        &manifest,
+        0o600,
+    )?;
 
     let exe = env::current_exe().map_err(|source| VmmError::Io {
         context: "resolving current hack-vmm executable",
@@ -2089,6 +2445,216 @@ pub fn stack_thaw(options: &StackServiceToggleOptions) -> Result<StackToggleRepo
     toggle_stack_services(options, false)
 }
 
+/// Stop and restart one service (or all stack services in topological wave order)
+/// inside the already-running microVM session without rebooting the VM or port-proxy.
+pub fn restart_stack_session(
+    session: &mut Session<'_>,
+    manifest: &StackManifest,
+    forwards: &[BoundForward],
+    service: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<StackServiceState>, VmmError> {
+    restart_stack_session_until(session, manifest, forwards, service, timeout, None)
+}
+
+fn stop_if_present(session: &mut Session<'_>, service_id: &str) -> Result<(), VmmError> {
+    match session.container_stop(service_id, DEFAULT_CONTAINER_STOP_GRACE_MS) {
+        Ok(_) => Ok(()),
+        Err(hack_vm_protocol::Error::Invalid) => {
+            let still_present = session
+                .container_ps()
+                .map_err(|source| VmmError::Protocol {
+                    context: "verifying absent container before stack restart",
+                    source,
+                })?
+                .into_iter()
+                .any(|c| c.id == service_id);
+            if still_present {
+                Err(VmmError::supervisor(
+                    "stack_restart",
+                    format!("service '{service_id}' refused stop while still registered"),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(source) => Err(VmmError::Protocol {
+            context: "stopping stack service container for restart",
+            source,
+        }),
+    }
+}
+
+fn restart_stack_session_until(
+    session: &mut Session<'_>,
+    manifest: &StackManifest,
+    forwards: &[BoundForward],
+    service: Option<&str>,
+    timeout: Duration,
+    interrupted: Option<&AtomicBool>,
+) -> Result<Vec<StackServiceState>, VmmError> {
+    if !session.has_capability(CAP_CONTAINER) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_CONTAINER,
+            negotiated: session.capabilities,
+        });
+    }
+    let deadline = Instant::now() + timeout;
+
+    let waves: Vec<Vec<usize>> = if let Some(target_id) = service {
+        validate_service_id(target_id)?;
+        let Some(idx) = manifest.services.iter().position(|s| s.id == target_id) else {
+            return Err(VmmError::invalid_input(
+                "service",
+                format!(
+                    "service '{target_id}' is not declared in stack '{}'",
+                    manifest.name
+                ),
+            ));
+        };
+        vec![vec![idx]]
+    } else {
+        topological_service_waves(&manifest.services)?
+    };
+
+    // Stop target services in reverse topological wave order before restarting.
+    for wave in waves.iter().rev() {
+        for &idx in wave.iter().rev() {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    "stack_restart",
+                    "interrupted while stopping stack services for restart",
+                ));
+            }
+            stop_if_present(session, &manifest.services[idx].id)?;
+        }
+    }
+
+    // Restart target services in forward topological wave order, reusing live VM, shares,
+    // and existing AF_VSOCK TCP forwards.
+    let mut restarted = Vec::new();
+    for wave in waves {
+        let mut wave_states = Vec::with_capacity(wave.len());
+        for &idx in &wave {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    "stack_restart",
+                    "interrupted while restarting stack services",
+                ));
+            }
+            let svc = &manifest.services[idx];
+            let started = session
+                .container_start(ContainerStartSpec {
+                    id: svc.id.clone(),
+                    erofs_devices: svc.erofs_devices.clone(),
+                    argv: svc.argv.clone(),
+                    env: svc.env.clone(),
+                    workdir: svc.workdir.clone(),
+                    memory_max_mib: svc.memory_max_mib.unwrap_or(0),
+                })
+                .map_err(|source| VmmError::Protocol {
+                    context: "restarting stack service container",
+                    source,
+                })?;
+            wave_states.push((
+                idx,
+                StackServiceState {
+                    id: started.id,
+                    pid: started.pid,
+                    erofs_mount_us: started.erofs_mount_us,
+                    overlay_mount_us: started.overlay_mount_us,
+                    start_us: started.start_us,
+                    health_checked: false,
+                },
+            ));
+        }
+        for (idx, mut service_state) in wave_states {
+            let svc = &manifest.services[idx];
+            service_state.health_checked =
+                verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            restarted.push(service_state);
+        }
+    }
+
+    Ok(restarted)
+}
+
+/// Restart one service (or all stack services) in-place inside a running direct microVM stack.
+///
+/// Reuses the live VM worker, VirtioFS mounts, and `AF_VSOCK` TCP forwards without rebooting.
+pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport, VmmError> {
+    let started_at = Instant::now();
+    let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
+    if let Some(ref svc) = options.service {
+        validate_service_id(svc)?;
+    }
+    if options.timeout.is_zero() {
+        return Err(VmmError::invalid_input(
+            "timeout",
+            "timeout must be greater than zero",
+        ));
+    }
+
+    let _lock = DirectoryLock::acquire(&options.state_dir, ".stack.lock")?;
+    let mut state = require_live_stack_state(&options.state_dir)?;
+    if state.is_provisional() {
+        return Err(VmmError::supervisor(
+            "stack_restart",
+            format!(
+                "stack '{}' startup is incomplete (provisional state); run down or up first",
+                state.name
+            ),
+        ));
+    }
+
+    let manifest_path = options.state_dir.join("stack-manifest.json");
+    let manifest = StackManifest::load(&manifest_path, &options.state_dir)?;
+    if manifest.name != state.name {
+        return Err(VmmError::supervisor(
+            "stack_restart",
+            format!(
+                "persisted manifest name '{}' does not match running stack '{}'",
+                manifest.name, state.name
+            ),
+        ));
+    }
+
+    let rpc_timeout = options.timeout.min(Duration::from_secs(30)) + Duration::from_secs(5);
+    let stream = connect_ready_agent(&state.agent_sock, rpc_timeout)?;
+    let mut session =
+        Session::ready(&stream, rpc_timeout).map_err(|source| VmmError::Protocol {
+            context: "connecting to stack agent for restart",
+            source,
+        })?;
+    let restarted = restart_stack_session_until(
+        &mut session,
+        &manifest,
+        &state.forwards,
+        options.service.as_deref(),
+        options.timeout,
+        None,
+    )?;
+
+    if options.service.is_none() {
+        state.service_order = restarted.iter().map(|s| s.id.clone()).collect();
+        state.services = restarted.clone();
+    } else if let Some(updated) = restarted.first() {
+        if let Some(slot) = state.services.iter_mut().find(|s| s.id == updated.id) {
+            *slot = updated.clone();
+        } else {
+            state.services.push(updated.clone());
+        }
+    }
+    write_atomic_json_file(&options.state_dir.join("stack-state.json"), &state, 0o600)?;
+
+    Ok(StackRestartReport {
+        name: state.name,
+        state_dir: options.state_dir.clone(),
+        services: restarted,
+        elapsed_ms: started_at.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 /// Stop all stack services, TCP forwards, guest VM, and detached port-proxy cleanly (idempotent).
 pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmError> {
     let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
@@ -2311,6 +2877,8 @@ mod tests {
                         vsock_port: None,
                     }],
                     health_http_path: Some("/healthz".to_owned()),
+                    health_exec_argv: None,
+                    wait_for_exit: false,
                 },
                 StackServiceSpec {
                     id: "db".to_owned(),
@@ -2326,6 +2894,8 @@ mod tests {
                         vsock_port: Some(6010),
                     }],
                     health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
                 },
             ],
         }
@@ -3343,5 +3913,383 @@ mod tests {
         assert!(!state_dir.join("stack-state.json").exists());
 
         let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn topological_waves_and_validation_for_exec_health_and_wait_for_exit() {
+        let state_dir = short_temp_dir("hvm-waves");
+        let make_svc = |id: &str, deps: &[&str]| StackServiceSpec {
+            id: id.to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: Some(64),
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            ports: Vec::new(),
+            health_http_path: None,
+            health_exec_argv: None,
+            wait_for_exit: false,
+        };
+        let services = vec![
+            make_svc("web", &["migrate", "cache"]),
+            make_svc("migrate", &["db"]),
+            make_svc("db", &[]),
+            make_svc("cache", &[]),
+            make_svc("worker", &["migrate"]),
+        ];
+        let waves = topological_service_waves(&services).unwrap();
+        // Wave 0: db (2), cache (3); Wave 1: migrate (1); Wave 2: web (0), worker (4).
+        assert_eq!(waves, vec![vec![2, 3], vec![1], vec![0, 4]]);
+
+        // Validation rejects empty health_exec_argv, NUL, and conflicting wait_for_exit.
+        let mut bad_exec = sample_manifest();
+        bad_exec.services[1].health_exec_argv = Some(Vec::new());
+        assert!(bad_exec.validate(&state_dir).is_err());
+
+        let mut bad_nul = sample_manifest();
+        bad_nul.services[1].health_exec_argv = Some(vec!["pg_isready\0".to_owned()]);
+        assert!(bad_nul.validate(&state_dir).is_err());
+
+        let mut conflict_http = sample_manifest();
+        conflict_http.services[0].wait_for_exit = true;
+        assert!(conflict_http.validate(&state_dir).is_err());
+
+        let mut conflict_exec = sample_manifest();
+        conflict_exec.services[1].wait_for_exit = true;
+        conflict_exec.services[1].health_exec_argv = Some(vec!["true".to_owned()]);
+        assert!(conflict_exec.validate(&state_dir).is_err());
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn wave_bootstrap_exec_health_wait_for_exit_and_in_vm_restart() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct WaveMockContainers {
+            events: Mutex<Vec<String>>,
+            running: Mutex<BTreeMap<String, (String, i32)>>,
+            exec_attempts: AtomicUsize,
+            migrate_polls: AtomicUsize,
+            fail_db_crash: AtomicBool,
+            fail_migrate_exit: AtomicBool,
+            next_pid: AtomicU64,
+        }
+
+        impl Default for WaveMockContainers {
+            fn default() -> Self {
+                Self {
+                    events: Mutex::new(Vec::new()),
+                    running: Mutex::new(BTreeMap::new()),
+                    exec_attempts: AtomicUsize::new(0),
+                    migrate_polls: AtomicUsize::new(0),
+                    fail_db_crash: AtomicBool::new(false),
+                    fail_migrate_exit: AtomicBool::new(false),
+                    next_pid: AtomicU64::new(0),
+                }
+            }
+        }
+
+        impl ContainerOps for WaveMockContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("start:{}", input.id));
+                self.running
+                    .lock()
+                    .unwrap()
+                    .insert(input.id.clone(), ("running".to_owned(), 0));
+                let pid = (self.next_pid.fetch_add(1, Ordering::Relaxed) as u32) + 200;
+                Ok(ContainerStartOutcome {
+                    pid,
+                    erofs_mount_us: 50,
+                    overlay_mount_us: 30,
+                    start_us: 100,
+                })
+            }
+            fn exec_container(
+                &self,
+                input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("exec:{}", input.id));
+                if input.id == "db" {
+                    let n = self.exec_attempts.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_db_crash.load(Ordering::SeqCst) {
+                        self.running
+                            .lock()
+                            .unwrap()
+                            .insert("db".to_owned(), ("exited".to_owned(), 137));
+                        return Ok(ContainerExecOutcome {
+                            exit_code: 1,
+                            stdout: Vec::new(),
+                            stderr: b"starting".to_vec(),
+                            exec_us: 10,
+                        });
+                    }
+                    // Succeed on 2nd attempt to exercise fast retry loop.
+                    let code = i32::from(n.is_multiple_of(2));
+                    return Ok(ContainerExecOutcome {
+                        exit_code: code,
+                        stdout: Vec::new(),
+                        stderr: if code == 0 {
+                            Vec::new()
+                        } else {
+                            b"not ready yet".to_vec()
+                        },
+                        exec_us: 10,
+                    });
+                }
+                Ok(ContainerExecOutcome {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 10,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                let mut map = self.running.lock().unwrap();
+                if let Some((state, code)) = map.get_mut("migrate")
+                    && state == "running"
+                {
+                    let p = self.migrate_polls.fetch_add(1, Ordering::SeqCst);
+                    if p >= 1 {
+                        *state = "exited".to_owned();
+                        *code = if self.fail_migrate_exit.load(Ordering::SeqCst) {
+                            42
+                        } else {
+                            0
+                        };
+                    }
+                }
+                Ok(map
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, (state, code)))| ContainerSummary {
+                        id: id.clone(),
+                        pid: 200 + i as u32,
+                        state: state.clone(),
+                        exit_code: *code,
+                        memory_current_bytes: 4 * 1024 * 1024,
+                    })
+                    .collect())
+            }
+            fn freeze_container(&self, _id: &str) -> io::Result<ContainerFreezeOutcome> {
+                Ok(ContainerFreezeOutcome {
+                    frozen: true,
+                    elapsed_us: 10,
+                })
+            }
+            fn thaw_container(&self, _id: &str) -> io::Result<ContainerFreezeOutcome> {
+                Ok(ContainerFreezeOutcome {
+                    frozen: false,
+                    elapsed_us: 10,
+                })
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.events.lock().unwrap().push(format!("stop:{id}"));
+                self.running.lock().unwrap().remove(id);
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 20,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-wvr");
+        let sock = dir.join("agent.sock");
+        let containers = Arc::new(WaveMockContainers::default());
+        let containers_srv = Arc::clone(&containers);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000901".to_owned(),
+                    "00000000-0000-4000-8000-000000000902".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(containers_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let manifest = StackManifest {
+            name: "wave-demo".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: Some(PathBuf::from("/tmp/rootfs")),
+            agent: None,
+            owner_token: None,
+            disks: vec![StackDiskSpec {
+                id: "base".to_owned(),
+                path: PathBuf::from("/tmp/base.erofs"),
+                format: DiskFormat::Raw,
+                read_only: true,
+            }],
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "db".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/db".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: Some(128),
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: Some(vec!["pg_isready".to_owned()]),
+                    wait_for_exit: false,
+                },
+                StackServiceSpec {
+                    id: "cache".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/cache".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: Some(64),
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                },
+                StackServiceSpec {
+                    id: "migrate".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/migrate".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: Some(64),
+                    depends_on: vec!["db".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: true,
+                },
+                StackServiceSpec {
+                    id: "web".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/web".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: Some(128),
+                    depends_on: vec!["migrate".to_owned(), "cache".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                },
+            ],
+        };
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+        let boot = bootstrap_stack_session(&mut session, &manifest, &[], Duration::from_secs(5))
+            .expect("wave bootstrap succeeds");
+        assert_eq!(boot.service_order, vec!["db", "cache", "migrate", "web"]);
+        assert!(
+            boot.services
+                .iter()
+                .find(|s| s.id == "db")
+                .unwrap()
+                .health_checked
+        );
+        assert!(
+            boot.services
+                .iter()
+                .find(|s| s.id == "migrate")
+                .unwrap()
+                .health_checked
+        );
+
+        // Both wave-0 siblings (`db`, `cache`) must start BEFORE `db`'s exec health probe runs!
+        let events = containers.events.lock().unwrap().clone();
+        let cache_start = events.iter().position(|e| e == "start:cache").unwrap();
+        let first_db_exec = events.iter().position(|e| e == "exec:db").unwrap();
+        let migrate_start = events.iter().position(|e| e == "start:migrate").unwrap();
+        let web_start = events.iter().position(|e| e == "start:web").unwrap();
+        assert!(
+            cache_start < first_db_exec,
+            "wave 0 siblings must start before readiness waits: {events:?}"
+        );
+        assert!(first_db_exec < migrate_start && migrate_start < web_start);
+
+        // Full in-VM stack restart: stops in reverse wave order, restarts in forward wave order.
+        containers.events.lock().unwrap().clear();
+        containers.migrate_polls.store(0, Ordering::SeqCst);
+        let restarted =
+            restart_stack_session(&mut session, &manifest, &[], None, Duration::from_secs(5))
+                .expect("full stack restart succeeds");
+        assert_eq!(restarted.len(), 4);
+        let rev_events = containers.events.lock().unwrap().clone();
+        assert_eq!(
+            &rev_events[..4],
+            &["stop:web", "stop:migrate", "stop:cache", "stop:db"]
+        );
+        assert_eq!(&rev_events[4..6], &["start:db", "start:cache"]);
+
+        // Single-service restart touches only `web`.
+        containers.events.lock().unwrap().clear();
+        let single = restart_stack_session(
+            &mut session,
+            &manifest,
+            &[],
+            Some("web"),
+            Duration::from_secs(5),
+        )
+        .expect("single service restart succeeds");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "web");
+        assert_eq!(
+            containers.events.lock().unwrap().as_slice(),
+            &["stop:web", "start:web"]
+        );
+
+        // Fail fast when `db` crashes before exec health passes.
+        containers.fail_db_crash.store(true, Ordering::SeqCst);
+        let crash_err = restart_stack_session(
+            &mut session,
+            &manifest,
+            &[],
+            Some("db"),
+            Duration::from_secs(5),
+        )
+        .expect_err("crashed service must fail fast");
+        assert!(crash_err.to_string().contains("exited with code 137"));
+        containers.fail_db_crash.store(false, Ordering::SeqCst);
+
+        // Fail fast when `migrate` exits non-zero.
+        containers.fail_migrate_exit.store(true, Ordering::SeqCst);
+        containers.migrate_polls.store(0, Ordering::SeqCst);
+        let migrate_err = restart_stack_session(
+            &mut session,
+            &manifest,
+            &[],
+            Some("migrate"),
+            Duration::from_secs(5),
+        )
+        .expect_err("non-zero init exit must fail fast");
+        assert!(migrate_err.to_string().contains("non-zero code 42"));
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

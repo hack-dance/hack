@@ -148,6 +148,47 @@ pub fn dispatch(
             let (project, service) = parse_project_and_optional_service(rest, "thaw")?;
             runtime.thaw(candidate, project, service)
         }
+        ["restart", rest @ ..] => {
+            let mut project = None;
+            let mut service = None;
+            let mut timeout_ms: u64 = 30_000;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx] {
+                    "--project" => {
+                        project = Some(next_arg(rest, &mut idx, "--project")?);
+                    }
+                    "--service" => {
+                        service = Some(next_arg(rest, &mut idx, "--service")?);
+                    }
+                    "--timeout-ms" => {
+                        timeout_ms = next_arg(rest, &mut idx, "--timeout-ms")?
+                            .parse::<u64>()
+                            .map_err(|_| {
+                                CandidateError::new(
+                                    "invalid_argument",
+                                    "Invalid --timeout-ms value.",
+                                )
+                            })?;
+                    }
+                    "--json" => {}
+                    other => {
+                        return Err(CandidateError::new(
+                            "invalid_argument",
+                            format!("Unknown direct-vmm restart option '{other}'."),
+                        ));
+                    }
+                }
+                idx += 1;
+            }
+            let project = project.ok_or_else(|| {
+                CandidateError::new(
+                    "invalid_argument",
+                    "direct-vmm restart requires --project <id>.",
+                )
+            })?;
+            runtime.restart(candidate, project, service, timeout_ms)
+        }
         ["down", rest @ ..] => {
             let mut project = None;
             let mut timeout_ms: u64 = 15_000;
@@ -187,7 +228,7 @@ pub fn dispatch(
         }
         _ => Err(CandidateError::new(
             "invalid_argument",
-            "Usage: direct-vmm up|ps|exec|freeze|thaw|down --project <id> ...",
+            "Usage: direct-vmm up|ps|exec|freeze|thaw|restart|down --project <id> ...",
         )),
     }
 }

@@ -255,6 +255,31 @@ impl DirectVmmRuntime {
         self.invoke_json(&args)
     }
 
+    /// Restart one or all services in-place inside a running direct-vmm microVM without rebooting.
+    pub fn restart(
+        &self,
+        candidate: &Candidate,
+        project_id: &str,
+        service: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, CandidateError> {
+        let state_dir = project_stack_dir(candidate, project_id)?;
+        let mut args = vec![
+            "stack".to_owned(),
+            "restart".to_owned(),
+            "--state-dir".to_owned(),
+            state_dir.display().to_string(),
+            "--timeout-ms".to_owned(),
+            timeout_ms.to_string(),
+            "--json".to_owned(),
+        ];
+        if let Some(svc) = service {
+            args.push("--service".to_owned());
+            args.push(svc.to_owned());
+        }
+        self.invoke_json(&args)
+    }
+
     /// Stop all services and shut down the per-project microVM cleanly (returning host RAM to 0 MiB).
     pub fn down(
         &self,

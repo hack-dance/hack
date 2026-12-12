@@ -353,17 +353,20 @@ test("setup validation runs before creating output or launching commands", () =>
       [...offline, "--shape", "all"],
       ["--accept-downloads", "--builder", "builder"],
     ]) {
-      const result = Bun.spawnSync([
-        process.execPath,
-        resolve(import.meta.dir, "../scripts/benchmark-native-perf.ts"),
-        "--out",
-        join(parent, "out"),
-        "--work-root",
-        parent,
-        "--lock-file",
-        join(parent, "lock"),
-        ...args,
-      ]);
+      const result = Bun.spawnSync(
+        [
+          process.execPath,
+          resolve(import.meta.dir, "../scripts/benchmark-native-perf.ts"),
+          "--out",
+          join(parent, "out"),
+          "--work-root",
+          parent,
+          "--lock-file",
+          join(parent, "lock"),
+          ...args,
+        ],
+        { timeout: 5000 }
+      );
       expect(result.exitCode).toBe(2);
       expect(result.stderr.toString()).toMatch(
         /--(accept-downloads|engine-archive|builder)/
@@ -437,7 +440,7 @@ if (args[0] === "native" && args[1] === "setup") {
   if (${scenario === "setup-failure"}) process.exit(7);
   // Exercise the real setup parser and forwarding contract without a VM.
   record("home " + process.env.HACK_NATIVE_HOME);
-  const cli = Bun.spawnSync([process.execPath, ${JSON.stringify(resolve(import.meta.dir, "../index.ts"))}, ...args], { stdout: "inherit", stderr: "inherit" });
+  const cli = Bun.spawnSync([process.execPath, ${JSON.stringify(resolve(import.meta.dir, "../index.ts"))}, ...args], { stdout: "inherit", stderr: "inherit", timeout: 10_000 });
   process.exit(cli.exitCode);
 }
 if (args.includes("up")) {

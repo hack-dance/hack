@@ -3518,7 +3518,7 @@ hack env <subcommand> [options]
 | `hack env fix-perms` | Tighten permissions on project env files to 0600 |
 | `hack env get <key>` | Print one resolved env value without an added newline |
 | `hack env explain <key>` | Explain a resolved env value without revealing it |
-| `hack env apply` | Recreate one service with its resolved env |
+| `hack env apply` | Recreate services with their resolved env |
 | `hack env add [key] [value]` | Add or update an env value |
 | `hack env set [key] [value]` | Alias for env add |
 | `hack env hydrate` | Import many values into the machine-local env layer at once |
@@ -3708,7 +3708,7 @@ hack env explain <key> [options]
 
 ## `hack env apply`
 
-Recreate one service with its resolved env
+Recreate services with their resolved env
 
 ### Usage
 
@@ -3722,6 +3722,7 @@ hack env apply [options]
 | --- | --- |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--json` | Output JSON (machine-readable) |
 | `--service <global|service>` | Target scope (global or a discovered service name) |

@@ -99,6 +99,7 @@ const PROJECT_AREAS = {
   "secrets hygiene": "env_secrets",
   "compose env at rest": "env_secrets",
   "env override coverage": "env_secrets",
+  "env freshness": "env_secrets",
   "compose backend features": "native",
   "native data services": "native",
   "amd64 emulation": "native",

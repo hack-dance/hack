@@ -6,6 +6,11 @@ import {
 } from "../backends/native-project-observe.ts";
 import { nativeProviderPinMessage } from "../backends/native-runtime-client.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
+import {
+  formatStaleEnvSummary,
+  type InstanceEnvFreshness,
+  type SerializedPsEnvFreshness,
+} from "../lib/env-freshness.ts";
 import { display } from "../ui/display.ts";
 import { logger } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
@@ -27,12 +32,14 @@ export function nativePsState(
 export async function displayNativePs(
   result: NativeProjectPsResult & {
     imageTags?: readonly NativeImageTagStatus[];
+    env?: SerializedPsEnvFreshness;
   },
   json: boolean,
   ps?: {
     readonly addresses: ReadonlyMap<string, readonly string[]>;
     readonly wide?: boolean;
     readonly recoveryCommand?: string;
+    readonly envFreshness?: InstanceEnvFreshness | null;
   }
 ): Promise<void> {
   if (json) {
@@ -99,6 +106,12 @@ export async function displayNativePs(
         ),
       });
     }
+    if (ps.envFreshness?.stale && ps.envFreshness.applyCommand) {
+      createTextOutput().hint({
+        text: `${formatStaleEnvSummary(ps.envFreshness)}. apply with:`,
+        command: ps.envFreshness.applyCommand,
+      });
+    }
     return;
   }
   await display.table({
@@ -118,6 +131,20 @@ export async function displayNativePs(
         `127.0.0.1:${port.port}`,
         port.state,
       ]),
+    });
+  }
+  if (result.env?.stale && result.env.applyCommand) {
+    createTextOutput().hint({
+      text: `${formatStaleEnvSummary({
+        stale: result.env.stale,
+        staleServices: result.env.staleServices,
+        modifiedSources: result.env.modifiedSources,
+        reason: result.env.reason,
+        applyCommand: result.env.applyCommand,
+        envName: result.env.envName,
+        startedAt: null,
+      })}. apply with:`,
+      command: result.env.applyCommand,
     });
   }
 }

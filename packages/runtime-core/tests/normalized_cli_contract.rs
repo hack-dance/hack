@@ -495,3 +495,38 @@ fn report_started_is_accepted_only_by_foreground_serve() {
         assert_eq!(code, expected, "{action} {flags:?}");
     }
 }
+
+#[test]
+fn restart_in_place_is_accepted_only_once_by_extend() {
+    let fixture = Fixture::new();
+    fs::write(fixture.project.join("compose.yml"), "services: {}\n").unwrap();
+    let (run, plan) = ("a".repeat(32), "b".repeat(64));
+    // Extend gets past argument parsing and fails later, on the missing
+    // normalized input, exactly as without the flag; others refuse it.
+    for (action, flags, expected) in [
+        (
+            "extend",
+            &["--restart-in-place"][..],
+            "normalized_compose_input",
+        ),
+        (
+            "extend",
+            &["--restart-in-place", "--restart-in-place"],
+            "graph_arguments",
+        ),
+        ("serve", &["--restart-in-place"], "graph_arguments"),
+        ("restart", &["--restart-in-place"], "graph_arguments"),
+    ] {
+        let mut args = vec![
+            "--run-id",
+            &run,
+            "--expect-plan",
+            &plan,
+            "--ready",
+            "web=started",
+        ];
+        args.extend_from_slice(flags);
+        let code = error(fixture.invoke(&["graph", action], &args));
+        assert_eq!(code, expected, "{action} {flags:?}");
+    }
+}

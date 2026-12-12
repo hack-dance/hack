@@ -2357,7 +2357,7 @@ const contracts: readonly ModelContract[] = [
     // CLI falls back over a changed graph.
     name: "native-restart-in-place",
     module: "RestartInPlace",
-    states: 175,
+    states: 208,
     invariant: "FallbackOnlyWithoutEffects",
     negativeWorkers: 1,
     fields: [
@@ -2379,6 +2379,27 @@ const contracts: readonly ModelContract[] = [
           'containers = "stopped"',
           'journal = "clear"',
         ],
+      },
+      {
+        // The exit monitor without the settled observation: it ends the run
+        // on the restart's own stopped window (review finding, round 1).
+        name: "unsettled-monitor",
+        negative: true,
+        workers: 1,
+        invariant: "NoVerdictMidRequest",
+        fields: [
+          'verdict = "midrequest"',
+          'journal = "extending"',
+          'containers = "stopped"',
+        ],
+      },
+      {
+        // A fallback that starts its replacement before the old owner retired.
+        name: "early-replacement",
+        negative: true,
+        workers: 1,
+        invariant: "SingleOwner",
+        fields: ["owners = 2", "fullStarted = TRUE", 'cli = "fallback"'],
       },
     ],
   },

@@ -40,22 +40,44 @@ const scope = {
 function harness(opts: {
   readonly run?: NativeProjectRun | null;
   readonly pending?: NativeRestartIntent | null;
-  readonly start?: (onDispatch: () => void) => Promise<number>;
+  readonly start?: (
+    onDispatch: () => void,
+    control: { readonly abort: () => void; readonly onApplied: () => void }
+  ) => Promise<number>;
   readonly envName?: string | null;
 }) {
   const events: string[] = [];
   let locked = false;
+  const controller = new AbortController();
   const attempt = () =>
     tryNativeInPlaceRestart({
       scope,
       envName: opts.envName,
-      start: async ({ run: selected, onDispatch }) => {
+      start: async ({ run: selected, signal, onDispatch, onApplied }) => {
         expect(selected).toEqual(run);
         expect(locked).toBe(true);
+        expect(signal).toBe(controller.signal);
         events.push("start");
-        return await (opts.start ?? (async () => 0))(onDispatch);
+        return await (
+          opts.start ??
+          (async (dispatch, control) => {
+            dispatch();
+            control.onApplied();
+            return 0;
+          })
+        )(onDispatch, { abort: () => controller.abort(), onApplied });
       },
       dependencies: {
+        signals: () => {
+          events.push("signals");
+          return {
+            signal: controller.signal,
+            interruptedExit: () => 143,
+            dispose: () => {
+              events.push("dispose");
+            },
+          };
+        },
         lock: async (_scope, action) => {
           locked = true;
           try {
@@ -108,7 +130,8 @@ test("an unchanged detached run restarts in place under the restart lock", async
     },
   });
   expect(await h.attempt()).toBe(0);
-  expect(h.events).toEqual(["start", "unlock"]);
+  // Stop handling is installed before the lock and removed after it.
+  expect(h.events).toEqual(["signals", "start", "unlock", "dispose"]);
 });
 
 test("ineligible runs fall back without starting anything", async () => {
@@ -125,7 +148,7 @@ test("ineligible runs fall back without starting anything", async () => {
   ]) {
     const h = harness(opts);
     expect(await h.attempt()).toBeUndefined();
-    expect(h.events).toEqual(["unlock"]);
+    expect(h.events).toEqual(["signals", "unlock", "dispose"]);
   }
 });
 
@@ -172,6 +195,34 @@ test("a failure after dispatch or a stop request never falls back", async () => 
   });
   const signaled = harness({ start: () => Promise.reject(interrupted) });
   await expect(signaled.attempt()).rejects.toBe(interrupted);
+});
+
+test("a stop request before dispatch ends with its exit, after it rethrows; neither falls back", async () => {
+  const before = harness({
+    start: (_dispatch, control) => {
+      control.abort();
+      return Promise.reject(new Error("canceled during selection"));
+    },
+  });
+  expect(await before.attempt()).toBe(143);
+  expect(before.events).toEqual(["signals", "start", "unlock", "dispose"]);
+  const failure = new Error("owner reply after cancel");
+  const after = harness({
+    start: (dispatch, control) => {
+      dispatch();
+      control.abort();
+      return Promise.reject(failure);
+    },
+  });
+  await expect(after.attempt()).rejects.toBe(failure);
+  // Even the refusal error does not fall back once a stop was requested.
+  const refusedAfterStop = harness({
+    start: (_dispatch, control) => {
+      control.abort();
+      return Promise.reject(new NativeInPlaceRestartIneligibleError());
+    },
+  });
+  expect(await refusedAfterStop.attempt()).toBe(143);
 });
 
 test("a restart applied in place records cli.restart.inplace; a fallback does not", async () => {

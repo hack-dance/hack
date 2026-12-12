@@ -348,7 +348,12 @@ fn run_selected(
         return Err(super::restart_in_place::refused());
     }
     startup.check_cancelled()?;
-    startup.verify(&engine, &mut receipt, &root)?;
+    if restart {
+        // Read-only: an in-place restart writes nothing before its journal.
+        startup.check_readonly(&engine, &receipt, &root)?;
+    } else {
+        startup.verify(&engine, &mut receipt, &root)?;
+    }
     let before = receipt.clone();
     let source = source::prepare_mode(
         candidate,

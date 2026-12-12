@@ -98,6 +98,43 @@ pub(in crate::provider) fn agent_digest(candidate: &Candidate, recorded: &Path) 
     pinned(candidate, recorded, "hack-vm-agent").map(|(_, digest)| digest)
 }
 
+/// Published next.38 always stages machine.json.agent. Even a machine first
+/// created *after* upgrade must keep that reader's agent if it shares the home.
+/// Never use the mutable selected/previous pointers to choose a payload.
+pub(in crate::provider) fn creation_agent(
+    candidate: &Candidate,
+    current: &Path,
+) -> Option<PathBuf> {
+    const LEGACY: &str = "5.0.0-next.38";
+    let home = &candidate.checkout;
+    let Some(owner) = home.parent().filter(|p| {
+        candidate.channel == "installed-candidate"
+            && home.ends_with("native-home")
+            && p.parent().is_some_and(|v| v.ends_with("versions"))
+    }) else {
+        return Some(current.to_owned());
+    };
+    let (first, first_version) = version(owner)?;
+    let versions = owner.parent()?;
+    if first != LEGACY {
+        if first_version > version(Path::new(LEGACY))?.1 {
+            return Some(current.to_owned());
+        }
+        // An older owner can also have a v2 shared-home installation.
+        let selection = receipt(&versions.parent()?.join(".selection.json"), None)?;
+        let installed = selection["installed"].as_object()?;
+        if !installed
+            .get(LEGACY)
+            .is_some_and(|entry| entry["home_owner"] == first)
+        {
+            return Some(current.to_owned());
+        }
+    }
+    let agent = versions.join(LEGACY).join("bundle/hack-vm-agent");
+    agent_digest(candidate, &agent)?;
+    Some(agent)
+}
+
 fn pinned(candidate: &Candidate, recorded: &Path, name: &str) -> Option<(PathBuf, String)> {
     let home = &candidate.checkout;
     let owner = home.parent()?;

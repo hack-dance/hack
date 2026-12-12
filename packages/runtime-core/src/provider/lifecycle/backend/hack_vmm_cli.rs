@@ -681,20 +681,27 @@ impl HackVmmCli<'_> {
     }
 
     fn create_machine_record(&self, spec: &MachineSpec) -> Result<(), CandidateError> {
+        self.invoke(&self.create_arguments(spec)?).map(drop)
+    }
+
+    pub(in crate::provider::lifecycle) fn create_arguments(
+        &self,
+        spec: &MachineSpec,
+    ) -> Result<Vec<String>, CandidateError> {
         let socket_data_dir = self.owner.data_dir();
         let disk_data_dir = self.owner.real_data_dir(self.candidate)?;
-        let agent_bin = resolve_agent_binary(self.candidate, self.backend.binary());
-        let args = build_create_arguments(
+        let agent_bin =
+            super::super::boot_agent::for_create(self.candidate, self.backend.binary())?;
+        build_create_arguments(
             &vmm_root(self.candidate),
             &pool_root(self.candidate).join("rootfs"),
             &socket_data_dir,
             &disk_data_dir,
             &self.owner.machine,
             &self.owner.token,
-            agent_bin.as_deref(),
+            Some(&agent_bin),
             spec,
-        )?;
-        self.invoke(&args).map(drop)
+        )
     }
 }
 

@@ -2,6 +2,11 @@
 title: Cold boot after a native upgrade
 ---
 flowchart TB
+    create{"First create or migration?"} -->|Yes| pins{"Current and required legacy agents verified?"}
+    pins -->|Yes| save["Save next.38 agent for a shared home, otherwise current"]
+    pins -->|No or unknown| refuse["Refuse before boot"]
+    save --> admitted
+    create -->|Existing record| admitted
     admitted["Boot admitted under lease"] --> spec{"Machine and saved agent valid?"}
     spec -->|Yes| proof{"Current agent verified?"}
     proof -->|Yes| handoff["Pin machine and agent digests"]
@@ -13,7 +18,7 @@ flowchart TB
     stage --> start["Hand off lock and start worker"]
     start --> guest{"Guest identity and /init match?"}
     guest -->|Yes| adopt["Continue setup"]
-    spec -->|No or unknown| refuse["Refuse before boot"]
+    spec -->|No or unknown| refuse
     proof -->|No or unknown| refuse
     locked -->|No or unknown| refuse
     lock -->|No or unknown| refuse

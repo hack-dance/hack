@@ -5194,6 +5194,11 @@ mod tests {
             .unwrap();
             assert!(retired.is_some());
             assert_eq!(fs::read(&init).unwrap(), b"current agent");
+            // A stopped rollback to next.38 reloads the durable spec and
+            // stages its agent without any knowledge of the boot override.
+            let rollback = load_machine_spec(&dir).unwrap();
+            prepare_machine_rootfs(&dir, &rollback, Some("tok-abc")).unwrap();
+            assert_eq!(fs::read(&init).unwrap(), b"old agent");
             assert_eq!(fs::read(&record).unwrap(), before);
             assert_eq!(disk.metadata().unwrap().ino(), inode);
             assert_eq!(fs::read(&disk).unwrap(), b"retained row");

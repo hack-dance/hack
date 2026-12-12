@@ -1003,16 +1003,28 @@ The live PID, native start time, UID, executable, machine and disks must still
 match. The same bundle proof applies to clean-stop reserve admission. A new
 boot clears the old process identity and uses the active provider.
 
+Published next.38 always stages the agent named in `machine.json`. When
+next.38 owns or shares the installed home, fresh creation and legacy
+migration save its verified agent path for stopped rollback. This also
+covers a home whose first machine is created after upgrading. A restart
+does not rewrite an existing record. Keep the referenced bundles and
+their installation records intact.
+
 On a [cold boot after an upgrade](../../docs/diagrams/upgrade-cold-boot.svg),
-the saved machine can still name the agent from its creation bundle. Before
-releasing the boot lock, Hack verifies that path against the same home and
-installation records if it differs from the current agent. It checks the
-current agent against the installed receipt or the selected manual bundle's
-`SHA256SUMS` (in the sibling `.vmm` directory for a runtime-only build).
-After quiescent rollback the saved agent can be newer than the executor.
-It must still verify, but only the executor's own agent runs. Keep the
-creating bundle and its receipts intact. A source checkout can also use a
-standalone development agent.
+Hack verifies the saved path against the same home and installation records
+if it differs from the current agent. A newer saved agent can serve as
+evidence after a quiescent rollback between versions that support per-boot
+selection. Only the current executor's verified agent runs.
+The current pin comes from the installation receipt or the selected bundle's
+`SHA256SUMS`. A stable archive installs the guest checksum beside the agent
+in `assets/native`. A runtime-only build uses the sibling `.vmm` manifest.
+A source checkout can also use a standalone development agent.
+
+The candidate launcher `hack-v5` pins its adjacent executor. To test a
+runtime-only build with a separate CLI, invoke `hack-cli` directly with
+the same absolute `HACK_NATIVE_BINARY` and `HACK_NATIVE_HOME` for every
+operation, including stop. Matching guest bytes do not prove provider ownership.
+
 The machine and agent digests bind this boot only. The provider verifies
 the machine again under its lifecycle lock and installs the verified current
 agent bytes as `/init` only after proving the old worker absent. This leaves

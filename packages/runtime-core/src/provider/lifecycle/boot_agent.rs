@@ -6,7 +6,7 @@ use crate::provider::{artifact::retained_vmm, config_audit, state, vm_backend::H
 use crate::{Candidate, CandidateError};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) struct BootAgent {
     pub path: String,
@@ -19,6 +19,17 @@ fn invalid() -> CandidateError {
         "unaudited_provider_config",
         "Cannot verify the saved machine and current guest agent for this boot.",
     )
+}
+
+fn current(candidate: &Candidate, vmm: &Path) -> Result<(PathBuf, String), CandidateError> {
+    let agent = resolve_agent_binary(candidate, vmm).ok_or_else(invalid)?;
+    let digest = retained_vmm::current_agent(candidate, vmm, &agent).ok_or_else(invalid)?;
+    Ok((agent, digest))
+}
+
+pub(super) fn for_create(candidate: &Candidate, vmm: &Path) -> Result<PathBuf, CandidateError> {
+    let (agent, _) = current(candidate, vmm)?;
+    retained_vmm::creation_agent(candidate, &agent).ok_or_else(invalid)
 }
 
 pub(super) fn verify(candidate: &Candidate, owner: &Owner) -> Result<BootAgent, CandidateError> {
@@ -47,12 +58,10 @@ pub(super) fn verify(candidate: &Candidate, owner: &Owner) -> Result<BootAgent, 
     }
     let saved = Path::new(raw["agent"].as_str().ok_or_else(invalid)?);
     let backend = HackVmmBackend::resolve(candidate)?;
-    let current = resolve_agent_binary(candidate, backend.binary()).ok_or_else(invalid)?;
+    let (current, sha256) = current(candidate, backend.binary())?;
     if saved.as_os_str() != current.as_os_str() {
         retained_vmm::agent_digest(candidate, saved).ok_or_else(invalid)?;
     }
-    let sha256 =
-        retained_vmm::current_agent(candidate, backend.binary(), &current).ok_or_else(invalid)?;
     Ok(BootAgent {
         path: current.to_str().ok_or_else(invalid)?.to_owned(),
         sha256,

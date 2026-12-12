@@ -9,9 +9,13 @@ const FIRST: &str = "5.0.0-next.38";
 const SECOND: &str = "5.0.0-next.39";
 
 fn installed_pool(launch: &str) -> Pool {
+    installed_home(FIRST, launch)
+}
+
+fn installed_home(first: &str, launch: &str) -> Pool {
     let root = private_directory();
     let versions = root.join("versions");
-    let home = versions.join(FIRST).join("native-home");
+    let home = versions.join(first).join("native-home");
     state::private_directory(&home).unwrap();
     let mut candidate = Candidate::discover_installed(&home).unwrap();
     let active = versions.join("5.0.0-next.40/bundle");
@@ -34,7 +38,10 @@ fn installed_pool(launch: &str) -> Pool {
     .unwrap();
     let home = home.metadata().unwrap();
     let mut installed = json!({});
-    for version in [FIRST, SECOND] {
+    for version in [first, FIRST, SECOND] {
+        if installed.get(version).is_some() {
+            continue;
+        }
         let directory = versions.join(version);
         state::private_directory(&directory.join("bundle")).unwrap();
         let binary = directory.join("bundle/hack-vmm");
@@ -51,24 +58,24 @@ fn installed_pool(launch: &str) -> Pool {
             "checksums":{"hack-vmm":artifact::digest(&binary).unwrap(), "hack-vm-agent":artifact::digest(&agent).unwrap()},
             "homes":{"native-home":{"device":home.dev(), "inode":home.ino()}}
         });
-        if version != FIRST {
+        if version != first {
             receipt["schema"] = json!("hack.prerelease-version/v2");
-            receipt["home_owner"] = json!(FIRST);
+            receipt["home_owner"] = json!(first);
         }
         let path = directory.join(".receipt.json");
         state::write(&path, &receipt).unwrap();
         let hash = artifact::digest(&path).unwrap();
-        installed[version] = if version == FIRST {
+        installed[version] = if version == first {
             json!(hash)
         } else {
-            json!({"sha256":hash,"home_owner":FIRST})
+            json!({"sha256":hash,"home_owner":first})
         };
     }
     state::write(
         &root.join(".selection.json"),
         &json!({
             "schema":"hack.prerelease-selection/v2","installed":installed,
-            "selected":SECOND,"previous":FIRST
+            "selected":SECOND,"previous":first
         }),
     )
     .unwrap();
@@ -332,22 +339,13 @@ fn retained_vmm_clean_stop_reserve_requires_the_same_proof() {
 
 #[test]
 fn retained_vmm_cold_boot_selects_current_agent_without_rewriting_the_machine() {
-    use crate::provider::{config_audit, lifecycle::boot_agent};
+    use crate::provider::lifecycle::boot_agent;
     let mut pool = stop_pool(installed_pool(FIRST));
     let versions = pool.cleanup.directory.join("versions");
     let old = versions.join(FIRST).join("bundle/hack-vm-agent");
     let new = versions.join(SECOND).join("bundle/hack-vm-agent");
     pool.candidate.executable = new.with_file_name("hack-native");
-    let machine = config_audit::hack_vmm_machine_path(&pool.candidate, &pool.owner.machine);
-    state::private_directory(machine.parent().unwrap()).unwrap();
-    let spec = json!({
-        "name":pool.owner.machine,"labels":{"hack-local.owner":pool.owner.token},
-        "agent":old,"rootfs":root(&pool.candidate).join("rootfs"),
-        "storage_disk":pool.data().join("storage.raw"),"overlay_disk":pool.data().join("overlay.raw"),
-        "volumes":[{"host_path":artifact::engine_root(&pool.candidate),"guest_path":"/opt/hack-engine","readonly":true}],
-        "exposed_sockets":[{"guest_path":"/run/hack-local/docker.sock"}]
-    });
-    state::write(&machine, &spec).unwrap();
+    let (machine, spec) = machine_record(&pool, &old);
     let before = fs::read(&machine).unwrap();
     let check = || boot_agent::verify(&pool.candidate, &pool.owner);
     let proof = check().unwrap();
@@ -411,6 +409,7 @@ fn retained_vmm_cold_boot_selects_current_agent_without_rewriting_the_machine() 
     let manifest = manual.join("SHA256SUMS");
     fs::write(&manifest, format!("{}  hack-vm-agent\n", proof.sha256)).unwrap();
     let check = || boot_agent::verify(&pool.candidate, &pool.owner);
+    assert_eq!(create_agent(&pool).unwrap(), old);
     assert_eq!(Path::new(&check().unwrap().path), agent);
     fs::write(agent, b"tampered").unwrap();
     assert!(check().is_err());
@@ -433,6 +432,151 @@ fn retained_vmm_cold_boot_selects_current_agent_without_rewriting_the_machine() 
     )
     .unwrap();
     assert_eq!(Path::new(&check().unwrap().path), agent);
+    assert_eq!(create_agent(&pool).unwrap(), old);
     fs::write(&agent, b"wrong").unwrap();
     assert!(check().is_err());
+}
+
+fn machine_record(pool: &Pool, old: &Path) -> (PathBuf, Value) {
+    use crate::provider::config_audit;
+    let machine = config_audit::hack_vmm_machine_path(&pool.candidate, &pool.owner.machine);
+    state::private_directory(machine.parent().unwrap()).unwrap();
+    let spec = json!({
+        "name":pool.owner.machine,"labels":{"hack-local.owner":pool.owner.token},
+        "agent":old,"rootfs":root(&pool.candidate).join("rootfs"),
+        "storage_disk":pool.data().join("storage.raw"),"overlay_disk":pool.data().join("overlay.raw"),
+        "volumes":[{"host_path":artifact::engine_root(&pool.candidate),"guest_path":"/opt/hack-engine","readonly":true}],
+        "exposed_sockets":[{"guest_path":"/run/hack-local/docker.sock"}]
+    });
+    state::write(&machine, &spec).unwrap();
+    (machine, spec)
+}
+
+// Exercise the real create argv shared by fresh pools and legacy migration.
+// The published next.38 reader only knows machine.json.agent, never --boot-agent.
+fn create_agent(pool: &Pool) -> Result<PathBuf, crate::CandidateError> {
+    use crate::provider::lifecycle::{backend::hack_vmm_cli::HackVmmCli, pool_spec};
+    let spec = pool_spec(&pool.candidate, &pool.owner, Profile::Development);
+    let args = HackVmmCli::resolve(&pool.candidate, &pool.owner)?.create_arguments(&spec)?;
+    let paths: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--agent")
+        .collect();
+    assert_eq!(paths.len(), 1);
+    Ok(PathBuf::from(&paths[0][1]))
+}
+
+#[test]
+fn retained_vmm_first_create_keeps_next_38_reader_compatible() {
+    use crate::provider::lifecycle::boot_agent;
+    let mut pool = stop_pool(installed_pool(FIRST));
+    let versions = pool.cleanup.directory.join("versions");
+    let old = versions.join(FIRST).join("bundle/hack-vm-agent");
+    let new = versions.join(SECOND).join("bundle/hack-vm-agent");
+    pool.candidate.executable = new.with_file_name("hack-native");
+    let saved = create_agent(&pool).unwrap();
+    let (machine, _) = machine_record(&pool, &saved);
+    let original = fs::read(&machine).unwrap();
+    for _ in 0..2 {
+        let current = boot_agent::verify(&pool.candidate, &pool.owner).unwrap();
+        assert_eq!(Path::new(&current.path), new);
+        let legacy: Value = serde_json::from_slice(&fs::read(&machine).unwrap()).unwrap();
+        let init = fs::read(legacy["agent"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            init,
+            fs::read(&old).unwrap(),
+            "next.38 guest setup must recognize /init"
+        );
+        assert_ne!(init, fs::read(&new).unwrap());
+        assert_eq!(fs::read(&machine).unwrap(), original);
+        verify_disks(&pool.candidate, &pool.owner).unwrap();
+    }
+    assert_eq!(saved, old);
+    for agent in [&old, &new] {
+        let original = agent.with_extension("original");
+        fs::rename(agent, &original).unwrap();
+        assert!(create_agent(&pool).is_err());
+        std::os::unix::fs::symlink(&original, agent).unwrap();
+        assert!(create_agent(&pool).is_err());
+        fs::remove_file(agent).unwrap();
+        fs::write(agent, b"replacement").unwrap();
+        fs::set_permissions(agent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(create_agent(&pool).is_err());
+        fs::rename(original, agent).unwrap();
+        assert_eq!(create_agent(&pool).unwrap(), old);
+    }
+    fs::remove_file(versions.join(FIRST).join(".receipt.json")).unwrap();
+    assert!(create_agent(&pool).is_err());
+    assert_eq!(fs::read(&machine).unwrap(), original);
+}
+
+#[test]
+fn retained_vmm_next_38_can_share_an_earlier_home() {
+    let mut pool = stop_pool(installed_home("5.0.0-next.37", FIRST));
+    let versions = pool.cleanup.directory.join("versions");
+    pool.candidate.executable = versions.join(SECOND).join("bundle/hack-native");
+    let old = versions.join(FIRST).join("bundle/hack-vm-agent");
+    assert_eq!(create_agent(&pool).unwrap(), old);
+    fs::remove_file(old).unwrap();
+    assert!(create_agent(&pool).is_err());
+}
+
+#[test]
+fn retained_vmm_stable_reinstall_requires_the_new_manifest_at_the_same_path() {
+    use crate::provider::lifecycle::boot_agent;
+    let mut pool = stop_pool(Pool::new());
+    let dir = pool.cleanup.directory.join("assets/native");
+    state::private_directory(&dir).unwrap();
+    pool.candidate.channel = "installed-candidate";
+    pool.candidate.executable = dir.join("hack-native");
+    fs::copy("/usr/bin/true", dir.join("hack-vmm")).unwrap();
+    let agent = dir.join("hack-vm-agent");
+    let manifest = dir.join("SHA256SUMS");
+    let (record, _) = machine_record(&pool, &agent);
+    let before = fs::read(&record).unwrap();
+    let check = || boot_agent::verify(&pool.candidate, &pool.owner);
+    for bytes in ["first install", "replacement"] {
+        let staged = dir.join("staged");
+        fs::write(&staged, bytes).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(staged, &agent).unwrap();
+        assert!(check().is_err(), "missing or stale checksum");
+        let pin = artifact::digest(&agent).unwrap();
+        let line = format!("{pin}  hack-vm-agent\n");
+        fs::write(&manifest, line.repeat(2)).unwrap();
+        assert!(check().is_err(), "ambiguous checksum");
+        fs::write(&manifest, line).unwrap();
+        assert_eq!(check().unwrap().sha256, pin);
+        assert_eq!(create_agent(&pool).unwrap(), agent);
+        assert_eq!(fs::read(&record).unwrap(), before);
+    }
+    fs::write(agent, b"changed").unwrap();
+    assert!(check().is_err());
+}
+
+#[test]
+fn retained_vmm_runtime_only_cannot_stop_an_unrelated_full_bundle() {
+    let root = private_directory();
+    let home = root.join("home");
+    state::private_directory(&home).unwrap();
+    let mut candidate = Candidate::discover_installed(&home).unwrap();
+    let full = root.join("full");
+    candidate.executable = full.join("hack-native");
+    let mut pool = Pool::launch(root.clone(), candidate, full.clone());
+    verify_live(&pool.candidate, &pool.owner).unwrap();
+    let sibling = root.join("runtime.vmm/assets/native");
+    state::private_directory(&sibling).unwrap();
+    fs::copy(full.join("hack-vmm"), sibling.join("hack-vmm")).unwrap();
+    pool.candidate.executable = root.join("runtime/hack-native");
+    assert_eq!(
+        provider_binary_for_owner(&pool.candidate, &pool.owner),
+        sibling.join("hack-vmm")
+    );
+    assert_eq!(
+        verify_live(&pool.candidate, &pool.owner).unwrap_err().code,
+        "process_identity_mismatch"
+    );
+    refused(&mut pool);
+    pool.candidate.executable = full.join("hack-native");
+    verify_live(&pool.candidate, &pool.owner).unwrap();
 }

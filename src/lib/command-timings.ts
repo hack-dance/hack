@@ -308,7 +308,17 @@ type UpTimingStep =
   | "cli.graph.prepare"
   | "cli.readiness.finalize"
   | "cli.owner.accept"
-  | "cli.result.prepare";
+  | "cli.result.prepare"
+  | "cli.down.observe"
+  | "cli.down.before"
+  | "cli.down.cleanup"
+  | "cli.down.verify"
+  | "cli.down.after"
+  | "cli.down.finalize.wait"
+  | "cli.restart.preflight"
+  | "cli.restart.down"
+  | "cli.restart.finalize.wait"
+  | "cli.restart.start";
 
 type Relay = NonNullable<ReturnType<CommandTimings["startupRelay"]>>;
 let inheritedRelay:
@@ -452,6 +462,21 @@ export function startupTimingSpawn(command: string[], options: RuntimeOptions) {
       stdio: [options.stdin ?? "ignore", "pipe", "pipe", relay.fd],
     }
   );
+}
+
+/**
+ * Time one awaited phase when a collector or owner relay is active. Purely
+ * observational: the action's result, error and ordering are unchanged. A
+ * phase that throws records no span.
+ */
+export async function timedPhase<T>(
+  step: UpTimingStep,
+  action: () => Promise<T>
+): Promise<T> {
+  const end = beginUpTiming(step);
+  const result = await action();
+  end?.();
+  return result;
 }
 
 export function completeUpTimings() {

@@ -1101,6 +1101,8 @@ const restartOptions = [
   optRecoverFrontend,
   optExpectFinalizationAttempt,
   optExpectFrontendPid,
+  optCommandTimings,
+  optCommandTimingsFile,
 ] as const;
 const psOptions = [
   defineOption({
@@ -1327,7 +1329,14 @@ const restartSpec = defineCommand({
 
 export const restartCommand = withHandler(
   restartSpec,
-  withActivity("restart", handleRestart)
+  withActivity("restart", (input: Parameters<typeof handleRestart>[0]) =>
+    withNativeCommandTimings({
+      command: "restart",
+      timings: input.args.options.timings,
+      timingsFile: input.args.options.timingsFile,
+      run: () => handleRestart(input),
+    })
+  )
 );
 
 const psSpec = defineCommand({

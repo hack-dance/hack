@@ -932,7 +932,8 @@ pub fn prepare_engine(candidate: &Candidate, archive: &Path) -> Result<Artifact,
             .arg(&staging),
         Duration::from_secs(60),
     )?;
-    let extracted = staging.join("docker");
+    let extracted = staging.join(ENGINE.extracted);
+    prune_extracted(&extracted, &ENGINE)?;
     let artifact = Artifact {
         version: ENGINE_VERSION.into(),
         archive_sha256: ENGINE_SHA256.into(),
@@ -968,6 +969,13 @@ pub(super) struct TreePin {
     changed: &'static str,
     /// Earlier pins of this tree that [`upgrade_tree`] replaces in place. See [`Predecessor`].
     upgrades_from: &'static [Predecessor],
+    /// Top-level regular files of the extracted tree that Hack never uses and does not
+    /// publish: preparation, repair and upgrade remove them right after extraction, before
+    /// the tree digest is taken, so the recorded digest names the pruned tree. The retained
+    /// archive keeps them, so every re-extraction is reproducible. A home prepared before an
+    /// entry was added to this list recorded the unpruned tree; repair reproduces that record
+    /// as it is (see [`repair_tree`]), it never rewrites records.
+    pruned: &'static [&'static str],
 }
 
 /// An earlier pin a home may have been prepared with that this executor upgrades in place.
@@ -1013,7 +1021,32 @@ pub(super) const ENGINE: TreePin = TreePin {
     signed: None,
     changed: "Prepared Docker engine changed; refusing execution. With the runtime stopped, run runtime repair-provider-tree to re-prepare it from the verified retained archive; runtime state and volumes are kept.",
     upgrades_from: &[],
+    // The static engine archive ships containerd's `ctr` debugging client (20 MiB), which no
+    // Hack host or guest path runs: the guest starts `dockerd` and `containerd` and uses the
+    // `docker` client, `runc`, the shim, `docker-init` and `docker-proxy`.
+    pruned: &["ctr"],
 };
+
+/// Remove the pin's [`TreePin::pruned`] entries from a freshly extracted tree. Each entry is
+/// expected as a top-level regular file (never a symlink); a missing entry is fine (an archive
+/// variant without it), anything else refuses, since the archive then is not the pinned one.
+fn prune_extracted(extracted: &Path, pin: &TreePin) -> Result<(), CandidateError> {
+    for name in pin.pruned {
+        let path = extracted.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => fs::remove_file(&path).map_err(io)?,
+            Ok(_) => {
+                return Err(CandidateError::new(
+                    "artifact_invalid",
+                    "Pruned provider tree entry is not a regular file; refusing the extracted tree.",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Ok(())
+}
 
 /// The outcome of re-preparing one prepared provider tree.
 #[derive(Debug, Serialize)]
@@ -1191,11 +1224,18 @@ pub(super) fn repair_tree(
             Duration::from_secs(10),
         )?;
     }
+    // The record names either the pruned tree (prepared by this executor or a later one) or,
+    // for a home prepared before an entry joined `pruned`, the unpruned tree. Repair
+    // reproduces the recorded tree and never rewrites the record, so the unpruned tree is
+    // accepted first; otherwise the entries are pruned and the tree must then match.
     if tree_digest(&extracted)? != recorded.tree_sha256 {
-        return Err(repair_refused(
-            "artifact_digest_mismatch",
-            "Re-extracted provider tree does not match its recorded digest; repair staging retained.",
-        ));
+        prune_extracted(&extracted, pin)?;
+        if tree_digest(&extracted)? != recorded.tree_sha256 {
+            return Err(repair_refused(
+                "artifact_digest_mismatch",
+                "Re-extracted provider tree does not match its recorded digest; repair staging retained.",
+            ));
+        }
     }
     let retained = if present {
         let name = format!("{}-changed-{nonce}", pin.directory);
@@ -1388,6 +1428,7 @@ pub(super) fn upgrade_tree(
         reject_aliased_state(&prepared)?;
         guest_inputs_match(&prepared, &extracted)?;
     }
+    prune_extracted(&extracted, pin)?;
     let tree_sha256 = tree_digest(&extracted)?;
     // The previous tree is removed only when its content is proven to be one Hack prepared:
     // the predecessor's recorded tree, or this pin's tree left by an interrupted upgrade.
@@ -1908,6 +1949,7 @@ pub(super) mod tree_fixture {
             signed: None,
             changed: "Prepared test tree changed; refusing execution.",
             upgrades_from: &[],
+            pruned: &[],
         };
         let providers = candidate.state_root.join("providers");
         state::private_directory(&providers).unwrap();
@@ -3389,5 +3431,164 @@ mod tests {
         );
 
         remove_tree_no_follow(&root);
+    }
+
+    /// The pruned pin of a prepared fixture: the same tree, with `README.txt` never published.
+    fn pruned(pin: &TreePin) -> TreePin {
+        TreePin {
+            pruned: &["README.txt"],
+            ..*pin
+        }
+    }
+
+    #[test]
+    fn pruning_removes_only_top_level_regular_files_and_tolerates_absence() {
+        let root = fixture();
+        let tree = root.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("ctr"), b"client").unwrap();
+        fs::write(tree.join("dockerd"), b"daemon").unwrap();
+        let pin = TreePin {
+            pruned: &["ctr", "absent"],
+            ..ENGINE
+        };
+        prune_extracted(&tree, &pin).unwrap();
+        assert!(!tree.join("ctr").exists());
+        assert!(tree.join("dockerd").is_file());
+        // Pruning is idempotent once the entry is gone.
+        prune_extracted(&tree, &pin).unwrap();
+        // A symlink or a directory at a pruned name is not the pinned archive.
+        std::os::unix::fs::symlink("dockerd", tree.join("ctr")).unwrap();
+        assert_eq!(
+            prune_extracted(&tree, &pin).unwrap_err().code,
+            "artifact_invalid"
+        );
+        assert!(fs::symlink_metadata(tree.join("ctr")).unwrap().is_symlink());
+        fs::remove_file(tree.join("ctr")).unwrap();
+        fs::create_dir(tree.join("ctr")).unwrap();
+        assert_eq!(
+            prune_extracted(&tree, &pin).unwrap_err().code,
+            "artifact_invalid"
+        );
+        assert!(tree.join("dockerd").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repair_reproduces_a_record_taken_before_an_entry_was_pruned() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let pin = pruned(&old);
+        let prepared = providers(&candidate).join(pin.directory);
+        let record: Artifact = state::read(&providers(&candidate).join(pin.record)).unwrap();
+        // The home recorded the unpruned tree; the executor now prunes README.txt. The intact
+        // tree still verifies and repair reports it unchanged.
+        verify_tree(&candidate, &pin).unwrap();
+        let lease = lease(&candidate);
+        assert!(
+            !repair_tree(&candidate, &pin, &lease)
+                .unwrap()
+                .unwrap()
+                .repaired
+        );
+        // A damaged tree is re-prepared to exactly the recorded (unpruned) tree.
+        fs::remove_file(prepared.join("lib/libfixture.dylib")).unwrap();
+        let repaired = repair_tree(&candidate, &pin, &lease).unwrap().unwrap();
+        assert!(repaired.repaired);
+        assert_eq!(repaired.tree_sha256, record.tree_sha256);
+        assert!(prepared.join("README.txt").is_file());
+        assert!(prepared.join("lib/libfixture.dylib").is_file());
+        verify_tree(&candidate, &pin).unwrap();
+        let after: Artifact = state::read(&providers(&candidate).join(pin.record)).unwrap();
+        assert_eq!(after.tree_sha256, record.tree_sha256);
+        assert!(repair_staging(&candidate).is_empty());
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repair_reproduces_a_pruned_tree_without_the_pruned_entry() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let pin = pruned(&old);
+        let prepared = providers(&candidate).join(pin.directory);
+        // A home prepared by a pruning executor: the published tree lacks the entry and the
+        // record names that tree.
+        fs::remove_file(prepared.join("README.txt")).unwrap();
+        let pruned_digest = tree_digest(&prepared).unwrap();
+        let mut record: Artifact = state::read(&providers(&candidate).join(pin.record)).unwrap();
+        assert_ne!(record.tree_sha256, pruned_digest);
+        record.tree_sha256 = pruned_digest.clone();
+        state::write(&providers(&candidate).join(pin.record), &record).unwrap();
+        verify_tree(&candidate, &pin).unwrap();
+        let lease = lease(&candidate);
+        assert!(
+            !repair_tree(&candidate, &pin, &lease)
+                .unwrap()
+                .unwrap()
+                .repaired
+        );
+        // Damaged: the re-extraction carries README.txt again and repair prunes it, so the
+        // tree matches the record; the retained archive is untouched.
+        fs::write(prepared.join("lib/libfixture.dylib"), b"changed").unwrap();
+        let repaired = repair_tree(&candidate, &pin, &lease).unwrap().unwrap();
+        assert!(repaired.repaired);
+        assert_eq!(repaired.tree_sha256, pruned_digest);
+        assert!(!prepared.join("README.txt").exists());
+        assert_eq!(
+            fs::read(prepared.join("lib/libfixture.dylib")).unwrap(),
+            b"fixture library"
+        );
+        verify_tree(&candidate, &pin).unwrap();
+        let retained = providers(&candidate).join(repaired.retained_changed_tree.unwrap());
+        assert_eq!(
+            fs::read(retained.join("lib/libfixture.dylib")).unwrap(),
+            b"changed"
+        );
+        assert_eq!(
+            digest(&providers(&candidate).join(pin.staging).join(pin.archive)).unwrap(),
+            pin.archive_sha256
+        );
+        assert!(repair_staging(&candidate).is_empty());
+        // A pin without the entry in the archive at all repairs the same way.
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_in_place_upgrade_publishes_the_pruned_tree_and_records_its_digest() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let (archive, unpruned) = upgrade_fixture(&root, &old, "rebuilt", |tree| {
+            fs::write(tree.join("lib/libfixture.dylib"), b"patched").unwrap();
+        });
+        let pin = pruned(&unpruned);
+        let prepared = providers(&candidate).join(pin.directory);
+        let lease = lease(&candidate);
+        let upgraded = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap();
+        assert!(upgraded.upgraded);
+        assert!(!prepared.join("README.txt").exists());
+        assert_eq!(
+            fs::read(prepared.join("lib/libfixture.dylib")).unwrap(),
+            b"patched"
+        );
+        assert_eq!(upgraded.tree_sha256, tree_digest(&prepared).unwrap());
+        let record: Artifact = state::read(&providers(&candidate).join(pin.record)).unwrap();
+        assert_eq!(record.tree_sha256, upgraded.tree_sha256);
+        verify_tree(&candidate, &pin).unwrap();
+        // The previous tree was the recorded one, so it was removed, not retained.
+        assert!(upgraded.retained_previous_tree.is_none());
+        // Repair of the upgraded home reproduces the pruned tree.
+        fs::remove_file(prepared.join("provider-bin")).unwrap();
+        let repaired = repair_tree(&candidate, &pin, &lease).unwrap().unwrap();
+        assert!(repaired.repaired);
+        assert!(!prepared.join("README.txt").exists());
+        assert!(prepared.join("provider-bin").is_file());
+        verify_tree(&candidate, &pin).unwrap();
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
     }
 }

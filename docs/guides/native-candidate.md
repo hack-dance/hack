@@ -1756,6 +1756,13 @@ pending recovery or an open session is left running and the upgrade refuses with
 Until the upgrade, starts in that home refuse with `provider_pin_changed` and name the setup
 command.
 
+**The prepared engine tree omits `ctr`.** The pinned Docker engine archive ships containerd's
+`ctr` debugging client, which nothing in Hack runs. Preparation, repair and in-place upgrade
+remove it right after extraction and record the digest of the pruned tree, saving about
+20 MiB per home. The retained archive is unchanged, so repair stays reproducible, and a home
+prepared before this change keeps its recorded tree: repair re-creates exactly what that
+record names.
+
 **Other provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
 disks and VM state are created by the VM provider release it was prepared with. When
 an executor pins a different release, every start and `runtime prepare` in that home
